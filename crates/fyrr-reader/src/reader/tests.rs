@@ -2528,7 +2528,9 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
 /// `apply_contains` validates every `contains` and `phrase` argument even when
 /// no row is selected, short-circuits empty initial or intermediate masks
 /// without opening FTS indexes or claiming scan memory, and reuses cached FTS
-/// stats across repeated conditions and calls on one generation.
+/// stats across repeated conditions and calls on one generation. It joins
+/// the `all` conditions on one string attribute into one scan only when the
+/// joined text cuts into their term groups.
 #[tokio::test]
 async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() {
     use arrow_array::RecordBatchIterator;
@@ -2543,7 +2545,11 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         Field::new("tags", DataType::Utf8, false),
         Field::new("other", DataType::Utf8, false),
         Field::new("plain", DataType::Utf8, false),
+        Field::new("title", DataType::Utf8, false),
+        Field::new("starts", DataType::Utf8, false),
+        Field::new("stopped", DataType::Utf8, false),
     ]));
+    let pair = || Arc::new(StringArray::from(vec!["Red shoes", "red hat"]));
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -2551,6 +2557,9 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
             Arc::new(StringArray::from(vec!["alpha", "gamma"])),
             Arc::new(StringArray::from(vec!["alpha", "delta"])),
             Arc::new(StringArray::from(vec!["plain", "plain"])),
+            pair(),
+            pair(),
+            pair(),
         ],
     )
     .unwrap();
@@ -2585,6 +2594,41 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
             .await
             .unwrap();
     }
+    // The starts of a value, and an analyzer that drops "red".
+    let analyzers = [
+        (
+            "title",
+            fyrr_core::attributes::analyzer::Analyzer::default(),
+        ),
+        (
+            "starts",
+            fyrr_core::attributes::analyzer::Analyzer {
+                tokenizer: fyrr_core::attributes::analyzer::Tokenizer::Ngram,
+                ngram_max_length: 8,
+                prefix_only: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "stopped",
+            fyrr_core::attributes::analyzer::Analyzer {
+                stop_words: Some(vec!["red".into()]),
+                ..Default::default()
+            },
+        ),
+    ];
+    for (col, analyzer) in &analyzers {
+        dataset
+            .create_index(
+                &[col],
+                IndexType::Inverted,
+                Some(attribute_index_name(col, IndexOption::FullText)),
+                &crate::excerpt::analyzer_params(analyzer).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
     let indexes = dataset.load_indices().await.unwrap();
     let dataset = Arc::new(dataset);
     let mut manifest: ContentManifest = serde_json::from_str(include_str!(
@@ -2593,6 +2637,22 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
     .unwrap();
     let ns = &mut manifest.settings.namespace;
     ns.fts_positions = false;
+    for (name, analyzer) in analyzers {
+        ns.attributes.insert(name.into(), AttributeType::String);
+        ns.attribute_indexes.insert(
+            name.into(),
+            AttributeIndex {
+                index: fyrr_core::attributes::FilterIndex::Enabled(false),
+                full_text: true,
+                ngram: false,
+                analyzer: Some(analyzer),
+            },
+        );
+    }
+    ns.attributes.insert(
+        "list".into(),
+        AttributeType::Array(fyrr_core::attributes::ElementType::String),
+    );
     for name in ["tags", "other", "plain"] {
         ns.attributes.insert(name.into(), AttributeType::String);
     }
@@ -2712,6 +2772,74 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         2,
         "`tags` reused from earlier open and `searchable_text` opened once"
     );
+
+    // Two `all` conditions on a string share a scan. Joined, the starts of a
+    // value would hold "red sh", and "red" would no longer empty the first
+    // condition; an array's elements may meet them apart, and `any` stays.
+    let any = |attribute: &str, any: &str| Contains {
+        attribute: attribute.into(),
+        all: None,
+        any: Some(any.into()),
+    };
+    for (conditions, steps, rows) in [
+        (
+            vec![cond("title", Some("red")), cond("title", Some("SHOES"))],
+            &[("title", "red SHOES")][..],
+            &[0][..],
+        ),
+        (
+            vec![cond("starts", Some("red")), cond("starts", Some("sh"))],
+            &[("starts", "red"), ("starts", "sh")],
+            &[],
+        ),
+        (
+            vec![cond("stopped", Some("red")), cond("stopped", Some("shoes"))],
+            &[("stopped", "red"), ("stopped", "shoes")],
+            &[],
+        ),
+        (
+            vec![cond("title", Some("red")), any("title", "hat")],
+            &[("title", "red"), ("title", "hat")],
+            &[1],
+        ),
+        (
+            vec![cond("list", Some("red")), cond("list", Some("shoes"))],
+            &[("list", "red"), ("list", "shoes")],
+            &[],
+        ),
+    ] {
+        let validated: Vec<_> = conditions
+            .iter()
+            .map(|condition| {
+                let (text, all) = condition.text().unwrap();
+                (condition, text, all)
+            })
+            .collect();
+        // Until all files are local the first match can avoid a remote
+        // posting-list read for the second condition.
+        for state in [GenerationState::Cold, GenerationState::Serving] {
+            reader.generation_state = state;
+            assert_eq!(reader.contains_steps(&validated).count(), conditions.len());
+        }
+        reader.generation_state = GenerationState::WarmReady;
+        let planned: Vec<_> = reader
+            .contains_steps(&validated)
+            .map(|step| (step.attribute, step.texts.join(" ")))
+            .collect();
+        let expected: Vec<_> = steps.iter().map(|&(a, t)| (a, t.to_owned())).collect();
+        assert_eq!(planned, expected);
+        if conditions[0].attribute == "list" {
+            continue;
+        }
+        reader.current.filter = None;
+        reader
+            .apply_contains(Some(&conditions), None)
+            .await
+            .unwrap();
+        let selected = reader.selected_rows();
+        let found: Vec<u64> = (0..2).filter(|&row| selected.selected(row)).collect();
+        assert_eq!(found, rows, "{steps:?}");
+    }
 }
 
 #[tokio::test]

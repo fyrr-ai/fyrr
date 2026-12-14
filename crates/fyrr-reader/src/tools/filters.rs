@@ -353,6 +353,13 @@ pub(crate) struct ContainsScan {
     /// The positions one term can have in one row, for a phrase; else 0.
     pub(crate) positions: u64,
 }
+/// One scan of `apply_contains`: the texts of conditions on one attribute,
+/// joined by spaces into one match query, all joined by AND or the one by OR.
+pub(crate) struct ContainsStep<'a> {
+    pub(crate) attribute: &'a str,
+    pub(crate) texts: Vec<&'a str>,
+    pub(crate) all: bool,
+}
 impl ContainsScan {
     /// What the scan with a limit of `bound` matches may hold. A selected row
     /// matches a string or a phrase once, so a scan of them holds at most the
@@ -640,29 +647,57 @@ impl PreparedReader {
             return Ok(());
         }
         let mut selected = if self.selected_rows().max_len() == Some(0) {
-            std::sync::Arc::new(RowAddrMask::allow_nothing())
+            Arc::new(RowAddrMask::allow_nothing())
         } else {
-            std::sync::Arc::clone(self.selected_rows())
+            Arc::clone(self.selected_rows())
         };
-        for (condition, text, all) in validated {
-            if selected.max_len() == Some(0) {
-                break;
+        {
+            let mut steps = self.contains_steps(&validated);
+            while selected.max_len() != Some(0)
+                && let Some(step) = steps.next()
+            {
+                if step.texts.len() > 1 {
+                    let scan = self
+                        .contains_query(step.attribute, &step.texts.join(" "), true)
+                        .await?;
+                    match Self::contains_rows(
+                        &self.dataset,
+                        scan,
+                        &selected,
+                        &self.namespace.budget,
+                    )
+                    .await
+                    {
+                        // A combined match can need more memory than the original scans.
+                        Err(Busy) => {}
+                        rows => {
+                            selected = Arc::new(rows?);
+                            continue;
+                        }
+                    }
+                }
+                for text in step.texts {
+                    if selected.max_len() == Some(0) {
+                        break;
+                    }
+                    let scan = self.contains_query(step.attribute, text, step.all).await?;
+                    selected = Arc::new(
+                        Self::contains_rows(&self.dataset, scan, &selected, &self.namespace.budget)
+                            .await?,
+                    );
+                }
             }
-            let scan = self.contains_query(condition, text, all).await?;
-            selected = std::sync::Arc::new(
-                Self::contains_rows(&self.dataset, scan, &selected, &self.namespace.budget).await?,
-            );
         }
         if let Some(phrase) = phrase
             && selected.max_len() != Some(0)
         {
             let scan = self.phrase_query(phrase).await?;
-            selected = std::sync::Arc::new(
+            selected = Arc::new(
                 Self::contains_rows(&self.dataset, scan, &selected, &self.namespace.budget).await?,
             );
         }
         if selected.max_len() == Some(0) {
-            selected = std::sync::Arc::new(RowAddrMask::allow_nothing());
+            selected = Arc::new(RowAddrMask::allow_nothing());
         }
         self.current.filter = Some(FilterSelection {
             predicate: self
@@ -674,6 +709,67 @@ impl PreparedReader {
             masked: true,
         });
         Ok(())
+    }
+    /// Plan only the next run of adjacent scalar AND conditions. Preserve scan
+    /// order and skip tokenization after an earlier condition empties the mask.
+    /// Two array conditions can match different elements of the same row.
+    pub(crate) fn contains_steps<'a>(
+        &'a self,
+        mut validated: &'a [(&'a Contains, &'a str, bool)],
+    ) -> impl Iterator<Item = ContainsStep<'a>> + 'a {
+        std::iter::from_fn(move || {
+            let &(condition, text, all) = validated.first()?;
+            let attribute = condition.attribute.as_str();
+            let mut texts = vec![text];
+            // A combined match can read the next posting list even when the
+            // first has no visible rows. Only do that on a fully local mirror.
+            if all
+                && self.generation_state == crate::generation::GenerationState::WarmReady
+                && matches!(
+                    self.manifest.settings.namespace.attributes.get(attribute),
+                    Some(AttributeType::String)
+                )
+            {
+                texts.extend(
+                    validated[1..]
+                        .iter()
+                        .take_while(|(next, _, and)| *and && next.attribute == attribute)
+                        .map(|(_, text, _)| *text),
+                );
+                if texts.len() > 1 && !self.joins_as_conjunction(attribute, &texts) {
+                    texts.truncate(1);
+                }
+            }
+            validated = &validated[texts.len()..];
+            Some(ContainsStep {
+                attribute,
+                texts,
+                all,
+            })
+        })
+    }
+    /// A space separates words for the simple and whitespace tokenizers.
+    /// Stemming, case folding and stop-word filtering act on individual words.
+    /// An empty condition must still match nothing, even next to a real word.
+    fn joins_as_conjunction(&self, attribute: &str, texts: &[&str]) -> bool {
+        use fyrr_core::attributes::analyzer::Tokenizer;
+        let analyzer = self.full_text_analyzer(attribute);
+        if !matches!(
+            analyzer.tokenizer,
+            Tokenizer::Simple | Tokenizer::Whitespace
+        ) {
+            return false;
+        }
+        let Ok(tokenizer) = self.generation.publication.tokenizers.get(analyzer) else {
+            return false;
+        };
+        texts.iter().all(|text| {
+            let mut tokenizer = tokenizer.box_clone();
+            matches!(
+                tokenizer.token_stream_for_search(text).try_next(),
+                Ok(Some(_))
+            )
+        })
     }
     /// The rows of `selected` that the condition matches. The scan returns a
     /// row once for each matching element of an array, so the matches can
@@ -820,41 +916,38 @@ impl PreparedReader {
         )
         .await
     }
-    /// The full-text query of one validated condition: a match query on the
-    /// attribute's index, joined by AND or OR.
-    async fn contains_query(
-        &self,
-        condition: &Contains,
-        text: &str,
-        all: bool,
-    ) -> Result<ContainsScan> {
+    /// The analyzer of the full-text index of `attribute`: the writer builds
+    /// it with the attribute's own, or with the namespace's.
+    fn full_text_analyzer(&self, attribute: &str) -> &fyrr_core::attributes::analyzer::Analyzer {
+        let settings = &self.manifest.settings.namespace;
+        settings
+            .attribute_indexes
+            .get(attribute)
+            .and_then(|index| index.analyzer.as_ref())
+            .unwrap_or(&settings.analyzer)
+    }
+    /// The full-text query of a validated condition on `attribute`: a match
+    /// query on the attribute's index, joined by AND or OR.
+    async fn contains_query(&self, attribute: &str, text: &str, all: bool) -> Result<ContainsScan> {
         let query = FtsQuery::Match(
             MatchQuery::new(text.into())
-                .with_column(Some(condition.attribute.clone()))
+                .with_column(Some(attribute.into()))
                 .with_operator(if all { Operator::And } else { Operator::Or }),
         );
-        let settings = &self.manifest.settings.namespace;
-        // The writer builds an attribute's index with its own analyzer, or
-        // with the namespace's.
-        let analyzer = settings
-            .attribute_indexes
-            .get(&condition.attribute)
-            .and_then(|index| index.analyzer.as_ref())
-            .unwrap_or(&settings.analyzer);
         let array = matches!(
-            settings.attributes.get(&condition.attribute),
+            self.manifest.settings.namespace.attributes.get(attribute),
             Some(AttributeType::Array(_))
         );
         self.contains_scan(
             query,
             (
                 &fyrr_core::attributes::attribute_index_name(
-                    &condition.attribute,
+                    attribute,
                     fyrr_core::attributes::IndexOption::FullText,
                 ),
-                &condition.attribute,
+                attribute,
             ),
-            analyzer,
+            self.full_text_analyzer(attribute),
             text,
             array,
         )
