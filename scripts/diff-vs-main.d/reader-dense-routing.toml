@@ -47,7 +47,7 @@ snapshot = false
 name = "write segment 1"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
   { id = "r0", text = "row 0", vector = { "$vector" = 0 }, readers = ["grp:allow"] },
-  { id = "r1", text = "row 1", vector = { "$vector" = 1 }, readers = ["grp:allow"] },
+  { id = "r1", text = "row 1", vector = { "$vector" = 0 }, readers = ["grp:allow"] },
   { id = "r2", text = "row 2", vector = { "$vector" = 2 }, readers = ["grp:deny"] },
   { id = "r3", text = "row 3", vector = { "$vector" = 3 }, readers = ["grp:deny"] },
 ] } }
@@ -100,6 +100,13 @@ snapshot = false
 [[step]]
 name = "nearest row in the second segment"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 6 }, limit = 3, fields = { scores = true }, output = "metadata" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "filtered exact tie with cached routing"
+# The closest row r2 is denied. Only r0 and r1 tie for the last place.
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 2 }, exact = true, filter = { field = "root_id", op = "in", value = ["r0", "r1", "r2"] }, limit = 1, fields = { scores = true }, output = "metadata" } }
 requests = "local"
 snapshot = false
 
