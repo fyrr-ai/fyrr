@@ -29,7 +29,7 @@ async fn filtered_dense(
         assert!(reader.current.filter.is_none());
     }
     let (rows, by_index) = reader
-        .dense_traced(&vector, k, false, &mut telemetry)
+        .dense_traced(&vector, k, false, None, &mut telemetry)
         .await
         .unwrap();
     // The index found the rows exactly when the search of the index ran: a

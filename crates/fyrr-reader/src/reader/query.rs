@@ -232,19 +232,29 @@ impl PreparedReader {
         let waiting = self.config.embedding.reader_live
             && self.selected_rows().max_len().unwrap_or(0) != 0
             && vectors.vectors.iter().any(Result::is_err);
-        // With one record per document and a single source, neither grouping
-        // nor the source cap can change the order. The plain text index returns
-        // one score per row. Keep the full lane for any other ranking input.
+        // A single source and unique roots suffice to order ties. A plain
+        // lane can read the remaining identity columns with the winning rows.
         let layout = self.manifest.document_layout();
-        let target = if let Some(source) = layout.single_source.as_deref()
-            && layout.one_record_per_document
+        let page_source = layout.single_source.as_deref().filter(|_| {
+            layout.one_record_per_document
+                && args.members.boosts.is_none()
+                && args.members.caps.is_none()
+                && crate::rerank::configured(self, args.members.rerank.as_ref()).is_none()
+        });
+        // Before the mirror is warm, splitting the projection can fetch
+        // extra pages on the second take. A hybrid also needs full keys
+        // to match a record across the two lanes.
+        let dense_source = page_source.filter(|_| {
+            self.generation_state == GenerationState::WarmReady
+                && !args.has_text()
+                && k < DENSE_CANDIDATES
+                && self.selected_rows().max_len().unwrap_or(0) > k as u64
+        });
+        let target = if let Some(source) = page_source
             && !self.config.embedding.reader_live
             && args.search.vector.is_none()
             && args.search.vectors.is_none()
             && text.attributes.is_empty()
-            && args.members.boosts.is_none()
-            && args.members.caps.is_none()
-            && crate::rerank::configured(self, args.members.rerank.as_ref()).is_none()
         {
             LexicalTarget::Page {
                 source,
@@ -268,7 +278,8 @@ impl PreparedReader {
                 crate::serve::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
             let dense = async {
                 embedded?;
-                self.dense_batch(args, &mut vectors, &mut telemetry).await
+                self.dense_batch(args, &mut vectors, dense_source, &mut telemetry)
+                    .await
             };
             match ended {
                 Some(lexical) => (lexical, dense.await),
@@ -538,6 +549,7 @@ impl PreparedReader {
                         sub.vector_attribute.as_deref(),
                         vector,
                         false,
+                        None,
                         &mut telemetry,
                     )
                     .await
@@ -678,6 +690,7 @@ impl PreparedReader {
         &self,
         args: &QueryRequest,
         vectors: &mut embedding::QueryWork,
+        single_source: Option<&str>,
         telemetry: &mut Telemetry,
     ) -> Result<(Vec<DenseQuery>, bool)> {
         let attribute = args.search.vector_attribute.as_deref();
@@ -715,6 +728,7 @@ impl PreparedReader {
                         attribute,
                         &vector,
                         args.search.exact == Some(true),
+                        single_source,
                         telemetry,
                     )
                     .await

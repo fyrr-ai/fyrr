@@ -366,7 +366,7 @@ impl PreparedReader {
             },
             |(count, output)| count as usize >= selected.len() && output != OutputMode::Metadata,
         );
-        // A lexical page can rank on roots alone. Complete the selected
+        // A single-source page can rank on roots alone. Complete the selected
         // identities in the same authorized take as the payload.
         let mut columns = vec!["metadata_json"];
         let deferred = selected.iter().any(|hit| hit.candidate.record.is_none());
