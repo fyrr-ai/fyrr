@@ -6,7 +6,7 @@
 //! batch): this does not lower single-request latency, but it keeps provider
 //! spend, token quota and rate limits bounded under concurrent duplicate queries
 //! (~75% fewer provider inputs in `docs/investigations/reader-query-and-fetch.md`).
-use super::{EmbeddingClient, ProviderStats, Role, identity};
+use super::{EmbeddingClient, ProviderStats, Role};
 use crate::error::*;
 use crate::lru::Lru;
 use crate::metrics;
@@ -181,7 +181,7 @@ impl QueryEmbeddings {
         }
         Ok(Arc::new(Self {
             config: config.clone(),
-            profile_fingerprint: identity(config).fingerprint,
+            profile_fingerprint: config.identity().fingerprint,
             client: Arc::new(
                 EmbeddingClient::with_http(config, Some(memory.clone()), http)?.charging(spent),
             ),
@@ -193,7 +193,7 @@ impl QueryEmbeddings {
 
     /// Whether this cache embeds with the profile of `config`.
     pub(crate) fn serves(&self, config: &EmbeddingConfig) -> bool {
-        self.profile_fingerprint == identity(config).fingerprint
+        self.profile_fingerprint == config.identity().fingerprint
     }
 
     fn key(&self, query: &str) -> Key {

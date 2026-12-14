@@ -180,7 +180,7 @@ async fn envs() -> (Vec<Env>, std::path::PathBuf) {
                         },
                     });
                     let settings = super::super::schema::laid_over(
-                        &crate::commit::namespace_settings(&process),
+                        &process.namespace_settings(),
                         Some(&request),
                     )
                     .expect("settings");

@@ -12,7 +12,6 @@ use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope, chain_position};
 use fyrr_core::identity::{IdentityInput, IdentityInputKind};
 use fyrr_core::limits::MAX_ENVELOPE_AGE;
 use fyrr_core::publication::{PolicyArtifact, ServingHead};
-use fyrr_reader::embedding::identity;
 use fyrr_reader::storage::namespace_store;
 use lance::Dataset;
 use std::collections::{BTreeMap, BTreeSet};
@@ -271,7 +270,7 @@ pub(super) async fn refusal(
             if over {
                 Some("envelope_bounds_exceeded")
             } else if let EnvelopePayload::Content(p) = &envelope.payload {
-                if p.embedding != identity(&config.embedding) || p.chunk_profile != chunk_identity()
+                if p.embedding != config.embedding.identity() || p.chunk_profile != chunk_identity()
                 {
                     Some("envelope_profile_mismatch")
                 } else if head.content.is_some() {

@@ -1254,11 +1254,9 @@ mod tests {
             "attributes": {"a": "string", "b": "int", "c": "float"},
             "vectors": {"img": {"dimensions": 2}},
         });
-        let settings = super::super::schema::laid_over(
-            &crate::commit::namespace_settings(&process),
-            Some(&request),
-        )
-        .expect("settings");
+        let settings =
+            super::super::schema::laid_over(&process.namespace_settings(), Some(&request))
+                .expect("settings");
         let config = process.with_settings(&settings).expect("config");
         let row = json!({"upserts": [{
             "id": "r", "text": "red hat", "vector": [1.0, 0.0],
@@ -1344,11 +1342,9 @@ mod tests {
                 "emb": {"dimensions": 2, "from": "title"}
             }
         });
-        let settings = super::super::schema::laid_over(
-            &crate::commit::namespace_settings(&process),
-            Some(&request),
-        )
-        .expect("settings");
+        let settings =
+            super::super::schema::laid_over(&process.namespace_settings(), Some(&request))
+                .expect("settings");
         let f16_config = process.with_settings(&settings).expect("f16 config");
         let mut f32_config = f16_config.clone();
         f32_config.namespace.settings.dense_element = fyrr_core::config::DenseElement::F32;

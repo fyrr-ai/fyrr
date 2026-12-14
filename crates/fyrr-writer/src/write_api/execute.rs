@@ -610,7 +610,7 @@ mod tests {
         ))
         .unwrap()
         .config;
-        let settings = crate::commit::namespace_settings(&config);
+        let settings = config.namespace_settings();
         const ROWS: usize = 20_000;
         let rows = (0..ROWS)
             .map(|n| {

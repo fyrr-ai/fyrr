@@ -1,5 +1,3 @@
-#[cfg(test)]
-use super::namespace;
 use super::namespace::new_head;
 use super::publication::{PublishOptions, write_manifest};
 use super::{configured_identity, rewritable_policy};
@@ -1172,14 +1170,9 @@ mod tests {
             .unwrap();
         // Assert `create_in` is refused by the claim ALONE (before any debris exists).
         assert_eq!(
-            create_in(
-                &config,
-                store.as_ref(),
-                &ns,
-                super::namespace::namespace_settings(&config),
-            )
-            .await
-            .unwrap_err(),
+            create_in(&config, store.as_ref(), &ns, config.namespace_settings())
+                .await
+                .unwrap_err(),
             WriterError::NamespaceDeleting
         );
         // Second concurrent copy is also refused.

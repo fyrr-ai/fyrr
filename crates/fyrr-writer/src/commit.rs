@@ -11,7 +11,7 @@ use fyrr_core::envelope::*;
 use fyrr_core::identity::*;
 use fyrr_core::publication::*;
 use fyrr_core::write_contract;
-use fyrr_reader::embedding::{digest, identity};
+use fyrr_reader::embedding::digest;
 use fyrr_reader::storage::{dataset_uri, hash_principal, namespace_location, namespace_store};
 use lance::Dataset;
 use lance::dataset::transaction::Operation;
@@ -63,7 +63,6 @@ pub(crate) use log::{
 #[cfg(test)]
 use log::{Kept, READ_BYTES_MAX};
 pub use log::{envelope_objects, pending};
-pub(crate) use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;
 #[cfg(test)]
 pub(crate) use namespace::tests as namespace_tests;
@@ -1154,7 +1153,7 @@ mod chain_tests {
                 schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
                 namespace: config.namespace.name.clone(),
                 generation: 1,
-                settings: namespace_settings(config),
+                settings: config.namespace_settings(),
             };
             let mut head = crate::lease::tests::put_head(config).await;
             head.policy = crate::prepare::put_generation(store.as_ref(), &ns, "policy", 1, &policy)
@@ -1243,7 +1242,7 @@ mod chain_tests {
         manifest.namespace = config.namespace.name.clone();
         manifest.incarnation = head.incarnation.clone();
         manifest.chunk_profile = crate::prepare::chunk_identity();
-        manifest.settings.embedding = fyrr_reader::embedding::identity(&config.embedding);
+        manifest.settings.embedding = config.embedding.identity();
         let manifest_rel = format!("publications/{}.json", manifest.publication_id);
         store
             .put(

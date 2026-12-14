@@ -124,7 +124,7 @@ fn stored_rows(document: &EnvelopeDocument) -> u64 {
 /// Whether `payload` was prepared with the namespace's embedding and chunk
 /// profile; the commit refuses one that was not.
 fn same_profile(config: &Config, payload: &ContentPayload) -> bool {
-    payload.embedding == fyrr_reader::embedding::identity(&config.embedding)
+    payload.embedding == config.embedding.identity()
         && payload.chunk_profile == crate::prepare::chunk_identity()
 }
 

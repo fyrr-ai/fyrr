@@ -89,7 +89,7 @@ async fn a_namespace_keeps_its_own_settings_on_storage() {
         let mut tampered = published.clone();
         let settings = &mut tampered.settings;
         match tamper {
-            0 => settings.embedding = fyrr_reader::embedding::identity(&other_embedding),
+            0 => settings.embedding = other_embedding.identity(),
             1 => {
                 let analyzer = &mut settings.namespace.analyzer;
                 analyzer.ascii_folding = !analyzer.ascii_folding;

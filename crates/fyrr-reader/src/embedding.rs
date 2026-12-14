@@ -5,9 +5,6 @@ use EmbeddingError::*;
 type Result<T> = std::result::Result<T, EmbeddingError>;
 use arrow_array::{Array, ArrayRef, Float16Array, Float32Array};
 use fyrr_core::config::{DenseElement, DenseMetric, EmbeddingConfig};
-use fyrr_core::envelope::{
-    EmbeddingApiStyle, EmbeddingIdentity, EmbeddingRole, EmbeddingRoles, EmbeddingSettings,
-};
 pub use fyrr_core::limits::digest;
 #[cfg(feature = "writer-support")]
 use fyrr_core::limits::{Json, digest_json};
@@ -46,7 +43,7 @@ pub(crate) fn transform<'a>(config: &EmbeddingConfig, text: &'a str, role: Role)
 pub(crate) fn transformed_key(config: &EmbeddingConfig, transformed: &str, role: Role) -> String {
     digest_json(
         &serde_json::json!([
-            identity(config).fingerprint,
+            config.identity().fingerprint,
             match role {
                 Role::Document => "document",
                 Role::Query => "query",
@@ -59,36 +56,14 @@ pub(crate) fn transformed_key(config: &EmbeddingConfig, transformed: &str, role:
 
 /// Refuses an embedding profile no vector could match.
 pub(crate) fn check_profile(config: &EmbeddingConfig) -> Result<()> {
-    identity(config)
+    config
+        .identity()
         .validate_profile()
         .map_err(|_| EmbeddingProfileInvalid)?;
     if config.dimensions == 0 || u64::from(config.dimensions) > fyrr_core::config::DIMENSIONS_MAX {
         return Err(EmbeddingProfileInvalid);
     }
     Ok(())
-}
-
-pub fn identity(config: &EmbeddingConfig) -> EmbeddingIdentity {
-    let settings = EmbeddingSettings {
-        api_style: EmbeddingApiStyle::OpenaiCompatible,
-        roles: EmbeddingRoles {
-            document: EmbeddingRole {
-                prefix: config.roles.document.prefix.clone(),
-                input_type: config.roles.document.input_type.clone(),
-            },
-            query: EmbeddingRole {
-                prefix: config.roles.query.prefix.clone(),
-                input_type: config.roles.query.input_type.clone(),
-            },
-        },
-        send_dimensions: config.send_dimensions,
-    };
-    EmbeddingIdentity {
-        model: config.model.clone(),
-        dimensions: config.dimensions,
-        fingerprint: settings.fingerprint(&config.model, config.dimensions),
-        settings: Box::new(settings),
-    }
 }
 
 /// The largest magnitude of a number in a vector. A larger one could overflow in

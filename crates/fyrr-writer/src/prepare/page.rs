@@ -119,7 +119,7 @@ pub(super) async fn stage(
     let batch = rows.columns.batch(&page)?;
     Ok((
         ContentPayload {
-            embedding: identity(&config.embedding),
+            embedding: config.embedding.identity(),
             chunk_profile: chunk_identity(),
             table_schema_version: fyrr_core::envelope::TABLE_SCHEMA_VERSION,
             documents: rows.documents,

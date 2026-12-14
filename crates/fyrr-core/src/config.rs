@@ -27,6 +27,7 @@ pub(crate) use defaults::*;
 pub use effective::*;
 pub use load::*;
 pub use secret::*;
+pub use settings::Namespace;
 pub use urls::*;
 
 pub(crate) use validation::{

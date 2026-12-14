@@ -5,8 +5,10 @@
 use crate::common::{self, Step, collect_constraints, render};
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use fyrr_core::config::{Environment, LoadedConfig, Severity, parse};
+use fyrr_core::config::{Config, Environment, LoadedConfig, Namespace, Severity, parse};
+use fyrr_core::publication::PolicyArtifact;
 
 const EXAMPLE: &str = "config/fyrr.example.toml";
 const SENTINEL: &str = "SENTINEL-5ecr3t-9f1c";
@@ -109,6 +111,61 @@ fn rerank_is_optional_capped_validated_and_bound_into_policy() {
     let issue = parse(&with_secret.replace("{env='RERANK_TEST_KEY'}", &format!("'{SENTINEL}'")))
         .unwrap_err();
     assert!(!issue.to_string().contains(SENTINEL));
+}
+
+/// A namespace has its policy's profile and settings and the process's way to
+/// the providers, as `with_settings` lays them.
+#[test]
+fn a_namespace_is_its_policy_over_the_process() {
+    let policy: PolicyArtifact = serde_json::from_value(common::read_json(
+        "fixtures/contracts/policy-artifact/valid.json",
+    ))
+    .unwrap();
+    let mut settings = policy.settings;
+    let bare = Arc::new(parse(MINIMAL).unwrap().config);
+    let reranking = Arc::new(parse(&format!("{MINIMAL}{RERANK}")).unwrap().config);
+    let new = |process: &Arc<Config>, settings| {
+        Namespace::new(process.clone(), "other", Arc::new(settings))
+    };
+
+    // The policy records no reranker: the file's is not used.
+    let stored = new(&reranking, settings.clone()).unwrap();
+    assert_eq!(stored.embedding().identity(), settings.embedding);
+    assert_eq!(stored.rerank(), None);
+
+    settings.embedding.model = "policy-model".into();
+    settings.embedding.dimensions = 512;
+    settings.embedding.settings.send_dimensions = true;
+    settings.embedding.settings.roles.document.input_type = Some("passage".into());
+    settings.embedding.settings.roles.query.prefix = Some("query: ".into());
+    let mut rerank = reranking.namespace.rerank.clone().unwrap();
+    rerank.settings.model = "policy-rerank".into();
+    settings.rerank = Some(rerank.settings.clone());
+
+    let namespace = new(&reranking, settings.clone()).unwrap();
+    let old = reranking.with_settings(&settings).unwrap();
+    assert_eq!(namespace.name(), "other");
+    assert!(std::ptr::eq(namespace.process(), &*reranking));
+    assert_eq!(namespace.settings(), &settings.namespace);
+    assert_eq!(&old.namespace.settings, &settings.namespace);
+    assert_eq!(namespace.embedding(), &old.embedding);
+    let profile = namespace.embedding().identity();
+    assert_eq!(profile.model, settings.embedding.model);
+    assert_eq!(profile.dimensions, settings.embedding.dimensions);
+    assert_eq!(profile.settings, settings.embedding.settings);
+    assert_eq!(namespace.embedding().endpoint, reranking.embedding.endpoint);
+    assert_eq!(namespace.rerank(), Some(&rerank));
+    assert_eq!(old.namespace.rerank, Some(rerank));
+
+    // A reranker the file cannot reach.
+    assert!(new(&bare, settings.clone()).is_none());
+    assert!(bare.with_settings(&settings).is_none());
+
+    let configured = Namespace::configured(reranking.clone());
+    assert_eq!(configured.name(), "acme");
+    assert_eq!(configured.settings(), &reranking.namespace.settings);
+    assert_eq!(configured.embedding(), &reranking.embedding);
+    assert_eq!(configured.rerank(), reranking.namespace.rerank.as_ref());
 }
 
 /// The smallest valid file; every other section takes its defaults.
