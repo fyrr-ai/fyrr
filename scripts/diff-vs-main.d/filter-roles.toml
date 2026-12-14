@@ -27,6 +27,14 @@ listen = "127.0.0.1:{port2}"
 public_url = "http://127.0.0.1:{port2}/mcp"
 """
 
+[[expect]]
+match = '^stop the reader \| messages\[1\]: "authorization_cache subjects=1 estimated_private_bytes=890 accounted_bytes=2534 capacity_subjects=1024 capacity_bytes=134217728" -> "reader_refresh status=ready content_sequence=2"$'
+why = "Every dense query here has a narrow filter. The grant keeps its mask without a second cache insertion for partition maps."
+
+[[expect]]
+match = '^stop the reader \| messages\[2\]: "reader_refresh status=ready content_sequence=2" -> -$'
+why = "The same refresh is now the preceding message."
+
 [[step]]
 name = "publish the keys"
 run = ["writer", "keys"]

@@ -152,7 +152,7 @@ impl PreparedReader {
         let (mut at_10, mut at_75) = (0.0, 0.0);
         let vectors = self.recall_vectors(args, &predicate).await?;
         if !vectors.is_empty() {
-            self.route().await?;
+            self.route_dense(MAX_RECALL_RANK).await?;
         }
         for vector in vectors {
             let (nearest, by_index) = self

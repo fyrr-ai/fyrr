@@ -550,9 +550,14 @@ often than without this rule (37.5 MiB at 8,192 dimensions of `f32`), and a sing
 holds them outside any memory reservation of its own, as it could before when its
 candidates tied.
 
-A small selection therefore stays exact; a larger one takes the index and
-returns approximate candidates, with about the recall of an unfiltered search
-at the same `nprobes`. More bits per dimension (`dense_rq_bits`) make the codes
+When a filter leaves at most 300 readable rows, the initial rescore pool
+alone covers the selection (75 candidates × 4). The reader scans it exactly,
+regardless of the requested result limit. Over HTTP this skips building the
+caller's partition map. A later search that needs the map pays that cost.
+
+For larger selections the reader compares the estimated costs. If it picks
+the index, the candidates are approximate. More bits per dimension
+(`dense_rq_bits`) make the codes
 larger and keep more selections on the exact scan. If the index returns fewer
 candidates than wanted, the request is answered by the exact scan. Rows the
 filter or the permissions exclude are never scored.
@@ -640,8 +645,8 @@ are open the warm claim returns what it holds beyond them, but keeps 4 bytes
 per physical row, up to 2 more for data files below 65,536 rows (at most 8 KiB
 for every 65,536 rows of a larger one), 392 bytes per data file (8 more for
 each 65,536 of its rows after the first) and 128 per vector segment, for the
-partition table that the first dense search of a generation reads, when the
-claim has that room; a generation without it serves the same answers and
+partition table read when a generation first builds a partition map, if the
+claim has that room. A generation without it serves the same answers and
 reads the partitions for each subject instead. The claim itself, and so what
 a reader needs to open a namespace, does not grow, but those bytes stay out
 of the shared memory pool while the generation serves: the other namespaces
