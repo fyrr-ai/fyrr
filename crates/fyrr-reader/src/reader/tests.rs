@@ -706,6 +706,58 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
 }
 
 #[tokio::test]
+async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
+    use arrow_array::{FixedSizeListArray, RecordBatchIterator, types::Float32Type};
+    use lance_linalg::distance::DistanceType;
+    // More files than the concurrent takes. Skip a row in each one.
+    let values = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..51u16).map(|id| Some([Some(f32::from(id)), Some(0.0)])),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter([
+        ("vector", Arc::new(values) as arrow_array::ArrayRef),
+        ("id", Arc::new(UInt32Array::from_iter_values(0..51))),
+    ])
+    .unwrap();
+    let path = crate::test_support::TempDir::lance_pin("sparse-vector");
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        path.to_str().unwrap(),
+        Some(lance::dataset::WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let key: arrow_array::ArrayRef = Arc::new(Float32Array::from(vec![1.0, 0.0]));
+    let expected: Vec<_> = (0..51u16)
+        .filter(|id| id % 3 != 1)
+        .map(|id| {
+            let address = (u64::from(id / 3) << 32) | u64::from(id % 3);
+            (address, (f32::from(id) - 1.0).powi(2))
+        })
+        .collect();
+    let admitted: Vec<_> = expected.iter().map(|r| r.0).collect();
+    let mut scored =
+        dense::score_fragments(&dataset, &admitted, &key, DistanceType::L2, Instant::now())
+            .await
+            .unwrap()
+            .unwrap()
+            .rows;
+    scored.sort_unstable_by_key(|r| r.0);
+    assert_eq!(scored, expected);
+
+    dataset.delete("id = 1").await.unwrap();
+    assert!(
+        dense::score_fragments(&dataset, &admitted, &key, DistanceType::L2, Instant::now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn recall_at_10_accepts_authorized_boundary_ties_in_opposite_lane_order() {
     use arrow_array::{BooleanArray, FixedSizeListArray, RecordBatchIterator};
     use arrow_schema::{DataType, Field, Schema};

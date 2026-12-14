@@ -238,6 +238,101 @@ enum DenseRefinement {
     Rows(Vec<(u64, f32)>),
 }
 
+const BATCH: usize = 128;
+const FRAGMENT_READS: usize = 16;
+
+#[derive(Default)]
+pub(super) struct SparseScores {
+    pub(super) rows: Vec<(u64, f32)>,
+    read_us: u64,
+    score_us: u64,
+}
+
+/// Score small groups where they arrive instead of waiting for a scan to
+/// assemble a batch across many files. Each take uses this request's store.
+/// Lance takes logical offsets, which equal physical offsets only without
+/// deletions. The sorted candidates already passed the request's row mask.
+pub(super) async fn score_fragments(
+    dataset: &Dataset,
+    admitted: &[u64],
+    key: &arrow_array::ArrayRef,
+    metric: lance_linalg::distance::DistanceType,
+    start: Instant,
+) -> Result<Option<SparseScores>> {
+    use lance_core::utils::address::RowAddress;
+    let manifest = dataset.manifest();
+    if manifest.uses_stable_row_ids()
+        || manifest.fragments.iter().any(|f| f.deletion_file.is_some())
+    {
+        return Ok(None);
+    }
+    let fragment = |id: u64| RowAddress::from(id).fragment_id();
+    let groups: Vec<_> = admitted
+        .chunk_by(|a, b| fragment(*a) == fragment(*b))
+        .collect();
+    if groups.len() < FRAGMENT_READS || groups.iter().any(|g| g.len() > BATCH) {
+        return Ok(None);
+    }
+    let projection = Arc::new(
+        dataset
+            .schema()
+            .project_preserve_system_columns(&["vector", "_rowaddr"])
+            .map_err(|_| PublicationInvalid)?,
+    );
+    let mut groups = groups.into_iter();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut scores = SparseScores::default();
+    loop {
+        while tasks.len() < FRAGMENT_READS {
+            let Some(group) = groups.next() else { break };
+            let file = dataset
+                .get_fragment(fragment(group[0]) as usize)
+                .ok_or(PublicationInvalid)?;
+            let requested = group.to_vec();
+            let projection = projection.clone();
+            let key = key.clone();
+            tasks.spawn(async move {
+                let offsets: Vec<_> = requested
+                    .iter()
+                    .map(|&id| RowAddress::from(id).row_offset())
+                    .collect();
+                let batch = file
+                    .take(&offsets, &projection)
+                    .await
+                    .map_err(|_| StorageUnavailable)?;
+                let read = micros(start.elapsed());
+                let ids = column::<UInt64Array>(&batch, "_rowaddr", SearchResultInvalid)?;
+                let vectors = column::<arrow_array::FixedSizeListArray>(
+                    &batch,
+                    "vector",
+                    SearchResultInvalid,
+                )?;
+                if ids.null_count() != 0
+                    || ids.values().as_ref() != requested
+                    || vectors.null_count() != 0
+                {
+                    return Err(SearchResultInvalid);
+                }
+                let scoring = Instant::now();
+                let distances = metric
+                    .batch(key.as_ref(), vectors)
+                    .map_err(|_| StorageUnavailable)?;
+                Ok((requested, distances, read, micros(scoring.elapsed())))
+            });
+        }
+        let Some(next) = tasks.join_next().await else {
+            break;
+        };
+        let (rows, distances, read, score) = next.map_err(|_| StorageUnavailable)??;
+        scores.read_us = scores.read_us.max(read);
+        scores.score_us += score;
+        scores
+            .rows
+            .extend(rows.into_iter().zip(distances.values().iter().copied()));
+    }
+    Ok(Some(scores))
+}
+
 impl PreparedReader {
     /// The dimensions of the vectors of a vector attribute: `None` is the
     /// built-in `vector`. A name the namespace does not declare is refused.
@@ -596,7 +691,6 @@ impl PreparedReader {
         shortlist: usize,
         telemetry: &mut Telemetry,
     ) -> Result<DenseRefinement> {
-        const BATCH: usize = 128;
         let tie_bound = k * RESCORE_MAXIMUM;
 
         let sparse_start = Instant::now();
@@ -618,6 +712,66 @@ impl PreparedReader {
         } else {
             (admitted.len().min(manifest.fragments.len()) / BATCH).clamp(1, threads.min(4))
         };
+        let key = embedding::query_array(vector, self.config.namespace.settings.dense_element);
+        let metric = embedding::distance_type(self.config.namespace.settings.dense_metric);
+        let fragments = if width > 1
+            && threads >= FRAGMENT_READS
+            && self.generation_state == GenerationState::WarmReady
+        {
+            score_fragments(&self.dataset, &admitted, &key, metric, sparse_start).await?
+        } else {
+            None
+        };
+        let SparseScores {
+            rows: mut ranked,
+            read_us,
+            score_us,
+        } = match fragments {
+            Some(scores) => scores,
+            None => {
+                self.scan_candidates(admitted, width, threads, key, metric, sparse_start)
+                    .await?
+            }
+        };
+        // Read time through the last batch and time spent scoring overlap.
+        *telemetry
+            .stage_us
+            .entry("dense_sparse_read".into())
+            .or_default() += read_us;
+        *telemetry
+            .stage_us
+            .entry("float16_rescore".into())
+            .or_default() += score_us;
+        let fetched = ranked.len();
+        telemetry.dense_candidates_fetched += fetched as u64;
+        if fetched > wanted {
+            let (_, cutoff, _) =
+                ranked.select_nth_unstable_by(wanted - 1, |a, b| a.1.total_cmp(&b.1));
+            let cutoff = cutoff.1;
+            ranked.retain(|(_, distance)| distance.total_cmp(&cutoff).is_le());
+            // If no row fell below the cutoff, the next candidate could tie.
+            if ranked.len() == fetched
+                && fetched >= shortlist
+                && (fetched as u64) < self.selected_rows().max_len().unwrap_or(0)
+            {
+                if shortlist < tie_bound {
+                    return Ok(DenseRefinement::Expand((shortlist * 2).min(tie_bound)));
+                }
+                telemetry.dense_tie_bound_hits += 1;
+            }
+        }
+        Ok(DenseRefinement::Rows(ranked))
+    }
+
+    async fn scan_candidates(
+        &self,
+        admitted: Vec<u64>,
+        width: usize,
+        threads: usize,
+        key: arrow_array::ArrayRef,
+        metric: lance_linalg::distance::DistanceType,
+        sparse_start: Instant,
+    ) -> Result<SparseScores> {
         let mut masks = vec![RowAddrTreeMap::new(); width];
         for id in admitted {
             let fragment = lance_core::utils::address::RowAddress::from(id).fragment_id();
@@ -635,10 +789,7 @@ impl PreparedReader {
                 .map_err(|_| StorageUnavailable)
         }))
         .await?;
-        // Keep one scoring window and one global cutoff, including ties,
-        // regardless of the order in which the streams return rows.
-        let key = embedding::query_array(vector, self.config.namespace.settings.dense_element);
-        let metric = embedding::distance_type(self.config.namespace.settings.dense_metric);
+        // All scans share one scoring window.
         let mut read_us = 0;
         let mut batches = futures::stream::select_all(streams)
             .map_ok(|batch| {
@@ -670,34 +821,11 @@ impl PreparedReader {
             );
         }
         drop(batches);
-        // Read time through the last batch and time spent scoring overlap.
-        *telemetry
-            .stage_us
-            .entry("dense_sparse_read".into())
-            .or_default() += read_us;
-        *telemetry
-            .stage_us
-            .entry("float16_rescore".into())
-            .or_default() += score_us;
-        let fetched = ranked.len();
-        telemetry.dense_candidates_fetched += fetched as u64;
-        if fetched > wanted {
-            let (_, cutoff, _) =
-                ranked.select_nth_unstable_by(wanted - 1, |a, b| a.1.total_cmp(&b.1));
-            let cutoff = cutoff.1;
-            ranked.retain(|(_, distance)| distance.total_cmp(&cutoff).is_le());
-            // If no row fell below the cutoff, the next candidate could tie.
-            if ranked.len() == fetched
-                && fetched >= shortlist
-                && (fetched as u64) < self.selected_rows().max_len().unwrap_or(0)
-            {
-                if shortlist < tie_bound {
-                    return Ok(DenseRefinement::Expand((shortlist * 2).min(tie_bound)));
-                }
-                telemetry.dense_tie_bound_hits += 1;
-            }
-        }
-        Ok(DenseRefinement::Rows(ranked))
+        Ok(SparseScores {
+            rows: ranked,
+            read_us,
+            score_us,
+        })
     }
 
     /// Keep the full recall window, including cutoff ties, even when only
