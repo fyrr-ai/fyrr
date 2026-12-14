@@ -71,7 +71,6 @@ async fn submit(
             subject: None,
             _permit: permit,
             response_claims: Arc::default(),
-            recall_query_index: 0,
             strong: false,
             queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             timing: RequestTiming {
@@ -529,7 +528,6 @@ fn job_of(
         subject: Some(subject.clone()),
         _permit: permit,
         response_claims: Arc::default(),
-        recall_query_index: 0,
         strong: false,
         queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         timing: RequestTiming {

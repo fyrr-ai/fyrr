@@ -112,10 +112,6 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     })
 }
 
-type ExecutionResult = (
-    PreparedReader,
-    Option<(crate::search::DenseCompletion, Option<i64>)>,
-);
 type PreparationCompletion = <VersionPreparation as std::future::Future>::Output;
 
 /// The shortest time between two accounting lines of the preparation budget.
@@ -489,19 +485,10 @@ impl Scheduler {
             let Ok(permit) = self.native_slots.clone().try_acquire_owned() else {
                 break;
             };
-            let Some(mut job) = self.pending.remove(next) else {
+            let Some(job) = self.pending.remove(next) else {
                 unreachable!("dispatch requires a pending job");
             };
-            #[allow(clippy::cast_possible_truncation)]
-            // Keep the sampling counter's wrapping policy.
-            let query_index = match &job.request {
-                ToolCall::Search(args) => {
-                    self.selected_samples as usize
-                        % args.search.queries.as_ref().map_or(1, Vec::len)
-                }
-                _ => 0,
-            };
-            job.recall_query_index = query_index;
+            let selected_samples = self.selected_samples;
             let mut reader = template.request();
             reader.current.copy_claim = Some(Arc::new(copy));
             #[cfg(test)]
@@ -530,33 +517,16 @@ impl Scheduler {
                     reader
                         .mirror
                         .start_request(admitted.is_some_and(|subject| subject.read_storage));
-                    // The report reads no rows: it needs no principal.
-                    if let Some(subject) = &job.subject
-                        && !matches!(job.request, ToolCall::Report)
-                    {
-                        let granted = grant(&reader.head);
-                        let rows = match &job.request {
-                            ToolCall::Aggregate(_) | ToolCall::ListFilters(_) => false,
-                            ToolCall::Search(args) => !args.is_listing(),
-                            _ => true,
-                        };
-                        let bound = bounded(&job.timing, reader.bind_subject(subject, rows)).await;
-                        if let Err(code) = bound {
-                            // A binding its deadline stopped is answered
-                            // before its cleanup (#399 N126).
-                            let Err(code) = settle::<()>(&mut reader, granted, Err(code)).await
-                            else {
-                                unreachable!("a refused binding cannot settle successfully");
-                            };
-                            let _ = job.reply.send(Err(code));
-                            if code == DeadlineExceeded {
-                                clean_up(&mut reader).await;
-                            }
-                            reader.current.execution_slot.take();
-                            return (reader, None);
+                    if let Err(code) = job.bind(&mut reader).await {
+                        // Answer a timed-out binding before cleanup (#399 N126).
+                        let _ = job.reply.send(Err(code));
+                        if code == DeadlineExceeded {
+                            clean_up(&mut reader).await;
                         }
+                        reader.current.execution_slot.take();
+                        return (reader, None);
                     }
-                    let finished = execute(reader, job).await;
+                    let finished = execute(reader, job, selected_samples).await;
                     #[cfg(test)]
                     hooks.request_return.wait_once().await;
                     finished
@@ -1098,7 +1068,6 @@ mod accounting_tests {
                 subject: None,
                 _permit: permit,
                 response_claims: Arc::default(),
-                recall_query_index: 0,
                 strong: true,
                 queued: Arc::new(std::sync::atomic::AtomicBool::new(queued)),
             }
