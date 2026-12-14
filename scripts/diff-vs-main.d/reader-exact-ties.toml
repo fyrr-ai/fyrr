@@ -74,6 +74,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "filtered exact tie"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, filter = { field = "root_id", op = "eq", value = "a" }, exact = true, group_documents = false, limit = 75, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
 name = "stop the reader"
 stop = "reader"
 snapshot = false
@@ -81,3 +86,7 @@ snapshot = false
 [[expect]]
 match = '^exact tie \| answer\.metadata\.telemetry\.dense_candidates_fetched: 388 -> 236$'
 why = "Skip the intermediate 152-row scan when all 76 distances tie."
+
+[[expect]]
+match = '^filtered exact tie \| answer\.metadata\.telemetry\.dense_candidates_fetched: 236 -> 160$'
+why = "Take all 160 filtered rows once instead of fetching 76 and then 160 to resolve the tie."
