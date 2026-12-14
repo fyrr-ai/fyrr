@@ -2146,7 +2146,20 @@ fn admissions_of_a_fragmented_namespace_stay_within_the_row_state_allowance() {
 /// codes of more than one bit score on one task (#1055).
 #[test]
 fn a_dense_search_scores_on_its_share_of_the_tasks_and_multi_bit_codes_on_one() {
-    use super::dense::scoring_tasks;
+    use super::dense::{scoring_tasks, segment_width};
+    let copies = Arc::new(tokio::sync::Semaphore::new(4));
+    let claim = copies.clone().try_acquire_owned().unwrap();
+    let width = |threads, segments, warm| segment_width(threads, segments, warm, Some(&claim), 4);
+    assert_eq!(width(16, 8, true), 8);
+    assert_eq!(width(15, 8, true), 4);
+    assert_eq!(width(16, 8, false), 4);
+    assert_eq!(width(16, 9, true), 4);
+    assert_eq!(width(3, 5, true), 3);
+    let sibling = copies.clone().try_acquire_owned().unwrap();
+    assert_eq!(width(16, 8, true), 4);
+    drop(sibling);
+    assert_eq!(width(10, 5, true), 5);
+
     let segment = |rows, partitions| PartitionMap {
         segment: String::new(),
         admitted: vec![1; partitions],

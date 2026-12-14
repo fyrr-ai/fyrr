@@ -130,6 +130,27 @@ pub(super) fn exact_scan_bound(selected: u64) -> Result<()> {
     Ok(())
 }
 
+/// A lone warm search can start a second wave of up to four segments
+/// immediately when that uses at most half the compute pool. The copy
+/// count is a scheduling hint. Never wait for or reserve another permit.
+pub(super) fn segment_width(
+    threads: usize,
+    segments: usize,
+    warm_unfiltered: bool,
+    copy: Option<&tokio::sync::OwnedSemaphorePermit>,
+    workers: usize,
+) -> usize {
+    if warm_unfiltered
+        && (5..=8).contains(&segments)
+        && segments <= threads / 2
+        && copy.is_some_and(|p| p.semaphore().available_permits() + 1 == workers)
+    {
+        segments
+    } else {
+        threads.clamp(1, 4)
+    }
+}
+
 /// Split the scoring budget across concurrent segments (#1055). Lance splits
 /// probes only when they hold enough bytes. For one-bit codes the nearest k
 /// are unchanged apart from ties at the cutoff. Multi-bit pruning uses each
@@ -865,14 +886,22 @@ impl PreparedReader {
                 .iter()
                 .zip(roots.iter())
                 .all(|(map, root)| map.admitted_rows() == root.num_rows());
+        let filter = vector_filter(
+            self.dataset.manifest(),
+            self.selected_rows(),
+            all_codes_admitted,
+        );
+        let width = segment_width(
+            lance_core::utils::tokio::get_num_compute_intensive_cpus(),
+            maps.len(),
+            filter.is_none() && self.generation_state == GenerationState::WarmReady,
+            self.current.copy_claim.as_deref(),
+            PreparationReservation::worker_count(&self.config),
+        );
         let prefilter = Arc::new(DatasetPreFilter::new(
             self.dataset.clone(),
             indexes.as_ref(),
-            vector_filter(
-                self.dataset.manifest(),
-                self.selected_rows(),
-                all_codes_admitted,
-            ),
+            filter,
         ));
         let key = embedding::query_array(vector, self.config.namespace.settings.dense_element);
         // Cosine partitions are those of the normalized query; the other
@@ -884,10 +913,6 @@ impl PreparedReader {
         } else {
             key
         };
-        // Each root owns its search scratch. Bound simultaneous root searches.
-        // shortcut: a fixed width of 4 measured at 15 segments on 14 cores (#319);
-        // derive it from the warm reservation when segment counts or load change.
-        let width = lance_core::utils::tokio::get_num_compute_intensive_cpus().clamp(1, 4);
         let tasks = scoring_tasks(
             width,
             maps,

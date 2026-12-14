@@ -1,9 +1,9 @@
-# A second write appends a vector segment. Both segments rank the same
-# centroids but admit different rows. Compare scored HTTP hits and reads.
+# Five writes create separate vector segments. The first caller sees only
+# some rows. The second can search all five segments at once on a warm reader.
 [fixture]
 sources = false
 reader_live = false
-env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_OPERATOR = "diff-operator-token" }
+env = { LANCE_CPU_THREADS = "10", FYRR_TEST_READ_ALL = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000052", FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_OPERATOR = "diff-operator-token" }
 append = """
 [namespace.write_api]
 open = false
@@ -15,6 +15,10 @@ roles = ["write"]
 name = "reader"
 key = { env = "FYRR_TEST_READ_KEY" }
 readers = ["grp:allow"]
+[[identity.api_keys]]
+name = "all"
+key = { env = "FYRR_TEST_READ_ALL" }
+readers = ["grp:allow", "grp:deny"]
 [writer]
 threads = 2
 [writer.serve]
@@ -60,6 +64,27 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want =
 snapshot = false
 
 [[step]]
+name = "write segment 3"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "r8", text = "row 8", vector = { "$vector" = 8 }, readers = ["grp:deny"] },
+] } }
+snapshot = false
+
+[[step]]
+name = "write segment 4"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "r9", text = "row 9", vector = { "$vector" = 9 }, readers = ["grp:deny"] },
+] } }
+snapshot = false
+
+[[step]]
+name = "write segment 5"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "r10", text = "row 10", vector = { "$vector" = 10 }, readers = ["grp:deny"] },
+] } }
+snapshot = false
+
+[[step]]
 name = "stop the writer"
 stop = "writer"
 
@@ -81,6 +106,12 @@ snapshot = false
 [[step]]
 name = "nearest row in the first segment"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 0 }, limit = 3, fields = { scores = true }, output = "metadata" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "all rows eligible across five segments"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_ALL" }, body = { vector = { "$vector" = 10 }, limit = 10, fields = { scores = true }, output = "metadata" } }
 requests = "local"
 snapshot = false
 
