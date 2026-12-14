@@ -1,4 +1,5 @@
 use super::*;
+use fyrr_core::envelope::EmbeddingRoles;
 
 #[test]
 fn vectors_must_be_finite_nonzero_and_profile_sized() {
@@ -119,7 +120,7 @@ fn profile_identity_always_records_settings_and_binds_roles() {
     .unwrap()
     .config
     .embedding;
-    let baseline = identity(&config);
+    let baseline = config.identity();
     baseline.validate_profile().unwrap();
     assert_eq!(baseline.settings.roles, EmbeddingRoles::default());
     // The fingerprint of a build that had a prefix for both roles, without one.
@@ -146,11 +147,11 @@ fn profile_identity_always_records_settings_and_binds_roles() {
     for dimension in [512, 1024] {
         config.dimensions = dimension;
         config.roles.query.input_type = Some("query".into());
-        let profile = identity(&config);
+        let profile = config.identity();
         assert_ne!(profile.fingerprint, baseline.fingerprint);
         profile.validate_profile().unwrap();
         config.roles.document.prefix = Some("document: ".into());
-        assert_ne!(identity(&config).fingerprint, profile.fingerprint);
+        assert_ne!(config.identity().fingerprint, profile.fingerprint);
         config.roles.document.prefix = None;
     }
 }

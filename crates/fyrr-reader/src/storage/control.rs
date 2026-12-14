@@ -6,6 +6,8 @@ use super::StorageError;
 use super::head_cache::artifact;
 use super::stores::{namespace_store, unopened_store};
 use fyrr_core::config::Config;
+#[cfg(feature = "writer-support")]
+use fyrr_core::config::Namespace;
 use fyrr_core::{Contract, parse_contract};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 #[cfg(feature = "writer-support")]
@@ -189,24 +191,29 @@ pub fn parse_stored<T: Contract>(bytes: &[u8], other: StorageError) -> Result<T,
     })
 }
 
-/// `config` with the settings its namespace was created with in place of the
-/// defaults the file supplies, or the file itself while the namespace does not
-/// exist. `None` when the namespace has a reranker the file cannot reach.
+/// Resolve the stored policy or use the file defaults before creation.
+/// A published reranker without a configured endpoint cannot be served.
 #[cfg(feature = "writer-support")]
-pub async fn with_namespace_settings(config: &Config) -> Result<Option<Config>, StorageError> {
-    let (store, root) = namespace_store(config)?;
+pub async fn with_namespace_settings(
+    config: Arc<Config>,
+) -> Result<Option<Namespace>, StorageError> {
+    let (store, root) = namespace_store(&config)?;
     let Some(head) = head_in(store.as_ref(), &root).await? else {
-        return Ok(Some(config.clone()));
+        return Ok(Some(Namespace::configured(config)));
     };
     let policy: Arc<fyrr_core::publication::PolicyArtifact> = artifact(
-        config,
+        &config,
         store.as_ref(),
         &root,
         &head.incarnation,
         &head.policy,
     )
     .await?;
-    Ok(config.with_settings(&policy.settings))
+    Ok(Namespace::new(
+        config.clone(),
+        &config.namespace.name,
+        Arc::new(Arc::unwrap_or_clone(policy).settings),
+    ))
 }
 
 /// A reader configured with a directory provider serves only an identity that

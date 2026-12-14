@@ -55,7 +55,7 @@ use fyrr_core::connector::{ChangeOp, ConnectorBatch, CursorState, DocumentChange
 use fyrr_core::envelope::*;
 #[cfg(test)]
 use fyrr_core::write_contract;
-use fyrr_reader::embedding::{digest, identity};
+use fyrr_reader::embedding::digest;
 use fyrr_reader::storage::{dataset_uri, namespace_store};
 use lance::dataset::WriteParams;
 use lance::dataset::fragment::write::FragmentCreateBuilder;

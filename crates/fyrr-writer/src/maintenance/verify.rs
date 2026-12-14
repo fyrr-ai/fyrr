@@ -307,7 +307,7 @@ mod tests {
         )
         .unwrap()
         .config;
-        let rerank_settings = crate::commit::namespace_settings(&rerank_config);
+        let rerank_settings = rerank_config.namespace_settings();
         let cli_without_rerank = fyrr_core::config::parse(
             "[namespace]\nname='rerank-verify'\n\
              [storage]\nuri='file:///tmp/x'\n\

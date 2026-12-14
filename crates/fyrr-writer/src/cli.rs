@@ -511,28 +511,26 @@ fn run_with_loaded(
     let runtime = Arc::new(runtime);
     // Every request of this process runs on that one runtime.
     fyrr_reader::storage::hold_stores(runtime.handle().id());
-    if existing && let Err(error) = take_namespace_settings(&mut loaded, &runtime) {
-        report_error(&error);
-        return ExitCode::from(exit::FAILURE);
+    if existing {
+        let namespace = runtime.block_on(fyrr_reader::storage::with_namespace_settings(Arc::new(
+            loaded.config,
+        )));
+        loaded.config = match namespace
+            .map_err(WriterError::from)
+            .and_then(|resolved| resolved.ok_or(WriterError::ConfigurationInvalid))
+        {
+            Ok(namespace) => namespace.into(),
+            Err(error) => {
+                report_error(&error);
+                return ExitCode::from(exit::FAILURE);
+            }
+        };
     }
     let code = body(&loaded, &runtime);
     // Its answer is out and its lease given back: the sidecars it
     // queued get a bounded wait, and what remains is left to a scan.
     runtime.block_on(crate::sidecars::drain(crate::sidecars::DRAIN));
     code
-}
-
-fn take_namespace_settings(
-    loaded: &mut LoadedConfig,
-    runtime: &tokio::runtime::Runtime,
-) -> Result<()> {
-    loaded.config = runtime
-        .block_on(fyrr_reader::storage::with_namespace_settings(
-            &loaded.config,
-        ))?
-        // The namespace has a reranker and the file has no `[namespace.rerank]`.
-        .ok_or(WriterError::ConfigurationInvalid)?;
-    Ok(())
 }
 
 #[allow(clippy::print_stdout, clippy::print_stderr)]

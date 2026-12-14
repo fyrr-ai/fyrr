@@ -114,7 +114,7 @@ pub(super) async fn resolve_namespace(
     requested: Option<&Value>,
 ) -> Result<(Option<(ServingHead, PolicyArtifact)>, NamespaceSettings), ApiError> {
     let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
-        let settings = laid_over(&crate::commit::namespace_settings(config), requested)?;
+        let settings = laid_over(&config.namespace_settings(), requested)?;
         check_settings(&settings, takes_row_key(&settings))?;
         return Ok((None, settings));
     };
@@ -326,7 +326,7 @@ mod tests {
     /// Creates a namespace of the write API on local storage with what
     /// `requested` adds to the settings of the configuration.
     async fn created(config: &Config, requested: Value) -> NamespaceSettings {
-        let mut base = crate::commit::namespace_settings(config);
+        let mut base = config.namespace_settings();
         // The connector columns of a configuration without a write API.
         base.namespace.attributes.clear();
         base.namespace.attribute_indexes.clear();

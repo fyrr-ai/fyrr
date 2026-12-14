@@ -604,7 +604,7 @@ async fn create_new_removes_headless_sidecar_debris_and_checks_again() {
             });
         let mut config = config;
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
-        let settings = crate::commit::namespace_settings(&config);
+        let settings = config.namespace_settings();
         let result =
             crate::commit::namespace_tests::create_in(&config, &creating, &ns, settings).await;
         assert_eq!(result.is_ok(), created, "{debris} {fenced}: {result:?}");

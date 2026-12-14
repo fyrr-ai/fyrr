@@ -37,20 +37,6 @@ pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<Id
     })
 }
 
-/// The settings `config` asks for: what a new namespace is created with, and
-/// what an existing one must already have for a request to repeat its creation.
-pub(crate) fn namespace_settings(config: &Config) -> NamespaceSettings {
-    NamespaceSettings {
-        embedding: identity(&config.embedding),
-        rerank: config
-            .namespace
-            .rerank
-            .as_ref()
-            .map(|rerank| rerank.settings.clone()),
-        namespace: config.namespace.settings.clone(),
-    }
-}
-
 /// Whether `settings` give `id`, the key of a row of the write API, to an attribute or
 /// to the text, which no row could carry. A namespace is not created with them; one
 /// that was is served and written as before.
@@ -80,7 +66,7 @@ async fn repeat_create(
 }
 
 pub(crate) async fn create(config: &Config) -> Result<()> {
-    create_with(config, namespace_settings(config)).await
+    create_with(config, config.namespace_settings()).await
 }
 
 /// `create` with the settings the caller chose, which a configuration file
@@ -1479,7 +1465,7 @@ pub(crate) mod tests {
                             schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
                             namespace: config.namespace.name.clone(),
                             generation: 1,
-                            settings: namespace_settings(&config),
+                            settings: config.namespace_settings(),
                         };
                         let head = new_head(&config, inner.as_ref(), &ns, &identity, &policy)
                             .await
@@ -1633,7 +1619,7 @@ pub(crate) mod tests {
             }
         });
         assert_eq!(
-            create_in(&config, &stuck, &ns, namespace_settings(&config))
+            create_in(&config, &stuck, &ns, config.namespace_settings())
                 .await
                 .unwrap_err(),
             WriterError::NamespaceDeleting
@@ -1691,7 +1677,7 @@ pub(crate) mod tests {
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let ns = Path::from(format!("namespaces/{}", config.namespace.name));
-        let settings = namespace_settings(&config);
+        let settings = config.namespace_settings();
         create_in(&config, mem.as_ref(), &ns, settings.clone())
             .await
             .unwrap();
@@ -1749,7 +1735,7 @@ pub(crate) mod tests {
             "model = 'other-model'\ndimensions = 256\nsend_dimensions = true\n\
              [embedding.roles.document]\nprefix = 'p: '\ninput_type = 'doc'",
         );
-        let settings = namespace_settings(&created);
+        let settings = created.namespace_settings();
         let process = parse(
             "[namespace.rerank]\nendpoint = 'http://127.0.0.1:9/process'\nmodel = 'x'\n\
              candidates = 1\nweight = 0.1\ndeadline = '2s'\n\
@@ -1757,7 +1743,7 @@ pub(crate) mod tests {
             "",
         );
         let effective = process.with_settings(&settings).unwrap();
-        assert_eq!(namespace_settings(&effective), settings);
+        assert_eq!(effective.namespace_settings(), settings);
         assert_eq!(effective.namespace.settings, created.namespace.settings);
         let rerank = effective.namespace.rerank.as_ref().unwrap();
         assert_eq!(rerank.endpoint, "http://127.0.0.1:9/process");

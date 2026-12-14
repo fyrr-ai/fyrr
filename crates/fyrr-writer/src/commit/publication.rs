@@ -206,7 +206,7 @@ pub(crate) async fn write_manifest(
         },
     )
     .ok_or(WriterError::IndexBuildFailed)?;
-    let mut settings = namespace_settings(config);
+    let mut settings = config.namespace_settings();
     settings.namespace.attribute_indexes = attribute_indexes;
     let reader_coverage = fyrr_reader::storage::coverage(&actual, "readers_idx");
     if dataset

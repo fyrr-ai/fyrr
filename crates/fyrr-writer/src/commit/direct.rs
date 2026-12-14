@@ -780,7 +780,7 @@ pub(crate) mod tests {
             lease_generation: 0,
             previous: None,
             payload: EnvelopePayload::Content(ContentPayload {
-                embedding: identity(&config.embedding),
+                embedding: config.embedding.identity(),
                 chunk_profile: chunk_identity(),
                 table_schema_version: TABLE_SCHEMA_VERSION,
                 documents: vec![EnvelopeDocument {
@@ -861,7 +861,7 @@ pub(crate) mod tests {
             schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
             namespace: "direct".into(),
             generation: 1,
-            settings: namespace_settings(config),
+            settings: config.namespace_settings(),
         };
         let mut head = crate::lease::tests::put_head(config).await;
         head.content = None;
@@ -983,7 +983,7 @@ pub(crate) mod tests {
             schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
             namespace: "sources".into(),
             generation: 1,
-            settings: namespace_settings(config),
+            settings: config.namespace_settings(),
         };
         let mut head = crate::lease::tests::put_head(config).await;
         head.policy = crate::prepare::put_generation(store.as_ref(), &ns, "policy", 1, &policy)

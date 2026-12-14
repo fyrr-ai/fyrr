@@ -72,7 +72,7 @@ pub(crate) async fn commit_as(
     // The namespace's settings change only by a schema request: a configuration
     // that does not carry the ones the policy holds now judges no batch, rather
     // than rejecting it for good.
-    if current_policy.settings != namespace_settings(config) {
+    if current_policy.settings != config.namespace_settings() {
         return Err(WriterError::NamespaceSettingsFixed);
     }
     let (mut envelopes, judged) = accept::judge(
