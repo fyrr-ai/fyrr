@@ -239,6 +239,8 @@ pub(crate) fn column<'a, T: Array + 'static>(
 #[derive(Debug)]
 pub(crate) struct VectorRoots {
     pub(crate) segments: Vec<Arc<dyn VectorIndex>>,
+    /// The native session has the full cache budget for this publication.
+    pub(crate) cache_fits: bool,
     /// Only model equality survives a query. Compare on first use, off the
     /// publication path, and never carry a ranking or a mask across queries.
     pub(crate) same_routing: std::sync::OnceLock<bool>,

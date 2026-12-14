@@ -1018,7 +1018,7 @@ class Run:
         (self.root / "input.json").write_text('{"epoch":0}')
         worker = f"""[namespace]
 name = "{self.namespace}"
-[storage]
+{fixture.get("namespace_settings", "")}[storage]
 {storage}[embedding]
 endpoint = "{self.embeddings.endpoint}"
 reader_live = {str(fixture.get("reader_live", True)).lower()}
@@ -1031,7 +1031,7 @@ stdio_readers = ["grp:allow"]
 hashing_key = {{ env = "FYRR_TEST_SECRET" }}
 encryption_key = {{ env = "FYRR_TEST_ENCRYPTION_KEY" }}
 [reader]
-nprobes = 1
+nprobes = {fixture.get("nprobes", 1)}
 mirror_path = "{self.root / "mirror"}"
 mirror_max_bytes = {fixture.get("mirror_max_bytes", 16777216)}
 {fixture.get("reader", "")}[[sources]]
@@ -2148,8 +2148,10 @@ SCENARIO = {
     "fixture": {
         **dict.fromkeys(
             [
-                *("documents", "namespace", "publish", "sources", "incremental"),
+                *("documents", "namespace", "namespace_settings", "publish", "sources"),
+                "incremental",
                 "incremental_type",
+                "nprobes",
                 *("reader", "reader_live", "mirror_max_bytes", "append", "env", "copy", "sibling"),
             ]
         ),

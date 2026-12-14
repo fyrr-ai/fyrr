@@ -2384,6 +2384,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         let cell = tokio::sync::OnceCell::new();
         cell.set(Some(VectorRoots {
             segments: Vec::new(),
+            cache_fits: false,
             same_routing: Default::default(),
             mirror: reader.mirror.worker(),
             table: tokio::sync::OnceCell::new(),

@@ -24,13 +24,9 @@ const MERGED_COLD_DENSE_HTTP_BUDGET: usize = 2;
 /// The same at the start of an HTTP reader without a mirror, which its warming
 /// finds out (4), and after a fetch, which opens the roots of the index.
 const NO_MIRROR_START_BUDGET: usize = 20;
-/// The same requests where the mirror is too small to keep the index files
-/// whole: as many as main makes (1,577 to 1,641 over four runs, 1,553 to
-/// 1,665 with the whole copy refused for want of room), which reads them past
-/// the mirror. The count varies with the order of concurrent reads, so the
-/// bound has a tenth over the greatest of main's; a whole copy or a head asked
-/// for before the refusal would add to it, and the heads are asserted none.
-const NO_ROOM_INDEX_REQUESTS: usize = 1800;
+/// Without room for a whole copy, Lance reads contiguous windows into its
+/// native cache. On local storage this took 79 requests, down from 404.
+const NO_ROOM_INDEX_REQUESTS: usize = 128;
 
 /// A row near one of eight directions, a little apart from its neighbors.
 fn merged_vector(row: usize) -> Vec<f32> {
@@ -184,8 +180,7 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
         "the first dense query made {requests:?} storage requests to the vector index, budget {MERGED_COLD_DENSE_BUDGET}"
     );
 
-    // A mirror too small for the index files is no worse off for the whole copy:
-    // it makes no request for it and no head, and the files are read as before.
+    // A mirror too small for the index files still benefits from windowed reads.
     let small = root.join("small.toml");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
@@ -208,7 +203,7 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     );
     assert!(
         requests.iter().sum::<usize>() <= NO_ROOM_INDEX_REQUESTS,
-        "{requests:?} requests to the vector index files, at most {NO_ROOM_INDEX_REQUESTS} as on main"
+        "{requests:?} requests to the vector index files, at most {NO_ROOM_INDEX_REQUESTS}"
     );
 
     // An HTTP reader, whose warming reads the files whole too, by the time of
@@ -258,9 +253,19 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
             assert!(requests <= start_budget, "{phase}: {requests} at the start");
         }
         let dense = json!({"vector": merged_vector(5), "limit": 10, "deadline_ms": 120_000});
-        assert_eq!(ask("search", dense).await["hits"][0]["root_id"], "r5");
+        let before = of_vector();
+        let answer = ask("search", dense).await;
+        assert_eq!(answer["hits"][0]["root_id"], "r5");
         seen.settle();
         let requests = of_vector();
+        if mirror == "0" {
+            let reads = requests - before;
+            let stages = &answer["metadata"]["telemetry"]["stage_s3_requests"];
+            assert!(
+                reads > 0 && stages["admission"].as_u64().unwrap() >= reads as u64,
+                "admission must account for {reads} vector reads: {stages}"
+            );
+        }
         eprintln!("budget cold HTTP dense query, {phase}: {requests} requests to the vector index");
         assert!(
             requests

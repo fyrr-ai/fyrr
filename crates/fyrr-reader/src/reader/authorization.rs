@@ -456,6 +456,11 @@ impl PreparedReader {
                 }
                 Ok::<_, ReaderError>(Some(VectorRoots {
                     segments,
+                    cache_fits: self
+                        .generation
+                        .publication
+                        .native_session
+                        .fits(PreparationReservation::cache_bytes(&self.manifest)),
                     same_routing: Default::default(),
                     mirror: roots_mirror,
                     table: tokio::sync::OnceCell::new(),
@@ -759,6 +764,7 @@ impl PreparedReader {
         let mut budget = Self::partition_table_bytes_of(dataset, indexes)?;
         let (mut tables, mut partitions, mut read) = (Vec::new(), 0u64, 0u64);
         let mut complete = true;
+        let mut prewarmed = false;
         let metrics = DenseSearchMetrics::new();
         let roots_before = roots.mirror.counters();
         for (metadata, index) in indexes
@@ -771,6 +777,14 @@ impl PreparedReader {
             // tests observe real partition I/O after the leader resets.
             #[cfg(test)]
             test_hooks.partition_walk.wait_once().await;
+            // This first walk needs every partition. Beyond one wave of reads,
+            // let Lance fill its cache in contiguous windows instead of reading
+            // each partition separately and fetching it again for the search.
+            // A failed fill still leaves partition_reader to validate every ID.
+            if roots.cache_fits && index.total_partitions() > INDEX_OPEN_CONCURRENCY {
+                prewarmed = true;
+                let _ = index.prewarm().await;
+            }
             let mut table = row_masks::SegmentTable::new(index.total_partitions());
             let covered = |fragment: u32| {
                 metadata
@@ -801,7 +815,7 @@ impl PreparedReader {
             while let Some((partition, rows)) = match files.try_next().await {
                 Ok(next) => next,
                 Err(error) => {
-                    if metrics.read_iops() > 0 {
+                    if prewarmed || metrics.read_iops() > 0 {
                         flight_mirror.add_request_counters(
                             roots.mirror.counters().saturating_sub(roots_before),
                         );
@@ -828,7 +842,9 @@ impl PreparedReader {
             }
             tables.push(table);
         }
-        if metrics.read_iops() > 0 {
+        // Lance's prewarm has no metrics argument. Its reads are visible only
+        // through the shared mirror, even when every partition_reader hits.
+        if prewarmed || metrics.read_iops() > 0 {
             flight_mirror
                 .add_request_counters(roots.mirror.counters().saturating_sub(roots_before));
         }
