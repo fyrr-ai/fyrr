@@ -1109,6 +1109,29 @@ impl PreparedReader {
             })
     }
 
+    /// Encoding an answer can outlast the grant the tool checked. Use the
+    /// scheduler's latest observation without adding a read or a wait.
+    pub(crate) fn check_answer_grant(&self) -> Result<()> {
+        let head = self
+            .namespace
+            .head_cache
+            .held_in_memory()
+            .ok_or(StorageUnavailable)?;
+        if head.policy != self.head.policy
+            || head.identity != self.head.identity
+            || head.namespace != self.published().name()
+            || !Self::same_lineage(
+                &head,
+                &self.manifest.publication_id,
+                self.manifest.sequence,
+                &self.manifest.incarnation,
+            )
+        {
+            return Err(AuthorizationUnavailable);
+        }
+        Ok(())
+    }
+
     pub(crate) fn authorization(&self) -> Result<()> {
         if !Self::same_lineage(
             &self.head,
