@@ -709,14 +709,15 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
 async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
     use arrow_array::{FixedSizeListArray, RecordBatchIterator, types::Float32Type};
     use lance_linalg::distance::DistanceType;
-    // More files than the concurrent takes. Skip a row in each one.
+    // A fragmented table, but only 34 candidates from 17 files.
+    // Skip a row in each file to exercise non-contiguous offsets.
     let values = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
-        (0..51u16).map(|id| Some([Some(f32::from(id)), Some(0.0)])),
+        (0..768u16).map(|id| Some([Some(f32::from(id)), Some(0.0)])),
         2,
     );
     let batch = RecordBatch::try_from_iter([
         ("vector", Arc::new(values) as arrow_array::ArrayRef),
-        ("id", Arc::new(UInt32Array::from_iter_values(0..51))),
+        ("id", Arc::new(UInt32Array::from_iter_values(0..768))),
     ])
     .unwrap();
     let path = crate::test_support::TempDir::lance_pin("sparse-vector");
@@ -739,22 +740,25 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
         })
         .collect();
     let admitted: Vec<_> = expected.iter().map(|r| r.0).collect();
-    let mut scored =
-        dense::score_fragments(&dataset, &admitted, &key, DistanceType::L2, Instant::now())
-            .await
-            .unwrap()
-            .unwrap()
-            .rows;
+    let score = async |dataset: &Dataset, threads| {
+        dense::score_fragments(
+            dataset,
+            &admitted,
+            threads,
+            &key,
+            DistanceType::L2,
+            Instant::now(),
+        )
+        .await
+        .unwrap()
+    };
+    assert!(score(&dataset, 15).await.is_none());
+    let mut scored = score(&dataset, 16).await.unwrap().rows;
     scored.sort_unstable_by_key(|r| r.0);
     assert_eq!(scored, expected);
 
     dataset.delete("id = 1").await.unwrap();
-    assert!(
-        dense::score_fragments(&dataset, &admitted, &key, DistanceType::L2, Instant::now())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(score(&dataset, 16).await.is_none());
 }
 
 #[tokio::test]
