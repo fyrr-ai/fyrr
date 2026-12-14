@@ -86,14 +86,8 @@ pub(super) fn prepare_version(
     let context = context.clone();
     let current = reader.map(|r| {
         (
-            r.manifest.sequence,
-            r.manifest.lance_version,
-            r.manifest.committed_at,
+            r.manifest.clone(),
             r.generation.publication.mirror_pin.clone(),
-            (
-                r.manifest.publication_id.clone(),
-                r.manifest.incarnation.clone(),
-            ),
         )
     });
     let session = reader
@@ -103,12 +97,12 @@ pub(super) fn prepare_version(
         let preparation = async {
             let namespace = context.namespace;
             let config = &namespace.config;
-            if let Some((_, version, _, _, _)) = &current {
+            if let Some((manifest, _)) = &current {
                 let removed = namespace
                     .admission_cache
                     .lock()
                     .map_err(|_| AuthorizationUnavailable)?
-                    .retain_content(*version);
+                    .retain_content(manifest.lance_version);
                 drop(removed);
             }
             let root = &namespace.control_root;
@@ -117,10 +111,9 @@ pub(super) fn prepare_version(
             // authorization checks of requests see what they saw.
             let head = namespace.fresh_head().await?;
             let pointer = head.content.as_ref().ok_or(PublicationUnavailable)?;
-            if let Some((sequence, _, committed, pin, (publication_id, incarnation))) = &current {
-                let replaced =
-                    !PreparedReader::same_lineage(&head, publication_id, *sequence, incarnation);
-                if !replaced && pointer.sequence <= *sequence {
+            if let Some((manifest, pin)) = &current {
+                let replaced = !PreparedReader::same_lineage(&head, manifest);
+                if !replaced && pointer.sequence <= manifest.sequence {
                     // The identity can change alone. The reader holds the one the
                     // head names in the one place a request holds it, read once
                     // when it changes, so readiness follows it and the next
@@ -152,7 +145,7 @@ pub(super) fn prepare_version(
                     cancel.cancel();
                 }
                 pin.retire();
-                let age = (fyrr_core::clock::now() - *committed)
+                let age = (fyrr_core::clock::now() - manifest.committed_at)
                     .to_std()
                     .unwrap_or_default();
                 pin.expire(age, config.writer.purge_window.as_duration());
@@ -177,7 +170,9 @@ pub(super) fn prepare_version(
                         .saturating_sub(VERSION_GRACE);
                     // Sequences of a replaced namespace say nothing about this one.
                     if !replaced
-                        && policy.row_acl_sequence.is_none_or(|s| s <= *sequence)
+                        && policy
+                            .row_acl_sequence
+                            .is_none_or(|s| s <= manifest.sequence)
                         && age < horizon
                     {
                         return Ok(None);

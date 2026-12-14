@@ -1097,48 +1097,44 @@ impl PreparedReader {
     /// Whether the live head names the pinned publication or a later one of
     /// the same namespace incarnation. A namespace deleted and created again
     /// at the same URI has another incarnation and restarts its sequence.
-    pub(crate) fn same_lineage(
-        head: &ServingHead,
-        publication_id: &str,
-        sequence: u64,
-        incarnation: &str,
-    ) -> bool {
-        head.incarnation == incarnation
+    pub(crate) fn same_lineage(head: &ServingHead, manifest: &ContentManifest) -> bool {
+        head.incarnation == manifest.incarnation
             && head.content.as_ref().is_some_and(|live| {
-                live.sequence > sequence || live.publication_id == publication_id
+                live.sequence > manifest.sequence || live.publication_id == manifest.publication_id
             })
+    }
+
+    /// Both namespace reports and row-authorized answers describe a pinned
+    /// publication. The same name can now refer to a different namespace.
+    pub(super) fn check_publication(&self, head: &ServingHead) -> Result<()> {
+        if head.namespace != self.published().name() || !Self::same_lineage(head, &self.manifest) {
+            return Err(AuthorizationUnavailable);
+        }
+        Ok(())
     }
 
     /// Encoding an answer can outlast the grant the tool checked. Use the
     /// scheduler's latest observation without adding a read or a wait.
-    pub(crate) fn check_answer_grant(&self) -> Result<()> {
+    pub(crate) fn observed_publication(&self) -> Result<Arc<ServingHead>> {
         let head = self
             .namespace
             .head_cache
             .held_in_memory()
             .ok_or(StorageUnavailable)?;
-        if head.policy != self.head.policy
-            || head.identity != self.head.identity
-            || head.namespace != self.published().name()
-            || !Self::same_lineage(
-                &head,
-                &self.manifest.publication_id,
-                self.manifest.sequence,
-                &self.manifest.incarnation,
-            )
-        {
+        self.check_publication(&head)?;
+        Ok(head)
+    }
+
+    pub(crate) fn check_answer_grant(&self) -> Result<()> {
+        let head = self.observed_publication()?;
+        if head.policy != self.head.policy || head.identity != self.head.identity {
             return Err(AuthorizationUnavailable);
         }
         Ok(())
     }
 
     pub(crate) fn authorization(&self) -> Result<()> {
-        if !Self::same_lineage(
-            &self.head,
-            &self.manifest.publication_id,
-            self.manifest.sequence,
-            &self.manifest.incarnation,
-        ) {
+        if !Self::same_lineage(&self.head, &self.manifest) {
             // A head of this incarnation with a lower sequence is an older
             // read of the head, not another namespace: sequences only grow
             // within an incarnation. Refuse the request and keep the pin; if

@@ -168,16 +168,7 @@ impl PreparedReader {
                 return code;
             }
             match namespace.fresh_head().await {
-                Ok(latest)
-                    if !Self::same_lineage(
-                        &latest,
-                        &manifest.publication_id,
-                        manifest.sequence,
-                        &manifest.incarnation,
-                    ) =>
-                {
-                    PreparationSuperseded
-                }
+                Ok(latest) if !Self::same_lineage(&latest, &manifest) => PreparationSuperseded,
                 _ => code,
             }
         };
@@ -251,12 +242,7 @@ impl PreparedReader {
         // is for the next version check; the requests check their grants against
         // the head read here.
         let latest = reader.fresh_head().await?;
-        if !Self::same_lineage(
-            &latest,
-            &reader.manifest.publication_id,
-            reader.manifest.sequence,
-            &reader.manifest.incarnation,
-        ) {
+        if !Self::same_lineage(&latest, &reader.manifest) {
             return Err(PreparationSuperseded);
         }
         reader

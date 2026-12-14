@@ -1130,19 +1130,24 @@ fn pinned_publication_serves_only_its_own_namespace_incarnation() {
         });
         head
     };
-    let pinned = |head: &fyrr_core::publication::ServingHead, incarnation: &str| {
-        PreparedReader::same_lineage(head, "pub-a", 5, incarnation)
-    };
+    let mut pin: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    pin.incarnation = "one".into();
+    pin.publication_id = "pub-a".into();
+    pin.sequence = 5;
+    let pinned = |head: &ServingHead| PreparedReader::same_lineage(head, &pin);
     // The pinned publication and later ones of the same incarnation.
-    assert!(pinned(&head("one", Some(("pub-a", 5))), "one"));
-    assert!(pinned(&head("one", Some(("pub-b", 6))), "one"));
+    assert!(pinned(&head("one", Some(("pub-a", 5)))));
+    assert!(pinned(&head("one", Some(("pub-b", 6)))));
     // An earlier publication of the same incarnation is not the pin's lineage.
-    assert!(!pinned(&head("one", Some(("pub-b", 4))), "one"));
+    assert!(!pinned(&head("one", Some(("pub-b", 4)))));
     // Another incarnation, even at a higher sequence or the same publication ID.
-    assert!(!pinned(&head("two", Some(("pub-b", 6))), "one"));
-    assert!(!pinned(&head("two", Some(("pub-a", 5))), "one"));
+    assert!(!pinned(&head("two", Some(("pub-b", 6)))));
+    assert!(!pinned(&head("two", Some(("pub-a", 5)))));
     // Before a recreated namespace's first commit.
-    assert!(!pinned(&head("two", None), "one"));
+    assert!(!pinned(&head("two", None)));
 }
 
 #[test]

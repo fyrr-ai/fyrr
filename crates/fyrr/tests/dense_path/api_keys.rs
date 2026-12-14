@@ -1108,6 +1108,23 @@ async fn a_namespace_report_needs_the_admin_or_list_role() {
         report_of(&reader, &admins.secret, &missing).await,
         (401, json!({"error":"unauthorized"}))
     );
+    // Created again and not yet published: the reader has no publication of the
+    // new namespace, and never reports the one it replaced.
+    let config = deployment.root.join("report.toml");
+    for args in [
+        &["writer", "namespace", "delete", "--delete-data", &second][..],
+        &["writer", "namespace", "create"],
+    ] {
+        let output = writer(&super::namespaces::quick_lease(&config), &all)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", report(&output));
+    }
+    assert_eq!(
+        report_of(&reader, &admins.secret, &second).await,
+        (503, json!({"error":"authorization_unavailable"}))
+    );
     reader.stop().await;
 }
 
