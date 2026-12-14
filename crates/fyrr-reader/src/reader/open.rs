@@ -76,9 +76,7 @@ impl PreparedReader {
             head_cache: HeadCache::new(config),
         });
         let head = namespace.fresh_head().await?;
-        let reader =
-            Self::open_publication(namespace, options, Arc::unwrap_or_clone(head), None, None)
-                .await?;
+        let reader = Self::open_publication(namespace, options, head, None, None).await?;
         reader.report_cache_degradation(false);
         Ok(reader)
     }
@@ -105,7 +103,7 @@ impl PreparedReader {
     /// has appeared since. A drained generation need not keep its session alive.
     pub(crate) async fn reopen(
         namespace: Arc<NamespaceResources>,
-        head: ServingHead,
+        head: Arc<ServingHead>,
         session: std::sync::Weak<NativeSession>,
         providers: Providers,
     ) -> Result<Self> {
@@ -116,7 +114,7 @@ impl PreparedReader {
     async fn open_publication(
         namespace: Arc<NamespaceResources>,
         options: fyrr_core::config::StorageOptions,
-        head: ServingHead,
+        head: Arc<ServingHead>,
         shared_session: Option<Arc<NativeSession>>,
         previous: Option<Providers>,
     ) -> Result<Self> {

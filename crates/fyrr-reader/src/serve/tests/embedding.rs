@@ -176,7 +176,7 @@ impl ParkedEmbedding {
         hooks.held_tick.store(held_tick, Ordering::SeqCst);
         let memory = reader.namespace.budget.permits.clone();
         let pin = reader.generation.publication.mirror_pin.clone();
-        let head = reader.head.clone();
+        let head = reader.head.as_ref().clone();
         let (store, root) = crate::storage::namespace_store(&config).unwrap();
         let policy = (*crate::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
             &config,
@@ -1038,7 +1038,7 @@ async fn interrupted_admission_rebuild(deadline: bool) {
     drop(unbound);
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
-    let mut head = reader.head.clone();
+    let mut head = reader.head.as_ref().clone();
     let hooks = reader.test_hooks.clone();
     let service = start(reader).await.unwrap();
     let mut wire = EmbeddingWire::open(service).await;

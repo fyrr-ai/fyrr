@@ -725,7 +725,7 @@ mod api_key_tests {
         );
         let mut reader =
             crate::search::synthetic_reader(&scratch, dataset, Arc::default(), manifest, 1).await;
-        reader.head.namespace = reader.published().name().to_owned();
+        Arc::make_mut(&mut reader.head).namespace = reader.published().name().to_owned();
         reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0])));
         reader.fixture_publication().providers.reranker = Some(Arc::new(Reranker::new().unwrap()));
 
@@ -748,7 +748,7 @@ mod api_key_tests {
         remote
             .put(
                 &root.clone().join("head.json"),
-                write_contract(&reader.head).into(),
+                write_contract(reader.head.as_ref()).into(),
             )
             .await
             .unwrap();
@@ -990,7 +990,7 @@ mod api_key_tests {
                         .await
                         .expect("rerank pauses inside verify_rerank_authorization");
                     if case == "recreated" {
-                        let mut recreated = admitted.clone();
+                        let mut recreated = admitted.as_ref().clone();
                         recreated.incarnation = format!("{}-again", admitted.incarnation);
                         remote
                             .put(
@@ -1019,7 +1019,7 @@ mod api_key_tests {
             remote
                 .put(
                     &root.clone().join("head.json"),
-                    write_contract(&admitted).into(),
+                    write_contract(admitted.as_ref()).into(),
                 )
                 .await
                 .unwrap();

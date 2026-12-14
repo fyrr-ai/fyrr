@@ -1404,10 +1404,7 @@ impl PreparedReader {
         if changed {
             self.scope.refuse();
         }
-        self.head.policy.clone_from(&current.policy);
-        self.head.identity.clone_from(&current.identity);
-        self.head.content.clone_from(&current.content);
-        self.head.incarnation.clone_from(&current.incarnation);
+        self.head = current;
         if refuse_binding {
             self.scope.refuse();
             return Err(AuthorizationUnavailable);

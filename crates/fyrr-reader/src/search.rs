@@ -117,7 +117,9 @@ pub struct PreparedReader {
     pub(crate) namespace: Arc<NamespaceResources>,
     pub(crate) dataset: Arc<Dataset>,
     pub manifest: Arc<ContentManifest>,
-    pub(crate) head: ServingHead,
+    /// The last head this copy checked. Refresh replaces the handle, leaving
+    /// snapshots held by other requests and in-flight calls unchanged.
+    pub(crate) head: Arc<ServingHead>,
     policy: Arc<PolicyArtifact>,
     identity: Arc<IndexedIdentity>,
     scope: scope::RequestScope,

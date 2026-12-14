@@ -9,6 +9,7 @@ use fyrr_core::mcp::{
     AggregateInput, FetchInput, ListFiltersInput, Member, RecallInput, Refused, SearchInput,
     ToolError,
 };
+use fyrr_core::publication::ServingHead;
 use rmcp::{RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -197,7 +198,7 @@ impl TestHooks {
         if let Some(probe) = crate::sync::lock(&self.admission_probe).as_mut() {
             probe.observations.push(AdmissionObservation {
                 before_cleanup,
-                head: reader.head.clone(),
+                head: reader.head.as_ref().clone(),
                 selected: reader.rows.eligible().selected(probe.row),
             });
         }
@@ -214,14 +215,6 @@ async fn bounded<T>(
         result = work => result,
     }
 }
-/// The grant a request starts under: the identity and policy of the head.
-type Grant = (
-    fyrr_core::publication::GenerationPointer,
-    fyrr_core::publication::GenerationPointer,
-);
-fn grant(head: &fyrr_core::publication::ServingHead) -> Grant {
-    (head.identity.clone(), head.policy.clone())
-}
 /// The cleanup after a request that its deadline or its caller stopped, and
 /// the head it read, if it read one. A parked request must not queue behind
 /// native work merely to cancel: `interrupted_reading` refuses a changed
@@ -229,7 +222,7 @@ fn grant(head: &fyrr_core::publication::ServingHead) -> Grant {
 /// request performs its normal binding. The cleanup ends within 1 s, as under
 /// load: a mask that never finished is never served, and the next request
 /// binds again.
-async fn clean_up(reader: &mut PreparedReader) -> Option<Arc<fyrr_core::publication::ServingHead>> {
+async fn clean_up(reader: &mut PreparedReader) -> Option<Arc<ServingHead>> {
     let mut read = None;
     let cleanup = async {
         #[cfg(test)]
@@ -246,11 +239,15 @@ async fn clean_up(reader: &mut PreparedReader) -> Option<Arc<fyrr_core::publicat
 /// failed or did not end within 1 s. A request its deadline stopped is
 /// answered before its cleanup, at its deadline (#399 N126); any other result
 /// is returned as it is.
-async fn settle<T>(reader: &mut PreparedReader, granted: Grant, result: Result<T>) -> Result<T> {
+async fn settle<T>(
+    reader: &mut PreparedReader,
+    granted: Arc<ServingHead>,
+    result: Result<T>,
+) -> Result<T> {
     if matches!(result, Err(Cancelled))
         && clean_up(reader)
             .await
-            .is_some_and(|head| grant(&head) != granted)
+            .is_some_and(|head| head.identity != granted.identity || head.policy != granted.policy)
     {
         return Err(AuthorizationUnavailable);
     }
