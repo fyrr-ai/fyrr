@@ -915,8 +915,8 @@ impl PreparedReader {
     }
 
     /// Lance's flat KNN applies an external mask after reading the vectors.
-    /// When the first window covers the entire selection, take those vectors
-    /// and their keys together and use the same distance kernel and tie order.
+    /// Take the whole selection up to the initial rescore pool. Scoring all
+    /// its rows together resolves cutoff ties without another scan.
     async fn take_dense_rows(&self, query: &[f32], wanted: usize) -> Result<Vec<Candidate>> {
         let selected = self.selected_rows();
         let rows: Vec<_> = selected
@@ -992,7 +992,7 @@ impl PreparedReader {
             && column == "vector"
             && self.generation_state == GenerationState::WarmReady
             && self.current.filter.is_some()
-            && requested == eligible
+            && eligible <= pool
             && let Some(query) = query.as_any().downcast_ref::<Float32Array>()
         {
             let rows = self.take_dense_rows(query.values(), wanted).await?;

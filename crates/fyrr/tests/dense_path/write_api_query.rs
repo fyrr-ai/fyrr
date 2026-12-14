@@ -128,6 +128,16 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
         telemetry.get("dense_tie_bound_hits").is_none(),
         "{telemetry}"
     );
+    // Exactly 300 authorized rows fit the initial pool. Take them once
+    // and break the 200-way tie by key before returning the first 75.
+    let mut filtered = exact.clone();
+    filtered["filter"] = json!({"field": "root_id", "op": "lt", "value": "r0900"});
+    let answer = ask(&reader, filtered).await;
+    assert_eq!(roots(&answer), expected);
+    assert_eq!(
+        answer.1["metadata"]["telemetry"]["dense_candidates_fetched"],
+        300
+    );
     // With the data mirrored, resolve the same tie in one more scan.
     let answer = ask(&reader, exact).await;
     assert_eq!(roots(&answer), expected);
