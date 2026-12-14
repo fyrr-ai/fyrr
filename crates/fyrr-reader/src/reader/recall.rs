@@ -14,15 +14,11 @@ impl PreparedReader {
         }
     }
 
-    pub(super) async fn recall_authorization(
-        &mut self,
-        sample: &RecallSample,
-    ) -> Result<(), crate::serve::SampleSkip> {
-        use crate::serve::SampleSkip;
+    async fn recall_authorization(&mut self, sample: &RecallSample) -> Result<()> {
         match self.refresh_authorization().await {
             Ok(false) => {}
-            Err(StorageUnavailable) => return Err(SampleSkip::ReferenceFailed),
-            _ => return Err(SampleSkip::AuthorizationChanged),
+            Err(StorageUnavailable) => return Err(StorageUnavailable),
+            _ => return Err(AuthorizationUnavailable),
         }
         if self.head.identity != sample.identity
             || self.head.policy != sample.policy
@@ -30,7 +26,7 @@ impl PreparedReader {
                 !crate::auth::unexpired(expiry, fyrr_core::clock::now().timestamp())
             })
         {
-            return Err(SampleSkip::AuthorizationChanged);
+            return Err(AuthorizationUnavailable);
         }
         Ok(())
     }
@@ -39,8 +35,7 @@ impl PreparedReader {
         &mut self,
         sample: &RecallSample,
         background: bool,
-    ) -> Result<(f64, f64, u64), crate::serve::SampleSkip> {
-        use crate::serve::SampleSkip;
+    ) -> Result<Option<(f64, f64, u64)>> {
         self.recall_authorization(sample).await?;
         let DenseCompletion {
             vector,
@@ -69,7 +64,7 @@ impl PreparedReader {
             .fragment_readahead(1)
             .target_parallelism(1);
         scan.filter(predicate)
-            .map_err(|_| SampleSkip::ReferenceFailed)?
+            .map_err(|_| StorageUnavailable)?
             .prefilter(true)
             .with_row_id_prefilter(self.selected_rows().as_ref().clone());
         let query = arrow_array::FixedSizeListArray::new(
@@ -78,19 +73,19 @@ impl PreparedReader {
                 arrow_schema::DataType::Float32,
                 false,
             )),
-            i32::try_from(vector.len()).map_err(|_| SampleSkip::ReferenceFailed)?,
+            i32::try_from(vector.len()).map_err(|_| StorageUnavailable)?,
             Arc::new(Float32Array::from(vector.clone())),
             None,
         );
         scan.nearest("vector", &query, 75)
-            .map_err(|_| SampleSkip::ReferenceFailed)?
+            .map_err(|_| StorageUnavailable)?
             .use_index(false)
             .distance_metric(embedding::distance_type(
                 self.published().settings().dense_metric,
             ))
             .with_row_id();
         scan.project(&["_rowid", "_distance"])
-            .map_err(|_| SampleSkip::ReferenceFailed)?;
+            .map_err(|_| StorageUnavailable)?;
         #[cfg(test)]
         if self
             .test_hooks
@@ -100,7 +95,7 @@ impl PreparedReader {
             let plan = scan
                 .explain_plan(true)
                 .await
-                .map_err(|_| SampleSkip::ReferenceFailed)?;
+                .map_err(|_| StorageUnavailable)?;
             assert!(
                 plan.contains("KNNVectorDistance: queries=1, k=75"),
                 "{plan}"
@@ -109,27 +104,26 @@ impl PreparedReader {
         let batch = scan
             .try_into_batch()
             .await
-            .map_err(|_| SampleSkip::ReferenceFailed)?;
+            .map_err(|_| StorageUnavailable)?;
         self.recall_authorization(sample).await?;
-        let reference = ids(&batch).map_err(|_| SampleSkip::ReferenceFailed)?;
+        let reference = ids(&batch).map_err(|_| StorageUnavailable)?;
         if reference
             .values()
             .iter()
             .any(|id| !self.selected_rows().selected(*id))
         {
-            return Err(SampleSkip::AuthorizationChanged);
+            return Err(AuthorizationUnavailable);
         }
         if reference.is_empty() {
-            return Err(SampleSkip::EmptyReference);
+            return Ok(None);
         }
-        let distances = column::<Float32Array>(&batch, "_distance", IndexRowsInvalid)
-            .map_err(|_| SampleSkip::ReferenceFailed)?;
+        let distances = column::<Float32Array>(&batch, "_distance", StorageUnavailable)?;
         let recall = |k| recall_at_k(rows, top_distances, reference, distances, k);
-        Ok((
+        Ok(Some((
             recall(10),
             recall(75),
             self.selected_rows().max_len().unwrap_or(0),
-        ))
+        )))
     }
 
     /// The recall of the vector index on `args.count` stored vectors of the
@@ -143,7 +137,6 @@ impl PreparedReader {
         args: &RecallInput,
         expires: Option<i64>,
     ) -> Result<RecallOutput> {
-        use crate::serve::SampleSkip;
         args.validate().map_err(|_| InvalidArgument)?;
         let (_, _, mut telemetry, _pin) = self.request_prologue(true).await?;
         self.apply_filters(args.filter.as_ref(), None).await?;
@@ -164,16 +157,11 @@ impl PreparedReader {
                 DenseCompletion::new(vector, &nearest, predicate.clone()),
                 expires,
             );
-            match self.recall_reference(&sample, false).await {
-                Ok((recall_10, recall_75, _)) => {
-                    samples += 1;
-                    at_10 += recall_10;
-                    at_75 += recall_75;
-                }
-                // The selection lost its rows between the two searches.
-                Err(SampleSkip::EmptyReference) => {}
-                Err(SampleSkip::AuthorizationChanged) => return Err(AuthorizationUnavailable),
-                Err(_) => return Err(StorageUnavailable),
+            // The selection can lose its rows between the two searches.
+            if let Some((recall_10, recall_75, _)) = self.recall_reference(&sample, false).await? {
+                samples += 1;
+                at_10 += recall_10;
+                at_75 += recall_75;
             }
         }
         if self.interrupted().await? {

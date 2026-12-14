@@ -8,6 +8,7 @@ append = """
 name = "diff"
 key = { env = "FYRR_TEST_TITLE_KEY" }
 readers = ["grp:allow"]
+roles = ["read", "admin"]
 [reader.http]
 listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
@@ -36,6 +37,11 @@ snapshot = false
 [[step]]
 name = "sample the hundredth search"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 1 }, limit = 1, output = "metadata" }, settle = 0.5, metrics = { port = 2, prefixes = ["fyrr_reader_recall_samples"] } }
+snapshot = false
+
+[[step]]
+name = "measure the same grant on demand"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/recall", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { count = 2 } }
 snapshot = false
 
 [[step]]
