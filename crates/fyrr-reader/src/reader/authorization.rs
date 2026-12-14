@@ -1545,14 +1545,7 @@ impl Admission {
     /// own allocation and allocator slack that the serialized size omits; a
     /// sparse mask (a few rows per 65,536-row chunk) is mostly that overhead.
     pub(super) fn bitmap_containers(&self) -> usize {
-        let containers = |rows: &RowAddrTreeMap| {
-            rows.iter()
-                .map(|(fragment, _)| {
-                    rows.get_fragment_bitmap(*fragment)
-                        .map_or(1, |bitmap| bitmap.statistics().n_containers as usize)
-                })
-                .sum::<usize>()
-        };
+        use super::row_masks::containers;
         self.eligible.allow_list().map_or(0, containers) + containers(&self.unindexed)
     }
     /// What the subject cache charges for retaining this admission: an

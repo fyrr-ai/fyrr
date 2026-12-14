@@ -7,6 +7,23 @@
 //! row-by-row steps they replaced.
 use super::*;
 
+pub(super) fn containers(rows: &RowAddrTreeMap) -> usize {
+    rows.iter()
+        .map(|(fragment, _)| {
+            rows.get_fragment_bitmap(*fragment)
+                .map_or(1, |bitmap| bitmap.statistics().n_containers as usize)
+        })
+        .sum::<usize>()
+}
+
+/// The subject cache's allowance for one retained selection bitmap.
+pub(crate) fn memory_bound(rows: &RowAddrMask) -> usize {
+    use lance::cache::DeepSizeOf;
+    1024 + 2 * rows.deep_size_of()
+        + rows.allow_list().map_or(0, containers)
+            * super::authorization::Admission::CONTAINER_OVERHEAD_BYTES
+}
+
 /// Adds the rows of one batch of the admission scan to `eligible`, less those
 /// of a retired source. `sources` is the batch's `source_id` column, read only
 /// when a source is retired. Returns the rows added.

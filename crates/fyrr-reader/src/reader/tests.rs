@@ -2814,12 +2814,23 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
             &[1],
         ),
         (
+            vec![any("title", "RED hat"), cond("title", Some("shoes"))],
+            &[("title", "shoes"), ("title", "RED hat")],
+            &[0],
+        ),
+        (
+            vec![any("title", "shoes bag"), cond("title", Some("red"))],
+            &[("title", "shoes bag"), ("title", "red")],
+            &[0],
+        ),
+        (
             vec![cond("list", Some("red")), cond("list", Some("shoes"))],
             &[("list", "red"), ("list", "shoes")],
             &[],
         ),
     ] {
-        let validated: Vec<_> = conditions
+        reader.current.filter = None;
+        let mut validated: Vec<_> = conditions
             .iter()
             .map(|condition| {
                 let (text, all) = condition.text().unwrap();
@@ -2830,9 +2841,12 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         // posting-list read for the second condition.
         for state in [GenerationState::Cold, GenerationState::Serving] {
             reader.generation_state = state;
+            reader.order_contains(&mut validated).await;
+            assert!(std::ptr::eq(validated[0].0, &conditions[0]));
             assert_eq!(reader.contains_steps(&validated).count(), conditions.len());
         }
         reader.generation_state = GenerationState::WarmReady;
+        reader.order_contains(&mut validated).await;
         let planned: Vec<_> = reader
             .contains_steps(&validated)
             .map(|step| (step.attribute, step.joined()))
@@ -2842,7 +2856,6 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         if conditions[0].attribute == "list" {
             continue;
         }
-        reader.current.filter = None;
         reader
             .apply_contains(Some(&conditions), None)
             .await
@@ -2851,6 +2864,29 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         let found: Vec<u64> = (0..2).filter(|&row| selected.selected(row)).collect();
         assert_eq!(found, rows, "{steps:?}");
     }
+
+    // A broad selection can serve another query under the same grant.
+    // Losing the grant must invalidate it even with a warm index cache.
+    let broad = [any("title", "red shoes")];
+    reader.current.filter = None;
+    reader.apply_contains(Some(&broad), None).await.unwrap();
+    let prior = Arc::clone(reader.selected_rows());
+    assert_eq!(prior.max_len(), Some(2));
+    reader.current.filter = None;
+    reader.apply_contains(Some(&broad), None).await.unwrap();
+    assert!(Arc::ptr_eq(&prior, reader.selected_rows()));
+    reader.current.filter = None;
+    reader
+        .apply_contains(Some(&[cond("title", Some("red shoes"))]), None)
+        .await
+        .unwrap();
+    assert_eq!(reader.selected_rows().max_len(), Some(1));
+    assert!(reader.selected_rows().selected(0));
+    reader.current.filter = None;
+    reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1])));
+    reader.apply_contains(Some(&broad), None).await.unwrap();
+    assert_eq!(reader.selected_rows().max_len(), Some(1));
+    assert!(reader.selected_rows().selected(1));
 }
 
 #[tokio::test]
