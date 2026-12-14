@@ -1,6 +1,6 @@
 use super::*;
 
-/// How far a filtered query probes, and whether that beats the exact scan.
+/// Partition probe targets and the number of candidates to rescore.
 ///
 /// The filter's rows are assumed to spread over partitions like the subject's
 /// admitted rows, so the probe walk of [`take_probes`] needs `admitted ÷
@@ -9,14 +9,22 @@ use super::*;
 /// partitions it probes plus the stored vectors of its rescore pool; the exact
 /// scan reads the stored vector of every selected row. The cheaper one wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FilterPlan {
+pub(super) struct ProbePlan {
     /// Probe targets are multiplied by `scale.0 / scale.1` (at least 1).
     pub(super) scale: (u128, u128),
-    pub(super) indexed: bool,
+    shortlist: usize,
 }
 
-impl FilterPlan {
-    pub(super) fn new(
+impl ProbePlan {
+    pub(super) fn unfiltered(shortlist: usize) -> Self {
+        Self {
+            scale: (1, 1),
+            shortlist,
+        }
+    }
+
+    /// Only probe when the index costs less than scanning the selected rows.
+    pub(super) fn filtered(
         maps: &[PartitionMap],
         selected: u64,
         nprobes: usize,
@@ -24,10 +32,13 @@ impl FilterPlan {
         dimensions: u32,
         element: fyrr_core::config::DenseElement,
         rq_bits: u8,
-    ) -> Self {
+    ) -> Option<Self> {
         let admitted: u128 = maps.iter().map(|m| u128::from(m.admitted_rows())).sum();
+        if admitted == 0 || selected == 0 {
+            return None;
+        }
         let selected = u128::from(selected);
-        let scale = (admitted.max(selected).max(1), selected.max(1));
+        let scale = (admitted.max(selected), selected);
         let dims = u128::from(dimensions);
         // A RaBitQ code has `bits` per dimension and a few f32 factors per row.
         let vector_bytes = u128::from(element.bytes()) * dims;
@@ -43,20 +54,8 @@ impl FilterPlan {
             .sum();
         let index = probed_rows * code_bytes + shortlist as u128 * vector_bytes;
         let exact = selected * vector_bytes;
-        Self {
-            scale,
-            indexed: admitted > 0 && selected > 0 && index < exact,
-        }
+        (index < exact).then_some(Self { scale, shortlist })
     }
-
-    const UNFILTERED: Self = Self {
-        scale: (1, 1),
-        indexed: true,
-    };
-    const EXACT: Self = Self {
-        scale: (1, 1),
-        indexed: false,
-    };
 
     pub(super) fn target(&self, map: &PartitionMap, nprobes: usize) -> u64 {
         u64::try_from(u128::from(map.probe_target(nprobes)) * self.scale.0 / self.scale.1)
@@ -566,7 +565,7 @@ impl PreparedReader {
                 query.as_ref(),
                 wanted,
                 DENSE_CANDIDATES,
-                self.generation.reservation.warm() && self.current.filter.is_none() && !exact,
+                self.native_index_allowed(exact),
                 self.namespace.config.vector_nprobes(),
                 telemetry,
             )
@@ -593,13 +592,24 @@ impl PreparedReader {
         self.route().await
     }
 
-    /// The routing decision and initial rescore depth for an approximate request.
-    fn ann_plan(
+    /// Recheck the reservation when falling back. Settlement can release
+    /// the warm claim while a request is running.
+    fn native_index_allowed(&self, exact: bool) -> bool {
+        self.generation.reservation.warm() && self.current.filter.is_none() && !exact
+    }
+
+    fn partition_plan(
         &self,
         maps: Option<&[PartitionMap]>,
         eligible: usize,
         k: usize,
-    ) -> (FilterPlan, usize) {
+        exact: bool,
+    ) -> Option<ProbePlan> {
+        // A prior ANN request can leave maps even when this query is exact.
+        if exact || !self.rows.maps_enabled() || self.filter_fits_rescore(k) {
+            return None;
+        }
+        let maps = maps?;
         let nprobes = self.namespace.config.vector_nprobes();
         let mut shortlist = k * RESCORE_INITIAL;
         // Filter cost and flat-distance expansion keep their own pool. A tie
@@ -614,29 +624,23 @@ impl PreparedReader {
             // depth that the tie expansion could already reach. An index whose partitions follow its
             // rows inspects a small share of them; one with few partitions inspects
             // them all.
-            let inspected = maps.map_or(eligible, |maps| {
-                let probed: u64 = maps.iter().map(|map| map.inspected_rows(nprobes)).sum();
-                eligible.min(usize::try_from(probed).unwrap_or(usize::MAX))
-            });
+            let probed: u64 = maps.iter().map(|map| map.inspected_rows(nprobes)).sum();
+            let inspected = eligible.min(usize::try_from(probed).unwrap_or(usize::MAX));
             shortlist = inspected.isqrt().clamp(shortlist, k * RESCORE_MAXIMUM);
         }
-        // An unfiltered request and the authorization mask always use the
-        // index. A filter does so when probing reads fewer bytes than the
-        // exact scan of its selection, and then probes further.
-        let plan = match (&self.current.filter, maps) {
-            (None, _) => FilterPlan::UNFILTERED,
-            (Some(_), None) => FilterPlan::EXACT,
-            (Some(_), Some(maps)) => FilterPlan::new(
-                maps,
-                eligible as u64,
-                nprobes,
-                shortlist,
-                self.published().embedding().dimensions,
-                self.published().settings().dense_element,
-                self.published().settings().dense_rq_bits,
-            ),
-        };
-        (plan, shortlist)
+        if self.current.filter.is_none() {
+            return Some(ProbePlan::unfiltered(shortlist));
+        }
+        let published = self.published();
+        ProbePlan::filtered(
+            maps,
+            eligible as u64,
+            nprobes,
+            shortlist,
+            published.embedding().dimensions,
+            published.settings().dense_element,
+            published.settings().dense_rq_bits,
+        )
     }
 
     /// The nearest rows by the built-in vector, and whether the vector index found the rows: not an
@@ -661,82 +665,65 @@ impl PreparedReader {
         let eligible = usize::try_from(self.selected_rows().max_len().unwrap_or(0))
             .map_err(|_| StorageUnavailable)?;
         let wanted = k.min(eligible);
-        let query_array = Float32Array::from(vector.to_vec());
         if wanted == 0 {
             return Ok((Vec::new(), false));
         }
         let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
-        // An earlier ANN request may have cached maps for this grant.
-        let (plan, mut shortlist) = if exact || self.filter_fits_rescore(k) {
-            (FilterPlan::EXACT, 0)
-        } else {
-            self.ann_plan(admission.maps.as_deref(), eligible, k)
-        };
-        let indexed = plan.indexed && self.rows.maps_enabled();
+        let mut probes = self.partition_plan(admission.maps.as_deref(), eligible, k, exact);
+        let has_index = self
+            .generation
+            .publication
+            .indexes
+            .iter()
+            .any(|index| index.name == Layout::VECTOR_INDEX);
+        // Only the native fallback needs a separate Arrow copy of the input.
+        let mut query_array = None;
         loop {
             let start = Instant::now();
-            // Whether the index itself found a row: the unindexed tail is
-            // scanned, whatever it holds.
-            let mut index_found = false;
-            let candidates = if self.generation.reservation.warm() && indexed {
-                match self.candidates(vector, k, shortlist, &plan).await {
-                    Ok((candidates, pool, found)) => {
-                        shortlist = pool;
-                        index_found = found;
-                        Some(candidates)
+            let routed = match &mut probes {
+                Some(plan) if self.generation.reservation.warm() => {
+                    match self.candidates(vector, k, plan).await {
+                        Ok((rows, pool, found)) => Some((plan, rows, pool, found)),
+                        Err(PartitionMapUnavailable) => None,
+                        Err(error) => return Err(error),
                     }
-                    Err(PartitionMapUnavailable) => None,
-                    Err(error) => return Err(error),
                 }
-            } else {
-                None
+                _ => None,
             };
             Self::stage_time(telemetry, "dense_routing_ann", start);
             let refine_start = Instant::now();
-            let has_index = self
-                .generation
-                .publication
-                .indexes
-                .iter()
-                .any(|index| index.name == Layout::VECTOR_INDEX);
-            let mut by_index = has_index && index_found;
-            let mut rows = if let Some(candidates) = candidates {
+            let (mut rows, mut by_index) = if let Some((plan, candidates, pool, found)) = routed {
                 match self
-                    .refine_dense_candidates(vector, candidates, wanted, k, shortlist, telemetry)
+                    .refine_dense_candidates(vector, candidates, wanted, k, pool, telemetry)
                     .await?
                 {
                     DenseRefinement::Rows(rows) => {
-                        self.dense_keys(rows, wanted, single_source).await?
+                        (self.dense_keys(rows, wanted, single_source).await?, found)
                     }
                     DenseRefinement::Expand(next) => {
                         Self::stage_time(telemetry, "dense_refinement", refine_start);
-                        shortlist = next;
+                        plan.shortlist = next;
                         continue;
                     }
                 }
             } else {
-                let (rows, indexed) = self
-                    .native_dense_rows(
-                        "vector",
-                        &query_array,
-                        wanted,
-                        k,
-                        self.generation.reservation.warm()
-                            && self.current.filter.is_none()
-                            && !exact,
-                        self.fallback_probes,
-                        telemetry,
-                    )
-                    .await?;
-                by_index = has_index && indexed;
-                rows
+                self.native_dense_rows(
+                    "vector",
+                    query_array.get_or_insert_with(|| Float32Array::from(vector.to_vec())),
+                    wanted,
+                    k,
+                    self.native_index_allowed(exact),
+                    self.fallback_probes,
+                    telemetry,
+                )
+                .await?
             };
             if rows.len() < wanted {
                 by_index = false;
                 rows = self
                     .native_dense_rows(
                         "vector",
-                        &query_array,
+                        query_array.get_or_insert_with(|| Float32Array::from(vector.to_vec())),
                         wanted,
                         k,
                         false,
@@ -752,7 +739,7 @@ impl PreparedReader {
             Self::stage_time(telemetry, "dense_refinement", refine_start);
             telemetry.unindexed_rows_scanned +=
                 selected_unindexed(&admission.unindexed, self.selected_rows());
-            return Ok((rows, by_index));
+            return Ok((rows, has_index && by_index));
         }
     }
 
@@ -1032,11 +1019,10 @@ impl PreparedReader {
                 .map_err(|_| AuthorizationUnavailable)?
                 .prefilter(true)
                 .with_row_id();
-            if self.current.filter.as_ref().is_some_and(|f| f.masked) {
-                scan.with_row_id_prefilter(self.selected_rows().as_ref().clone());
+            if let Some(mask) = self.required_mask() {
+                scan.with_row_id_prefilter(mask.clone());
                 if !use_index
-                    && let Some(fragments) =
-                        masked_fragments(self.dataset.manifest(), self.selected_rows(), bound)
+                    && let Some(fragments) = masked_fragments(self.dataset.manifest(), mask, bound)
                 {
                     scan.with_fragments(fragments);
                 }
@@ -1115,9 +1101,9 @@ impl PreparedReader {
         &self,
         vector: &[f32],
         k: usize,
-        shortlist: usize,
-        plan: &FilterPlan,
+        plan: &ProbePlan,
     ) -> Result<(BTreeSet<u64>, usize, bool)> {
+        let shortlist = plan.shortlist;
         let deepest =
             if self.current.filter.is_some() && self.published().settings().dense_rq_bits == 1 {
                 k * RESCORE_MAXIMUM

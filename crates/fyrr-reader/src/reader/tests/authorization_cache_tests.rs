@@ -1037,17 +1037,9 @@ async fn maps_come_with_the_first_dense_search(
     let a_before = worker_a.mirror.counters();
     let totals_before_b = attrib_reader.mirror.totals();
     worker_b.mirror.start_request(false);
-    let plan = super::dense::FilterPlan::new(
-        worker_b.admission().maps.as_deref().unwrap(),
-        0,
-        worker_b.namespace.config.reader.nprobes,
-        16,
-        worker_b.published().embedding().dimensions,
-        worker_b.published().settings().dense_element,
-        worker_b.published().settings().dense_rq_bits,
-    );
+    let plan = super::dense::ProbePlan::unfiltered(16);
     let query_vec = vec![1.0_f32; worker_b.published().embedding().dimensions as usize];
-    let (_, _, found) = worker_b.candidates(&query_vec, 4, 16, &plan).await.unwrap();
+    let (_, _, found) = worker_b.candidates(&query_vec, 4, &plan).await.unwrap();
     assert!(found, "dense candidates should find rows");
     let b_counters = worker_b.mirror.counters();
     let totals_after_b = attrib_reader.mirror.totals();
@@ -1067,7 +1059,7 @@ async fn maps_come_with_the_first_dense_search(
     );
     // Warm Lance `index_cache` hit on worker C attributes 0 reads and adds 0 to totals.
     worker_c.mirror.start_request(false);
-    let (_, _, found_c) = worker_c.candidates(&query_vec, 4, 16, &plan).await.unwrap();
+    let (_, _, found_c) = worker_c.candidates(&query_vec, 4, &plan).await.unwrap();
     assert!(found_c, "warm dense candidates should find rows");
     assert_eq!(
         worker_c.mirror.counters(),

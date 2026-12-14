@@ -643,8 +643,12 @@ impl PreparedReader {
         let sql = tree
             .map(|tree| filter_sql(tree, &self.manifest.settings.namespace.attributes))
             .transpose()?;
-        if let Some(filter) = selection_filter(sql, present) {
-            self.current.filter = Some(self.scan_filter(filter).await?);
+        if let Some(predicate) = selection_filter(sql, present) {
+            let eligible = self.scan_filter(&predicate).await?;
+            self.current.filter = Some(FilterSelection::Sql {
+                predicate,
+                eligible,
+            });
         }
         Ok(())
     }
@@ -727,29 +731,23 @@ impl PreparedReader {
     }
 
     /// Scans the admitted rows matching the SQL from [`selection_filter`].
-    pub(crate) async fn scan_filter(&self, filter: String) -> Result<FilterSelection> {
+    pub(crate) async fn scan_filter(&self, filter: &str) -> Result<Arc<RowAddrMask>> {
         let predicate = format!("({}) AND ({filter})", self.admission_predicate()?);
         #[cfg(test)]
         self.test_hooks.filter_scan.wait_once().await;
         let admitted = self.rows.eligible();
-        let eligible = self
-            .broad_filter(admitted, "filter", &filter, async {
-                Self::filter_rows(&self.dataset, &predicate, admitted)
-                    .await
-                    .map(RowAddrMask::from_allowed)
-            })
-            .await?;
-        Ok(FilterSelection {
-            predicate: filter,
-            eligible,
-            masked: false,
+        self.broad_filter(admitted, "filter", filter, async {
+            Self::filter_rows(&self.dataset, &predicate, admitted)
+                .await
+                .map(RowAddrMask::from_allowed)
         })
+        .await
     }
     /// Narrows the selection to the rows whose full-text attributes meet every
     /// `contains` condition and whose text holds the `phrase`. Each scan takes
     /// the selection so far as its row mask: the caller's admission and the
-    /// filter bound it, and every row it returns is checked against it. No SQL
-    /// describes the result, so the selection is marked `masked`.
+    /// filter bound it, and every row it returns is checked against it. SQL alone
+    /// cannot describe the resulting intersection.
     pub(crate) async fn apply_contains(
         &mut self,
         contains: Option<&[Contains]>,
@@ -830,15 +828,7 @@ impl PreparedReader {
         if selected.max_len() == Some(0) {
             selected = Arc::new(RowAddrMask::allow_nothing());
         }
-        self.current.filter = Some(FilterSelection {
-            predicate: self
-                .current
-                .filter
-                .as_ref()
-                .map_or_else(|| "true".into(), |filter| filter.predicate.clone()),
-            eligible: selected,
-            masked: true,
-        });
+        self.restrict_to_matches(selected);
         Ok(())
     }
     /// The rows of `selected` that the condition matches. The scan returns a

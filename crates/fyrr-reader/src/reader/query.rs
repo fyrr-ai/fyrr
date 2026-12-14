@@ -38,20 +38,45 @@ impl PreparedReader {
         }
     }
     pub(crate) fn selected_rows(&self) -> &Arc<RowAddrMask> {
-        self.current
-            .filter
-            .as_ref()
-            .map_or(self.rows.eligible(), |filter| &filter.eligible)
+        match &self.current.filter {
+            None => self.rows.eligible(),
+            Some(
+                FilterSelection::Sql { eligible, .. } | FilterSelection::Masked { eligible, .. },
+            ) => eligible,
+        }
     }
+
+    /// Retain the scalar part without copying it. The intersection with the
+    /// text matches now also has to be enforced by row address.
+    pub(crate) fn restrict_to_matches(&mut self, eligible: Arc<RowAddrMask>) {
+        let predicate = match self.current.filter.take() {
+            None => None,
+            Some(FilterSelection::Sql { predicate, .. }) => Some(predicate),
+            Some(FilterSelection::Masked { predicate, .. }) => predicate,
+        };
+        self.current.filter = Some(FilterSelection::Masked {
+            predicate,
+            eligible,
+        });
+    }
+
+    pub(super) fn required_mask(&self) -> Option<&RowAddrMask> {
+        match &self.current.filter {
+            Some(FilterSelection::Masked { eligible, .. }) => Some(eligible),
+            _ => None,
+        }
+    }
+
     pub(crate) fn request_predicate(&self) -> Result<String> {
         let grant = self.admission_predicate()?;
         Ok(self.with_request_filter(&grant).unwrap_or(grant))
     }
     fn with_request_filter(&self, grant: &str) -> Option<String> {
-        self.current
-            .filter
-            .as_ref()
-            .map(|filter| format!("({grant}) AND ({})", filter.predicate))
+        let predicate = match self.current.filter.as_ref()? {
+            FilterSelection::Sql { predicate, .. } => predicate,
+            FilterSelection::Masked { predicate, .. } => predicate.as_ref()?,
+        };
+        Some(format!("({grant}) AND ({predicate})"))
     }
     fn lexical_needs_sql(&self, text: &TextMatch) -> bool {
         Self::fts_requires_sql_prefilter(&self.dataset, &self.generation.publication.indexes, text)
@@ -175,11 +200,7 @@ impl PreparedReader {
         if let Ok(text) = &text
             && let Some(eligible) = self.lexical_selection(args, text).await?
         {
-            self.current.filter = Some(FilterSelection {
-                predicate: "true".into(),
-                eligible: Arc::new(eligible),
-                masked: true,
-            });
+            self.restrict_to_matches(Arc::new(eligible));
         } else {
             self.apply_contains(
                 args.members.contains.as_deref(),
@@ -435,9 +456,11 @@ impl PreparedReader {
         let mut arms = Vec::new();
         let mut documents = 0;
         let mut rescored = 0;
-        for (index, (filter, sub)) in filters.iter().zip(subs).enumerate() {
-            if let Some(sql) = filter {
-                if let std::collections::btree_map::Entry::Vacant(slot) = masks.entry(sql) {
+        for (index, (filter, sub)) in filters.into_iter().zip(subs).enumerate() {
+            let selection = if let Some(predicate) = filter {
+                let retained = if let Some(rows) = masks.get(&predicate) {
+                    rows
+                } else {
                     if retained_bytes > 0 {
                         mask_claims.push(
                             self.namespace
@@ -446,24 +469,28 @@ impl PreparedReader {
                                 .ok_or(Busy)?,
                         );
                     }
-                    let selection = self.scan_filter(sql.clone()).await?;
-                    let selection =
-                        (selection.eligible.max_len().unwrap_or(0) != 0).then_some(selection);
-                    retained_bytes = selection
-                        .as_ref()
-                        .map_or(0, |f| f.eligible.deep_size_of() as u64);
-                    slot.insert(selection);
-                }
-                if masks[sql].is_none() {
+                    let rows = self.scan_filter(&predicate).await?;
+                    let rows = (rows.max_len().unwrap_or(0) != 0).then_some(rows);
+                    retained_bytes = rows.as_ref().map_or(0, |mask| mask.deep_size_of() as u64);
+                    masks.entry(predicate.clone()).or_insert(rows)
+                };
+                let Some(eligible) = retained.clone() else {
                     continue;
-                }
-            }
+                };
+                Some(FilterSelection::Sql {
+                    predicate,
+                    eligible,
+                })
+            } else {
+                None
+            };
             documents += sub.limit as usize;
             rescored =
                 rescored.max(self.decoded_numbers(sub.vector_attribute.as_deref(), RESCORED_ROWS)?);
-            arms.push((index, sub));
+            arms.push((index, sub, selection));
         }
         self.stage(&mut telemetry, "predicate", start, counters);
+        drop(masks);
         if arms.is_empty() {
             return Ok(self.nothing_admitted());
         }
@@ -474,8 +501,8 @@ impl PreparedReader {
         let runtime = self.query_embeddings.clone();
         let texts: Vec<&str> = arms
             .iter()
-            .filter(|(_, sub)| !sub.has_dense())
-            .filter_map(|(_, sub)| sub.query.as_deref())
+            .filter(|(_, sub, _)| !sub.has_dense())
+            .filter_map(|(_, sub, _)| sub.query.as_deref())
             .collect();
         let mut work = runtime.prepare(&texts)?;
         // A request waiting for the provider gives its slot to another and keeps
@@ -509,9 +536,9 @@ impl PreparedReader {
         let dataset = self.dataset.clone();
         let text = TextMatch::default();
         let prefilter =
-            arms.iter().any(|(_, sub)| sub.query.is_some()) && self.lexical_needs_sql(&text);
-        for (index, sub) in arms {
-            self.current.filter = filters[index].as_ref().and_then(|sql| masks[sql].clone());
+            arms.iter().any(|(_, sub, _)| sub.query.is_some()) && self.lexical_needs_sql(&text);
+        for (index, sub, selection) in arms {
+            self.current.filter = selection;
             let vector = match sub.dense_key() {
                 Some(key) => Ok(Arc::<[f32]>::from(key.as_ref())),
                 None => embedded
@@ -590,7 +617,6 @@ impl PreparedReader {
         // Every row was admitted by the caller's permissions and its own
         // sub-query's filter; reranking and hydration check the permissions again.
         self.current.filter = None;
-        drop(masks);
         drop(mask_claims);
         let queries: Vec<&str> = subs
             .iter()
@@ -812,7 +838,7 @@ impl PreparedReader {
                 && query_index == *completion_query
                 && completion.is_none()
                 // The recall reference scans by SQL, which `contains` is not.
-                && self.current.filter.as_ref().is_none_or(|f| !f.masked)
+                && self.required_mask().is_none()
                 // The recall reference searches the built-in vector.
                 && args.search.vector_attribute.is_none()
             {
