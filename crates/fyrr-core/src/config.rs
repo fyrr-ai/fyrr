@@ -719,21 +719,24 @@ pub struct VectorSearch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = RESCORE_MIN, max = RESCORE_MAX))]
     pub rescore_candidates: Option<usize>,
+    /// Rank partitions by cosine similarity on the warm, unfiltered primary cosine index.
+    #[serde(default)]
+    pub cosine_routing: bool,
 }
 
 impl Config {
-    /// Probe floor and optional initial rescore depth of the namespace being served.
-    pub fn vector_search(&self) -> (usize, Option<usize>) {
-        let options = self
-            .reader
+    /// Overrides for the namespace being served.
+    pub fn vector_search(&self) -> VectorSearch {
+        self.reader
             .vector_search
             .get(&self.namespace.name)
             .copied()
-            .unwrap_or_default();
-        (
-            options.nprobes.unwrap_or(self.reader.nprobes),
-            options.rescore_candidates,
-        )
+            .unwrap_or_default()
+    }
+
+    /// Minimum partitions to probe after applying the namespace override.
+    pub fn vector_nprobes(&self) -> usize {
+        self.vector_search().nprobes.unwrap_or(self.reader.nprobes)
     }
 }
 

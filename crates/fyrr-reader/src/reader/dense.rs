@@ -64,10 +64,15 @@ impl FilterPlan {
     }
 }
 
-fn partition_order(index: &dyn VectorIndex, query: &Query) -> Result<(UInt32Array, Float32Array)> {
+fn partition_order(
+    index: &dyn VectorIndex,
+    query: &Query,
+    cosine_routing: bool,
+) -> Result<(UInt32Array, Float32Array)> {
     if index.metric_type() == lance_linalg::distance::DistanceType::Cosine
         && let Some(centers) = index.ivf_model().centroids_array()
-        && let Some(order) = crate::routing::widened_order(centers, query.key.as_ref())
+        && let Some(order) =
+            crate::routing::centroid_order(centers, query.key.as_ref(), cosine_routing)
     {
         return Ok(order);
     }
@@ -531,7 +536,7 @@ impl PreparedReader {
                 wanted,
                 DENSE_CANDIDATES,
                 self.generation.reservation.warm() && self.current.filter.is_none() && !exact,
-                self.config.vector_search().0,
+                self.config.vector_nprobes(),
                 telemetry,
             )
             .await?;
@@ -566,12 +571,12 @@ impl PreparedReader {
             return Ok((Vec::new(), false));
         }
         let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
-        let (nprobes, rescore_candidates) = self.config.vector_search();
+        let nprobes = self.config.vector_nprobes();
         let mut shortlist = k * RESCORE_INITIAL;
         // Filter cost and flat-distance expansion keep their own pool. A tie
         // at the cutoff can still widen an explicitly chosen initial depth.
         if self.current.filter.is_none()
-            && let Some(depth) = rescore_candidates
+            && let Some(depth) = self.config.vector_search().rescore_candidates
         {
             shortlist = depth;
         } else if self.config.namespace.settings.dense_rq_bits == 1 {
@@ -1045,7 +1050,9 @@ impl PreparedReader {
         } else {
             key
         };
-        let (nprobes, _) = self.config.vector_search();
+        let nprobes = self.config.vector_nprobes();
+        let cosine_routing =
+            self.current.filter.is_none() && self.config.vector_search().cosine_routing;
         let tasks = scoring_tasks(
             width,
             maps,
@@ -1092,7 +1099,7 @@ impl PreparedReader {
             let (partitions, distances) = if share && let Some(order) = &ranking {
                 order
             } else {
-                ranking.insert(partition_order(index.as_ref(), &query)?)
+                ranking.insert(partition_order(index.as_ref(), &query, cosine_routing)?)
             };
             let (selected, selected_distances, _) = take_probes(
                 partitions

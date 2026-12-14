@@ -232,7 +232,7 @@ impl PreparedReader {
             identity,
             scope: scope::RequestScope::new(config.reader.http.is_some()),
             rows: RowSelection::Pending,
-            fallback_probes: config.vector_search().0.saturating_mul(2),
+            fallback_probes: config.vector_nprobes().saturating_mul(2),
             mirror,
             query_embeddings,
             reranker,

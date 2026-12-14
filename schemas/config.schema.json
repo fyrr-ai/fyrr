@@ -1256,6 +1256,11 @@
           "minimum": 76,
           "description": "Initial candidates for exact rescoring on the warm, unfiltered primary index.\nTies may expand the pool.",
           "maximum": 1200
+        },
+        "cosine_routing": {
+          "type": "boolean",
+          "description": "Rank partitions by cosine similarity on the warm, unfiltered primary cosine index.",
+          "default": false
         }
       },
       "description": "Search overrides for one namespace. Unset fields follow the reader defaults."

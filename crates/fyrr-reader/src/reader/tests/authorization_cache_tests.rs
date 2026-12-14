@@ -692,8 +692,8 @@ async fn maps_come_with_the_first_dense_search(
     config.reader.vector_search.insert(
         config.namespace.name.clone(),
         fyrr_core::config::VectorSearch {
-            nprobes: None,
             rescore_candidates: Some(96),
+            ..Default::default()
         },
     );
     let tuned = second.search(&dense).await.unwrap();
