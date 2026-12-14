@@ -1,5 +1,5 @@
-use super::filters::{field_type, scalar_type};
 use super::*;
+use crate::filter::{field_type, scalar_type};
 use crate::search::column;
 use arrow_array::{
     BooleanArray, FixedSizeBinaryArray, Float64Array, Int64Array, StringArray,

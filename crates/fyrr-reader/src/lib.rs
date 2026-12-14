@@ -16,6 +16,7 @@ pub mod embedding;
 mod error;
 mod excerpt;
 mod file_digest;
+mod filter;
 mod generation;
 mod hashing;
 mod http;
@@ -43,11 +44,11 @@ pub use auth::PublishedKeys;
 pub use auth::{MAX_BEARER_BYTES, bearer};
 pub use error::{IndexVerificationError, ReaderError};
 pub use excerpt::{analyzer_params, fts_params};
+pub use filter::filter_sql;
 pub use http::V1_ROUTES;
 /// Entry points of the fuzz targets in `fuzz/`; `cargo fuzz` alone builds them.
 #[cfg(fuzzing)]
 pub use http::fuzz as fuzzing;
-pub use tools::filter_sql;
 
 /// The repository root, read at run time: a path compiled into the test
 /// executable would tie it to one checkout.

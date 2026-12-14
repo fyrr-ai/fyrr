@@ -410,8 +410,9 @@ impl PreparedReader {
         self.current.filter = None;
         // An unknown field or a mistyped value is refused even when nothing
         // matches, before any scan. Each filter is compiled once.
-        let compile =
-            |tree: &_| crate::filter_sql(tree, &self.manifest.settings.namespace.attributes);
+        let compile = |tree: &_| {
+            crate::filter::filter_sql(tree, &self.manifest.settings.namespace.attributes)
+        };
         let request_filter = args
             .search
             .filter_tree()
@@ -435,7 +436,7 @@ impl PreparedReader {
                 )?;
                 let present =
                     self.present_vector(sub.vector_attribute.as_deref(), sub.query.is_some())?;
-                Ok(crate::tools::selection_filter(sql, present))
+                Ok(crate::filter::selection_filter(sql, present))
             })
             .collect::<Result<Vec<_>>>()?;
         let limit_sum: usize = subs.iter().map(|sub| sub.limit as usize).sum();

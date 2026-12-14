@@ -66,6 +66,10 @@ loader.exec_module(rows)
             ["crates/fyrr-reader/src/tools/filters.rs"],
             [*READ, "local: identity", "local storage: reader requests"],
         ),
+        (
+            ["crates/fyrr-reader/src/filter.rs"],
+            [*READ, "local: identity", "local storage: reader requests"],
+        ),
         (["crates/fyrr-reader/src/mirror/range.rs"], READ + STORAGE_READER),
         # A fetch and its cursor: the reader's `local storage` rows and the
         # identity row, which fetch with a cursor across keys and roles.
@@ -202,6 +206,7 @@ loader.exec_module(rows)
         "reader-serve",
         "storage-tests",
         "reader-document-scan",
+        "reader-filter-compiler",
         "reader-mirror-module",
         "reader-fetch",
         "reader-fetch-types",

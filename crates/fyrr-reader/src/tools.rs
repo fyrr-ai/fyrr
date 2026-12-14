@@ -170,7 +170,6 @@ fn ordering(name: &str, ascending: bool) -> ColumnOrdering {
         nulls_first: ascending,
     }
 }
-pub(crate) use fyrr_core::limits::record_revision as revision;
 fn clip(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(text.len().min(max))]
 }
@@ -179,8 +178,6 @@ mod fetch;
 mod filters;
 #[cfg(test)]
 pub(crate) use filters::ContainsScan;
-pub use filters::filter_sql;
-pub(crate) use filters::selection_filter;
 mod page;
 
 #[cfg(test)]

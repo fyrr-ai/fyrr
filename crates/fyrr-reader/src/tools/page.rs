@@ -1,5 +1,6 @@
 use super::fetch::SharedFetch;
 use super::*;
+use fyrr_core::limits::record_revision;
 use std::fmt::Write as _;
 
 // Older publications can lack the length. Such a row is read and clipped
@@ -344,7 +345,7 @@ impl PreparedReader {
             let root = roots.value(key);
             let record = records.value(key);
             let full = texts.value(row);
-            let token = revision(source, root, record, full);
+            let token = record_revision(source, root, record, full);
             let (text, span_start) = if let Some(window) = window {
                 if token.as_str() != window.revision.as_str() {
                     result.document_changed = true;
