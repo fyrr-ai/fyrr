@@ -73,14 +73,6 @@ impl Reranker {
     pub(crate) fn new() -> Result<Self> {
         Self::charging(Arc::default())
     }
-    pub(crate) fn http() -> Option<reqwest::Client> {
-        reqwest::Client::builder()
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .ok()
-    }
     /// A client whose calls are charged to `spent`, shared with other clients.
     pub(crate) fn charging(spent: Arc<AtomicU64>) -> Result<Self> {
         Ok(Self {

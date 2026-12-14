@@ -310,7 +310,7 @@ async fn query_embedding_metrics_count_cache_hits_misses_calls_and_retries() {
 #[tokio::test]
 async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_expiry() {
     use axum::{Json, Router, http::StatusCode, routing::post};
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let requests = Arc::new(AtomicUsize::new(0));
     let app = Router::new().route(
@@ -352,10 +352,8 @@ async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_exp
         limit_microusd: 1000,
         max_call_microusd: 10,
     });
-    let spent = Arc::new(AtomicU64::new(0));
-    let cache =
-        QueryEmbeddings::charging(&config, Arc::new(Semaphore::new(1024)), Arc::clone(&spent))
-            .unwrap();
+    let spent = crate::provider::Spent::default();
+    let cache = QueryEmbeddings::charging(&config, Arc::new(Semaphore::new(1024)), &spent).unwrap();
 
     // 1. Expired deadline at entry harvests both entries cached after `prepare`
     //    and already-resolved in-flight calls, degrading only unresolved misses
@@ -404,7 +402,7 @@ async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_exp
     ));
     assert_eq!(work.vectors[3], Err(ReaderError::EmbeddingTimeout));
     assert_eq!(requests.load(Ordering::Relaxed), 0);
-    assert_eq!(spent.load(Ordering::Relaxed), 0);
+    assert_eq!(spent.embedding.load(Ordering::Relaxed), 0);
     drop(resolved_call);
 
     // 2. `wait_batch` uses a biased deadline select so an expired deadline
@@ -468,7 +466,7 @@ async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_exp
         Err(ReaderError::EmbeddingTimeout)
     );
     assert_eq!(requests.load(Ordering::Relaxed), 0);
-    assert_eq!(spent.load(Ordering::Relaxed), 0);
+    assert_eq!(spent.embedding.load(Ordering::Relaxed), 0);
     drop(shared_refused_expired);
 
     let mut work_retry_ok = cache.prepare(&["subset-ok"]).unwrap();

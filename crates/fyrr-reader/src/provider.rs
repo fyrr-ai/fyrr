@@ -24,10 +24,15 @@ enum ClientKind {
 }
 impl ClientKind {
     fn build(self) -> Option<reqwest::Client> {
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         match self {
-            Self::Embedding(timeout) => crate::embedding::EmbeddingClient::http(timeout),
-            Self::Rerank => crate::rerank::Reranker::http(),
+            Self::Embedding(timeout) => client
+                .connect_timeout(timeout.min(std::time::Duration::from_secs(5)))
+                .timeout(timeout),
+            Self::Rerank => client.http1_only().retry(reqwest::retry::never()),
         }
+        .build()
+        .ok()
     }
 }
 
@@ -110,33 +115,21 @@ struct Clients {
 }
 
 impl Spent {
-    /// A namespace's query embeddings, charged to `memory` and this process's
-    /// spend, over the process's per-runtime HTTP client pool of their timeout.
-    pub(crate) fn query_embeddings(
-        &self,
-        config: &fyrr_core::config::EmbeddingConfig,
-        memory: Arc<tokio::sync::Semaphore>,
-    ) -> crate::error::Result<Arc<crate::embedding::QueryEmbeddings>> {
-        crate::embedding::QueryEmbeddings::charging_with(
-            config,
-            memory,
-            self.embedding.clone(),
-            |timeout| {
-                {
-                    let clients = crate::sync::lock(&self.clients.embedding);
-                    if let Some((_, client)) = clients.iter().find(|(each, _)| *each == timeout) {
-                        return Some(client.clone());
-                    }
-                }
-                let built = Arc::new(RuntimeHttp::new_embedding(timeout)?);
-                let mut clients = crate::sync::lock(&self.clients.embedding);
-                if let Some((_, client)) = clients.iter().find(|(each, _)| *each == timeout) {
-                    return Some(client.clone());
-                }
-                clients.push((timeout, built.clone()));
-                Some(built)
-            },
-        )
+    /// Share a runtime pool only between clients with the same attempt timeout.
+    pub(crate) fn embedding_http(&self, timeout: std::time::Duration) -> Option<Arc<RuntimeHttp>> {
+        {
+            let clients = crate::sync::lock(&self.clients.embedding);
+            if let Some((_, client)) = clients.iter().find(|(each, _)| *each == timeout) {
+                return Some(client.clone());
+            }
+        }
+        let built = Arc::new(RuntimeHttp::new_embedding(timeout)?);
+        let mut clients = crate::sync::lock(&self.clients.embedding);
+        if let Some((_, client)) = clients.iter().find(|(each, _)| *each == timeout) {
+            return Some(client.clone());
+        }
+        clients.push((timeout, built.clone()));
+        Some(built)
     }
     /// The reranker that charges this process's spend: the live one, or a new one.
     pub(crate) fn reranker(&self) -> crate::error::Result<Arc<crate::rerank::Reranker>> {
