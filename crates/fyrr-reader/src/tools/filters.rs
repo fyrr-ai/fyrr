@@ -5,8 +5,9 @@ use arrow_schema::SortOptions;
 use fyrr_core::attributes::{AttributeSchema, AttributeType, parse_datetime, parse_uuid};
 use fyrr_core::limits::mcp::{MAX_REGEX_BYTES, MAX_REGEX_PROGRAM_BYTES};
 use lance::dataset::scanner::ColumnOrdering;
-use lance::deps::datafusion::physical_plan::execution_plan::{
-    ChildrenPropertiesMode, ReplaceChildrenOptions,
+use lance::deps::datafusion::physical_plan::{
+    ExecutionPlan,
+    execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions},
 };
 use lance::io::exec::{
     filtered_read::{EvaluatedIndex, FilteredReadExec},
@@ -472,6 +473,43 @@ impl PreparedReader {
         Some((allowed, count))
     }
 
+    /// Reuse an exact scalar result for a row-ID scan. On partial coverage,
+    /// feed the evaluated batch back to the read so it executes the index once.
+    pub(crate) async fn exact_index_rows(
+        dataset: &lance::Dataset,
+        plan: &mut Arc<dyn ExecutionPlan>,
+    ) -> Result<Option<(RowAddrTreeMap, u64)>> {
+        if let Some(read) = plan.downcast_ref::<FilteredReadExec>()
+            && read.options().refine_filter.is_none()
+            && read.options().overlay_block.is_none()
+            && let Some(input) = read.index_input()
+            && let Some(scalar) = input.downcast_ref::<ScalarIndexExec>()
+            && !scalar.expr().needs_recheck()
+            && !dataset.manifest().uses_stable_row_ids()
+            && dataset.iter_fragments().all(|f| f.deletion_file.is_none())
+        {
+            let mut stream = input
+                .execute(0, Arc::default())
+                .map_err(|_| StorageUnavailable)?;
+            let batch = stream
+                .try_next()
+                .await
+                .map_err(|_| StorageUnavailable)?
+                .ok_or(StorageUnavailable)?;
+            let index = EvaluatedIndex::try_from_arrow(&batch).map_err(|_| StorageUnavailable)?;
+            if let Some(rows) = Self::indexed_rows(dataset, &index) {
+                return Ok(Some(rows));
+            }
+            *plan = Arc::clone(plan)
+                .replace_children(
+                    vec![Arc::new(RecordBatchExec::new(batch))],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+                .map_err(|_| StorageUnavailable)?;
+        }
+        Ok(None)
+    }
+
     /// The rows of `dataset` that satisfy `predicate`, which is the admission
     /// predicate and the request filter. The scan carries no row mask, so
     /// Lance answers both sides from their scalar indexes; an external mask
@@ -490,39 +528,12 @@ impl PreparedReader {
             .create_plan()
             .await
             .map_err(|_| Self::scan_failed(&scan))?;
-        if let Some(read) = plan.downcast_ref::<FilteredReadExec>()
-            && read.options().refine_filter.is_none()
-            && read.options().overlay_block.is_none()
-            && let Some(input) = read.index_input()
-            && let Some(scalar) = input.downcast_ref::<ScalarIndexExec>()
-            && !scalar.expr().needs_recheck()
-            && !dataset.manifest().uses_stable_row_ids()
-            && dataset.iter_fragments().all(|f| f.deletion_file.is_none())
-        {
-            // ScalarIndexExec emits one batch. Keep it for the same read if
-            // the index covers only part of this publication.
-            let mut stream = input
-                .execute(0, Arc::default())
-                .map_err(|_| StorageUnavailable)?;
-            let batch = stream
-                .try_next()
-                .await
-                .map_err(|_| StorageUnavailable)?
-                .ok_or(StorageUnavailable)?;
-            let index = EvaluatedIndex::try_from_arrow(&batch).map_err(|_| StorageUnavailable)?;
-            if let Some((allowed, count)) = Self::indexed_rows(dataset, &index) {
-                if !admitted.selects_all(&allowed) {
-                    return Err(AuthorizationUnavailable);
-                }
-                Self::mask_measured("filter", started, count);
-                return Ok(allowed);
+        if let Some((allowed, count)) = Self::exact_index_rows(dataset, &mut plan).await? {
+            if !admitted.selects_all(&allowed) {
+                return Err(AuthorizationUnavailable);
             }
-            plan = plan
-                .replace_children(
-                    vec![Arc::new(RecordBatchExec::new(batch))],
-                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-                )
-                .map_err(|_| StorageUnavailable)?;
+            Self::mask_measured("filter", started, count);
+            return Ok(allowed);
         }
         let (mut allowed, mut scanned) = (RowAddrTreeMap::new(), 0u64);
         let mut stream = execute_plan(plan, Default::default()).map_err(|_| StorageUnavailable)?;
