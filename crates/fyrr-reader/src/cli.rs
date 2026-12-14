@@ -53,14 +53,16 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
     if matches!(command, ReaderCommand::Search { .. }) {
         loaded.config.reader.http = None;
     }
+    let serving = matches!(command, ReaderCommand::Serve);
+    let serving_http = serving && loaded.config.reader.http.is_some();
     // The HTTP reader needs a way to authenticate callers; the file stays valid
     // for the writer without one (see `Config::http_authentication_missing`).
-    if matches!(command, ReaderCommand::Serve) && loaded.config.http_authentication_missing() {
+    if serving && loaded.config.http_authentication_missing() {
         eprintln!("error: configuration_invalid");
         return ExitCode::from(exit::CONFIG);
     }
     // SDK dispatch stays ordered on one reactor; native work uses the bounded workers.
-    let runtime = if matches!(command, ReaderCommand::Serve) {
+    let runtime = if serving {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -74,10 +76,7 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
         let mut reader = match crate::search::PreparedReader::open(&loaded.config).await {
             // Over HTTP a reader is not ready, and does not exit, until its
             // namespace has a first content publication (#926).
-            Err(PublicationUnavailable)
-                if matches!(command, ReaderCommand::Serve)
-                    && loaded.config.reader.http.is_some() =>
-            {
+            Err(PublicationUnavailable) if serving_http => {
                 return crate::http::serve_once_published(&loaded.config).await;
             }
             opened => opened?,
@@ -92,7 +91,8 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
                 println!("{}", reader.readiness());
                 Ok(())
             }
-            ReaderCommand::Serve => crate::serve::serve(reader).await,
+            ReaderCommand::Serve if serving_http => crate::http::serve(reader, None).await,
+            ReaderCommand::Serve => crate::serve::serve_stdio(reader).await,
             ReaderCommand::Search {
                 query,
                 limit,

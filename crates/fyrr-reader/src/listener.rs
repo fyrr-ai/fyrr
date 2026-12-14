@@ -7,6 +7,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// A connection is HTTP/1 and serves one request at a time, so this also
+/// bounds the requests in flight.
+const MAX_CONNECTIONS: usize = 64;
+pub(crate) const MAX_HEADERS: usize = 64;
+pub(crate) const MAX_HEADER_BYTES: usize = 32 * 1024;
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The pause after an accept error that is not one peer's.
 #[cfg(not(test))]
 pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
@@ -73,15 +80,7 @@ pub(crate) async fn serve_from(
     router: Router,
     stop: CancellationToken,
 ) {
-    serve_bounded(
-        name,
-        accept,
-        router,
-        stop,
-        crate::http::MAX_CONNECTIONS,
-        DRAIN_TIMEOUT,
-    )
-    .await;
+    serve_bounded(name, accept, router, stop, MAX_CONNECTIONS, DRAIN_TIMEOUT).await;
 }
 
 async fn serve_bounded(
@@ -141,7 +140,7 @@ async fn serve_bounded(
             }
             continue;
         };
-        connections.spawn(crate::http::serve_connection(
+        connections.spawn(serve_connection(
             socket,
             router.clone(),
             stop.clone(),
@@ -153,6 +152,118 @@ async fn serve_bounded(
     let finish = async { while connections.join_next().await.is_some() {} };
     if tokio::time::timeout(drain_timeout, finish).await.is_err() {
         connections.abort_all();
+    }
+}
+
+async fn serve_connection(
+    socket: tokio::net::TcpStream,
+    router: Router,
+    drain: CancellationToken,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let _permit = permit;
+    let io = hyper_util::rt::TokioIo::new(WriteStall::new(socket));
+    let service = hyper_util::service::TowerToHyperService::new(router);
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .max_buf_size(MAX_HEADER_BYTES)
+        .max_headers(MAX_HEADERS)
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(IO_TIMEOUT);
+    let connection = builder.serve_connection(io, service);
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = &mut connection => return,
+        () = drain.cancelled() => {},
+    }
+    connection.as_mut().graceful_shutdown();
+    let _ = connection.await;
+}
+
+/// A connection whose writes fail with `TimedOut` once one makes no progress
+/// for `IO_TIMEOUT`: a peer that stops reading its response cannot hold the
+/// response's claims (admission slot, memory) or the connection permit past
+/// that, as hyper bounds only the header read.
+struct WriteStall<S> {
+    socket: S,
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteStall<S> {
+    fn new(socket: S) -> Self {
+        Self {
+            socket,
+            stalled: None,
+        }
+    }
+
+    /// `poll`, or `TimedOut` once writes have been pending for `IO_TIMEOUT`.
+    fn progress<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if poll.is_ready() {
+            self.stalled = None;
+            return poll;
+        }
+        let stalled = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(IO_TIMEOUT)));
+        match stalled.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(ErrorKind::TimedOut.into())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteStall<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteStall<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.socket).poll_write(cx, buf);
+        self.progress(cx, poll)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.socket).poll_write_vectored(cx, bufs);
+        self.progress(cx, poll)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let poll = std::pin::Pin::new(&mut self.socket).poll_flush(cx);
+        self.progress(cx, poll)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let poll = std::pin::Pin::new(&mut self.socket).poll_shutdown(cx);
+        self.progress(cx, poll)
     }
 }
 

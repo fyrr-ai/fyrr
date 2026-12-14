@@ -148,10 +148,7 @@ where
     }
 }
 
-pub(crate) async fn serve(reader: PreparedReader) -> Result<()> {
-    if reader.namespace.config.reader.http.is_some() {
-        return crate::http::serve(reader, None).await;
-    }
+pub(crate) async fn serve_stdio(reader: PreparedReader) -> Result<()> {
     let service = start(reader).await?;
     let transport = StdioTransport {
         inner: rmcp::transport::async_rw::AsyncRwTransport::new_server(

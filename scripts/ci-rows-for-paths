@@ -48,8 +48,10 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # reader's authentication, HTTP and serving code select it, and the fetch
     # code below.
     ("crates/fyrr-reader/src/auth.rs", IDENTITY),
+    ("crates/fyrr-reader/src/cli.rs", IDENTITY),
     ("crates/fyrr-reader/src/http.rs", IDENTITY),
     ("crates/fyrr-reader/src/http/*", IDENTITY),
+    ("crates/fyrr-reader/src/listener.rs", IDENTITY),
     ("crates/fyrr-reader/src/serve.rs", IDENTITY),
     ("crates/fyrr-reader/src/serve/*", IDENTITY),
     # The documents a count, an aggregate and `list_filters` scan: one row each

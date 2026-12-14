@@ -434,7 +434,7 @@ pub(crate) struct Room {
     pub(crate) asks: mpsc::UnboundedSender<(String, Arc<RoomReply>)>,
     pub(crate) reply: Arc<RoomReply>,
 }
-pub(crate) use stdio::serve;
+pub(crate) use stdio::serve_stdio;
 
 #[cfg(test)]
 use stdio::StdioTransport;
