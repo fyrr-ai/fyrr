@@ -2839,6 +2839,47 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
             &[("title", "RED hat"), ("title", "shoes hat")],
             &[0, 1],
         ),
+        // The previous request cached "RED hat". Narrow the remaining scans.
+        (
+            vec![
+                any("title", "RED hat"),
+                any("title", "red blue coat"),
+                any("title", "hat čepice bag"),
+            ],
+            &[
+                ("title", "RED hat"),
+                ("title", "hat čepice bag"),
+                ("title", "red blue coat"),
+            ],
+            &[1],
+        ),
+        (
+            vec![
+                any("title", "red blue šála"),
+                any("title", "red coat shoes bag shirt"),
+                any("title", "hat čepice bag scarf"),
+            ],
+            &[
+                ("title", "hat čepice bag scarf"),
+                ("title", "red blue šála"),
+                ("title", "red coat shoes bag shirt"),
+            ],
+            &[1],
+        ),
+        (
+            vec![
+                any("title", "red blue bag"),
+                cond("title", Some("red shoes red")),
+            ],
+            &[("title", "red shoes red"), ("title", "red blue bag")],
+            &[0],
+        ),
+        // A three-term scan would need twice the original term slots.
+        (
+            vec![any("title", "red blue"), any("title", "shoes čepice bag")],
+            &[("title", "red blue"), ("title", "shoes čepice bag")],
+            &[0],
+        ),
         (
             vec![any("title", "shoes bag"), cond("title", Some("red"))],
             &[("title", "shoes bag"), ("title", "red")],
@@ -2862,14 +2903,16 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         // posting-list read for the second condition.
         for state in [GenerationState::Cold, GenerationState::Serving] {
             reader.generation_state = state;
-            reader.order_contains(&mut validated).await;
+            assert_eq!(
+                reader.contains_steps(&mut validated).await.count(),
+                conditions.len()
+            );
             assert!(std::ptr::eq(validated[0].0, &conditions[0]));
-            assert_eq!(reader.contains_steps(&validated).count(), conditions.len());
         }
         reader.generation_state = GenerationState::WarmReady;
-        reader.order_contains(&mut validated).await;
         let planned: Vec<_> = reader
-            .contains_steps(&validated)
+            .contains_steps(&mut validated)
+            .await
             .map(|step| (step.attribute, step.joined()))
             .collect();
         let expected: Vec<_> = steps.iter().map(|&(a, t)| (a, t.to_owned())).collect();
