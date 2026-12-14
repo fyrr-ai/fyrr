@@ -136,42 +136,16 @@ async fn open_fts_segments(
 }
 
 impl PreparedReader {
-    /// Estimate the union and the other match from the same full-text index.
-    /// Two terms give a lower bound on a longer union, with bounded work.
+    /// One batched lookup per local segment. A missing statistic only
+    /// rules out reordering, never the query itself.
     pub(crate) async fn match_frequencies(
         &self,
         attribute: &str,
-        any: &str,
-        other: &str,
-        all: bool,
-    ) -> Option<(u64, u64)> {
-        let publication = &self.generation.publication;
-        let analyzer = self.full_text_analyzer(attribute);
-        if !matches!(
-            analyzer.tokenizer,
-            Tokenizer::Simple | Tokenizer::Whitespace
-        ) {
-            return None;
-        }
-        let mut tokenizer = publication.tokenizers.get(analyzer).ok()?.box_clone();
-        let terms = {
-            let mut stream = tokenizer.token_stream_for_search(any);
-            let first = stream.try_next().ok()??.text.clone();
-            let second = stream.try_next().ok()??.text.clone();
-            drop(stream);
-            let mut stream = tokenizer.token_stream_for_search(other);
-            let mut terms = vec![first, second, stream.try_next().ok()??.text.clone()];
-            if let Some(term) = stream.try_next().ok()? {
-                terms.push(term.text.clone());
-                if stream.try_next().ok()?.is_some() {
-                    return None;
-                }
-            }
-            terms
-        };
+        terms: &[String],
+    ) -> Option<Vec<usize>> {
         let segments = open_fts_segments(
             &self.dataset,
-            &publication.indexes,
+            &self.generation.publication.indexes,
             &TextMatch::index(attribute),
             attribute,
             IncompatibleIndex,
@@ -180,19 +154,12 @@ impl PreparedReader {
         .ok()?;
         let mut totals = vec![0usize; terms.len()];
         for index in segments {
-            let (_, _, counts) = index.bm25_stats_for_terms(&terms, None).await.ok()?;
+            let (_, _, counts) = index.bm25_stats_for_terms(terms, None).await.ok()?;
             for (total, count) in totals.iter_mut().zip(counts) {
                 *total += count;
             }
         }
-        // A conjunction is no larger than its rarest posting list, a
-        // disjunction no larger than the sum, even with repeated terms.
-        let rare = if all {
-            *totals[2..].iter().min()?
-        } else {
-            totals[2..].iter().copied().fold(0, usize::saturating_add)
-        } as u64;
-        Some((totals[0].max(totals[1]) as u64, rare))
+        Some(totals)
     }
 }
 
@@ -726,7 +693,7 @@ impl PreparedReader {
             && let [(attribute, 1.0)] = text.attributes.as_slice()
             && *attribute == condition.attribute
             && let Some(rows) = self.selected_rows().max_len()
-            && let Some(broad) = self.broad_before_rare(attribute, any, query, text.all_terms).await
+            && let Some((_, broad)) = self.selective_match(attribute, any, std::iter::once((query, text.all_terms))).await
             // Only pay for a separate scan when the filter itself is broad.
             && broad >= rows.div_ceil(10)
             && !Self::fts_requires_sql_prefilter(

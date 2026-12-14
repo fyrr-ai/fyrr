@@ -23,6 +23,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::{Arc, Weak};
 
+mod plan;
+
 /// The scalar type of a built-in field or of an attribute the namespace
 /// declares. An attribute name is a plain column name, and only a declared one
 /// gets here.
@@ -380,11 +382,13 @@ pub(crate) struct ContainsScan {
     /// The positions one term can have in one row, for a phrase; else 0.
     pub(crate) positions: u64,
 }
+type Condition<'a> = (&'a Contains, &'a str, bool);
+
 /// Adjacent conditions that can share a scan. Keep their original operators
 /// for individual scans if the combined query exceeds the memory budget.
 pub(crate) struct ContainsStep<'a> {
     pub(crate) attribute: &'a str,
-    conditions: &'a [(&'a Contains, &'a str, bool)],
+    conditions: &'a [Condition<'a>],
 }
 impl ContainsStep<'_> {
     pub(crate) fn joined(&self) -> String {
@@ -396,6 +400,10 @@ impl ContainsStep<'_> {
     }
 }
 impl ContainsScan {
+    fn term_slots(terms: u64) -> u64 {
+        terms.max(1).checked_next_power_of_two().unwrap_or(u64::MAX)
+    }
+
     /// What the scan with a limit of `bound` matches may hold. A selected row
     /// matches a string or a phrase once, so a scan of them holds at most the
     /// bound, one more than the selection; an array's elements can match more,
@@ -415,11 +423,7 @@ impl ContainsScan {
         if !self.array {
             matches = matches.min(bound);
         }
-        let slots = self
-            .terms
-            .max(1)
-            .checked_next_power_of_two()
-            .unwrap_or(u64::MAX);
+        let slots = Self::term_slots(self.terms);
         let per_match =
             CONTAINS_MATCH_BYTES.saturating_add(CONTAINS_TERM_BYTES.saturating_mul(slots));
         // Every partition, and the rows none covers, may match a row at once.
@@ -662,6 +666,21 @@ impl PreparedReader {
         ))
     }
 
+    /// A cached first condition can reduce the memory claim of every
+    /// subsequent scan. Only broad_filter may use the cached selection.
+    async fn cached_union(&self, attribute: &str, any: &str) -> bool {
+        let key = self.filter_key(self.selected_rows(), "contains", (attribute, any, false));
+        self.dataset
+            .session()
+            .file_metadata_cache()
+            .peek_resident_with_key(&key)
+            .await
+    }
+
+    fn broad_threshold(total: u64) -> u64 {
+        total / 2
+    }
+
     /// Reuse only a completed selection on the same publication and grant.
     /// The session's bounded, in-memory metadata cache holds only the digest
     /// and row addresses. Narrow, often unique filters would displace indexes.
@@ -692,7 +711,7 @@ impl PreparedReader {
         let rows = Arc::new(scan.await?);
         if let (Some(matches), Some(total)) = (rows.max_len(), input.max_len())
             && matches > 0
-            && matches >= total / 2
+            && matches >= Self::broad_threshold(total)
         {
             cache
                 .insert_with_key(
@@ -756,9 +775,8 @@ impl PreparedReader {
         } else {
             Arc::clone(self.selected_rows())
         };
-        self.order_contains(&mut validated).await;
         {
-            let mut steps = self.contains_steps(&validated);
+            let mut steps = self.contains_steps(&mut validated).await;
             while selected.max_len() != Some(0)
                 && let Some(step) = steps.next()
             {
@@ -822,117 +840,6 @@ impl PreparedReader {
             masked: true,
         });
         Ok(())
-    }
-    /// Choose scan order after validation and before grouping adjacent conditions.
-    pub(crate) async fn order_contains(&self, validated: &mut [(&Contains, &str, bool)]) {
-        // A broad OR can materialize almost the whole index. Run a rarer
-        // condition first on the same local scalar index. At most two terms
-        // cost no more than the original multi-term OR on that input.
-        if let [(left, any, false), (right, other, all)] = &*validated
-            && left.attribute == right.attribute
-            && self
-                .broad_before_rare(&left.attribute, any, other, *all)
-                .await
-                .is_some()
-        {
-            validated.swap(0, 1);
-        }
-    }
-
-    /// Return the estimated frequency of an uncached OR only if the
-    /// second condition is selective enough to run first.
-    pub(crate) async fn broad_before_rare(
-        &self,
-        attribute: &str,
-        any: &str,
-        other: &str,
-        all: bool,
-    ) -> Option<u64> {
-        if self.generation_state != crate::generation::GenerationState::WarmReady
-            || self.selected_rows().max_len() == Some(0)
-            || !matches!(
-                self.manifest.settings.namespace.attributes.get(attribute),
-                Some(AttributeType::String)
-            )
-        {
-            return None;
-        }
-        // A cached first condition needs no scan and can reduce the
-        // memory claim for the second. Only broad_filter may use it.
-        let key = self.filter_key(self.selected_rows(), "contains", (attribute, any, false));
-        if self
-            .dataset
-            .session()
-            .file_metadata_cache()
-            .peek_resident_with_key(&key)
-            .await
-        {
-            return None;
-        }
-        let (broad, rare) = self.match_frequencies(attribute, any, other, all).await?;
-        // Counts include other subjects' rows. Only move a condition
-        // that is sparse even relative to this request's input mask.
-        let rows = self.selected_rows().max_len()?;
-        (rare < broad && rare <= broad.min(rows).div_ceil(10)).then_some(broad)
-    }
-    /// Plan only the next run of adjacent scalar AND conditions. Preserve scan
-    /// order and skip tokenization after an earlier condition empties the mask.
-    /// Two array conditions can match different elements of the same row.
-    pub(crate) fn contains_steps<'a>(
-        &'a self,
-        mut validated: &'a [(&'a Contains, &'a str, bool)],
-    ) -> impl Iterator<Item = ContainsStep<'a>> + 'a {
-        std::iter::from_fn(move || {
-            let attribute = validated.first()?.0.attribute.as_str();
-            let count = self.conjunction_len(attribute, validated).max(1);
-            let (conditions, rest) = validated.split_at(count);
-            validated = rest;
-            Some(ContainsStep {
-                attribute,
-                conditions,
-            })
-        })
-    }
-    /// A space separates words for the simple and whitespace tokenizers.
-    /// A single-token `any` is a conjunction too. An empty condition must
-    /// still match nothing, even next to a real word.
-    fn conjunction_len(&self, attribute: &str, conditions: &[(&Contains, &str, bool)]) -> usize {
-        use fyrr_core::attributes::analyzer::Tokenizer;
-        // A combined match can read the next posting list even when the
-        // first has no visible rows. Only do that on a fully local mirror.
-        if self.generation_state != crate::generation::GenerationState::WarmReady
-            || conditions
-                .get(1)
-                .is_none_or(|(next, _, _)| next.attribute != attribute)
-            || !matches!(
-                self.manifest.settings.namespace.attributes.get(attribute),
-                Some(AttributeType::String)
-            )
-        {
-            return 0;
-        }
-        let analyzer = self.full_text_analyzer(attribute);
-        if !matches!(
-            analyzer.tokenizer,
-            Tokenizer::Simple | Tokenizer::Whitespace
-        ) {
-            return 0;
-        }
-        let Ok(tokenizer) = self.generation.publication.tokenizers.get(analyzer) else {
-            return 0;
-        };
-        let mut tokenizer = tokenizer.box_clone();
-        conditions
-            .iter()
-            .take_while(|(condition, text, all)| {
-                if condition.attribute != attribute {
-                    return false;
-                }
-                let mut stream = tokenizer.token_stream_for_search(text);
-                matches!(stream.try_next(), Ok(Some(_)))
-                    && (*all || matches!(stream.try_next(), Ok(None)))
-            })
-            .count()
     }
     /// The rows of `selected` that the condition matches. The scan returns a
     /// row once for each matching element of an array, so the matches can

@@ -128,6 +128,18 @@ requests = "local"
 snapshot = false
 
 [[step]]
+name = "a four-term alternative narrows two broad filters"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "one two three", contains = [{ attribute = "title", any = "čaj káva šťáva" }, { attribute = "title", any = "mlékem čaj citron cukr med" }, { attribute = "title", any = "POLEDNE! voda džus pivo" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "a rare three-term match in a denied row cannot admit it"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 2 }, contains = [{ attribute = "title", any = "ČAJ káva" }, { attribute = "title", any = "káva čaj voda" }, { attribute = "title", all = "soukromý čaj mlékem" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
 name = "one of two accessible ids"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "one two three", filter = { field = "root_id", op = "starts_with", value = "a" }, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
 requests = "local"
