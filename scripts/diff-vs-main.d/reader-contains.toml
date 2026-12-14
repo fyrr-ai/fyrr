@@ -79,6 +79,30 @@ requests = "local"
 snapshot = false
 
 [[step]]
+name = "reuse a broad title mask with lexical scoring"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "two three", contains = [{ attribute = "title", all = "ČAJ" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "narrow a broad alternative before scoring"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "one two three", contains = [{ attribute = "title", any = "ČAJ voda" }, { attribute = "title", all = "mlékem" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "one of two accessible ids"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "one two three", filter = { field = "root_id", op = "starts_with", value = "a" }, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "reuse the id mask with vector scoring"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 2 }, filter = { field = "root_id", op = "starts_with", value = "a" }, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
 name = "two conditions on an array"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "one two three", contains = [{ attribute = "tags", all = "čaj" }, { attribute = "tags", all = "mlékem" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
 snapshot = false

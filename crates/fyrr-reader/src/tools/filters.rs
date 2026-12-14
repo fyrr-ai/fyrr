@@ -21,7 +21,7 @@ use lance_index::scalar::{
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// The scalar type of a built-in field or of an attribute the namespace
 /// declares. An attribute name is a plain column name, and only a declared one
@@ -321,6 +321,33 @@ pub fn filter_sql(filter: &Filter, attributes: &AttributeSchema) -> Result<Strin
     }
 }
 
+/// A query can share a broad filter with a different ranking request on
+/// the same immutable input mask. A weak reference neither retains a grant
+/// nor lets a different grant reuse its address after eviction.
+struct FilterKey(String);
+
+struct FilterRows {
+    input: Weak<RowAddrMask>,
+    rows: Arc<RowAddrMask>,
+}
+
+impl lance_core::cache::CacheKey for FilterKey {
+    type ValueType = FilterRows;
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        self.0.as_str().into()
+    }
+    fn type_name() -> &'static str {
+        "fyrr.filter_rows"
+    }
+}
+
+impl lance::cache::DeepSizeOf for FilterRows {
+    fn deep_size_of_children(&self, _: &mut lance_core::deepsize::Context) -> usize {
+        // Charge spare bitmap capacity and per-container overhead as for an admission.
+        crate::search::row_masks::memory_bound(&self.rows)
+    }
+}
+
 /// What a full-text scan of a `contains` or `phrase` condition holds: Lance
 /// keeps every match until the scan ends, with a vector of the frequencies of
 /// the query's terms, and decodes the positions a phrase needs, one row at a
@@ -617,15 +644,76 @@ impl PreparedReader {
         }
         Ok(())
     }
+    /// Reuse only a completed selection on the same publication and grant.
+    /// The session's bounded, in-memory metadata cache holds only the digest
+    /// and row addresses. Narrow, often unique filters would displace indexes.
+    async fn broad_filter(
+        &self,
+        input: &Arc<RowAddrMask>,
+        kind: &'static str,
+        condition: impl Serialize,
+        scan: impl Future<Output = Result<RowAddrMask>>,
+    ) -> Result<Arc<RowAddrMask>> {
+        use fyrr_core::limits::{Json, digest_json};
+        // An intermediate selection is private to one request.
+        if self.generation_state != crate::generation::GenerationState::WarmReady
+            || !Arc::ptr_eq(input, self.rows.eligible())
+        {
+            return scan.await.map(Arc::new);
+        }
+        let started = Instant::now();
+        let session = self.dataset.session();
+        let cache = session.file_metadata_cache();
+        let key = FilterKey(digest_json(
+            &(
+                &self.manifest.publication_id,
+                Arc::as_ptr(input) as usize,
+                kind,
+                condition,
+            ),
+            Json::Compact,
+        ));
+        let grant = Arc::downgrade(input);
+        if let Some(hit) = cache.get_with_key(&key).await
+            && hit.input.ptr_eq(&grant)
+        {
+            Self::mask_measured(kind, started, hit.rows.max_len().unwrap_or(0));
+            return Ok(Arc::clone(&hit.rows));
+        }
+        let rows = Arc::new(scan.await?);
+        if let (Some(matches), Some(total)) = (rows.max_len(), input.max_len())
+            && matches > 0
+            && matches >= total / 2
+        {
+            cache
+                .insert_with_key(
+                    &key,
+                    Arc::new(FilterRows {
+                        input: grant,
+                        rows: Arc::clone(&rows),
+                    }),
+                )
+                .await;
+        }
+        Ok(rows)
+    }
+
     /// Scans the admitted rows matching the SQL from [`selection_filter`].
     pub(crate) async fn scan_filter(&self, filter: String) -> Result<FilterSelection> {
         let predicate = format!("({}) AND ({filter})", self.admission_predicate()?);
         #[cfg(test)]
         self.test_hooks.filter_scan.wait_once().await;
-        let allowed = Self::filter_rows(&self.dataset, &predicate, self.rows.eligible()).await?;
+        let admitted = self.rows.eligible();
+        let eligible = self
+            .broad_filter(admitted, "filter", &filter, async {
+                Self::filter_rows(&self.dataset, &predicate, admitted)
+                    .await
+                    .map(RowAddrMask::from_allowed)
+            })
+            .await?;
         Ok(FilterSelection {
             predicate: filter,
-            eligible: std::sync::Arc::new(RowAddrMask::from_allowed(allowed)),
+            eligible,
             masked: false,
         })
     }
@@ -659,6 +747,7 @@ impl PreparedReader {
         } else {
             Arc::clone(self.selected_rows())
         };
+        self.order_contains(&mut validated).await;
         {
             let mut steps = self.contains_steps(&validated);
             while selected.max_len() != Some(0)
@@ -688,11 +777,18 @@ impl PreparedReader {
                     if selected.max_len() == Some(0) {
                         break;
                     }
-                    let scan = self.contains_query(step.attribute, text, all).await?;
-                    selected = Arc::new(
-                        Self::contains_rows(&self.dataset, scan, &selected, &self.namespace.budget)
-                            .await?,
-                    );
+                    selected = self
+                        .broad_filter(&selected, "contains", (step.attribute, text, all), async {
+                            let scan = self.contains_query(step.attribute, text, all).await?;
+                            Self::contains_rows(
+                                &self.dataset,
+                                scan,
+                                &selected,
+                                &self.namespace.budget,
+                            )
+                            .await
+                        })
+                        .await?;
                 }
             }
         }
@@ -717,6 +813,28 @@ impl PreparedReader {
             masked: true,
         });
         Ok(())
+    }
+    /// Choose scan order after validation and before grouping adjacent conditions.
+    pub(crate) async fn order_contains(&self, validated: &mut [(&Contains, &str, bool)]) {
+        // A broad OR can materialize almost the whole index. Run a rarer
+        // single term first when both scans use the same local scalar index.
+        // Its claim cannot exceed the original OR's claim on that input.
+        if self.selected_rows().max_len() != Some(0)
+            && self.generation_state == crate::generation::GenerationState::WarmReady
+            && let [(left, any, false), (right, single, _)] = &*validated
+            && left.attribute == right.attribute
+            && matches!(
+                self.manifest
+                    .settings
+                    .namespace
+                    .attributes
+                    .get(&left.attribute),
+                Some(AttributeType::String)
+            )
+            && self.rarer_than_any(&left.attribute, any, single).await == Some(true)
+        {
+            validated.swap(0, 1);
+        }
     }
     /// Plan only the next run of adjacent scalar AND conditions. Preserve scan
     /// order and skip tokenization after an earlier condition empties the mask.
@@ -924,7 +1042,10 @@ impl PreparedReader {
     }
     /// The analyzer of the full-text index of `attribute`: the writer builds
     /// it with the attribute's own, or with the namespace's.
-    fn full_text_analyzer(&self, attribute: &str) -> &fyrr_core::attributes::analyzer::Analyzer {
+    pub(crate) fn full_text_analyzer(
+        &self,
+        attribute: &str,
+    ) -> &fyrr_core::attributes::analyzer::Analyzer {
         let settings = &self.manifest.settings.namespace;
         settings
             .attribute_indexes

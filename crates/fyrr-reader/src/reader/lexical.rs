@@ -131,6 +131,61 @@ async fn open_fts_segments(
     Ok(segments)
 }
 
+impl PreparedReader {
+    /// Estimate scan order only. The first two terms give a lower bound
+    /// on the union's document frequency, with bounded work for a long OR.
+    /// Missing stats leave the order alone. Both scans still check the grant.
+    pub(crate) async fn rarer_than_any(
+        &self,
+        attribute: &str,
+        any: &str,
+        single: &str,
+    ) -> Option<bool> {
+        let publication = &self.generation.publication;
+        let analyzer = self.full_text_analyzer(attribute);
+        if !matches!(
+            analyzer.tokenizer,
+            Tokenizer::Simple | Tokenizer::Whitespace
+        ) {
+            return None;
+        }
+        let mut tokenizer = publication.tokenizers.get(analyzer).ok()?.box_clone();
+        let terms = {
+            let mut stream = tokenizer.token_stream_for_search(any);
+            let first = stream.try_next().ok()??.text.clone();
+            let second = stream.try_next().ok()??.text.clone();
+            drop(stream);
+            let mut stream = tokenizer.token_stream_for_search(single);
+            let other = stream.try_next().ok()??.text.clone();
+            if stream.try_next().ok()?.is_some() {
+                return None;
+            }
+            [first, second, other]
+        };
+        let segments = open_fts_segments(
+            &self.dataset,
+            &publication.indexes,
+            &TextMatch::index(attribute),
+            attribute,
+            IncompatibleIndex,
+        )
+        .await
+        .ok()?;
+        let mut totals = [0usize; 3];
+        for index in segments {
+            let (_, _, counts) = index.bm25_stats_for_terms(&terms, None).await.ok()?;
+            for (total, count) in totals.iter_mut().zip(counts) {
+                *total += count;
+            }
+        }
+        // Index counts include other subjects' rows. Only move a term
+        // that is sparse even relative to this request's input mask.
+        let broad = totals[0].max(totals[1]) as u64;
+        let rare = totals[2] as u64;
+        Some(rare < broad && rare <= broad.min(self.selected_rows().max_len()?).div_ceil(10))
+    }
+}
+
 /// Collects `(partition_count, num_docs)` stats and uncovered physical row
 /// count for the full-text index `name` on `column`, dropping the opened
 /// handles immediately so dictionaries remain governed by Lance's session cache.
