@@ -484,28 +484,38 @@ async fn selection_equals_the_masked_scan_for_every_subject_and_filter() {
     }
 }
 
-/// Without hidden sources `rebuild_admission` scans row ids only; that scan
-/// selects the rows of the `source_id` scan, deleted and unindexed ones too.
+/// Compare the complete index, a partial append and a deletion with a
+/// scan that reads the source of every matching row.
 #[tokio::test]
 async fn a_row_id_admission_scan_selects_the_rows_of_the_source_scan() {
-    for tail in [false, true] {
-        let (_root, dataset) = fixture(if tail { "ids-tail" } else { "ids" }, tail).await;
+    let (_root, deleted) = fixture("ids", false).await;
+    let (_tail, changed) = fixture("ids-tail", true).await;
+    let version = changed.version().version;
+    let indexed = changed.checkout_version(version - 2).await.unwrap();
+    let partial = changed.checkout_version(version - 1).await.unwrap();
+    let retired = BTreeMap::from([(
+        "s1".into(),
+        RetiredSource {
+            retired_at: chrono::DateTime::UNIX_EPOCH,
+            purged_at: None,
+        },
+    )]);
+    for dataset in [&indexed, &partial, &deleted, &changed] {
         for (subject, predicate, _) in subjects() {
-            let mut scan = dataset.scan();
-            scan.project::<&str>(&[]).unwrap();
-            scan.filter(&predicate).unwrap().with_row_id();
-            let batch = scan.try_into_batch().await.unwrap();
-            let by_id: RowAddrTreeMap = ids(&batch).unwrap().values().iter().copied().collect();
-            let by_source = admission(&dataset, &predicate, &[]).await;
-            assert_eq!(
-                RowAddrMask::from_allowed(by_id)
-                    .iter_addrs()
-                    .map(|r| r.map(u64::from).collect::<Vec<_>>()),
-                by_source
-                    .iter_addrs()
-                    .map(|r| r.map(u64::from).collect::<Vec<_>>()),
-                "tail={tail} subject={subject}"
-            );
+            for sources in [&BTreeMap::new(), &retired] {
+                let (eligible, count) =
+                    PreparedReader::admission_rows(dataset, &predicate, sources)
+                        .await
+                        .unwrap();
+                let hidden: Vec<_> = sources.keys().map(String::as_str).collect();
+                let expected = admission(dataset, &predicate, &hidden).await;
+                assert_eq!(Some(count), expected.max_len(), "{subject} {hidden:?}");
+                assert_eq!(
+                    RowAddrMask::from_allowed(eligible),
+                    expected,
+                    "{subject} {hidden:?}"
+                );
+            }
         }
     }
 }

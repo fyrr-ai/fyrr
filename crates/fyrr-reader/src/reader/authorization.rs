@@ -210,45 +210,15 @@ impl PreparedReader {
         let dataset = unmirrored
             .with_object_store_wrappers([Arc::new(flight_mirror) as Arc<dyn WrappingObjectStore>]);
         let started = Instant::now();
-        let mut admitted = 0u64;
         let retired = if policy.retired_sources.is_empty() {
             "0"
         } else {
             "1"
         };
-        let mut eligible = {
-            let mut eligible = RowAddrTreeMap::new();
-            let mut scan = dataset.scan();
-            // The source column only tells retired sources apart; without
-            // any, the rows the predicate selects are the eligible ones, and
-            // an index-served predicate needs no data file at all.
-            let by_source = !policy.retired_sources.is_empty();
-            let columns: &[&str] = if by_source { &["source_id"] } else { &[] };
-            scan.project(columns).map_err(|_| PublicationInvalid)?;
-            scan.filter(&predicate)
-                .map_err(|_| AuthorizationUnavailable)?
-                .with_row_id();
-            #[cfg(test)]
-            test_hooks.admission_scan.wait_once().await;
-            let mut stream = scan
-                .try_into_stream()
-                .await
-                .map_err(|_| StorageUnavailable)?;
-            while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-                let sources = if by_source {
-                    Some(strings(&batch, "source_id")?)
-                } else {
-                    None
-                };
-                admitted += row_masks::admit(
-                    &mut eligible,
-                    ids(&batch)?.values(),
-                    sources,
-                    &policy.retired_sources,
-                );
-            }
-            eligible
-        };
+        #[cfg(test)]
+        test_hooks.admission_scan.wait_once().await;
+        let (mut eligible, admitted) =
+            Self::admission_rows(&dataset, &predicate, &policy.retired_sources).await?;
         // Converts containers to runs where that is smaller; the rows are unchanged.
         eligible.optimize();
         let unindexed = Self::unindexed_rows(&eligible, |fragment| {
@@ -278,6 +248,39 @@ impl PreparedReader {
             i64::try_from(admitted).unwrap_or(i64::MAX),
         );
         Ok(kept)
+    }
+
+    /// Without retired sources the permission predicate alone decides admission.
+    /// Keep a complete index result as bitmaps instead of expanding its row IDs.
+    pub(super) async fn admission_rows(
+        dataset: &Dataset,
+        predicate: &str,
+        retired: &BTreeMap<String, RetiredSource>,
+    ) -> Result<(RowAddrTreeMap, u64)> {
+        let by_source = !retired.is_empty();
+        let columns: &[&str] = if by_source { &["source_id"] } else { &[] };
+        let mut scan = dataset.scan();
+        scan.project(columns).map_err(|_| PublicationInvalid)?;
+        scan.filter(predicate)
+            .map_err(|_| AuthorizationUnavailable)?
+            .with_row_id();
+        let mut plan = scan.create_plan().await.map_err(|_| StorageUnavailable)?;
+        if !by_source && let Some(rows) = Self::exact_index_rows(dataset, &mut plan).await? {
+            return Ok(rows);
+        }
+        let mut stream = lance_datafusion::exec::execute_plan(plan, Default::default())
+            .map_err(|_| StorageUnavailable)?;
+        let mut eligible = RowAddrTreeMap::new();
+        let mut admitted = 0;
+        while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
+            let sources = if by_source {
+                Some(strings(&batch, "source_id")?)
+            } else {
+                None
+            };
+            admitted += row_masks::admit(&mut eligible, ids(&batch)?.values(), sources, retired);
+        }
+        Ok((eligible, admitted))
     }
 
     /// Builds the partition maps of the admission, for a request that is about
