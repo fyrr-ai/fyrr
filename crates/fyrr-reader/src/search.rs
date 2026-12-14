@@ -93,15 +93,18 @@ pub(crate) struct NamespaceResources {
     pub(crate) admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
 }
 
-/// The SQL predicate and mask belong to one completed request-filter scan.
-#[derive(Clone, Debug)]
-pub(crate) struct FilterSelection {
-    pub(crate) predicate: String,
-    /// Shared with a lexical lane that runs while the dense lane routes.
-    pub(crate) eligible: Arc<RowAddrMask>,
-    /// `eligible` holds rows that `predicate` does not describe (`contains`), so
-    /// a scan by predicate must also take the mask.
-    pub(crate) masked: bool,
+/// A scalar filter can be replayed as SQL. A text match can only be
+/// replayed with its rows, even when SQL narrowed the rows first.
+#[derive(Debug)]
+pub(crate) enum FilterSelection {
+    Sql {
+        predicate: String,
+        eligible: Arc<RowAddrMask>,
+    },
+    Masked {
+        predicate: Option<String>,
+        eligible: Arc<RowAddrMask>,
+    },
 }
 
 /// A content pin and the authorization artifacts used to admit its queries.

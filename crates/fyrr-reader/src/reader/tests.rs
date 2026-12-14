@@ -1147,7 +1147,7 @@ fn pinned_publication_serves_only_its_own_namespace_incarnation() {
 
 #[test]
 fn filtered_index_search_reads_fewer_bytes_than_the_exact_scan() {
-    use super::dense::FilterPlan;
+    use super::dense::ProbePlan;
     let map = |admitted: u32| PartitionMap {
         segment: String::new(),
         admitted: vec![admitted; 182],
@@ -1155,7 +1155,7 @@ fn filtered_index_search_reads_fewer_bytes_than_the_exact_scan() {
         foreign: false,
     };
     let plan = |maps: &[PartitionMap], selected| {
-        FilterPlan::new(
+        ProbePlan::filtered(
             maps,
             selected,
             16,
@@ -1168,19 +1168,18 @@ fn filtered_index_search_reads_fewer_bytes_than_the_exact_scan() {
     let full = [map(550)];
     // 16 probes of 550 rows see 8,800 rows. A filter of 1,000 rows would
     // need the whole index (14 MB of codes) against 2 MB of stored vectors.
-    assert!(!plan(&full, 1_000).indexed);
+    assert!(plan(&full, 1_000).is_none());
     // 9,000 rows: probing ~98,000 rows of codes beats 18 MB of vectors.
-    let nine = plan(&full, 9_000);
-    assert!(nine.indexed);
+    let nine = plan(&full, 9_000).unwrap();
     assert_eq!(nine.scale, (100_100, 9_000));
     assert_eq!(nine.target(&full[0], 16), 8_800 * 100_100 / 9_000);
-    assert!(plan(&full, 50_000).indexed);
+    assert!(plan(&full, 50_000).is_some());
     // A subject with ten rows per partition, filter selecting all of them:
     // the walk would read every partition, the exact scan 1,820 vectors.
-    assert!(!plan(&[map(10)], 1_820).indexed);
+    assert!(plan(&[map(10)], 1_820).is_none());
     // More bits per dimension make codes dearer: 9,000 rows go exact.
     assert!(
-        !FilterPlan::new(
+        ProbePlan::filtered(
             &full,
             9_000,
             16,
@@ -1189,13 +1188,13 @@ fn filtered_index_search_reads_fewer_bytes_than_the_exact_scan() {
             fyrr_core::config::DenseElement::F16,
             5
         )
-        .indexed
+        .is_none()
     );
     // No admitted row or no selection never takes the index path.
-    assert!(!plan(&[map(0)], 9_000).indexed);
-    assert!(!plan(&full, 0).indexed);
+    assert!(plan(&[map(0)], 9_000).is_none());
+    assert!(plan(&full, 0).is_none());
     // Without a filter the targets are unscaled.
-    assert_eq!(plan(&full, 100_100).target(&full[0], 16), 8_800);
+    assert_eq!(plan(&full, 100_100).unwrap().target(&full[0], 16), 8_800);
 }
 
 /// The shortlist of the merged rows is that of a full sort in `(distance, id)`
@@ -2484,28 +2483,21 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     };
     reader.rows = selection(Some(Vec::new()), false);
     Arc::get_mut(&mut reader.generation).unwrap().roots = empty_roots();
-    let plan =
-        super::dense::FilterPlan::new(&[], 0, 16, 40, 8, fyrr_core::config::DenseElement::F32, 1);
+    let plan = super::dense::ProbePlan::unfiltered(40);
 
     // Maps and matching roots are present, but `maps_enabled` is false.
     assert_eq!(
-        reader
-            .candidates(&[1.0; 8], 10, 40, &plan)
-            .await
-            .unwrap_err(),
+        reader.candidates(&[1.0; 8], 10, &plan).await.unwrap_err(),
         ReaderError::PartitionMapUnavailable
     );
     // Enabling maps with the same matching roots succeeds (control).
     reader.rows = selection(Some(Vec::new()), true);
-    assert!(reader.candidates(&[1.0; 8], 10, 40, &plan).await.is_ok());
+    assert!(reader.candidates(&[1.0; 8], 10, &plan).await.is_ok());
 
     // `maps` is missing while `maps_enabled` and roots are ready.
     reader.rows = selection(None, true);
     assert_eq!(
-        reader
-            .candidates(&[1.0; 8], 10, 40, &plan)
-            .await
-            .unwrap_err(),
+        reader.candidates(&[1.0; 8], 10, &plan).await.unwrap_err(),
         ReaderError::PartitionMapUnavailable
     );
 
@@ -2520,10 +2512,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         true,
     );
     assert_eq!(
-        reader
-            .candidates(&[1.0; 8], 10, 40, &plan)
-            .await
-            .unwrap_err(),
+        reader.candidates(&[1.0; 8], 10, &plan).await.unwrap_err(),
         ReaderError::PartitionMapUnavailable
     );
 
@@ -2531,10 +2520,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     reader.rows = selection(Some(Vec::new()), true);
     Arc::get_mut(&mut reader.generation).unwrap().roots = Arc::default();
     assert_eq!(
-        reader
-            .candidates(&[1.0; 8], 10, 40, &plan)
-            .await
-            .unwrap_err(),
+        reader.candidates(&[1.0; 8], 10, &plan).await.unwrap_err(),
         ReaderError::PartitionMapUnavailable
     );
 }
@@ -2730,7 +2716,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         .unwrap();
     assert_eq!(reader.generation.publication.fts_indexes.opens(), 0);
     assert_eq!(reader.selected_rows().max_len(), Some(0));
-    assert!(reader.current.filter.as_ref().unwrap().masked);
+    assert!(reader.required_mask().is_some());
 
     // Non-empty admission with an empty filter selection also short-circuits.
     reader.rows = RowSelection::Complete {
@@ -2740,10 +2726,9 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         }),
         maps_enabled: false,
     };
-    reader.current.filter = Some(FilterSelection {
+    reader.current.filter = Some(FilterSelection::Sql {
         predicate: "plain = 'none'".into(),
         eligible: Arc::new(RowAddrMask::allow_nothing()),
-        masked: false,
     });
     reader
         .apply_contains(Some(&[cond("tags", Some("alpha"))]), Some(&phrase))
@@ -2751,9 +2736,8 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         .unwrap();
     assert_eq!(reader.generation.publication.fts_indexes.opens(), 0);
     assert_eq!(reader.selected_rows().max_len(), Some(0));
-    let selection = reader.current.filter.as_ref().unwrap();
-    assert!(selection.masked);
-    assert_eq!(selection.predicate, "plain = 'none'");
+    assert!(matches!(&reader.current.filter,
+        Some(FilterSelection::Masked { predicate: Some(sql), .. }) if sql == "plain = 'none'"));
 
     // When an intermediate `contains` narrows the mask to 0 rows, later
     // `contains` and `phrase` conditions short-circuit without opening their indexes.
@@ -2767,7 +2751,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         .await
         .unwrap();
     assert_eq!(reader.selected_rows().max_len(), Some(0));
-    assert!(reader.current.filter.as_ref().unwrap().masked);
+    assert!(reader.required_mask().is_some());
     assert_eq!(
         reader.generation.publication.fts_indexes.opens(),
         1,
