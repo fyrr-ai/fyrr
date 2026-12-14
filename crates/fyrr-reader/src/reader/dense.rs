@@ -214,7 +214,7 @@ pub(super) fn selected_unindexed(unindexed: &RowAddrTreeMap, selected: &RowAddrM
 
 enum DenseRefinement {
     Expand(usize),
-    Rows(Vec<Candidate>),
+    Rows(Vec<(u64, f32)>),
 }
 
 impl PreparedReader {
@@ -353,11 +353,12 @@ impl PreparedReader {
         attribute: Option<&str>,
         vector: &[f32],
         exact: bool,
+        single_source: Option<&str>,
         telemetry: &mut Telemetry,
     ) -> Result<Vec<Candidate>> {
         match attribute {
             None => Ok(self
-                .dense_traced(vector, DENSE_CANDIDATES, exact, telemetry)
+                .dense_traced(vector, DENSE_CANDIDATES, exact, single_source, telemetry)
                 .await?
                 .0),
             Some(name) => self.dense_named(name, vector, exact, telemetry).await,
@@ -429,6 +430,7 @@ impl PreparedReader {
         vector: &[f32],
         k: usize,
         exact: bool,
+        single_source: Option<&str>,
         telemetry: &mut Telemetry,
     ) -> Result<(Vec<Candidate>, bool)> {
         embedding::validate(
@@ -513,7 +515,9 @@ impl PreparedReader {
                     .refine_dense_candidates(vector, candidates, wanted, k, shortlist, telemetry)
                     .await?
                 {
-                    DenseRefinement::Rows(rows) => rows,
+                    DenseRefinement::Rows(rows) => {
+                        self.dense_keys(rows, wanted, single_source).await?
+                    }
                     DenseRefinement::Expand(next) => {
                         Self::stage_time(telemetry, "dense_refinement", refine_start);
                         shortlist = next;
@@ -672,22 +676,38 @@ impl PreparedReader {
                 telemetry.dense_tie_bound_hits += 1;
             }
         }
+        Ok(DenseRefinement::Rows(ranked))
+    }
+
+    /// Keep the full recall window, including cutoff ties, even when only
+    /// the page needs record IDs. In a one-record layout each root is unique.
+    async fn dense_keys(
+        &self,
+        mut ranked: Vec<(u64, f32)>,
+        wanted: usize,
+        single_source: Option<&str>,
+    ) -> Result<Vec<Candidate>> {
         ranked.sort_unstable_by_key(|r| r.0);
         let selected: Vec<_> = ranked.iter().map(|r| r.0).collect();
+        let columns: &[&str] = match single_source {
+            Some(_) => &["root_id"],
+            None => &["source_id", "root_id", "record_id"],
+        };
         let keys = self
-            .rows_by_id(
-                &selected,
-                &["source_id", "root_id", "record_id"],
-                PublicationInvalid,
-            )
+            .rows_by_id(&selected, columns, PublicationInvalid)
             .await?;
         if ids(&keys)?.values().as_ref() != selected.as_slice() {
             return Err(SearchResultInvalid);
         }
         let scores = Float32Array::from_iter_values(ranked.into_iter().map(|r| r.1));
-        let rows =
-            Self::scored_lane_rows(&keys, &scores, true, self.selected_rows(), wanted, None)?;
-        Ok(DenseRefinement::Rows(rows))
+        Self::scored_lane_rows(
+            &keys,
+            &scores,
+            true,
+            self.selected_rows(),
+            wanted,
+            single_source,
+        )
     }
 
     /// The nearest rows by Lance's own search, and whether the vector index

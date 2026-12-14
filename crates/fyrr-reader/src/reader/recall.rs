@@ -156,7 +156,7 @@ impl PreparedReader {
         }
         for vector in vectors {
             let (nearest, by_index) = self
-                .dense_traced(&vector, MAX_RECALL_RANK, false, &mut telemetry)
+                .dense_traced(&vector, MAX_RECALL_RANK, false, None, &mut telemetry)
                 .await?;
             approximate &= by_index;
             let sample = self.recall_sample(

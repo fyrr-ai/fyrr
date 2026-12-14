@@ -657,11 +657,29 @@ async fn maps_come_with_the_first_dense_search(
     let (routed, by_index) = {
         let mut telemetry = Telemetry::default();
         let (rows, by_index) = first
-            .dense_traced(&vector, DENSE_CANDIDATES, false, &mut telemetry)
+            .dense_traced(&vector, DENSE_CANDIDATES, false, None, &mut telemetry)
             .await
             .unwrap();
         assert!(telemetry.stage_us.contains_key("dense_sparse_read"));
         assert_eq!(rows[0].root, "0.txt");
+        // This subject sees one record per root, all from "allowed". Ranking
+        // by roots alone must preserve the entire pre-fusion recall window.
+        let (roots, _) = first
+            .dense_traced(
+                &vector,
+                DENSE_CANDIDATES,
+                false,
+                Some("allowed"),
+                &mut Telemetry::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(roots.len(), rows.len());
+        for (root, row) in roots.iter().zip(&rows) {
+            assert_eq!((root.row_id, root.score), (row.row_id, row.score));
+            assert_eq!((&root.source, &root.root), (&row.source, &row.root));
+            assert!(root.record.is_none() && row.record.is_some());
+        }
         (telemetry.dense_candidates_fetched, by_index)
     };
     assert!(by_index && routed >= (DENSE_CANDIDATES * RESCORE_INITIAL) as u64);
