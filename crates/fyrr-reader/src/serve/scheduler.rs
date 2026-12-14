@@ -185,8 +185,7 @@ impl Scheduler {
     ) -> Self {
         let context = PreparationContext {
             namespace: template.namespace.clone(),
-            reranker: template.reranker.clone(),
-            query_embeddings: template.query_embeddings.clone(),
+            providers: template.providers().clone(),
             #[cfg(test)]
             test_hooks: template.test_hooks.clone(),
         };
@@ -563,7 +562,7 @@ impl Scheduler {
                 let removed = crate::sync::lock(&self.context.namespace.admission_cache)
                     .retain_content(reader.manifest.lance_version);
                 drop(removed);
-                self.context.adopt(reader);
+                self.context.providers = reader.providers().clone();
                 // A newer publication that this preparation met may have revoked its rows.
                 if reader.namespace.head_cache.past(reader.manifest.sequence) {
                     self.checks.next = self

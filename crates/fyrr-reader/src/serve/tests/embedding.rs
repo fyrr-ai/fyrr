@@ -1576,7 +1576,7 @@ async fn empty_selection_metadata_does_not_reveal_query_cache_on_storage() {
         DenseElement::F16
     );
     let query = "exactneedle invalid-f16";
-    let runtime = reader.query_embeddings.clone();
+    let runtime = reader.providers().query_embeddings.clone();
     let mut work = runtime.prepare(&[query]).unwrap();
     fixture.provider.release.add_permits(1);
     runtime

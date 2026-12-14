@@ -127,8 +127,6 @@ pub struct PreparedReader {
     pub(crate) generation: Arc<Generation>,
     /// A worker observes a failed settlement independently of its siblings.
     pub(crate) generation_state: GenerationState,
-    pub(crate) reranker: Option<Arc<crate::rerank::Reranker>>,
-    pub(crate) query_embeddings: Arc<embedding::QueryEmbeddings>,
     pub(crate) control_store: Arc<dyn object_store::ObjectStore>,
     pub(crate) current: RequestState,
 }
@@ -161,11 +159,20 @@ impl Generation {
     }
 }
 
+/// Keep the live clients across a handover without pinning the old dataset,
+/// its session or its memory reservation. Query caches stay namespace-local.
+#[derive(Clone, Debug)]
+pub(crate) struct Providers {
+    pub(crate) reranker: Option<Arc<crate::rerank::Reranker>>,
+    pub(crate) query_embeddings: Arc<embedding::QueryEmbeddings>,
+}
+
 /// Opened once per publication and shared across warm upgrades.
 #[derive(Debug)]
 pub(crate) struct PublicationResources {
     /// Resolved once from the policy checked against this manifest.
     config: Namespace,
+    pub(crate) providers: Providers,
     /// The generation's dataset without the mirror, whose Lance store every
     /// worker of the namespace's session shares.
     pub(crate) unmirrored: Arc<Dataset>,
@@ -188,11 +195,16 @@ impl PreparedReader {
     pub(crate) fn published(&self) -> &Namespace {
         &self.generation.publication.config
     }
+
+    pub(crate) fn providers(&self) -> &Providers {
+        &self.generation.publication.providers
+    }
 }
 
 impl PublicationResources {
     fn new(
         config: Namespace,
+        providers: Providers,
         unmirrored: Arc<Dataset>,
         indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
         mirror_pin: Arc<MirrorLease>,
@@ -200,6 +212,7 @@ impl PublicationResources {
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
+            providers,
             unmirrored,
             indexes,
             content_rows: ContentRows::default(),
