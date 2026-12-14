@@ -84,6 +84,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "return the allowed vector on a listing"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { order = "updated_at", sources = ["incremental"], fields = { include = ["vector"] }, limit = 5, output = "metadata" } }
+snapshot = false
+
+[[step]]
 name = "query by a supplied vector alone"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, sources = ["incremental"], limit = 5, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
 snapshot = false

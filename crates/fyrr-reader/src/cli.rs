@@ -102,13 +102,16 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
                     serde_json::json!({"query": query, "limit": limit, "output": output}),
                 )
                 .map_err(|_| InvalidArgument)?;
-                let output = reader.search(&args).await?;
-                let answer = crate::serve::search_answer(
-                    output,
+                let mut output = reader.search(&args).await?;
+                crate::serve::fit_search(
+                    &mut output,
                     reader.namespace.config.reader.max_response_bytes,
                     crate::response_budget::Sent::Json,
                 )?;
-                println!("{answer}");
+                println!(
+                    "{}",
+                    serde_json::to_string(&output).map_err(|_| StorageUnavailable)?
+                );
                 Ok(())
             }
         }

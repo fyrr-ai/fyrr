@@ -69,8 +69,7 @@ async fn submit(
         .sender
         .send(Job {
             request,
-            reply,
-            sent: crate::response_budget::Sent::Mcp,
+            reply: Reply::Mcp(reply),
             subject: None,
             _permit: permit,
             response_claims: Arc::default(),
@@ -522,7 +521,7 @@ fn exactneedle(deadline_ms: u64) -> ToolCall {
 fn job_of(
     subject: &crate::auth::AuthenticatedSubject,
     request: ToolCall,
-) -> (Job, oneshot::Receiver<Result<Value>>) {
+) -> (Job, oneshot::Receiver<Result<Vec<u8>>>) {
     let permit = Arc::new(
         Arc::new(tokio::sync::Semaphore::new(1))
             .try_acquire_owned()
@@ -532,8 +531,7 @@ fn job_of(
     let now = Instant::now();
     let job = Job {
         request,
-        reply,
-        sent: crate::response_budget::Sent::Json,
+        reply: Reply::Json(reply),
         subject: Some(subject.clone()),
         _permit: permit,
         response_claims: Arc::default(),

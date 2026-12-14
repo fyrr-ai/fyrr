@@ -319,7 +319,7 @@ impl Scheduler {
                     None
                 };
                 if let Some(code) = code {
-                    let _ = job.reply.send(Err(code));
+                    job.reply.refuse(code);
                 } else {
                     retained.push_back(job);
                 }
@@ -520,7 +520,7 @@ impl Scheduler {
                         .start_request(admitted.is_some_and(|subject| subject.read_storage));
                     if let Err(code) = job.bind(&mut reader).await {
                         // Answer a timed-out binding before cleanup (#399 N126).
-                        let _ = job.reply.send(Err(code));
+                        job.reply.refuse(code);
                         if code == DeadlineExceeded {
                             clean_up(&mut reader).await;
                         }
@@ -595,7 +595,7 @@ impl Scheduler {
                     });
                 self.pending = kept;
                 for job in failed {
-                    let _ = job.reply.send(Err(StorageUnavailable));
+                    job.reply.refuse(StorageUnavailable);
                 }
                 // Only strong reads that arrived later or whose check was
                 // superseded still need another check.
@@ -603,7 +603,7 @@ impl Scheduler {
                 if self.checks.dormant() {
                     // Nothing older may answer what waited for this check.
                     for job in self.pending.drain(..) {
-                        let _ = job.reply.send(Err(StorageUnavailable));
+                        job.reply.refuse(StorageUnavailable);
                     }
                     self.warm.requested_until = None;
                 }
@@ -1060,8 +1060,7 @@ mod accounting_tests {
             );
             Job {
                 request: ToolCall::Report,
-                reply,
-                sent: crate::response_budget::Sent::Json,
+                reply: Reply::Json(reply),
                 timing: RequestTiming {
                     arrived: now,
                     deadline: now + Duration::from_secs(10),

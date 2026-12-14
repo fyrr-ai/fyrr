@@ -18,6 +18,25 @@ pub struct SearchOutput {
     pub metadata: ResponseMetadata,
 }
 
+/// HTTP attributes are one JSON object. Keep a requested vector packed until
+/// encoding, including when a page holds thousands of numbers per hit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HitAttributes {
+    WithVector {
+        #[serde(serialize_with = "vector_numbers")]
+        vector: Vec<f32>,
+        #[serde(flatten)]
+        fields: serde_json::Map<String, Value>,
+    },
+    Fields(serde_json::Map<String, Value>),
+}
+
+// The wire format uses the exact f64 representation of each stored float.
+fn vector_numbers<S: serde::Serializer>(values: &[f32], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(values.iter().copied().map(f64::from))
+}
+
 /// One hit, in a deterministic total order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SearchHit {
@@ -47,7 +66,7 @@ pub struct SearchHit {
     /// Typed attributes and vector asked for in `fields`, over HTTP only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
-    pub attributes: Option<serde_json::Map<String, Value>>,
+    pub attributes: Option<HitAttributes>,
     /// Raw lexical score, with `fields.scores`; absent when the lexical lane did not find the hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]

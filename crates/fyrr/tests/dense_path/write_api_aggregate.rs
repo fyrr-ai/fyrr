@@ -1398,7 +1398,7 @@ async fn identity_write_api_returns_the_attributes_vectors_and_scores_a_query_as
     let listing = hits(
         ask(
             json!({"order_by": [{"field": "price", "direction": "asc"}], "output": "metadata",
-                   "fields": {"include": ["price", "tag"]}}),
+                   "fields": {"include": ["price", "vector", "tag"]}}),
         )
         .await,
     );
@@ -1407,6 +1407,11 @@ async fn identity_write_api_returns_the_attributes_vectors_and_scores_a_query_as
         .map(|hit| hit["attributes"]["price"].clone())
         .collect();
     assert_eq!(prices, [json!(1.0), json!(2.0), json!(3.0)]);
+    assert_eq!(hit(&listing, "a")["attributes"]["vector"], json!(stored));
+    assert_eq!(
+        hit(&listing, "b")["attributes"].get("tag"),
+        Some(&Value::Null)
+    );
 
     // An included name the namespace does not declare is invalid; so is a
     // malformed `fields`, and the fetch route has no such member.
