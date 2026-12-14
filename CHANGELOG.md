@@ -680,9 +680,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
-- Readers can override the vector probe floor and initial rescore depth for
-  individual namespaces in `[reader.vector_search.<name>]`. Omitted settings
-  preserve the existing search plan.
+- Readers can override the vector probe floor and initial rescore depth and
+  opt into cosine partition ordering for individual namespaces in
+  `[reader.vector_search.<name>]`. Omitted settings preserve the existing
+  search plan.
 
 - A string attribute can pin its filter index to `"bitmap"` or `"btree"` in
   configuration and the Write API. Set `index` to `true` to return to the

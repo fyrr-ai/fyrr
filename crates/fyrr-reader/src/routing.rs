@@ -4,7 +4,7 @@ use arrow_array::{Array, FixedSizeListArray, Float16Array, Float32Array, UInt32A
 use arrow_schema::DataType;
 use half::slice::HalfFloatSliceExt;
 use lance::deps::datafusion::arrow::compute::{cast, sort_to_indices, take};
-use lance_linalg::distance::{DistanceType, l2_distance_batch_into};
+use lance_linalg::distance::{DistanceType, cosine_distance_batch_into, l2_distance_batch_into};
 
 /// Lance ranks IVF partitions by the metric and the ordered centroid array.
 /// A maintenance step can leave an older model with the same partition count.
@@ -18,14 +18,45 @@ pub(crate) fn same_routing<'a>(
     models.all(|(other, array)| other == metric && array.is_some_and(|c| c.to_data() == centroids))
 }
 
+/// Rank a cosine index's partitions. The distances passed to Lance for
+/// scoring must remain squared L2 even when the probe order changes.
+pub(crate) fn centroid_order(
+    centers: &FixedSizeListArray,
+    key: &dyn Array,
+    cosine_routing: bool,
+) -> Option<(UInt32Array, Float32Array)> {
+    let (distances, angles) = match key.data_type() {
+        DataType::Float16 => {
+            widened_distances::<{ cfg!(fyrr_unoptimized) }>(centers, key, cosine_routing)?
+        }
+        DataType::Float32 if cosine_routing => (
+            DistanceType::L2.batch(key, centers).ok()?,
+            DistanceType::Cosine.batch(key, centers).ok(),
+        ),
+        _ => return None,
+    };
+    // A zero-length center has no angle. Keep the segment's normal L2
+    // order if Lance cannot rank every center by cosine.
+    let angles = angles.filter(|v| v.null_count() == 0 && v.values().iter().all(|d| d.is_finite()));
+    let ids = sort_to_indices(
+        angles.as_ref().unwrap_or(&distances),
+        None,
+        Some(centers.len()),
+    )
+    .ok()?;
+    let sorted = take(&distances, &ids, None).ok()?;
+    Some((ids, sorted.as_any().downcast_ref::<Float32Array>()?.clone()))
+}
+
 /// Lance routes normalized cosine queries by squared L2. Widen the f16
 /// operands in blocks for its f32 batch kernel. Neither the stored vectors
 /// nor the query passed to partition scoring change. The two kernels can
 /// round near-equal distances differently at the edge of the probe window.
-pub(crate) fn widened_order(
+fn widened_distances<const USE_ARROW: bool>(
     centers: &FixedSizeListArray,
     key: &dyn Array,
-) -> Option<(UInt32Array, Float32Array)> {
+    cosine_routing: bool,
+) -> Option<(Float32Array, Option<Float32Array>)> {
     let query = key.as_any().downcast_ref::<Float16Array>()?;
     let values = centers.values().as_any().downcast_ref::<Float16Array>()?;
     let dim = query.len();
@@ -43,32 +74,35 @@ pub(crate) fn widened_order(
     let rows = (16 * 1024 / dim).max(1);
     let query = query.values().to_f32_vec();
     let mut distances = vec![0.0; centers.len()];
-    if cfg!(fyrr_unoptimized) {
-        // The workspace dev profile optimizes Arrow but not the reader.
-        for (i, output) in distances.chunks_mut(rows).enumerate() {
-            let input = values.slice(i * rows * dim, output.len() * dim);
-            let block = cast(&input, &DataType::Float32).ok()?;
-            let scratch = block.as_any().downcast_ref::<Float32Array>()?;
-            l2_distance_batch_into(&query, scratch.values(), dim, output);
+    let mut angles = cosine_routing.then(|| vec![0.0; centers.len()]);
+    let mut scratch = Vec::new();
+    for (i, output) in distances.chunks_mut(rows).enumerate() {
+        let start = i * rows;
+        let len = output.len() * dim;
+        let block;
+        let widened: &[f32] = if USE_ARROW {
+            // The workspace dev profile optimizes Arrow but not the reader.
+            block = cast(&values.slice(start * dim, len), &DataType::Float32).ok()?;
+            block.as_any().downcast_ref::<Float32Array>()?.values()
+        } else {
+            scratch.resize(len, 0.0);
+            values.values()[start * dim..][..len].convert_to_f32_slice(&mut scratch);
+            &scratch
+        };
+        l2_distance_batch_into(&query, widened, dim, output);
+        if let Some(angles) = &mut angles {
+            cosine_distance_batch_into(
+                &query,
+                widened,
+                dim,
+                &mut angles[start..start + output.len()],
+            );
         }
-    } else {
-        score_blocks(values.values(), &query, rows, &mut distances);
     }
-    // Use the same full sort as Lance's kmeans_find_partitions.
-    let distances = Float32Array::from(distances);
-    let ids = sort_to_indices(&distances, None, Some(centers.len())).ok()?;
-    let sorted = take(&distances, &ids, None).ok()?;
-    Some((ids, sorted.as_any().downcast_ref::<Float32Array>()?.clone()))
-}
-
-fn score_blocks(values: &[half::f16], query: &[f32], rows: usize, distances: &mut [f32]) {
-    let block = rows * query.len();
-    let mut scratch = vec![0.0; block.min(values.len())];
-    for (input, output) in values.chunks(block).zip(distances.chunks_mut(rows)) {
-        let widened = &mut scratch[..input.len()];
-        input.convert_to_f32_slice(widened);
-        l2_distance_batch_into(query, widened, query.len(), output);
-    }
+    Some((
+        Float32Array::from(distances),
+        angles.map(Float32Array::from),
+    ))
 }
 
 /// Takes `(partition, distance)` pairs in `ranked` order, skipping partitions

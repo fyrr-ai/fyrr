@@ -1648,16 +1648,24 @@ fn dense_index_settings_have_a_default_and_are_bounded() {
         ))
         .unwrap()
     };
-    let tuned = configured("acme", "nprobes=224\nrescore_candidates=96");
-    assert!(errors(&tuned).is_empty());
-    assert_eq!(tuned.config.vector_search(), (224, Some(96)));
-    assert_eq!(tuned.config.named("acme-other").vector_search(), (41, None));
-    assert_eq!(
-        configured("acme", "rescore_candidates=76")
-            .config
-            .vector_search(),
-        (41, Some(76))
+    let tuned = configured(
+        "acme",
+        "nprobes=224\nrescore_candidates=96\ncosine_routing=true",
     );
+    assert!(errors(&tuned).is_empty());
+    assert_eq!(tuned.config.vector_nprobes(), 224);
+    assert_eq!(tuned.config.vector_search().rescore_candidates, Some(96));
+    assert!(tuned.config.vector_search().cosine_routing);
+    let other = tuned.config.named("acme-other");
+    assert_eq!(other.vector_nprobes(), 41);
+    assert_eq!(other.vector_search(), Default::default());
+    let inherited = configured("acme", "rescore_candidates=76");
+    assert_eq!(inherited.config.vector_nprobes(), 41);
+    assert_eq!(
+        inherited.config.vector_search().rescore_candidates,
+        Some(76)
+    );
+    assert!(!inherited.config.vector_search().cosine_routing);
     assert_eq!(
         identity(&tuned.config.namespace),
         identity(&parse(MINIMAL).unwrap().config.namespace)

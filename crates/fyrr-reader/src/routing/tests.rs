@@ -13,23 +13,13 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
     });
     let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(rows, 1024);
     let key = centers.value(34);
-    let (ids, distances) = widened_order(&centers, key.as_ref()).unwrap();
+    let (ids, distances) = centroid_order(&centers, key.as_ref(), false).unwrap();
     // Exercise the slice kernel even when the dev build uses Arrow.
-    let values = centers
-        .values()
-        .as_any()
-        .downcast_ref::<Float16Array>()
-        .unwrap();
-    let query = key.as_any().downcast_ref::<Float16Array>().unwrap();
-    let mut direct = vec![f32::NAN; centers.len()];
-    score_blocks(
-        values.values(),
-        &query.values().to_f32_vec(),
-        16,
-        &mut direct,
-    );
+    let (direct, angles) = widened_distances::<false>(&centers, key.as_ref(), true).unwrap();
+    let angles = angles.unwrap();
     for (i, &id) in ids.values().iter().enumerate() {
-        assert_eq!(direct[id as usize], distances.value(i));
+        assert_eq!(direct.value(id as usize), distances.value(i));
+        assert_eq!(angles.value(id as usize), if id == 34 { 0.0 } else { 1.0 });
     }
     let order: Vec<_> = ids
         .values()
@@ -41,6 +31,17 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
     let mut rest = order[1..].to_vec();
     rest.sort_unstable_by_key(|pair| pair.0);
     assert!(rest.into_iter().eq((0..34).map(|i| (i, 2.0))));
+
+    // The short centroid is aligned with the query but farther away in L2.
+    // Keep the native distances paired with the reordered partition IDs.
+    let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(
+        [[0.75, 0.25], [0.25, 0.0]].map(|r| Some(r.map(|x| Some(f16::from_f32(x))))),
+        2,
+    );
+    let key = Float16Array::from(vec![f16::ONE, f16::ZERO]);
+    let (ids, distances) = centroid_order(&centers, &key, true).unwrap();
+    assert_eq!(ids.values(), &[1, 0]);
+    assert_eq!(distances.values(), &[0.5625, 0.125]);
 }
 
 #[test]

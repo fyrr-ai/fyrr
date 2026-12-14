@@ -470,7 +470,7 @@ deepen it to sixteen times ([dense search under a request filter](#dense-search-
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `nprobes` | `256` | 1–65536: the fewest vector-index partitions searched per index segment, counting only partitions that hold rows the caller may read. A caller who may read only part of the rows searches more partitions, nearest first, until they hold as many of its rows as `nprobes` partitions of average size hold; see [callers who read few rows](#callers-who-read-few-rows). |
-| `vector_search` | `{}` | [Override the probe floor or initial rescore depth for individual namespaces](#tune-vector-search-for-a-namespace). |
+| `vector_search` | `{}` | [Tune partition selection and rescoring for individual namespaces](#tune-vector-search-for-a-namespace). |
 | `memory_max_bytes` | `2304MiB` | Memory budget for native caches and for preparing a new publication. 128 MiB of it stay unused for requests and allocator overhead; it must exceed them. |
 
 #### Tune vector search for a namespace
@@ -481,8 +481,9 @@ settings affect only `articles`.
 
 ```toml
 [reader.vector_search.articles]
-nprobes = 320
-rescore_candidates = 300
+nprobes = 224
+rescore_candidates = 96
+cosine_routing = true
 ```
 
 - `nprobes` (1–65536) replaces `reader.nprobes` for this namespace. Omit
@@ -495,11 +496,20 @@ rescore_candidates = 300
   rows may increase the work. Filters, exact scans, named vectors and the
   native fallback keep their existing refinement rules. Omit this field
   to let the reader choose the initial pool automatically.
+- `cosine_routing` (default `false`) orders partitions by the angle between
+  the query and each partition center. The default uses squared Euclidean
+  distance to the center. The two orders can differ when centers have
+  different lengths. This option applies only to warm, unfiltered searches
+  of the primary cosine index, including the vector part of hybrid searches.
+  The reader keeps the default order for any segment with an undefined
+  angle. Scoring within each partition and final distances for the same
+  vectors stay the same. Try this option alone first. If recall improves,
+  lower `nprobes` in small steps and measure latency and recall again.
 
 Restart each reader serving the namespace to apply changes. There is no
 index rebuild. A smaller pool can miss relevant hits or change hybrid
 ranking. Check latency and recall on representative queries and grants
-before rolling out either setting. The example values are illustrative.
+before rolling out changes. The example values are illustrative.
 
 #### Callers who read few rows
 

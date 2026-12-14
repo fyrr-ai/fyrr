@@ -30,8 +30,9 @@ version_check_interval = "30s"
 
 # Optional overrides for the namespace named articles. Omit for automatic rescoring.
 # [reader.vector_search.articles]
-# nprobes = 320
-# rescore_candidates = 300
+# nprobes = 224
+# rescore_candidates = 96
+# cosine_routing = true
 
 [writer]
 purge_window = "24h"
