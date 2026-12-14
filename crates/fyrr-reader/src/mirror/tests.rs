@@ -394,6 +394,37 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
     }
 }
 
+#[test]
+fn a_sweep_checks_every_batch_with_only_one_blocking_worker() {
+    let directory = temporary_directory("single-worker");
+    let mirror = bound_mirror(&directory, 1024);
+    for i in 0..2050 {
+        MirrorStore::private_file(&directory.join(format!("{i:064x}.blob")), true).unwrap();
+    }
+    let invalid = directory.join("unexpected-directory");
+    std::fs::create_dir(&invalid).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+    let result = runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let rejected = mirror.evict_unpinned().await.is_err();
+            std::fs::remove_dir(invalid).unwrap();
+            (rejected, mirror.evict_unpinned().await)
+        })
+        .await
+    });
+    runtime.shutdown_background();
+    let (rejected, sweep) = result.expect("the sweep must not wait for a queued helper");
+    assert!(rejected);
+    sweep.unwrap();
+    let remaining = std::fs::read_dir(&directory).unwrap().count();
+    std::fs::remove_dir_all(directory).unwrap();
+    assert_eq!(remaining, 1, "only mirror.lock should remain");
+}
+
 /// A pin alone does not mean the blob is present. A sweep keeps the checksum
 /// only for the pinned file that survived an interrupted removal.
 #[tokio::test]
