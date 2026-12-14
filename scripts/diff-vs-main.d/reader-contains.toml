@@ -2,6 +2,7 @@
 # array elements can meet each condition, so each keeps its own scan.
 # Either way the answer, under the caller's grants, and the reads stay main's.
 [fixture]
+reader_live = false
 sources = false
 env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_OPERATOR = "diff-operator-token" }
 append = """
@@ -42,8 +43,8 @@ snapshot = false
 [[step]]
 name = "write titles"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { settings = { attributes = { title = "string", tags = { array = "string" } }, attribute_indexes = { title = { full_text = true }, tags = { full_text = true } } }, upserts = [
-  { id = "a", text = "one", vector = { "$vector" = 0 }, readers = ["grp:allow"], title = "Čaj s mlékem", tags = ["čaj", "mlékem"] },
-  { id = "b", text = "two", vector = { "$vector" = 1 }, readers = ["grp:allow"], title = "čaj", tags = ["čaj s mlékem"] },
+  { id = "a", text = "one", vector = { "$vector" = 0 }, readers = ["grp:allow"], title = "Čaj s mlékem ráno", tags = ["čaj", "mlékem"] },
+  { id = "b", text = "two", vector = { "$vector" = 1 }, readers = ["grp:allow"], title = "čaj poledne", tags = ["čaj s mlékem"] },
   { id = "c", text = "three", vector = { "$vector" = 2 }, readers = ["grp:deny"], title = "soukromý čaj s mlékem", tags = ["čaj s mlékem"] },
 ] } }
 snapshot = false
@@ -59,6 +60,36 @@ background = "reader"
 port = 2
 run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "rank one page by an indexed string"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj MLÉKEM", query_attributes = [{ attribute = "title" }], limit = 1, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "narrow a broad title filter by the only ranking term"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "RÁNO", query_attributes = [{ attribute = "title" }], contains = [{ attribute = "title", any = "ČAJ káva" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "the same filter still admits other titles"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "two", contains = [{ attribute = "title", any = "ČAJ káva" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "ranking and filter match disjoint allowed titles"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "poledne", query_attributes = [{ attribute = "title" }], contains = [{ attribute = "title", any = "mlékem káva" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "a denied title cannot make an empty selection nonempty"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "nikdy", query_attributes = [{ attribute = "title" }], contains = [{ attribute = "title", any = "soukromý káva" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
 snapshot = false
 
 [[step]]
@@ -87,6 +118,12 @@ snapshot = false
 [[step]]
 name = "narrow a broad alternative before scoring"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "one two three", contains = [{ attribute = "title", any = "ČAJ voda" }, { attribute = "title", all = "mlékem" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "intersect two alternatives before vector scoring"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 2 }, contains = [{ attribute = "title", any = "káva čaj" }, { attribute = "title", any = "voda RÁNO!" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
 requests = "local"
 snapshot = false
 
