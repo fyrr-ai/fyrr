@@ -2563,8 +2563,14 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         ],
     )
     .unwrap();
+    // The full grant needs two pages of match scratch. The 18 red rows
+    // need one. Only the first two rows are admitted until the cache test.
+    let extra = Arc::new(StringArray::from_iter_values(
+        (0..28).map(|i| if i < 16 { "red" } else { "blue" }),
+    ));
+    let padding = RecordBatch::try_new(schema.clone(), vec![extra; schema.fields().len()]).unwrap();
     let mut dataset = Dataset::write(
-        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        RecordBatchIterator::new(vec![Ok(batch), Ok(padding)], schema),
         scratch.join("dataset.lance").to_str().unwrap(),
         None,
     )
@@ -2667,7 +2673,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
             },
         );
     }
-    let mut reader = synthetic_reader(&scratch, dataset, indexes, manifest, 2).await;
+    let mut reader = synthetic_reader(&scratch, dataset, indexes, manifest, 30).await;
     Arc::get_mut(&mut reader.namespace).unwrap().budget = contains_pool(0);
 
     let cond = |attribute: &str, all: Option<&str>| Contains {
@@ -2819,6 +2825,21 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
             &[0],
         ),
         (
+            vec![any("title", "RED hat"), any("title", "shoes šála")],
+            &[("title", "shoes šála"), ("title", "RED hat")],
+            &[0],
+        ),
+        (
+            vec![any("title", "RED hat"), cond("title", Some("red shoes"))],
+            &[("title", "red shoes"), ("title", "RED hat")],
+            &[0],
+        ),
+        (
+            vec![any("title", "RED hat"), any("title", "shoes hat")],
+            &[("title", "RED hat"), ("title", "shoes hat")],
+            &[0, 1],
+        ),
+        (
             vec![any("title", "shoes bag"), cond("title", Some("red"))],
             &[("title", "shoes bag"), ("title", "red")],
             &[0],
@@ -2867,14 +2888,25 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
 
     // A broad selection can serve another query under the same grant.
     // Losing the grant must invalidate it even with a warm index cache.
+    reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..30)));
     let broad = [any("title", "red shoes")];
     reader.current.filter = None;
     reader.apply_contains(Some(&broad), None).await.unwrap();
     let prior = Arc::clone(reader.selected_rows());
-    assert_eq!(prior.max_len(), Some(2));
+    assert_eq!(prior.max_len(), Some(18));
     reader.current.filter = None;
     reader.apply_contains(Some(&broad), None).await.unwrap();
     assert!(Arc::ptr_eq(&prior, reader.selected_rows()));
+    // Running the rare condition first would claim more than the one page left.
+    reader.current.filter = None;
+    Arc::get_mut(&mut reader.namespace).unwrap().budget = contains_pool((16 << 20) + 4096);
+    reader
+        .apply_contains(Some(&[broad[0].clone(), any("title", "hat bag")]), None)
+        .await
+        .unwrap();
+    assert_eq!(reader.selected_rows().max_len(), Some(1));
+    assert!(reader.selected_rows().selected(1));
+    Arc::get_mut(&mut reader.namespace).unwrap().budget = contains_pool(32 << 20);
     reader.current.filter = None;
     reader
         .apply_contains(Some(&[cond("title", Some("red shoes"))]), None)

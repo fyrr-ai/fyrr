@@ -170,12 +170,24 @@ impl PreparedReader {
             present,
         )
         .await?;
-        self.apply_contains(
-            args.members.contains.as_deref(),
-            args.search.phrase.as_ref(),
-        )
-        .await?;
-        let text = self.text_match(args, queries)?;
+        // Keep filter validation ahead of any text error.
+        let text = self.text_match(args, queries);
+        if let Ok(text) = &text
+            && let Some(eligible) = self.lexical_selection(args, text).await?
+        {
+            self.current.filter = Some(FilterSelection {
+                predicate: "true".into(),
+                eligible: Arc::new(eligible),
+                masked: true,
+            });
+        } else {
+            self.apply_contains(
+                args.members.contains.as_deref(),
+                args.search.phrase.as_ref(),
+            )
+            .await?;
+        }
+        let text = text?;
         let authorization = self.admission_predicate()?;
         let filtered = self.with_request_filter(&authorization);
         let predicate = filtered.as_deref().unwrap_or(&authorization);
@@ -250,11 +262,17 @@ impl PreparedReader {
                 && k < DENSE_CANDIDATES
                 && self.selected_rows().max_len().unwrap_or(0) > k as u64
         });
+        // A single string field scores each document once, just as the
+        // default text does. A tie below the page needs no document keys.
+        let single_string = self.generation_state == GenerationState::WarmReady
+            && matches!(text.attributes.as_slice(), [(name, 1.0)]
+            if matches!(self.manifest.settings.namespace.attributes.get(name),
+                Some(fyrr_core::attributes::AttributeType::String)));
         let target = if let Some(source) = page_source
             && !self.config.embedding.reader_live
             && args.search.vector.is_none()
             && args.search.vectors.is_none()
-            && text.attributes.is_empty()
+            && (text.attributes.is_empty() || single_string)
         {
             LexicalTarget::Page {
                 source,

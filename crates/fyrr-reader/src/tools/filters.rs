@@ -644,6 +644,24 @@ impl PreparedReader {
         }
         Ok(())
     }
+    fn filter_key(
+        &self,
+        input: &Arc<RowAddrMask>,
+        kind: &str,
+        condition: impl Serialize,
+    ) -> FilterKey {
+        use fyrr_core::limits::{Json, digest_json};
+        FilterKey(digest_json(
+            &(
+                &self.manifest.publication_id,
+                Arc::as_ptr(input) as usize,
+                kind,
+                condition,
+            ),
+            Json::Compact,
+        ))
+    }
+
     /// Reuse only a completed selection on the same publication and grant.
     /// The session's bounded, in-memory metadata cache holds only the digest
     /// and row addresses. Narrow, often unique filters would displace indexes.
@@ -654,7 +672,6 @@ impl PreparedReader {
         condition: impl Serialize,
         scan: impl Future<Output = Result<RowAddrMask>>,
     ) -> Result<Arc<RowAddrMask>> {
-        use fyrr_core::limits::{Json, digest_json};
         // An intermediate selection is private to one request.
         if self.generation_state != crate::generation::GenerationState::WarmReady
             || !Arc::ptr_eq(input, self.rows.eligible())
@@ -664,15 +681,7 @@ impl PreparedReader {
         let started = Instant::now();
         let session = self.dataset.session();
         let cache = session.file_metadata_cache();
-        let key = FilterKey(digest_json(
-            &(
-                &self.manifest.publication_id,
-                Arc::as_ptr(input) as usize,
-                kind,
-                condition,
-            ),
-            Json::Compact,
-        ));
+        let key = self.filter_key(input, kind, condition);
         let grant = Arc::downgrade(input);
         if let Some(hit) = cache.get_with_key(&key).await
             && hit.input.ptr_eq(&grant)
@@ -817,24 +826,54 @@ impl PreparedReader {
     /// Choose scan order after validation and before grouping adjacent conditions.
     pub(crate) async fn order_contains(&self, validated: &mut [(&Contains, &str, bool)]) {
         // A broad OR can materialize almost the whole index. Run a rarer
-        // single term first when both scans use the same local scalar index.
-        // Its claim cannot exceed the original OR's claim on that input.
-        if self.selected_rows().max_len() != Some(0)
-            && self.generation_state == crate::generation::GenerationState::WarmReady
-            && let [(left, any, false), (right, single, _)] = &*validated
+        // condition first on the same local scalar index. At most two terms
+        // cost no more than the original multi-term OR on that input.
+        if let [(left, any, false), (right, other, all)] = &*validated
             && left.attribute == right.attribute
-            && matches!(
-                self.manifest
-                    .settings
-                    .namespace
-                    .attributes
-                    .get(&left.attribute),
-                Some(AttributeType::String)
-            )
-            && self.rarer_than_any(&left.attribute, any, single).await == Some(true)
+            && self
+                .broad_before_rare(&left.attribute, any, other, *all)
+                .await
+                .is_some()
         {
             validated.swap(0, 1);
         }
+    }
+
+    /// Return the estimated frequency of an uncached OR only if the
+    /// second condition is selective enough to run first.
+    pub(crate) async fn broad_before_rare(
+        &self,
+        attribute: &str,
+        any: &str,
+        other: &str,
+        all: bool,
+    ) -> Option<u64> {
+        if self.generation_state != crate::generation::GenerationState::WarmReady
+            || self.selected_rows().max_len() == Some(0)
+            || !matches!(
+                self.manifest.settings.namespace.attributes.get(attribute),
+                Some(AttributeType::String)
+            )
+        {
+            return None;
+        }
+        // A cached first condition needs no scan and can reduce the
+        // memory claim for the second. Only broad_filter may use it.
+        let key = self.filter_key(self.selected_rows(), "contains", (attribute, any, false));
+        if self
+            .dataset
+            .session()
+            .file_metadata_cache()
+            .peek_resident_with_key(&key)
+            .await
+        {
+            return None;
+        }
+        let (broad, rare) = self.match_frequencies(attribute, any, other, all).await?;
+        // Counts include other subjects' rows. Only move a condition
+        // that is sparse even relative to this request's input mask.
+        let rows = self.selected_rows().max_len()?;
+        (rare < broad && rare <= broad.min(rows).div_ceil(10)).then_some(broad)
     }
     /// Plan only the next run of adjacent scalar AND conditions. Preserve scan
     /// order and skip tokenization after an earlier condition empties the mask.
@@ -906,6 +945,37 @@ impl PreparedReader {
         selected: &RowAddrMask,
         budget: &crate::generation::MemoryPool,
     ) -> Result<RowAddrMask> {
+        Self::scan_contains(dataset, &condition, selected, budget, false).await
+    }
+
+    /// Only the lexical lane can return hits. If none of its matches pass
+    /// the filter, one admitted filter match is enough to distinguish an
+    /// empty search from an empty selection. Neither mask may be cached.
+    pub(crate) async fn filter_lexical_matches(
+        &self,
+        attribute: &str,
+        any: &str,
+        matches: &RowAddrMask,
+    ) -> Result<RowAddrMask> {
+        self.check_full_text(attribute)?;
+        let filter = self.contains_query(attribute, any, false).await?;
+        let budget = &self.namespace.budget;
+        if matches.max_len() != Some(0) {
+            let rows = Self::scan_contains(&self.dataset, &filter, matches, budget, false).await?;
+            if rows.max_len() != Some(0) {
+                return Ok(rows);
+            }
+        }
+        Self::scan_contains(&self.dataset, &filter, self.selected_rows(), budget, true).await
+    }
+
+    async fn scan_contains(
+        dataset: &lance::Dataset,
+        condition: &ContainsScan,
+        selected: &RowAddrMask,
+        budget: &crate::generation::MemoryPool,
+        first_only: bool,
+    ) -> Result<RowAddrMask> {
         let rows = selected.max_len().unwrap_or_else(|| {
             dataset
                 .manifest()
@@ -916,7 +986,11 @@ impl PreparedReader {
         });
         // A string or a phrase matches a row at most once: one more than the
         // rows is never reached.
-        let mut bound = rows.saturating_add(1);
+        let mut bound = if first_only {
+            1
+        } else {
+            rows.saturating_add(1)
+        };
         let (started, mut scanned) = (Instant::now(), 0u64);
         loop {
             let _claim = budget.try_claim(condition.claim(bound)).ok_or(Busy)?;
@@ -941,7 +1015,7 @@ impl PreparedReader {
                 matches += batch.len() as u64;
             }
             scanned += matches;
-            if matches < bound {
+            if first_only || matches < bound {
                 Self::mask_measured("contains", started, scanned);
                 return Ok(RowAddrMask::from_allowed(allowed));
             }
@@ -1055,7 +1129,12 @@ impl PreparedReader {
     }
     /// The full-text query of a validated condition on `attribute`: a match
     /// query on the attribute's index, joined by AND or OR.
-    async fn contains_query(&self, attribute: &str, text: &str, all: bool) -> Result<ContainsScan> {
+    pub(crate) async fn contains_query(
+        &self,
+        attribute: &str,
+        text: &str,
+        all: bool,
+    ) -> Result<ContainsScan> {
         let query = FtsQuery::Match(
             MatchQuery::new(text.into())
                 .with_column(Some(attribute.into()))
@@ -1065,20 +1144,32 @@ impl PreparedReader {
             self.manifest.settings.namespace.attributes.get(attribute),
             Some(AttributeType::Array(_))
         );
-        self.contains_scan(
-            query,
-            (
-                &fyrr_core::attributes::attribute_index_name(
+        let mut scan = self
+            .contains_scan(
+                query,
+                (
+                    &fyrr_core::attributes::attribute_index_name(
+                        attribute,
+                        fyrr_core::attributes::IndexOption::FullText,
+                    ),
                     attribute,
-                    fyrr_core::attributes::IndexOption::FullText,
                 ),
-                attribute,
-            ),
-            self.full_text_analyzer(attribute),
-            text,
-            array,
-        )
-        .await
+                self.full_text_analyzer(attribute),
+                text,
+                array,
+            )
+            .await?;
+        // One term has the same matches under either operator. Lance's OR
+        // can walk a sparse allow-list instead of the entire posting list.
+        if all
+            && !array
+            && scan.terms == 1
+            && self.generation_state == crate::generation::GenerationState::WarmReady
+            && let FtsQuery::Match(query) = &mut scan.query
+        {
+            query.operator = Operator::Or;
+        }
+        Ok(scan)
     }
     /// The permission predicate, and the request's filter beside it.
     fn filtered_predicate(&self, filter: Option<&Filter>) -> Result<String> {

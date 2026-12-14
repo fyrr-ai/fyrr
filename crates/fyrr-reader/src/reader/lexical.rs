@@ -24,6 +24,10 @@ pub(super) enum LexicalTarget<'a> {
     },
 }
 
+fn lexical_fetch_bound(limit: usize) -> usize {
+    limit.saturating_mul(1024).div_ceil(50).max(limit + 1)
+}
+
 /// The first characters of a term that no edit may change: few misspellings change the
 /// first letter, and fewer words of the index are near.
 const FUZZY_PREFIX: u32 = 1;
@@ -132,15 +136,15 @@ async fn open_fts_segments(
 }
 
 impl PreparedReader {
-    /// Estimate scan order only. The first two terms give a lower bound
-    /// on the union's document frequency, with bounded work for a long OR.
-    /// Missing stats leave the order alone. Both scans still check the grant.
-    pub(crate) async fn rarer_than_any(
+    /// Estimate the union and the other match from the same full-text index.
+    /// Two terms give a lower bound on a longer union, with bounded work.
+    pub(crate) async fn match_frequencies(
         &self,
         attribute: &str,
         any: &str,
-        single: &str,
-    ) -> Option<bool> {
+        other: &str,
+        all: bool,
+    ) -> Option<(u64, u64)> {
         let publication = &self.generation.publication;
         let analyzer = self.full_text_analyzer(attribute);
         if !matches!(
@@ -155,12 +159,15 @@ impl PreparedReader {
             let first = stream.try_next().ok()??.text.clone();
             let second = stream.try_next().ok()??.text.clone();
             drop(stream);
-            let mut stream = tokenizer.token_stream_for_search(single);
-            let other = stream.try_next().ok()??.text.clone();
-            if stream.try_next().ok()?.is_some() {
-                return None;
+            let mut stream = tokenizer.token_stream_for_search(other);
+            let mut terms = vec![first, second, stream.try_next().ok()??.text.clone()];
+            if let Some(term) = stream.try_next().ok()? {
+                terms.push(term.text.clone());
+                if stream.try_next().ok()?.is_some() {
+                    return None;
+                }
             }
-            [first, second, other]
+            terms
         };
         let segments = open_fts_segments(
             &self.dataset,
@@ -171,18 +178,21 @@ impl PreparedReader {
         )
         .await
         .ok()?;
-        let mut totals = [0usize; 3];
+        let mut totals = vec![0usize; terms.len()];
         for index in segments {
             let (_, _, counts) = index.bm25_stats_for_terms(&terms, None).await.ok()?;
             for (total, count) in totals.iter_mut().zip(counts) {
                 *total += count;
             }
         }
-        // Index counts include other subjects' rows. Only move a term
-        // that is sparse even relative to this request's input mask.
-        let broad = totals[0].max(totals[1]) as u64;
-        let rare = totals[2] as u64;
-        Some(rare < broad && rare <= broad.min(self.selected_rows().max_len()?).div_ceil(10))
+        // A conjunction is no larger than its rarest posting list, a
+        // disjunction no larger than the sum, even with repeated terms.
+        let rare = if all {
+            *totals[2..].iter().min()?
+        } else {
+            totals[2..].iter().copied().fold(0, usize::saturating_add)
+        } as u64;
+        Some((totals[0].max(totals[1]) as u64, rare))
     }
 }
 
@@ -694,6 +704,62 @@ impl PreparedReader {
         })
     }
 
+    /// With one scoring field and no dense lane, every hit must match
+    /// the ranking terms. Get *all* such rows through the budgeted filter
+    /// scan. A top-k ranking here could discard winners after filtering.
+    pub(super) async fn lexical_selection(
+        &self,
+        args: &QueryRequest,
+        text: &TextMatch,
+    ) -> Result<Option<RowAddrMask>> {
+        if let Some([condition]) = args.members.contains.as_deref()
+            && let Some((any, false)) = condition.text()
+            && let Some(query) = args.search.query.as_deref()
+            && args.search.phrase.is_none()
+            && args.search.vector.is_none()
+            && args.search.vectors.is_none()
+            && args.search.vector_attribute.is_none()
+            && args.search.exact != Some(true)
+            && !self.config.embedding.reader_live
+            && self.current.filter.is_none()
+            && text.fuzzy.is_none()
+            && let [(attribute, 1.0)] = text.attributes.as_slice()
+            && *attribute == condition.attribute
+            && let Some(rows) = self.selected_rows().max_len()
+            && let Some(broad) = self.broad_before_rare(attribute, any, query, text.all_terms).await
+            // Only pay for a separate scan when the filter itself is broad.
+            && broad >= rows.div_ceil(10)
+            && !Self::fts_requires_sql_prefilter(
+                &self.dataset,
+                &self.generation.publication.indexes,
+                text,
+            )
+        {
+            let scan = self
+                .contains_query(attribute, query, text.all_terms)
+                .await?;
+            let allowed = Self::contains_rows(
+                &self.dataset,
+                scan,
+                self.selected_rows(),
+                &self.namespace.budget,
+            )
+            .await?;
+            // Beyond the final window even equal scores can be cut off by
+            // Lance's segment merge. Keep the original ranking mask there.
+            if allowed
+                .max_len()
+                .is_some_and(|count| count <= lexical_fetch_bound(LEXICAL_CANDIDATES) as u64)
+            {
+                return self
+                    .filter_lexical_matches(attribute, any, &allowed)
+                    .await
+                    .map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) async fn lexical(
         dataset: &Dataset,
         eligible: &RowAddrMask,
@@ -712,7 +778,7 @@ impl PreparedReader {
             LexicalTarget::Candidates(count) => count,
             LexicalTarget::Page { .. } => LEXICAL_CANDIDATES,
         };
-        let fetch_bound = limit.saturating_mul(1024).div_ceil(50).max(limit + 1);
+        let fetch_bound = lexical_fetch_bound(limit);
         // One lookahead is sufficient when the cutoff is strictly above its lookahead.
         // Lance's top-k does not resolve equal scores by our logical key.
         let mut window = limit + 1;

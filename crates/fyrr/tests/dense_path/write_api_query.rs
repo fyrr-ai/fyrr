@@ -67,7 +67,8 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
             let reader = if n % 3 == 0 { "usr:x" } else { "usr:other" };
             let vector = if n < 600 { vec![0.5; 16] } else { vector(n, 16) };
             let terms = if n < 30 { "čaj čaj" } else { "čaj med" };
-            json!({"id": format!("r{n:04}"), "text": format!("row {n} {terms}"), "vector": vector, "readers": [reader]})
+            let text = format!("row {n} {terms}");
+            json!({"id": format!("r{n:04}"), "text": text, "title": text, "vector": vector, "readers": [reader]})
         })
         .collect();
     assert_eq!(
@@ -75,7 +76,11 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
             .post(
                 WRITE_KEY,
                 "dense-fixture",
-                &json!({"settings": {"embedding": {"dimensions": 16}}, "upserts": rows}),
+                &json!({"settings": {
+                    "embedding": {"dimensions": 16},
+                    "attributes": {"title": "string"},
+                    "attribute_indexes": {"title": {"full_text": true}}
+                }, "upserts": rows}),
             )
             .await,
         (200, json!({"upserted": 3603, "deleted": 0}))
@@ -84,11 +89,14 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     let exact = json!({"vector": vec![0.5; 16], "exact": true, "limit": 75, "output": "metadata"});
     // Without a mirror a wider retry can cost extra object-store reads.
     let cold = root.join("cold.toml");
-    let text = std::fs::read_to_string(&config).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "reader_live = true",
+        "reader_live = false",
+        1,
+    );
     std::fs::write(
         &cold,
         text.replace_exactly("[embedding]\n", "[embedding]\ndimensions = 16\n", 1)
-            .replace_exactly("reader_live = true", "reader_live = false", 1)
             .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1),
     )
     .unwrap();
@@ -107,18 +115,22 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     assert_eq!(roots(&page), expected[..5]);
     query["query_attributes"] = json!([{"attribute":"searchable_text"}]);
     let named = ask(&cold, query.clone()).await;
+    drop(cold);
+    let local = root.join("local.toml");
+    std::fs::write(&local, text).unwrap();
+    let reader = warm_reader(&local, &root, 16).await;
+    query["query_attributes"] = json!([{"attribute":"title"}]);
+    let title = ask(&reader, query.clone()).await;
     // A cap that admits the whole page keeps the full ranking as an oracle.
     query["caps"] = json!([{"attribute":"source_type","max":5}]);
-    let full = ask(&cold, query).await;
-    for answer in [&page, &named] {
+    let full = ask(&reader, query).await;
+    for answer in [&page, &named, &title] {
         assert_eq!(answer.1["hits"], full.1["hits"]);
         assert_eq!(
             answer.1["metadata"]["telemetry"]["lexical_candidates_fetched"],
             201
         );
     }
-    drop(cold);
-    let reader = warm_reader(&config, &root, 16).await;
     let (found, telemetry) = indexed_answer(&reader, &[0.5; 16], 75).await;
     assert_eq!(found, expected, "{telemetry}");
     // The refinement ranked the first pool, 300 of the 1,201 rows the reader
