@@ -9,7 +9,7 @@ use object_store::Result;
 use object_store::list::PaginatedListStore;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path, *};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -933,8 +933,8 @@ impl MirrorStore {
     fn live_leases(
         &self,
         mut visit: impl FnMut(std::ffi::OsString),
-    ) -> std::io::Result<(std::collections::BTreeSet<String>, Vec<PathBuf>)> {
-        let mut live = std::collections::BTreeSet::new();
+    ) -> std::io::Result<(HashSet<String>, Vec<PathBuf>)> {
+        let mut live = HashSet::new();
         let mut leases = Vec::new();
         let mut dir = std::fs::read_dir(&self.shared.directory)?;
         for name in std::iter::from_fn(|| Self::checked_batches(&mut dir)).flatten() {
@@ -1118,11 +1118,11 @@ impl MirrorStore {
     fn sweep_locked(&self, preserve_last_cache: bool) -> std::io::Result<()> {
         #[cfg(test)]
         self.shared.test.walk_hold.wait(false);
-        let mut files = std::collections::HashSet::new();
+        let mut files = Vec::new();
         let (allowed, _) = self.live_leases(|name| {
             // Cache names are ASCII. All entries still pass the ownership check.
             if let Ok(name) = name.into_string() {
-                files.insert(name);
+                files.push(name);
             }
         })?;
         crate::sync::lock(&self.shared.claims).retain(|name, _| allowed.contains(name));
@@ -1133,6 +1133,12 @@ impl MirrorStore {
             blob.file_name()
                 .is_some_and(|name| allowed.contains(name.to_string_lossy().as_ref()))
         });
+        // Only sidecars need to look up another file. Borrow the blob stems
+        // so each checksum and proof can reuse the same lookup key.
+        let blobs: HashSet<_> = files
+            .iter()
+            .filter_map(|name| name.strip_suffix(".blob"))
+            .collect();
         let mut expired = std::collections::BTreeSet::new();
         let mut expired_pages = std::collections::BTreeSet::new();
         for name in &files {
@@ -1152,7 +1158,7 @@ impl MirrorStore {
             // Blob publication and eviction hold the same locks. Recheck a
             // missing blob on disk before removing either sidecar.
             if (Self::cache_name(name, ".checksum") || Self::cache_name(name, ".proof"))
-                && !files.contains(&format!("{}.blob", &name[..64]))
+                && !blobs.contains(&name[..64])
             {
                 Self::remove_orphan(&path())?;
             }
