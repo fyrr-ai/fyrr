@@ -1,6 +1,6 @@
 //! The keyed hashes of principals and API keys a namespace stores.
 
-use crate::storage::StorageError;
+use super::StorageError;
 use fyrr_core::config::{Config, ProcessEnvironment};
 
 /// The keyed hashes of one config: the HMAC key schedule is built from the
