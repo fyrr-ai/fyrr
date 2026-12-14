@@ -14,6 +14,25 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore};
 
+/// The longest bearer token any route takes: 16 KiB.
+pub const MAX_BEARER_BYTES: usize = 16 * 1024;
+
+/// The bearer token of a request, for every route of the reader, the write
+/// API and the writer's administration: one `Authorization` header of visible
+/// ASCII, the scheme `Bearer` in any case (RFC 9110, section 11.1), one space
+/// and a token of 1 to [`MAX_BEARER_BYTES`] bytes. Any other header, a second
+/// one included, is no token.
+pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty() && token.len() <= MAX_BEARER_BYTES)
+        .then_some(token)
+}
+
 /// In-memory re-check of an admitted API key's held `api-keys.json` grant
 /// before response emission or rerank dispatch. Reads no storage.
 #[derive(Debug, Clone)]
@@ -249,7 +268,7 @@ impl PublishedKeys {
         roles: &[ApiKeyRole],
         namespace: Option<&str>,
     ) -> Result<ApiKeyGrant> {
-        let token = crate::http::bearer(headers).ok_or(Unauthorized)?;
+        let token = bearer(headers).ok_or(Unauthorized)?;
         let hash = api_key_hash(config, token)?;
         let arrived = tokio::time::Instant::now();
         let keys = {
@@ -365,7 +384,7 @@ impl Authenticator {
         })
     }
     pub(crate) async fn authenticate(&self, token: &str) -> Result<AuthenticatedSubject> {
-        if token.is_empty() || token.len() > crate::http::MAX_BEARER_BYTES {
+        if token.is_empty() || token.len() > MAX_BEARER_BYTES {
             return Err(Unauthorized);
         }
         let header = decode_header(token).map_err(|_| Unauthorized)?;
@@ -568,23 +587,20 @@ mod time_tests {
             map.insert(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
             map
         };
-        let exact = "a".repeat(crate::http::MAX_BEARER_BYTES);
+        let exact = "a".repeat(MAX_BEARER_BYTES);
         assert_eq!(
-            crate::http::bearer(&header(&format!("bEaReR {exact}"))),
+            bearer(&header(&format!("bEaReR {exact}"))),
             Some(exact.as_str())
         );
-        assert_eq!(
-            crate::http::bearer(&header(&format!("Bearer {exact}a"))),
-            None
-        );
-        assert_eq!(crate::http::bearer(&header("Bearer ")), None);
-        assert_eq!(crate::http::bearer(&header("Basic abc")), None);
+        assert_eq!(bearer(&header(&format!("Bearer {exact}a"))), None);
+        assert_eq!(bearer(&header("Bearer ")), None);
+        assert_eq!(bearer(&header("Basic abc")), None);
         let mut dup = header("Bearer one");
         dup.append(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer two"),
         );
-        assert_eq!(crate::http::bearer(&dup), None);
+        assert_eq!(bearer(&dup), None);
 
         let hash = format!("key:{}", "1".repeat(64));
         let other = format!("key:{}", "2".repeat(64));
@@ -637,7 +653,7 @@ mod time_tests {
             let secret = format!("fyrr_key_{}", "a".repeat(64));
             let over = format!(
                 "fyrr_key_{}",
-                "a".repeat(crate::http::MAX_BEARER_BYTES - "fyrr_key_".len() + 1)
+                "a".repeat(MAX_BEARER_BYTES - "fyrr_key_".len() + 1)
             );
             // Over-bound and malformed bearers fail before reading storage.
             assert_eq!(

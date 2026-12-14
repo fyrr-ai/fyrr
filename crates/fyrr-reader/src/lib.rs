@@ -40,12 +40,13 @@ mod tools;
 
 #[cfg(feature = "writer-support")]
 pub use auth::PublishedKeys;
+pub use auth::{MAX_BEARER_BYTES, bearer};
 pub use error::{IndexVerificationError, ReaderError};
 pub use excerpt::{analyzer_params, fts_params};
+pub use http::V1_ROUTES;
 /// Entry points of the fuzz targets in `fuzz/`; `cargo fuzz` alone builds them.
 #[cfg(fuzzing)]
 pub use http::fuzz as fuzzing;
-pub use http::{MAX_BEARER_BYTES, V1_ROUTES, bearer};
 pub use tools::filter_sql;
 
 /// The repository root, read at run time: a path compiled into the test
