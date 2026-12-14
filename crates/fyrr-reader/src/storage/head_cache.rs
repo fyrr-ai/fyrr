@@ -439,9 +439,7 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
     ) -> Result<Arc<T>, StorageError> {
         if self.force_read {
             *read = true;
-            return read_contract(store.as_ref(), &root.clone().join(self.file))
-                .await
-                .map(Arc::new);
+            return self.read_fresh(store.as_ref(), root).await;
         }
         let reading = {
             let mut state = crate::sync::lock(&self.state);

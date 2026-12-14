@@ -1790,6 +1790,39 @@ async fn authorization_cache_budget_on_storage() {
     }
     assert_eq!(builds() - built, 1, "one mask for twenty requests");
 
+    // A check can learn of new rights after retrieval and encoding. Both
+    // the search and the fetch must then refuse the already built answer.
+    hooks.completion.enabled.store(true, Ordering::SeqCst);
+    let mut pending = Vec::new();
+    for call in [
+        ToolCall::Search(Box::new(args.clone())),
+        ToolCall::Fetch(
+            serde_json::from_value(serde_json::json!({
+                "source_id": "allowed", "root_id": "0.txt"
+            }))
+            .unwrap(),
+        ),
+    ] {
+        let mut reply = cache_test_enqueue(&service, call, subjects[0].clone()).await;
+        held_boundary(&hooks.completion, &mut reply).await;
+        pending.push(reply);
+    }
+    publish_identity_only(&config, &mut head).await;
+    service.refresh().await.unwrap();
+    hooks.completion.enabled.store(false, Ordering::SeqCst);
+    hooks.completion.release.add_permits(pending.len());
+    for reply in pending {
+        let answer = reply.await.unwrap();
+        assert_eq!(
+            answer.is_error,
+            Some(true),
+            "an earlier grant escaped at completion"
+        );
+        let body = answer.structured_content.unwrap();
+        assert_eq!(body["code"], "authorization_unavailable");
+        assert!(body.get("hits").is_none() && body.get("content").is_none());
+    }
+
     // A stdio reader whose subject's mask the cache cannot hold. After an
     // identity publication alone its generation keeps the mask the first
     // search certified with the new head, as a worker kept it, also when a
@@ -1801,6 +1834,14 @@ async fn authorization_cache_budget_on_storage() {
         assert!(
             template.rows.complete().is_some() && template.namespace.config.reader.http.is_none()
         );
+        // A lost or aged observation is a storage failure, distinct from a
+        // change of grant. The completion check must not read through it.
+        template.check_answer_grant().unwrap();
+        template
+            .namespace
+            .head_cache
+            .age_wall_clock(chrono::TimeDelta::minutes(2));
+        assert_eq!(template.check_answer_grant(), Err(StorageUnavailable));
         publish_identity_only(&config, &mut head).await;
         template.fresh_head().await.unwrap();
         let built = builds();

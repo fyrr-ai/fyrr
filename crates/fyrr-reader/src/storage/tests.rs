@@ -175,6 +175,7 @@ async fn a_zero_interval_reads_the_head_for_every_check() {
     assert!(cache.held_in_memory().is_none());
     let changed = heads.publish(1).await;
     assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(cache.held_in_memory().as_deref(), Some(&changed));
     assert_eq!(heads.reads(), 3);
 }
 

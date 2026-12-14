@@ -288,8 +288,13 @@ pub(super) async fn execute(
         Err(AuthorizationUnavailable)
     } else if late {
         Err(DeadlineExceeded)
-    } else {
+    } else if matches!(request, ToolCall::Report) {
         result
+    } else {
+        result.and_then(|answer| {
+            reader.check_answer_grant()?;
+            Ok(answer)
+        })
     };
     let successful = result.is_ok() && !timing.cancelled.is_cancelled();
     #[cfg(test)]
