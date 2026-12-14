@@ -706,6 +706,37 @@ fn redacted_opt_url(url: &Option<String>) -> Option<&str> {
     url.as_deref().map(redacted_url)
 }
 
+/// Search overrides for one namespace. Unset fields follow the reader defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VectorSearch {
+    /// Minimum partitions to probe per segment, replacing reader.nprobes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = NPROBES_MAX))]
+    pub nprobes: Option<usize>,
+    /// Initial candidates for exact rescoring on the warm, unfiltered primary index.
+    /// Ties may expand the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = RESCORE_MIN, max = RESCORE_MAX))]
+    pub rescore_candidates: Option<usize>,
+}
+
+impl Config {
+    /// Probe floor and optional initial rescore depth of the namespace being served.
+    pub fn vector_search(&self) -> (usize, Option<usize>) {
+        let options = self
+            .reader
+            .vector_search
+            .get(&self.namespace.name)
+            .copied()
+            .unwrap_or_default();
+        (
+            options.nprobes.unwrap_or(self.reader.nprobes),
+            options.rescore_candidates,
+        )
+    }
+}
+
 /// Reader settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -724,6 +755,9 @@ pub struct ReaderConfig {
     #[serde(default = "default_nprobes")]
     #[schemars(range(min = 1, max = NPROBES_MAX))]
     pub nprobes: usize,
+    /// Vector search settings keyed by exact namespace name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vector_search: BTreeMap<String, VectorSearch>,
     /// Local immutable-file mirror directory; default
     /// `$XDG_CACHE_HOME/fyrr/<namespace>`, else `$HOME/.cache/fyrr/<namespace>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

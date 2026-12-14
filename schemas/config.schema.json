@@ -1132,6 +1132,13 @@
           "maximum": 65536,
           "default": 256
         },
+        "vector_search": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/VectorSearch"
+          },
+          "description": "Vector search settings keyed by exact namespace name."
+        },
         "mirror_path": {
           "type": [
             "string",
@@ -1225,6 +1232,33 @@
         "public_url"
       ],
       "description": "Operator-controlled HTTP boundary and bounded authorized-state retention."
+    },
+    "VectorSearch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nprobes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 1,
+          "description": "Minimum partitions to probe per segment, replacing reader.nprobes.",
+          "maximum": 65536
+        },
+        "rescore_candidates": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 76,
+          "description": "Initial candidates for exact rescoring on the warm, unfiltered primary index.\nTies may expand the pool.",
+          "maximum": 1200
+        }
+      },
+      "description": "Search overrides for one namespace. Unset fields follow the reader defaults."
     },
     "WriterConfig": {
       "type": "object",

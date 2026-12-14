@@ -45,6 +45,7 @@ bound; it is what applies when the request names none.
 | `limits::LEASE_TTL` | 60 | Seconds a namespace or cursor lease lives after its last renewal. Processes agree on it: a deletion waits it out, twice, for leases that others hold. |
 | `limits::VERSION_GRACE` | 3,600 | Seconds a version stays after it stopped serving, for a request on it and a reader that prepares it. |
 | `limits::MAX_PREPARATION` | 900 | Seconds by which a reader ends preparing a new generation. |
+| `limits::MAX_RESCORE_FACTOR` | 16 | Maximum rescore depth per dense candidate, including tie expansion. The 75-candidate window allows up to 1,200 indexed rows. |
 | `limits::MAX_ENVELOPE_AGE` | 259,200 | Seconds after which a pending envelope is rejected. Lance keeps the unreferenced fragment files that it names for 7 days. |
 | `limits::mcp::MAX_QUERY_BYTES` | 4,096 | The text of one `query`. |
 | `limits::mcp::DEFAULT_SEARCH_LIMIT` | 50 | `limit` of a `search` with one `query` or a listing, default. |

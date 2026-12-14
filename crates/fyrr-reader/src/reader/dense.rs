@@ -531,7 +531,7 @@ impl PreparedReader {
                 wanted,
                 DENSE_CANDIDATES,
                 self.generation.reservation.warm() && self.current.filter.is_none() && !exact,
-                self.config.reader.nprobes,
+                self.config.vector_search().0,
                 telemetry,
             )
             .await?;
@@ -566,18 +566,22 @@ impl PreparedReader {
             return Ok((Vec::new(), false));
         }
         let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
+        let (nprobes, rescore_candidates) = self.config.vector_search();
         let mut shortlist = k * RESCORE_INITIAL;
-        if self.config.namespace.settings.dense_rq_bits == 1 {
+        // Filter cost and flat-distance expansion keep their own pool. A tie
+        // at the cutoff can still widen an explicitly chosen initial depth.
+        if self.current.filter.is_none()
+            && let Some(depth) = rescore_candidates
+        {
+            shortlist = depth;
+        } else if self.config.namespace.settings.dense_rq_bits == 1 {
             // One-bit distances rank a growing pool less precisely. Grow the exact
             // rescore pool sublinearly with the rows the probes inspect, up to the
             // depth that the tie expansion could already reach. An index whose partitions follow its
             // rows inspects a small share of them; one with few partitions inspects
             // them all.
             let inspected = admission.maps.as_deref().map_or(eligible, |maps| {
-                let probed: u64 = maps
-                    .iter()
-                    .map(|map| map.inspected_rows(self.config.reader.nprobes))
-                    .sum();
+                let probed: u64 = maps.iter().map(|map| map.inspected_rows(nprobes)).sum();
                 eligible.min(usize::try_from(probed).unwrap_or(usize::MAX))
             });
             shortlist = inspected.isqrt().clamp(shortlist, k * RESCORE_MAXIMUM);
@@ -591,7 +595,7 @@ impl PreparedReader {
             (Some(_), Some(maps)) => FilterPlan::new(
                 maps,
                 eligible as u64,
-                self.config.reader.nprobes,
+                nprobes,
                 shortlist,
                 self.config.embedding.dimensions,
                 self.config.namespace.settings.dense_element,
@@ -1041,10 +1045,11 @@ impl PreparedReader {
         } else {
             key
         };
+        let (nprobes, _) = self.config.vector_search();
         let tasks = scoring_tasks(
             width,
             maps,
-            self.config.reader.nprobes,
+            nprobes,
             self.config.namespace.settings.dense_rq_bits,
         );
         let metrics = Arc::new(DenseSearchMetrics::new());
@@ -1096,8 +1101,8 @@ impl PreparedReader {
                     .copied()
                     .zip(distances.values().iter().copied()),
                 &map.admitted,
-                self.config.reader.nprobes,
-                plan.target(map, self.config.reader.nprobes),
+                nprobes,
+                plan.target(map, nprobes),
             );
             let count = selected.len();
             let index = index.clone();

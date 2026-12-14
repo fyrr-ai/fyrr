@@ -1642,6 +1642,40 @@ fn the_text_analyzer_is_one_effective_setting_of_the_publication() {
 /// within its bounds and refuses the ones just past them.
 #[test]
 fn dense_index_settings_have_a_default_and_are_bounded() {
+    let configured = |name: &str, settings: &str| {
+        parse(&format!(
+            "{MINIMAL}\n[reader]\nnprobes=41\n[reader.vector_search.{name}]\n{settings}"
+        ))
+        .unwrap()
+    };
+    let tuned = configured("acme", "nprobes=224\nrescore_candidates=96");
+    assert!(errors(&tuned).is_empty());
+    assert_eq!(tuned.config.vector_search(), (224, Some(96)));
+    assert_eq!(tuned.config.named("acme-other").vector_search(), (41, None));
+    assert_eq!(
+        configured("acme", "rescore_candidates=76")
+            .config
+            .vector_search(),
+        (41, Some(76))
+    );
+    assert_eq!(
+        identity(&tuned.config.namespace),
+        identity(&parse(MINIMAL).unwrap().config.namespace)
+    );
+    for (name, settings) in [
+        ("ACME", "nprobes=1"),
+        ("acme", "nprobes=0"),
+        ("acme", "nprobes=65537"),
+        ("acme", "rescore_candidates=75"),
+        ("acme", "rescore_candidates=1201"),
+    ] {
+        assert!(
+            errors(&configured(name, settings))
+                .iter()
+                .any(|e| e.contains("reader.vector_search"))
+        );
+    }
+
     /// A key, how its value reads, its default, values it takes and values it refuses.
     type Setting = (
         &'static str,

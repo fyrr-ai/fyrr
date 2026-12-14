@@ -515,6 +515,28 @@ fn reader(config: &Config, error: &mut impl FnMut(&str, String)) {
             error(path, message);
         }
     }
+    for (name, tuning) in &reader.vector_search {
+        if !is_namespace_name(name) {
+            error(
+                "reader.vector_search",
+                "each key must be a namespace name".into(),
+            );
+            continue;
+        }
+        for (field, value, min, max) in [
+            ("nprobes", tuning.nprobes, 1, NPROBES_MAX),
+            (
+                "rescore_candidates",
+                tuning.rescore_candidates,
+                RESCORE_MIN,
+                RESCORE_MAX,
+            ),
+        ] {
+            if let Some(message) = value.and_then(|v| range_issue(v as u64, min, max)) {
+                error(&format!("reader.vector_search.{name}.{field}"), message);
+            }
+        }
+    }
     if reader.mirror_path.as_deref().is_some_and(str::is_empty) {
         error(
             "reader.mirror_path",
