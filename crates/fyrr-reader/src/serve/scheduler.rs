@@ -799,7 +799,7 @@ mod accounting_tests {
 
             let dir = crate::test_support::TempDir::lance_pin(label);
             let store_root = dir.join("store");
-            crate::mirror::MirrorStore::private_directory(&store_root).unwrap();
+            crate::storage::private_directory(&store_root).unwrap();
             let ns_root = store_root.join("namespaces/acme");
             std::fs::create_dir_all(&ns_root).unwrap();
             let dataset_path = ns_root.join("dataset.lance");

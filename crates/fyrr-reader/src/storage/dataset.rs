@@ -30,9 +30,9 @@ pub fn data_bytes(fragment: &lance::table::format::Fragment) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-pub fn native_store_params(
-    mirror: Option<Arc<dyn lance_io::object_store::WrappingObjectStore>>,
-) -> lance_io::object_store::ObjectStoreParams {
+type Wrapper = Arc<dyn lance_io::object_store::WrappingObjectStore>;
+
+pub fn native_store_params(mirror: Option<Wrapper>) -> lance_io::object_store::ObjectStoreParams {
     let mirror = diagnostics::native_wrapper(mirror);
     // A reader-only build enforces read-only at the ObjectStore boundary even
     // when a native Lance handle is opened without a MirrorStore (e.g. unmirrored).
@@ -44,8 +44,7 @@ pub fn native_store_params(
         (Some(recorder), None) => Some(recorder),
         (Some(recorder), Some(mirror)) => Some(Arc::new(
             lance_io::object_store::ChainedWrappingObjectStore::new(vec![recorder, mirror]),
-        )
-            as Arc<dyn lance_io::object_store::WrappingObjectStore>),
+        ) as Wrapper),
         (None, mirror) => mirror,
     };
     #[cfg(feature = "test-store")]
@@ -57,10 +56,7 @@ pub fn native_store_params(
 }
 
 #[cfg(not(feature = "writer-support"))]
-fn read_only_native_wrapper(
-    mirror: Option<Arc<dyn lance_io::object_store::WrappingObjectStore>>,
-) -> Arc<dyn lance_io::object_store::WrappingObjectStore> {
-    type Wrapper = Arc<dyn lance_io::object_store::WrappingObjectStore>;
+fn read_only_native_wrapper(mirror: Option<Wrapper>) -> Wrapper {
     type WeakWrapper = std::sync::Weak<dyn lance_io::object_store::WrappingObjectStore>;
     type WrapperCache = std::collections::HashMap<usize, (WeakWrapper, WeakWrapper)>;
 
@@ -111,17 +107,11 @@ pub async fn open_version(
     uri: &str,
     options: StorageOptions,
     version: u64,
-    shared: Option<(
-        Arc<lance::session::Session>,
-        Option<Arc<crate::mirror::MirrorStore>>,
-    )>,
+    shared: Option<(Arc<lance::session::Session>, Option<Wrapper>)>,
 ) -> lance::Result<Dataset> {
-    let (session, mirror) = shared.unzip();
-    let wrapper = mirror
-        .flatten()
-        .map(|mirror| mirror as Arc<dyn lance_io::object_store::WrappingObjectStore>);
+    let (session, wrapper) = shared.unzip();
     let mut builder = DatasetBuilder::from_uri(uri)
-        .with_store_params(native_store_params(wrapper))
+        .with_store_params(native_store_params(wrapper.flatten()))
         .with_storage_options(options.into_map().into_iter().collect())
         .with_version(version);
     if let Some(session) = session {

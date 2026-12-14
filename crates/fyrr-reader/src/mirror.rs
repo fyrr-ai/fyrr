@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::io::{Read, Seek, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -23,7 +23,7 @@ use std::sync::{
 /// mirror, or a store wrapped for one Lance object store. Every handle on a
 /// mirror shares its [`Shared`] state; a handle holds only what tells it apart.
 #[derive(Debug, Clone)]
-pub struct MirrorStore {
+pub(crate) struct MirrorStore {
     shared: Arc<Shared>,
     counters: Arc<std::sync::RwLock<Arc<IoCounters>>>,
     target: Option<Arc<dyn ObjectStore>>,
@@ -598,29 +598,8 @@ impl MirrorStore {
     pub(crate) fn totals(&self) -> IoSnapshot {
         self.shared.totals.snapshot()
     }
-    pub(crate) fn private_directory(directory: &std::path::Path) -> std::io::Result<()> {
-        match std::fs::symlink_metadata(directory) {
-            Ok(meta)
-                if meta.is_dir()
-                    && !meta.file_type().is_symlink()
-                    && meta.uid() == rustix::process::getuid().as_raw()
-                    && meta.permissions().mode() & 0o077 == 0 =>
-            {
-                Ok(())
-            }
-            Ok(_) => Err(std::io::Error::other("storage_unavailable")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(directory)?;
-                Self::private_directory(directory)
-            }
-            Err(error) => Err(error),
-        }
-    }
-    pub fn new(directory: PathBuf, max_bytes: u64) -> Result<Self, ReaderError> {
-        Self::private_directory(&directory).map_err(|_| StorageUnavailable)?;
+    pub(crate) fn new(directory: PathBuf, max_bytes: u64) -> Result<Self, ReaderError> {
+        crate::storage::private_directory(&directory).map_err(|_| StorageUnavailable)?;
         // One path for the lock, the leases and the per-directory registries:
         // a symlink above the directory retargeted later, or a relative path
         // after the working directory changes, moves none of them.
@@ -1233,7 +1212,7 @@ impl MirrorStore {
         self.shared.test.sample_read.clone()
     }
     /// Separate a worker's counters while sharing the immutable-file miss lock.
-    pub fn worker(&self) -> Self {
+    pub(crate) fn worker(&self) -> Self {
         let mut worker = self.clone();
         worker.counters = Arc::default();
         worker
