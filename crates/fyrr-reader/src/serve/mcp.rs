@@ -94,19 +94,20 @@ impl ToolCall {
 pub(super) async fn execute(
     mut reader: PreparedReader,
     job: Job,
-    context: RequestTiming,
 ) -> (
     PreparedReader,
     Option<(crate::search::DenseCompletion, Option<i64>)>,
 ) {
     let mut dense = None;
     let request = &job.request;
-    let wait = u64::try_from(context.arrived.elapsed().as_millis()).unwrap_or(u64::MAX);
-    crate::metrics::observe(&crate::metrics::QUEUE_WAIT, &[], context.arrived.elapsed());
+    let timing = &job.timing;
+    let authorization_build_us = reader.current.admission_build_us;
+    let wait = u64::try_from(timing.arrived.elapsed().as_millis()).unwrap_or(u64::MAX);
+    crate::metrics::observe(&crate::metrics::QUEUE_WAIT, &[], timing.arrived.elapsed());
     let mut stopped = false;
-    let outcome = if context.cancelled.is_cancelled() {
+    let outcome = if timing.cancelled.is_cancelled() {
         Err(Cancelled)
-    } else if Instant::now() >= context.deadline {
+    } else if Instant::now() >= timing.deadline {
         Err(DeadlineExceeded)
     } else {
         let granted = grant(&reader.head);
@@ -122,7 +123,7 @@ pub(super) async fn execute(
                     .search_input(
                         args,
                         Some((&mut dense, job.recall_query_index)),
-                        Some(context.deadline.into_std()),
+                        Some(timing.deadline.into_std()),
                     )
                     .await
                     .map(|output| Answer::Search(Box::new(output))),
@@ -147,7 +148,7 @@ pub(super) async fn execute(
                 ToolCall::Report => reader.report().await.map(Answer::Other),
             }
         };
-        let result = bounded(&context, work).await;
+        let result = bounded(timing, work).await;
         reader.current.grant = None;
         // A request its deadline stopped is answered now; its cleanup runs
         // once it is answered (#399 N126).
@@ -166,19 +167,19 @@ pub(super) async fn execute(
             let with_telemetry = !matches!(request, ToolCall::Recall(_) | ToolCall::Report);
             if with_telemetry && job.subject.is_some() {
                 value["metadata"]["telemetry"]["stage_us"]["authorization_cache_build"] =
-                    json!(context.authorization_build_us);
+                    json!(authorization_build_us);
             }
             if with_telemetry {
                 value["metadata"]["telemetry"]["queue_wait_ms"] = json!(wait);
                 value["metadata"]["telemetry"]["stage_us"]["total"] =
-                    json!(micros(context.arrived.elapsed()));
+                    json!(micros(timing.arrived.elapsed()));
             }
             Ok(value)
         }
     });
     // Sizing and encoding are synchronous. Count that work against the
     // deadline, but keep an answer completed in time even if delivery waits.
-    let late = result.is_ok() && Instant::now() >= context.deadline;
+    let late = result.is_ok() && Instant::now() >= timing.deadline;
     #[cfg(test)]
     reader.test_hooks.completion.wait().await;
     let result = if job
@@ -192,7 +193,7 @@ pub(super) async fn execute(
     } else {
         result
     };
-    let successful = result.is_ok() && !context.cancelled.is_cancelled();
+    let successful = result.is_ok() && !timing.cancelled.is_cancelled();
     #[cfg(test)]
     reader.test_hooks.observe_admission(&reader, false);
     let sent = job.reply.send(result).is_ok();
@@ -272,7 +273,6 @@ impl McpService {
                 arrived,
                 deadline,
                 cancelled,
-                authorization_build_us: 0,
             },
             subject,
             _permit: permit,
@@ -655,17 +655,16 @@ mod completion_grant_tests {
             let now = Instant::now();
             let sem = Arc::new(tokio::sync::Semaphore::new(1));
             let permit = Arc::new(sem.try_acquire_owned().unwrap());
-            let make_timing = || RequestTiming {
+            let timing = RequestTiming {
                 arrived: now,
                 deadline: now + Duration::from_secs(10),
                 cancelled: CancellationToken::new(),
-                authorization_build_us: 0,
             };
             let job = Job {
                 request: ToolCall::Report,
                 reply,
                 sent: crate::response_budget::Sent::Json,
-                timing: make_timing(),
+                timing,
                 subject: Some(subject),
                 _permit: permit,
                 response_claims: Arc::default(),
@@ -673,12 +672,12 @@ mod completion_grant_tests {
                 strong: false,
                 queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
-            (job, make_timing(), rx)
+            (job, rx)
         };
 
         // Control: valid API key delivers the report and clears `reader.current.grant`.
-        let (job, timing, rx) = make_job(subject.clone());
-        let (reader, _) = execute(reader, job, timing).await;
+        let (job, rx) = make_job(subject.clone());
+        let (reader, _) = execute(reader, job).await;
         assert!(rx.await.unwrap().is_ok());
         assert!(reader.current.grant.is_none());
 
@@ -686,9 +685,9 @@ mod completion_grant_tests {
         let hooks = reader.test_hooks.clone();
         hooks.building_answer.enabled.store(true, Ordering::SeqCst);
         tokio::time::pause();
-        let (job, timing, rx) = make_job(subject.clone());
-        let deadline = timing.deadline;
-        let ((reader, _), ()) = tokio::join!(execute(reader, job, timing), async {
+        let (job, rx) = make_job(subject.clone());
+        let deadline = job.timing.deadline;
+        let ((reader, _), ()) = tokio::join!(execute(reader, job), async {
             tokio::time::timeout(
                 Duration::from_secs(5),
                 hooks.building_answer.entered.notified(),
@@ -705,22 +704,21 @@ mod completion_grant_tests {
         // release: delivery must fail with `AuthorizationUnavailable` and 0
         // extra storage reads.
         hooks.completion.enabled.store(true, Ordering::SeqCst);
-        let (job, timing, rx) = make_job(subject);
-        let ((reader, _), gets_before_release) =
-            tokio::join!(execute(reader, job, timing), async {
-                tokio::time::timeout(Duration::from_secs(5), hooks.completion.entered.notified())
-                    .await
-                    .expect("execute reaches completion hook");
-                publish_keys(&[ApiKeyRole::Write]).await;
-                api_keys
-                    .read_fresh(store.as_ref(), &keys_root)
-                    .await
-                    .unwrap();
-                let count = gets.load(Ordering::SeqCst);
-                hooks.completion.enabled.store(false, Ordering::SeqCst);
-                hooks.completion.release.add_permits(1);
-                count
-            });
+        let (job, rx) = make_job(subject);
+        let ((reader, _), gets_before_release) = tokio::join!(execute(reader, job), async {
+            tokio::time::timeout(Duration::from_secs(5), hooks.completion.entered.notified())
+                .await
+                .expect("execute reaches completion hook");
+            publish_keys(&[ApiKeyRole::Write]).await;
+            api_keys
+                .read_fresh(store.as_ref(), &keys_root)
+                .await
+                .unwrap();
+            let count = gets.load(Ordering::SeqCst);
+            hooks.completion.enabled.store(false, Ordering::SeqCst);
+            hooks.completion.release.add_permits(1);
+            count
+        });
         assert_eq!(rx.await.unwrap(), Err(AuthorizationUnavailable));
         assert!(reader.current.grant.is_none());
         assert_eq!(

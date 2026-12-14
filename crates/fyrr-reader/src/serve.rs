@@ -120,7 +120,6 @@ struct RequestTiming {
     arrived: Instant,
     deadline: Instant,
     cancelled: CancellationToken,
-    authorization_build_us: u64,
 }
 /// Reserve stdio capacity at decoded arrival, before SDK task scheduling can reorder it.
 #[derive(Clone)]
@@ -385,7 +384,6 @@ pub(crate) async fn cache_test_enqueue_for(
                 arrived: now,
                 deadline: now + within,
                 cancelled: CancellationToken::new(),
-                authorization_build_us: 0,
             },
         })
         .await
