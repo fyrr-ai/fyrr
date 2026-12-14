@@ -78,7 +78,6 @@ async fn submit(
                 arrived: now,
                 deadline: now + deadline,
                 cancelled: token.clone(),
-                authorization_build_us: 0,
             },
         })
         .await
@@ -537,7 +536,6 @@ fn job_of(
             arrived: now,
             deadline: now + Duration::from_secs(60),
             cancelled: CancellationToken::new(),
-            authorization_build_us: 0,
         },
     };
     (job, receiver)

@@ -517,13 +517,6 @@ impl Scheduler {
                 self.released.clone(),
                 permit,
             ));
-            let mut timing = RequestTiming {
-                arrived: job.timing.arrived,
-                deadline: job.timing.deadline,
-                cancelled: job.timing.cancelled.clone(),
-                authorization_build_us: 0,
-            };
-            job.timing.cancelled = CancellationToken::new();
             let pin = reader.generation.publication.mirror_pin.request();
             // A request does CPU work (decoding, scoring, excerpts) between
             // its awaits. Polled on a blocking thread of its own, which
@@ -547,7 +540,7 @@ impl Scheduler {
                             ToolCall::Search(args) => !args.is_listing(),
                             _ => true,
                         };
-                        let bound = bounded(&timing, reader.bind_subject(subject, rows)).await;
+                        let bound = bounded(&job.timing, reader.bind_subject(subject, rows)).await;
                         if let Err(code) = bound {
                             // A binding its deadline stopped is answered
                             // before its cleanup (#399 N126).
@@ -563,8 +556,7 @@ impl Scheduler {
                             return (reader, None);
                         }
                     }
-                    timing.authorization_build_us = reader.current.admission_build_us;
-                    let finished = execute(reader, job, timing).await;
+                    let finished = execute(reader, job).await;
                     #[cfg(test)]
                     hooks.request_return.wait_once().await;
                     finished
@@ -1102,7 +1094,6 @@ mod accounting_tests {
                     arrived: now,
                     deadline: now + Duration::from_secs(10),
                     cancelled: CancellationToken::new(),
-                    authorization_build_us: 0,
                 },
                 subject: None,
                 _permit: permit,
