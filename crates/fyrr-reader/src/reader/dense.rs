@@ -550,6 +550,52 @@ impl PreparedReader {
         Ok(rows)
     }
 
+    /// The routing decision and initial rescore depth for an approximate request.
+    fn ann_plan(
+        &self,
+        maps: Option<&[PartitionMap]>,
+        eligible: usize,
+        k: usize,
+    ) -> (FilterPlan, usize) {
+        let nprobes = self.config.vector_nprobes();
+        let mut shortlist = k * RESCORE_INITIAL;
+        // Filter cost and flat-distance expansion keep their own pool. A tie
+        // at the cutoff can still widen an explicitly chosen initial depth.
+        if self.current.filter.is_none()
+            && let Some(depth) = self.config.vector_search().rescore_candidates
+        {
+            shortlist = depth;
+        } else if self.config.namespace.settings.dense_rq_bits == 1 {
+            // One-bit distances rank a growing pool less precisely. Grow the exact
+            // rescore pool sublinearly with the rows the probes inspect, up to the
+            // depth that the tie expansion could already reach. An index whose partitions follow its
+            // rows inspects a small share of them; one with few partitions inspects
+            // them all.
+            let inspected = maps.map_or(eligible, |maps| {
+                let probed: u64 = maps.iter().map(|map| map.inspected_rows(nprobes)).sum();
+                eligible.min(usize::try_from(probed).unwrap_or(usize::MAX))
+            });
+            shortlist = inspected.isqrt().clamp(shortlist, k * RESCORE_MAXIMUM);
+        }
+        // An unfiltered request and the authorization mask always use the
+        // index. A filter does so when probing reads fewer bytes than the
+        // exact scan of its selection, and then probes further.
+        let plan = match (&self.current.filter, maps) {
+            (None, _) => FilterPlan::UNFILTERED,
+            (Some(_), None) => FilterPlan::EXACT,
+            (Some(_), Some(maps)) => FilterPlan::new(
+                maps,
+                eligible as u64,
+                nprobes,
+                shortlist,
+                self.config.embedding.dimensions,
+                self.config.namespace.settings.dense_element,
+                self.config.namespace.settings.dense_rq_bits,
+            ),
+        };
+        (plan, shortlist)
+    }
+
     /// The nearest rows by the built-in vector, and whether the vector index found the rows: not an
     /// exact scan, which a selective filter or a missing index brings about.
     pub(crate) async fn dense_traced(
@@ -577,43 +623,13 @@ impl PreparedReader {
             return Ok((Vec::new(), false));
         }
         let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
-        let nprobes = self.config.vector_nprobes();
-        let mut shortlist = k * RESCORE_INITIAL;
-        // Filter cost and flat-distance expansion keep their own pool. A tie
-        // at the cutoff can still widen an explicitly chosen initial depth.
-        if self.current.filter.is_none()
-            && let Some(depth) = self.config.vector_search().rescore_candidates
-        {
-            shortlist = depth;
-        } else if self.config.namespace.settings.dense_rq_bits == 1 {
-            // One-bit distances rank a growing pool less precisely. Grow the exact
-            // rescore pool sublinearly with the rows the probes inspect, up to the
-            // depth that the tie expansion could already reach. An index whose partitions follow its
-            // rows inspects a small share of them; one with few partitions inspects
-            // them all.
-            let inspected = admission.maps.as_deref().map_or(eligible, |maps| {
-                let probed: u64 = maps.iter().map(|map| map.inspected_rows(nprobes)).sum();
-                eligible.min(usize::try_from(probed).unwrap_or(usize::MAX))
-            });
-            shortlist = inspected.isqrt().clamp(shortlist, k * RESCORE_MAXIMUM);
-        }
-        // An unfiltered request and the authorization mask always use the
-        // index. A filter does so when probing reads fewer bytes than the
-        // exact scan of its selection, and then probes further.
-        let plan = match (&self.current.filter, admission.maps.as_deref()) {
-            (None, _) => FilterPlan::UNFILTERED,
-            (Some(_), None) => FilterPlan::EXACT,
-            (Some(_), Some(maps)) => FilterPlan::new(
-                maps,
-                eligible as u64,
-                nprobes,
-                shortlist,
-                self.config.embedding.dimensions,
-                self.config.namespace.settings.dense_element,
-                self.config.namespace.settings.dense_rq_bits,
-            ),
+        // An earlier ANN request may have cached maps for this grant.
+        let (plan, mut shortlist) = if exact {
+            (FilterPlan::EXACT, 0)
+        } else {
+            self.ann_plan(admission.maps.as_deref(), eligible, k)
         };
-        let indexed = self.rows.maps_enabled() && plan.indexed && !exact;
+        let indexed = plan.indexed && self.rows.maps_enabled();
         loop {
             let start = Instant::now();
             // Whether the index itself found a row: the unindexed tail is
