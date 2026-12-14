@@ -550,6 +550,24 @@ impl PreparedReader {
         Ok(rows)
     }
 
+    /// A filtered index search already costs at least its initial rescore pool
+    /// in stored vectors. If that covers the selection, even free probes cannot
+    /// beat a scan. Decide before building or walking the grant's partition maps.
+    fn filter_fits_rescore(&self, k: usize) -> bool {
+        self.current.filter.is_some()
+            && self
+                .selected_rows()
+                .max_len()
+                .is_some_and(|rows| rows <= (k * RESCORE_INITIAL) as u64)
+    }
+
+    pub(super) async fn route_dense(&mut self, k: usize) -> Result<()> {
+        if self.filter_fits_rescore(k) {
+            return Ok(());
+        }
+        self.route().await
+    }
+
     /// The routing decision and initial rescore depth for an approximate request.
     fn ann_plan(
         &self,
@@ -624,7 +642,7 @@ impl PreparedReader {
         }
         let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
         // An earlier ANN request may have cached maps for this grant.
-        let (plan, mut shortlist) = if exact {
+        let (plan, mut shortlist) = if exact || self.filter_fits_rescore(k) {
             (FilterPlan::EXACT, 0)
         } else {
             self.ann_plan(admission.maps.as_deref(), eligible, k)

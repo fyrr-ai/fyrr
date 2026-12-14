@@ -221,7 +221,7 @@ impl PreparedReader {
         {
             // Routing precedes both lanes here, so its reads belong to admission.
             let (start, before) = (Instant::now(), self.mirror.counters());
-            self.route().await?;
+            self.route_dense(DENSE_CANDIDATES).await?;
             self.stage(&mut telemetry, "admission", start, before);
         }
         let start = Instant::now();
@@ -542,7 +542,7 @@ impl PreparedReader {
                     if sub.vector_attribute.is_none() {
                         // Here routing overlaps the lexical lane.
                         let route_start = Instant::now();
-                        self.route().await?;
+                        self.route_dense(DENSE_CANDIDATES).await?;
                         Self::stage_time(&mut telemetry, "admission", route_start);
                     }
                     self.dense_attribute(

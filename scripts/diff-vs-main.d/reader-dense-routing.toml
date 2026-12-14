@@ -98,6 +98,13 @@ ready = { path = "/readyz", field = "warm_ready" }
 snapshot = false
 
 [[step]]
+name = "narrow filter before the first index search"
+# The closest row r2 is denied. The allowed tie must match the exact request below.
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 2 }, filter = { field = "root_id", op = "in", value = ["r0", "r1", "r2"] }, limit = 1, fields = { scores = true }, output = "metadata" } }
+requests = "local"
+snapshot = false
+
+[[step]]
 name = "nearest row in the second segment"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 6 }, limit = 3, fields = { scores = true }, output = "metadata" } }
 requests = "local"

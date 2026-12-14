@@ -175,8 +175,9 @@ Every `search`, `fetch`, `list_filters` and `aggregate` call passes three gates:
    `aggregate`, `list_filters` and a listing (a `search` without a query)
    scan under this filter alone: they build neither the subject's set of rows
    nor its partition map. Over HTTP, a `fetch`, a search without a dense lane,
-   of a named vector attribute or with `exact` builds the set of rows, and no
-   partition map.
+   a named vector search and an `exact` search need only the set of rows.
+   A filtered search of the built-in vector also skips the partition map
+   when the selected rows fit in the initial rescore pool.
 3. **Final check.** Before a result or error is returned, the reader checks
    the serving head again, as its latest version check read it. If the policy
    or identity it shows changed during the request, the

@@ -544,8 +544,7 @@ async fn fetch_counts_admitted_rows_only(reader: &mut PreparedReader) {
     );
 }
 
-/// The partition maps of a subject come with its first dense search, not with
-/// its binding, and change neither its rows nor an answer.
+/// A subject only needs partition maps when its search can probe the index.
 async fn maps_come_with_the_first_dense_search(
     reader: &PreparedReader,
     subject: &crate::auth::AuthenticatedSubject,
@@ -604,6 +603,21 @@ async fn maps_come_with_the_first_dense_search(
     );
     first.generation = fresh.clone();
     second.generation = fresh.clone();
+
+    // The filter leaves too few rows for the index to beat an exact scan.
+    let narrow = search(serde_json::json!({
+        "vector": vector,
+        "filter": {"field": "root_id", "op": "eq", "value": "0.txt"}
+    }));
+    let hits = first.search(&narrow).await.unwrap().hits;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].root_id, "0.txt");
+    assert!(
+        fresh
+            .roots()
+            .is_none_or(|roots| roots.table.get().is_none())
+    );
+    assert!(first.admission().maps.is_none());
 
     // A walk dropped after its first partition leaves no maps, no table and
     // the rows of the binding.
