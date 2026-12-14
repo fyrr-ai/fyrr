@@ -229,7 +229,8 @@ impl PreparedReader {
         // A missing vector fails the dense lane unless it is fetched below.
         if args.search.vector_attribute.is_none()
             && args.search.exact != Some(true)
-            && (self.config.embedding.reader_live || vectors.vectors.iter().all(Result::is_ok))
+            && (self.published().embedding().reader_live
+                || vectors.vectors.iter().all(Result::is_ok))
         {
             // Routing precedes both lanes here, so its reads belong to admission.
             let (start, before) = (Instant::now(), self.mirror.counters());
@@ -241,7 +242,7 @@ impl PreparedReader {
         // A request that waits for the provider gives its slot up once its
         // lexical lane has finished, and takes one back before it reads: one
         // not back by the request's deadline answers `DeadlineExceeded`.
-        let waiting = self.config.embedding.reader_live
+        let waiting = self.published().embedding().reader_live
             && self.selected_rows().max_len().unwrap_or(0) != 0
             && vectors.vectors.iter().any(Result::is_err);
         // A single source and unique roots suffice to order ties. A plain
@@ -269,7 +270,7 @@ impl PreparedReader {
             if matches!(self.manifest.settings.namespace.attributes.get(name),
                 Some(fyrr_core::attributes::AttributeType::String)));
         let target = if let Some(source) = page_source
-            && !self.config.embedding.reader_live
+            && !self.published().embedding().reader_live
             && args.search.vector.is_none()
             && args.search.vectors.is_none()
             && (text.attributes.is_empty() || single_string)
@@ -277,7 +278,7 @@ impl PreparedReader {
             LexicalTarget::Page {
                 source,
                 limit: k,
-                weight: 1.0 - self.config.namespace.settings.retrieval.dense_weight,
+                weight: 1.0 - self.published().settings().retrieval.dense_weight,
             }
         } else {
             LexicalTarget::Candidates(LEXICAL_CANDIDATES)
@@ -350,7 +351,7 @@ impl PreparedReader {
         documents: usize,
         rescored: u64,
     ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
-        let max_documents = self.config.namespace.settings.retrieval.max_documents;
+        let max_documents = self.published().settings().retrieval.max_documents;
         let candidate_bytes =
             (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES) as u64;
         // A selection masks rows after Lance decodes them: it does not bound them.
@@ -418,7 +419,7 @@ impl PreparedReader {
             })
             .collect::<Result<Vec<_>>>()?;
         let limit_sum: usize = subs.iter().map(|sub| sub.limit as usize).sum();
-        let max_documents = self.config.namespace.settings.retrieval.max_documents;
+        let max_documents = self.published().settings().retrieval.max_documents;
         if args.members.fusion.is_none() && limit_sum > max_documents {
             return Err(InvalidArgument);
         }
@@ -483,7 +484,7 @@ impl PreparedReader {
             .current
             .execution_slot
             .clone()
-            .filter(|_| self.config.embedding.reader_live)
+            .filter(|_| self.published().embedding().reader_live)
             .filter(|_| work.vectors.iter().any(Result::is_err));
         if let Some(slot) = &slot {
             slot.release();
@@ -494,7 +495,7 @@ impl PreparedReader {
                 &texts,
                 true,
                 embedding_deadline,
-                self.config.namespace.settings.dense_element,
+                self.published().settings().dense_element,
             )
             .await;
         if let Some(slot) = &slot {
@@ -669,9 +670,8 @@ impl PreparedReader {
             (Some(vector), None, _) => invalid(self.validate_query(attribute, vector)),
             (None, None, Some(name))
                 if self
-                    .config
-                    .namespace
-                    .settings
+                    .published()
+                    .settings()
                     .vectors
                     .get(name)
                     .is_none_or(|spec| spec.from.is_none()) =>
@@ -698,7 +698,7 @@ impl PreparedReader {
                 queries,
                 self.selected_rows().max_len().unwrap_or(0) != 0,
                 embedding_deadline,
-                self.config.namespace.settings.dense_element,
+                self.published().settings().dense_element,
             )
             .await;
         Ok(())
@@ -775,7 +775,7 @@ impl PreparedReader {
                 dense,
                 rows,
                 depth,
-                &self.config.namespace.settings.retrieval,
+                &self.published().settings().retrieval,
                 &bonus,
                 &selection,
             ),
@@ -852,7 +852,7 @@ impl PreparedReader {
         let k = args.effective_limit() as usize;
         let output = args.search.output.unwrap_or(OutputMode::Excerpt);
         let max_documents = if args.search.queries.is_some() || args.members.sub_queries.is_some() {
-            self.config.namespace.settings.retrieval.max_documents
+            self.published().settings().retrieval.max_documents
         } else {
             k
         };

@@ -256,9 +256,11 @@ pub(super) async fn execute(
     let expires = job.subject.as_ref().map(|subject| subject.expires);
     *crate::sync::lock(&job.response_claims.scratch) = reader.current.response_claim.take();
     let result = outcome.and_then(|answer| match answer {
-        Answer::Search(output) => {
-            search_answer(*output, reader.config.reader.max_response_bytes, job.sent)
-        }
+        Answer::Search(output) => search_answer(
+            *output,
+            reader.namespace.config.reader.max_response_bytes,
+            job.sent,
+        ),
         Answer::Other(mut value) => {
             let with_telemetry = !matches!(request, ToolCall::Recall(_) | ToolCall::Report);
             if with_telemetry && job.subject.is_some() {
@@ -437,7 +439,7 @@ mod completion_grant_tests {
                     hash.clone(),
                     &[ApiKeyRole::Admin, ApiKeyRole::List],
                     &[],
-                    reader.config.namespace.name.clone(),
+                    reader.published().name().to_owned(),
                 )),
             }),
             read_storage: false,

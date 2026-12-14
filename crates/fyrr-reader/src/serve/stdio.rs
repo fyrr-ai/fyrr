@@ -149,7 +149,7 @@ where
 }
 
 pub(crate) async fn serve(reader: PreparedReader) -> Result<()> {
-    if reader.config.reader.http.is_some() {
+    if reader.namespace.config.reader.http.is_some() {
         return crate::http::serve(reader, None).await;
     }
     let service = start(reader).await?;

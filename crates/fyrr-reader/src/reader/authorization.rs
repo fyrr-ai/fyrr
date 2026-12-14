@@ -89,7 +89,7 @@ impl PreparedReader {
         let mut telemetry = Telemetry::default();
         self.refresh_authorization().await?;
         // An HTTP request has no rights before its subject is bound.
-        if self.config.reader.http.is_some() && self.scope.principal().is_none() {
+        if self.namespace.config.reader.http.is_some() && self.scope.principal().is_none() {
             return Err(AuthorizationUnavailable);
         }
         if rows && self.rows.complete().is_none() {
@@ -157,7 +157,7 @@ impl PreparedReader {
         // Prepare the scan outside the mutex, then recheck for a worker
         // that finished or started one in the meantime.
         let predicate = Self::predicate(
-            &self.config,
+            &self.namespace.config,
             &self.identity,
             &self.policy,
             self.scope.principal(),
@@ -480,7 +480,7 @@ impl PreparedReader {
     /// The cache key of the certified grant on the pinned publication.
     fn cache_key(&self) -> Result<AuthorizationCacheKey> {
         Ok(AuthorizationCacheKey {
-            namespace: self.config.namespace.name.clone(),
+            namespace: self.published().name().to_owned(),
             incarnation: self.manifest.incarnation.clone(),
             subject: self.scope.http_key().cloned().unwrap_or(self.principal()?),
             identity: self.head.identity.digest.clone(),
@@ -1028,7 +1028,7 @@ impl PreparedReader {
         if let Some(principal) = self.scope.principal() {
             Ok(principal.to_owned())
         } else {
-            Ok(Self::resolve_stdio_principal(&self.config, &self.identity)?.0)
+            Ok(Self::resolve_stdio_principal(&self.namespace.config, &self.identity)?.0)
         }
     }
     /// `rows`: as for `request_prologue`.
@@ -1056,7 +1056,7 @@ impl PreparedReader {
             .identity
             .principal_for_subject(&subject.key)
             .ok_or(AuthorizationUnavailable)?;
-        if principal.tokens.len() > self.config.identity.max_tokens_per_user as usize {
+        if principal.tokens.len() > self.namespace.config.identity.max_tokens_per_user as usize {
             return Err(AuthorizationUnavailable);
         }
         self.scope.resolve(principal.key.clone());
@@ -1077,7 +1077,8 @@ impl PreparedReader {
             .to_std()
             .unwrap_or_default();
         Some(
-            self.config
+            self.namespace
+                .config
                 .writer
                 .purge_window
                 .as_duration()
@@ -1089,7 +1090,7 @@ impl PreparedReader {
             (fyrr_core::clock::now() - self.manifest.committed_at)
                 .to_std()
                 .unwrap_or_default(),
-            self.config.writer.purge_window.as_duration(),
+            self.namespace.config.writer.purge_window.as_duration(),
         );
     }
 
@@ -1142,11 +1143,11 @@ impl PreparedReader {
         }
         self.expire_pin();
         let expired = self.generation.publication.mirror_pin.expired();
-        if self.policy.namespace != self.config.namespace.name
-            || self.identity.namespace != self.config.namespace.name
+        if self.policy.namespace != self.published().name()
+            || self.identity.namespace != self.published().name()
             || self.policy.generation != self.head.policy.generation
             || self.identity.generation != self.head.identity.generation
-            || !crate::storage::directory_published(&self.config, &self.identity)
+            || !crate::storage::directory_published(&self.namespace.config, &self.identity)
             || self
                 .policy
                 .row_acl_sequence
@@ -1157,7 +1158,7 @@ impl PreparedReader {
         if expired {
             return Err(StorageUnavailable);
         }
-        if self.config.reader.http.is_none() || self.scope.principal().is_some() {
+        if self.namespace.config.reader.http.is_none() || self.scope.principal().is_some() {
             self.check_principal()?;
         }
         Ok(())
@@ -1165,7 +1166,7 @@ impl PreparedReader {
 
     pub(super) fn check_principal(&self) -> Result<()> {
         Self::principal_tokens(
-            &self.config,
+            &self.namespace.config,
             &self.identity,
             &self.policy,
             self.scope.principal(),
@@ -1175,7 +1176,7 @@ impl PreparedReader {
 
     pub(crate) fn admission_predicate(&self) -> Result<String> {
         let predicate = Self::predicate(
-            &self.config,
+            &self.namespace.config,
             &self.identity,
             &self.policy,
             self.scope.principal(),
@@ -1326,7 +1327,7 @@ impl PreparedReader {
                 }
             })?;
         *read = Some(current.clone());
-        if current.namespace != self.config.namespace.name {
+        if current.namespace != self.published().name() {
             return Err(AuthorizationUnavailable);
         }
         let policy_changed = current.policy != self.head.policy;
@@ -1342,7 +1343,7 @@ impl PreparedReader {
                 .namespace
                 .policy_cache
                 .get_or_load(
-                    &self.config,
+                    &self.namespace.config,
                     store.as_ref(),
                     root,
                     &current.incarnation,
@@ -1371,7 +1372,7 @@ impl PreparedReader {
                 .namespace
                 .identity_cache
                 .get_or_load(
-                    &self.config,
+                    &self.namespace.config,
                     store.as_ref(),
                     root,
                     &current.incarnation,
@@ -1393,7 +1394,9 @@ impl PreparedReader {
             return Err(AuthorizationUnavailable);
         }
         self.authorization()?;
-        if changed && (self.config.reader.http.is_none() || self.scope.principal().is_some()) {
+        if changed
+            && (self.namespace.config.reader.http.is_none() || self.scope.principal().is_some())
+        {
             self.grant()?;
         }
         Ok(changed)

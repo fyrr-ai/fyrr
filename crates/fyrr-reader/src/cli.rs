@@ -105,7 +105,7 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
                 let output = reader.search(&args).await?;
                 let answer = crate::serve::search_answer(
                     output,
-                    reader.config.reader.max_response_bytes,
+                    reader.namespace.config.reader.max_response_bytes,
                     crate::response_budget::Sent::Json,
                 )?;
                 println!("{answer}");

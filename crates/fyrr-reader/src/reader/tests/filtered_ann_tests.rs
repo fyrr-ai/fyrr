@@ -8,7 +8,9 @@ async fn filtered_dense(
     k: usize,
     nprobes: usize,
 ) -> (Vec<Candidate>, Telemetry) {
-    Arc::make_mut(&mut reader.config).reader.nprobes = nprobes;
+    Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
+        .reader
+        .nprobes = nprobes;
     let mut args = serde_json::json!({"query":"routing-only query", "limit":10});
     if !sources.is_empty() {
         args["sources"] = serde_json::json!(sources);

@@ -192,7 +192,7 @@ impl PreparedReader {
     /// The columns that hold the metadata fields of a connector document: none
     /// in a namespace written through the API.
     pub(crate) fn connector_columns(&self) -> Vec<&'static str> {
-        if self.config.namespace.settings.write_api.is_some() {
+        if self.published().settings().write_api.is_some() {
             return Vec::new();
         }
         CONNECTOR_COLUMNS.iter().map(|(name, _)| *name).collect()
@@ -542,7 +542,7 @@ impl PreparedReader {
                 self.generation
                     .publication
                     .tokenizers
-                    .get(&self.config.namespace.settings.analyzer)
+                    .get(&self.published().settings().analyzer)
                     .map_err(|_| ConfigurationInvalid)
             })
             .transpose()?;
@@ -587,7 +587,7 @@ impl PreparedReader {
                         .insert(Arc::new(
                             crate::excerpt::Terms::new(
                                 tokenizer.as_deref().ok_or(ConfigurationInvalid)?,
-                                self.config.namespace.settings.analyzer.tokenizer,
+                                self.published().settings().analyzer.tokenizer,
                                 hit.query,
                             )
                             .map_err(|_| ConfigurationInvalid)?,

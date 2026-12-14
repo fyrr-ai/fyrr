@@ -33,7 +33,7 @@ pub(super) fn prepare_warm(
             #[cfg(test)]
             seed_hook.cache_warming.wait().await;
             prepared.upgrade_generation()?;
-            if prepared.config.reader.http.is_none() {
+            if prepared.namespace.config.reader.http.is_none() {
                 prepared.prepare_admission().await?;
             }
             prepared.prewarm_files().await?;

@@ -69,13 +69,13 @@ pub(crate) fn expected_indexes(
 pub async fn verify_indices(
     dataset: &Dataset,
     manifest: &ContentManifest,
-    config: &Config,
+    configured: &PersistedSettings,
 ) -> Result<Arc<Vec<lance_table::format::IndexMetadata>>, IndexVerificationError> {
     let indexes = dataset
         .load_indices()
         .await
         .map_err(|_| IndexVerificationError::StorageUnavailable)?;
-    let (built, configured) = (&manifest.settings.namespace, &config.namespace.settings);
+    let built = &manifest.settings.namespace;
     let fts_compatible =
         built.analyzer == configured.analyzer && built.fts_positions == configured.fts_positions;
     let fragments: Vec<u32> = dataset

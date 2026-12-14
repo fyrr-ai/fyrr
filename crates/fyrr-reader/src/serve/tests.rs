@@ -13,7 +13,7 @@ async fn reader() -> (PreparedReader, QueryRequest, Vec<f32>) {
     .unwrap()
     .config;
     let query = std::env::var("FYRR_TEST_RECALL_QUERY").unwrap();
-    let (args, vector) = query_of(&config, &query).await;
+    let (args, vector) = query_of(&config.embedding, &query).await;
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
     assert_eq!(
@@ -24,8 +24,11 @@ async fn reader() -> (PreparedReader, QueryRequest, Vec<f32>) {
 }
 /// The search of `query` for one hit, and its vector as the namespace's
 /// provider embeds it.
-async fn query_of(config: &fyrr_core::config::Config, query: &str) -> (QueryRequest, Vec<f32>) {
-    let client = crate::embedding::EmbeddingClient::new(&config.embedding, None).unwrap();
+async fn query_of(
+    config: &fyrr_core::config::EmbeddingConfig,
+    query: &str,
+) -> (QueryRequest, Vec<f32>) {
+    let client = crate::embedding::EmbeddingClient::new(config, None).unwrap();
     let vector = client
         .embed(
             &[query],
@@ -200,7 +203,7 @@ async fn recall_sampler_cadence_poor_ann_and_same_filtered_reference() {
         } else {
             format!("{base} {n}")
         };
-        let (args, vector) = query_of(&reader.config, &query).await;
+        let (args, vector) = query_of(reader.published().embedding(), &query).await;
         // The exact order of the subject's rows: 75 for the plain request, and
         // ten more for the request that excludes the ten nearest.
         let exact = reference_rows(&reader, &vector, 85).await;

@@ -22,7 +22,7 @@ impl PreparedReader {
             self.namespace
                 .policy_cache
                 .get_or_load(
-                    &self.config,
+                    &self.namespace.config,
                     self.control_store.as_ref(),
                     &self.namespace.control_root,
                     &current.incarnation,

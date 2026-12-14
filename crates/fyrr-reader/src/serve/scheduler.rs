@@ -34,14 +34,16 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     let (sample_events, _) = tokio::sync::broadcast::channel(16);
     #[cfg(test)]
     let observed_samples = sample_events.clone();
-    let http = reader.config.reader.http.is_some();
+    let http = reader.namespace.config.reader.http.is_some();
     let instructions = reader
+        .namespace
         .config
         .reader
         .served_instructions()
         .map(str::to_owned);
-    let cap = reader.config.reader.concurrency;
-    let worker_count = crate::generation::PreparationReservation::worker_count(&reader.config);
+    let cap = reader.namespace.config.reader.concurrency;
+    let worker_count =
+        crate::generation::PreparationReservation::worker_count(&reader.namespace.config);
     let native_slots = Arc::new(tokio::sync::Semaphore::new(cap));
     #[cfg(test)]
     let observed_native_slots = native_slots.clone();
@@ -929,8 +931,9 @@ mod accounting_tests {
     }
 
     fn scheduler_for(reader: PreparedReader) -> (Scheduler, mpsc::Sender<Job>) {
-        let cap = reader.config.reader.concurrency;
-        let worker_count = crate::generation::PreparationReservation::worker_count(&reader.config);
+        let cap = reader.namespace.config.reader.concurrency;
+        let worker_count =
+            crate::generation::PreparationReservation::worker_count(&reader.namespace.config);
         let (sender, input) = mpsc::channel::<Job>(cap * 2);
         let (_, control) = mpsc::channel(1);
         let (_, prewarm_asked) = mpsc::channel(1);

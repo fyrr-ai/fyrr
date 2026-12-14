@@ -653,16 +653,14 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         .config;
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
-    for (name, dimensions) in [("small", 8), ("large", 8192)] {
-        Arc::make_mut(&mut reader.config)
-            .namespace
-            .settings
-            .vectors
-            .insert(
+    reader.configure_publication(|config| {
+        for (name, dimensions) in [("small", 8), ("large", 8192)] {
+            config.namespace.settings.vectors.insert(
                 name.into(),
                 serde_json::from_value(json!({"dimensions": dimensions})).unwrap(),
             );
-    }
+        }
+    });
     // An empty filter contributes neither candidate scratch nor output space,
     // even if its vector attribute is wider than the active query's.
     let active = json!({"vector":vec![1.0; 1024], "limit":1});
@@ -1574,7 +1572,7 @@ async fn empty_selection_metadata_does_not_reveal_query_cache_on_storage() {
     // The process cache can serve readers of either dense element type.
     let mut reader = PreparedReader::open(&fixture.config).await.unwrap();
     assert_eq!(
-        reader.config.namespace.settings.dense_element,
+        reader.published().settings().dense_element,
         DenseElement::F16
     );
     let query = "exactneedle invalid-f16";

@@ -143,21 +143,22 @@ impl PreparedReader {
         }
         // The namespace's own settings, not this process's file, define how it is read.
         // A namespace with a reranker needs this file's `[namespace.rerank]`.
-        let config = Arc::new(
-            config
-                .with_settings(&policy.settings)
-                .ok_or(IncompatibleIndex)?,
-        );
+        let published = Namespace::new(
+            config.clone(),
+            &head.namespace,
+            Arc::new(policy.settings.clone()),
+        )
+        .ok_or(IncompatibleIndex)?;
         let query_embeddings = match query_embeddings {
-            Some(shared) if shared.serves(&config.embedding) => shared,
+            Some(shared) if shared.serves(published.embedding()) => shared,
             // The first open, or a namespace recreated with another profile.
             _ => preparation_budget
                 .spent
-                .query_embeddings(&config.embedding, preparation_budget.permits.clone())?,
+                .query_embeddings(published.embedding(), preparation_budget.permits.clone())?,
         };
         let mirror = Arc::new(namespace.mirror.for_publication(&manifest));
         if config.reader.http.is_none() {
-            Self::principal_tokens(&config, &identity, &policy, None)?;
+            Self::principal_tokens(config, &identity, &policy, None)?;
         }
         // A namespace replaced under the open changes its files under the
         // names the open reads: the mirror refuses them, and the open is
@@ -182,7 +183,7 @@ impl PreparedReader {
         };
         let (dataset, mirror_pin, native_session, preparation_reservation) =
             match Self::open_generation(
-                &config,
+                config,
                 &manifest,
                 &mirror,
                 shared_session,
@@ -199,14 +200,12 @@ impl PreparedReader {
                 .await
                 .map_err(|_| StorageUnavailable)?,
         );
-        let indexes = match verify_indices(&dataset, &manifest, &config).await {
+        let indexes = match verify_indices(&dataset, &manifest, published.settings()).await {
             Ok(indexes) => indexes,
             Err(code) => return Err(superseded(code.into()).await),
         };
-        let reranker = config
-            .namespace
-            .rerank
-            .as_ref()
+        let reranker = published
+            .rerank()
             .map(|_| preparation_budget.spent.reranker())
             .transpose()?;
         let mut reader = Self {
@@ -219,12 +218,16 @@ impl PreparedReader {
                 GenerationState::Cold
             },
             generation: Generation::new(
-                PublicationResources::new(unmirrored, indexes, mirror_pin, native_session),
+                PublicationResources::new(
+                    published,
+                    unmirrored,
+                    indexes,
+                    mirror_pin,
+                    native_session,
+                ),
                 preparation_reservation,
             ),
-            config: config.clone(),
             control_store: store.clone(),
-            namespace,
             dataset,
             manifest: Arc::new(manifest),
             head,
@@ -233,12 +236,13 @@ impl PreparedReader {
             scope: scope::RequestScope::new(config.reader.http.is_some()),
             rows: RowSelection::Pending,
             fallback_probes: config.vector_nprobes().saturating_mul(2),
+            namespace,
             mirror,
             query_embeddings,
             reranker,
         };
         reader.authorization()?;
-        if reader.config.reader.http.is_none() {
+        if reader.namespace.config.reader.http.is_none() {
             reader.prepare_admission().await?;
         }
         // The dataset is opened by URI and version, which a namespace created
@@ -407,7 +411,6 @@ impl PreparedReader {
             mirror,
             #[cfg(test)]
             test_hooks: self.test_hooks.clone(),
-            config: self.config.clone(),
             namespace: self.namespace.clone(),
             manifest: self.manifest.clone(),
             head: self.head.clone(),
@@ -468,7 +471,7 @@ impl PreparedReader {
             return;
         }
         let newer = head.policy != self.head.policy || head.identity != self.head.identity;
-        let certified = self.config.reader.http.is_none()
+        let certified = self.namespace.config.reader.http.is_none()
             && finished.scope.http_key().is_none()
             && finished.rows.complete().is_some()
             && finished.scope.identity_for_refresh() == Some(&head.identity);
@@ -568,7 +571,8 @@ impl PreparedReader {
             io,
             preparation_reserved_bytes: self.generation.reservation.bytes(),
             minimum_memory_bytes: PreparationReservation::minimum_bytes(
-                self.config
+                self.namespace
+                    .config
                     .reader
                     .memory_max_bytes
                     .as_u64()

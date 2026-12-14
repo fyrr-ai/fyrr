@@ -1201,7 +1201,7 @@ impl PreparedReader {
                 .map_err(|_| IncompatibleIndex)?;
             scan.filter(&predicate).map_err(|_| IncompatibleIndex)?;
             scan.limit(
-                Some((self.config.reader.filter_count_max_rows + 1) as i64),
+                Some((self.namespace.config.reader.filter_count_max_rows + 1) as i64),
                 None,
             )
             .map_err(|_| IncompatibleIndex)?;
@@ -1214,7 +1214,7 @@ impl PreparedReader {
             let mut cost = 0;
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
                 cost += batch.num_rows();
-                if cost > self.config.reader.filter_count_max_rows {
+                if cost > self.namespace.config.reader.filter_count_max_rows {
                     return Err(ScanLimitExceeded);
                 }
                 if one_row {
