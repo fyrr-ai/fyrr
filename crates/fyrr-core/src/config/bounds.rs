@@ -51,10 +51,12 @@ pub(super) const URL_MAX_BYTES: u64 = 2048;
 pub(super) const CONCURRENCY_MAX: u64 = 16;
 pub(super) const FILTER_COUNT_MAX_ROWS: u64 = 10_000_000;
 pub(super) const NPROBES_MAX: u64 = 65536;
+/// Maximum number of indexed vectors rescored per dense candidate, including ties.
+pub const MAX_RESCORE_FACTOR: usize = 16;
 /// The initial pool needs a row beyond the output window to detect ties.
 pub(super) const RESCORE_MIN: u64 = crate::limits::mcp::MAX_SEARCH_LIMIT as u64 + 1;
 pub(super) const RESCORE_MAX: u64 =
-    crate::limits::mcp::MAX_SEARCH_LIMIT as u64 * crate::limits::MAX_RESCORE_FACTOR as u64;
+    crate::limits::mcp::MAX_SEARCH_LIMIT as u64 * MAX_RESCORE_FACTOR as u64;
 pub(super) const INSTRUCTIONS_MAX_CHARS: u64 = 4096;
 pub(super) const RESPONSE_BYTES_MIN: u64 = 4096;
 pub(super) const RESPONSE_BYTES_MAX: u64 = 16 * 1024 * 1024;

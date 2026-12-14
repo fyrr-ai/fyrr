@@ -48,9 +48,6 @@ pub const LEASE_TTL: Duration = Duration::from_secs(60);
 pub const VERSION_GRACE: Duration = Duration::from_secs(60 * 60);
 /// Preparing a new generation in a reader ends by then.
 pub const MAX_PREPARATION: Duration = Duration::from_secs(15 * 60);
-
-/// Maximum number of vectors rescored per dense candidate, including tie expansion.
-pub const MAX_RESCORE_FACTOR: usize = 16;
 /// Older pending envelopes are rejected. Lance keeps the unreferenced fragment
 /// files that they name for 7 days.
 pub const MAX_ENVELOPE_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
