@@ -260,13 +260,19 @@ pub(super) struct SparseScores {
 pub(super) async fn score_fragments(
     dataset: &Dataset,
     admitted: &[u64],
+    threads: usize,
     key: &arrow_array::ArrayRef,
     metric: lance_linalg::distance::DistanceType,
     start: Instant,
 ) -> Result<Option<SparseScores>> {
     use lance_core::utils::address::RowAddress;
     let manifest = dataset.manifest();
-    if manifest.uses_stable_row_ids()
+    // Keep the scan on less fragmented tables. On large ones even a
+    // shortlist that fits in one batch can span dozens of files.
+    if threads < FRAGMENT_READS
+        || admitted.len() < FRAGMENT_READS
+        || manifest.fragments.len() < 2 * BATCH
+        || manifest.uses_stable_row_ids()
         || manifest.fragments.iter().any(|f| f.deletion_file.is_some())
     {
         return Ok(None);
@@ -711,26 +717,23 @@ impl PreparedReader {
             .filter(|id| self.selected_rows().selected(*id))
             .collect();
         self.authorization()?;
-        // A sparse Lance scan delivers batches in order. On fragmented tables
-        // let other fragments progress while one stream waits for its next
-        // batch. Keep each fragment in one scan and share the decode budget.
-        let manifest = self.dataset.manifest();
         let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus();
-        let width = if manifest.uses_stable_row_ids() || admitted.len() > tie_bound {
-            1
-        } else {
-            (admitted.len().min(manifest.fragments.len()) / BATCH).clamp(1, threads.min(4))
-        };
         let key = embedding::query_array(vector, self.config.namespace.settings.dense_element);
         let metric = embedding::distance_type(self.config.namespace.settings.dense_metric);
-        let fragments = if width > 1
-            && threads >= FRAGMENT_READS
-            && self.generation_state == GenerationState::WarmReady
-        {
-            score_fragments(&self.dataset, &admitted, &key, metric, sparse_start).await?
-        } else {
-            None
-        };
+        let fragments =
+            if admitted.len() <= tie_bound && self.generation_state == GenerationState::WarmReady {
+                score_fragments(
+                    &self.dataset,
+                    &admitted,
+                    threads,
+                    &key,
+                    metric,
+                    sparse_start,
+                )
+                .await?
+            } else {
+                None
+            };
         let SparseScores {
             rows: mut ranked,
             read_us,
@@ -738,7 +741,7 @@ impl PreparedReader {
         } = match fragments {
             Some(scores) => scores,
             None => {
-                self.scan_candidates(admitted, width, threads, key, metric, sparse_start)
+                self.scan_candidates(admitted, tie_bound, threads, key, metric, sparse_start)
                     .await?
             }
         };
@@ -775,12 +778,21 @@ impl PreparedReader {
     async fn scan_candidates(
         &self,
         admitted: Vec<u64>,
-        width: usize,
+        tie_bound: usize,
         threads: usize,
         key: arrow_array::ArrayRef,
         metric: lance_linalg::distance::DistanceType,
         sparse_start: Instant,
     ) -> Result<SparseScores> {
+        // A sparse Lance scan delivers batches in order. On fragmented tables
+        // let other fragments progress while one stream waits for its next
+        // batch. Keep each fragment in one scan and share the decode budget.
+        let manifest = self.dataset.manifest();
+        let width = if manifest.uses_stable_row_ids() || admitted.len() > tie_bound {
+            1
+        } else {
+            (admitted.len().min(manifest.fragments.len()) / BATCH).clamp(1, threads.min(4))
+        };
         let mut masks = vec![RowAddrTreeMap::new(); width];
         for id in admitted {
             let fragment = lance_core::utils::address::RowAddress::from(id).fragment_id();
