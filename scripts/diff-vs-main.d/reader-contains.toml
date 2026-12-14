@@ -72,6 +72,13 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "rank the selected titles by vector"
+# The closest vector belongs to the denied row. Only a and b may be scored.
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 2 }, contains = [{ attribute = "title", all = "ČAJ" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
 name = "two conditions on an array"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "one two three", contains = [{ attribute = "tags", all = "čaj" }, { attribute = "tags", all = "mlékem" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
 snapshot = false

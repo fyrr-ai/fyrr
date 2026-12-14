@@ -914,6 +914,40 @@ impl PreparedReader {
         )
     }
 
+    /// Lance's flat KNN applies an external mask after reading the vectors.
+    /// When the first window covers the entire selection, take those vectors
+    /// and their keys together and use the same distance kernel and tie order.
+    async fn take_dense_rows(&self, query: &[f32], wanted: usize) -> Result<Vec<Candidate>> {
+        let selected = self.selected_rows();
+        let rows: Vec<_> = selected
+            .iter_addrs()
+            .ok_or(AuthorizationUnavailable)?
+            .map(u64::from)
+            .collect();
+        if rows.iter().any(|id| !self.rows.eligible().selected(*id)) {
+            return Err(AuthorizationUnavailable);
+        }
+        let batch = self
+            .rows_by_id(
+                &rows,
+                &["vector", "source_id", "root_id", "record_id"],
+                PublicationInvalid,
+            )
+            .await?;
+        let vectors =
+            column::<arrow_array::FixedSizeListArray>(&batch, "vector", SearchResultInvalid)?;
+        let ids = ids(&batch)?;
+        if ids.null_count() != 0 || ids.values().as_ref() != rows || vectors.null_count() != 0 {
+            return Err(SearchResultInvalid);
+        }
+        let settings = &self.config.namespace.settings;
+        let key = embedding::query_array(query, settings.dense_element);
+        let distances = embedding::distance_type(settings.dense_metric)
+            .batch(key.as_ref(), vectors)
+            .map_err(|_| StorageUnavailable)?;
+        Self::scored_lane_rows(&batch, &distances, true, selected, wanted, None)
+    }
+
     /// The nearest rows by Lance's own search, and whether the vector index
     /// found them: a short answer from the index is redone as an exact scan.
     #[allow(clippy::too_many_arguments)]
@@ -953,6 +987,18 @@ impl PreparedReader {
             Some(_) => Some(self.namespace.budget.try_claim(holds).ok_or(Busy)?),
             None => None,
         };
+        // A sparse take can fetch extra pages before the mirror is warm.
+        if !use_index
+            && column == "vector"
+            && self.generation_state == GenerationState::WarmReady
+            && self.current.filter.is_some()
+            && requested == eligible
+            && let Some(query) = query.as_any().downcast_ref::<Float32Array>()
+        {
+            let rows = self.take_dense_rows(query.values(), wanted).await?;
+            telemetry.dense_candidates_fetched += eligible as u64;
+            return Ok((rows, false));
+        }
         loop {
             let mut scan = self.dataset.scan();
             scan.project(&["source_id", "root_id", "record_id"])
