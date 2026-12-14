@@ -165,7 +165,7 @@ impl Generation {
 /// its session or its memory reservation. Query caches stay namespace-local.
 #[derive(Clone, Debug)]
 pub(crate) struct Providers {
-    pub(crate) reranker: Option<Arc<crate::rerank::Reranker>>,
+    pub(crate) reranker: Option<Arc<crate::provider::rerank::Reranker>>,
     pub(crate) query_embeddings: Arc<embedding::QueryEmbeddings>,
 }
 
@@ -352,6 +352,8 @@ mod ranking;
 mod recall;
 #[path = "reader/report.rs"]
 mod report;
+#[path = "reader/rerank.rs"]
+mod rerank;
 #[path = "reader/verification.rs"]
 mod verification;
 

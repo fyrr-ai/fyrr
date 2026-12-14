@@ -91,7 +91,7 @@ impl PreparedReader {
         let (total, before, telemetry, _pin) = self.request_prologue(!args.is_listing()).await?;
         // An unknown included attribute is refused even when nothing matches.
         self.returned_columns(args.members.fields.as_ref())?;
-        crate::rerank::scored_column(self, args.members.rerank.as_ref())?;
+        rerank::scored_column(self, args.members.rerank.as_ref())?;
         ranking::check(&self.manifest.settings.namespace.attributes, args)?;
         let deadline = deadline.unwrap_or_else(|| {
             total
@@ -271,7 +271,7 @@ impl PreparedReader {
             layout.one_record_per_document
                 && args.members.boosts.is_none()
                 && args.members.caps.is_none()
-                && crate::rerank::configured(self, args.members.rerank.as_ref()).is_none()
+                && rerank::configured(self, args.members.rerank.as_ref()).is_none()
         });
         // Before the mirror is warm, splitting the projection can fetch
         // extra pages on the second take. A hybrid also needs full keys
@@ -793,7 +793,7 @@ impl PreparedReader {
         lexical: Option<Vec<Candidate>>,
         (bonus, selection): (Bonus, Selection),
     ) -> Result<Vec<Candidate>> {
-        let depth = crate::rerank::configured(self, args.members.rerank.as_ref())
+        let depth = rerank::configured(self, args.members.rerank.as_ref())
             .map_or(limit, |rerank| limit.max(rerank.settings.candidates));
         match lexical {
             Some(rows) => compose(
@@ -888,8 +888,7 @@ impl PreparedReader {
         };
         let choice = args.members.rerank.as_ref();
         if (args.has_text() || choice.is_some_and(|r| r.query.is_some()))
-            && crate::rerank::rerank(self, queries, &mut ranked_queries, choice, &mut telemetry)
-                .await?
+            && rerank::apply(self, queries, &mut ranked_queries, choice, &mut telemetry).await?
         {
             degraded.push(Lane::Rerank);
         }

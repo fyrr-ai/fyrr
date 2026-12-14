@@ -1,22 +1,19 @@
-//! Optional, bounded hosted reranking. Payloads and HTTP errors never reach logs.
+//! Authorize and select the text to rerank, then combine the returned scores.
+use super::{PreparedReader, ids, strings};
 use crate::error::*;
-use crate::provider::BodyError;
+use crate::provider::rerank::MAX_TEXT_BYTES;
 use crate::retrieval::Candidate;
-use crate::search::{PreparedReader, ids, strings};
 use arrow_array::Array;
 use futures::{StreamExt, TryStreamExt, stream};
 use fyrr_core::attributes::AttributeType;
-use fyrr_core::config::{Environment, ProcessEnvironment, RerankConfig};
+use fyrr_core::config::RerankConfig;
 use fyrr_core::mcp::{RerankChoice, Telemetry};
-use serde::Deserialize;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use tokio::time::Instant;
 
-const MAX_TEXT_BYTES: usize = 1024 * 1024;
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_IN_FLIGHT: usize = 4;
 
 /// Re-checks the request's grant (token expiry and held API-key grant, 0
@@ -61,116 +58,6 @@ async fn verify_rerank_authorization(
         return Err(AuthorizationUnavailable);
     }
     Ok(())
-}
-
-#[derive(Debug)]
-pub(crate) struct Reranker {
-    client: crate::provider::RuntimeHttp,
-    spent: Arc<AtomicU64>,
-}
-impl Reranker {
-    #[cfg(test)]
-    pub(crate) fn new() -> Result<Self> {
-        Self::charging(Arc::default())
-    }
-    /// A client whose calls are charged to `spent`, shared with other clients.
-    pub(crate) fn charging(spent: Arc<AtomicU64>) -> Result<Self> {
-        Ok(Self {
-            client: crate::provider::RuntimeHttp::new_rerank().ok_or(RerankProviderFailed)?,
-            spent,
-        })
-    }
-
-    fn reserve(&self, config: &RerankConfig) -> Result<()> {
-        crate::provider::reserve_spend(
-            &self.spent,
-            config.max_call_cost_microusd,
-            config.spend_limit_microusd,
-        )
-        .then_some(())
-        .ok_or(RerankSpendExhausted)
-    }
-
-    pub(crate) fn scores<A>(
-        &self,
-        config: &RerankConfig,
-        query: &str,
-        documents: Vec<String>,
-        deadline: Instant,
-        authorization: A,
-    ) -> impl std::future::Future<Output = Result<Vec<f64>>> + Send + 'static
-    where
-        A: std::future::Future<Output = Result<()>> + Send + 'static,
-    {
-        let count = documents.len();
-        // Prepare and reserve synchronously as the stream admits each query,
-        // so a limited budget always selects the same prefix, not the fastest future.
-        let request = (|| {
-            if count == 0 {
-                return Ok(None);
-            }
-            if query.len() + documents.iter().map(String::len).sum::<usize>() > MAX_TEXT_BYTES {
-                return Err(RerankPayloadLimit);
-            }
-            let payload = serde_json::to_vec(
-                &serde_json::json!({"model":config.settings.model,"query":query,"documents":documents}),
-            )
-            .map_err(|_| RerankPayloadLimit)?;
-            // HTTP/1 polls the stream only after connecting (including TLS).
-            // Emit one frame: the live authorization read is the last await
-            // before any payload bytes become available to the transport.
-            let body = reqwest::Body::wrap_stream(stream::once(async move {
-                authorization.await.map_err(std::io::Error::other)?;
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::other("rerank_deadline"));
-                }
-                Ok(payload)
-            }));
-            let mut request = self
-                .client
-                .client()
-                .ok_or(RerankProviderFailed)?
-                .post(&config.endpoint)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body);
-            if let Some(secret) = &config.api_key {
-                let key = ProcessEnvironment
-                    .var(&secret.env)
-                    .filter(|key| !key.is_empty())
-                    .ok_or(RerankProviderFailed)?;
-                request = request.bearer_auth(key);
-            }
-            if Instant::now() >= deadline {
-                return Err(RerankDeadline);
-            }
-            self.reserve(config)?;
-            Ok(Some(request))
-        })();
-        async move {
-            tokio::time::timeout_at(deadline, async {
-                let Some(request) = request? else {
-                    return Ok(Vec::new());
-                };
-                if Instant::now() >= deadline {
-                    return Err(RerankDeadline);
-                }
-                let response = request.send().await.map_err(|_| RerankProviderFailed)?;
-                if !response.status().is_success() {
-                    return Err(RerankProviderFailed);
-                }
-                let bytes = crate::provider::bounded_body(response, MAX_RESPONSE_BYTES)
-                    .await
-                    .map_err(|error| match error {
-                        BodyError::Transport => RerankProviderFailed,
-                        BodyError::Timeout => RerankDeadline,
-                        BodyError::TooLarge => RerankResponseInvalid,
-                    })?;
-                parse_scores(&bytes, count)
-            })
-            .await
-            .map_err(|_| RerankDeadline)?
-        }
-    }
 }
 
 /// Lowercase alphanumeric terms, excluding underscores, shorter than 40 bytes,
@@ -265,38 +152,6 @@ fn window<'a>(text: &'a str, wanted: &[String], chars: Option<usize>) -> &'a str
     &text[byte(best.1)..byte(best.1 + chars)]
 }
 
-#[derive(Deserialize)]
-struct ScoredDocument {
-    index: usize,
-    relevance_score: f64,
-}
-
-fn parse_scores(bytes: &[u8], count: usize) -> Result<Vec<f64>> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| RerankResponseInvalid)?;
-    // Accept exactly one envelope: Voyage's data or Cohere's results, never both.
-    let ((Some(rows), None) | (None, Some(rows))) = (value.get("data"), value.get("results"))
-    else {
-        return Err(RerankResponseInvalid);
-    };
-    let rows: Vec<ScoredDocument> =
-        serde_json::from_value(rows.clone()).map_err(|_| RerankResponseInvalid)?;
-    if rows.len() != count {
-        return Err(RerankResponseInvalid);
-    }
-    let mut scores = vec![None; count];
-    for row in rows {
-        if !row.relevance_score.is_finite() || row.index >= count || scores[row.index].is_some() {
-            return Err(RerankResponseInvalid);
-        }
-        scores[row.index] = Some(row.relevance_score);
-    }
-    scores
-        .into_iter()
-        .map(|score| score.ok_or(RerankResponseInvalid))
-        .collect()
-}
-
 /// Logistic normalization of population z scores. Scaling
 /// first keeps the arithmetic finite even for extreme valid provider scores.
 fn normalized(scores: &[f64]) -> Vec<f64> {
@@ -353,7 +208,7 @@ fn blend(rows: &mut [Candidate], scores: &[f64], weight: f64) {
 }
 
 /// The reranker that contributes to ranking for this request.
-pub(crate) fn configured<'a>(
+pub(super) fn configured<'a>(
     reader: &'a PreparedReader,
     choice: Option<&RerankChoice>,
 ) -> Option<&'a RerankConfig> {
@@ -366,7 +221,7 @@ pub(crate) fn configured<'a>(
 /// The column the reranker scores: the text of the record, or the string
 /// attribute a request names. A request that asks for a reranker the namespace
 /// lacks, or for an attribute it cannot score, is invalid.
-pub(crate) fn scored_column(
+pub(super) fn scored_column(
     reader: &PreparedReader,
     choice: Option<&RerankChoice>,
 ) -> Result<String> {
@@ -399,7 +254,7 @@ pub(crate) fn scored_column(
     }
 }
 
-pub(crate) async fn rerank(
+pub(super) async fn apply(
     reader: &mut PreparedReader,
     queries: &[&str],
     ranked: &mut [Vec<Candidate>],
@@ -658,12 +513,13 @@ async fn prepare_rerank_documents(
 }
 
 #[cfg(test)]
-#[path = "rerank/tests.rs"]
+#[path = "tests/rerank.rs"]
 mod tests;
 
 #[cfg(test)]
 mod api_key_tests {
     use super::*;
+    use crate::provider::rerank::Reranker;
     use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use fyrr_core::config::ApiKeyRole;
@@ -687,7 +543,7 @@ mod api_key_tests {
     async fn rerank_inner_rejects_narrowed_api_key_without_sending_text() {
         let scratch = crate::test_support::TempDir::lance_pin("rerank-api-key");
         let manifest: ContentManifest = serde_json::from_str(include_str!(
-            "../../../fixtures/contracts/content-manifest/manifest.json"
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
         ))
         .unwrap();
         let schema = Arc::new(Schema::new(vec![
@@ -865,7 +721,7 @@ mod api_key_tests {
         let mut ranked = vec![vec![candidate()]];
         let mut telemetry = Telemetry::default();
         assert!(
-            !rerank(&mut reader, &["needle"], &mut ranked, None, &mut telemetry)
+            !apply(&mut reader, &["needle"], &mut ranked, None, &mut telemetry)
                 .await
                 .unwrap()
         );
@@ -892,7 +748,7 @@ mod api_key_tests {
         let mut ranked = vec![vec![candidate()]];
         let mut telemetry = Telemetry::default();
         let (outcome, reads_after_refresh) = tokio::join!(
-            rerank(&mut reader, &["needle"], &mut ranked, None, &mut telemetry),
+            apply(&mut reader, &["needle"], &mut ranked, None, &mut telemetry),
             async {
                 tokio::time::timeout(std::time::Duration::from_secs(5), paused.notified())
                     .await
@@ -935,7 +791,7 @@ mod api_key_tests {
         let mut ranked = vec![vec![candidate()]];
         let mut telemetry = Telemetry::default();
         assert_eq!(
-            rerank(&mut reader, &["needle"], &mut ranked, None, &mut telemetry).await,
+            apply(&mut reader, &["needle"], &mut ranked, None, &mut telemetry).await,
             Err(AuthorizationUnavailable)
         );
         assert_eq!(head_reads.load(Ordering::SeqCst), heads_before);
@@ -976,7 +832,7 @@ mod api_key_tests {
             let mut ranked = vec![vec![candidate()]];
             let mut telemetry = Telemetry::default();
             let (outcome, ()) = tokio::join!(
-                rerank(&mut reader, &["needle"], &mut ranked, None, &mut telemetry),
+                apply(&mut reader, &["needle"], &mut ranked, None, &mut telemetry),
                 async {
                     tokio::time::timeout(std::time::Duration::from_secs(5), paused.notified())
                         .await

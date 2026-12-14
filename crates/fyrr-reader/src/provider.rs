@@ -1,5 +1,7 @@
 //! Outbound provider calls (OIDC keys, embeddings, reranking): bounded
 //! response bodies and fail-closed spend reservations.
+pub(crate) mod rerank;
+
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
@@ -111,7 +113,7 @@ struct Clients {
     /// setting they are built with: the timeout of an attempt.
     embedding: std::sync::Mutex<Vec<(std::time::Duration, Arc<RuntimeHttp>)>>,
     /// The live reranker; one that no publication holds any more is built again.
-    reranker: std::sync::Mutex<std::sync::Weak<crate::rerank::Reranker>>,
+    reranker: std::sync::Mutex<std::sync::Weak<rerank::Reranker>>,
 }
 
 impl Spent {
@@ -132,12 +134,12 @@ impl Spent {
         Some(built)
     }
     /// The reranker that charges this process's spend: the live one, or a new one.
-    pub(crate) fn reranker(&self) -> crate::error::Result<Arc<crate::rerank::Reranker>> {
+    pub(crate) fn reranker(&self) -> crate::error::Result<Arc<rerank::Reranker>> {
         let mut live = crate::sync::lock(&self.clients.reranker);
         if let Some(reranker) = live.upgrade() {
             return Ok(reranker);
         }
-        let reranker = Arc::new(crate::rerank::Reranker::charging(self.rerank.clone())?);
+        let reranker = Arc::new(rerank::Reranker::charging(self.rerank.clone())?);
         *live = Arc::downgrade(&reranker);
         Ok(reranker)
     }
