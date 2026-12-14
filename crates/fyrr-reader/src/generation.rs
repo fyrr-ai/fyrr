@@ -3,6 +3,10 @@ use crate::error::*;
 use fyrr_core::{config::Config, publication::ContentManifest};
 use std::sync::Arc;
 
+/// The configured namespace gets this much for subject caches. When HTTP
+/// can open more namespaces, they share a second allowance of the same size.
+pub(crate) const AUTHORIZATION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
 /// Memory pools count 4 KiB pages.
 pub(crate) const PAGE_BYTES: u64 = 4096;
 
@@ -233,22 +237,14 @@ impl PreparationReservation {
         config.reader.concurrency * (1 + usize::from(config.embedding.reader_live))
     }
     pub(crate) fn pool(config: &Config) -> Result<MemoryPool> {
+        let cache_count =
+            1 + u64::from(config.reader.http.is_some() && !config.identity.api_keys.is_empty());
         let available = config
             .reader
             .memory_max_bytes
             .as_u64()
             .saturating_sub(fyrr_core::config::READER_MEMORY_HEADROOM.as_u64())
-            .saturating_sub(crate::search::AUTHORIZATION_CACHE_MAX_BYTES as u64)
-            // A reader that opens namespaces by path (HTTP with API keys) gives
-            // each a subject cache of its own; together they are the size of
-            // the configured one.
-            .saturating_sub(
-                if config.reader.http.is_some() && !config.identity.api_keys.is_empty() {
-                    crate::search::AUTHORIZATION_CACHE_MAX_BYTES as u64
-                } else {
-                    0
-                },
-            )
+            .saturating_sub(AUTHORIZATION_CACHE_MAX_BYTES as u64 * cache_count)
             .saturating_sub(Self::rss()?);
         let permits = (available / PAGE_BYTES).min(u32::MAX as u64) as usize;
         Ok(MemoryPool {

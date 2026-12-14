@@ -841,7 +841,7 @@ The listener bounds every route, `/mcp` included:
 | --- | --- | --- |
 | Open connections, each serving one request at a time (HTTP/1) | 64 | `503 busy` with `Retry-After: 1`; excess sockets are closed without a response if the client sends no complete method prefix within 200 ms or 64 rejection responses are already in flight. |
 | Cancellation notices to `/mcp` in flight | 8 | `503 busy`. |
-| Concurrently executing requests | `reader.concurrency` (default 8), with an equal queue | `503 busy`. |
+| Requests per open namespace | `reader.concurrency` (default 8) executing native work, up to twice that many admitted including those waiting | `503 busy`. |
 | Body | 1 MiB | `413 invalid_argument`. |
 | Headers | 64 fields, 32 KiB | `431` (see below). |
 | Header read, and each write of the response | 5 s without progress | The connection is closed; a client that stops reading its response loses it. |

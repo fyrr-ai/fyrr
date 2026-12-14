@@ -5,7 +5,10 @@ use fyrr_core::limits::record_revision;
 
 use crate::embedding::{self, digest};
 use crate::error::*;
-use crate::generation::{GenerationState, MemoryPool, NativeSession, PreparationReservation};
+use crate::generation::{
+    AUTHORIZATION_CACHE_MAX_BYTES, GenerationState, MemoryPool, NativeSession,
+    PreparationReservation,
+};
 use crate::mirror::{MirrorLease, MirrorRequest, MirrorStore};
 use crate::retrieval::{
     Bonus, Candidate, DENSE_CANDIDATES, LEXICAL_CANDIDATES, RESCORE_INITIAL, RESCORE_MAXIMUM,
@@ -358,12 +361,9 @@ mod rerank;
 mod verification;
 
 pub(crate) use crate::retrieval::{SelectedHit, select_hits};
-use authorization::RowSelection;
-pub(crate) use authorization::{
-    AUTHORIZATION_CACHE_MAX_BYTES, AuthorizationCache, ContentRows, PartitionMap,
-};
 #[cfg(test)]
 use authorization::{Admission, AuthorizationCacheKey, CachedAdmission};
+use authorization::{AuthorizationCache, ContentRows, PartitionMap, RowSelection};
 pub(crate) use recall::RecallSample;
 #[cfg(test)]
 use recall::recall_at_k;

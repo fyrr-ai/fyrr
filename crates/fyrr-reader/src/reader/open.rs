@@ -21,7 +21,13 @@ impl PreparedReader {
 
     pub async fn open(config: &Config) -> Result<Self> {
         let budget = PreparationReservation::pool(config)?;
-        Self::open_in(config, budget, AUTHORIZATION_CACHE_MAX_BYTES, None).await
+        Self::open_in(
+            Arc::new(config.clone()),
+            budget,
+            AUTHORIZATION_CACHE_MAX_BYTES,
+            None,
+        )
+        .await
     }
     /// The directory of the mirror of the namespace `config` names.
     pub(crate) fn mirror_dataset_directory(config: &Config) -> Result<std::path::PathBuf> {
@@ -42,17 +48,17 @@ impl PreparedReader {
     /// `mirror`, its files go to that directory, to share its budget with the
     /// other mirrors there; without it, to a directory of the namespace.
     pub(crate) async fn open_in(
-        config: &Config,
+        config: Arc<Config>,
         budget: MemoryPool,
         authorization_bytes: usize,
         mirror: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let options = Self::storage_options(config)?;
-        let (control_backend, control_root) = namespace_store(config)?;
+        let options = Self::storage_options(&config)?;
+        let (control_backend, control_root) = namespace_store(&config)?;
         let directory = match mirror {
             Some(directory) => directory,
             None => {
-                let directory = Self::mirror_dataset_directory(config)?;
+                let directory = Self::mirror_dataset_directory(&config)?;
                 if let Some(root) = directory.parent() {
                     MirrorStore::private_directory(root).map_err(|_| StorageUnavailable)?;
                 }
@@ -60,9 +66,8 @@ impl PreparedReader {
             }
         };
         let mirror = MirrorStore::new(directory, config.reader.mirror_max_bytes)?;
-        mirror.bind_dataset(&dataset_uri(config))?;
+        mirror.bind_dataset(&dataset_uri(&config))?;
         let namespace = Arc::new(NamespaceResources {
-            config: Arc::new(config.clone()),
             budget,
             control_store: mirror.wrap("control", control_backend.clone()),
             mirror,
@@ -73,7 +78,8 @@ impl PreparedReader {
             ))),
             policy_cache: Default::default(),
             identity_cache: Default::default(),
-            head_cache: HeadCache::new(config),
+            head_cache: HeadCache::new(&config),
+            config,
         });
         let head = namespace.fresh_head().await?;
         let reader = Self::open_publication(namespace, options, head, None, None).await?;
