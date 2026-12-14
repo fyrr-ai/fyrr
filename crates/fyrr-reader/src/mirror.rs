@@ -858,6 +858,76 @@ impl MirrorStore {
         .await
         .map_err(std::io::Error::other)
     }
+    /// A partial removed by a cancelled download may already be gone.
+    fn checked_name(entry: std::fs::DirEntry) -> std::io::Result<Option<std::ffi::OsString>> {
+        match entry.metadata() {
+            Ok(meta) if Self::owned_private_file(&meta) => Ok(Some(entry.file_name())),
+            Ok(_) => Err(std::io::Error::other("storage_unavailable")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Validate up to four batches under the directory locks. Stop at each
+    /// lease so its lock is tried before looking at later directory entries.
+    fn checked_batches(
+        dir: &mut std::fs::ReadDir,
+    ) -> Option<impl Iterator<Item = std::io::Result<std::ffi::OsString>> + use<>> {
+        use std::sync::{LazyLock, Mutex};
+        const BATCH: usize = 512;
+        let mut batches = Vec::new();
+        for i in 0..4 {
+            let mut entries = Vec::new();
+            let mut stop = false;
+            for entry in dir.by_ref().take(BATCH) {
+                stop = entry.as_ref().map_or(true, |file| {
+                    file.file_name().as_encoded_bytes().ends_with(b".lease")
+                });
+                entries.push(entry);
+                if stop {
+                    break;
+                }
+            }
+            if entries.is_empty() {
+                break;
+            }
+            let help = !stop && entries.len() == BATCH && i < 3;
+            let batch = Arc::new(LazyLock::new(move || {
+                let names: Vec<_> = entries
+                    .into_iter()
+                    .filter_map(|entry| entry.and_then(Self::checked_name).transpose())
+                    .collect();
+                Mutex::new(names)
+            }));
+            if help {
+                let weak = Arc::downgrade(&batch);
+                tokio::task::spawn_blocking(move || {
+                    if let Some(batch) = weak.upgrade() {
+                        LazyLock::force(&batch);
+                    }
+                });
+            }
+            batches.push(batch);
+            if stop {
+                break;
+            }
+        }
+        if batches.is_empty() {
+            return None;
+        }
+        // The caller already runs on the blocking pool. Claim any work that
+        // hasn't started, even if this is the only worker. Finish every stat
+        // before reporting an error or releasing the directory locks.
+        for batch in batches.iter().rev() {
+            LazyLock::force(batch);
+        }
+        Some(
+            batches
+                .into_iter()
+                .flat_map(|batch| std::mem::take(&mut *crate::sync::lock(LazyLock::force(&batch)))),
+        )
+    }
+
     /// The files pinned by live leases, and the leases that pin them.
     /// Let a sweep keep the other validated names from this same walk.
     fn live_leases(
@@ -866,29 +936,23 @@ impl MirrorStore {
     ) -> std::io::Result<(std::collections::BTreeSet<String>, Vec<PathBuf>)> {
         let mut live = std::collections::BTreeSet::new();
         let mut leases = Vec::new();
-        for entry in std::fs::read_dir(&self.shared.directory)? {
-            let entry = entry?;
-            // A partial that a cancelled download removed may be gone by now.
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if !Self::owned_private_file(&meta) {
-                return Err(std::io::Error::other("storage_unavailable"));
-            }
-            let name = entry.file_name();
-            if !Self::cache_name(&name.to_string_lossy(), ".lease") {
+        let mut dir = std::fs::read_dir(&self.shared.directory)?;
+        for name in std::iter::from_fn(|| Self::checked_batches(&mut dir)).flatten() {
+            let name = name?;
+            if !name.as_encoded_bytes().ends_with(b".lease")
+                || !Self::cache_name(&name.to_string_lossy(), ".lease")
+            {
                 visit(name);
                 continue;
             }
-            let file = match Self::private_file(&entry.path(), false) {
+            let path = self.shared.directory.join(name);
+            let file = match Self::private_file(&path, false) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
             match file.try_lock() {
-                Ok(()) => std::fs::remove_file(entry.path())?,
+                Ok(()) => std::fs::remove_file(path)?,
                 Err(std::fs::TryLockError::WouldBlock) => {
                     // Immutable, derived pin inventory, never publication or authorization state.
                     let paths: Vec<String> =
@@ -897,7 +961,7 @@ impl MirrorStore {
                         return Err(std::io::Error::other("storage_unavailable"));
                     }
                     live.extend(paths);
-                    leases.push(entry.path());
+                    leases.push(path);
                 }
                 Err(std::fs::TryLockError::Error(error)) => return Err(error),
             }
