@@ -257,6 +257,28 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
     assert_eq!(*older.await.unwrap().unwrap(), heads.head);
     assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
+
+    // The first GET reaches storage last. A second GET takes its snapshot
+    // sooner but delivers it after the first has already observed an update.
+    let before =
+        hooked::Hooked::new(heads.inner.clone()).on_get(|inner, location, options| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            inner.get_opts(&location, options).await
+        });
+    let expires = tokio::time::Instant::now() + cache.max_age;
+    let mut first = std::pin::pin!(cache.read_fresh(&before, &heads.root));
+    assert!(futures::poll!(&mut first).is_pending());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let slow = heads.slow(5);
+    let mut second = std::pin::pin!(cache.read_fresh(slow.as_ref(), &heads.root));
+    assert!(futures::poll!(&mut second).is_pending());
+    let latest = heads.publish(2).await;
+    assert_eq!(*first.await.unwrap(), latest);
+    let stale = second.await;
+    assert_eq!(*cache.held_in_memory().unwrap(), latest);
+    assert_eq!(stale, Err(StorageError::StorageUnavailable));
+    tokio::time::sleep_until(expires).await;
+    assert!(cache.held_in_memory().is_none());
 }
 
 #[tokio::test(start_paused = true)]

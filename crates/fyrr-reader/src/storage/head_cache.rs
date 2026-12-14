@@ -9,7 +9,7 @@ use super::test_store;
 use fyrr_core::Contract;
 use fyrr_core::config::Config;
 use fyrr_core::limits::digest;
-use fyrr_core::publication::GenerationPointer;
+use fyrr_core::publication::{GenerationPointer, ServingHead};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};
@@ -229,16 +229,15 @@ impl<T> ArtifactCache<T> {
 /// across the request, and a failure is given to the checks that waited for
 /// it and then forgotten. A read that is itself older than two intervals when
 /// it ends, because storage answered late, fails the checks that waited for it
-/// the same way: its head is as old as the read is. The held head is always
-/// the one whose read started last, so a slower, older read never replaces a
-/// newer one, and a generation opened from a fresh read never meets an older
-/// head here.
+/// the same way: its head is as old as the read is. Reads are ordered by
+/// start time, but a later start can still see an earlier snapshot. Within
+/// one incarnation the held content, identity and policy never move back.
 ///
 /// The deployment's published API keys are held the same way, with the same
 /// ages and reads: a removed key is refused within two intervals, a held copy
 /// older than that is read again, and only a failed read refuses callers.
 #[derive(Debug, Clone)]
-pub(crate) struct HeadCache<T = fyrr_core::publication::ServingHead> {
+pub(crate) struct HeadCache<T = ServingHead> {
     pub(super) max_age: std::time::Duration,
     /// Test-store mode (`# fyrr-test-head-check = every`) that forces a storage
     /// read on every `read()` / `held()` call while still enforcing `max_age`
@@ -258,8 +257,8 @@ struct HeadState<T> {
     /// even if a later failed read clears `held` so stale incarnations cannot
     /// overwrite `ArtifactCache` during transient storage errors.
     latest_incarnation: Option<String>,
-    /// When the latest finished read started, whether it succeeded or not:
-    /// a read that started earlier is never held or handed out after it.
+    /// Latest start time of a completed read that orders cache updates.
+    /// A regressing snapshot advances this without refreshing `held`.
     latest: Option<tokio::time::Instant>,
     /// The shared read in flight and when it was started. Its task removes
     /// it when it ends, so a finished read is never handed to a later check.
@@ -597,8 +596,9 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
     }
     /// Reads the head from storage and holds it for the checks of requests.
     /// A version check, a refresh, SIGHUP and the opening of a generation
-    /// read here, so requests never see an older head than they did. A
-    /// failed read drops a head whose read started earlier.
+    /// read here. A storage error drops a head whose read started earlier.
+    /// A snapshot that would regress the cache is refused without replacing
+    /// or refreshing the held head.
     pub(crate) async fn read_fresh(
         &self,
         store: &dyn ObjectStore,
@@ -620,15 +620,31 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         let outcome = read_contract::<T>(store, &root.clone().join(self.file))
             .await
             .map(Arc::new);
+        let serving = outcome.as_deref().ok().and_then(as_serving_head);
         let mut state = crate::sync::lock(&self.state);
-        if state.latest.is_none_or(|latest| latest <= started) {
+        let latest = state.latest.is_none_or(|latest| latest <= started);
+        if let Some(incoming) = serving
+            && let Some(held) = &state.held
+            && let Some(current) = as_serving_head(held.head.as_ref())
+            && incoming.incarnation == current.incarnation
+        {
+            if latest && serving_head_newer(current, incoming) {
+                // This GET saw an older snapshot. Neither return it nor
+                // borrow its start time to make the held head look fresh.
+                state.latest = Some(started);
+                return (started, Err(StorageError::StorageUnavailable));
+            }
+            if !latest && serving_head_newer(incoming, current) {
+                // An earlier GET observed a newer publication or revocation.
+                state.held = None;
+            }
+        }
+        if latest {
             match &outcome {
                 Ok(head) => {
                     state.latest = Some(started);
                     if !self.force_read
-                        && let Some(serving) = (head.as_ref() as &dyn std::any::Any)
-                            .downcast_ref::<fyrr_core::publication::ServingHead>(
-                        )
+                        && let Some(serving) = serving
                     {
                         state.latest_incarnation = Some(serving.incarnation.clone());
                     }
@@ -644,29 +660,16 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
                 }
                 Err(_) => {}
             }
-        } else if let (Ok(head), Some(held)) = (&outcome, &state.held)
-            && let (Some(incoming), Some(current)) = (
-                (head.as_ref() as &dyn std::any::Any)
-                    .downcast_ref::<fyrr_core::publication::ServingHead>(),
-                (held.head.as_ref() as &dyn std::any::Any)
-                    .downcast_ref::<fyrr_core::publication::ServingHead>(),
-            )
-            && incoming.incarnation == current.incarnation
-            && serving_head_newer(incoming, current)
-        {
-            // A read started earlier that landed after a newer publication or
-            // revocation in the same incarnation proves `state.held` is stale;
-            // drop it so later checks never keep serving the older head.
-            state.held = None;
         }
         (started, outcome)
     }
 }
 
-fn serving_head_newer(
-    incoming: &fyrr_core::publication::ServingHead,
-    current: &fyrr_core::publication::ServingHead,
-) -> bool {
+fn as_serving_head<T: 'static>(head: &T) -> Option<&ServingHead> {
+    (head as &dyn std::any::Any).downcast_ref()
+}
+
+fn serving_head_newer(incoming: &ServingHead, current: &ServingHead) -> bool {
     let incoming_seq = incoming.content.as_ref().map_or(0, |c| c.sequence);
     let current_seq = current.content.as_ref().map_or(0, |c| c.sequence);
     incoming_seq > current_seq
