@@ -166,7 +166,6 @@ struct Job {
     subject: Option<crate::auth::AuthenticatedSubject>,
     _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     response_claims: Arc<ResponseClaims>,
-    recall_query_index: usize,
     /// Whether the call waits for a version check that started after it
     /// arrived (`consistency: "strong"`).
     strong: bool,
@@ -377,7 +376,6 @@ pub(crate) async fn cache_test_enqueue_for(
             subject: Some(subject),
             _permit: permit,
             response_claims: Arc::default(),
-            recall_query_index: 0,
             strong: false,
             queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             timing: RequestTiming {
@@ -410,13 +408,15 @@ mod tests;
 pub(crate) mod mcp;
 mod preparation;
 mod recall;
+mod request;
 mod scheduler;
 mod stdio;
-pub(crate) use mcp::ToolCall;
-use mcp::{execute, tool_error};
+use mcp::tool_error;
 use preparation::*;
 pub(crate) use recall::SampleSkip;
 use recall::{SampleResult, SampleWork, recall_telemetry};
+use request::{ExecutionResult, execute};
+pub(crate) use request::{ToolCall, search_answer};
 pub(crate) use scheduler::{start, start_guarded};
 
 /// How the reader answers a namespace that asked for room in the mirror.

@@ -103,7 +103,7 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
                 )
                 .map_err(|_| InvalidArgument)?;
                 let output = reader.search(&args).await?;
-                let answer = crate::serve::mcp::search_answer(
+                let answer = crate::serve::search_answer(
                     output,
                     reader.config.reader.max_response_bytes,
                     crate::response_budget::Sent::Json,
