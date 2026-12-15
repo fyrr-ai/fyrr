@@ -9,6 +9,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Hybrid search with a full dense candidate list now [normalizes the two
+  lanes together](docs/tuning.md#namespaceretrieval). Scores and order can
+  change in existing namespaces. The stored weights, raw BM25 scores,
+  vector distances and lexical fallback stay the same.
 - OpenAPI and the Python and TypeScript clients now distinguish write
   conditions from ordinary filters. Only a condition can use a row reference
   such as `{"row":"price"}` in a comparison. The server already enforced this.

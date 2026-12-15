@@ -72,6 +72,16 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "hybrid with two full shortlists"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "document", vector = { "$vector" = 0 }, fields = { scores = true }, limit = 1, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+[[expect]]
+# The entire hits array is one diff line. Keep everything around the score identical.
+match = '^hybrid with two full shortlists \| answer\.hits: (\[\{.*"score": )0\.\d+(.*\}\]) -> \1[01]\.\d+\2$'
+why = "The same nearest neighbor and raw scores now use L2 normalization."
+
+[[step]]
 name = "stop the restarted reader"
 stop = "reader"
 snapshot = false

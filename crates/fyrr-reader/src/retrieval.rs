@@ -1,4 +1,4 @@
-//! Complete-union logistic-z scoring, document grouping and value caps.
+//! Complete-union scoring, document grouping and value caps.
 use crate::error::*;
 use fyrr_core::config::RetrievalConfig;
 use fyrr_core::http_api::QueryRequest;
@@ -95,6 +95,45 @@ fn normalize(rows: &mut [Candidate]) {
         row.score = normalization.apply(row.score);
     }
 }
+
+/// Give each ranked lane unit L2 norm before weighting. A tied lane shares
+/// its contribution equally, even when every distance is at the cutoff.
+fn unit_length(rows: &mut [Candidate], floor: f64) {
+    let norm = rows
+        .iter()
+        .map(|r| (r.score - floor).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let tied = 1.0 / (rows.len() as f64).sqrt();
+    for row in rows {
+        row.score = if norm == 0.0 {
+            tied
+        } else {
+            (row.score - floor) / norm
+        };
+    }
+}
+
+fn normalize_lanes(dense: &mut [Candidate], lexical: &mut [Candidate], weight: f64) {
+    // Only a full dense shortlist has a cutoff for omitted neighbors.
+    // Keep single-lane scoring, including lexical fallback, unchanged.
+    if dense.len() != DENSE_CANDIDATES || lexical.is_empty() || weight == 0.0 || weight == 1.0 {
+        normalize(dense);
+        normalize(lexical);
+        return;
+    }
+    // BM25 has a natural zero. Distance contributes the improvement over
+    // the last neighbor. A sigmoid would flatten the gaps at the top and
+    // reward an ordinary hit in both lists over a strong one in just one.
+    unit_length(dense, dense[DENSE_CANDIDATES - 1].score);
+    unit_length(lexical, 0.0);
+    // One scale for both lanes keeps their ratio and the unit range for boosts.
+    let peak = dense[0].score.max(lexical[0].score);
+    for row in dense.iter_mut().chain(lexical) {
+        row.score /= peak;
+    }
+}
+
 /// What a request changes in the selection of hits. The default is today's:
 /// the best record of each document.
 #[derive(Debug, Default)]
@@ -206,8 +245,7 @@ pub(crate) fn compose(
     for row in &mut lexical {
         row.lexical = Some(row.score);
     }
-    normalize(&mut dense);
-    normalize(&mut lexical);
+    normalize_lanes(&mut dense, &mut lexical, retrieval.dense_weight);
     // Each record once: the lane and place of its first row, its fused score
     // and the raw scores of its lanes. The keys borrow the lanes, and the rows
     // move out of them after.

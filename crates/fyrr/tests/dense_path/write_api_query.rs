@@ -168,6 +168,17 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     let deepest = fused(75).await;
     assert_eq!(deepest.len(), 75);
     assert_eq!(fused(50).await, deepest[..50]);
+
+    // A single matching identifier beats a full page of equally close vectors.
+    // The match is outside the dense shortlist, even at its maximum depth.
+    let identifier = ask(
+        &reader,
+        json!({"query": "3600", "vector": vec![0.5; 16], "limit": 1,
+               "output": "metadata", "fields": {"scores": true}}),
+    )
+    .await;
+    assert_eq!(roots(&identifier), ["r3600"]);
+    assert!(identifier.1["hits"][0]["distance"].is_null());
 }
 
 /// A filter that excludes the rows near a query leaves rows that are all about as
