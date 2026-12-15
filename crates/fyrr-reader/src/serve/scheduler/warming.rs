@@ -186,11 +186,11 @@ impl Scheduler {
         if self.warm.requested_until.is_some() {
             return;
         }
-        self.checks.wake();
+        let woke = self.checks.wake();
         self.warm.requested_until = Some(until);
         // A warming that failed is repeated when its delay has passed.
         if self.warm.loss.is_none() {
-            self.warm.next = self.checks.last_request;
+            self.warm.next = woke;
         }
     }
 
@@ -235,7 +235,7 @@ impl Scheduler {
             if superseded {
                 // Newer than the version the reader holds: look for it now.
                 if self.warm.requested_until.is_some() {
-                    self.checks.next = Instant::now();
+                    self.checks.check_by(Instant::now());
                 }
             } else if !asked {
                 self.warm.requested_until = None;

@@ -430,7 +430,7 @@ impl Scheduler {
                 let removed = crate::sync::lock(&self.context.namespace.admission_cache)
                     .retain_content(u64::MAX);
                 drop(removed);
-                self.checks.next = now;
+                self.checks.check_by(now);
             }
             Trigger::Reload
         } else {
@@ -448,7 +448,7 @@ impl Scheduler {
     }
 
     fn prepare(&mut self, trigger: Trigger) {
-        self.checks.started = Instant::now();
+        self.checks.start();
         self.preparation = Some(prepare_version(
             &self.context,
             self.template.as_ref(),
@@ -559,10 +559,8 @@ impl Scheduler {
                 self.context.providers = reader.providers().clone();
                 // A newer publication that this preparation met may have revoked its rows.
                 if reader.namespace.head_cache.past(reader.manifest.sequence) {
-                    self.checks.next = self
-                        .checks
-                        .next
-                        .min(Instant::now() + Duration::from_secs(1));
+                    self.checks
+                        .check_by(Instant::now() + Duration::from_secs(1));
                 }
                 self.handover = false;
                 *self.served.write().await = reader.readiness_state();
@@ -585,7 +583,9 @@ impl Scheduler {
                 let (failed, kept) = std::mem::take(&mut self.pending)
                     .into_iter()
                     .partition::<VecDeque<_>, _>(|job| {
-                        job.strong && !superseded && job.timing.arrived <= self.checks.started
+                        job.strong
+                            && !superseded
+                            && self.checks.started_at_or_after(job.timing.arrived)
                     });
                 self.pending = kept;
                 for job in failed {
@@ -636,7 +636,7 @@ impl Scheduler {
     }
     fn on_finished(&mut self, result: ExecutionResult, sampling_idle: bool) -> Option<SampleWork> {
         let (reader, dense) = result;
-        self.checks.last_request = Instant::now();
+        self.checks.touch();
         self.successful_dense += u64::from(dense.is_some());
         if let Some((completion, expires)) = dense
             && self.successful_dense.is_multiple_of(100)
@@ -1074,11 +1074,11 @@ mod accounting_tests {
     async fn on_job_ignores_already_answered_dead_job() {
         let fixture = LocalPublication::create("dead-job").await;
         let (mut scheduler, _tx) = scheduler_for(fixture.open_reader().await);
-        let past = Instant::now() - Duration::from_secs(60);
-        let future = Instant::now() + Duration::from_secs(60);
-        scheduler.checks.last_request = past;
-        assert!(scheduler.checks.sleep_if_due(Instant::now()));
-        scheduler.checks.next = future;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let now = Instant::now();
+        assert!(scheduler.checks.sleep_if_due(now));
+        assert!(scheduler.checks.advance_if_due(now));
 
         let make_job = |queued: bool| {
             let (reply, _rx) = oneshot::channel();
@@ -1107,25 +1107,23 @@ mod accounting_tests {
         scheduler.on_job(Some(make_job(false)));
         assert!(!scheduler.sample_cancel.is_cancelled());
         assert!(scheduler.checks.dormant());
-        assert_eq!(
-            (scheduler.checks.last_request, scheduler.checks.next),
-            (past, future)
-        );
+        assert!(!scheduler.checks.advance_if_due(now));
         assert!(scheduler.pending.is_empty());
 
         scheduler.on_job(Some(make_job(true)));
         assert!(scheduler.sample_cancel.is_cancelled());
-        let woke = scheduler.checks.last_request;
-        assert_eq!(scheduler.checks.next, woke);
-        assert!(woke < future && scheduler.pending.len() == 1);
+        assert_eq!(scheduler.pending.len(), 1);
+        assert!(scheduler.checks.advance_if_due(now));
 
         // A check started before the wake cannot release the live job.
-        scheduler.checks.started = past;
         scheduler.on_prepared(Ok(Ok(None))).await;
         assert!(scheduler.checks.dormant());
-        scheduler.checks.started = woke;
+        assert!(scheduler.checks.awaits_check(&scheduler.pending[0], now));
+        assert!(scheduler.checks.advance_if_due(now));
+        scheduler.checks.start();
         scheduler.on_prepared(Ok(Ok(None))).await;
         assert!(!scheduler.checks.dormant());
+        assert!(!scheduler.checks.awaits_check(&scheduler.pending[0], now));
 
         scheduler.sample_cancel = CancellationToken::new();
         scheduler.on_job(None);
