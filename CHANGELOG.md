@@ -1327,6 +1327,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   of 200, and a request whose token passes the header checks gets
   `503 authorization_unavailable` instead of 401. When keys are fetched and
   how long they are trusted do not change.
+- A section with readers of its own keeps only those its document's readers
+  name in the first publication of a connector namespace too, as in every
+  later one.
+  The first publication stored the section's readers as stated.
 - Over HTTP, a `fetch` cursor worked for every subject of one principal, so the
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the

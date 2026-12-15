@@ -159,7 +159,8 @@ Upsert(
   derives record IDs from it, so a hidden section cannot renumber a
   readable one. Several sections with the same location are refused.
 - `Section.readers` narrows a restricted part (a comment with its own
-  audience). A part must never be wider than its document.
+  audience). A part is never wider than its document: fyrr keeps only the
+  section readers that the document's `readers` also name.
 - `Section.vector` is the section's own embedding. It is stored in place of
   one computed from the text, so the section's text must be one chunk (at
   most 16 KiB) and the vector must have the namespace's dimension, finite
