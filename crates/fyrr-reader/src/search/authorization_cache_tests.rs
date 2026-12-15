@@ -308,7 +308,6 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
                         return RouteResult {
                             outcome: Err(PartitionMapUnavailable),
                             fallback_probes: 16,
-                            cache_unavailable: false,
                         };
                     }
                     let routed = Arc::new(Admission {
@@ -319,7 +318,6 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
                     RouteResult {
                         outcome: guard.keep(routed).map(Some),
                         fallback_probes: 32,
-                        cache_unavailable: false,
                     }
                 }
                 .boxed()
