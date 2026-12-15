@@ -10,10 +10,12 @@ append = """
 name = "a"
 key = { env = "FYRR_TEST_KEY_A" }
 readers = ["grp:allow", "grp:group"]
+roles = ["read", "list"]
 [[identity.api_keys]]
 name = "b"
 key = { env = "FYRR_TEST_KEY_B" }
 readers = ["grp:allow", "grp:group"]
+roles = ["read", "list"]
 [reader.http]
 listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
@@ -556,6 +558,149 @@ name = "stop the reader"
 stop = "reader"
 snapshot = false
 
+# An API key has one per-minute allowance on MCP and the listing. Each restart
+# empties the windows.
+[[step]]
+name = "restart, listing first"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "A list 1"
+http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "A list 2"
+http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "A tools/list after listings"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/list" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "A tools/call after listings"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "B tools/call, untouched key"
+http = { want = 200, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "B list after one call"
+http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "A cancel when spent"
+http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "stop, listing first"
+stop = "reader"
+snapshot = false
+
+[[step]]
+name = "restart, MCP first"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "A tools/list first"
+http = { want = 200, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/list" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "A cancel 1 between calls"
+http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "A cancel 2 between calls"
+http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "A tools/call second"
+http = { want = 200, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "A list after MCP"
+http = { method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "B list, untouched key"
+http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "A cancel after MCP"
+http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "stop, MCP first"
+stop = "reader"
+snapshot = false
+
 [[expect]]
 match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 26 -> 25|commit \| requests by kind GET dataset\.lance: 102 -> 101)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^A tools/list after listings \| status: 200 -> 429$'
+why = "the listings spent the key's allowance, which MCP now shares"
+required = true
+
+[[expect]]
+match = '^A tools/call after listings \| status: 200 -> 429$'
+why = "the listings spent the key's allowance, which MCP now shares"
+required = true
+
+[[expect]]
+match = '^A list after MCP \| status: 200 -> 429$'
+why = "MCP requests spent the key's allowance, which the listing shares"
+required = true
+
+[[expect]]
+match = '^(A tools/(list|call) after listings|A list after MCP) \| answer\.(error: - -> "rate_limited"|(id|jsonrpc|result\.[^:]+|namespaces): .+ -> -)$'
+why = "the rate_limited error replaces the successful response fields"
+
+[[expect]]
+match = '^A tools/call after listings \| (request GET ok|requests by kind GET) head\.json: 4 -> 1$'
+why = "the refused search stops after admission, before the tool reads the publication"
+
+[[expect]]
+match = '^A list after MCP \| (request GET ok api-keys\.json: 2 -> 1|requests by kind GET api-keys\.json: 2 -> 1|request LIST_DELIMITER ok namespaces: 1 -> 0|requests by kind LIST_DELIMITER namespaces: 1 -> 0)$'
+why = "the refused listing skips the namespace listing and the final key check"
+
+[[expect]]
+match = '^stop, listing first \| messages\[\d\]: ("authorization_cache subjects=2 [^"]*" -> ("reader_refresh status=ready content_sequence=4"|-)|"reader_refresh status=ready content_sequence=4" -> -)$'
+why = "the refused MCP search caches no row mask for its key"
