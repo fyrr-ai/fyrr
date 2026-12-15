@@ -157,8 +157,17 @@ fn an_entry_without_maps_does_not_replace_one_with_them() {
     );
     assert_eq!(cache.subjects(), vec!["three", "one", "two"]);
     assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
-    // Subject invalidation removes only that subject and updates the running total.
-    assert_eq!(cache.remove_subject("one").len(), 1);
+    // A delayed refresh cannot evict a newer mask or one built after recreation.
+    assert!(
+        cache
+            .retire_subject_through("one", "incarnation", 0)
+            .is_empty()
+    );
+    assert!(cache.retire_subject_through("one", "other", 1).is_empty());
+    assert_eq!(
+        cache.retire_subject_through("one", "incarnation", 1).len(),
+        1
+    );
     assert_eq!(cache.subjects(), vec!["three", "two"]);
     assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
     // `retain_content` keeps only matching versions and releases storage when emptied.
@@ -1770,9 +1779,7 @@ async fn authorization_cache_budget_on_storage() {
                 && key.content == manifest.lance_version)
     );
 
-    // An identity publication alone. The requests after it find the identity
-    // that the first one read and the generation learned: twenty requests of
-    // one subject build its mask once, not once each.
+    // An identity change alone needs one new mask, even if requests overlap.
     publish_identity_only(&config, &mut head).await;
     service.refresh().await.unwrap();
     for subject in &mut subjects {
@@ -1785,9 +1792,25 @@ async fn authorization_cache_budget_on_storage() {
             .sum::<u64>()
     };
     let built = builds();
-    // A request's generation learns once the scheduler has its reader back.
+    // Hold the first reply so both requests start from the old template.
+    hooks.completion.enabled.store(true, Ordering::SeqCst);
+    let call = ToolCall::Search(Box::new(args.clone()));
+    let mut first = cache_test_enqueue(&service, call, subjects[0].clone()).await;
+    held_boundary(&hooks.completion, &mut first).await;
+    hooks.completion.enabled.store(false, Ordering::SeqCst);
+    assert_eq!(
+        request(&service, &subjects[0], &args).await["hits"],
+        exact[0]
+    );
+    hooks.completion.release.add_permits(1);
+    assert_eq!(
+        first.await.unwrap().structured_content.unwrap()["hits"],
+        exact[0]
+    );
+    assert_eq!(builds() - built, 1, "one mask for two overlapping requests");
+
     let _ = futures::FutureExt::now_or_never(hooks.request_finished.notified());
-    for _ in 0..20 {
+    for _ in 0..18 {
         assert_eq!(
             request(&service, &subjects[0], &args).await["hits"],
             exact[0]

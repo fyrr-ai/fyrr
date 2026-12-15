@@ -1390,10 +1390,13 @@ impl PreparedReader {
         if identity_changed {
             self.scope.invalidate_principal();
             if let Some(subject) = self.scope.http_key() {
-                // A principal belongs to the artifact that resolved it. A fresh
-                // request resolves its binding again in bind_subject; an older
-                // admission must never rebuild under the newer generation.
-                let removed = self.lock_admissions()?.remove_subject(subject);
+                // Another request may already have built the new mask before
+                // the scheduler learned of the change. Retire only old masks.
+                let removed = self.lock_admissions()?.retire_subject_through(
+                    subject,
+                    &self.head.incarnation,
+                    self.head.identity.generation,
+                );
                 drop(removed);
             }
             self.identity = self
@@ -1908,8 +1911,17 @@ impl AuthorizationCache {
         removed
     }
 
-    pub(super) fn remove_subject(&mut self, subject: &str) -> Vec<Arc<CachedAdmission>> {
-        self.retain_residents(|key| key.subject != subject)
+    pub(super) fn retire_subject_through(
+        &mut self,
+        subject: &str,
+        incarnation: &str,
+        generation: u64,
+    ) -> Vec<Arc<CachedAdmission>> {
+        self.retain_residents(|key| {
+            key.subject != subject
+                || key.incarnation != incarnation
+                || key.identity_generation > generation
+        })
     }
 
     /// The cell of the content rows of `version` of `incarnation`: the one kept
