@@ -549,6 +549,23 @@ async fn a_newer_head_that_aged_out_is_not_served_to_a_check() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_check_sharing_a_read_of_an_unchanged_head_is_served() {
+    // A version check and a check's read overlap, and the head does not
+    // change: the version check's copy is held, and the check is handed it.
+    let heads = Heads::new().await;
+    let cache = HeadCache::with_interval(secs(60));
+    let t0 = tokio::time::Instant::now();
+    let slow = heads.slow(2);
+    let (held, checked) = tokio::join!(
+        cache.read_fresh(slow.as_ref(), &heads.root),
+        at(t0 + secs(1), cache.read(&slow, &heads.root)),
+    );
+    assert_eq!(*held.unwrap(), heads.head);
+    assert_eq!(*checked.unwrap(), heads.head);
+    assert_eq!(heads.reads(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_head_no_read_holds_is_not_served_to_a_check() {
     // Two reads see the two incarnations of a namespace created again; the
     // one that saw the old one repeats, and its repeat fails. A check whose

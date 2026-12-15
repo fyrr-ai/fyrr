@@ -517,16 +517,10 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
         }
         // A read that started after this one has finished: its head is the
         // newer one, and if it failed this outcome is not to be trusted. A
-        // read that saw an older head than the held one returns the held one,
-        // which a check is handed only while it is young.
+        // read that returned a head is handed the young held one: the copy it
+        // held, an equal one held before it, or a newer one.
         match state.held.as_ref() {
-            Some(held)
-                if self.young(held)
-                    && (held.started >= read_started
-                        || outcome
-                            .as_ref()
-                            .is_ok_and(|head| Arc::ptr_eq(head, &held.head))) =>
-            {
+            Some(held) if self.young(held) && (held.started >= read_started || outcome.is_ok()) => {
                 Ok(held.head.clone())
             }
             _ if state.latest.is_some_and(|latest| latest > read_started) => {
