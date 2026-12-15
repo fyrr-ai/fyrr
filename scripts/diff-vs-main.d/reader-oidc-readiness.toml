@@ -1,0 +1,70 @@
+# An advertised signing key must be usable before the reader is ready.
+storage = ["local"]
+
+[[expect]]
+match = '^readiness without a usable signing key \| status: 200 -> 503$'
+why = "Readiness needs a decodable signing key."
+required = true
+
+[[expect]]
+match = '^readiness without a usable signing key \| answer\.error: - -> "authorization_unavailable"$'
+why = "The probe names the unavailable signing keys."
+required = true
+
+[[expect]]
+match = '^readiness without a usable signing key \| answer\.publication_id: "pub-\{hex\}" -> -$'
+why = "A failed OIDC probe returns only the error code."
+required = true
+
+[[expect]]
+match = '^readiness without a usable signing key \| answer\.ready: true -> -$'
+why = "A failed OIDC probe returns only the error code."
+required = true
+
+[[expect]]
+match = '^readiness without a usable signing key \| answer\.state: "[a-z-]+" -> -$'
+why = "A failed OIDC probe returns only the error code."
+required = true
+
+[[expect]]
+match = '^readiness without a usable signing key \| answer\.warm_ready: (true|false) -> -$'
+why = "A failed OIDC probe returns only the error code."
+required = true
+
+[[expect]]
+match = '^stop the reader \| messages(: (-|\[\]) -> (-|\[\])|\[0\]: ("reader_refresh status=ready content_sequence=1" -> -|- -> "reader_refresh status=ready content_sequence=1"))$'
+why = "Whether the reader logs its first refresh before it stops depends on timing."
+
+[fixture]
+documents = 2
+config = { worker = "# fyrr-test-head-check = held\n" }
+append = """
+[identity.oidc]
+issuer = "https://issuer.invalid"
+audience = "fyrr"
+jwks_url = "{unusable_jwks}"
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "start the reader"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = "/.well-known/oauth-protected-resource"
+snapshot = false
+
+[[step]]
+name = "readiness without a usable signing key"
+http = { method = "GET", path = "/readyz" }
+requests = "local"
+# The reader warms the dataset in the background while the probe runs.
+ignore_requests = ['^GET ok dataset\.lance/']
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

@@ -272,11 +272,29 @@ subject bindings return `503 authorization_unavailable`.
 
 ### Keys
 
-The JWKS document may hold at most 16 keys with distinct `kid`s in at most
-256 KiB; usable keys are RSA with 2048–4096-bit moduli and exponent 65537.
-It is fetched without redirects within 3 seconds, at most every 5 seconds
-(also on an unknown `kid`), and trusted for 5 minutes; after that, without a successful fetch,
-requests get `503 authorization_unavailable`.
+The JWKS document may hold at most 16 keys in at most 256 KiB. The reader
+fetches it without redirects within 3 seconds, at most every 5 seconds (also on
+an unknown `kid`), and trusts it for 5 minutes. A fetch fails, and the previous
+set stays trusted until 5 minutes after its own fetch, when the document breaks
+these limits, when a key has no `kid`, an empty one, one over 128 bytes or one
+that another key has, or when no key is an RSA key with exponent 65537
+(`AQAB`), an `n` of 342 to 683 base64url characters (2048 to 4096 bits) and
+`alg`, `use` and `key_ops`, where present, of `RS256`, `sig` and a list holding
+`verify`.
+
+A set that passes is trusted as a whole. Within it, a key can verify tokens
+only when it meets those conditions on type, exponent, `n` and metadata
+itself, its `kid` is printable ASCII without spaces, and its `n` decodes as
+unpadded base64url to an odd modulus of 2048 to 4096 bits without leading zero
+bytes; any other key is unusable, and a token naming it gets `401`. The reader
+decodes each key once, when it fetches the set. Without trusted keys, or while
+the trusted set holds no key that can verify tokens, `/readyz` and every
+request whose token passes the header checks get `503
+authorization_unavailable`; a token with a malformed header gets `401` before
+the keys are consulted. While a fresh set holds no usable key, `/readyz`
+fetches nothing until the set is 5 minutes old, so behind a load balancer that
+follows the probe a corrected set is picked up within 5 minutes; a request
+with an unknown `kid` still fetches at once, at most every 5 seconds.
 
 ### HTTP boundary
 
