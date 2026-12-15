@@ -235,7 +235,7 @@ pub(crate) struct RequestState {
     pub(crate) admission_build_us: u64,
     pub(crate) filter: Option<FilterSelection>,
     pub(crate) response_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-    pub(crate) execution_slot: Option<Arc<crate::serve::ExecutionSlot>>,
+    pub(crate) execution_slot: Option<Arc<crate::sync::ExecutionSlot>>,
     /// A request copy's place among the copies the scheduler keeps alive.
     pub(crate) copy_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     /// The grant of the request currently running on this reader copy, set

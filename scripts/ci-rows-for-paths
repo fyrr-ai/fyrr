@@ -54,6 +54,7 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/listener.rs", IDENTITY),
     ("crates/fyrr-reader/src/serve.rs", IDENTITY),
     ("crates/fyrr-reader/src/serve/*", IDENTITY),
+    ("crates/fyrr-reader/src/sync.rs", IDENTITY),
     # The documents a count, an aggregate and `list_filters` scan: one row each
     # in a namespace written through the API (`write_api_aggregate` in
     # `local: identity`), and the requests of their scan (`storage_budget`).

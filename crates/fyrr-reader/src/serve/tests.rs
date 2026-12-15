@@ -433,6 +433,12 @@ async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
         .unwrap();
     assert!(ended.is_none());
     assert!(early.held());
+    // If both are ready on the same poll, the provider still wins.
+    let mut done = std::future::ready(());
+    let (ended, ()) = ExecutionSlot::wait_beside(Some(&early), &mut done, async {})
+        .await
+        .unwrap();
+    assert!(ended.is_none() && early.held());
     drop(early);
 
     // The lane ends while the provider is still waited for.

@@ -314,7 +314,7 @@ impl PreparedReader {
             ));
             let embed = self.embed_batch(args, queries, embedding_deadline, &mut vectors);
             let (ended, embedded) =
-                crate::serve::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
+                crate::sync::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
             let dense = async {
                 embedded?;
                 self.dense_batch(args, &mut vectors, dense_source, &mut telemetry)

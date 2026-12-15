@@ -1,6 +1,7 @@
 //! MCP SDK transports over one bounded, transport-independent request scheduler.
 use crate::error::*;
 use crate::search::PreparedReader;
+use crate::sync::ExecutionSlot;
 use crate::telemetry::{emit, micros};
 use futures::{StreamExt, stream::FuturesUnordered};
 use fyrr_core::http_api::QueryRequest;
@@ -17,96 +18,6 @@ use tokio_util::sync::CancellationToken;
 
 type VersionPreparation = tokio::task::JoinHandle<Result<Option<PreparedReader>>>;
 
-/// One request's native turn. The reader and its content pin remain owned by
-/// the executing future while only this permit is released for provider wait.
-#[derive(Debug)]
-pub(crate) struct ExecutionSlot {
-    pool: Arc<tokio::sync::Semaphore>,
-    /// Wakes the scheduler, which dispatches pending requests with a permit
-    /// given up here.
-    released: Arc<tokio::sync::Notify>,
-    held: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
-}
-impl ExecutionSlot {
-    fn new(
-        pool: Arc<tokio::sync::Semaphore>,
-        released: Arc<tokio::sync::Notify>,
-        held: tokio::sync::OwnedSemaphorePermit,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            pool,
-            released,
-            held: std::sync::Mutex::new(Some(held)),
-        })
-    }
-    /// Gives the slot up for a provider wait during which the request runs
-    /// nothing native; `reacquire` takes one back before it does. Returns the
-    /// permit before waking the scheduler, so that its dispatch finds it free
-    /// unless a request taking one back is queued for it first.
-    pub(crate) fn release(&self) {
-        if let Some(permit) = crate::sync::lock(&self.held).take() {
-            drop(permit);
-            self.released.notify_one();
-        }
-    }
-    pub(crate) fn held(&self) -> bool {
-        crate::sync::lock(&self.held).is_some()
-    }
-    /// Takes the slot back if it was given up. The check and the store are
-    /// two locks apart: only the request that owns the slot calls this, and
-    /// never twice at once.
-    pub(crate) async fn reacquire(&self) -> Result<()> {
-        if !self.held() {
-            let permit = self.pool.clone().acquire_owned().await.map_err(|_| Busy)?;
-            *crate::sync::lock(&self.held) = Some(permit);
-        }
-        Ok(())
-    }
-    /// Awaits `wait`, which runs nothing native, beside the request's native
-    /// `lane`. A lane that ends first gives the slot up for the rest of the
-    /// wait, and the slot is taken back after it; a wait that ends first keeps
-    /// the slot while the lane goes on. Returns the lane's output if it ended.
-    pub(crate) async fn wait_beside<L: Future + Unpin, W: Future>(
-        slot: Option<&Self>,
-        lane: &mut L,
-        wait: W,
-    ) -> Result<(Option<L::Output>, W::Output)> {
-        let mut wait = std::pin::pin!(wait);
-        let mut ended = None;
-        let waited = loop {
-            tokio::select! {
-                biased;
-                waited = &mut wait => break waited,
-                out = &mut *lane, if ended.is_none() => {
-                    ended = Some(out);
-                    if let Some(slot) = slot {
-                        slot.release();
-                    }
-                }
-            }
-        };
-        if ended.is_some()
-            && let Some(slot) = slot
-        {
-            slot.reacquire().await?;
-        }
-        Ok((ended, waited))
-    }
-}
-/// A slot dropped with its permit, as by a request that ends while it holds
-/// the slot, wakes the scheduler as a release does.
-impl Drop for ExecutionSlot {
-    fn drop(&mut self) {
-        let held = self
-            .held
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(permit) = held.take() {
-            drop(permit);
-            self.released.notify_one();
-        }
-    }
-}
 /// Shared local resources, without ownership of a serving generation's claim.
 #[derive(Clone)]
 struct PreparationContext {
@@ -412,8 +323,7 @@ mod scheduler;
 mod stdio;
 use mcp::tool_error;
 use preparation::*;
-pub(crate) use recall::SampleSkip;
-use recall::{SampleResult, SampleWork, recall_telemetry};
+use recall::{SampleResult, SampleSkip, SampleWork, recall_telemetry};
 use request::{ExecutionResult, execute};
 pub(crate) use request::{ToolCall, search_answer};
 pub(crate) use scheduler::{start, start_guarded};
