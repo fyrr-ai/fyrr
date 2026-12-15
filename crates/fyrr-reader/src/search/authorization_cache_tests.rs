@@ -2,7 +2,7 @@ use super::*;
 use crate::serve::{ToolCall, cache_test_enqueue};
 use std::sync::atomic::Ordering;
 
-fn key(subject: &str) -> AuthorizationCacheKey {
+pub(super) fn key(subject: &str) -> AuthorizationCacheKey {
     AuthorizationCacheKey {
         namespace: "budget".into(),
         incarnation: "incarnation".into(),
