@@ -281,7 +281,7 @@ impl LocalStore {
             }
         }
         #[cfg(feature = "writer-support")]
-        crate::mirror::MirrorStore::private_directory(root)?;
+        private_directory(root)?;
         #[cfg(not(feature = "writer-support"))]
         verify_existing_private_directory(root)?;
         let kind = (rustix::fs::statfs(root)?.f_type as u64) & 0xffff_ffff;
@@ -1663,7 +1663,23 @@ fn unsupported(operation: &str) -> Error {
     }
 }
 
-#[cfg(not(feature = "writer-support"))]
+/// Mirror directories and writable storage roots may be created. A read-only
+/// storage root must already exist and goes straight to the same check.
+pub(crate) fn private_directory(directory: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    loop {
+        match verify_existing_private_directory(directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(directory)?;
+            }
+            result => return result,
+        }
+    }
+}
+
 fn verify_existing_private_directory(directory: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     match std::fs::symlink_metadata(directory) {

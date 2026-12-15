@@ -60,7 +60,7 @@ impl PreparedReader {
             None => {
                 let directory = Self::mirror_dataset_directory(&config)?;
                 if let Some(root) = directory.parent() {
-                    MirrorStore::private_directory(root).map_err(|_| StorageUnavailable)?;
+                    crate::storage::private_directory(root).map_err(|_| StorageUnavailable)?;
                 }
                 directory
             }
