@@ -619,6 +619,15 @@ pub struct Lease {
     pub expires_at: DateTime<Utc>,
 }
 
+impl Lease {
+    pub(crate) fn check_epoch(&self) -> Result<(), String> {
+        if self.epoch == 0 {
+            return Err("lease.epoch must be positive".into());
+        }
+        Ok(())
+    }
+}
+
 impl Contract for ContentManifest {
     const NAME: &'static str = "content-manifest";
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
@@ -662,9 +671,7 @@ impl Contract for ContentManifest {
         check_unique("envelope_ids", &self.envelope_ids)?;
         for (source, kinds) in &self.chains {
             for (kind, end) in kinds {
-                if chain_position(&end.id).is_none_or(|at| {
-                    (at.source_id, at.kind, at.sequence) != (source.as_str(), *kind, end.sequence)
-                }) {
+                if !end.matches(source, *kind) {
                     return Err("chains: an ID is of another position".into());
                 }
             }
@@ -728,9 +735,7 @@ impl Contract for ServingHead {
         }
         if let Some(lease) = &self.lease {
             check_id("lease.holder", &lease.holder)?;
-            if lease.epoch == 0 {
-                return Err("lease.epoch must be positive".into());
-            }
+            lease.check_epoch()?;
         }
         check_unique("rejected_envelope_ids", &self.rejected_envelope_ids)?;
         if self

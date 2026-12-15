@@ -222,6 +222,12 @@ pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
         check_compatible(T::NAME, T::VERSION, document.schema_version())?;
         return validated(document);
     }
+    parse_members_first(bytes)
+}
+
+/// Read the version and document checks before typed decoding. This is also
+/// the reference for the one-pass decoder in the differential tests.
+fn parse_members_first<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
     let members: Members<'_> = match serde_json::from_slice(bytes) {
         Ok(members) => members,
         // JSON of another kind is no object; anything that is no JSON is
@@ -430,48 +436,15 @@ mod tests {
         assert_eq!(tried.len(), contracts);
     }
 
-    /// `parse_contract` as it read every document before it had a path of one
-    /// read: the members first, for the version and `CHECK_DOCUMENT`, then the
-    /// typed read. The outcome every document must keep.
-    fn reference_parse<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
-        let members: Members<'_> = match serde_json::from_slice(bytes) {
-            Ok(members) => members,
-            Err(error) if error.classify() == serde_json::error::Category::Data => {
-                return Err(
-                    match serde_json::from_slice::<serde::de::IgnoredAny>(bytes) {
-                        Ok(_) => ContractError::NotAnObject { contract: T::NAME },
-                        Err(error) => malformed::<T>(&error),
-                    },
-                );
-            }
-            Err(error) => return Err(malformed::<T>(&error)),
-        };
-        let version = match members.get("schema_version") {
-            None => return Err(ContractError::MissingVersion { contract: T::NAME }),
-            Some(raw) => serde_json::from_str::<String>(raw.get())
-                .ok()
-                .and_then(|text| text.parse::<SchemaVersion>().ok())
-                .ok_or(ContractError::MalformedVersion { contract: T::NAME })?,
-        };
-        check_compatible(T::NAME, T::VERSION, version)?;
-        if let Some(check) = T::CHECK_DOCUMENT {
-            check(&members).map_err(|message| ContractError::Invalid {
-                contract: T::NAME,
-                message,
-            })?;
-        }
-        let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
-        validated(document)
-    }
-
     /// Variants of every golden document of `T`, each read by `parse_contract`
-    /// with the outcome and the error of `reference_parse`; the named ones
+    /// with the outcome and the error of `parse_members_first`; the named ones
     /// with a refusal of their own also with that refusal. Returns the
     /// documents tried.
     fn same_outcome<T: Contract>(rng: &mut crate::testgen::Rng) -> usize {
         use serde_json::{Value, json};
         let outcome = |bytes: &[u8]| parse_contract::<T>(bytes).map(|read| write_contract(&read));
-        let before = |bytes: &[u8]| reference_parse::<T>(bytes).map(|read| write_contract(&read));
+        let before =
+            |bytes: &[u8]| parse_members_first::<T>(bytes).map(|read| write_contract(&read));
         let root = std::path::PathBuf::from(
             std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| unreachable!("set by Cargo")),
         );

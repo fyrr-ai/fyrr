@@ -403,7 +403,15 @@ impl Model for CursorModel {
                 let next_seq = state.sequence.saturating_add(1);
                 state.sequence = next_seq;
                 state.last = Some(LastEnvelope {
-                    id: format!("env-{next_seq:06}"),
+                    id: fyrr_core::envelope::leased_envelope_id(
+                        &state.namespace,
+                        &state.source_id,
+                        state.kind,
+                        next_seq,
+                        state.rejection_generation,
+                        state.cursor.as_deref(),
+                        state.lease.as_ref().unwrap().epoch,
+                    ),
                     sequence: next_seq,
                 });
                 state.updated_at = fyrr_core::clock::now();

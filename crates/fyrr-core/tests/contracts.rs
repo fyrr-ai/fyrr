@@ -1137,7 +1137,38 @@ fn stored_references_are_bounded() {
     );
     let long = "x".repeat(513);
     let id = leased_envelope_id("ns", "docs", SyncKind::Content, 1, 0, None, 0);
+    let cursor = "connector-cursor/cursor";
+    let link = |source, kind, seq| leased_envelope_id("acme", source, kind, seq, 0, None, 2);
+    let last = link("gdrive-main", SyncKind::Content, 40);
+    let mut state = common::read_json(&format!("{FIXTURES}/{cursor}.json"));
+    // Recovery may leave the watermark behind the sequence and no holder.
+    state["last"] = json!({"sequence": 40, "id": last});
+    state["lease"] = json!({"holder": "", "epoch": 2, "expires_at": "1970-01-01T00:00:00Z"});
+    let mut envelope = common::read_json(&format!("{FIXTURES}/{content}.json"));
+    envelope["previous"] = json!(link("jira-eng", SyncKind::Content, 40));
+    parse::<PreparedEnvelope>(&envelope).unwrap();
     let cases = [
+        (cursor, "/last/id", json!("a/../b")),
+        (cursor, "/last/id", json!(long)),
+        (cursor, "/last/id", json!(id)),
+        (cursor, "/last/sequence", json!(39)),
+        (cursor, "/sequence", json!(39)),
+        (cursor, "/lease/epoch", json!(0)),
+        (cursor, "/lease/holder", json!(long)),
+        (cursor, "/lease/expires_at", json!("2030-01-01T00:00:00Z")),
+        (content, "/previous", json!("a/../b")),
+        (content, "/previous", json!(long)),
+        (content, "/previous", json!(last)),
+        (
+            content,
+            "/previous",
+            json!(link("jira-eng", SyncKind::Permissions, 40)),
+        ),
+        (
+            content,
+            "/previous",
+            json!(link("jira-eng", SyncKind::Content, 42)),
+        ),
         (head, "/content/publication_id", json!("")),
         (head, "/content/manifest", json!("/publications/p.json")),
         (head, "/content/manifest", json!("publications/../p.json")),
@@ -1208,12 +1239,17 @@ fn stored_references_are_bounded() {
         ),
     ];
     let refused = |file: &str, value: &Value| match file {
+        f if f == cursor => parse::<fyrr_core::connector::CursorState>(value).is_err(),
         f if f == head => parse::<ServingHead>(value).is_err(),
         f if f == manifest => parse::<ContentManifest>(value).is_err(),
         _ => parse::<PreparedEnvelope>(value).is_err(),
     };
     for (file, pointer, bad) in cases {
-        let mut value = common::read_json(&format!("{FIXTURES}/{file}.json"));
+        let mut value = if file == cursor {
+            state.clone()
+        } else {
+            common::read_json(&format!("{FIXTURES}/{file}.json"))
+        };
         assert!(!refused(file, &value), "{file}");
         match value.pointer_mut(pointer) {
             Some(field) => *field = bad,
