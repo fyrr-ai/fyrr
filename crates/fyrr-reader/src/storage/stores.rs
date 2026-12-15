@@ -560,7 +560,7 @@ pub fn namespace_location(config: &Config) -> Result<String, StorageError> {
     namespace_location_arc(config).map(|location| location.to_string())
 }
 
-pub(super) fn namespace_location_arc(config: &Config) -> Result<Arc<str>, StorageError> {
+pub fn namespace_location_arc(config: &Config) -> Result<Arc<str>, StorageError> {
     type Located = BTreeMap<String, (fyrr_core::config::StorageConfig, Arc<str>)>;
     static LOCATED: std::sync::Mutex<Located> = std::sync::Mutex::new(BTreeMap::new());
     let name = &config.namespace.name;

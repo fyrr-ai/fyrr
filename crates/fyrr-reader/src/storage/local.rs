@@ -1484,7 +1484,7 @@ fn lock_exclusive(file: &File) -> std::io::Result<()> {
 
 /// A tag no other write has: 128 bits from the operating system's generator.
 /// A failure to obtain them fails the write.
-pub(crate) fn new_tag() -> std::io::Result<u128> {
+pub fn new_tag() -> std::io::Result<u128> {
     let mut bytes = [0u8; 16];
     let mut filled = 0;
     while filled < bytes.len() {
@@ -1524,7 +1524,7 @@ fn version_tag(version: u128) -> String {
 
 /// The e-tag `LocalFileSystem` reports for the same file, so reads and
 /// conditional writes compare equal values.
-pub(crate) fn e_tag(meta: &Metadata) -> String {
+pub fn e_tag(meta: &Metadata) -> String {
     format!(
         "\"{:x}-{:x}-{:x}\"",
         meta.ino(),
@@ -1665,7 +1665,7 @@ fn unsupported(operation: &str) -> Error {
 
 /// Mirror directories and writable storage roots may be created. A read-only
 /// storage root must already exist and goes straight to the same check.
-pub(crate) fn private_directory(directory: &std::path::Path) -> std::io::Result<()> {
+pub fn private_directory(directory: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     loop {
         match verify_existing_private_directory(directory) {

@@ -143,7 +143,7 @@ impl Operation {
 }
 
 /// Named request boundaries that background preparation never emits.
-pub(crate) async fn request_boundary(method: &str, name: &str) -> Result<()> {
+pub async fn request_boundary(method: &str, name: &str) -> Result<()> {
     let Some(client) = Client::current() else {
         return Ok(());
     };

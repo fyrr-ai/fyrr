@@ -10,6 +10,7 @@ use fyrr_core::config::{self, LoadedConfig};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::exit;
 use fyrr_core::units::ConfigDuration;
+use fyrr_reader::storage::{StorageError, artifact, head_in, namespace_store};
 
 use crate::python;
 use crate::sync::{self, SyncOptions};
@@ -512,9 +513,7 @@ fn run_with_loaded(
     // Every request of this process runs on that one runtime.
     fyrr_reader::storage::hold_stores(runtime.handle().id());
     if existing {
-        let namespace = runtime.block_on(fyrr_reader::storage::with_namespace_settings(Arc::new(
-            loaded.config,
-        )));
+        let namespace = runtime.block_on(with_namespace_settings(Arc::new(loaded.config)));
         loaded.config = match namespace
             .map_err(WriterError::from)
             .and_then(|resolved| resolved.ok_or(WriterError::ConfigurationInvalid))
@@ -531,6 +530,30 @@ fn run_with_loaded(
     // queued get a bounded wait, and what remains is left to a scan.
     runtime.block_on(crate::sidecars::drain(crate::sidecars::DRAIN));
     code
+}
+
+/// Resolve the stored policy or use the file defaults before creation.
+/// A published reranker without a configured endpoint cannot be served.
+async fn with_namespace_settings(
+    config: Arc<config::Config>,
+) -> Result<Option<config::Namespace>, StorageError> {
+    let (store, root) = namespace_store(&config)?;
+    let Some(head) = head_in(store.as_ref(), &root).await? else {
+        return Ok(Some(config::Namespace::configured(config)));
+    };
+    let policy: Arc<fyrr_core::publication::PolicyArtifact> = artifact(
+        &config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?;
+    Ok(config::Namespace::new(
+        config.clone(),
+        &config.namespace.name,
+        Arc::new(Arc::unwrap_or_clone(policy).settings),
+    ))
 }
 
 #[allow(clippy::print_stdout, clippy::print_stderr)]

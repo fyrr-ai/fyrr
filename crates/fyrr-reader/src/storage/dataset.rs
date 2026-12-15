@@ -125,10 +125,7 @@ pub async fn open_version(
 /// derives its own handle from it with `Dataset::with_object_store_wrappers`,
 /// which reuses this store with its client, throttle and lister, so its reads
 /// are counted in its own mirror without a store of its own.
-pub(crate) async fn unmirrored(
-    dataset: &Dataset,
-    options: StorageOptions,
-) -> lance::Result<Dataset> {
+pub async fn unmirrored(dataset: &Dataset, options: StorageOptions) -> lance::Result<Dataset> {
     let params = lance_io::object_store::ObjectStoreParams {
         storage_options_accessor: Some(Arc::new(
             lance_io::object_store::StorageOptionsAccessor::with_static_options(

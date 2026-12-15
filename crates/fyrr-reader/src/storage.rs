@@ -139,9 +139,9 @@ pub fn code_hint(code: &str) -> Option<&'static str> {
 }
 
 mod local;
-pub(crate) use local::e_tag as local_file_e_tag;
-pub(crate) use local::new_tag as random_tag;
-pub(crate) use local::private_directory;
+pub use local::e_tag as local_file_e_tag;
+pub use local::new_tag as random_tag;
+pub use local::private_directory;
 
 #[cfg(test)]
 mod tests;
