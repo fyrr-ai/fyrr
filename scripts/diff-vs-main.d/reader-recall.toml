@@ -2,6 +2,22 @@
 # reference over the same allowed rows. The reader no longer samples: the
 # hundredth search reads what the others read, and the explicit recall
 # answers as before.
+[[expect]]
+match = '^the hundredth search \| (request|requests by kind) GET (ok )?head\.json: 6 -> 4$'
+why = "main's sample checked the grant before and after its exact scan, one head read each"
+
+[[expect]]
+match = '^the hundredth search \| metrics\.fyrr_reader_object_store_(requests_total: 8\.0 -> 6\.0|bytes_total: 6416\.0 -> 4414\.0)$'
+why = "the two head reads of main's sample"
+
+[[expect]]
+match = '^the hundredth search \| metrics\.fyrr_reader_mirror_hits_total: 4\.0 -> 3\.0$'
+why = "main's sample scanned the vectors from the mirror"
+
+[[expect]]
+match = '^the hundredth search \| metrics\.fyrr_reader_recall_samples_total\{outcome="completed"\}: 1\.0 -> -$'
+why = "the metric is gone"
+
 [fixture]
 reader_live = false
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
