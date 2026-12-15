@@ -381,6 +381,19 @@ impl Authenticator {
         })
     }
     pub(crate) async fn authenticate(&self, token: &str) -> Result<AuthenticatedSubject> {
+        self.verify(token, true).await
+    }
+    /// [`Self::authenticate`] without fetching stale keys:
+    /// `AuthorizationUnavailable` while they are stale. A key id the fresh keys
+    /// lack refreshes them as `authenticate` does.
+    pub(crate) async fn authenticate_unless_stale(
+        &self,
+        token: &str,
+    ) -> Result<AuthenticatedSubject> {
+        self.verify(token, false).await
+    }
+    /// The subject of `token`; `stale` lets it fetch stale keys first.
+    async fn verify(&self, token: &str, stale: bool) -> Result<AuthenticatedSubject> {
         if token.is_empty() || token.len() > MAX_BEARER_BYTES {
             return Err(Unauthorized);
         }
@@ -399,6 +412,9 @@ impl Authenticator {
         let known = trust.keys.contains_key(kid);
         drop(trust);
         if !fresh || !known {
+            if !fresh && !stale {
+                return Err(AuthorizationUnavailable);
+            }
             self.refresh(!fresh).await;
         }
         let mut trust = self.trust.lock().await;

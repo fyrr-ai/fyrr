@@ -256,6 +256,14 @@ struct Needs<'a> {
     prewarm: bool,
     namespace: Option<&'a str>,
 }
+impl Needs<'_> {
+    /// The namespace the caller acts in: the one the route names, else the
+    /// configured one. An API key is hashed in it, as that identity binds it.
+    fn acting_in<'s>(&'s self, state: &'s HttpState) -> &'s str {
+        self.namespace
+            .unwrap_or(state.config.namespace.name.as_str())
+    }
+}
 /// The route of a request for the metrics: a fixed word, never the namespace.
 fn route_label(request: &Request) -> &'static str {
     match request.uri().path() {
@@ -298,6 +306,29 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
         prewarm: tool == Some(JsonRoute::Prewarm),
         namespace: namespace.as_deref(),
     };
+    let body = request.uri().path() == "/mcp" || tool.is_some();
+    // A caller whose credential is unknown is refused before its body is read
+    // or parsed: no bearer, a malformed one, an API key that the young copy of
+    // the published keys does not hold, or a token that the fresh signing keys
+    // refuse after the refresh `authenticate` makes for an unknown key id.
+    // Whatever this step cannot tell (no young copy of the keys, stale signing
+    // keys, the namespace's identity, its bound passing) goes on to the checks
+    // after the body: it fetches no stale keys and reads no storage, so a cancellation's
+    // control limit still answers first. Its bound is the latest deadline a call
+    // can ask for, so it never stops waiting for a fetch that the call would
+    // wait for. `admit_call` authenticates every caller again once the body is
+    // read: no caller is admitted that it refuses.
+    if body {
+        let Some(&arrived) = request.extensions().get::<tokio::time::Instant>() else {
+            unreachable!("the HTTP boundary records arrival before reading the body");
+        };
+        let bound = arrived + Duration::from_millis(fyrr_core::limits::mcp::MAX_DEADLINE_MS.into());
+        let token = bearer(request.headers());
+        let early = credential(&state, token, needs.acting_in(&state), true);
+        if let Ok(Err(Unauthorized)) = tokio::time::timeout_at(bound, early).await {
+            return authentication_failure(&state, Unauthorized);
+        }
+    }
     if request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -307,7 +338,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
     {
         return error(StatusCode::PAYLOAD_TOO_LARGE, InvalidArgument);
     }
-    if request.uri().path() == "/mcp" || tool.is_some() {
+    if body {
         let call = match read_call(request, tool).await {
             Ok(call) => call,
             Err(response) => return response,
@@ -683,11 +714,7 @@ async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<
     } else {
         None
     };
-    // An API key is hashed in the namespace it acts in, as that identity binds it.
-    let namespace = needs
-        .namespace
-        .unwrap_or(state.config.namespace.name.as_str());
-    let mut subject = authenticate(state, token, namespace, deadline).await?;
+    let mut subject = authenticate(state, token, needs.acting_in(state), deadline).await?;
     let api_key = subject.api_key.is_some();
     let refuse = |code| refusal(state, api_key, code);
     let strong = call.parts.extensions.get::<StrongRead>().is_some();
@@ -766,22 +793,47 @@ async fn authenticate(
     namespace: &str,
     deadline: tokio::time::Instant,
 ) -> Result<crate::auth::AuthenticatedSubject, Response> {
-    let authenticated = timeout_at(deadline, async {
-        match (token, &state.auth) {
-            // Only a reader whose own configuration declares API keys takes
-            // this path; any other reader treats the bearer as an OIDC token.
-            (Some(token), _)
-                if !state.config.identity.api_keys.is_empty()
-                    && token.starts_with(fyrr_core::config::API_KEY_PREFIX) =>
-            {
-                crate::auth::api_key(&state.config, namespace, token)
-            }
-            (Some(token), Some(auth)) => auth.authenticate(token).await,
-            _ => Err(Unauthorized),
-        }
-    })
-    .await?;
+    let authenticated = timeout_at(deadline, credential(state, token, namespace, false)).await?;
     authenticated.map_err(|code| authentication_failure(state, code))
+}
+/// The caller that `token` authenticates in `namespace`, or the code of its
+/// refusal. `early`, before the body is read: an API key that the young copy
+/// of the published keys does not hold is `Unauthorized` as admission finds it
+/// later, and stale signing keys are not fetched.
+async fn credential(
+    state: &HttpState,
+    token: Option<&str>,
+    namespace: &str,
+    early: bool,
+) -> Result<crate::auth::AuthenticatedSubject, ReaderError> {
+    match (token, &state.auth) {
+        // Only a reader whose own configuration declares API keys takes
+        // this path; any other reader treats the bearer as an OIDC token.
+        (Some(token), _)
+            if !state.config.identity.api_keys.is_empty()
+                && token.starts_with(fyrr_core::config::API_KEY_PREFIX) =>
+        {
+            let subject = crate::auth::api_key(&state.config, namespace, token)?;
+            let unknown = |keys: Arc<fyrr_core::identity::ApiKeysArtifact>| {
+                subject
+                    .api_key_hash()
+                    .is_some_and(|hash| keys.grant(hash).is_none())
+            };
+            if early
+                && state
+                    .admission
+                    .api_keys()
+                    .held_in_memory()
+                    .is_some_and(unknown)
+            {
+                return Err(Unauthorized);
+            }
+            Ok(subject)
+        }
+        (Some(token), Some(auth)) if early => auth.authenticate_unless_stale(token).await,
+        (Some(token), Some(auth)) => auth.authenticate(token).await,
+        _ => Err(Unauthorized),
+    }
 }
 /// The answer to an authenticated caller that admission refuses with `code`;
 /// `api_key` when the caller presented one.

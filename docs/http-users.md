@@ -305,6 +305,18 @@ with an unknown `kid` still fetches at once, at most every 5 seconds.
   and a request to 301 seconds. Each canonical user and each group has
   `user_requests_per_minute` and `group_requests_per_minute` (120); over
   them, `429 rate_limited`.
+- On `/mcp` and the `/v1/` routes the bearer is checked twice. An early
+  check, before the body is read, answers `401` to an unknown credential
+  only: no bearer, a malformed one, an API key that the reader's young copy
+  of the published keys does not hold, or an OIDC token that its fresh
+  signing keys refuse, after the refresh it makes for an unknown key ID. It
+  reads no storage, fetches no stale signing keys and decides nothing else:
+  without a young copy of the keys, with stale signing keys, or for a key the
+  copy holds, it lets the request go on. Admission, once the body has
+  arrived, then checks every caller in full: the token again, the key's
+  roles and namespace, the identity that binds it and the rate. A key
+  removed or a token expired while the body arrives is refused there; a key
+  published while the body arrives can be refused once by the early check.
 - `GET /readyz` is 200 when the reader can serve, else 503. It reads no
   storage: it answers from the head the last version check read, and is 503
   once a check fails or that head is two check intervals old. When API keys

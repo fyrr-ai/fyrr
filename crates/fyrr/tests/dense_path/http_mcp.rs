@@ -899,13 +899,15 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         let answer =
             tokio::time::timeout(WATCHDOG, reader.rpc(&good, 901, "tools/list", json!({})));
         assert_eq!(answer.await.expect("blocked by the refresh").status(), 200);
+        assert_eq!(issuer.requests.load(Ordering::SeqCst) - before, 1);
         advance(JWKS_VALIDITY);
         drop(parked);
     };
     let (miss, ()) = tokio::join!(refresh, current);
-    // The initiating request outlives the trust validity.
+    // The early refresh failed. After 300 s the keys have expired and the
+    // refresh interval has elapsed, so admission makes one more attempt.
     assert_eq!(miss.status(), 503);
-    assert_eq!(issuer.requests.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(issuer.requests.load(Ordering::SeqCst) - before, 2);
     *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
     // Rotation uses only the pinned endpoint, and rejects the retired kid.
     let mut rotated = issuer.jwks.clone();
@@ -927,6 +929,33 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
             .status(),
         401
     );
+    *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
+    advance(JWKS_REFRESH_INTERVAL);
+    assert_eq!(
+        reader
+            .rpc(&tokens[0], 2, "tools/list", json!({}))
+            .await
+            .status(),
+        200
+    );
+    // A key id the fresh keys lack starts a refresh before the body is read,
+    // and the call waits for it as long as its own deadline lets it: past the
+    // default deadline here, for a call that asks for 30 s.
+    let mut later = issuer.jwks.clone();
+    later["keys"][0]["kid"] = json!("later");
+    *issuer.state.lock().unwrap() = (200, later);
+    advance(JWKS_REFRESH_INTERVAL);
+    let late = issuer.token("subject-0", json!({}), json!({"kid":"later"}));
+    let parked = crate::common::park("jwks");
+    let search = json!({"query":"x","limit":1,"deadline_ms":30000});
+    let call = reader.call(&late, 3, "search", search);
+    let hold = async {
+        parked.reached().await;
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        drop(parked);
+    };
+    let (result, ()) = tokio::join!(call, hold);
+    assert_eq!(result["isError"], false, "{result}");
     *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
     advance(JWKS_REFRESH_INTERVAL);
     assert_eq!(

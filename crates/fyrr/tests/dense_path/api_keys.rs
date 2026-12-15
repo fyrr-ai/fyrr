@@ -20,6 +20,47 @@ async fn refusal(reader: &Reader, token: &str) -> (u16, String, Option<String>) 
     (status, response.text().await.unwrap(), challenge)
 }
 
+/// The answer, lowercased, to a request written on the socket with `body` and
+/// a `Content-Length` of `length`, else one byte more than the body: the
+/// reader cannot have parsed a body it has not received.
+async fn raw(
+    reader: &Reader,
+    method: &str,
+    path: &str,
+    authorization: &str,
+    body: &str,
+    length: Option<String>,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let host = reader.base.strip_prefix("http://").unwrap();
+    let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+    let length = length.unwrap_or_else(|| (body.len() + 1).to_string());
+    stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{authorization}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8_lossy(&answer).to_lowercase()
+}
+
+/// The answers to a tool call to `/mcp` with each of `bearers` whose body is
+/// one byte short, other than `401` before the body.
+async fn unknown_credentials(reader: &Reader, bearers: &[String]) -> Vec<String> {
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"search","arguments":search()}})
+    .to_string();
+    let mut others = Vec::new();
+    for bearer in bearers {
+        let authorization = format!("Authorization: Bearer {bearer}\r\n");
+        let answer = raw(reader, "POST", "/mcp", &authorization, &body, None).await;
+        if !answer.starts_with("http/1.1 401 ") {
+            others.push(format!("{bearer}: {}", answer.lines().next().unwrap_or("")));
+        }
+    }
+    others
+}
+
 /// What an operator does after publishing: `POST /admin/refresh` makes the
 /// reader read the serving head and apply the identity in it. The route allows
 /// one refresh every five seconds.
@@ -316,6 +357,51 @@ async fn roles_are_isolated_without_oidc() {
         .unwrap();
     assert_eq!(anonymous.status(), 401);
     assert_eq!(anonymous.headers()["www-authenticate"], "Bearer");
+    // Every route that reads a body refuses a caller without a valid bearer
+    // before the body has arrived, so it never parses one: the last byte of a
+    // malformed and a valid body is withheld, and an over-limit body is only
+    // announced.
+    let ns = &deployment.namespace;
+    let mcp = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"search","arguments":search()}})
+    .to_string();
+    let query = search().to_string();
+    let over = format!("{}", 1024 * 1024 + 1);
+    let routes = [
+        ("POST", "/mcp".to_owned(), mcp),
+        ("POST", format!("/v1/namespaces/{ns}/query"), query.clone()),
+        ("POST", format!("/v1/namespaces/{ns}/fetch"), query.clone()),
+        (
+            "POST",
+            format!("/v1/namespaces/{ns}/aggregate"),
+            query.clone(),
+        ),
+        ("POST", format!("/v1/namespaces/{ns}/recall"), query.clone()),
+        (
+            "POST",
+            format!("/v1/namespaces/{ns}/prewarm"),
+            query.clone(),
+        ),
+        ("GET", format!("/v1/namespaces/{ns}"), query.clone()),
+        ("GET", "/v1/namespaces".to_owned(), query),
+    ];
+    for (method, path, valid) in routes {
+        for authorization in ["", "Authorization: Bearer fyrr_key_short\r\n"] {
+            for (body, length) in [
+                ("{\"query\":".to_owned(), None),
+                (valid.clone(), None),
+                (String::new(), Some(over.clone())),
+            ] {
+                let answer = raw(&reader, method, &path, authorization, &body, length).await;
+                assert!(
+                    answer.starts_with("http/1.1 401 ")
+                        && answer.contains("\r\nwww-authenticate: bearer\r\n")
+                        && answer.ends_with("{\"error\":\"unauthorized\"}"),
+                    "{method} {path} {authorization:?} {body:?}: {answer}"
+                );
+            }
+        }
+    }
     // A cancellation with a key nobody bound is refused as well.
     let cancel = |token: String| {
         reader
@@ -553,6 +639,23 @@ async fn oidc_and_keys_coexist() {
         assert_eq!(refused.0, 401);
         assert!(refused.2.unwrap().contains("resource_metadata"));
     }
+    // Bearers of a credential's shape that admission refuses as not
+    // authenticated get 401 before their body has arrived.
+    let mut forged = token.clone();
+    let last = if token.ends_with('A') { 'B' } else { 'A' };
+    forged.pop();
+    forged.push(last);
+    let bearers = [
+        secret(99),
+        deployment
+            .issuer
+            .token("subject-2", json!({}), json!({"kid":"other"})),
+        forged,
+    ];
+    assert_eq!(
+        unknown_credentials(&reader, &bearers).await,
+        Vec::<String>::new()
+    );
     let metadata = reader
         .client
         .get(format!(
@@ -583,6 +686,10 @@ async fn oidc_and_keys_coexist() {
     let refused = refusal(&oidc_only, &key.secret).await;
     assert_eq!(refused.0, 401);
     assert!(refused.2.unwrap().contains("resource_metadata"));
+    assert_eq!(
+        unknown_credentials(&oidc_only, &bearers).await,
+        Vec::<String>::new()
+    );
     oidc_only.stop().await;
 }
 
@@ -656,6 +763,18 @@ async fn deployment_keys_carry_roles_and_a_namespace_prefix() {
             .unwrap();
         forbidden(response.status().as_u16(), &response.text().await.unwrap());
     }
+    // A published key is judged after its body: one short of a byte is waited
+    // for, also for a key that acts in other namespaces only.
+    let short = raw(
+        &reader,
+        "POST",
+        &format!("/v1/namespaces/{}/query", deployment.namespace),
+        &format!("Authorization: Bearer {}\r\n", elsewhere.secret),
+        "{\"query\":\"fixture query\"}",
+        None,
+    )
+    .await;
+    assert!(short.starts_with("http/1.1 408 "), "{short}");
     assert_eq!(refusal(&reader, &reads.secret).await.0, 200);
     assert_eq!(refusal(&reader, &both.secret).await.0, 200);
     assert_eq!(refusal(&reader, &secret(99)).await.0, 401);
@@ -2273,6 +2392,18 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
         },
     )
     .await;
+    // Without a young copy of the published keys an unknown key is judged after
+    // its body, as admission judges it: one short of a byte is waited for.
+    let short = raw(
+        &reader,
+        "POST",
+        "/mcp",
+        &format!("Authorization: Bearer {}\r\n", secret(99)),
+        "{}",
+        None,
+    )
+    .await;
+    assert!(short.starts_with("http/1.1 408 "), "{short}");
     // Restore `api-keys.json` and send SIGHUP: readiness must recover promptly
     // (well under the 30 s periodic tick, so it cannot pass via the tick).
     std::fs::rename(&away_file, &keys_file).unwrap();
