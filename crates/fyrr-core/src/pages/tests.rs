@@ -1,5 +1,5 @@
 use super::*;
-use crate::testgen::Rng;
+use fyrr_test_support::testgen::Rng;
 
 /// The tree of the module docs, built level by level in memory.
 fn reference(bytes: &[u8], page_bytes: usize, chunk_entries: usize) -> String {

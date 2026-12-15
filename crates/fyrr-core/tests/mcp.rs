@@ -1355,7 +1355,7 @@ fn kind(value: &Value) -> u8 {
 /// twice; a value one past a bound of `bounds`; a value of another type. A
 /// bound that no value can pass is `null`, of no kind.
 fn mutated(
-    rng: &mut fyrr_core::testgen::Rng,
+    rng: &mut fyrr_test_support::testgen::Rng,
     example: &Value,
     bounds: &[(Vec<common::Step>, &'static str, Value, &Value)],
 ) -> (Vec<u8>, bool, Option<&'static str>) {
@@ -1449,7 +1449,7 @@ fn mutated(
 /// and #1082 (a repeated member) when it ran before them.
 #[test]
 fn mutated_tool_inputs_are_refused_or_valid_against_their_schema() {
-    let mut rng = fyrr_core::testgen::Rng::new(1091);
+    let mut rng = fyrr_test_support::testgen::Rng::new(1091);
     let mut found = Vec::new();
     let mut kinds = std::collections::BTreeMap::<&str, u32>::new();
     for name in [

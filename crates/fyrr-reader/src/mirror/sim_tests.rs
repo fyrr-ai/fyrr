@@ -6,7 +6,7 @@
 use super::*;
 use fyrr_core::envelope::FileRef;
 use fyrr_core::publication::ContentManifest;
-use fyrr_core::sim::{Choice, Config, Failure, Model, Tape, replay, run};
+use fyrr_test_support::sim::{Choice, Config, Failure, Model, Tape, replay, run};
 use object_store::memory::InMemory;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

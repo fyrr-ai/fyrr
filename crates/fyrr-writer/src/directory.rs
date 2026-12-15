@@ -523,7 +523,7 @@ mod tests {
     /// user activated never takes a group from a user.
     #[test]
     fn group_expansion_is_the_closure_of_the_memberships() {
-        let mut rng = fyrr_core::testgen::Rng::new(1618);
+        let mut rng = fyrr_test_support::testgen::Rng::new(1618);
         let names = |prefix: &str, count: usize| -> Vec<String> {
             (0..count).map(|n| format!("{prefix}{n}")).collect()
         };

@@ -2559,7 +2559,7 @@ dependencies = [
  "arrow-schema",
  "base64 0.23.1",
  "chrono",
- "fyrr-core",
+ "fyrr-test-support",
  "hex",
  "jsonschema",
  "schemars 1.2.3",
@@ -2589,6 +2589,7 @@ dependencies = [
  "constant_time_eq 0.6.2",
  "futures",
  "fyrr-core",
+ "fyrr-test-support",
  "half",
  "hex",
  "hmac",
@@ -2618,6 +2619,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fyrr-test-support"
+version = "0.1.1"
+dependencies = [
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fyrr-writer"
 version = "0.1.1"
 dependencies = [
@@ -2634,6 +2644,7 @@ dependencies = [
  "futures",
  "fyrr-core",
  "fyrr-reader",
+ "fyrr-test-support",
  "half",
  "hex",
  "jsonschema",

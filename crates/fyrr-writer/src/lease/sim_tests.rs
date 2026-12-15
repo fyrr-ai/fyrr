@@ -1,13 +1,13 @@
 //! Deterministic model-based simulation tests for `LeaseGuard` and `head.json`
-//! coordination, driven by `fyrr_core::sim` over an in-memory fault-injecting
+//! coordination, driven by `fyrr_test_support::sim` over an in-memory fault-injecting
 //! `ObjectStore` and virtual wall + monotonic clocks.
 
 use super::tests::held_store;
 use super::*;
 use chrono::{DateTime, TimeDelta, Utc};
 use fyrr_core::clock::VirtualClock;
-use fyrr_core::sim::{Choice, Config, Failure, Model, Tape, replay, run};
 use fyrr_reader::storage::hooked::Hooked;
+use fyrr_test_support::sim::{Choice, Config, Failure, Model, Tape, replay, run};
 use object_store::memory::InMemory;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex as StdMutex;

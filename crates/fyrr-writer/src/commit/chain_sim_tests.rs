@@ -5,7 +5,7 @@
 //! gap-free watermark advancement.
 
 use super::*;
-use fyrr_core::sim::{Choice, Config as SimConfig, Failure, Model, Tape, replay, run};
+use fyrr_test_support::sim::{Choice, Config as SimConfig, Failure, Model, Tape, replay, run};
 use object_store::{ObjectStoreExt, memory::InMemory};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

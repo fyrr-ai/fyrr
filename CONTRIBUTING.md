@@ -56,6 +56,7 @@ annotations; PyArrow's untyped API remains covered by Arrow contract tests.
 | Path | Content |
 | --- | --- |
 | `crates/fyrr-core` | Contracts, configuration, MCP tool schemas. No S3 or Lance. |
+| `crates/fyrr-test-support` | Seeded inputs and deterministic simulations. Only test targets depend on this crate. |
 | `crates/fyrr-reader` | Pinned Lance reads, authorization, hybrid search, read-through mirror, MCP over stdio and HTTP. |
 | `crates/fyrr-writer` | Full build only: provider discovery, workers and their Python provider host, batch validation, committer, maintenance, directory and SCIM. |
 | `crates/fyrr` | The `fyrr` binary; feature `writer` (default) is the full build. |

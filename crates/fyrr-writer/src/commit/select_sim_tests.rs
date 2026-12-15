@@ -8,7 +8,7 @@ use crate::commit::Taken;
 use chrono::{DateTime, TimeDelta, Utc};
 use fyrr_core::clock::VirtualClock;
 use fyrr_core::envelope::leased_envelope_id;
-use fyrr_core::sim::{Choice, Config as SimConfig, Failure, Model, Tape, replay, run};
+use fyrr_test_support::sim::{Choice, Config as SimConfig, Failure, Model, Tape, replay, run};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

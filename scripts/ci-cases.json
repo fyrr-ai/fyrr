@@ -5,6 +5,7 @@
     "batch": true,
     "owns": {
       "full:fyrr-core:lib:fyrr_core/": {"tier": "quick", "seconds": 0},
+      "full:fyrr-test-support:lib:fyrr_test_support/": {"tier": "quick", "seconds": 0},
       "full:fyrr-reader:lib:fyrr_reader/": {"tier": "quick", "seconds": 0.456},
       "full:fyrr-writer:lib:fyrr_writer/": {"tier": "quick", "seconds": 0.194},
       "full:fyrr-writer:lib:fyrr_writer/maintenance::local_staging::": {"tier": "full", "seconds": 2}

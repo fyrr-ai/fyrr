@@ -1521,7 +1521,7 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_schema::{DataType, Field, Schema};
     use fyrr_core::identity::{IdentityArtifact, Principal, Recovery};
-    let mut rng = fyrr_core::testgen::Rng::new(4711);
+    let mut rng = fyrr_test_support::testgen::Rng::new(4711);
     let pool: Vec<String> = (0..8u8)
         .map(|n| format!("tok:{}", hex::encode([n; 32])))
         .collect();
