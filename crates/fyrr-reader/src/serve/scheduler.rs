@@ -253,6 +253,7 @@ impl Scheduler {
         // cancellation, or stall detection.
         let mut sampling: FuturesUnordered<tokio::task::JoinHandle<SampleResult>> =
             FuturesUnordered::new();
+        let mut control_closed = false;
         // When the loop waited idle, remember its timer (if any).
         let mut idle_wait = None;
         loop {
@@ -297,6 +298,7 @@ impl Scheduler {
             self.prepare_if_due(now, sampling_idle);
             self.start_warming(now);
             if self.eof
+                || control_closed
                 || !self.pending.is_empty()
                 || !self.input.is_empty()
                 || self.handover
@@ -343,11 +345,13 @@ impl Scheduler {
                 ) => self.warm.room_made(),
                 Some(until) = self.prewarm_asked.recv() => self.on_prewarm(until),
                 _ = self.hup.recv() => self.request_reload(),
-                request = self.control.recv(), if self.reload_reply.is_none() => {
+                // After the last service drops, recv keeps returning None.
+                request = self.control.recv(), if !control_closed && self.reload_reply.is_none() => {
                     if let Some(reply) = request {
                         self.reload_reply = Some(reply);
                         self.request_reload();
                     } else {
+                        control_closed = true;
                         self.sample_cancel.cancel();
                     }
                 },
@@ -1038,6 +1042,43 @@ mod accounting_tests {
             !Arc::ptr_eq(worker.admission(), &cached),
             "activation must evict old-version admissions"
         );
+    }
+
+    #[derive(Default)]
+    struct Wakes(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_control_does_not_wake_the_loop_again() {
+        let fixture = LocalPublication::create("closed-control").await;
+        let reader = fixture.open_reader().await;
+        reader
+            .test_hooks
+            .held_tick
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // `scheduler_for` drops the control sender; the input stays open.
+        let (mut scheduler, _tx) = scheduler_for(reader);
+        // No timer may fall due between the poll and the count.
+        tokio::time::pause();
+        scheduler.warm.next = Instant::now() + Duration::from_secs(3600);
+        let sample = scheduler.sample_cancel.clone();
+
+        let wakes = Arc::new(Wakes::default());
+        let waker = std::task::Waker::from(wakes.clone());
+        let mut run = std::pin::pin!(scheduler.run());
+        let polled = run
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        // Delivers the wake a loop that spent its task budget defers.
+        tokio::task::yield_now().await;
+        assert!(sample.is_cancelled());
+        assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
