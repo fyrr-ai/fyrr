@@ -96,21 +96,24 @@ fn normalize(rows: &mut [Candidate]) {
     }
 }
 
-/// Give each ranked lane unit L2 norm before weighting. A tied lane shares
-/// its contribution equally, even when every distance is at the cutoff.
+/// Give each nonempty ranked lane unit L2 norm before weighting.
 fn unit_length(rows: &mut [Candidate], floor: f64) {
+    // Equal scores contribute 1/sqrt(n), independent of the common BM25
+    // value. Summing their squares would introduce rounding drift on refresh.
+    if rows[0].score == rows[rows.len() - 1].score {
+        let tied = 1.0 / (rows.len() as f64).sqrt();
+        for row in rows {
+            row.score = tied;
+        }
+        return;
+    }
     let norm = rows
         .iter()
         .map(|r| (r.score - floor).powi(2))
         .sum::<f64>()
         .sqrt();
-    let tied = 1.0 / (rows.len() as f64).sqrt();
     for row in rows {
-        row.score = if norm == 0.0 {
-            tied
-        } else {
-            (row.score - floor) / norm
-        };
+        row.score = (row.score - floor) / norm;
     }
 }
 
