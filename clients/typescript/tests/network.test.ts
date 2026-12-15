@@ -183,7 +183,7 @@ test("a 421 answer is raised, and the request is sent once", async () => {
   }
 });
 
-test("an integer beyond 2^53 is a bigint in an answer and exact in a request", async () => {
+test("request numbers are finite, explicit null survives and bigint stays exact", async () => {
   let body = "";
   const { url, server } = await serve((request, response) => {
     request.setEncoding("utf8");
@@ -194,9 +194,15 @@ test("an integer beyond 2^53 is a bigint in an answer and exact in a request", a
   });
   try {
     const client = new Client({ readerUrl: url, writerUrl: url, apiKey: "k" });
-    const row = { id: "a", text: "t", big: 9007199254740993n, small: 7n, nested: [{ n: -9007199254740993n }] };
+    for (const rating of [NaN, Infinity, -Infinity]) {
+      await assert.rejects(client.write("ns", { patches: [{ id: "a", rating }] }), /finite/);
+      await assert.rejects(client.write("ns", { delete_where: { field: "rating", op: "eq", value: rating } }), /finite/);
+      await assert.rejects(client.write("ns", { upserts: [{ id: "a", k: 3n, nested: [rating] }] }), /finite/);
+    }
+    assert.equal(body, "");
+    const row = { id: "a", text: "t", rating: null, big: 9007199254740993n, small: 7n, nested: [{ n: -9007199254740993n }] };
     const written = (await client.write("ns", { upserts: [row] })) as unknown as Record<string, unknown>;
-    assert.equal(body, '{"upserts":[{"id":"a","text":"t","big":9007199254740993,"small":7,"nested":[{"n":-9007199254740993}]}]}');
+    assert.equal(body, '{"upserts":[{"id":"a","text":"t","rating":null,"big":9007199254740993,"small":7,"nested":[{"n":-9007199254740993}]}]}');
     assert.deepEqual(written, {
       upserted: 9007199254740993n,
       deleted: -9007199254740993n,

@@ -239,6 +239,25 @@ def _namespace_path(namespace: str) -> str:
     return f"/v1/namespaces/{quote(namespace, safe='')}"
 
 
+def _check_scan_filter(tree: Filter) -> None:
+    # The next page adds an outer AND and a five-node key comparison.
+    remaining = 64 - 6
+
+    def visit(node: object, depth: int) -> None:
+        nonlocal remaining
+        if not remaining or depth > 16:
+            raise ValueError("filter leaves too little room for pagination")
+        remaining -= 1
+        match node:
+            case {"not": inner}:
+                visit(inner, depth + 1)
+            case {"and": children} | {"or": children}:
+                for child in children:
+                    visit(child, depth + 1)
+
+    visit(tree, 2)
+
+
 def _scan_request(
     after: DocumentKey | None,
     filter: Filter | None,
@@ -246,7 +265,9 @@ def _scan_request(
     consistency: Consistency | None,
 ) -> QueryRequest:
     """The next page of a scan by the document key (docs/mcp-tools.md, Paging and scanning)."""
-    conditions: list[Filter] = [filter] if filter else []
+    if after is None and filter is not None:
+        _check_scan_filter(filter)
+    conditions: list[Filter] = [filter] if filter is not None else []
     if after is not None:
         source, root = after["source_id"], after["root_id"]
         conditions.append(

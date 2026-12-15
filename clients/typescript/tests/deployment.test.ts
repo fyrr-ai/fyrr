@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 
-import { Client, FyrrError, type SearchHit, type WriteRequest } from "../src/index.ts";
+import { Client, FyrrError, type Filter, type SearchHit, type WriteRequest } from "../src/index.ts";
 import { Deployment } from "./deployment.ts";
 
 let deployment: Deployment;
@@ -77,17 +77,17 @@ test("iterDocuments pages through every document", async () => {
     await edited(client.iterDocuments(namespace, { pageSize: 3, consistency: "strong" })),
     every.map((hit) => hit.root_id),
   );
-  const some = await collect(
-    client.iterDocuments(namespace, {
-      filter: { field: "root_id", op: "gte", value: "doc-05" },
-      pageSize: 1,
-      consistency: "strong",
-    }),
-  );
-  assert.deepEqual(
-    some.map((hit) => hit.root_id),
-    ["doc-05", "doc-06"],
-  );
+  const leaf = { field: "root_id", op: "gte", value: "doc-05" } as const;
+  let deep: Filter = leaf;
+  for (let i = 0; i < 14; i++) deep = { not: deep };
+  const scan = (filter: Filter) => client.iterDocuments(namespace, { filter, pageSize: 1, consistency: "strong" });
+  for (const filter of [deep, { or: Array<Filter>(57).fill(leaf) }]) {
+    const some = await collect(scan(filter));
+    assert.deepEqual(some.map((hit) => hit.root_id), ["doc-05", "doc-06"]);
+  }
+  for (const filter of [{ not: deep }, { or: Array<Filter>(58).fill(leaf) }]) {
+    await assert.rejects(scan(filter).next(), /pagination/);
+  }
   assert.deepEqual(await collect(client.iterNamespaces(namespace)), [namespace]);
 });
 

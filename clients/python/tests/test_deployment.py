@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Iterable
 import pytest
 
 from fyrr_client import AsyncClient, Client, FyrrError
-from fyrr_client.models import SearchHit, WriteRequest
+from fyrr_client.models import Filter, SearchHit, WriteRequest
 
 from .conftest import WRITE_TIMEOUT, Deployment
 
@@ -78,13 +78,18 @@ def test_iter_documents_pages_through_every_document(deployment: Deployment) -> 
         assert every == [f"doc-{n:02}" for n in range(7)]
         # A caller that changes the hits it gets does not change where the scan goes on.
         assert edited(client.iter_documents(namespace, page_size=3, consistency="strong")) == every
-        some = client.iter_documents(
-            namespace,
-            filter={"field": "root_id", "op": "gte", "value": "doc-05"},
-            page_size=1,
-            consistency="strong",
-        )
-        assert [hit["root_id"] for hit in some] == ["doc-05", "doc-06"]
+        leaf: Filter = {"field": "root_id", "op": "gte", "value": "doc-05"}
+        deep = leaf
+        for _ in range(14):
+            deep = {"not": deep}
+        valid: list[Filter] = [deep, {"or": [leaf] * 57}]
+        for tree in valid:
+            some = client.iter_documents(namespace, filter=tree, page_size=1, consistency="strong")
+            assert [hit["root_id"] for hit in some] == ["doc-05", "doc-06"]
+        invalid: list[Filter] = [{"not": deep}, {"or": [leaf] * 58}]
+        for tree in invalid:
+            with pytest.raises(ValueError, match="pagination"):
+                next(client.iter_documents(namespace, filter=tree, page_size=1))
         assert list(client.iter_namespaces(namespace)) == [namespace]
 
 
