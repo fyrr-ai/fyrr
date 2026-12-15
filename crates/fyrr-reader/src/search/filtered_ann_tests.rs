@@ -231,12 +231,13 @@ fn partitions_searched() -> u64 {
         .map_or(0, |value| value.parse().unwrap())
 }
 
-/// Each query's ranked rows and the partitions it searched, at `widening`.
+/// Each query's ranked rows, the partitions it searched and the rows it
+/// rescored, at `widening`.
 async fn widened_dense(
     reader: &mut PreparedReader,
     sources: &[&str],
     widening: f64,
-) -> Vec<(Vec<(u64, u64)>, u64)> {
+) -> Vec<(Vec<(u64, u64)>, u64, u64)> {
     Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
         .reader
         .probe_widening = widening;
@@ -247,9 +248,29 @@ async fn widened_dense(
         assert!(searched_index(&t), "{t:?}");
         assert_eq!(rows.len(), 10);
         let ranked = rows.iter().map(|r| (r.row_id, r.score.to_bits())).collect();
-        answers.push((ranked, partitions_searched() - before));
+        answers.push((
+            ranked,
+            partitions_searched() - before,
+            t.dense_candidates_fetched,
+        ));
     }
     answers
+}
+
+/// The earlier stop searches fewer partitions in all than the rule of `1`,
+/// and no query searches more partitions or rescores more rows.
+fn searches_less(
+    widened: &[(Vec<(u64, u64)>, u64, u64)],
+    restored: &[(Vec<(u64, u64)>, u64, u64)],
+) {
+    for (widened, restored) in widened.iter().zip(restored) {
+        assert!(
+            widened.1 >= 2 && widened.1 <= restored.1 && widened.2 <= restored.2,
+            "{widened:?} {restored:?}"
+        );
+    }
+    let total = |answers: &[(_, u64, u64)]| answers.iter().map(|a| a.1).sum::<u64>();
+    assert!(total(widened) < total(restored), "{widened:?} {restored:?}");
 }
 
 #[tokio::test]
@@ -262,30 +283,23 @@ async fn probe_widening_on_storage() {
     let default = config.reader.probe_widening;
     assert_eq!(default, 0.35);
     let mut reader = PreparedReader::open(&config).await.unwrap();
-    // About 52 partitions of 32 rows; the searches probe at least 2 of them.
-    // `allowed` and `denied` hold the same 768 documents, `tenth` every fifth.
+    // About 52 partitions of 32 rows; the searches probe at least 2 of them
+    // and rescore 40 rows. `allowed` and `denied` hold the same 768 documents,
+    // `tenth` every fifth.
     match reader.rows.eligible().max_len() {
-        // A caller who may read a tenth of the rows, spread over the index:
-        // the earlier stop searches fewer partitions than the rule of `1`, and
-        // never more for any query.
+        // A caller who may read a tenth of the rows, spread over the index.
+        // Its walk needs 5 partitions and 40 rows, about 13 partitions: the
+        // rows end it.
         Some(154) => {
             let widened = widened_dense(&mut reader, UNFILTERED, default).await;
-            let restored = widened_dense(&mut reader, UNFILTERED, 1.0).await;
-            for (widened, restored) in widened.iter().zip(&restored) {
-                assert!(
-                    widened.1 >= 2 && widened.1 <= restored.1,
-                    "{widened:?} {restored:?}"
-                );
-            }
-            let total = |answers: &[(_, u64)]| answers.iter().map(|a| a.1).sum::<u64>();
-            assert!(
-                total(&widened) < total(&restored),
-                "{widened:?} {restored:?}"
-            );
+            searches_less(&widened, &widened_dense(&mut reader, UNFILTERED, 1.0).await);
         }
-        // A caller who may read `allowed` and `tenth`: a request filter keeps
-        // the walk of the rule of `1`.
+        // A caller who may read `allowed` and `tenth`, 55 % of the rows. Its
+        // walk needs 3 partitions and 40 rows, about 18 in 3 partitions: the
+        // partitions end it. A request filter keeps the walk of the rule of `1`.
         Some(922) => {
+            let widened = widened_dense(&mut reader, UNFILTERED, default).await;
+            searches_less(&widened, &widened_dense(&mut reader, UNFILTERED, 1.0).await);
             let widened = widened_dense(&mut reader, &["allowed"], default).await;
             let restored = widened_dense(&mut reader, &["allowed"], 1.0).await;
             assert_eq!(widened, restored);
