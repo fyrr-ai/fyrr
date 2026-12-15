@@ -549,9 +549,9 @@ the caller may read. In each index segment it first takes `nprobes` such
 partitions, or all of them if fewer exist. After that, before it takes the
 next one, it stops if one of these holds:
 
-1. The partitions taken hold at least `nprobes` × (indexed rows ÷
-   partitions) of the caller's rows: as many as `nprobes` partitions of
-   average size hold of all rows.
+1. The partitions taken hold at least indexed rows × `nprobes` ÷
+   partitions, rounded down, of the caller's rows: as many as `nprobes`
+   partitions of average size hold of all rows.
 2. At least *L* = `nprobes` × (1 ÷ *s*)^`reader.probe_widening` partitions,
    rounded up, are taken, and they hold at least as many of the caller's rows
    as the search asks the index for (its rescore pool, see
