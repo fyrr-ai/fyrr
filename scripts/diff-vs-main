@@ -1082,9 +1082,11 @@ fixture = "{self.root / "input.json"}"
             config = extra.get("all", "") + extra.get(host, "") + config
             if host != "snapshot":
                 # The snapshot's reader serves MCP on stdio, whatever the hosts serve.
-                config += self.ported(fixture.get("append", "")).replace(
-                    "{reranker}", f"{self.embeddings.endpoint}/rerank"
-                ).replace("{unusable_jwks}", f"{self.embeddings.endpoint}/unusable-jwks")
+                config += (
+                    self.ported(fixture.get("append", ""))
+                    .replace("{reranker}", f"{self.embeddings.endpoint}/rerank")
+                    .replace("{unusable_jwks}", f"{self.embeddings.endpoint}/unusable-jwks")
+                )
             if self.keycloak:
                 config += (
                     f"\n[identity.directory]\nprovider = 'keycloak'\n"
