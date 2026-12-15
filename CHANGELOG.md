@@ -13,21 +13,25 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   closed code of the error: `writer_service event=maintenance_failed
   namespace=NAME code=CODE`, with `cause=CATEGORY` for storage errors as other
   events have.
-- A caller who may read only part of a segment's indexed rows searches fewer
-  vector-index partitions: past `nprobes`, the search of a segment can stop
-  after `nprobes` × (indexed rows ÷ readable rows)^`reader.probe_widening`
-  partitions (default `0.35`) once they hold the rows it rescores. Its dense
-  results can change and its recall can fall. A search this stop cut short
-  makes one pass: it answers a tie at the cutoff of its pool without growing
-  the pool. It searches no partition and rescores no vector the search without
-  the stop would not, but it can read other pages of the index and the
-  documents, because it finds other rows. Deleted
-  rows the index still holds, state markers and rows of a retired source count
-  as indexed rows, so a caller who may read every document of a segment with
-  such rows gets the earlier stop too. `probe_widening = 1` restores the
-  [previous rule](docs/tuning.md#callers-who-read-few-rows). Searches with a
-  request filter and callers who may read every indexed row of every segment
-  are unchanged. The reader counts the partitions it searches in
+- A caller who may read only part of a segment's indexed rows can search
+  fewer vector-index partitions. Past `nprobes`, the walk of a segment now
+  also stops once it has taken `nprobes` × (indexed rows ÷ readable
+  rows)^`reader.probe_widening` partitions, rounded up (default `0.35`), and
+  they hold as many readable rows as the search asks the index for, or all of
+  the segment's readable rows if it has fewer; the previous rule still stops
+  it where it did. Dense results can change and recall can fall. A pass in
+  which this stop cut a walk short is the search's last: it settles a tie at
+  the cutoff of its pool by document key instead of growing the pool, and
+  counts it in `dense_tie_bound_hits`. Compared with `probe_widening = 1`, a
+  query makes no more passes, searches in each segment and pass a prefix of
+  the same pass's partitions, and rescores no more vectors; the rows it finds
+  can be others, so the pages of the index and documents it reads can differ
+  in either direction. Deleted rows the index still holds, state markers and
+  rows of a retired source count as indexed rows, so the stop can apply to a
+  caller who may read every document. `probe_widening = 1` restores the
+  [previous rule](docs/tuning.md#callers-who-read-few-rows). The stop does not
+  apply to searches with a request filter or in a segment whose indexed rows
+  the caller may all read. The reader counts the partitions it searches in
   `fyrr_reader_dense_partitions_searched_total`.
 - Hybrid search with a full dense candidate list now [normalizes the two
   lanes together](docs/tuning.md#namespaceretrieval). Scores and order can

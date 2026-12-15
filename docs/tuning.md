@@ -497,8 +497,8 @@ deepen it to sixteen times ([dense search under a request filter](#dense-search-
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `nprobes` | `256` | 1–65536: the fewest vector-index partitions searched per index segment, counting only partitions that hold rows the caller may read. A caller who may read only part of the rows searches more partitions, nearest first; see [callers who read few rows](#callers-who-read-few-rows). |
-| `probe_widening` | `0.35` | 0–1: how far a caller who may read only part of a segment's rows searches beyond `nprobes` partitions when the search has no request filter. With share *s* of the segment's rows readable, the search can stop after `nprobes` × (1 ÷ *s*)^`probe_widening` partitions; see [callers who read few rows](#callers-who-read-few-rows). `1` turns that stop off. |
+| `nprobes` | `256` | 1–65536: the fewest vector-index partitions searched per index segment, counting only partitions that hold rows the caller may read, or all such partitions if fewer exist. A caller who may read only part of the rows searches more partitions, nearest first; see [callers who read few rows](#callers-who-read-few-rows). |
+| `probe_widening` | `0.35` | 0–1: how far a caller who may read only part of a segment's rows searches beyond `nprobes` partitions when the search has no request filter. With share *s* of the segment's indexed rows readable, the walk can stop once it has taken `nprobes` × (1 ÷ *s*)^`probe_widening` partitions, rounded up, and they hold the rows the search asks the index for; see [callers who read few rows](#callers-who-read-few-rows). `1` turns that stop off. |
 | `vector_search` | `{}` | [Tune partition selection and rescoring for individual namespaces](#tune-vector-search-for-a-namespace). |
 | `memory_max_bytes` | `2304MiB` | Memory budget for native caches and for preparing a new publication. 128 MiB of it stay unused for requests and allocator overhead; it must exceed them. |
 
@@ -545,60 +545,64 @@ before rolling out changes. The example values are illustrative.
 A caller's rows are spread over many partitions, so the `nprobes` nearest
 partitions that hold any of them may hold only a few. The dense lane therefore
 keeps searching partitions in order of distance, skipping those without a row
-the caller may read. In each index segment it searches at least `nprobes` such
-partitions and then stops at the first partition where one of these holds:
+the caller may read. In each index segment it first takes `nprobes` such
+partitions, or all of them if fewer exist. After that, before it takes the
+next one, it stops if one of these holds:
 
-1. The searched partitions hold at least `nprobes` × (indexed rows ÷
+1. The partitions taken hold at least `nprobes` × (indexed rows ÷
    partitions) of the caller's rows: as many as `nprobes` partitions of
    average size hold of all rows.
-2. At least `nprobes` × (1 ÷ *s*)^`reader.probe_widening` partitions are
-   searched, rounded up, and they hold as many of the caller's rows as the
-   search rescores (see [refinement](#refinement)), or all of the caller's
-   rows in the segment if it has fewer. *s* is the share of the segment's
-   indexed rows that the caller may read.
+2. At least *L* = `nprobes` × (1 ÷ *s*)^`reader.probe_widening` partitions,
+   rounded up, are taken, and they hold at least as many of the caller's rows
+   as the search asks the index for (its rescore pool, see
+   [refinement](#refinement)), or all of the caller's rows in the segment if
+   it has fewer. *s* is the share of the segment's indexed rows that the
+   caller may read. This rule applies only when *s* is above 0 and below 1,
+   `probe_widening` is below 1 and the query has no request filter.
 
-It also stops once it has searched every partition that holds one of the
-caller's rows, so a caller whose rows sit in fewer partitions than either
-bound searches all of them.
+It also stops when no partition that holds one of the caller's rows is left.
 
-In a segment whose indexed rows it may all read, a caller is bound by the
-first rule only: it searches `nprobes` partitions, or more when the nearest
-ones are smaller than average. Its search as a whole is the same as with
-`probe_widening = 1` only if it may read every indexed row of every segment:
-one segment whose walk the second rule cuts short ends the search after one
-pass for all segments (see below). The indexed rows of a segment also
-count rows no caller reads: rows deleted since the index was built, the state
-markers the writer keeps for deleted documents, and the rows of a retired
-source until it is purged. They lower *s* for every caller, so a caller who
-may read every document still gets the second rule. With a share *d* of such
-rows it searches about `nprobes` ÷ (1 − *d*) partitions by the first rule and
-stops after `nprobes` × (1 ÷ (1 − *d*))^`probe_widening` by the second: at the
-defaults (`nprobes` 256, `0.35`), 257 instead of about 259 partitions at 1 %,
-266 instead of about 284 at 10 % and 291 instead of about 366 at 30 %.
+In a segment whose indexed rows it may all read, the second rule does not
+apply: the caller searches `nprobes` partitions, or more when the nearest ones
+are smaller than average. The indexed rows of a segment also count rows no
+caller reads: rows deleted since the index was built, the state markers the
+writer keeps for deleted documents, and the rows of a retired source until it
+is purged. They lower *s* for every caller, so the second rule can apply to a
+caller who may read every document. With a share *d* of such rows, the first
+rule needs about `nprobes` ÷ (1 − *d*) partitions of average size, and *L* is
+`nprobes` × (1 ÷ (1 − *d*))^`probe_widening`: at the defaults (`nprobes` 256,
+`0.35`), *L* is 257 against about 259 at 1 %, 266 against about 284 at 10 %
+and 291 against about 366 at 30 %.
 
-A search whose walk the second rule cut short in any segment (it stopped
-before the first rule would have, with partitions holding the caller's rows
-left) makes one pass. When the rows at the cutoff of its pool all tie, it does
-not double the pool and search again, as other searches do up to sixteen
-times the 75 candidates: it answers with the tied rows in key order and counts
-the tie in `dense_tie_bound_hits` of its telemetry. Per query, such a search
-searches a prefix of the partitions that the same search with
-`probe_widening = 1` searches, rescores no more vectors and makes one pass.
-The rows it finds can differ, so the vector, key and document pages it reads
-can differ in either direction: on a reader whose local copy is still
-filling, one query can request a page from storage that the other setting
-would not.
+The second rule cuts a walk short when it stops the walk while the first rule
+would not have, with partitions that hold the caller's rows left. A pass of a
+search in which it cut the walk of any segment short is that search's last
+pass: when the rows at the cutoff of its pool all tie, it does not double the
+pool and search again, as other passes do up to sixteen times the candidates
+the lane takes; it chooses among the tied rows by document key and counts the
+tie in `dense_tie_bound_hits` of its telemetry. The passes before it search
+the same partitions as with `probe_widening = 1`. Compared with
+`probe_widening = 1`, a query therefore makes no more passes, searches in
+each segment and pass a prefix of the same pass's partitions, and rescores no
+more vectors. Which rows it finds and rescores can differ, so the vector, key
+and document pages it reads can differ in either direction: on a reader whose
+local copy is still filling, one query can request a page from storage that
+the other setting would not. A query whose walk was cut short in no segment
+searches and answers as with `probe_widening = 1`.
 
 The first rule alone makes a caller who may read a small share of the rows
 search about `nprobes` ÷ *s* partitions, and one whose few rows are spread over
 most partitions search most of the index: the cost of its query grows with
-the partitions that hold its rows, not with `nprobes`. The second rule bounds
-that. With the default `0.35`, a caller who may read a tenth of the rows stops
-after about 2.24 × `nprobes` partitions, one who may read a hundredth after
-about 5 × `nprobes`. It trades recall for latency: the caller's nearest rows in
-partitions beyond that bound are not found. `0` stops such a caller at
-`nprobes` partitions once they hold the rows the search rescores; `1` turns the
-second rule off, so only the first one applies.
+the partitions that hold its rows, not with `nprobes`. The second rule can end
+such a walk earlier. *L* is where it can first end it: with the default
+`0.35`, about 2.24 × `nprobes` for a caller who may read a tenth of the rows
+and about 5 × `nprobes` for one who may read a hundredth. Past *L* the walk
+goes on until the partitions taken hold the rows of the rescore pool, so a
+caller with few rows in each partition can search more than *L* partitions; it
+never goes past the point where the first rule ends it. This trades recall for
+latency: the caller's nearest rows in partitions after the stop are not found.
+`0` sets *L* to `nprobes`; `1` turns the second rule off, so only the first one
+applies.
 
 #### Dense search under a request filter
 
