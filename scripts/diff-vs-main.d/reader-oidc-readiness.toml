@@ -12,8 +12,28 @@ why = "The probe names the unavailable signing keys."
 required = true
 
 [[expect]]
-match = '^readiness without a usable signing key \| answer\.(publication_id: "pub-\{hex\}"|state: "[a-z-]+"|ready: true|warm_ready: (true|false)) -> -$'
+match = '^readiness without a usable signing key \| answer\.publication_id: "pub-\{hex\}" -> -$'
 why = "A failed OIDC probe returns only the error code."
+required = true
+
+[[expect]]
+match = '^readiness without a usable signing key \| answer\.ready: true -> -$'
+why = "A failed OIDC probe returns only the error code."
+required = true
+
+[[expect]]
+match = '^readiness without a usable signing key \| answer\.state: "[a-z-]+" -> -$'
+why = "A failed OIDC probe returns only the error code."
+required = true
+
+[[expect]]
+match = '^readiness without a usable signing key \| answer\.warm_ready: (true|false) -> -$'
+why = "A failed OIDC probe returns only the error code."
+required = true
+
+[[expect]]
+match = '^stop the reader \| messages(: (-|\[\]) -> (-|\[\])|\[0\]: ("reader_refresh status=ready content_sequence=1" -> -|- -> "reader_refresh status=ready content_sequence=1"))$'
+why = "Whether the reader logs its first refresh before it stops depends on timing."
 
 [fixture]
 documents = 2
@@ -40,6 +60,8 @@ snapshot = false
 name = "readiness without a usable signing key"
 http = { method = "GET", path = "/readyz" }
 requests = "local"
+# The reader warms the dataset in the background while the probe runs.
+ignore_requests = ['dataset\.lance/']
 snapshot = false
 
 [[step]]
