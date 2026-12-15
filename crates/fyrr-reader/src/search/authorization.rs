@@ -1267,14 +1267,12 @@ impl PreparedReader {
                 sql(fyrr_core::connector::API_SOURCE_ID)
             ));
         };
-        let tokens = ids
-            .iter()
-            .map(|id| sql(&identity.tokens[*id as usize]))
-            .collect::<Vec<_>>();
-        let row_acl = if tokens.is_empty() {
+        let tokens = ids.iter().map(|&id| identity.tokens[id as usize].as_str());
+        let row_acl = if ids.is_empty() {
             "false".to_owned()
         } else {
-            format!("array_has_any(readers, [{}])", tokens.join(","))
+            let list = tokens.clone().map(sql).collect::<Vec<_>>().join(",");
+            format!("array_has_any(readers, [{list}])")
         };
         let fixed = &policy.fixed_grants;
         // While a copy's rights are read again, the readers of a withheld
@@ -1290,9 +1288,16 @@ impl PreparedReader {
             .map(sql)
             .collect::<Vec<_>>()
             .join(",");
+        // Preserve the predicate order and sort only the borrowed names for grant lookups.
+        let mut held = tokens.collect::<Vec<_>>();
+        held.sort_unstable();
         let allowed = fixed
             .iter()
-            .filter(|(_, readers)| readers.iter().any(|t| tokens.contains(&sql(t))))
+            .filter(|(_, readers)| {
+                readers
+                    .iter()
+                    .any(|t| held.binary_search(&t.as_str()).is_ok())
+            })
             .map(|(s, _)| sql(s))
             .collect::<Vec<_>>();
         let source_grants = if allowed.is_empty() {
