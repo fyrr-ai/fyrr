@@ -169,13 +169,21 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
             );
         }
     }
-    if let Some(endpoint) = &config.identity.directory.endpoint
-        && secure_url(endpoint).is_none()
-    {
-        error(
-            "identity.directory.endpoint",
-            "requires HTTPS or loopback HTTP URL without credentials, query or fragment".into(),
-        );
+    let directory = &config.identity.directory;
+    let keycloak = directory.provider == DirectoryProvider::Keycloak;
+    for (path, value) in [
+        ("identity.directory.endpoint", directory.endpoint.as_deref()),
+        (
+            "identity.directory.issuer",
+            directory.issuer.as_deref().filter(|_| keycloak),
+        ),
+    ] {
+        if value.is_some_and(|url| secure_url(url).is_none()) {
+            error(
+                path,
+                "requires HTTPS or loopback HTTP URL without credentials, query or fragment".into(),
+            );
+        }
     }
     if let Some(http) = &config.reader.http {
         if secure_url(&http.public_url).is_none_or(|url| url.path() != "/mcp") {
@@ -713,22 +721,22 @@ fn directory(config: &Config, error: &mut impl FnMut(&str, String)) {
         }
     }
     if config.identity.directory.provider == DirectoryProvider::Keycloak {
-        for (path, missing) in [
-            (
-                "identity.directory.endpoint",
-                config.identity.directory.endpoint.is_none(),
-            ),
-            (
+        let directory = &config.identity.directory;
+        if directory.keycloak_realm().is_none() {
+            error(
                 "identity.directory.realm",
-                config.identity.directory.realm.is_none(),
-            ),
+                "Keycloak requires a realm of 1..=256 bytes".into(),
+            );
+        }
+        for (path, missing) in [
+            ("identity.directory.endpoint", directory.endpoint.is_none()),
             (
                 "identity.directory.credentials",
-                config.identity.directory.credentials.is_none(),
+                directory.credentials.is_none(),
             ),
             (
                 "identity.directory.verified_domains",
-                config.identity.directory.verified_domains.is_empty(),
+                directory.verified_domains.is_empty(),
             ),
             (
                 "identity.encryption_key",
@@ -753,11 +761,11 @@ fn directory(config: &Config, error: &mut impl FnMut(&str, String)) {
 fn writer_credentials(config: &Config, error: &mut impl FnMut(&str, String)) {
     let writer = &config.writer;
     if writer.credentials.iter().any(|(env, id)| {
-        env.is_empty() || env.len() > HOST_ENV_NAME_MAX || id.is_empty() || id.len() > 256
+        !valid_env_name(env) || env.len() > HOST_ENV_NAME_MAX || id.is_empty() || id.len() > 256
     }) {
         error(
             "writer.credentials",
-            "credential references must be bounded and nonempty".into(),
+            "expected an environment variable name and a nonempty credential ID, each at most 256 bytes".into(),
         );
     }
 }

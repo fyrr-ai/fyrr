@@ -609,7 +609,8 @@
           "default": false
         }
       },
-      "description": "How a namespace written through the HTTP API stores and shows its rows. Fixed\nfor the life of the namespace."
+      "description": "How a namespace written through the HTTP API stores and shows its rows. Fixed\nfor the life of the namespace.",
+      "additionalProperties": false
     },
     "StorageConfig": {
       "type": "object",

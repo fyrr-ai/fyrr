@@ -11,6 +11,9 @@ pub fn config_schema() -> Value {
         .into_generator()
         .into_root_schema_for::<crate::config::Config>()
         .to_value();
+    // Only the configuration rejects unknown write API keys. Stored settings
+    // must keep accepting additional fields from newer minor versions.
+    value["$defs"]["WriteApiSettings"]["additionalProperties"] = false.into();
     value["x-fyrr-schema-version"] = crate::config::CONFIG_SCHEMA_VERSION.to_string().into();
     value
 }

@@ -14,8 +14,7 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore};
 
-/// The longest bearer token any route takes: 16 KiB.
-pub const MAX_BEARER_BYTES: usize = 16 * 1024;
+pub use fyrr_core::config::MAX_BEARER_BYTES;
 
 /// The bearer token of a request, for every route of the reader, the write
 /// API and the writer's administration: one `Authorization` header of visible
