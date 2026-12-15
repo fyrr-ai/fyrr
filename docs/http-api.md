@@ -463,8 +463,9 @@ edits: `retreival` finds `retrieval` at 2 and under `"auto"`, not at 1.
   words fill the places, none in a document the caller is granted but some in a
   document it is not, they give their places to the next ones: up to three times for a
   term, and up to 8 such checks in a request. The caller's request filter does not
-  count, and words no document holds any more keep their places, so a caller granted
-  every document gets the same words as before.
+  count. A word that no live document holds keeps its place only while the
+  index still lists it. Deleting the last document in a segment or rebuilding
+  the index can remove the word and make room for another match.
 - The nearby words are those of every document of the index, also those the caller is
   not granted, so which granted documents a query finds can show that a word occurs in
   the namespace ([score statistics](security.md#score-statistics)). Only granted
