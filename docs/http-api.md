@@ -324,6 +324,12 @@ RFC 3339 string, `uint` as a number, `uuid` as 8-4-4-4-12 hexadecimal digits,
 columns asked for are read, in the same read as the hit's other fields, and
 only for rows the caller may read.
 
+For a listing or a single search, the reader reserves memory for the requested
+columns based on the number of hits selected. It checks the size of array
+values after reading the columns and before converting the arrays to JSON.
+If the reservation fails, the reader answers `503 busy`. Request fewer hits
+or fields to reduce the memory needed. Batches already reserve response space.
+
 ```sh
 curl https://fyrr.example.com/v1/namespaces/main/query \
   -H "Authorization: Bearer $ACCESS_TOKEN" \

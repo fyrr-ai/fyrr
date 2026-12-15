@@ -245,7 +245,7 @@ impl PreparedReader {
     }
 
     pub(crate) async fn hydrate_selected(
-        &self,
+        &mut self,
         selected: Vec<SelectedHit<'_>>,
         degraded: Vec<Lane>,
         mut telemetry: Telemetry,
@@ -355,8 +355,51 @@ impl PreparedReader {
         })
     }
 
-    async fn hydration_rows<'q>(
+    /// Reserve the columns a caller asked to return. Batches already hold a
+    /// claim for their hits. Listings and single searches know the actual
+    /// number of authorized hits only after selection.
+    fn projection_claim(
         &self,
+        fields: &[String],
+        hits: usize,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        if fields.is_empty() || self.current.response_claim.is_some() {
+            return Ok(None);
+        }
+        let settings = &self.manifest.settings;
+        let mut bytes = 0u64;
+        for name in fields {
+            // Column data, the owned hit, and its JSON encoding. The vector
+            // stays packed in the hit but is written as double precision.
+            let value = if name == "vector" {
+                u64::from(settings.embedding.dimensions) * (4 + 4 + 25)
+            } else {
+                match settings
+                    .namespace
+                    .attributes
+                    .get(name)
+                    .ok_or(PublicationRowsInvalid)?
+                {
+                    AttributeType::String | AttributeType::Bytes => {
+                        3 * fyrr_core::limits::schema::MAX_VALUE_BYTES as u64
+                    }
+                    // List payloads have no fixed width. Charge them below
+                    // once Lance has supplied their offsets.
+                    _ => 128,
+                }
+            };
+            bytes += value + 2 * name.len() as u64 + std::mem::size_of::<Value>() as u64;
+        }
+        Ok(Some(
+            self.namespace
+                .budget
+                .try_claim(bytes.saturating_mul(hits as u64))
+                .ok_or(Busy)?,
+        ))
+    }
+
+    async fn hydration_rows<'q>(
+        &mut self,
         mut selected: Vec<SelectedHit<'q>>,
         recency_text: Option<(u32, OutputMode)>,
         returned: &[String],
@@ -387,9 +430,30 @@ impl PreparedReader {
                 .into_iter()
                 .filter(|name| !returned.iter().any(|r| r == name)),
         );
+        let projection = self.projection_claim(returned, selected.len())?;
         let batch = self
             .rows_by_id(&row_ids, &columns, PublicationInvalid)
             .await?;
+        if let Some(mut claim) = projection {
+            for name in returned {
+                if let Some(items) = batch
+                    .column_by_name(name)
+                    .ok_or(PublicationRowsInvalid)?
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                {
+                    // Reserve the copies before expanding the Arrow list into JSON values.
+                    let bytes = (items.get_buffer_memory_size() as u64)
+                        .saturating_mul(3)
+                        .saturating_add(
+                            (items.values().len() as u64)
+                                .saturating_mul(std::mem::size_of::<Value>() as u64),
+                        );
+                    claim.merge(self.namespace.budget.try_claim(bytes).ok_or(Busy)?);
+                }
+            }
+            self.current.response_claim = Some(Arc::new(claim));
+        }
         let mut metadata = BTreeMap::new();
         let rows: BTreeMap<_, _> = ids(&batch)?
             .values()
