@@ -81,6 +81,14 @@ def __getattr__(name: str) -> Any:
 
 
 _METADATA_FIELDS = ("title", "author", "team", "project", "status")
+_METADATA_COLUMNS = (
+    "source_uri",
+    "source_type",
+    *_METADATA_FIELDS,
+    "created_at",
+    "updated_at",
+    "connector_map",
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -392,7 +400,7 @@ def rows_to_json(batch: pa.RecordBatch) -> list[dict[str, Any]]:
                 change[field] = row[field]
         change["readers"] = row["readers"]
         change["containers"] = row["containers"]
-        if row.get("source_uri") is not None or row.get("source_type") is not None:
+        if row["labels"] or any(row.get(name) is not None for name in _METADATA_COLUMNS):
             metadata: dict[str, Any] = {
                 "source_uri": row.get("source_uri"),
                 "source_type": row.get("source_type"),
@@ -421,6 +429,11 @@ def rows_to_json(batch: pa.RecordBatch) -> list[dict[str, Any]]:
                 if section.get("location_index") is not None:
                     location["index"] = section["location_index"]
                 entry["location"] = location
+            elif (
+                section.get("location_label") is not None
+                or section.get("location_index") is not None
+            ):
+                raise ContractViolation("a location label or index needs location_kind")
             if section.get("readers") is not None:
                 entry["readers"] = section["readers"]
             if section.get("vector") is not None:

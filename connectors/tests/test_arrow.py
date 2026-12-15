@@ -88,7 +88,7 @@ def test_pyarrow_defaults_are_refused_with_the_differences() -> None:
         check_document_changes(pa.RecordBatch.from_pylist([], schema=large))
 
 
-def test_nulls_in_non_nullable_fields_are_refused_at_any_depth() -> None:
+def test_invalid_arrow_fields_are_refused_before_projection() -> None:
     base = document_changes(
         [
             Upsert(
@@ -96,7 +96,8 @@ def test_nulls_in_non_nullable_fields_are_refused_at_any_depth() -> None:
                 source_revision="1",
                 metadata=Metadata(source_uri="x://a", source_type="t"),
                 sections=[Section(text="t")],
-            )
+            ),
+            Delete(root_id="b"),
         ]
     ).to_pylist()
     for mutate, field in [
@@ -109,6 +110,24 @@ def test_nulls_in_non_nullable_fields_are_refused_at_any_depth() -> None:
         batch = pa.RecordBatch.from_pylist(rows, schema=DOCUMENT_CHANGES_SCHEMA)
         with pytest.raises(ContractViolation, match=f"field {re.escape(field)} is not nullable"):
             check_document_changes(batch)
+
+    for column, value, message in [
+        ("location_label", SENTINEL, "location_kind"),
+        ("location_index", 0, "location_kind"),
+        *(("vector", [v], "non-finite") for v in (float("nan"), float("inf"), -float("inf"), 1e39)),
+    ]:
+        section = dict(base[0]["sections"][0], **{column: value})
+        row = dict(base[0], sections=[section])
+        with pytest.raises(ContractViolation, match=message):
+            check_document_changes(
+                pa.RecordBatch.from_pylist([row], schema=DOCUMENT_CHANGES_SCHEMA)
+            )
+    for field in ({"title": SENTINEL}, {"labels": ["a"]}, {"connector_map": "{}"}):
+        row = base[1] | field
+        with pytest.raises(ContractViolation, match="metadata"):
+            check_document_changes(
+                pa.RecordBatch.from_pylist([row], schema=DOCUMENT_CHANGES_SCHEMA)
+            )
 
 
 @pytest.mark.parametrize(

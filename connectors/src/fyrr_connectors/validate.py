@@ -9,6 +9,7 @@ fields, never values.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -144,6 +145,9 @@ def check_document_change(change: Mapping[str, Any]) -> None:
             readers = section.get("readers")
             if readers is not None:
                 check_readers("readers", readers)
+            vector = section.get("vector")
+            if vector is not None and not all(math.isfinite(value) for value in vector):
+                raise ContractViolation("vector contains a non-finite number")
             location = section.get("location")
             if location is not None:
                 check_text("location.kind", location.get("kind"), MAX_ID_BYTES)
