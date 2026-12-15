@@ -507,6 +507,9 @@ else
   # does not unify `fyrr-storage/writer-support` back on.
   reader_only_normal_features() {
     cargo clippy --locked -p fyrr --no-default-features --bin fyrr -- -D warnings || return 1
+    # The reader's unit tests compile alone, without the writer's features:
+    # a test that uses a writer-only item must be gated.
+    cargo test --locked -p fyrr-reader --lib --no-run || return 1
     local out
     out="$(cargo test --locked -p fyrr-storage --lib read_only_tests)" || {
       printf '%s\n' "$out"

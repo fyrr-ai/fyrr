@@ -807,7 +807,9 @@ fn framed(key: &str, scope: &str, prefix: &str, domain: &str, value: &str) -> St
 /// (`("ab", "c")` and `("a", "bc")`): no two inputs share a MAC, whatever key,
 /// scope, kind or value differs, a hash is the same from a fresh and from a
 /// reused hasher, and every hash is the framed HMAC of the published scheme.
-/// The API-key hashes are the same MAC in domains of their own.
+/// The API-key hashes are the same MAC in domains of their own, the stdio
+/// subject is the `key` hash of its trimmed, lowercased user, and a cursor
+/// signature verifies only for its own kind, value and namespace.
 #[test]
 fn every_hashed_input_has_its_own_framed_mac() {
     use std::collections::HashMap;
@@ -825,6 +827,33 @@ fn every_hashed_input_has_its_own_framed_mac() {
     )
     .unwrap()
     .config;
+    // The stdio subject, without and with a user.
+    let mut stdio = base.clone();
+    stdio.identity.hashing_key = Some(fyrr_core::config::SecretRef {
+        env: keys[0].0.clone(),
+    });
+    assert_eq!(stdio_principal(&stdio).unwrap(), None);
+    stdio.identity.stdio_user = Some("  Alice@Example.TEST ".into());
+    assert_eq!(
+        stdio_principal(&stdio).unwrap(),
+        Some(hash_principal(&stdio, "key", "alice@example.test").unwrap())
+    );
+    // A cursor signature verifies for its own kind, value and namespace only.
+    let signed = hash_principal(&stdio, "cursor", "page").unwrap();
+    let signature = hex::decode(&signed["cursor:".len()..]).unwrap();
+    assert_eq!(verify_hash(&stdio, "cursor", "page", &signature), Ok(()));
+    let mut elsewhere = stdio.clone();
+    elsewhere.namespace.name = "other".into();
+    for (config, kind, value) in [
+        (&stdio, "cursor", "other"),
+        (&stdio, "key", "page"),
+        (&elsewhere, "cursor", "page"),
+    ] {
+        assert_eq!(
+            verify_hash(config, kind, value, &signature),
+            Err(StorageError::StaleCursor)
+        );
+    }
     let mut rng = fyrr_test_support::testgen::Rng::new(1237);
     // The input of each MAC: key variable, scope, domain, value.
     let mut seen: HashMap<String, [String; 4]> = HashMap::new();
