@@ -24,7 +24,7 @@ impl WrappingObjectStore for MirrorStore {
 #[async_trait::async_trait]
 impl ObjectStore for MirrorStore {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        self.get_immutable(location, options, true, None).await
+        self.get_immutable(location, options, None).await
     }
     async fn get_ranges(
         &self,
@@ -84,6 +84,13 @@ pub(super) struct Fill {
     evict: bool,
 }
 
+/// How to serve a range after the local copy missed.
+enum ColdRead {
+    Whole,
+    Pages(u64),
+    Direct,
+}
+
 impl MirrorStore {
     /// A complete copy whose length or page-tree digest is not what the pinned
     /// manifest (or an explicit fill) states.
@@ -105,6 +112,62 @@ impl MirrorStore {
         Self::remove_partial(&file.with_extension("proof")).map_err(|_| Self::failure())?;
         crate::sync::lock(&self.shared.verified).remove(file);
         Self::remove_partial(file).map_err(|_| Self::failure())
+    }
+    /// Open a verified copy matching the fill or the pinned manifest.
+    /// Missing, unverified and stale copies are misses.
+    async fn current_blob(
+        &self,
+        file: &std::path::Path,
+        expected: Option<&Expected>,
+    ) -> Result<Option<(std::fs::File, std::fs::Metadata)>> {
+        while let Some((opened, metadata, verified_digest)) = self
+            .open_verified_blob(file)
+            .await
+            .map_err(|_| Self::failure())?
+        {
+            if !self.stale_blob(file, &metadata, &verified_digest, expected) {
+                return Ok(Some((opened, metadata)));
+            }
+            // Keep the stale inode open until both locks are held. If another
+            // reader replaced it, check the replacement on the next iteration.
+            let _lock = self.shared.lock.lock().await;
+            let _host = self.host_lock().await.map_err(|_| Self::failure())?;
+            if file
+                .symlink_metadata()
+                .is_ok_and(|now| now.ino() == metadata.ino())
+            {
+                self.discard_blob(file)?;
+                break;
+            }
+            drop(opened);
+        }
+        Ok(None)
+    }
+    /// Only pinned objects of a pageable class have a known `paged_size`.
+    async fn cold_route(
+        &self,
+        file: &std::path::Path,
+        paged_size: Option<u64>,
+    ) -> Result<ColdRead> {
+        let Some(size) = paged_size else {
+            return Ok(ColdRead::Whole);
+        };
+        // Replace a complete but unverified file in full.
+        if file.symlink_metadata().is_ok()
+            || (size <= self.shared.whole_bytes && self.whole_fits(file, size).await?)
+        {
+            return Ok(ColdRead::Whole);
+        }
+        if size > self.shared.max_bytes {
+            Self::remember_oversized(&self.shared.oversized, file.to_path_buf());
+            return Ok(ColdRead::Direct);
+        }
+        // The extra page map can put an otherwise fitting file over budget.
+        Ok(if self.pages_fit(size) {
+            ColdRead::Pages(size)
+        } else {
+            ColdRead::Whole
+        })
     }
     async fn pass_through_range(
         &self,
@@ -184,13 +247,15 @@ impl MirrorStore {
             return Ok(Vec::new());
         }
         let counters = self.counters.read().expect("counter scope lock").clone();
-        if !self.immutable(location) {
-            return object_store::coalesce_ranges(
+        let direct = || {
+            object_store::coalesce_ranges(
                 ranges,
                 |range| self.pass_through_range(location, range, &counters),
                 object_store::OBJECT_STORE_COALESCE_DEFAULT,
             )
-            .await;
+        };
+        if !self.immutable(location) {
+            return direct().await;
         }
         if self.absent_version_manifest(location.as_ref()) {
             return Err(Error::NotFound {
@@ -199,12 +264,7 @@ impl MirrorStore {
             });
         }
         let Some(name) = self.blob_name(&self.prefix, location.as_ref()) else {
-            return object_store::coalesce_ranges(
-                ranges,
-                |range| self.pass_through_range(location, range, &counters),
-                object_store::OBJECT_STORE_COALESCE_DEFAULT,
-            )
-            .await;
+            return direct().await;
         };
         let file = self.shared.directory.join(&name);
         let stated = self.manifest_size(&file);
@@ -246,88 +306,53 @@ impl MirrorStore {
             }
             return Ok(out);
         }
+        let coalesce = |gap| {
+            object_store::coalesce_ranges(ranges, |range| self.get_range(location, range), gap)
+        };
         if crate::sync::lock(&self.shared.oversized).contains(&file) {
-            return object_store::coalesce_ranges(
-                ranges,
-                |range| self.get_range(location, range),
-                object_store::OBJECT_STORE_COALESCE_DEFAULT,
-            )
-            .await;
+            return coalesce(object_store::OBJECT_STORE_COALESCE_DEFAULT).await;
         }
         if let Some((_, bytes)) = self.proved_ranges(&file, ranges).await {
             self.record(&counters, Io::Hit, 1);
             return Ok(bytes);
         }
-        while let Some((opened, metadata, verified_digest)) = self
-            .open_verified_blob(&file)
-            .await
-            .map_err(|_| Self::failure())?
-        {
-            if !self.stale_blob(&file, &metadata, &verified_digest, None) {
-                #[cfg(test)]
-                if location.as_ref().contains("/data/") {
-                    self.shared.test.sample_read.wait_once().await;
-                }
-                let resolved: Vec<std::ops::Range<u64>> = ranges
-                    .iter()
-                    .map(|r| {
-                        GetRange::Bounded(r.clone())
-                            .as_range(metadata.len())
-                            .map_err(|source| Error::Generic {
-                                store: "fyrr immutable mirror",
-                                source: Box::new(source),
-                            })
-                    })
-                    .collect::<Result<_>>()?;
-                let result = tokio::task::spawn_blocking(move || {
-                    Self::read_blob_ranges(&opened, &resolved, None)
+        if let Some((opened, metadata)) = self.current_blob(&file, None).await? {
+            #[cfg(test)]
+            if location.as_ref().contains("/data/") {
+                self.shared.test.sample_read.wait_once().await;
+            }
+            let resolved: Vec<std::ops::Range<u64>> = ranges
+                .iter()
+                .map(|r| {
+                    GetRange::Bounded(r.clone())
+                        .as_range(metadata.len())
+                        .map_err(|source| Error::Generic {
+                            store: "fyrr immutable mirror",
+                            source: Box::new(source),
+                        })
                 })
-                .await
-                .map_err(|_| Self::failure())??;
-                self.record(&counters, Io::Hit, 1);
-                return Ok(result);
-            }
-            let _lock = self.shared.lock.lock().await;
-            let _host = self.host_lock().await.map_err(|_| Self::failure())?;
-            if file
-                .symlink_metadata()
-                .is_ok_and(|now| now.ino() == metadata.ino())
-            {
-                self.discard_blob(&file)?;
-                break;
-            }
-            drop(opened);
+                .collect::<Result<_>>()?;
+            let result = tokio::task::spawn_blocking(move || {
+                Self::read_blob_ranges(&opened, &resolved, None)
+            })
+            .await
+            .map_err(|_| Self::failure())??;
+            self.record(&counters, Io::Hit, 1);
+            return Ok(result);
         }
         let size = stated.filter(|_| self.ranged_class(location));
-        let unverified = file.symlink_metadata().is_ok();
-        if let (Some(size), false) = (size, unverified)
-            && (size > self.shared.whole_bytes || !self.whole_fits(&file, size).await?)
-        {
-            if size > self.shared.max_bytes {
-                Self::remember_oversized(&self.shared.oversized, file);
-                return object_store::coalesce_ranges(
-                    ranges,
-                    |range| self.get_range(location, range),
-                    object_store::OBJECT_STORE_COALESCE_DEFAULT,
-                )
-                .await;
-            }
-            if self.pages_fit(size) {
+        match self.cold_route(&file, size).await? {
+            ColdRead::Direct => coalesce(object_store::OBJECT_STORE_COALESCE_DEFAULT).await,
+            ColdRead::Whole => coalesce(range::COALESCE_GAP).await,
+            ColdRead::Pages(size) => {
                 #[cfg(test)]
                 if location.as_ref().contains("/data/") {
                     self.shared.test.sample_read.wait_once().await;
                 }
-                return self
-                    .read_pages_ranges(location, ranges, size, &file, &counters)
-                    .await;
+                self.read_pages_ranges(location, ranges, size, &file, &counters)
+                    .await
             }
         }
-        object_store::coalesce_ranges(
-            ranges,
-            |range| self.get_range(location, range),
-            range::COALESCE_GAP,
-        )
-        .await
     }
     /// This mirror reading through `original` under the Lance `store_prefix`.
     pub(super) fn wrapped(&self, store_prefix: &str, original: Arc<dyn ObjectStore>) -> Self {
@@ -359,7 +384,6 @@ impl MirrorStore {
         self.get_immutable(
             location,
             options,
-            false,
             Some(Fill {
                 expected: Expected {
                     size,
@@ -381,28 +405,26 @@ impl MirrorStore {
         &self,
         location: &Path,
         options: GetOptions,
-        paged: bool,
         fill: Option<Fill>,
     ) -> Result<GetResult> {
-        let blob_name = self.blob_name(&self.prefix, location.as_ref());
-        let expected = blob_name
-            .as_deref()
-            .and_then(|name| self.files.as_ref()?.get(name).cloned());
-        let Some(expected) = expected else {
-            return Ok(self.answer(location, options, paged, fill).await?.0);
+        let name = self.blob_name(&self.prefix, location.as_ref());
+        let Some((key, expected)) = name
+            .as_ref()
+            .and_then(|n| self.files.as_ref()?.get_key_value(n))
+        else {
+            return Ok(self
+                .answer(location, name.as_deref(), options, fill)
+                .await?
+                .0);
         };
         let range = match &options.range {
             Some(range) => Self::within(range, expected.size)?,
             None => 0..expected.size,
         };
         let head = options.head;
-        let (result, verified) = self.answer(location, options, paged, fill).await?;
-        let whole_digest = (!head && !verified && range == (0..expected.size)).then(|| {
-            (
-                blob_name.expect("blob name present when expected is Some"),
-                expected.digest,
-            )
-        });
+        let (result, verified) = self.answer(location, Some(key), options, fill).await?;
+        let whole_digest = (!head && !verified && range == (0..expected.size))
+            .then(|| (key.clone(), expected.digest.clone()));
         Self::exact(result, expected.size, range, head, whole_digest)
     }
     /// `range` of an object of `size` bytes, refused when it reaches past the end.
@@ -603,17 +625,13 @@ impl MirrorStore {
         result.payload = GetResultPayload::Stream(exact.boxed());
         Ok(result)
     }
-    /// The answer of [`Self::get_immutable`], checked there. With `paged`, a
-    /// head of a pinned `data/` or `_indices/` file is answered from the
-    /// manifest and a ranged read of one is served in pages, or downloads a
-    /// small file whole when it fits; without it, a miss downloads the
-    /// complete file. The boolean reports whether the answer was already
-    /// verified against the manifest digest (mirror blob, head, or paged read).
+    /// Serve a read and report whether it was verified. A fill always needs
+    /// the complete file. Other reads may use a manifest head or pages.
     async fn answer(
         &self,
         location: &Path,
+        name: Option<&str>,
         options: GetOptions,
-        paged: bool,
         fill: Option<Fill>,
     ) -> Result<(GetResult, bool)> {
         // Test-only gate on a real native data-file read, including mirror hits.
@@ -640,7 +658,7 @@ impl MirrorStore {
                 source: "not a version manifest of the publication".into(),
             });
         }
-        let Some(name) = self.blob_name(&self.prefix, location.as_ref()) else {
+        let Some(name) = name else {
             return Ok((
                 self.pass_through(location, options, &counters).await?,
                 false,
@@ -649,7 +667,7 @@ impl MirrorStore {
         let file = self.shared.directory.join(name);
         let size = self
             .manifest_size(&file)
-            .filter(|_| paged && self.ranged_class(location));
+            .filter(|_| fill.is_none() && self.ranged_class(location));
         if let Some(size) = size
             && options.head
         {
@@ -681,62 +699,32 @@ impl MirrorStore {
             self.record(&counters, Io::Hit, 1);
             return Ok((result, true));
         }
-        while let Some((opened, metadata, verified_digest)) = self
-            .open_verified_blob(&file)
-            .await
-            .map_err(|_| Self::failure())?
-        {
-            if !self.stale_blob(
-                &file,
-                &metadata,
-                &verified_digest,
-                fill.as_ref().map(|f| &f.expected),
-            ) {
-                let result = Self::blob_result(location, file, options, opened, metadata)?;
-                self.record(&counters, Io::Hit, 1);
-                return Ok((result, true));
-            }
-            // Only the copy found stale is discarded. One another reader put
-            // in its place meanwhile is checked as this one was: served if it
-            // matches the manifest's size and digest, discarded otherwise. The
-            // copy is held open until then, so its inode is not reused.
-            let _lock = self.shared.lock.lock().await;
-            let _host = self.host_lock().await.map_err(|_| Self::failure())?;
-            if file
-                .symlink_metadata()
-                .is_ok_and(|now| now.ino() == metadata.ino())
-            {
-                self.discard_blob(&file)?;
-                break;
-            }
-            drop(opened);
+        let expected = fill.as_ref().map(|f| &f.expected);
+        if let Some((opened, metadata)) = self.current_blob(&file, expected).await? {
+            let result = Self::blob_result(location, file, options, opened, metadata)?;
+            self.record(&counters, Io::Hit, 1);
+            return Ok((result, true));
         }
-        // A complete file that failed verification is downloaded again whole.
-        let unverified = file.symlink_metadata().is_ok();
-        // A small data file is downloaded whole when the mirror has room for
-        // it; otherwise, as a larger one, in pages or past the mirror.
-        if let (Some(size), Some(range), false) = (size, &options.range, unverified)
-            && (size > self.shared.whole_bytes || !self.whole_fits(&file, size).await?)
-        {
-            if size > self.shared.max_bytes {
-                Self::remember_oversized(&self.shared.oversized, file);
-                return Ok((
-                    self.pass_through(location, options, &counters).await?,
-                    false,
-                ));
-            }
-            // An object that fits the mirror whole but not with its page map
-            // is downloaded whole below: pages could not keep it.
-            if self.pages_fit(size) {
-                let range = range.as_range(size).map_err(|source| Error::Generic {
-                    store: "fyrr immutable mirror",
-                    source: Box::new(source),
-                })?;
-                return Ok((
-                    self.read_pages(location, range, size, &file, &counters)
-                        .await?,
-                    true,
-                ));
+        if let Some(range) = &options.range {
+            match self.cold_route(&file, size).await? {
+                ColdRead::Direct => {
+                    return Ok((
+                        self.pass_through(location, options, &counters).await?,
+                        false,
+                    ));
+                }
+                ColdRead::Pages(size) => {
+                    let range = range.as_range(size).map_err(|source| Error::Generic {
+                        store: "fyrr immutable mirror",
+                        source: Box::new(source),
+                    })?;
+                    return Ok((
+                        self.read_pages(location, range, size, &file, &counters)
+                            .await?,
+                        true,
+                    ));
+                }
+                ColdRead::Whole => {}
             }
         }
         let object = self
