@@ -274,6 +274,27 @@ exceptions: a run that is late (due for an hour) works `step_max_duration`
 first, and a namespace maintained by another process or an admin command keeps
 its lease until that ends.
 
+The acknowledgment of a write, even of one row, can therefore take as long as
+one step: up to `step_max_duration` (5 minutes by default,
+[`[writer.maintenance]`](reader-writer.md#writermaintenance-writerserve)) plus
+its own publication. A late run looks at no waiting write for half a
+`step_max_duration` or 30 seconds, whichever is shorter, before it gives way
+after the step in progress. The work listed below as not bounded by a step can
+take longer. The server waits 10 minutes for the publication of a request and
+then answers `503 busy`, with nothing written, or `503 outcome_unknown` when
+its publication had begun ([errors](http-api.md#errors)). A client that writes
+sets its timeout above 10 minutes, or treats its own timeout as an unknown
+outcome; the default timeout of the
+[Python](https://github.com/fyrr-ai/fyrr/blob/main/clients/python/README.md#connections-and-timeouts)
+and [TypeScript](https://github.com/fyrr-ai/fyrr/blob/main/clients/typescript/README.md#connections-and-timeouts)
+clients is 30 seconds. An operator shortens the wait by lowering
+`writer.maintenance.step_max_duration`, for example to `1m`. Each step then does
+less: its work is sized to half of it, so the same maintenance takes more
+steps, each a publication of its own; a vector model grows to fewer
+partitions, an encode or compaction step takes fewer rows, and a full-text
+index keeps more, smaller segments. A fragment that does not fit a step is
+still rewritten or encoded whole (below).
+
 Steps of the vector and full-text indexes and of compaction are sized to
 `step_max_duration`, but a fragment is rewritten or encoded whole. The size of a
 full-text step is an estimate from the bytes of the index files
