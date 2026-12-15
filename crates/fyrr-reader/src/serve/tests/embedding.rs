@@ -884,6 +884,64 @@ async fn a_warm_flat_scan_decodes_bounded_batches_on_storage() {
     );
 }
 
+#[tokio::test]
+#[ignore = "real publication and a hybrid scan held in a synchronous poll"]
+async fn a_cancelled_hybrid_scan_keeps_its_claims_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").unwrap();
+    let mut config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    config.reader.concurrency = 1;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    let hooks = reader.test_hooks.clone();
+    let pin = reader.generation.publication.mirror_pin.clone();
+    let reservation = Arc::downgrade(&reader.generation.reservation);
+    let service = start(reader).await.unwrap();
+    let claims = || {
+        (
+            service.native_slots.available_permits(),
+            reservation.strong_count(),
+            pin.request_count(),
+        )
+    };
+    assert_eq!(claims(), (1, 1, 0));
+    let call = ToolCall::parse(
+        "search",
+        json!({
+            "query": "row", "vector": vec![1.0; 1024], "exact": true, "limit": 1
+        }),
+    )
+    .unwrap();
+    hooks.hybrid_scan.enabled.store(true, Ordering::SeqCst);
+    let token = CancellationToken::new();
+    let reply = submit(&service, call, Duration::from_secs(60), &token).await;
+    let held = tokio::time::timeout(Duration::from_secs(20), async {
+        hooks.hybrid_scan.entered.notified().await;
+        token.cancel();
+        let answer = reply.await;
+        hooks.request_finished.notified().await;
+        (answer, claims())
+    })
+    .await;
+    hooks.hybrid_scan.release.add_permits(1);
+    let (answer, during) = held.unwrap();
+    assert_eq!(
+        answer.unwrap().structured_content.unwrap()["code"],
+        "cancelled"
+    );
+    // The parent has returned its reader. Only the scan still needs the
+    // slot, a reference to the template's reservation and a request pin.
+    assert_eq!(during, (0, 2, 1));
+    drop(
+        tokio::time::timeout(Duration::from_secs(10), service.native_slots.acquire())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(claims(), (1, 1, 0));
+}
+
 /// Leaves `bytes` of the reader's preparation pool free while the permit lives.
 fn leave_free(reader: &PreparedReader, bytes: u64) -> tokio::sync::OwnedSemaphorePermit {
     let permits = &reader.namespace.budget.permits;

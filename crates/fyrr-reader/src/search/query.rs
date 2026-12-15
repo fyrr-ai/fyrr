@@ -661,14 +661,23 @@ impl PreparedReader {
             {
                 // Both lanes are ready now. A join on the caller's task makes
                 // synchronous vector work stall the text scan and key reads.
-                // Dropping the set cancels the scan with the request.
                 let dataset = self.dataset.clone();
                 let selected = self.selected_rows().clone();
                 let query = query.to_string();
                 let text = text.clone();
                 let source = source.to_owned();
+                // Dropping the set aborts the scan, but a synchronous poll can
+                // outlive the request. Keep its claims until the task exits.
+                let pin = self.generation.publication.mirror_pin.request();
+                let reservation = self.generation.reservation.clone();
+                let slot = self.current.execution_slot.clone();
                 let mut scan = tokio::task::JoinSet::new();
+                #[cfg(test)]
+                let hooks = self.test_hooks.clone();
                 scan.spawn(async move {
+                    let _claims = (pin?, reservation, slot);
+                    #[cfg(test)]
+                    hooks.hybrid_scan.block_once();
                     Self::lexical(
                         &dataset,
                         &selected,

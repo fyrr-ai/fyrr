@@ -587,6 +587,7 @@ async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
     for test in [
         "an_index_search_batch_claims_no_flat_scan_on_storage",
         "a_warm_flat_scan_decodes_bounded_batches_on_storage",
+        "a_cancelled_hybrid_scan_keeps_its_claims_on_storage",
     ] {
         reader_test_on(&config, &format!("serve::tests::embedding::{test}"));
     }

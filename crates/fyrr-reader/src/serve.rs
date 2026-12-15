@@ -168,6 +168,15 @@ impl Default for TestGate {
 }
 #[cfg(test)]
 impl TestGate {
+    /// Keep a synchronous poll running even when its task is aborted.
+    pub(crate) fn block_once(&self) {
+        if self
+            .enabled
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(self.hold()));
+        }
+    }
     pub(crate) async fn wait(&self) {
         if self.enabled.load(std::sync::atomic::Ordering::SeqCst) {
             self.hold().await;
@@ -216,6 +225,7 @@ pub(crate) struct TestHooks {
     pub(crate) admission_scan: TestGate,
     pub(crate) partition_walk: TestGate,
     pub(crate) filter_scan: TestGate,
+    pub(crate) hybrid_scan: TestGate,
     pub(crate) hydration: TestGate,
     pub(crate) takes: std::sync::Mutex<Option<RecordedTakes>>,
     pub(crate) admission_probe: std::sync::Mutex<Option<AdmissionProbe>>,

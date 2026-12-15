@@ -359,6 +359,12 @@
           "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage"
         ]
       },
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_cancelled_hybrid_scan_keeps_its_claims_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::embedding::tools_a_warm_flat_scan_decodes_bounded_batches_on_storage"
+        ]
+      },
       "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_warm_flat_scan_decodes_bounded_batches_on_storage": {
         "tier": "quick",
         "parents": [
