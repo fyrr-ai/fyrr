@@ -1024,6 +1024,10 @@ impl PreparedReader {
         Err(AuthorizationUnavailable)
     }
 
+    /// The HTTP subject key, or `None` over stdio.
+    pub(crate) fn http_subject(&self) -> Option<&str> {
+        self.scope.http_key().map(String::as_str)
+    }
     pub(crate) fn principal(&self) -> Result<String> {
         if let Some(principal) = self.scope.principal() {
             Ok(principal.to_owned())

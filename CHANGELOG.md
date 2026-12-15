@@ -1295,6 +1295,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- Over HTTP, a `fetch` cursor worked for every subject of one principal, so the
+  new secret of a rotated API key continued the earlier secret's cursors. It is
+  now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the
+  first page again. Stdio cursors are unchanged.
 - Restoring an older publication keeps the order of attributes added since
   that publication. Previously, a concurrent API write could silently swap
   values between attributes of the same type. If a queued write encounters

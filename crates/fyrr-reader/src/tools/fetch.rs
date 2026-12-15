@@ -7,9 +7,15 @@ pub(super) struct SharedFetch {
 
 impl PreparedReader {
     /// A namespace deleted and created again reaches the same Lance versions,
-    /// so the MAC also covers the incarnation.
+    /// so the MAC also covers the incarnation. Several HTTP subjects can act as
+    /// one principal, so over HTTP it covers the subject, in its own domain.
     fn cursor_mac_input(&self, payload: &str) -> String {
-        format!("fyrr-fetch-2:{}:{payload}", self.manifest.incarnation)
+        let incarnation = &self.manifest.incarnation;
+        match self.http_subject() {
+            // A subject key has a fixed length.
+            Some(subject) => format!("fyrr-fetch-http-1:{incarnation}:{subject}:{payload}"),
+            None => format!("fyrr-fetch-2:{incarnation}:{payload}"),
+        }
     }
     fn encode_cursor(&self, cursor: &FetchCursor) -> Result<String> {
         let payload = serde_json::to_string(cursor).map_err(|_| StorageUnavailable)?;
