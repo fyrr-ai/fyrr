@@ -392,8 +392,13 @@ whose minimum is in another series than the installed SDK, or newer than
 it, and refuses every provider when the installed `fyrr-connectors` is in
 another series than the one this build loads. `fyrr writer providers` names
 that series. Pin the dependency to one series
-(`fyrr-connectors>=0.1.3,<0.2`). Contract documents carry `major.minor` too:
-a newer minor only adds optional fields.
+(`fyrr-connectors>=0.1.3,<0.2`). The writer compares the numeric release of
+the installed SDK. A missing patch counts as zero, so `0.1+build.9` counts
+as `0.1.0`.
+
+Contract documents use `major.minor`. Both numbers use ASCII decimal digits
+without leading zeros and range from 0 to 65535. A newer minor only adds
+optional fields.
 
 This fyrr needs the SDK wheel of its own release, installed from the release,
 or `[tool.uv.sources]` pointing at `connectors/` in a checkout, as

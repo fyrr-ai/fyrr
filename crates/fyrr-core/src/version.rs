@@ -83,10 +83,13 @@ impl JsonSchema for SchemaVersion {
     }
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Canonical u16. An absolute end also excludes the final newline
+        // that some JSON Schema validators allow before '$'.
+        const PART: &str = r"(?:0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])";
         schemars::json_schema!({
             "description": "Contract schema version `<major>.<minor>`. Readers accept any minor of their major and reject other majors.",
             "type": "string",
-            "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+            "pattern": format!(r"^{PART}\.{PART}(?![\s\S])")
         })
     }
 }
@@ -324,8 +327,10 @@ mod tests {
     /// every version writes the one text that parses back to it.
     #[test]
     fn versions_parse_exactly_by_the_documented_grammar_and_round_trip() {
+        let schema = serde_json::to_value(schemars::schema_for!(SchemaVersion)).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
         let mut rng = fyrr_test_support::testgen::Rng::new(53);
-        let alphabet = ['0', '1', '6', '9', '5', '.', '.', '+', '-', ' '];
+        let alphabet = ['0', '1', '6', '9', '5', '.', '.', '+', '-', ' ', '\n', '٠'];
         for case in 0..50_000 {
             let text = if rng.chance(0.3) {
                 // Around the bound of each number.
@@ -339,6 +344,11 @@ mod tests {
             };
             let parsed = text.parse::<SchemaVersion>().ok();
             assert_eq!(parsed, documented(&text), "case {case}: {text:?}");
+            assert_eq!(
+                validator.is_valid(&serde_json::json!(text)),
+                parsed.is_some(),
+                "schema: {text:?}"
+            );
             if let Some(version) = parsed {
                 assert_eq!(version.to_string(), text, "case {case}: not canonical");
             }

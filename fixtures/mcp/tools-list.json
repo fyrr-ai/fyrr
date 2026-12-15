@@ -640,8 +640,8 @@
             "type": "object",
             "properties": {
               "schema_version": {
-                "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
-                "type": "string"
+                "type": "string",
+                "const": "4.1"
               },
               "publication_id": {
                 "type": "string"
@@ -1138,8 +1138,8 @@
             "type": "object",
             "properties": {
               "schema_version": {
-                "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
-                "type": "string"
+                "type": "string",
+                "const": "4.1"
               },
               "publication_id": {
                 "type": "string"
@@ -1410,8 +1410,8 @@
             "type": "object",
             "properties": {
               "schema_version": {
-                "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
-                "type": "string"
+                "type": "string",
+                "const": "4.1"
               },
               "publication_id": {
                 "type": "string"
@@ -1796,8 +1796,8 @@
             "type": "object",
             "properties": {
               "schema_version": {
-                "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
-                "type": "string"
+                "type": "string",
+                "const": "4.1"
               },
               "publication_id": {
                 "type": "string"

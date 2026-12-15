@@ -639,7 +639,17 @@ fn strip_numeric_formats(value: &mut Value) {
     }
 }
 
-fn tool(name: &str, description: String, mut input: Value, output: Value, title: &str) -> Value {
+fn tool(
+    name: &str,
+    description: String,
+    mut input: Value,
+    mut output: Value,
+    title: &str,
+) -> Value {
+    // Each tool advertises exactly the version this reader emits. Avoid
+    // repeating the full contract version grammar in every output.
+    output["properties"]["metadata"]["properties"]["schema_version"] =
+        json!({"type": "string", "const": MCP_CONTRACT_VERSION});
     // Only the published read tools narrow the comparison value here. The
     // request decoder also walks write conditions, which allow row references.
     if let Some(variants) = input

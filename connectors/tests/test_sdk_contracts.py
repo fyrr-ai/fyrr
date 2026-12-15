@@ -128,18 +128,23 @@ for check in checks:
 
 
 @pytest.mark.parametrize(
-    ("minimum", "refusal"),
+    ("installed", "minimum", "refusal"),
     [
-        ("0.1.0", None),
-        ("0.1.3", None),
-        ("0.1.4", "newer than the installed SDK"),
-        ("0.2.0", "must be in SDK series 0.1"),
-        ("1.0.0", "must be in SDK series 0.1"),
+        ("0.1+build.9", "0.1.4", "newer than the installed SDK"),
+        ("0.2.0", "0.1.0", "installed SDK must be in SDK series 0.1"),
+        ("0.1", "0.1.0", None),
+        ("0.1.3rc1", "0.1.3", None),
+        ("0.1.3", "0.1.0", None),
+        ("0.1.3", "0.1.3", None),
+        ("0.1.3", "0.1.4", "newer than the installed SDK"),
+        ("0.1.3", "0.2.0", "must be in SDK series 0.1"),
+        ("0.1.3", "1.0.0", "must be in SDK series 0.1"),
     ],
-    ids=["oldest", "installed", "newer", "next-series", "stable-series"],
 )
-def test_testkit_requires_a_minimum_in_the_installed_series(monkeypatch, minimum, refusal):
-    monkeypatch.setattr(testkit.runtime, "sdk_version", lambda: "0.1.3")
+def test_testkit_requires_a_minimum_in_the_installed_series(
+    monkeypatch, installed, minimum, refusal
+):
+    monkeypatch.setattr(testkit.runtime, "sdk_version", lambda: installed)
     info = sample_provider.info()
     info["min_sdk_version"] = minimum
     if refusal is None:

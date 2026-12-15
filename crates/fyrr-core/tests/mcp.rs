@@ -400,6 +400,12 @@ fn tools_have_names_annotations_and_version() {
             "{name}"
         );
         assert_eq!(tool["outputSchema"]["type"], json!("object"), "{name}");
+        let metadata = &tool["outputSchema"]["properties"]["metadata"];
+        assert_eq!(
+            metadata["properties"]["schema_version"]["const"],
+            tool["_meta"][META_SCHEMA_VERSION_KEY],
+            "{name}"
+        );
     }
 }
 

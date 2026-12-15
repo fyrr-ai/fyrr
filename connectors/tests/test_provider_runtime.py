@@ -33,6 +33,10 @@ LIMITS = {"max_rows": 100, "max_bytes": 1 << 20, "document_max_bytes": 1 << 16}
 def test_provider_info_derives_kinds_and_config_schema() -> None:
     info = sample_provider.info()
     testkit.check_provider_info(info)
+    testkit.check_provider_info({**info, "schema_version": "2.65535"})
+    for version in ("3.0", "2.65536", "2.00", "2.0\n"):
+        with pytest.raises(AssertionError, match="schema_version"):
+            testkit.check_provider_info({**info, "schema_version": version})
     assert info["sync_kinds"] == ["content", "reconcile"]
     assert info["connector"] == "sample_provider:SampleConnector"
     assert info["config_schema"]["settings"]["properties"]["api_token"]["x-fyrr-secret"] is True

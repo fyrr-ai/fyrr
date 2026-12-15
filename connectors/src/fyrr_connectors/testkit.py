@@ -24,7 +24,13 @@ from .config import SECRET_MARK
 from .connector import Limits, SyncKind
 from .runtime import provider_entry_point as provider_entry_point
 from .validate import ContractViolation, check_batch
-from .versions import SDK_SERIES, sdk_series
+from .versions import (
+    PROVIDER_CONTRACT_VERSION,
+    SDK_SERIES,
+    _sdk_release,
+    contract_major,
+    sdk_series,
+)
 
 #: fyrr's default bounds: 256 rows or entries and 256 MiB per batch, and its
 #: default `writer.document_max_bytes`.
@@ -72,13 +78,21 @@ def check_provider_info(info: Mapping[str, Any], entry_point: str | None = None)
         entry_point is None or info["name"] == entry_point,
         "the metadata name must equal the entry point name",
     )
+    _require(
+        contract_major(info["schema_version"]) == contract_major(PROVIDER_CONTRACT_VERSION),
+        "unsupported provider schema_version major",
+    )
     minimum = tuple(int(part) for part in info["min_sdk_version"].split("."))
     _require(
         sdk_series(info["min_sdk_version"]) == SDK_SERIES,
         f"min_sdk_version must be in SDK series {SDK_SERIES}",
     )
-    installed = tuple(int(part) for part in runtime.sdk_version().split(".")[:3])
-    _require(minimum <= installed, "min_sdk_version is newer than the installed SDK")
+    installed = runtime.sdk_version()
+    _require(
+        sdk_series(installed) == SDK_SERIES,
+        f"installed SDK must be in SDK series {SDK_SERIES}",
+    )
+    _require(minimum <= _sdk_release(installed), "min_sdk_version is newer than the installed SDK")
     for field_name in ("connection_types", "sync_kinds"):
         values = info[field_name]
         _require(values and len(set(values)) == len(values), f"{field_name} empty or duplicated")
