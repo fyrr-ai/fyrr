@@ -56,11 +56,11 @@ impl ControlLimits {
 /// per-minute limits.
 pub(super) async fn count_principal(
     state: &HttpState,
-    h: &fyrr_core::config::HttpConfig,
     deadline: tokio::time::Instant,
     principal: String,
     groups: Vec<String>,
 ) -> Result<(), Response> {
+    let h = state.http();
     let mut limits = timeout_at(deadline, state.limits.lock()).await?;
     limits.expire(Instant::now());
     let mut keys = vec![(format!("user:{principal}"), h.user_requests_per_minute)];
