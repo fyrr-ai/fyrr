@@ -561,9 +561,12 @@ It also stops once it has searched every partition that holds one of the
 caller's rows, so a caller whose rows sit in fewer partitions than either
 bound searches all of them.
 
-A caller who may read every indexed row of a segment is bound by the first
-rule only: it searches `nprobes` partitions, or one or two more when the
-nearest ones are smaller than average. The indexed rows of a segment also
+In a segment whose indexed rows it may all read, a caller is bound by the
+first rule only: it searches `nprobes` partitions, or more when the nearest
+ones are smaller than average. Its search as a whole is the same as with
+`probe_widening = 1` only if it may read every indexed row of every segment:
+one segment whose walk the second rule cuts short ends the search after one
+pass for all segments (see below). The indexed rows of a segment also
 count rows no caller reads: rows deleted since the index was built, the state
 markers the writer keeps for deleted documents, and the rows of a retired
 source until it is purged. They lower *s* for every caller, so a caller who
@@ -575,12 +578,16 @@ defaults (`nprobes` 256, `0.35`), 257 instead of about 259 partitions at 1 %,
 
 A search whose walk the second rule cut short in any segment (it stopped
 before the first rule would have, with partitions holding the caller's rows
-left) rescores its pool once. When the rows at the cutoff of that pool all
-tie, it does not double the pool and search again, as other searches do up to
-sixteen times the 75 candidates: it answers with the tied rows in key order
-and counts the tie in `dense_tie_bound_hits` of its telemetry. Such a search
-therefore never searches more partitions or rescores more rows than the same
-search with `probe_widening = 1`.
+left) makes one pass. When the rows at the cutoff of its pool all tie, it does
+not double the pool and search again, as other searches do up to sixteen
+times the 75 candidates: it answers with the tied rows in key order and counts
+the tie in `dense_tie_bound_hits` of its telemetry. Per query, such a search
+searches a prefix of the partitions that the same search with
+`probe_widening = 1` searches, rescores no more vectors and makes one pass.
+The rows it finds can differ, so the vector, key and document pages it reads
+can differ in either direction: on a reader whose local copy is still
+filling, one query can request a page from storage that the other setting
+would not.
 
 The first rule alone makes a caller who may read a small share of the rows
 search about `nprobes` ÷ *s* partitions, and one whose few rows are spread over
