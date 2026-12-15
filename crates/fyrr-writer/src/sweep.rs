@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use fyrr_core::config::{Config, is_namespace_name};
 use fyrr_core::limits::{Json, VERSION_GRACE, json_len};
 use fyrr_core::publication::{ContentManifest, PolicyArtifact, ServingHead};
-use fyrr_reader::storage::{deployment_root, list_namespaces, namespace_store, optional_head};
+use fyrr_storage::{deployment_root, list_namespaces, namespace_store, optional_head};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -304,7 +304,7 @@ mod tests {
         let (store, ns_root) = namespace_store(&config).unwrap();
         let maintained_head = optional_head(&config).await.unwrap().unwrap();
         let gets = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let hooked = fyrr_reader::storage::hooked::Hooked::new(store).on_get({
+        let hooked = fyrr_storage::hooked::Hooked::new(store).on_get({
             let gets = gets.clone();
             move |inner, path, options| {
                 gets.lock().unwrap().push(path.to_string());

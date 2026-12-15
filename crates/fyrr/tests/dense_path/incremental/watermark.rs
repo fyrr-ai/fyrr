@@ -80,14 +80,14 @@ async fn all_kinds() -> (PathBuf, PathBuf, FixtureRoot) {
 
 async fn lose_cursor(config: &Path, kind: SyncKind) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = format!("incremental-{}.json", kind.as_str());
     store.delete(&ns.join("cursors").join(path)).await.unwrap();
 }
 
 async fn clean_log(config: &Path) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     for id in envelope_ids(config).await {
         let path = ns.clone().join("envelopes").join(format!("{id}.json"));
         store.delete(&path).await.unwrap();
@@ -262,7 +262,7 @@ async fn incremental_refusals_before_the_first_content_are_bounded_on_storage() 
     drop_other_sources(&worker).await;
     let head = async || {
         let loaded = fyrr_core::config::load(&commit).unwrap();
-        fyrr_reader::storage::optional_head(&loaded.config)
+        fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap()
@@ -523,7 +523,7 @@ async fn incremental_copies_and_new_namespaces_start_without_a_watermark_on_stor
         .collect();
     let export = root.join("export");
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     super::super::namespaces::export_namespace(store.as_ref(), &ns, &export).await;
     command(
         &commit,
@@ -814,7 +814,7 @@ async fn incremental_a_manifest_without_watermarks_is_refused_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let manifest = publication(&commit).await.0.content.unwrap().manifest;
     let path = object_store::path::Path::from(format!("{ns}/{manifest}"));
     let whole = stored(&commit).await;
@@ -972,7 +972,7 @@ async fn incremental_a_purge_deletes_the_files_no_kept_version_names_on_storage(
     let (taken, rejected) = (of(&log, &applied), of(&log, &refused));
     let waits = of(&log, &waits);
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let data = |name: &str| object_store::path::Path::from(format!("{ns}/dataset.lance/{name}"));
     let file = |e: &PreparedEnvelope| match &e.payload {
         EnvelopePayload::Content(payload) => payload.fragments[0].files[0].path.clone(),
@@ -1097,7 +1097,7 @@ async fn incremental_many_publications_leave_no_evidence_on_storage() {
         "{after}"
     );
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let evidence: Vec<_> = store
         .list(Some(&ns.join("evidence")))
         .try_collect()
@@ -1123,7 +1123,7 @@ async fn incremental_many_publications_leave_no_evidence_on_storage() {
 /// maintain` fails and deletes no envelope, also when all of them are old.
 async fn refuses_a_newer_manifest(worker: &Path, commit: &Path) {
     let loaded = fyrr_core::config::load(worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let manifest = publication(commit).await.0.content.unwrap().manifest;
     let path = object_store::path::Path::from(format!("{ns}/{manifest}"));
     let current = stored(commit).await;
@@ -1241,7 +1241,7 @@ async fn incremental_a_manifest_with_receipt_sets_is_read_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let manifest = publication(&commit).await.0.content.unwrap().manifest;
     let path = object_store::path::Path::from(format!("{ns}/{manifest}"));
     let sets = ns.clone().join("evidence").join("1-x.json");

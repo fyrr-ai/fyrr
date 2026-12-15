@@ -140,7 +140,7 @@ pub(super) fn dies(
 
 pub(super) async fn lose_cursor(config: &Path) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     store
         .delete(&ns.join("cursors").join("incremental-members.json"))
         .await
@@ -150,7 +150,7 @@ pub(super) async fn lose_cursor(config: &Path) {
 /// Truncates the object at `path`, and gives what it held.
 pub(super) async fn truncate(config: &Path, path: &object_store::path::Path) -> Vec<u8> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, _) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let bytes = store.get(path).await.unwrap().bytes().await.unwrap();
     store
         .put(path, bytes.slice(..bytes.len() / 2).into())
@@ -255,7 +255,7 @@ async fn incremental_a_members_read_counts_once_its_cursor_write_confirmed_it_on
     let dead: Vec<_> = parts(&worker).await;
     fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
     command(&commit, &["writer", "maintain"]);
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -418,7 +418,7 @@ async fn incremental_a_lost_members_cursor_waits_for_a_publication_in_flight_on_
 async fn incremental_an_unreadable_members_envelope_holds_its_source_on_storage() {
     let (worker, commit, root) = published();
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     for broken in 0..5 {
         let epoch = 2 * broken as u64 + 2;
         members(&root, epoch, false);
@@ -539,8 +539,8 @@ async fn incremental_members_of_a_newer_minor_connector_are_published_on_storage
         panic!("a members part")
     };
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -705,7 +705,7 @@ async fn incremental_a_copy_reads_its_members_again_on_storage() {
 /// Whether the head of `config` still names a recovery gate.
 async fn recovering(config: &Path) -> bool {
     let loaded = fyrr_core::config::load(config).unwrap();
-    fyrr_reader::storage::optional_head(&loaded.config)
+    fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap()
@@ -718,8 +718,8 @@ async fn recovering(config: &Path) -> bool {
 /// when `members` is set.
 async fn gated_members(to: &Path, members: bool) -> Option<fyrr_core::identity::IdentityInput> {
     let loaded = fyrr_core::config::load(to).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -816,7 +816,7 @@ async fn incremental_a_members_read_reads_no_log_on_storage() {
 pub(super) async fn input_objects(config: &Path) -> BTreeSet<String> {
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut found = BTreeSet::new();
     for prefix in ["members", "grants", "directory"] {
         let listed: Vec<_> = store
@@ -827,7 +827,7 @@ pub(super) async fn input_objects(config: &Path) -> BTreeSet<String> {
         found.extend(
             listed
                 .iter()
-                .map(|o| fyrr_reader::storage::relative_path(&o.location, &ns)),
+                .map(|o| fyrr_storage::relative_path(&o.location, &ns)),
         );
     }
     found
@@ -837,8 +837,8 @@ pub(super) async fn input_objects(config: &Path) -> BTreeSet<String> {
 /// head that names it.
 pub(super) async fn named(config: &Path) -> (BTreeSet<String>, ServingHead) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -882,7 +882,7 @@ pub(super) fn refusing(
 /// Deletes `objects`, as a delete does that lands after its sender's lease.
 async fn delete(config: &Path, objects: &BTreeSet<String>) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     for object in objects {
         store
             .delete(&object_store::path::Path::from(format!("{ns}/{object}")))

@@ -1,6 +1,6 @@
 use super::*;
-use crate::storage::{API_KEYS_FILE, hooked};
 use fyrr_core::parse_contract;
+use fyrr_storage::{API_KEYS_FILE, hooked};
 
 struct Heads {
     inner: Arc<object_store::memory::InMemory>,

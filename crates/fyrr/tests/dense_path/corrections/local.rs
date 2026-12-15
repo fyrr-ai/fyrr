@@ -29,7 +29,7 @@ async fn local_operation_boundaries_preserve_durability_and_release_killed_write
     );
     let written = gate.entered();
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = namespace.join("head.json");
     // This process is uninstrumented and the child is still at the after-write
     // gate. Reading and retrying prove that the actual durable lock was released.
@@ -164,10 +164,10 @@ async fn bulk_fixture_versions_remain_private_and_support_later_cas() {
     use std::os::unix::fs::PermissionsExt;
     let (config, _root) = setup_on(Backend::Local);
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let a = namespace.clone().join("fixture").join("a.json");
     let b = namespace.join("fixture").join("b.json");
-    fyrr_reader::storage::test_store::seed_local_fixture(
+    fyrr_storage::test_store::seed_local_fixture(
         &loaded.config,
         vec![
             (a.clone(), b"first".to_vec()),

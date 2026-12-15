@@ -84,7 +84,7 @@ impl Drop for Slot {
 /// How long a prewarm may wait and keep a namespace awake.
 pub(super) fn prewarm_limit() -> Duration {
     #[cfg(feature = "test-store")]
-    if let Some(limit) = crate::storage::test_store::preparation_limit() {
+    if let Some(limit) = fyrr_storage::test_store::preparation_limit() {
         return limit;
     }
     fyrr_core::limits::MAX_PREPARATION
@@ -375,7 +375,7 @@ impl Namespaces {
         if let Some(served) = self.opened(name)? {
             return Ok(Some((served, false)));
         }
-        if crate::storage::unopened_head(&self.process.named(name))
+        if fyrr_storage::unopened_head(&self.process.named(name))
             .await?
             .is_none_or(|head| head.content.is_none())
         {
@@ -492,7 +492,7 @@ impl Namespaces {
             return Ok(None);
         };
         let identities = known.map_or_else(Default::default, |known| known.identities.clone());
-        let (store, root) = crate::storage::unopened_store(&config)?;
+        let (store, root) = fyrr_storage::unopened_store(&config)?;
         let found = Arc::new(Opening {
             admission: admission::Admission::new(
                 store,

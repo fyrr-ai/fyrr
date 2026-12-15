@@ -2,7 +2,6 @@
 use crate::error::*;
 use crate::retrieval::Candidate;
 use crate::search::{PreparedReader, column, ids, strings};
-use crate::storage::{hash_principal, sql};
 use crate::telemetry::micros;
 use arrow_array::{Array, RecordBatch, UInt64Array};
 use futures::TryStreamExt;
@@ -12,6 +11,7 @@ use fyrr_core::limits::mcp::{
     FETCH_MAX_CONTENT_BYTES, FETCH_MAX_DOCUMENTS, FETCH_MAX_RECORDS, LIST_FILTERS_MAX_VALUES,
 };
 use fyrr_core::mcp::*;
+use fyrr_storage::{hash_principal, sql};
 use lance::dataset::scanner::{ColumnOrdering, RowAddrMask, RowAddrTreeMap};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

@@ -56,7 +56,7 @@ use fyrr_core::envelope::*;
 #[cfg(test)]
 use fyrr_core::write_contract;
 use fyrr_reader::embedding::digest;
-use fyrr_reader::storage::{dataset_uri, namespace_store};
+use fyrr_storage::{dataset_uri, namespace_store};
 use lance::dataset::WriteParams;
 use lance::dataset::fragment::write::FragmentCreateBuilder;
 use lance::dataset::progress::WriteFragmentProgress;
@@ -78,7 +78,7 @@ pub(crate) fn store_params(config: &Config) -> Result<ObjectStoreParams> {
                 .into_iter()
                 .collect(),
         ))),
-        ..fyrr_reader::storage::native_store_params(None)
+        ..fyrr_storage::native_store_params(None)
     })
 }
 
@@ -248,31 +248,30 @@ mod tests {
     use super::*;
 
     /// A store whose reads of `data/cut.lance` end early or fail part way.
-    fn cut_store(inner: Arc<dyn ObjectStore>, fail: bool) -> fyrr_reader::storage::hooked::Hooked {
-        fyrr_reader::storage::hooked::Hooked::new(inner).on_get(
-            move |inner, path, options| async move {
-                let read = inner.get_opts(&path, options).await?;
-                if !path.as_ref().ends_with("cut.lance") {
-                    return Ok(read);
-                }
-                let bytes = read.bytes().await?;
-                let half = bytes.slice(..bytes.len() / 2);
-                let rest = if fail {
-                    Err(object_store::Error::Generic {
-                        store: "cut",
-                        source: "the read failed part way".into(),
-                    })
-                } else {
-                    Ok(half.slice(..0))
-                };
-                Ok(object_store::GetResult {
-                    payload: object_store::GetResultPayload::Stream(Box::pin(
-                        futures::stream::iter([Ok(half), rest]),
-                    )),
-                    ..inner.get(&path).await?
+    fn cut_store(inner: Arc<dyn ObjectStore>, fail: bool) -> fyrr_storage::hooked::Hooked {
+        fyrr_storage::hooked::Hooked::new(inner).on_get(move |inner, path, options| async move {
+            let read = inner.get_opts(&path, options).await?;
+            if !path.as_ref().ends_with("cut.lance") {
+                return Ok(read);
+            }
+            let bytes = read.bytes().await?;
+            let half = bytes.slice(..bytes.len() / 2);
+            let rest = if fail {
+                Err(object_store::Error::Generic {
+                    store: "cut",
+                    source: "the read failed part way".into(),
                 })
-            },
-        )
+            } else {
+                Ok(half.slice(..0))
+            };
+            Ok(object_store::GetResult {
+                payload: object_store::GetResultPayload::Stream(Box::pin(futures::stream::iter([
+                    Ok(half),
+                    rest,
+                ]))),
+                ..inner.get(&path).await?
+            })
+        })
     }
 
     /// The binding of staged files is computed as it was over each whole file:
@@ -829,7 +828,7 @@ mod tests {
             )
             .await
             .unwrap_err(),
-            fyrr_reader::storage::StorageError::AuthorizationUnavailable
+            fyrr_storage::StorageError::AuthorizationUnavailable
         );
     }
 

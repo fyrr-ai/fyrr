@@ -598,7 +598,7 @@ impl MirrorStore {
         self.shared.totals.snapshot()
     }
     pub(crate) fn new(directory: PathBuf, max_bytes: u64) -> Result<Self, ReaderError> {
-        crate::storage::private_directory(&directory).map_err(|_| StorageUnavailable)?;
+        fyrr_storage::private_directory(&directory).map_err(|_| StorageUnavailable)?;
         // One path for the lock, the leases and the per-directory registries:
         // a symlink above the directory retargeted later, or a relative path
         // after the working directory changes, moves none of them.
@@ -1318,7 +1318,7 @@ impl MirrorStore {
             location: location.clone(),
             last_modified: metadata.modified().map_err(|_| Self::failure())?.into(),
             size: metadata.len(),
-            e_tag: Some(crate::storage::local_file_e_tag(metadata)),
+            e_tag: Some(fyrr_storage::local_file_e_tag(metadata)),
             version: None,
         })
     }

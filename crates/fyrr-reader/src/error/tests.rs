@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::StorageError as S;
+use fyrr_storage::StorageError as S;
 
 #[test]
 fn every_reader_error_preserves_legacy_mcp_mapping() {

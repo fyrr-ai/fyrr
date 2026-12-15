@@ -28,7 +28,7 @@ async fn connector_maps_are_stored_in_their_rows_and_fetched_with_them() {
     hosts::worker_sync(&config, &["metadata", "--kind", "content", "--full"]);
     hosts::command(&config, &["writer", "commit"]);
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let listed = store
         .list_with_delimiter(Some(&namespace.clone().join("document-metadata")))
         .await

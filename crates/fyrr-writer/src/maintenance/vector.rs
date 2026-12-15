@@ -151,7 +151,7 @@ pub(super) async fn vector_step(
     let vectors: BTreeMap<u32, u64> = (dataset.manifest().fragments.iter())
         .map(|fragment| {
             let id = crate::narrow_u32(fragment.id);
-            let bytes = fyrr_reader::storage::data_bytes(fragment);
+            let bytes = fyrr_storage::data_bytes(fragment);
             (id, settings.vectors_held(&column, fragments[&id], bytes))
         })
         .collect();
@@ -492,7 +492,7 @@ fn fragment_budgets(dataset: &Dataset) -> BTreeMap<u32, FragmentBudget> {
                 crate::narrow_u32(fragment.id),
                 FragmentBudget {
                     rows: fragment.num_rows().map(|n| n as u64),
-                    data_bytes: fyrr_reader::storage::data_bytes(fragment),
+                    data_bytes: fyrr_storage::data_bytes(fragment),
                 },
             )
         })
@@ -1418,7 +1418,7 @@ mod tests {
                 original: Arc<dyn object_store::ObjectStore>,
             ) -> Arc<dyn object_store::ObjectStore> {
                 let counts = self.0.clone();
-                Arc::new(fyrr_reader::storage::hooked::Hooked::new(original).on_get(
+                Arc::new(fyrr_storage::hooked::Hooked::new(original).on_get(
                     move |inner, path, options| {
                         let counts = counts.clone();
                         async move {

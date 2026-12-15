@@ -60,7 +60,7 @@ impl PreparedReader {
             None => {
                 let directory = Self::mirror_dataset_directory(&config)?;
                 if let Some(root) = directory.parent() {
-                    crate::storage::private_directory(root).map_err(|_| StorageUnavailable)?;
+                    fyrr_storage::private_directory(root).map_err(|_| StorageUnavailable)?;
                 }
                 directory
             }
@@ -196,7 +196,7 @@ impl PreparedReader {
                 Err(code) => return Err(superseded(code).await),
             };
         let unmirrored = Arc::new(
-            crate::storage::unmirrored(&dataset, options)
+            fyrr_storage::unmirrored(&dataset, options)
                 .await
                 .map_err(|_| StorageUnavailable)?,
         );
@@ -283,7 +283,7 @@ impl PreparedReader {
     ) -> Result<(ContentManifest, Arc<PolicyArtifact>, Arc<IndexedIdentity>)> {
         let manifest_path = object_store::path::Path::from(format!("{root}/{}", pointer.manifest));
         let map_artifact_error = |error| match error {
-            crate::storage::StorageError::NamespaceLayoutOld => NamespaceLayoutOld,
+            fyrr_storage::StorageError::NamespaceLayoutOld => NamespaceLayoutOld,
             _ => AuthorizationUnavailable,
         };
         let (manifest, policy, identity) = tokio::join!(

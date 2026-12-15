@@ -43,7 +43,7 @@ macro_rules! errors {
 }
 
 crate::with_embedding_errors!(errors!());
-use crate::from_same_variants;
+use fyrr_storage::from_same_variants;
 crate::with_embedding_errors!(from_same_variants!(EmbeddingError => crate::error::ReaderError));
 
 impl std::fmt::Display for EmbeddingError {

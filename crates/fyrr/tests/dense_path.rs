@@ -309,12 +309,12 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     success(&config, &["writer", "namespace", "create"]);
     // Creation's policy and head must pass the same parser as reader admission.
     let loaded = fyrr_core::config::load(&config).expect("config");
-    let (store, path) = fyrr_reader::storage::namespace_store(&loaded.config).expect("storage");
+    let (store, path) = fyrr_storage::namespace_store(&loaded.config).expect("storage");
     let head: ServingHead =
-        fyrr_reader::storage::read_contract(store.as_ref(), &path.clone().join("head.json"))
+        fyrr_storage::read_contract(store.as_ref(), &path.clone().join("head.json"))
             .await
             .expect("created head validates");
-    let policy: PolicyArtifact = fyrr_reader::storage::read_contract(
+    let policy: PolicyArtifact = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!("{path}/{}", head.policy.object)),
     )
@@ -332,11 +332,11 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     assert_eq!(String::from_utf8_lossy(&sync.stdout).lines().count(), 2);
     success(&config, &["writer", "commit"]);
     let head: ServingHead =
-        fyrr_reader::storage::read_contract(store.as_ref(), &path.clone().join("head.json"))
+        fyrr_storage::read_contract(store.as_ref(), &path.clone().join("head.json"))
             .await
             .expect("published head");
     let pointer = head.content.as_ref().expect("content");
-    let manifest: ContentManifest = fyrr_reader::storage::read_contract(
+    let manifest: ContentManifest = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!("{path}/{}", pointer.manifest)),
     )
@@ -372,7 +372,7 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
         format!(
             "{}:{}",
             loaded.config.storage.endpoint.as_deref().unwrap_or(""),
-            fyrr_reader::storage::dataset_uri(&loaded.config)
+            fyrr_storage::dataset_uri(&loaded.config)
         )
         .as_bytes(),
     ));
@@ -512,12 +512,12 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     assert_eq!(continued["hits"][0]["source_id"], "allowed");
     assert_eq!(continued["hits"][0]["root_id"], "3.txt");
     let head: ServingHead =
-        fyrr_reader::storage::read_contract(store.as_ref(), &path.clone().join("head.json"))
+        fyrr_storage::read_contract(store.as_ref(), &path.clone().join("head.json"))
             .await
             .expect("current head");
     let identity_path = object_store::path::Path::from(format!("{path}/{}", head.identity.object));
     let identity: fyrr_core::identity::IdentityArtifact =
-        fyrr_reader::storage::read_contract(store.as_ref(), &identity_path)
+        fyrr_storage::read_contract(store.as_ref(), &identity_path)
             .await
             .expect("identity");
     let mut altered_identity = identity.clone();
@@ -544,7 +544,7 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     .expect("revoked config");
     success(&revoked, &["writer", "commit"]);
     let revoked_head: ServingHead =
-        fyrr_reader::storage::read_contract(store.as_ref(), &path.clone().join("head.json"))
+        fyrr_storage::read_contract(store.as_ref(), &path.clone().join("head.json"))
             .await
             .expect("identity-only head");
     assert_eq!(revoked_head.content, head.content);
@@ -621,10 +621,10 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     success(&config, &["writer", "commit"]);
     // Valid policy-generation replacement is adopted by this live reader too.
     let mut head: ServingHead =
-        fyrr_reader::storage::read_contract(store.as_ref(), &path.clone().join("head.json"))
+        fyrr_storage::read_contract(store.as_ref(), &path.clone().join("head.json"))
             .await
             .unwrap();
-    let mut policy: PolicyArtifact = fyrr_reader::storage::read_contract(
+    let mut policy: PolicyArtifact = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!("{path}/{}", head.policy.object)),
     )
@@ -735,7 +735,7 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
 }
 
 fn principal_hash(config: &fyrr_core::config::Config, kind: &str, value: &str) -> String {
-    fyrr_reader::storage::hash_principal(config, kind, value).unwrap()
+    fyrr_storage::hash_principal(config, kind, value).unwrap()
 }
 
 fn fixture_hits(client: &mut mcp::Mcp) -> Value {

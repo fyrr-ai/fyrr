@@ -6,7 +6,7 @@ use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::identity::{API_KEYS_CONTRACT_VERSION, ApiKeyGrant, ApiKeysArtifact};
 use fyrr_core::{ContractError, parse_contract, write_contract};
-use fyrr_reader::storage::{API_KEYS_FILE, deployment_root, namespace_store};
+use fyrr_storage::{API_KEYS_FILE, deployment_root, namespace_store};
 use object_store::{ObjectStoreExt, PutMode};
 
 /// Publishes the configured keys with their roles and namespace prefixes as

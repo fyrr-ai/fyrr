@@ -81,7 +81,7 @@ async fn incremental_a_tick_with_only_held_back_content_writes_nothing_on_storag
         );
         worker_sync(&worker, &["incremental", "--kind", "permissions"]);
         let loaded = fyrr_core::config::load(&worker).unwrap();
-        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let read = permission_envelopes(&worker).await.pop().unwrap();
         let path = ns
             .clone()

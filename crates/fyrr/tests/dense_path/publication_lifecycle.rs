@@ -18,8 +18,8 @@ async fn audit(config: &Path, before: u64, after: u64) -> Value {
     let loaded = fyrr_core::config::load(config).unwrap();
     let mut versions = Vec::new();
     for version in [before, after] {
-        let dataset = fyrr_reader::storage::open_version(
-            &fyrr_reader::storage::dataset_uri(&loaded.config),
+        let dataset = fyrr_storage::open_version(
+            &fyrr_storage::dataset_uri(&loaded.config),
             loaded
                 .config
                 .storage
@@ -242,8 +242,8 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
         assert!(!layout.one_record_per_document);
         assert!(layout.single_source.is_none());
         assert!(!layout.uri_is_root);
-        let ds = fyrr_reader::storage::open_version(
-            &fyrr_reader::storage::dataset_uri(&loaded.config),
+        let ds = fyrr_storage::open_version(
+            &fyrr_storage::dataset_uri(&loaded.config),
             loaded
                 .config
                 .storage
@@ -665,7 +665,7 @@ async fn serve_runs_a_source_again_when_a_rejection_is_published_on_storage() {
     // permission interval is five minutes and was restarted by the sync above:
     // only the published rejection can make the source read again within the test.
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, _) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     for (path, mut envelope) in envelopes(&worker).await {
         if matches!(&envelope.payload, EnvelopePayload::Permissions(p) if p.documents.iter().any(|d| d.permission_revision == "p2"))
         {
@@ -817,11 +817,8 @@ async fn a_write_reads_the_manifest_it_builds_on_at_most_twice_on_storage() {
     };
     write(0).await;
     let loaded = fyrr_core::config::load(&config).unwrap().config;
-    let head = fyrr_reader::storage::optional_head(&loaded)
-        .await
-        .unwrap()
-        .unwrap();
-    let (_, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let head = fyrr_storage::optional_head(&loaded).await.unwrap().unwrap();
+    let (_, namespace) = fyrr_storage::namespace_store(&loaded).unwrap();
     let manifest = format!("{namespace}/{}", head.content.unwrap().manifest);
     let key = fyrr_core::limits::digest(manifest.as_bytes());
     let key = key.trim_start_matches("sha256:");

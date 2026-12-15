@@ -10,7 +10,7 @@ use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope};
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind, Recovery};
 use fyrr_core::limits::{Json, digest_json};
 use fyrr_core::publication::PolicyArtifact;
-use fyrr_reader::storage::{Hasher, hash_principal, namespace_store};
+use fyrr_storage::{Hasher, hash_principal, namespace_store};
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -449,7 +449,7 @@ async fn stdio_user_is_normalized_to_match_directory_keys() {
     assert_eq!(configured.principals.len(), 1);
     assert_eq!(configured.principals[0].key, alice_key);
     assert_eq!(
-        fyrr_reader::storage::stdio_principal(&config).unwrap(),
+        fyrr_storage::stdio_principal(&config).unwrap(),
         Some(alice_key.clone())
     );
     let open = build(

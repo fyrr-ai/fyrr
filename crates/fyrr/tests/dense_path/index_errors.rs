@@ -10,7 +10,7 @@ async fn a_namespace_keeps_its_own_settings_on_storage() {
     let original = fyrr_core::config::load(&config).unwrap().config;
     assert_eq!(original.namespace.settings.analyzer.language, None);
     let (head, published) = super::hosts::publication(&config).await;
-    let (store, path) = fyrr_reader::storage::namespace_store(&original).unwrap();
+    let (store, path) = fyrr_storage::namespace_store(&original).unwrap();
     // The namespace records the settings of the file it was created from, once
     // in its policy and once in each publication.
     let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> = fyrr_reader::artifact(
@@ -129,8 +129,8 @@ const ATTRIBUTES: [(&str, &str); 5] = [
 ];
 
 async fn open(config: &fyrr_core::config::Config, version: u64) -> lance::Dataset {
-    fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(config),
+    fyrr_storage::open_version(
+        &fyrr_storage::dataset_uri(config),
         config
             .storage
             .object_store_options(&fyrr_core::config::ProcessEnvironment)
@@ -245,7 +245,7 @@ async fn declared_attributes_are_nullable_columns_with_an_index_each_on_storage(
     // A publication that leaves an attribute out of its schema is not the
     // namespace's: the reader refuses it, and so does `writer verify`.
     let (head, published) = super::hosts::publication(&config).await;
-    let (store, path) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, path) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut tampered = published.clone();
     tampered.settings.namespace.attributes.remove("priority");
     object_store::ObjectStoreExt::put(

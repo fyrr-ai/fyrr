@@ -169,13 +169,12 @@ async fn post(writer: &Writer, body: &Value) {
 /// The publications, the oldest first.
 pub(super) async fn history(config: &Path) -> Vec<ContentManifest> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let head = publication(config).await.0.content.unwrap();
-    let mut history: Vec<_> =
-        fyrr_reader::storage::manifest_chain(store, root, Some(head.manifest))
-            .try_collect()
-            .await
-            .unwrap();
+    let mut history: Vec<_> = fyrr_storage::manifest_chain(store, root, Some(head.manifest))
+        .try_collect()
+        .await
+        .unwrap();
     history.reverse();
     history
 }

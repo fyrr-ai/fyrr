@@ -148,7 +148,7 @@ pub(super) async fn idle_until(
     };
     // The head after the cursor: a rejection published since the cursor was
     // read, which needs it rewound, is seen.
-    let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
+    let Some(head) = fyrr_storage::optional_head(config).await? else {
         return Ok(None);
     };
     let head = &head;
@@ -195,7 +195,7 @@ type OwnContent = (Path, String, Option<String>, u64, u64);
 
 /// An envelope body kept in the command's index: the stamp of the listing that
 /// showed it, and the body with the e-tag of the GET that read it.
-pub(super) type Kept = (String, fyrr_reader::storage::Held<PreparedEnvelope>);
+pub(super) type Kept = (String, fyrr_storage::Held<PreparedEnvelope>);
 
 /// A listed envelope's body: kept in the command's index, read now, or the
 /// failure to look it up.
@@ -203,12 +203,7 @@ enum Body {
     Kept(Kept),
     /// The command's index could not be asked for it.
     Failed(WriterError),
-    Read(
-        std::result::Result<
-            fyrr_reader::storage::Held<PreparedEnvelope>,
-            fyrr_reader::storage::StorageError,
-        >,
-    ),
+    Read(std::result::Result<fyrr_storage::Held<PreparedEnvelope>, fyrr_storage::StorageError>),
 }
 
 pub(super) struct Pending {
@@ -252,7 +247,7 @@ impl Preparation<'_> {
         {
             return Err(WriterError::CursorBehind);
         }
-        let (store, root) = fyrr_reader::storage::namespace_store(self.config)?;
+        let (store, root) = fyrr_storage::namespace_store(self.config)?;
         // Always discover new envelopes; only immutable, fingerprinted bodies are
         // reused. A members read or a listing needs none of them: its cursor holds
         // what it needs of its own, and the chain of the content its provider sees
@@ -352,9 +347,9 @@ impl Preparation<'_> {
                 futures::future::join_all(run.iter().zip(kept).map(|(object, kept)| async move {
                     match kept {
                         Ok(Some(kept)) => Body::Kept(kept),
-                        Ok(None) => Body::Read(
-                            fyrr_reader::storage::Held::read(store, &object.location).await,
-                        ),
+                        Ok(None) => {
+                            Body::Read(fyrr_storage::Held::read(store, &object.location).await)
+                        }
                         Err(error) => Body::Failed(error),
                     }
                 }))
@@ -374,7 +369,7 @@ impl Preparation<'_> {
                         }
                         // One that does not parse is attributed by the chain that
                         // names it: the worker of that source fails when it walks it.
-                        Body::Read(Err(fyrr_reader::storage::StorageError::PublicationInvalid)) => {
+                        Body::Read(Err(fyrr_storage::StorageError::PublicationInvalid)) => {
                             continue;
                         }
                         Body::Read(Err(error)) => return Err(error.into()),
@@ -513,10 +508,10 @@ impl Preparation<'_> {
         let mut state = self.lease.state().await?;
         let interval = interval(self.source, self.kind);
         if let Some((id, generation)) = &durable.rewind {
-            let (store, root) = fyrr_reader::storage::namespace_store(self.config)?;
+            let (store, root) = fyrr_storage::namespace_store(self.config)?;
             let path = root.join("rejections").join(format!("{id}.json"));
             let marker: RejectionMarker =
-                fyrr_reader::storage::read_contract(store.as_ref(), &path).await?;
+                fyrr_storage::read_contract(store.as_ref(), &path).await?;
             if &marker.envelope_id != id {
                 return Err(WriterError::PublicationInvalid);
             }
@@ -645,7 +640,7 @@ mod tests {
             envelope.cursor.start.as_deref(),
             envelope.lease_generation,
         );
-        let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
         let path = namespace.clone().join("envelopes").join("written.json");
         let second = namespace.clone().join("envelopes").join("written-2.json");
         let put = async |target: &Path| {
@@ -656,10 +651,7 @@ mod tests {
         };
         put(&path).await;
         put(&second).await;
-        let head = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         let mut cache = CommandCache::default();
         assert!(preparation.scan(&mut cache, &head).await.is_ok());
         // Both envelopes in the fetched run are cached in one batched transaction.

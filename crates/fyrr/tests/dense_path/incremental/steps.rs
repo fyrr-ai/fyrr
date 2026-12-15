@@ -862,7 +862,7 @@ async fn incremental_a_permission_envelope_of_exactly_the_bound_publishes_on_sto
     };
     let entry = |id: &str| json!({"id":id,"revision":"p2","readers":readers(id)});
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = |id: &str| ns.clone().join("envelopes").join(format!("{id}.json"));
     let cursor = ns
         .clone()
@@ -877,7 +877,7 @@ async fn incremental_a_permission_envelope_of_exactly_the_bound_publishes_on_sto
         let mut chain = Vec::new();
         while let Some(next) = id {
             let envelope: PreparedEnvelope =
-                fyrr_reader::storage::read_contract(store.as_ref(), &path(&next))
+                fyrr_storage::read_contract(store.as_ref(), &path(&next))
                     .await
                     .unwrap();
             id = envelope.previous.clone();
@@ -937,7 +937,7 @@ async fn incremental_a_permission_envelope_of_exactly_the_bound_publishes_on_sto
     .unwrap();
     for object in listed {
         let envelope: PreparedEnvelope =
-            fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
+            fyrr_storage::read_contract(store.as_ref(), &object.location)
                 .await
                 .unwrap();
         assert!(

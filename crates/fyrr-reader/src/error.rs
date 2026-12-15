@@ -111,8 +111,8 @@ impl std::fmt::Display for IndexVerificationError {
 }
 impl std::error::Error for IndexVerificationError {}
 
-use crate::from_same_variants;
-crate::with_storage_errors!(from_same_variants!(crate::storage::StorageError => ReaderError));
+use fyrr_storage::from_same_variants;
+fyrr_storage::with_storage_errors!(from_same_variants!(fyrr_storage::StorageError => ReaderError));
 
 impl std::fmt::Display for ReaderError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

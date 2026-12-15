@@ -1,5 +1,5 @@
 use super::WriterError;
-use fyrr_reader::storage::StorageError as S;
+use fyrr_storage::StorageError as S;
 
 #[test]
 fn writer_error_wire_strings_and_admission_are_unchanged() {

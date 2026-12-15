@@ -5,7 +5,7 @@ use crate::{Result, WriterError, lease::LeaseGuard};
 use futures::TryStreamExt;
 use fyrr_core::config::{Config, StorageBackend};
 use fyrr_core::connector::CursorState;
-use fyrr_reader::storage::{namespace_store, read_contract};
+use fyrr_storage::{namespace_store, read_contract};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,7 +20,7 @@ async fn uploading(config: &Config) -> Result<bool> {
         let cursor: CursorState = match read_contract(store.as_ref(), &meta.location).await {
             Ok(cursor) => cursor,
             // One that does not parse may hold a live lease: nothing is reaped.
-            Err(fyrr_reader::storage::StorageError::PublicationInvalid) => return Ok(true),
+            Err(fyrr_storage::StorageError::PublicationInvalid) => return Ok(true),
             Err(error) => return Err(error.into()),
         };
         if cursor
@@ -38,11 +38,7 @@ pub(crate) async fn plan(config: &Config) -> Result<Vec<PathBuf>> {
 }
 
 pub(super) async fn plan_checked(config: &Config) -> Result<(Vec<PathBuf>, bool)> {
-    plan_with_limit(
-        config,
-        crate::narrow_usize(fyrr_reader::storage::group_max_rows()),
-    )
-    .await
+    plan_with_limit(config, crate::narrow_usize(fyrr_storage::group_max_rows())).await
 }
 
 async fn plan_with_limit(config: &Config, max_files: usize) -> Result<(Vec<PathBuf>, bool)> {
@@ -224,7 +220,7 @@ mod tests {
                 fyrr_core::write_contract(&cursor),
             ));
         }
-        fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
+        fyrr_storage::test_store::seed_local_fixture(&config, seed).unwrap();
         let dataset = storage.join(namespace.as_ref()).join("dataset.lance");
         std::fs::create_dir_all(&dataset).unwrap();
         let old = SystemTime::from(fyrr_core::clock::now()) - Duration::from_secs(1200);
@@ -327,10 +323,7 @@ mod tests {
             "exact limit eligible files must not report truncation"
         );
 
-        let mut head = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         head.lease = None;
         store
             .put(

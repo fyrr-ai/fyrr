@@ -18,7 +18,7 @@ use fyrr_core::config::Config;
 use fyrr_core::envelope::PreparedEnvelope;
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, Recovery};
 use fyrr_core::publication::PolicyArtifact;
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 use gate::{advance, clearing, closed};
 use input::retired;
 use std::collections::BTreeMap;

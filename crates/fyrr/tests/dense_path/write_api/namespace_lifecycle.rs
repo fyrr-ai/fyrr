@@ -73,9 +73,8 @@ async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_publ
     // It stays readable.
     assert_eq!(hits(&config, "blue shirt")[0], "d1");
     let policy = {
-        let (store, namespace_root) =
-            fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-        let head = fyrr_reader::storage::optional_head(&loaded.config)
+        let (store, namespace_root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+        let head = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();
@@ -152,7 +151,7 @@ async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() 
     .unwrap();
     let published = async |config: &Path| {
         let loaded = fyrr_core::config::load(config).unwrap();
-        fyrr_reader::storage::optional_head(&loaded.config)
+        fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .is_some()
@@ -386,11 +385,10 @@ async fn identity_write_api_writes_to_many_namespaces_from_one_process_on_storag
         )
         .unwrap();
         assert_eq!(hits(&own, text_of), [format!("doc-{name}")], "{name}");
-        let head =
-            fyrr_reader::storage::optional_head(&fyrr_core::config::load(&own).unwrap().config)
-                .await
-                .unwrap()
-                .unwrap();
+        let head = fyrr_storage::optional_head(&fyrr_core::config::load(&own).unwrap().config)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(head.namespace, *name);
         assert!(
             head.lease
@@ -689,7 +687,7 @@ async fn http_delete_needs_a_store_with_conditional_delete_on_real_s3() {
     let unsupported = json!({"error": "conditional_delete_unsupported"});
     assert_eq!(refused, (409, unsupported));
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config).await;
+    let head = fyrr_storage::optional_head(&loaded.config).await;
     assert!(head.unwrap().is_some(), "nothing is deleted");
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();
@@ -785,7 +783,7 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
             json!({"error": "namespace_changed"})
         );
         let loaded = fyrr_core::config::load(&config).unwrap();
-        let head = fyrr_reader::storage::optional_head(&loaded.config)
+        let head = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();

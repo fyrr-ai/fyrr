@@ -59,9 +59,7 @@ async fn rejected_for(
 ) -> String {
     let path = ns.clone().join("rejections").join(format!("{id}.json"));
     let marker: fyrr_core::envelope::RejectionMarker =
-        fyrr_reader::storage::read_contract(store, &path)
-            .await
-            .unwrap();
+        fyrr_storage::read_contract(store, &path).await.unwrap();
     marker.reason
 }
 
@@ -90,7 +88,7 @@ async fn rejected_authorization(kind: SyncKind) {
     );
     worker_sync(&worker, &["incremental", "--kind", kind.as_str()]);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut rejected_id = String::new();
     let newest_members = envelopes(&worker)
         .await
@@ -175,7 +173,7 @@ async fn rejected_authorization(kind: SyncKind) {
     );
     // Only the rejected kind replaces a rejection, so only it ends with a
     // terminal completion envelope. Keep it for the original completion control.
-    let marker: fyrr_core::envelope::RejectionMarker = fyrr_reader::storage::read_contract(
+    let marker: fyrr_core::envelope::RejectionMarker = fyrr_storage::read_contract(
         store.as_ref(),
         &ns.clone()
             .join("rejections")
@@ -230,7 +228,7 @@ async fn rejected_authorization(kind: SyncKind) {
         .join("cursors")
         .join(format!("incremental-{}.json", kind.as_str()));
     let confirmed: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
+        fyrr_storage::read_contract(store.as_ref(), &cursor_path)
             .await
             .unwrap();
     if let Some(previous) = tip {
@@ -432,7 +430,7 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
     );
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut refused = None;
     let entries = envelopes(&worker).await;
     let (_, pending) = entries
@@ -587,8 +585,8 @@ async fn incremental_delta_genesis_damaged_envelope_rejected_on_storage() {
         initial(&root);
         worker_sync(&worker, &["incremental", "--kind", "content"]);
         let loaded = fyrr_core::config::load(&worker).unwrap();
-        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-        let head = fyrr_reader::storage::optional_head(&loaded.config)
+        let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+        let head = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();
@@ -599,10 +597,9 @@ async fn incremental_delta_genesis_damaged_envelope_rejected_on_storage() {
             .map(|object| object.location);
         let mut damaged = Vec::new();
         for path in paths {
-            let mut envelope: PreparedEnvelope =
-                fyrr_reader::storage::read_contract(store.as_ref(), &path)
-                    .await
-                    .unwrap();
+            let mut envelope: PreparedEnvelope = fyrr_storage::read_contract(store.as_ref(), &path)
+                .await
+                .unwrap();
             if envelope.source_id != "incremental" {
                 continue;
             }
@@ -623,7 +620,7 @@ async fn incremental_delta_genesis_damaged_envelope_rejected_on_storage() {
             damaged.push(envelope.envelope_id);
         }
         let result = publish(&commit);
-        let after = fyrr_reader::storage::optional_head(&loaded.config)
+        let after = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();
@@ -658,7 +655,7 @@ async fn incremental_an_empty_replacement_keeps_the_connector_cursor_on_storage(
     );
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let (path, mut aged) = envelopes(&worker)
         .await
         .into_iter()
@@ -679,7 +676,7 @@ async fn incremental_an_empty_replacement_keeps_the_connector_cursor_on_storage(
     let first = aged.previous.as_ref().unwrap();
     let marker_path = ns.join("rejections").join(format!("{first}.json"));
     let marker: fyrr_core::envelope::RejectionMarker =
-        fyrr_reader::storage::read_contract(store.as_ref(), &marker_path)
+        fyrr_storage::read_contract(store.as_ref(), &marker_path)
             .await
             .unwrap();
     let mut misplaced = marker.clone();
@@ -812,9 +809,9 @@ async fn incremental_a_permission_envelope_refused_in_the_first_publication_publ
     publish(&commit);
     assert!(resolved(&commit, &read.id).await.1, "refused with a marker");
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let head = publication(&commit).await.0;
-    let identity: fyrr_core::identity::IdentityArtifact = fyrr_reader::storage::read_contract(
+    let identity: fyrr_core::identity::IdentityArtifact = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!("{ns}/{}", head.identity.object)),
     )
@@ -858,7 +855,7 @@ async fn incremental_a_valid_replacement_lets_the_first_publication_of_a_lone_so
     publish(&commit);
     assert!(resolved(&commit, &refused.id).await.1);
     assert!(
-        fyrr_reader::storage::optional_head(&fyrr_core::config::load(&commit).unwrap().config)
+        fyrr_storage::optional_head(&fyrr_core::config::load(&commit).unwrap().config)
             .await
             .unwrap()
             .unwrap()
@@ -921,7 +918,7 @@ async fn incremental_a_rejection_marker_written_before_a_crash_is_reused_on_stor
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     let read = permission_envelopes(&worker).await.pop().unwrap();
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns
         .join("rejections")
         .join(format!("{}.json", read.envelope_id));
@@ -943,7 +940,7 @@ async fn incremental_a_rejection_marker_written_before_a_crash_is_reused_on_stor
     publish(&commit);
     assert!(resolved(&commit, &read.envelope_id).await.1);
     let kept: fyrr_core::envelope::RejectionMarker =
-        fyrr_reader::storage::read_contract(store.as_ref(), &path)
+        fyrr_storage::read_contract(store.as_ref(), &path)
             .await
             .unwrap();
     assert_eq!(kept.reason, "authorization_rewind_required");

@@ -158,7 +158,7 @@ async fn a_version_manifest_the_publication_lacks_needs_no_storage_request() {
     let original = Arc::new(object_store::memory::InMemory::new());
     original.put(&listed, "manifest".into()).await.unwrap();
     let source =
-        crate::storage::test_store::latency::LatencyStore::new(original, std::time::Duration::ZERO);
+        fyrr_storage::test_store::latency::LatencyStore::new(original, std::time::Duration::ZERO);
     let absent = |error: object_store::Error| matches!(error, object_store::Error::NotFound { .. });
 
     // Without a publication the mirror cannot know, and asks storage.
@@ -1527,7 +1527,7 @@ fn a_full_scan_lets_no_fill_past_the_budget_with_or_without_a_watch() {
 #[cfg(feature = "test-store")]
 mod latency {
     use super::*;
-    use crate::storage::test_store::latency::LatencyStore;
+    use fyrr_storage::test_store::latency::LatencyStore;
     use std::time::Duration;
 
     const LATENCY: Duration = Duration::from_secs(1);
@@ -3011,8 +3011,8 @@ fn gated_bodies(
 ) -> (Arc<dyn ObjectStore>, Arc<Gates>) {
     let gate = Arc::new(Gates::default());
     let (path, gates) = (path.clone(), gate.clone());
-    let store = crate::storage::hooked::Hooked::new(inner.clone()).on_get(
-        move |inner, location, options| {
+    let store =
+        fyrr_storage::hooked::Hooked::new(inner.clone()).on_get(move |inner, location, options| {
             let (gate, gated) = (
                 gates.clone(),
                 location == path && !options.head && options.range.is_none(),
@@ -3042,8 +3042,7 @@ fn gated_bodies(
                     extensions: Default::default(),
                 })
             }
-        },
-    );
+        });
     (Arc::new(store), gate)
 }
 
@@ -3506,7 +3505,7 @@ fn stalled_bodies(
     short: bool,
 ) -> Arc<dyn ObjectStore> {
     Arc::new(
-        crate::storage::hooked::Hooked::new(inner).on_get(move |inner, location, options| {
+        fyrr_storage::hooked::Hooked::new(inner).on_get(move |inner, location, options| {
             let release = release.clone();
             async move {
                 let result = inner.get_opts(&location, options).await?;
@@ -4081,7 +4080,7 @@ async fn concurrent_cold_page_misses_coalesce_and_survive_cancellation_and_error
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
     let entered = Arc::new(tokio::sync::Notify::new());
     let fail_next = Arc::new(AtomicBool::new(false));
-    let hooked = Arc::new(crate::storage::hooked::Hooked::new(inner.clone()).on_get({
+    let hooked = Arc::new(fyrr_storage::hooked::Hooked::new(inner.clone()).on_get({
         let gate_rx = gate_rx.clone();
         let entered = entered.clone();
         let fail_next = fail_next.clone();
@@ -4239,7 +4238,7 @@ async fn long_etags_cache_pages_and_guard_unlinked_pages_and_eviction_overflow()
     let files = vec![file_ref("data/f.lance", &expected)];
     let (mirror, _lease) = pinned(&mirror, &files).await;
     let etag = Arc::new(std::sync::Mutex::new(format!("\"{}\"", "a".repeat(120))));
-    let hooked = Arc::new(crate::storage::hooked::Hooked::new(inner).on_get({
+    let hooked = Arc::new(fyrr_storage::hooked::Hooked::new(inner).on_get({
         let etag = etag.clone();
         move |inner, location, options| {
             let etag = etag.clone();

@@ -171,6 +171,6 @@ async fn park_between_rounds(park: Arc<tokio::sync::RwLock<()>>) {
 
 /// The served head, as far as it matters to a worker; `None` when unreadable.
 async fn served(config: &fyrr_core::config::Config) -> Option<fyrr_core::publication::ServingHead> {
-    let head = fyrr_reader::storage::optional_head(config).await.ok()??;
+    let head = fyrr_storage::optional_head(config).await.ok()??;
     Some(crate::python::served_identity(&head))
 }

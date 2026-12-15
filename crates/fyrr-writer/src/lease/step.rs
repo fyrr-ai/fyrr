@@ -156,10 +156,7 @@ mod tests {
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         crate::commit::create(&config).await.unwrap();
 
-        let initial_head = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let initial_head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         let (writes, mut queue) = crate::commit::Queue::new();
         let (write, reply) =
             crate::commit::direct::tests::write(&config, &initial_head.incarnation);
@@ -177,7 +174,7 @@ mod tests {
         crate::lease::LeaseGuard::swap_store(&mut lease, |inner| {
             let cas_puts = cas_puts.clone();
             let cas_delay = cas_delay.clone();
-            Arc::new(fyrr_reader::storage::hooked::Hooked::new(inner).on_put(
+            Arc::new(fyrr_storage::hooked::Hooked::new(inner).on_put(
                 move |inner, path, payload, options| {
                     let cas_puts = cas_puts.clone();
                     let delay = cas_delay.load(Ordering::SeqCst);
@@ -195,7 +192,7 @@ mod tests {
         });
 
         let head = lease.head().await.unwrap();
-        let dataset = fyrr_reader::storage::pinned(&config, &head).await.unwrap();
+        let dataset = fyrr_storage::pinned(&config, &head).await.unwrap();
         let served = crate::commit::served_manifest(&config, &head)
             .await
             .unwrap()
@@ -241,7 +238,7 @@ mod tests {
         crate::lease::LeaseGuard::swap_store(&mut lease, |inner| {
             let cas_puts = cas_puts.clone();
             let cas_delay = cas_delay.clone();
-            Arc::new(fyrr_reader::storage::hooked::Hooked::new(inner).on_put(
+            Arc::new(fyrr_storage::hooked::Hooked::new(inner).on_put(
                 move |inner, path, payload, options| {
                     let cas_puts = cas_puts.clone();
                     let delay = cas_delay.load(Ordering::SeqCst);

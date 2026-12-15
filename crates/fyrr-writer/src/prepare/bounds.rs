@@ -46,7 +46,7 @@ pub(super) fn quarantine_reason(
     };
     // A delete carries only its ID: it is never quarantined for its size.
     if change.op != ChangeOp::Delete
-        && (work > fyrr_reader::storage::group_max_rows()
+        && (work > fyrr_storage::group_max_rows()
             || column > crate::apply::COLUMN_BYTES
             || estimate.saturating_add(16384) > config.writer.commit.group_max_bytes.as_u64()
             || text_bytes > config.writer.document_max_bytes.as_u64())
@@ -330,7 +330,7 @@ pub fn check_atomic(
         source,
         changes,
         attributes,
-        fyrr_reader::storage::group_max_rows(),
+        fyrr_storage::group_max_rows(),
     )
 }
 
@@ -376,7 +376,7 @@ pub(super) fn pages(
     for change in changes {
         let (work, estimate, widest) = weigh(config, source, &change)?;
         if !page.is_empty()
-            && (rows.saturating_add(work) > fyrr_reader::storage::group_max_rows()
+            && (rows.saturating_add(work) > fyrr_storage::group_max_rows()
                 || column.saturating_add(widest) > crate::apply::COLUMN_BYTES
                 || bytes.saturating_add(estimate) > config.writer.commit.group_max_bytes.as_u64())
         {

@@ -407,17 +407,13 @@ async fn identity_write_api_shares_one_spend_limit_in_a_process_on_storage() {
     );
     // A refused write that adds an attribute publishes nothing (review of #977).
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let before = fyrr_reader::storage::optional_head(&loaded.config)
-        .await
-        .unwrap();
+    let before = fyrr_storage::optional_head(&loaded.config).await.unwrap();
     let adds = json!({"upserts": [{"id": "r", "text": texts[7], "review_field": 7}]});
     assert_eq!(
         writer.post(WRITE_KEY, "dense-fixture", &adds).await,
         (503, json!({"error": "embedding_spend_limit_exceeded"}))
     );
-    let after = fyrr_reader::storage::optional_head(&loaded.config)
-        .await
-        .unwrap();
+    let after = fyrr_storage::optional_head(&loaded.config).await.unwrap();
     // The schema is the policy's; a publication of the committer may come meanwhile.
     assert_eq!(
         after.as_ref().map(|head| &head.policy),
@@ -520,9 +516,7 @@ async fn identity_write_api_embeds_a_schema_change_once_whatever_its_cache_holds
     let loaded = fyrr_core::config::load(&config).unwrap();
     // The schema is the policy's; a publication of the committer may come meanwhile.
     let policy = async || {
-        let head = fyrr_reader::storage::optional_head(&loaded.config)
-            .await
-            .unwrap();
+        let head = fyrr_storage::optional_head(&loaded.config).await.unwrap();
         head.map(|head| head.policy)
     };
 

@@ -104,7 +104,7 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     root.embedding.insert_both("zzprobe", merged_vector(5));
     let (_, manifest) = super::hosts::publication(&config).await;
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let uuids: Vec<_> = manifest
         .indexes
         .iter()

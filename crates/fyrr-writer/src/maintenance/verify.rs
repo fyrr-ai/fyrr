@@ -7,13 +7,13 @@ use arrow_array::{Array, FixedSizeListArray, ListArray, RecordBatch};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::publication::ContentManifest;
-use fyrr_reader::storage::{namespace_store, pinned, read_contract};
+use fyrr_storage::{namespace_store, pinned, read_contract};
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Explicit full-content scan; ordinary commits still verify only changed rows.
 pub(crate) async fn verify(config: &Config) -> Result<serde_json::Value> {
-    let head = fyrr_reader::storage::optional_head(config)
+    let head = fyrr_storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     let (store, root) = namespace_store(config)?;

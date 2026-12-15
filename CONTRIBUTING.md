@@ -57,6 +57,7 @@ annotations; PyArrow's untyped API remains covered by Arrow contract tests.
 | --- | --- |
 | `crates/fyrr-core` | Contracts, configuration, MCP tool schemas. No S3 or Lance. |
 | `crates/fyrr-test-support` | Seeded inputs and deterministic simulations. Only test targets depend on this crate. |
+| `crates/fyrr-storage` | The storage layer both halves use: object stores (S3, the local store), control objects, Lance dataset opening, hashing. Its write half (puts, compare-and-swap, deletes, fsync) compiles only with feature `writer-support`, which only `fyrr-writer` enables. |
 | `crates/fyrr-reader` | Pinned Lance reads, authorization, hybrid search, read-through mirror, MCP over stdio and HTTP. |
 | `crates/fyrr-writer` | Full build only: provider discovery, workers and their Python provider host, batch validation, committer, maintenance, directory and SCIM. |
 | `crates/fyrr` | The `fyrr` binary; feature `writer` (default) is the full build. |
@@ -71,13 +72,13 @@ annotations; PyArrow's untyped API remains covered by Arrow contract tests.
 | `fuzz/` | Coverage-guided fuzz targets of the parsers of untrusted input; built only with `cargo +nightly fuzz`, outside the workspace and `scripts/ci` ([fuzz/README.md](fuzz/README.md)). |
 | `deny.toml` | License and advisory policy. |
 
-The storage layer both halves use (`crates/fyrr-reader/src/storage*`) stays in
-`fyrr-reader`. The writer also uses the reader's embedding client, index list
-and index check, filter compiler and metrics, so a separate crate would remove
-no dependency and save no rebuild: a change of either still rebuilds the
-writer. The layer is no leaf: it opens datasets through the reader's mirror,
-which takes its tags from the layer, so the mirror and the metrics it reports
-would have to move too, and the reader's private caches become public.
+The storage layer lives in `fyrr-storage` so that `fyrr-reader` holds only what
+the reader runs. The layer is a leaf: the reader passes its mirror in as a
+store wrapper, and the mirror takes its tags and private directories from the
+layer. The reader's head and artifact caches (`head_cache.rs`) stay in
+`fyrr-reader`; the writer reads artifacts through them too. The writer still
+uses the reader's embedding client, index list and index check, filter
+compiler and metrics, so a change of `fyrr-reader` still rebuilds the writer.
 
 ## Verifying
 
@@ -170,12 +171,12 @@ Every PR starts the `select` job of
 it skips the quick job when only docs, the site, Markdown or issue templates
 change (not the quickstart or the guides), as main's `push` filter does, and
 names the full-tier rows the `rows` job runs beside the quick job, each row on
-its own runner. `scripts/ci-rows-for-paths` maps reader
+its own runner. `scripts/ci-rows-for-paths` maps reader and `fyrr-storage`
 sources to `local: retrieval-publication` and `local: tools`, the reader's
 authentication, HTTP and serving code also to `local: identity`, its mirror,
 scheduler and preparation also to the reader's `local storage` rows
 (`reader requests`, `reader version checks`, `reader prewarm and API keys`),
-`storage.rs` and `storage/local.rs` to these and the writer's `local storage`
+`fyrr-storage`'s `lib.rs` and `local.rs` to these and the writer's `local storage`
 rows (`idle writer`, `writer service`, `writer`), writer
 maintenance to `local: maintenance`, writer apply/listing code to
 `local: incremental`, and the writer service, its idle tick and lease peek,

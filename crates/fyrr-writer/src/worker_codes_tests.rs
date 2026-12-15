@@ -188,7 +188,7 @@ fn catalog_covers_production_error_expressions() {
     let mut files = Vec::new();
     source_files(&crates.join("fyrr-writer/src"), &mut files);
     // Writer paths also propagate storage errors and the shared embedding catalog.
-    source_files(&crates.join("fyrr-reader/src/storage.rs"), &mut files);
+    source_files(&crates.join("fyrr-storage/src/lib.rs"), &mut files);
     let mut symbols = Symbols::default();
     for file in &files {
         symbols.visit_file(file);

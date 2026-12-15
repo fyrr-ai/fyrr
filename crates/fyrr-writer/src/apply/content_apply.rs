@@ -363,7 +363,7 @@ pub(crate) async fn content(
         .find(|s| s.id == envelope.source_id)
         .filter(|s| s.permissions == fyrr_core::config::PermissionsMode::Fixed)
         .map(|s| {
-            let hasher = fyrr_reader::storage::Hasher::new(config);
+            let hasher = fyrr_storage::Hasher::new(config);
             SourceTokens::new(config, &hasher, &s.id).readers(&s.readers, &[])
         })
         .transpose()?;
@@ -864,7 +864,7 @@ impl Patched<'_> {
             .await
             .map_err(scan_error)?;
         let room = (
-            fyrr_reader::storage::group_max_rows().saturating_sub(held.0),
+            fyrr_storage::group_max_rows().saturating_sub(held.0),
             config
                 .writer
                 .commit

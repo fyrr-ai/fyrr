@@ -47,7 +47,7 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
         serde_json::from_value(bundle["latest"].clone()).unwrap();
     let hashes: std::collections::BTreeSet<String> =
         serde_json::from_value(bundle["obsolete_hashes"].clone()).unwrap();
-    let (store, root) = crate::storage::namespace_store(&config).unwrap();
+    let (store, root) = fyrr_storage::namespace_store(&config).unwrap();
     let head_path = root.join("head.json");
     // Only this fixture's mutable head is rewound; immutable objects stay intact.
     store

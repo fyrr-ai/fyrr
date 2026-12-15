@@ -54,7 +54,7 @@ use fyrr_core::config::Config;
 use fyrr_core::knobs::Knob;
 use fyrr_core::limits::VERSION_GRACE;
 use fyrr_core::publication::{CommitLineage, ContentManifest, GenerationPointer, ServingHead};
-use fyrr_reader::storage::{namespace_store, pinned};
+use fyrr_storage::{namespace_store, pinned};
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -402,7 +402,7 @@ pub(crate) async fn maintain(config: &Config) -> Result<serde_json::Value> {
             Err(error)
                 if error.is_storage_unavailable()
                     && !run.incarnation.is_empty()
-                    && matches!(fyrr_reader::storage::optional_head(config).await, Ok(None)) =>
+                    && matches!(fyrr_storage::optional_head(config).await, Ok(None)) =>
             {
                 crate::telemetry::clear_pending_envelopes(&config.namespace.name);
                 break;
@@ -1206,7 +1206,7 @@ mod purge_tests {
         let lease = LeaseGuard::acquire(&config).await.unwrap();
         let head = lease.head().await.unwrap();
         let mut work = lineage(&lease, &head);
-        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let uri = fyrr_storage::dataset_uri(&config);
         let frag0 = arrow_select::concat::concat_batches(
             &make_row("keep-0", &["tok:a"]).schema(),
             &[
@@ -1470,7 +1470,7 @@ mod purge_tests {
             let revoke_bytes = revoke_bytes.clone();
             let cursor_path = cursor_path.clone();
             let cursor_bytes = cursor_bytes.clone();
-            Arc::new(fyrr_reader::storage::hooked::Hooked::new(inner).on_put(
+            Arc::new(fyrr_storage::hooked::Hooked::new(inner).on_put(
                 move |inner, path, payload, options| {
                     let injected = injected.clone();
                     let head_puts = head_puts.clone();
@@ -1972,10 +1972,7 @@ mod merge_run_tests {
     async fn full_run_stays_full_when_due_run_clears_mid_flight() {
         use super::{Due, Run};
         let (config, root) = crate::lease::tests::created("sticky-full").await;
-        let head = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         let mut run = Run::default();
         run.note(&Due {
             step: false,
@@ -2033,10 +2030,7 @@ mod merge_run_tests {
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         crate::commit::create(&config).await.unwrap();
 
-        let initial = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let initial = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         let (writes, mut queue) = crate::commit::Queue::new();
         let (write, reply) = crate::commit::direct::tests::write(&config, &initial.incarnation);
         assert!(writes.send(write).is_ok());
@@ -2163,7 +2157,7 @@ mod merge_run_tests {
         let fired = std::sync::Arc::new(AtomicBool::new(false));
         LeaseGuard::swap_store(&mut deadline_lease, |inner| {
             let fired = fired.clone();
-            std::sync::Arc::new(fyrr_reader::storage::hooked::Hooked::new(inner).on_get(
+            std::sync::Arc::new(fyrr_storage::hooked::Hooked::new(inner).on_get(
                 move |inner, path, options| {
                     let fired = fired.clone();
                     async move {
@@ -2208,10 +2202,7 @@ mod merge_run_tests {
             staging_file.exists(),
             "local_staging must not run after phase 1 cleanup hits deadline"
         );
-        let after_deadline = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let after_deadline = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         let manifest = commit::previous_manifest(store.as_ref(), &ns, &after_deadline)
             .await
             .unwrap()

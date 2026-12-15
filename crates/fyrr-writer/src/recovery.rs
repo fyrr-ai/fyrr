@@ -5,7 +5,7 @@ use crate::lease::LeaseGuard;
 use crate::{Result, WriterError};
 use fyrr_core::config::{Config, DirectoryProvider};
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind, Recovery};
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 use std::collections::BTreeSet;
 
 /// `writer namespace recovery confirm --directory`: the SCIM directory the
@@ -20,7 +20,7 @@ pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Val
     if config.identity.directory.provider != DirectoryProvider::Scim {
         return Err(WriterError::RecoveryNotPending);
     }
-    fyrr_reader::storage::optional_head(config)
+    fyrr_storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     // Recovery only publishes identity (and an empty SCIM directory snapshot),
@@ -91,7 +91,7 @@ pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Val
 /// the rights were read and when they were accepted, and nothing is pending.
 /// Refused unless a gate is closed.
 pub(crate) async fn accept_backup_rights(config: &Config) -> Result<serde_json::Value> {
-    fyrr_reader::storage::optional_head(config)
+    fyrr_storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     // Recovery only publishes identity (and an empty SCIM directory snapshot),
@@ -279,10 +279,7 @@ mod tests {
                 env: "FYRR_RECOVERY_KEY".into(),
             });
             let (store, ns) = namespace_store(&config).unwrap();
-            let mut head = fyrr_reader::storage::optional_head(&config)
-                .await
-                .unwrap()
-                .unwrap();
+            let mut head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
 
             // Write a published content manifest naming a file above SIDECAR_MIN_BYTES
             // without a sidecar, so `LeaseGuard::with` would scan and write one.

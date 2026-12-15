@@ -1,9 +1,9 @@
 //! The pure compiler of a filter tree into the SQL of a scan.
 use crate::error::*;
-use crate::storage::sql;
 use fyrr_core::attributes::{AttributeSchema, AttributeType, parse_datetime, parse_uuid};
 use fyrr_core::limits::mcp::{MAX_REGEX_BYTES, MAX_REGEX_PROGRAM_BYTES};
 use fyrr_core::mcp::{Comparison, Filter, Op};
+use fyrr_storage::sql;
 use serde_json::Value;
 
 /// The scalar type of a built-in field or of an attribute the namespace

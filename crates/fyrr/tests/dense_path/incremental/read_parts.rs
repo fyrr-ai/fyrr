@@ -107,7 +107,7 @@ async fn incremental_a_members_read_waits_for_its_late_part_and_is_rejected_whol
     let read = members().await.split_off(known);
     assert_eq!(read.len(), 2, "{read:?}");
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, _) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     age(&worker, &read[0].1.envelope_id, 4).await;
     for (late, _) in &read {
         let bytes = store.get(late).await.unwrap().bytes().await.unwrap();
@@ -191,13 +191,12 @@ async fn incremental_a_listing_is_rejected_whole_when_one_of_its_parts_is_on_sto
         assert_eq!(source_roots(&worker, "incremental").await, ["a", "b"]);
         // All parts in the same publication.
         let loaded = fyrr_core::config::load(&worker).unwrap();
-        let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let served = publication(&commit).await.0.content.unwrap().manifest;
-        let manifests: Vec<_> =
-            fyrr_reader::storage::manifest_chain(store, namespace, Some(served))
-                .try_collect()
-                .await
-                .unwrap();
+        let manifests: Vec<_> = fyrr_storage::manifest_chain(store, namespace, Some(served))
+            .try_collect()
+            .await
+            .unwrap();
         let before = manifests.iter().find_map(|manifest| {
             let end = manifest.chains["incremental"].get(&SyncKind::Reconcile);
             let end = end.map_or(0, |end| end.sequence);

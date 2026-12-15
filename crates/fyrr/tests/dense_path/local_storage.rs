@@ -239,7 +239,7 @@ async fn local_storage_reaps_abandoned_uploads_but_protects_live_staging() {
     aged(&ancient, 8 * DAY);
     // This is precisely the hidden namespace: the native object listing omits it.
     use futures::TryStreamExt;
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let listed: Vec<_> = store
         .list(Some(&namespace.join("dataset.lance/data")))
         .try_collect()
@@ -356,7 +356,7 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
     let (mut head, template) = publication(&commit).await;
     let oldest = template.envelope_ids.first().unwrap().clone();
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let Some(StorageBackend::Local { root: storage }) = loaded.config.storage.backend() else {
         panic!("local history fixture");
     };
@@ -439,7 +439,7 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
         pointer.sequence = manifest.sequence;
     }
     assert_eq!(seed.len(), 33_000 + PUBLICATIONS as usize);
-    fyrr_reader::storage::test_store::seed_local_fixture(&loaded.config, seed).unwrap();
+    fyrr_storage::test_store::seed_local_fixture(&loaded.config, seed).unwrap();
     store
         .put(&namespace.join("head.json"), write_contract(&head).into())
         .await

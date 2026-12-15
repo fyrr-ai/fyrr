@@ -200,13 +200,11 @@ writer_errors! {
     EmbeddingUnavailable => ("embedding_unavailable", false),
 }
 
-use fyrr_reader::from_same_variants;
+use fyrr_storage::from_same_variants;
 fyrr_reader::with_embedding_errors!(
     from_same_variants!(fyrr_reader::embedding::EmbeddingError => WriterError)
 );
-fyrr_reader::with_storage_errors!(
-    from_same_variants!(fyrr_reader::storage::StorageError => WriterError)
-);
+fyrr_storage::with_storage_errors!(from_same_variants!(fyrr_storage::StorageError => WriterError));
 
 impl From<fyrr_reader::IndexVerificationError> for WriterError {
     fn from(error: fyrr_reader::IndexVerificationError) -> Self {

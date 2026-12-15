@@ -18,7 +18,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
         api_key: None,
         expires: fyrr_core::clock::now().timestamp() + 600,
     };
-    let api_keys = crate::head_cache::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE);
+    let api_keys = crate::head_cache::HeadCache::for_file(&config, fyrr_storage::API_KEYS_FILE);
     let admission = Served::admission_of(&reader, api_keys.clone());
     let (process, budget) = (
         reader.namespace.config.clone(),
@@ -339,7 +339,7 @@ async fn open_namespaces() -> (Arc<Namespaces>, crate::generation::MemoryPool) {
         .unwrap()
         .config;
     let reader = crate::search::PreparedReader::open(&config).await.unwrap();
-    let api_keys = crate::head_cache::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE);
+    let api_keys = crate::head_cache::HeadCache::for_file(&config, fyrr_storage::API_KEYS_FILE);
     let admission = Served::admission_of(&reader, api_keys.clone());
     let (process, budget) = (
         reader.namespace.config.clone(),

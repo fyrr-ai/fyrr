@@ -360,11 +360,11 @@ pub(super) fn hits(config: &Path, query: &str) -> Vec<String> {
 /// head serves.
 pub(super) async fn stored(config: &Path, filter: &str) -> arrow_array::RecordBatch {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
-    let dataset = fyrr_reader::storage::pinned_with(&loaded.config, &head, None)
+    let dataset = fyrr_storage::pinned_with(&loaded.config, &head, None)
         .await
         .unwrap();
     dataset

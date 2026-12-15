@@ -504,11 +504,11 @@ else
   step "clippy (reader-only build)" none cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings
   # Test targets enable test-clock through dev-dependencies. Clippy and the
   # read-only store tests run with `-p` (not `--workspace`) so `fyrr-writer`
-  # does not unify `fyrr-reader/writer-support` back on.
+  # does not unify `fyrr-storage/writer-support` back on.
   reader_only_normal_features() {
     cargo clippy --locked -p fyrr --no-default-features --bin fyrr -- -D warnings || return 1
     local out
-    out="$(cargo test --locked -p fyrr-reader --no-default-features --lib read_only_tests)" || {
+    out="$(cargo test --locked -p fyrr-storage --lib read_only_tests)" || {
       printf '%s\n' "$out"
       return 1
     }
@@ -517,8 +517,8 @@ else
     # writer-support leaking into this build would otherwise go unnoticed.
     local suite
     for suite in stores local dataset; do
-      grep -Eq "storage::$suite::read_only_tests::[^ ]+ \.\.\. ok\$" <<<"$out" || {
-        printf 'error: storage::%s::read_only_tests ran no test (writer-support leaked into reader-only build?)\n' "$suite" >&2
+      grep -Eq "^test $suite::read_only_tests::[^ ]+ \.\.\. ok\$" <<<"$out" || {
+        printf 'error: %s::read_only_tests ran no test (writer-support leaked into reader-only build?)\n' "$suite" >&2
         return 1
       }
     done

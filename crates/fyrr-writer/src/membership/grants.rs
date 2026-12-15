@@ -9,7 +9,7 @@ use fyrr_core::connector::PrincipalSnapshotPart;
 use fyrr_core::directory::DirectorySnapshot;
 use fyrr_core::envelope::EnvelopePayload;
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind, Principal};
-use fyrr_reader::storage::Hasher;
+use fyrr_storage::Hasher;
 use object_store::{ObjectStore, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -59,7 +59,7 @@ pub(super) async fn derive(
         }
         configured.subjects = crate::directory::bindings(snapshot, &active);
     }
-    if let Some(key) = fyrr_reader::storage::stdio_principal(config)? {
+    if let Some(key) = fyrr_storage::stdio_principal(config)? {
         // The stdio subject holds the configured process grants. A configured
         // directory's activity/collision decisions take precedence.
         if directory.is_none() || grants.contains_key(&key) {
@@ -394,7 +394,7 @@ mod tests {
     use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope};
     use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind};
     use fyrr_core::limits::{Json, digest_json};
-    use fyrr_reader::storage::{Hasher, namespace_store};
+    use fyrr_storage::{Hasher, namespace_store};
     use std::collections::{BTreeMap, BTreeSet};
 
     /// The fixpoint set comparison with every principal: the reference for

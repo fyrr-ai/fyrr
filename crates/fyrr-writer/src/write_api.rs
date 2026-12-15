@@ -29,7 +29,7 @@ use fyrr_core::limits::write::MAX_ROWS;
 use fyrr_core::mcp::Filter;
 use fyrr_core::publication::{NamespaceSettings, PolicyArtifact, ServingHead};
 use fyrr_reader::PublishedKeys;
-use fyrr_reader::storage::StorageError;
+use fyrr_storage::StorageError;
 use serde::Deserialize;
 use serde::de::DeserializeSeed as _;
 #[cfg(test)]
@@ -693,7 +693,7 @@ mod tests {
             Some(serde_json::from_value(json!({"open": true})).unwrap());
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         let secret = format!("fyrr_key_{}", "1".repeat(64));
-        let subject = fyrr_reader::storage::api_key_deployment_hash(&config, &secret).unwrap();
+        let subject = fyrr_storage::api_key_deployment_hash(&config, &secret).unwrap();
         let artifact = ApiKeysArtifact {
             schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
             keys: vec![fyrr_core::identity::ApiKeyGrant {
@@ -702,9 +702,8 @@ mod tests {
                 namespace_prefix: None,
             }],
         };
-        let (store, store_root) = fyrr_reader::storage::namespace_store(&config).unwrap();
-        let path = fyrr_reader::storage::deployment_root(&store_root)
-            .join(fyrr_reader::storage::API_KEYS_FILE);
+        let (store, store_root) = fyrr_storage::namespace_store(&config).unwrap();
+        let path = fyrr_storage::deployment_root(&store_root).join(fyrr_storage::API_KEYS_FILE);
         store
             .put(&path, fyrr_core::write_contract(&artifact).into())
             .await
@@ -860,7 +859,7 @@ mod tests {
     /// that retried a 503 would retry for ever.
     #[test]
     fn a_namespace_of_an_earlier_fyrr_is_refused_without_a_retry() {
-        use fyrr_reader::storage::StorageError as S;
+        use fyrr_storage::StorageError as S;
         for (error, code) in [
             (
                 ApiError::from(WriterError::NamespaceLayoutOld),

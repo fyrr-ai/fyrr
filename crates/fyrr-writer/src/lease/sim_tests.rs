@@ -6,7 +6,7 @@ use super::tests::held_store;
 use super::*;
 use chrono::{DateTime, TimeDelta, Utc};
 use fyrr_core::clock::VirtualClock;
-use fyrr_reader::storage::hooked::Hooked;
+use fyrr_storage::hooked::Hooked;
 use fyrr_test_support::sim::{Choice, Config, Failure, Model, Tape, replay, run};
 use object_store::memory::InMemory;
 use serde::{Deserialize, Serialize};
@@ -92,7 +92,7 @@ struct LeaseHarness {
 
 impl LeaseHarness {
     async fn read_head(&self) -> Result<ServingHead, Failure> {
-        fyrr_reader::storage::read_contract(self.raw_store.as_ref(), &self.path)
+        fyrr_storage::read_contract(self.raw_store.as_ref(), &self.path)
             .await
             .map_err(|e| Failure::new("head-readable", format!("failed to parse head.json: {e}")))
     }
@@ -106,7 +106,7 @@ impl LeaseHarness {
         *self.next_fault.lock().unwrap() = PutFault::None;
     }
 
-    fn noop_observed() -> fyrr_reader::storage::ObservedDurability {
+    fn noop_observed() -> fyrr_storage::ObservedDurability {
         // Non-local URI yields `ObservedDurability(None)` without opening any backend.
         let cfg = fyrr_core::config::parse(
             "[namespace]\nname='sim-ns'\n[storage]\nuri='s3://sim-bucket/ns'\n\
@@ -114,7 +114,7 @@ impl LeaseHarness {
         )
         .unwrap()
         .config;
-        fyrr_reader::storage::observed_durability(&cfg).unwrap()
+        fyrr_storage::observed_durability(&cfg).unwrap()
     }
 }
 

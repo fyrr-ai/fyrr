@@ -972,8 +972,7 @@ impl PreparedReader {
             .stdio_user
             .as_deref()
             .ok_or(AuthorizationUnavailable)?;
-        let normalized =
-            crate::storage::stdio_principal(config)?.ok_or(AuthorizationUnavailable)?;
+        let normalized = fyrr_storage::stdio_principal(config)?.ok_or(AuthorizationUnavailable)?;
         if raw.trim().to_lowercase() != raw {
             let legacy = hash_principal(config, "key", raw)?;
             if let Some(principal) = identity.principal(&legacy) {
@@ -1132,7 +1131,7 @@ impl PreparedReader {
             || self.identity.namespace != self.published().name()
             || self.policy.generation != self.head.policy.generation
             || self.identity.generation != self.head.identity.generation
-            || !crate::storage::directory_published(&self.namespace.config, &self.identity)
+            || !fyrr_storage::directory_published(&self.namespace.config, &self.identity)
             || self
                 .policy
                 .row_acl_sequence
@@ -1310,7 +1309,7 @@ impl PreparedReader {
             .read(&store, root)
             .await
             .map_err(|code| {
-                if code == crate::storage::StorageError::StorageUnavailable {
+                if code == fyrr_storage::StorageError::StorageUnavailable {
                     StorageUnavailable
                 } else {
                     AuthorizationUnavailable

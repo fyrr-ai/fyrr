@@ -45,7 +45,7 @@ pub(crate) async fn permissions(
         .await?
         .0;
     let mut steps = Steps::default();
-    let hasher = fyrr_reader::storage::Hasher::new(config);
+    let hasher = fyrr_storage::Hasher::new(config);
     let tokens = SourceTokens::new(config, &hasher, &envelope.source_id);
     // Each changed document, with its state and permission.
     let mut writes = Vec::new();
@@ -163,7 +163,7 @@ mod tests {
             &state,
         )
         .unwrap();
-        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let uri = fyrr_storage::dataset_uri(&config);
         let dataset = Dataset::write(
             RecordBatchIterator::new([Ok(row.clone())], row.schema()),
             &uri,

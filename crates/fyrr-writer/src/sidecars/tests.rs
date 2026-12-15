@@ -91,7 +91,7 @@ pub(crate) async fn before_list(space: &str) {
 
 use fyrr_core::envelope::FileRef;
 use fyrr_core::publication::{ContentPointer, Lease};
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 
 /// Tests that write sidecars run one at a time: they share the queues, W
 /// and the gates of this process.
@@ -137,7 +137,7 @@ async fn served_as(config: &Config, id: &str, files: &[Stored<'_>]) -> ContentMa
     let location = Path::from(format!("{root}/{path}"));
     let bytes = fyrr_core::write_contract(&manifest);
     store.put(&location, bytes.into()).await.unwrap();
-    let mut head = fyrr_reader::storage::head_in(store.as_ref(), &root)
+    let mut head = fyrr_storage::head_in(store.as_ref(), &root)
         .await
         .unwrap()
         .unwrap();
@@ -162,10 +162,7 @@ async fn put_head(config: &Config, head: &ServingHead) {
 }
 
 async fn head(config: &Config) -> ServingHead {
-    fyrr_reader::storage::optional_head(config)
-        .await
-        .unwrap()
-        .unwrap()
+    fyrr_storage::optional_head(config).await.unwrap().unwrap()
 }
 
 async fn target(config: &Config) -> Target {
@@ -194,7 +191,7 @@ async fn keys(config: &Config) -> Vec<String> {
     let (store, root) = namespace_store(config).unwrap();
     let mut keys: Vec<_> = store
         .list(Some(&root))
-        .map_ok(|object| fyrr_reader::storage::relative_path(&object.location, &root))
+        .map_ok(|object| fyrr_storage::relative_path(&object.location, &root))
         .try_collect()
         .await
         .unwrap();
@@ -591,17 +588,16 @@ async fn create_new_removes_headless_sidecar_debris_and_checks_again() {
         // With `fenced`, a deletion's fence appears as the creation removes the debris, before
         // it lists again.
         let fence = fenced.then(|| ns.clone().join(".namespace-delete.json"));
-        let creating =
-            fyrr_reader::storage::hooked::Hooked::new(store).on_delete(move |inner, path| {
-                let fence = fence.clone();
-                async move {
-                    inner.delete(&path).await?;
-                    if let Some(fence) = fence {
-                        inner.put(&fence, "{}".into()).await?;
-                    }
-                    Ok(path)
+        let creating = fyrr_storage::hooked::Hooked::new(store).on_delete(move |inner, path| {
+            let fence = fence.clone();
+            async move {
+                inner.delete(&path).await?;
+                if let Some(fence) = fence {
+                    inner.put(&fence, "{}".into()).await?;
                 }
-            });
+                Ok(path)
+            }
+        });
         let mut config = config;
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         let settings = config.namespace_settings();
@@ -1143,10 +1139,10 @@ async fn a_read_back_waiting_for_w_takes_the_room_of_a_tree_no_publication_took(
     let blobs = Arc::new(BinaryArray::from_iter_values(noise.chunks(1 << 20)));
     let batch = RecordBatch::try_new(schema.clone(), vec![blobs]).unwrap();
     let params = lance::dataset::WriteParams {
-        store_params: Some(fyrr_reader::storage::native_store_params(None)),
+        store_params: Some(fyrr_storage::native_store_params(None)),
         ..Default::default()
     };
-    let uri = fyrr_reader::storage::dataset_uri(&left);
+    let uri = fyrr_storage::dataset_uri(&left);
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
     lance::Dataset::write(reader, &uri, Some(params))
         .await

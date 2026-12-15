@@ -68,7 +68,7 @@ async fn incremental_content_is_refused_at_the_pending_bounds_on_storage() {
         .max_by_key(|(_, e)| e.sequence)
         .unwrap();
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, _) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     for (bytes, taken) in [
         (Some(16 << 30), false),
         (Some((16 << 30) - 1), true),
@@ -145,7 +145,7 @@ async fn incremental_read_only_namespace_refuses_syncs_and_commits_what_was_prep
     command(&commit, &["writer", "maintain"]);
     let (head, _) = publication(&worker).await;
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, namespace_root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace_root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> = fyrr_reader::artifact(
         &loaded.config,
         store.as_ref(),

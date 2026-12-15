@@ -89,7 +89,7 @@ impl PermissionRepeats {
             }
             !repeat
         });
-        let hasher = fyrr_reader::storage::Hasher::new(config);
+        let hasher = fyrr_storage::Hasher::new(config);
         let source_tokens = crate::apply::SourceTokens::new(config, &hasher, source);
         let mut kept = Vec::new();
         for grant in std::mem::take(container_grants) {
@@ -182,7 +182,7 @@ impl HeldPermissions {
         else {
             return Err(WriterError::BatchInvalid);
         };
-        let hasher = fyrr_reader::storage::Hasher::new(config);
+        let hasher = fyrr_storage::Hasher::new(config);
         let source_tokens = crate::apply::SourceTokens::new(config, &hasher, source);
         let tokens = |readers: &[String]| -> Result<Vec<String>> {
             readers.iter().map(|t| source_tokens.token(t)).collect()

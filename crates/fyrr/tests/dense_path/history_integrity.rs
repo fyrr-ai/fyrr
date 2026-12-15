@@ -7,9 +7,9 @@ use futures::{StreamExt, TryStreamExt};
 async fn history_cycles_are_refused_on_storage() {
     let (config, root, _) = super::mcp::fixture();
     let loaded = fyrr_core::config::load(&config).unwrap().config;
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded).unwrap();
     let (head, template) = super::hosts::publication(&config).await;
-    let valid = fyrr_reader::storage::manifest_chain(
+    let valid = fyrr_storage::manifest_chain(
         store.clone(),
         namespace.clone(),
         Some(head.content.as_ref().unwrap().manifest.clone()),
@@ -43,7 +43,7 @@ async fn history_cycles_are_refused_on_storage() {
         }
         // Read at most one cycle plus its first repeated node. The baseline
         // exposes repeated manifests without hanging the regression itself.
-        let observed = fyrr_reader::storage::manifest_chain(
+        let observed = fyrr_storage::manifest_chain(
             store.clone(),
             namespace.clone(),
             Some(format!(
@@ -59,7 +59,7 @@ async fn history_cycles_are_refused_on_storage() {
         assert!(
             matches!(
                 observed.last(),
-                Some(Err(fyrr_reader::storage::StorageError::PublicationInvalid))
+                Some(Err(fyrr_storage::StorageError::PublicationInvalid))
             ),
             "a repeated history node must fail closed, not yield another manifest"
         );
@@ -86,7 +86,7 @@ async fn history_cycles_are_refused_on_storage() {
             receipt.unwrap_err(),
             fyrr_writer::WriterError::PublicationInvalid
         );
-        let after: ServingHead = fyrr_reader::storage::read_contract(store.as_ref(), &head_path)
+        let after: ServingHead = fyrr_storage::read_contract(store.as_ref(), &head_path)
             .await
             .unwrap();
         assert_eq!(
@@ -134,10 +134,10 @@ async fn history_order_case(command: &str, ancestor_sequence: u64) {
         (config, root)
     };
     let loaded = fyrr_core::config::load(&config).unwrap().config;
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded).unwrap();
     let (head, template) = super::hosts::publication(&config).await;
-    let mut native = fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded),
+    let mut native = fyrr_storage::open_version(
+        &fyrr_storage::dataset_uri(&loaded),
         loaded
             .storage
             .object_store_options(&fyrr_core::config::ProcessEnvironment)
@@ -251,7 +251,7 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
     let loaded = fyrr_core::config::load(&config).unwrap().config;
     let interrupted = async || {
         let (head, _) = publication(&config).await;
-        let mut native = fyrr_reader::storage::pinned(&loaded, &head).await.unwrap();
+        let mut native = fyrr_storage::pinned(&loaded, &head).await.unwrap();
         native.delete("source_id IS NOT NULL").await.unwrap();
         native
     };
@@ -312,7 +312,7 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
 
     // A retained publication whose version is gone.
     let native = interrupted().await;
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded).unwrap();
     let version = second
         .files
         .iter()

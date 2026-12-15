@@ -220,7 +220,7 @@ impl Run {
     /// How many envelopes were rejected.
     async fn rejections(&self) -> usize {
         let loaded = fyrr_core::config::load(&self.worker).unwrap();
-        let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         futures::StreamExt::count(store.list(Some(&root.join("rejections")))).await
     }
     /// The commit publishes the other source too.

@@ -61,7 +61,7 @@ async fn incremental_permission_envelope_no_cursor_confirmed_is_inert_on_storage
     assert_eq!(status["blocked_sources"], json!([]), "{status}");
     // Neither the late put nor the orphan is pending work, to status as to the
     // committer.
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -130,7 +130,7 @@ async fn incremental_a_missing_cursor_blocks_its_source_on_storage() {
         &["incremental", "--kind", "content", "--kind", "permissions"],
     );
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let cursor = |source: &str| {
         ns.clone()
             .join("cursors")
@@ -173,7 +173,7 @@ async fn incremental_a_missing_cursor_blocks_its_source_on_storage() {
     assert_eq!(logged().await, before);
     blocked("incremental");
     publish(&commit);
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -252,7 +252,7 @@ async fn incremental_a_new_cursor_follows_the_lease_generations_of_the_log_on_st
         "the read is rejected"
     );
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     store
         .delete(&ns.join("cursors").join("incremental-permissions.json"))
         .await
@@ -324,7 +324,7 @@ async fn incremental_a_broken_chain_holds_the_content_of_its_source_on_storage()
         unreachable!()
     };
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns
         .clone()
         .join("envelopes")
@@ -441,7 +441,7 @@ async fn incremental_content_waits_for_a_confirmed_revoke_before_any_envelope_wa
             .is_none_or(|kinds| !kinds.contains_key(&SyncKind::Permissions))
     );
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns
         .join("envelopes")
         .join(format!("{}.json", revoke.envelope_id));
@@ -454,7 +454,7 @@ async fn incremental_content_waits_for_a_confirmed_revoke_before_any_envelope_wa
     );
     // What waits behind a chain with no tail is not pending work: status says what
     // the committer does.
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -492,7 +492,7 @@ async fn incremental_a_broken_chain_holds_the_listings_of_its_source_on_storage(
         .nth(1)
         .unwrap();
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns
         .join("envelopes")
         .join(format!("{}.json", first.envelope_id));
@@ -525,7 +525,7 @@ async fn incremental_content_waits_for_a_chain_whose_tail_is_missing_on_storage(
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     let tail = permission_envelopes(&worker).await.pop().unwrap();
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns
         .join("envelopes")
         .join(format!("{}.json", tail.envelope_id));

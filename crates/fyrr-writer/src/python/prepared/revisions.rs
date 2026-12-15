@@ -84,7 +84,7 @@ impl PendingRevisions {
             None
         };
         let Some((_, mut held)) = kept else {
-            return Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?);
+            return Ok(fyrr_storage::read_contract(self.store.as_ref(), path).await?);
         };
         held.again(self.store.as_ref(), path).await?;
         Ok(held.value)
@@ -190,7 +190,7 @@ fn root_scan(
                 "source_id = {} AND (record_order = 0 OR ",
                 "(record_order IS NULL AND record_id = concat(root_id, ':0')))"
             ),
-            fyrr_reader::storage::sql(source)
+            fyrr_storage::sql(source)
         ),
         RootSelection::Keys(roots) => crate::apply::rows_filter(source, roots),
     };
@@ -567,7 +567,7 @@ mod tests {
     #[tokio::test]
     async fn one_summary_gives_the_rows_and_revisions_of_two_passes() {
         let (config, root) = crate::lease::tests::local_config("summary-oracle");
-        let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
         let template: PreparedEnvelope = serde_json::from_str(include_str!(
             "../../../../../fixtures/contracts/prepared-envelope/content.json"
         ))
@@ -611,7 +611,7 @@ mod tests {
                     .unwrap();
                 let meta = store.head(path).await.unwrap();
                 let listed = super::super::state::stamp(&meta).unwrap();
-                let held = fyrr_reader::storage::Held {
+                let held = fyrr_storage::Held {
                     value: envelope,
                     e_tag: meta.e_tag,
                 };
@@ -755,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn a_summary_asks_an_envelope_of_unknown_size_alone() {
         let (config, _root) = crate::lease::tests::local_config("summary-runs");
-        let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
         let template: PreparedEnvelope = serde_json::from_str(include_str!(
             "../../../../../fixtures/contracts/prepared-envelope/content.json"
         ))
@@ -783,12 +783,12 @@ mod tests {
             seed.push((path.clone(), fyrr_core::write_contract(&envelope)));
             paths.push(path);
         }
-        fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
+        fyrr_storage::test_store::seed_local_fixture(&config, seed).unwrap();
         // The reads waiting at once now, and at most; each waits 20 ms.
         let counts: Arc<[std::sync::atomic::AtomicUsize; 2]> = Arc::default();
         let counted = counts.clone();
         let hooked: Arc<dyn ObjectStore> = Arc::new(
-            fyrr_reader::storage::hooked::Hooked::new(store).on_get(move |inner, path, options| {
+            fyrr_storage::hooked::Hooked::new(store).on_get(move |inner, path, options| {
                 let counted = counted.clone();
                 async move {
                     use std::sync::atomic::Ordering::SeqCst;
@@ -825,7 +825,7 @@ mod tests {
     #[tokio::test]
     async fn pending_revision_overflow_keeps_exact_unsigned_overlays_without_rescans() {
         let (config, root) = crate::lease::tests::local_config("revision-overflow");
-        let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
         let template: PreparedEnvelope = serde_json::from_str(include_str!(
             "../../../../../fixtures/contracts/prepared-envelope/content.json"
         ))
@@ -895,7 +895,7 @@ mod tests {
             .join(format!("{}.json", tail.envelope_id));
         seed.push((path.clone(), fyrr_core::write_contract(&tail)));
         paths.push(path);
-        fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
+        fyrr_storage::test_store::seed_local_fixture(&config, seed).unwrap();
         let bodies = Arc::new(Index::command(&config).unwrap());
         let pending = PendingRevisions::new(
             Arc::new(paths.iter().map(|path| (path.clone(), 0)).collect()),

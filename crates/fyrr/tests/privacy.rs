@@ -202,14 +202,14 @@ fn http_reader_configuration_and_startup_keep_identity_and_credentials_private()
     let loaded = fyrr_core::config::load(&config).expect("the configuration parses");
     #[cfg(feature = "writer")]
     let hashes = [
-        fyrr_reader::storage::api_key_deployment_hash(&loaded.config, &shared).unwrap(),
-        fyrr_reader::storage::api_key_subject(&loaded.config, &shared).unwrap(),
-        fyrr_reader::storage::api_key_principal(&loaded.config, &one).unwrap(),
+        fyrr_storage::api_key_deployment_hash(&loaded.config, &shared).unwrap(),
+        fyrr_storage::api_key_subject(&loaded.config, &shared).unwrap(),
+        fyrr_storage::api_key_principal(&loaded.config, &one).unwrap(),
     ];
     #[cfg(not(feature = "writer"))]
     let hashes = [
-        fyrr_reader::storage::api_key_deployment_hash(&loaded.config, &shared).unwrap(),
-        fyrr_reader::storage::api_key_subject(&loaded.config, &shared).unwrap(),
+        fyrr_storage::api_key_deployment_hash(&loaded.config, &shared).unwrap(),
+        fyrr_storage::api_key_subject(&loaded.config, &shared).unwrap(),
     ];
     for hash in hashes {
         sentinels.plant(&hash, "api-key-hash");
@@ -1748,8 +1748,8 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
     }
     assert_clean(&sentinels, &result, &sandbox, "reader metrics listener");
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let before = fyrr_reader::storage::optional_head(&loaded.config)
+    let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let before = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -1863,8 +1863,8 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
         permissions >= 2 && grants >= 1,
         "permission envelope and grant snapshot scanned"
     );
-    let dataset = fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
+    let dataset = fyrr_storage::open_version(
+        &fyrr_storage::dataset_uri(&loaded.config),
         loaded
             .config
             .storage
@@ -1901,7 +1901,7 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
     // Keep major-version refusal at the encrypted contract boundary, rather than
     // trusting an otherwise authenticated envelope's inner representation.
     let source = before.identity.object.clone();
-    let identity: fyrr_core::identity::IdentityArtifact = fyrr_reader::storage::read_contract(
+    let identity: fyrr_core::identity::IdentityArtifact = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!("{root}/{source}")),
     )
@@ -1970,7 +1970,7 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
             &sandbox,
             "missing/rotated encryption key refuses membership rebuild",
         );
-        let after = fyrr_reader::storage::optional_head(&loaded.config)
+        let after = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();

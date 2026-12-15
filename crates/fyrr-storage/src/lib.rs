@@ -1,6 +1,10 @@
 //! Opening published Lance datasets on S3 or a local directory with options
 //! from the configuration.
 
+#![deny(unreachable_pub, clippy::unwrap_used, clippy::cast_possible_truncation)]
+// Test fixtures assert successful setup and make failures stop at the assertion.
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+
 pub use lance::Dataset;
 #[cfg(feature = "writer-support")]
 mod conditional;
@@ -141,5 +145,21 @@ pub use local::e_tag as local_file_e_tag;
 pub use local::new_tag as random_tag;
 pub use local::private_directory;
 
+mod sync;
+mod telemetry;
+#[cfg(all(test, feature = "writer-support"))]
+mod test_support;
 #[cfg(test)]
 mod tests;
+
+/// The repository root, read at run time: a path compiled into the test
+/// executable would tie it to one checkout.
+#[cfg(all(test, feature = "writer-support"))]
+fn repo() -> std::path::PathBuf {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .expect("CARGO_MANIFEST_DIR: set by Cargo and scripts/ci-cases");
+    std::path::Path::new(&manifest)
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}

@@ -7,7 +7,7 @@ use fyrr_core::connector::{LastEnvelope, SyncKind};
 use fyrr_core::envelope::*;
 use fyrr_core::publication::*;
 use fyrr_reader::embedding::digest;
-use fyrr_reader::storage::{namespace_store, read_older_manifest};
+use fyrr_storage::{namespace_store, read_older_manifest};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
@@ -421,7 +421,7 @@ pub(crate) async fn delivered_since_read(
     head: &ServingHead,
     listing: &PreparedEnvelope,
 ) -> Result<BTreeSet<String>> {
-    use fyrr_reader::storage::StorageError::PublicationInvalid;
+    use fyrr_storage::StorageError::PublicationInvalid;
     let mut delivered = BTreeSet::new();
     let (Some(now), Some(base)) = (&head.content, &listing.base_head) else {
         return Ok(delivered);

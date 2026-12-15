@@ -8,7 +8,7 @@ use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{DocumentIntent, EnvelopePayload, PreparedEnvelope, ReconcilePayload};
 use fyrr_reader::embedding::digest;
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 use lance::Dataset;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -149,12 +149,12 @@ pub(crate) async fn reconcile(
                 }
                 bytes += estimate;
                 selected.insert(root.to_owned(), marker);
-                if selected.len() as u64 >= fyrr_reader::storage::group_max_rows() {
+                if selected.len() as u64 >= fyrr_storage::group_max_rows() {
                     break;
                 }
             }
         }
-        if full || selected.len() as u64 >= fyrr_reader::storage::group_max_rows() {
+        if full || selected.len() as u64 >= fyrr_storage::group_max_rows() {
             break;
         }
     }

@@ -135,7 +135,7 @@ async fn maintenance_names_the_native_step_that_storage_refuses_on_local_storage
     drop(guard);
     // A Lance branch of a version that the cleanup would remove.
     let loaded = fyrr_core::config::load(&config).unwrap().config;
-    let mut dataset = lance::Dataset::open(&fyrr_reader::storage::dataset_uri(&loaded))
+    let mut dataset = lance::Dataset::open(&fyrr_storage::dataset_uri(&loaded))
         .await
         .unwrap();
     let oldest = dataset.versions().await.unwrap()[0].version;
@@ -302,7 +302,7 @@ async fn writer_commit_names_an_envelope_of_another_namespace_on_local_storage()
     let (config, root) = setup_sized(Backend::Local, 8);
     success(&config, &["writer", "namespace", "create"]);
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut envelope: PreparedEnvelope = parse_contract(include_bytes!(
         "../../../../fixtures/contracts/prepared-envelope/content.json"
     ))
@@ -343,7 +343,7 @@ async fn a_copy_whose_source_changes_meanwhile_is_refused_on_local_storage() {
     assert!(synced.status.success(), "{}", report(&synced));
     success(&config, &["writer", "commit"]);
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     // The copy lists the source's cursors after it read the source's head.
     let (gate, hook) = super::boundary::RequestGate::new(|request, _, after| {
         !after && request.contains("prefix=") && request.contains("/cursors/")

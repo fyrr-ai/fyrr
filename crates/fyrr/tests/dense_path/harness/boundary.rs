@@ -2,7 +2,7 @@
 //! observer, with the hooks that hold, fail or rewrite one request.
 use super::*;
 use base64::Engine;
-use fyrr_reader::storage::test_store::boundary::{Event, Reply};
+use fyrr_storage::test_store::boundary::{Event, Reply};
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};

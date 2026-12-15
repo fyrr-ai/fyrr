@@ -7,7 +7,7 @@ use fyrr_core::config::Config;
 use fyrr_core::connector::{BatchBody, ConnectorBatch};
 use fyrr_core::envelope::EnvelopePayload;
 use fyrr_core::identity::{IdentityArtifact, IdentityInputKind};
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 use object_store::{ObjectStore, path::Path};
 use std::collections::BTreeMap;
 
@@ -19,7 +19,7 @@ pub(crate) async fn published_members_equal(
     source: &str,
     parts: &[ConnectorBatch],
 ) -> Result<bool> {
-    let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
+    let Some(head) = fyrr_storage::optional_head(config).await? else {
         return Ok(false);
     };
     let (store, root) = namespace_store(config)?;
@@ -83,7 +83,7 @@ pub(crate) async fn published_container_grants(
     config: &Config,
     source: &str,
 ) -> Result<BTreeMap<String, fyrr_core::connector::ContainerGrant>> {
-    let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
+    let Some(head) = fyrr_storage::optional_head(config).await? else {
         return Ok(BTreeMap::new());
     };
     let (store, root) = namespace_store(config)?;
@@ -125,7 +125,7 @@ mod tests {
     use crate::membership::tests::{fixture_identity, keyed_config, principal_batch, published};
     use fyrr_core::connector::ConnectorBatch;
     use fyrr_core::identity::{IdentityInput, IdentityInputKind};
-    use fyrr_reader::storage::namespace_store;
+    use fyrr_storage::namespace_store;
     use object_store::path::Path;
 
     /// An input whose object is not the one its digest names is refused where

@@ -216,7 +216,7 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
     assert_eq!(published(&commit).await.schema_version, version);
     // A snapshot that a newer release stored is not replaced.
     let (mut head, mut identity) = artifact(&commit).await;
-    let (store, root) = fyrr_reader::storage::namespace_store(config).unwrap();
+    let (store, root) = fyrr_storage::namespace_store(config).unwrap();
     let mut newer = serde_json::to_value(published(&commit).await).unwrap();
     newer["schema_version"] = format!("{}.{}", version.major, version.minor + 1).into();
     newer["of_a_newer_release"] = json!({"kept": true});
@@ -554,7 +554,7 @@ async fn a_repeated_credential_is_read_once_on_storage() {
     assert_eq!(store(&root.join("third.jsonl"), &other)["changed"], true);
     assert_eq!(store(&root.join("fourth.jsonl"), &other)["changed"], false);
     let loaded = fyrr_core::config::load(&config).unwrap().config;
-    let (_, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let (_, namespace) = fyrr_storage::namespace_store(&loaded).unwrap();
     let name = fyrr_core::limits::digest(b"audit");
     let path = format!("{namespace}/credentials/{}.json", &name[7..]);
     let key = fyrr_core::limits::digest(path.as_bytes());
@@ -589,7 +589,7 @@ fn credential(config: &Path, value: &str) -> Command {
 /// The stored record of the credential `audit`.
 async fn stored_credential(config: &Path) -> Vec<u8> {
     let loaded = fyrr_core::config::load(config).unwrap().config;
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded).unwrap();
     let name = fyrr_core::limits::digest(b"audit");
     let path = format!("{namespace}/credentials/{}.json", &name[7..]);
     let object = store.get(&path.as_str().into()).await.unwrap();

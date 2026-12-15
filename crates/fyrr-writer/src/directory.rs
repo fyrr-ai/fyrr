@@ -7,7 +7,7 @@ use fyrr_core::limits::{Json, json_len};
 use fyrr_core::publication::ServingHead;
 use fyrr_core::{Contract, write_contract};
 use fyrr_reader::embedding::digest;
-use fyrr_reader::storage::{Hasher, namespace_store};
+use fyrr_storage::{Hasher, namespace_store};
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
 

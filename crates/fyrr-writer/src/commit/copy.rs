@@ -15,7 +15,7 @@ use fyrr_core::identity::{
 };
 use fyrr_core::publication::{CommitLineage, ContentManifest, Lease, PolicyArtifact, ServingHead};
 use fyrr_core::write_contract;
-use fyrr_reader::storage::{dataset_uri, hash_principal, namespace_store};
+use fyrr_storage::{dataset_uri, hash_principal, namespace_store};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use std::collections::BTreeSet;
@@ -152,7 +152,7 @@ async fn acquire_copy_claim(
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
         .map_err(|_| WriterError::RuntimeUnavailable)?;
     let holder = format!("copy-{}", hex::encode(nonce));
-    let ttl = fyrr_reader::storage::lease_ttl();
+    let ttl = fyrr_storage::lease_ttl();
     let path = root.clone().join(COPY_CLAIM);
     for attempt in 0..3 {
         let expires_at = fyrr_core::clock::now() + ttl;
@@ -174,7 +174,7 @@ async fn acquire_copy_claim(
             ) => {
                 let Some((existing, existing_version)) = read_copy_claim(store, &path).await?
                 else {
-                    if fyrr_reader::storage::head_in(store, root).await?.is_some() {
+                    if fyrr_storage::head_in(store, root).await?.is_some() {
                         return Err(WriterError::NamespaceExists);
                     }
                     if attempt < 2 {
@@ -299,7 +299,7 @@ async fn release_copy_claim(
     if state.lost {
         return;
     }
-    match fyrr_reader::storage::delete_if_match(config, COPY_CLAIM, &state.version).await {
+    match fyrr_storage::delete_if_match(config, COPY_CLAIM, &state.version).await {
         Ok(())
         | Err(object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. }) => {
             state.lost = true;
@@ -341,7 +341,7 @@ impl CopyClaimGuard {
         store: Arc<dyn ObjectStore>,
         root: Path,
     ) -> Result<Arc<Self>> {
-        let ttl = fyrr_reader::storage::lease_ttl();
+        let ttl = fyrr_storage::lease_ttl();
         let path = root.clone().join(COPY_CLAIM);
         let held = acquire_copy_claim(&config.namespace.name, store.as_ref(), &root).await?;
         Ok(Arc::new(Self {
@@ -439,10 +439,7 @@ async fn prepare_destination(
     store: Arc<dyn ObjectStore>,
     root: &Path,
 ) -> Result<(Arc<CopyClaimGuard>, crate::lease::Renewal)> {
-    if fyrr_reader::storage::head_in(store.as_ref(), root)
-        .await?
-        .is_some()
-    {
+    if fyrr_storage::head_in(store.as_ref(), root).await?.is_some() {
         return Err(WriterError::NamespaceExists);
     }
     let claim = CopyClaimGuard::acquire(destination, store.clone(), root.clone()).await?;
@@ -458,7 +455,7 @@ async fn prepare_destination(
             if object.location == head_path {
                 return Err(WriterError::NamespaceExists);
             }
-            let relative = fyrr_reader::storage::relative_path(&object.location, root);
+            let relative = fyrr_storage::relative_path(&object.location, root);
             // A crashed S3 conditional-delete probe can leave a `.conditional-delete-probe-*`
             // marker directly under `root`; clean it once older than 2 × claim TTL (leaving
             // headroom for client/server clock skew above the probe's 15 s timeout), while
@@ -500,10 +497,7 @@ async fn prepare_destination(
         for phase in [create_debris, rest_debris] {
             for batch in phase.chunks(crate::io::CONCURRENCY) {
                 claim.check_live().await?;
-                if fyrr_reader::storage::head_in(store.as_ref(), root)
-                    .await?
-                    .is_some()
-                {
+                if fyrr_storage::head_in(store.as_ref(), root).await?.is_some() {
                     return Err(WriterError::NamespaceExists);
                 }
                 crate::io::bounded(batch, |(path, _)| async {
@@ -571,7 +565,7 @@ fn normalized_endpoint(endpoint: Option<&str>) -> Option<String> {
     }
 }
 
-/// Effective S3 endpoint resolved the same way `fyrr_reader::storage::s3_builder`
+/// Effective S3 endpoint resolved the same way `fyrr_storage::s3_builder`
 /// and `object_store` resolve it: `AWS_ENDPOINT_URL_S3` overrides general
 /// endpoints, then explicit `storage.endpoint`, then `AWS_ENDPOINT_URL` /
 /// `AWS_ENDPOINT`.
@@ -699,7 +693,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     }
     let started = std::time::Instant::now();
     let (source_store, source_root) = namespace_store(from)?;
-    let head = fyrr_reader::storage::optional_head(from)
+    let head = fyrr_storage::optional_head(from)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     let pointer = head
@@ -707,8 +701,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         .as_ref()
         .ok_or(WriterError::NamespaceNotPublished)?;
     let manifest =
-        fyrr_reader::storage::read_manifest(source_store.as_ref(), &source_root, &pointer.manifest)
-            .await?;
+        fyrr_storage::read_manifest(source_store.as_ref(), &source_root, &pointer.manifest).await?;
     rewritten::<ServingHead>(head.schema_version)?;
     rewritten::<ContentManifest>(manifest.schema_version)?;
     // What the head serves, not what the manifest was published with: a source
@@ -732,7 +725,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         return Err(WriterError::HashingKeyMismatch);
     }
 
-    let mut pinned = fyrr_reader::storage::pinned(&source, &head).await?;
+    let mut pinned = fyrr_storage::pinned(&source, &head).await?;
     // The cursors keep their sequences, which the revisions and the envelope
     // IDs of the next writes must exceed, read after the version was pinned so
     // that they are not behind it.
@@ -856,7 +849,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         claim.check_live().await?;
         whole(&manifest, store.as_ref(), &root).await?;
 
-        if fyrr_reader::storage::head_in(store.as_ref(), &root)
+        if fyrr_storage::head_in(store.as_ref(), &root)
             .await?
             .is_some()
         {
@@ -935,7 +928,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         // Check the source incarnation while keepalive is still renewing the
         // destination claim, then stop keepalive and perform a final renewing
         // CAS PUT so `head.json` is published with a full `ttl` margin.
-        if fyrr_reader::storage::optional_head(from)
+        if fyrr_storage::optional_head(from)
             .await?
             .is_none_or(|now| now.incarnation != head.incarnation)
         {
@@ -1021,7 +1014,7 @@ async fn read_cursors(store: &dyn ObjectStore, root: &Path) -> Result<Vec<(Strin
         let mut state: CursorState =
             fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::CursorInvalid)?;
         state.schema_version = rewritten::<CursorState>(state.schema_version)?;
-        Ok((fyrr_reader::storage::relative_path(&location, root), state))
+        Ok((fyrr_storage::relative_path(&location, root), state))
     })
     .await?;
     cursors.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -1300,24 +1293,22 @@ mod tests {
         // S3 5xx retry ambiguity: Create commits on storage, returns 412;
         // `acquire_copy_claim` adopts our own claim instead of returning `NamespaceDeleting`.
         let claim_path = ns.clone().join(COPY_CLAIM);
-        let flaky = Arc::new(
-            fyrr_reader::storage::hooked::Hooked::new(store.clone()).on_put({
+        let flaky = Arc::new(fyrr_storage::hooked::Hooked::new(store.clone()).on_put({
+            let claim_path = claim_path.clone();
+            move |inner, location, payload, options| {
                 let claim_path = claim_path.clone();
-                move |inner, location, payload, options| {
-                    let claim_path = claim_path.clone();
-                    async move {
-                        let result = inner.put_opts(&location, payload, options).await?;
-                        if location == claim_path {
-                            return Err(object_store::Error::Precondition {
-                                path: location.to_string(),
-                                source: "simulated 504->412 retry".into(),
-                            });
-                        }
-                        Ok(result)
+                async move {
+                    let result = inner.put_opts(&location, payload, options).await?;
+                    if location == claim_path {
+                        return Err(object_store::Error::Precondition {
+                            path: location.to_string(),
+                            source: "simulated 504->412 retry".into(),
+                        });
                     }
+                    Ok(result)
                 }
-            }),
-        );
+            }
+        }));
         let mut adopted = acquire_copy_claim(&config.namespace.name, flaky.as_ref(), &ns)
             .await
             .unwrap();
@@ -1377,7 +1368,7 @@ mod tests {
         let read_arrived = Arc::new(AtomicUsize::new(0));
         let read_inflight = Arc::new(AtomicUsize::new(0));
         let read_peak = Arc::new(AtomicUsize::new(0));
-        let source = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get({
+        let source = fyrr_storage::hooked::Hooked::new(source_inner.clone()).on_get({
             let (barrier, arrived, inflight, peak) = (
                 read_barrier.clone(),
                 read_arrived.clone(),
@@ -1446,7 +1437,7 @@ mod tests {
         let write_arrived = Arc::new(AtomicUsize::new(0));
         let write_inflight = Arc::new(AtomicUsize::new(0));
         let write_peak = Arc::new(AtomicUsize::new(0));
-        let dest = fyrr_reader::storage::hooked::Hooked::new(write_inner.clone()).on_put({
+        let dest = fyrr_storage::hooked::Hooked::new(write_inner.clone()).on_put({
             let (barrier, arrived, inflight, peak) = (
                 write_barrier.clone(),
                 write_arrived.clone(),

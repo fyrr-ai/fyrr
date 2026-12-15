@@ -295,7 +295,7 @@ async fn google_drive_sync_source_grants_and_revokes_in_every_lane_on_storage() 
         ["direct", "private", "shared", "team"]
     );
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let hasher = fyrr_reader::storage::Hasher::new(&loaded.config);
+    let hasher = fyrr_storage::Hasher::new(&loaded.config);
     let tokens = fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, "drive");
     let token = |principal: &str| tokens.token(&format!("usr:{principal}")).unwrap();
     let readers = |batch: &arrow_array::RecordBatch, root: &str| {

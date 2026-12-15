@@ -44,6 +44,7 @@ HARNESS = ("crates/fyrr/tests/dense_path.rs", TESTS + "harness/*")
 
 SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/*", READER),
+    ("crates/fyrr-storage/src/*", READER),
     # `local: identity` alone takes longer than the quick tier: only the
     # reader's authentication, HTTP and serving code select it, and the fetch
     # code below.
@@ -63,13 +64,14 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # The reader's `local storage` rows check the mirror (`mirror_identity`, the
     # mirror budgets of `storage_budget` and `api_keys`), the scheduler and
     # preparation (the prewarm and request budgets of `storage_budget`, the
-    # memory budget of `api_keys`). The storage request budgets (`storage.rs`)
-    # and the local store with its fsync order (`durability_syncs`) are checked
-    # by every `local storage` row, the writer's too. The rest of `storage/`
-    # has the LocalStore unit tests of the quick tier; `serve.rs` and the rest
-    # of `serve/` have the rows above. A generation's open (`search/open.rs`)
-    # and its Lance dataset with the store it reads through
-    # (`storage/dataset.rs`) are counted in the prewarm and request budgets.
+    # memory budget of `api_keys`). The storage request budgets (`fyrr-storage`'s
+    # `lib.rs`) and the local store with its fsync order (`durability_syncs`)
+    # are checked by every `local storage` row, the writer's too. The rest of
+    # `fyrr-storage` has the LocalStore unit tests of the quick tier; `serve.rs`
+    # and the rest of `serve/` have the rows above. A generation's open
+    # (`search/open.rs`) and its Lance dataset with the store it reads through
+    # (`fyrr-storage`'s `dataset.rs`) are counted in the prewarm and request
+    # budgets.
     # A fetch and its cursor: the request budgets of `storage_budget`, the
     # cursor of a replaced namespace (`mirror_identity`) and the cursor across
     # API keys and roles (`api_keys`, with `http_json` and `http_mcp` in
@@ -82,12 +84,12 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/serve/scheduler.rs", STORAGE_READER),
     ("crates/fyrr-reader/src/serve/preparation.rs", STORAGE_READER),
     ("crates/fyrr-reader/src/search/open.rs", STORAGE_READER),
-    ("crates/fyrr-reader/src/storage/dataset.rs", STORAGE_READER),
+    ("crates/fyrr-storage/src/dataset.rs", STORAGE_READER),
     # How every request's arguments are decoded (`decode`): the code each
     # refusal answers (`error_codes`).
     ("crates/fyrr-core/src/mcp.rs", ("local: error-codes",)),
-    ("crates/fyrr-reader/src/storage.rs", STORAGE),
-    ("crates/fyrr-reader/src/storage/local.rs", STORAGE),
+    ("crates/fyrr-storage/src/lib.rs", STORAGE),
+    ("crates/fyrr-storage/src/local.rs", STORAGE),
     # The writer code the writer's `local storage` rows check: the writer
     # service's idle tick, with its manifest cache, pins and lease peek (the
     # idle budgets of `storage_budget`), its write API, `namespace copy`

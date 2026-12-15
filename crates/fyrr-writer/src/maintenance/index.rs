@@ -10,7 +10,7 @@ use super::{
 use crate::{commit, lease::LeaseGuard};
 use fyrr_core::config::Config;
 use fyrr_core::publication::{ContentManifest, ServingHead};
-use fyrr_reader::storage::pinned;
+use fyrr_storage::pinned;
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
 use lance::index::optimize::{IndexSegmentResult, OptimizeIndicesPlan};

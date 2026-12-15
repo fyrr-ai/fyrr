@@ -92,7 +92,7 @@ async fn committer_busy_remains_closed_on_storage() {
 async fn prepared_timeout_names_flag_and_rerun_preserves_durable_work_on_storage() {
     use futures::TryStreamExt;
     use fyrr_core::connector::CursorState;
-    use fyrr_reader::storage::{namespace_store, read_contract};
+    use fyrr_storage::{namespace_store, read_contract};
     use std::time::Duration;
 
     let fixture = Fixture::new("sentinel-review", "timeout-resume");

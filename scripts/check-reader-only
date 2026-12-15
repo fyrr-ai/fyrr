@@ -3,8 +3,9 @@
 # image) contains no writer and no provider code, and that neither build
 # links Python, in three ways:
 # 1. dependency graph: no writer crate in the reader-only build's normal and
-#    build dependencies (a crate outside the graph cannot be linked), and no
-#    Python-binding crate in either build;
+#    build dependencies (a crate outside the graph cannot be linked), no
+#    package there with `writer-support` (the write half of `fyrr-storage`
+#    and of `fyrr-reader`), and no Python-binding crate in either build;
 # 2. linked binaries: neither debug binary has libpython in its dynamic
 #    section (DT_NEEDED);
 # 3. content: only the full debug binary holds the writer's provider-host
@@ -48,15 +49,20 @@ for variant in full reader; do
     die "$variant normal/build graph includes test-store, test-clock or fyrr-test-support"
   fi
   if [[ "$variant" == full ]]; then
-    grep -Eq '^fyrr-reader .*features=([^ ]*,)?writer-support(,|$)' <<<"$features" ||
-      die "control failed: the full normal/build graph does not enable writer-support on fyrr-reader"
+    for package in fyrr-reader fyrr-storage; do
+      grep -Eq "^$package .*features=([^ ]*,)?writer-support(,|\$)" <<<"$features" ||
+        die "control failed: the full normal/build graph does not enable writer-support on $package"
+    done
   elif grep -Eq 'features=([^ ]*,)?writer-support(,|$)' <<<"$features"; then
     die "reader normal/build graph enables writer-support"
   fi
 done
+echo "ok: the full graph enables writer-support on fyrr-reader and fyrr-storage; the reader-only graph on no package"
 dev="$(cargo tree --locked -p fyrr -e normal,build,dev --prefix none -f '{p} features={f}')"
-grep -Eq '^fyrr-reader .*features=([^ ]*,)?test-store(,|$)' <<<"$dev" ||
-  die "control failed: the dev graph does not enable test-store"
+for package in fyrr-reader fyrr-storage; do
+  grep -Eq "^$package .*features=([^ ]*,)?test-store(,|\$)" <<<"$dev" ||
+    die "control failed: the dev graph does not enable test-store on $package"
+done
 grep -Eq '^fyrr-core .*features=([^ ]*,)?test-clock(,|$)' <<<"$dev" ||
   die "control failed: the dev graph does not enable test-clock"
 echo "ok: test-store and test-clock are dev-only; both shipping graphs exclude them"

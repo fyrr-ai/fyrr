@@ -86,14 +86,14 @@ loader.exec_module(rows)
             [*READ, "local: identity", *STORAGE_READER],
         ),
         # The storage requests and the local store: every `local storage` row.
-        (["crates/fyrr-reader/src/storage.rs"], READ + STORAGE_READER + WRITER),
-        (["crates/fyrr-reader/src/storage/local.rs"], READ + STORAGE_READER + WRITER),
+        (["crates/fyrr-storage/src/lib.rs"], READ + STORAGE_READER + WRITER),
+        (["crates/fyrr-storage/src/local.rs"], READ + STORAGE_READER + WRITER),
         # Left out for wall time: other storage modules.
-        (["crates/fyrr-reader/src/storage/conditional.rs"], READ),
+        (["crates/fyrr-storage/src/conditional.rs"], READ),
         # A generation's open and its Lance dataset: the reader's `local storage`
         # rows, whose prewarm and request budgets count what they read.
         (["crates/fyrr-reader/src/search/open.rs"], READ + STORAGE_READER),
-        (["crates/fyrr-reader/src/storage/dataset.rs"], READ + STORAGE_READER),
+        (["crates/fyrr-storage/src/dataset.rs"], READ + STORAGE_READER),
         (
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
             ["local: maintenance", "local: incremental"],

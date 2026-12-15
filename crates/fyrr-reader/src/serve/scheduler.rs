@@ -624,7 +624,7 @@ mod accounting_tests {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        let tag = crate::storage::random_tag().unwrap();
+        let tag = fyrr_storage::random_tag().unwrap();
         let tmp = path.with_extension(format!("tmp-{tag:032x}"));
         let mut file = std::fs::File::create(&tmp).unwrap();
         file.write_all(bytes).unwrap();
@@ -653,7 +653,7 @@ mod accounting_tests {
 
             let dir = crate::test_support::TempDir::lance_pin(label);
             let store_root = dir.join("store");
-            crate::storage::private_directory(&store_root).unwrap();
+            fyrr_storage::private_directory(&store_root).unwrap();
             let ns_root = store_root.join("namespaces/acme");
             std::fs::create_dir_all(&ns_root).unwrap();
             let dataset_path = ns_root.join("dataset.lance");

@@ -4,7 +4,7 @@ use crate::lease::rewritten;
 pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<IdentityArtifact> {
     // Even an empty HTTP-only namespace must have its HMAC key available.
     hash_principal(config, "key", "")?;
-    let user = fyrr_reader::storage::stdio_principal(config)?;
+    let user = fyrr_storage::stdio_principal(config)?;
     let mut tokens: Vec<_> = config
         .identity
         .stdio_readers
@@ -83,13 +83,13 @@ pub(crate) async fn create_in(
     root: &Path,
     settings: NamespaceSettings,
 ) -> Result<()> {
-    if let Some(head) = fyrr_reader::storage::head_in(store, root).await? {
+    if let Some(head) = fyrr_storage::head_in(store, root).await? {
         return repeat_create(config, store, root, &head, &settings).await;
     }
     match create_new(config, store, root, settings.clone()).await {
         // A concurrent creation won: judge its settings as a repeated one.
         Err(WriterError::ImmutableObjectConflict) => {
-            let head = fyrr_reader::storage::head_in(store, root)
+            let head = fyrr_storage::head_in(store, root)
                 .await?
                 .ok_or(WriterError::ImmutableObjectConflict)?;
             repeat_create(config, store, root, &head, &settings).await
@@ -165,7 +165,7 @@ async fn create_new(
 
 /// Whether `location` is a sidecar of the namespace at `root`.
 fn sidecar(location: &Path, root: &Path) -> bool {
-    crate::sidecars::is_sidecar(&fyrr_reader::storage::relative_path(location, root))
+    crate::sidecars::is_sidecar(&fyrr_storage::relative_path(location, root))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -322,7 +322,7 @@ pub(crate) async fn in_use(config: &Config) -> Result<bool> {
     Ok(deletion_fence(config, store.as_ref(), &root)
         .await?
         .is_some()
-        || fyrr_reader::storage::optional_head(config).await?.is_some())
+        || fyrr_storage::optional_head(config).await?.is_some())
 }
 
 /// The policy of `head`, as this build writes the next generation of it.
@@ -369,7 +369,7 @@ pub(crate) async fn publish_policy(
 /// Freezes the namespace or thaws it, under the namespace lease, as a new
 /// policy generation. Whether it changed anything: a repeated call is a no-op.
 pub(crate) async fn set_read_only(config: &Config, read_only: bool) -> Result<bool> {
-    fyrr_reader::storage::optional_head(config)
+    fyrr_storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     LeaseGuard::with_unscanned(config, |lease| async move {
@@ -407,7 +407,7 @@ pub(crate) async fn ensure_writable(config: &Config, kind: SyncKind) -> Result<(
         return Ok(());
     }
     let (store, root) = namespace_store(config)?;
-    let head = fyrr_reader::storage::optional_head(config)
+    let head = fyrr_storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     let policy = crate::io::policy_in(config, store.as_ref(), &root, &head).await?;
@@ -427,7 +427,7 @@ pub(crate) async fn sources_allowed(
     let fence = deletion_fence(config, store, root).await?;
     // A source writes only into a namespace that exists: not after its head
     // was removed, whether the deletion is still running or has finished.
-    let head = fyrr_reader::storage::head_in(store, root)
+    let head = fyrr_storage::head_in(store, root)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     let Some((fence, _, _)) = fence else {
@@ -484,7 +484,7 @@ async fn fence_sources(
         }
         lease.head().await?;
         let state: fyrr_core::connector::CursorState =
-            fyrr_reader::storage::read_contract(store, &object.location).await?;
+            fyrr_storage::read_contract(store, &object.location).await?;
         if state.namespace != config.namespace.name {
             return Err(WriterError::CursorInvalid);
         }
@@ -525,9 +525,7 @@ async fn delete_in(
     export: Option<&std::path::Path>,
     confirm: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let mut published = fyrr_reader::storage::head_in(store.as_ref(), root)
-        .await?
-        .is_some();
+    let mut published = fyrr_storage::head_in(store.as_ref(), root).await?.is_some();
     let fenced = deletion_fence(config, store.as_ref(), root)
         .await?
         .is_some();
@@ -547,9 +545,7 @@ async fn delete_in(
         fence_debris(config, store.as_ref(), root).await?;
         // A concurrent creation may have published `head.json` before the
         // debris fence landed; re-check so we never skip `unpublish`.
-        published = fyrr_reader::storage::head_in(store.as_ref(), root)
-            .await?
-            .is_some();
+        published = fyrr_storage::head_in(store.as_ref(), root).await?.is_some();
     }
     let verified = if published {
         unpublish(config, store.clone(), root, export).await?
@@ -566,7 +562,7 @@ async fn delete_in(
 /// that the deletion can be run again like any other.
 async fn fence_debris(config: &Config, store: &dyn ObjectStore, root: &Path) -> Result<()> {
     // A fence that cannot be deleted conditionally would never go.
-    match fyrr_reader::storage::conditional_delete_supported(config).await {
+    match fyrr_storage::conditional_delete_supported(config).await {
         Ok(()) => {}
         Err(object_store::Error::NotSupported { .. }) => {
             return Err(WriterError::ConditionalDeleteUnsupported);
@@ -656,7 +652,7 @@ async fn verify_export(
         if let Some(lease) = lease {
             lease.head().await?;
         }
-        let saved = export.join(fyrr_reader::storage::relative_path(&object.location, root));
+        let saved = export.join(fyrr_storage::relative_path(&object.location, root));
         let matches = if object.location == root.clone().join("head.json") {
             let bytes = store.get(&object.location).await?.bytes().await?;
             let saved = tokio::fs::read(saved)
@@ -780,7 +776,7 @@ async fn purge(
     let Some((fence_record, held, written)) = deletion_fence(config, store, root).await? else {
         return fence_removed(config).await;
     };
-    let ttl = fyrr_reader::storage::lease_ttl();
+    let ttl = fyrr_storage::lease_ttl();
     if let Ok(wait) = (written + ttl - fyrr_core::clock::now()).to_std() {
         tokio::time::sleep(wait).await;
     }
@@ -803,7 +799,7 @@ async fn purge(
         // Refuse to delete a live head: a concurrent creation may have written
         // `head.json` around debris fencing, or `unpublish` has not removed it.
         if rest.contains(&head_path)
-            && let Some(head) = fyrr_reader::storage::head_in(store, root).await?
+            && let Some(head) = fyrr_storage::head_in(store, root).await?
         {
             return Err(
                 if fence_record.incarnation.is_empty() || !deleting(&fence_record, &head) {
@@ -856,7 +852,7 @@ async fn purge(
                 return fence_removed(config).await;
             }
             if fence_record.incarnation.is_empty()
-                && fyrr_reader::storage::head_in(store, root).await?.is_some()
+                && fyrr_storage::head_in(store, root).await?.is_some()
             {
                 return Err(WriterError::NamespaceChanged);
             }
@@ -867,10 +863,10 @@ async fn purge(
     // A run that stopped between the unlink of an object and the sync of its
     // directory left that unlink unsynced, in a directory no listing shows: it
     // is made durable, and the directory removed, before the fence goes.
-    fyrr_reader::storage::settle_directories(config)
+    fyrr_storage::settle_directories(config)
         .await
         .map_err(|_| WriterError::StorageUnavailable)?;
-    match fyrr_reader::storage::delete_if_match(config, DELETE_FENCE, &held).await {
+    match fyrr_storage::delete_if_match(config, DELETE_FENCE, &held).await {
         Ok(())
         | Err(object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. }) => {
             Ok(())
@@ -886,7 +882,7 @@ async fn purge(
 /// it removed the fence leaves, makes that removal durable before it answers:
 /// it may not have reached the namespace's directory on disk.
 async fn fence_removed(config: &Config) -> Result<()> {
-    fyrr_reader::storage::sync_removed(config, DELETE_FENCE)
+    fyrr_storage::sync_removed(config, DELETE_FENCE)
         .await
         .map_err(|_| WriterError::StorageUnavailable)
 }
@@ -1160,34 +1156,28 @@ pub(crate) mod tests {
         let appeared = state.clone();
         let fence = ns.clone().join(DELETE_FENCE);
         let ns = ns.clone();
-        let hooked =
-            fyrr_reader::storage::hooked::Hooked::new(store).on_list(move |inner, prefix| {
-                let (state, fence, late, ns) =
-                    (state.clone(), fence.clone(), late.clone(), ns.clone());
-                async move {
-                    if state
-                        .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        inner.put(&late, "x".into()).await?;
-                    }
-                    let listed: Vec<_> = inner.list(prefix.as_ref()).try_collect().await?;
-                    if prefix.as_ref() == Some(&ns) {
-                        let step = match listed.as_slice() {
-                            [only] if only.location == fence => (0, 1),
-                            _ if listed.iter().any(|object| object.location == late) => (2, 3),
-                            _ => (u8::MAX, u8::MAX),
-                        };
-                        let _ = state.compare_exchange(
-                            step.0,
-                            step.1,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                    }
-                    Ok(listed)
+        let hooked = fyrr_storage::hooked::Hooked::new(store).on_list(move |inner, prefix| {
+            let (state, fence, late, ns) = (state.clone(), fence.clone(), late.clone(), ns.clone());
+            async move {
+                if state
+                    .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    inner.put(&late, "x".into()).await?;
                 }
-            });
+                let listed: Vec<_> = inner.list(prefix.as_ref()).try_collect().await?;
+                if prefix.as_ref() == Some(&ns) {
+                    let step = match listed.as_slice() {
+                        [only] if only.location == fence => (0, 1),
+                        _ if listed.iter().any(|object| object.location == late) => (2, 3),
+                        _ => (u8::MAX, u8::MAX),
+                    };
+                    let _ =
+                        state.compare_exchange(step.0, step.1, Ordering::AcqRel, Ordering::Acquire);
+                }
+                Ok(listed)
+            }
+        });
         (Arc::new(hooked), appeared)
     }
 
@@ -1301,7 +1291,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hooked = fyrr_reader::storage::hooked::Hooked::new(store.clone()).on_get({
+        let hooked = fyrr_storage::hooked::Hooked::new(store.clone()).on_get({
             let (reads, object) = (reads.clone(), object.clone());
             move |inner, location, options| {
                 if location == object {
@@ -1341,7 +1331,7 @@ pub(crate) mod tests {
             inner.put(&key, "x".into()).await.unwrap();
         }
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let store = fyrr_reader::storage::hooked::Hooked::new(inner.clone())
+        let store = fyrr_storage::hooked::Hooked::new(inner.clone())
             .on_get({
                 let (calls, fence) = (calls.clone(), fence.clone());
                 move |inner, location, options| {
@@ -1425,7 +1415,7 @@ pub(crate) mod tests {
         let fence_path = ns.clone().join(DELETE_FENCE);
         let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let bound_fence = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hooked = fyrr_reader::storage::hooked::Hooked::new(store.clone()).on_put({
+        let hooked = fyrr_storage::hooked::Hooked::new(store.clone()).on_put({
             let (config, ns, fence_path, injected, bound_fence) = (
                 config.clone(),
                 ns.clone(),
@@ -1534,7 +1524,7 @@ pub(crate) mod tests {
                 expected
             );
             assert!(
-                fyrr_reader::storage::head_in(store.as_ref(), &ns)
+                fyrr_storage::head_in(store.as_ref(), &ns)
                     .await
                     .unwrap()
                     .is_some()
@@ -1558,7 +1548,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let fence_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let racing = fyrr_reader::storage::hooked::Hooked::new(store.clone()).on_get({
+        let racing = fyrr_storage::hooked::Hooked::new(store.clone()).on_get({
             let (fence_reads, head_path, fence_path, saved_head) = (
                 fence_reads.clone(),
                 head_path.clone(),
@@ -1605,7 +1595,7 @@ pub(crate) mod tests {
         let stuck_key = a_sidecar(&ns, b"stuck");
         inner.put(&stuck_key, "x".into()).await.unwrap();
         let deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stuck = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_delete({
+        let stuck = fyrr_storage::hooked::Hooked::new(inner.clone()).on_delete({
             let (deletes, stuck_key) = (deletes.clone(), stuck_key.clone());
             move |inner, location| {
                 let (deletes, stuck_key) = (deletes.clone(), stuck_key.clone());
@@ -1698,7 +1688,7 @@ pub(crate) mod tests {
         // `delete_in` must read `head.json` through its passed store.
         let head_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let head_path = ns.clone().join("head.json");
-        let observed = Arc::new(fyrr_reader::storage::hooked::Hooked::new(mem).on_get({
+        let observed = Arc::new(fyrr_storage::hooked::Hooked::new(mem).on_get({
             let (head_reads, head_path) = (head_reads.clone(), head_path.clone());
             move |inner, location, options| {
                 if location == head_path {

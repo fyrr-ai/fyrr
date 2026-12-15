@@ -88,7 +88,7 @@ async fn refused_links_cost(beside: Beside, budget: [[(usize, usize); 3]; 4]) {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut blocked = json!([]);
     match beside {
         Beside::Nothing => {}
@@ -236,7 +236,7 @@ async fn cursor_put_back_to_a_refused_link(cleaned: bool) {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let cursor = ns.join("cursors").join("incremental-content.json");
     let refused = change_a(&worker, &root, 2, "r0").await;
     publish(&commit);
@@ -340,7 +340,7 @@ async fn incremental_a_lost_link_refused_before_apply_blocks_nothing_on_storage(
     let next = newest_content(&worker).await;
     assert_eq!(next.previous.as_ref(), Some(&refused.envelope_id));
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns
         .join("envelopes")
         .join(format!("{}.json", refused.envelope_id));
@@ -369,7 +369,7 @@ async fn incremental_a_lost_link_refused_during_apply_blocks_nothing_on_storage(
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let refused = change_a(&worker, &root, 2, "r0").await;
     publish(&commit);
     let before = cursor_of(&worker, SyncKind::Content).await;

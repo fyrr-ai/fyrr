@@ -42,11 +42,11 @@ pub(super) async fn read_identity(
         .await?
         .bytes()
         .await?;
-    let unavailable = fyrr_reader::storage::StorageError::AuthorizationUnavailable;
+    let unavailable = fyrr_storage::StorageError::AuthorizationUnavailable;
     if fyrr_core::limits::digest(&stored) != head.identity.digest {
         return Err(unavailable.into());
     }
-    let identity = fyrr_reader::storage::parse_stored(&stored, unavailable)?;
+    let identity = fyrr_storage::parse_stored(&stored, unavailable)?;
     if !fyrr_core::identity::inputs_known_whole(&stored) {
         return Err(WriterError::NewerReleaseRequired);
     }
@@ -791,7 +791,7 @@ mod tests {
         source.put(&path, bytes.clone().into()).await.unwrap();
         let dest_inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         dest_inner.put(&path, bytes.into()).await.unwrap();
-        let dest = fyrr_reader::storage::hooked::Hooked::new(dest_inner.clone()).on_put(
+        let dest = fyrr_storage::hooked::Hooked::new(dest_inner.clone()).on_put(
             |_inner, location, _payload, _options| async move {
                 Err(object_store::Error::Precondition {
                     path: location.to_string(),
@@ -903,7 +903,7 @@ mod tests {
 
         let src_heads = Arc::new(AtomicUsize::new(0));
         let src_gets = Arc::new(AtomicUsize::new(0));
-        let source = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get({
+        let source = fyrr_storage::hooked::Hooked::new(source_inner.clone()).on_get({
             let (heads, gets) = (src_heads.clone(), src_gets.clone());
             move |inner, location, options| {
                 let (heads, gets) = (heads.clone(), gets.clone());
@@ -922,7 +922,7 @@ mod tests {
         let dst_heads = Arc::new(AtomicUsize::new(0));
         let dst_gets = Arc::new(AtomicUsize::new(0));
         let dst_puts = Arc::new(AtomicUsize::new(0));
-        let dest = fyrr_reader::storage::hooked::Hooked::new(dst_inner.clone())
+        let dest = fyrr_storage::hooked::Hooked::new(dst_inner.clone())
             .on_get({
                 let (heads, gets) = (dst_heads.clone(), dst_gets.clone());
                 move |inner, location, options| {
@@ -1014,7 +1014,7 @@ mod tests {
         assert_eq!(src_gets.load(Ordering::SeqCst), 4);
 
         // Oversized sealed object is rejected by metadata before streaming its body.
-        let oversized = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get(
+        let oversized = fyrr_storage::hooked::Hooked::new(source_inner.clone()).on_get(
             |_inner, location, _options| async move {
                 let size = fyrr_core::secret::ciphertext_max(Form::Members.max()) + 1;
                 let body = futures::stream::poll_fn(|_| -> std::task::Poll<Option<_>> {
@@ -1055,7 +1055,7 @@ mod tests {
         // polling further chunks.
         let chunks_read = Arc::new(AtomicUsize::new(0));
         let trailing_polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let lying_store = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get({
+        let lying_store = fyrr_storage::hooked::Hooked::new(source_inner.clone()).on_get({
             let chunks_read = chunks_read.clone();
             let trailing_polled = trailing_polled.clone();
             move |_inner, location, _options| {

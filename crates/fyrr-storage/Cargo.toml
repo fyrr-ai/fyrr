@@ -1,0 +1,47 @@
+[package]
+name = "fyrr-storage"
+description = "fyrr storage: object stores, control objects and Lance dataset opening for the reader and the writer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Activated only by dev dependencies; never by a shipping build.
+test-store = []
+# The write half: puts, compare-and-swap, deletes and fsync of the local
+# store, S3 conditional writes, durability and the written-file recorder.
+# Enabled by fyrr-writer only.
+writer-support = []
+
+[dependencies]
+fyrr-core.workspace = true
+lance.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+object_store.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+lance-table.workspace = true
+lance-io.workspace = true
+hmac.workspace = true
+tokio.workspace = true
+rustix.workspace = true
+url.workspace = true
+hyper.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+fyrr-test-support.workspace = true
+lance-index.workspace = true
+
+[lints]
+workspace = true

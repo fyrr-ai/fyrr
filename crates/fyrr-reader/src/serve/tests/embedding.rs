@@ -180,7 +180,7 @@ impl ParkedEmbedding {
         let memory = reader.namespace.budget.permits.clone();
         let pin = reader.generation.publication.mirror_pin.clone();
         let head = reader.head.as_ref().clone();
-        let (store, root) = crate::storage::namespace_store(&config).unwrap();
+        let (store, root) = fyrr_storage::namespace_store(&config).unwrap();
         let policy = (*crate::head_cache::artifact::<fyrr_core::publication::PolicyArtifact>(
             &config,
             store.as_ref(),
@@ -1028,7 +1028,7 @@ async fn embedding_wait_revocation_refuses_old_authorization_on_storage() {
     policy.generation += 1;
     policy.fixed_grants = std::collections::BTreeMap::from([("allowed".into(), Vec::new())]);
     let bytes = fyrr_core::write_contract(&policy);
-    let (store, root) = crate::storage::namespace_store(&fixture.config).unwrap();
+    let (store, root) = fyrr_storage::namespace_store(&fixture.config).unwrap();
     let object = "policies/embedding-wait-revoke.json";
     store
         .put(
@@ -1158,7 +1158,7 @@ async fn publish_policy(
     use fyrr_core::publication::{GenerationPointer, PolicyArtifact};
     use object_store::ObjectStoreExt;
 
-    let (store, root) = crate::storage::namespace_store(config).unwrap();
+    let (store, root) = fyrr_storage::namespace_store(config).unwrap();
     let mut policy: PolicyArtifact = (*crate::head_cache::artifact::<PolicyArtifact>(
         config,
         store.as_ref(),

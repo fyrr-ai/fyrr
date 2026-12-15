@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 async fn cursor_signature(config: &Path, payload: &str) -> String {
     let incarnation = super::hosts::publication(config).await.1.incarnation;
     let loaded = fyrr_core::config::load(config).unwrap();
-    fyrr_reader::storage::hash_principal(
+    fyrr_storage::hash_principal(
         &loaded.config,
         "cursor",
         &format!("fyrr-fetch-2:{incarnation}:{payload}"),
@@ -847,11 +847,9 @@ async fn tools_fetch_refuses_unreadable_locator_index_on_storage() {
     assert!(control.to_string().contains("fixture document 0"));
     let loaded = fyrr_core::config::load(&config).unwrap();
     let head = super::hosts::publication(&config).await.0;
-    let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
-        .await
-        .unwrap();
+    let dataset = fyrr_storage::pinned(&loaded.config, &head).await.unwrap();
     let indexes = dataset.load_indices().await.unwrap();
-    let (_, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (_, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let bucket = std::env::var("FYRR_TEST_S3_BUCKET").unwrap_or_else(|_| "local".into());
     let encoded_ns = if Backend::selected() == Backend::S3 {
         ns.as_ref().replace('(', "%28").replace(')', "%29")

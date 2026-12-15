@@ -9,7 +9,7 @@ use fyrr_core::config::Config;
 use fyrr_core::limits::digest;
 use fyrr_core::publication::{Lease, ServingHead};
 use fyrr_core::{Contract, SchemaVersion, write_contract};
-use fyrr_reader::storage::{StorageError, delete_if_match, namespace_store};
+use fyrr_storage::{StorageError, delete_if_match, namespace_store};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
 use std::sync::Arc;
@@ -232,10 +232,8 @@ async fn free_head_on(
 ) -> Result<(Arc<dyn ObjectStore>, Path, UpdateVersion, ServingHead)> {
     let object = store.get(&path).await?;
     let expected = version_of(&object.meta);
-    let mut head: ServingHead = fyrr_reader::storage::parse_stored(
-        &object.bytes().await?,
-        StorageError::PublicationInvalid,
-    )?;
+    let mut head: ServingHead =
+        fyrr_storage::parse_stored(&object.bytes().await?, StorageError::PublicationInvalid)?;
     head.schema_version = rewritten::<ServingHead>(head.schema_version)?;
     if head.namespace != namespace {
         return Err(WriterError::PublicationNamespaceInvalid);
@@ -350,7 +348,7 @@ pub struct LeaseGuard {
     /// after the first attempt already committed).
     precondition_is_certain: bool,
     state: Mutex<HeldHead>,
-    observed: fyrr_reader::storage::ObservedDurability,
+    observed: fyrr_storage::ObservedDurability,
 }
 
 impl LeaseGuard {
@@ -391,7 +389,7 @@ impl LeaseGuard {
         store: Arc<dyn ObjectStore>,
         path: Path,
         namespace: &str,
-        observed: fyrr_reader::storage::ObservedDurability,
+        observed: fyrr_storage::ObservedDurability,
         ttl: Duration,
         precondition_is_certain: bool,
         holder_tag: &str,
@@ -429,9 +427,9 @@ impl LeaseGuard {
 
     pub async fn acquire(config: &Config) -> Result<Arc<Self>> {
         // Before the lease is taken: a failure after it would leave it held.
-        let observed = fyrr_reader::storage::observed_durability(config)?;
+        let observed = fyrr_storage::observed_durability(config)?;
         let (store, root) = namespace_store(config)?;
-        let ttl = fyrr_reader::storage::lease_ttl();
+        let ttl = fyrr_storage::lease_ttl();
         let precondition_is_certain = matches!(
             config.storage.backend(),
             Some(fyrr_core::config::StorageBackend::Local { .. })
@@ -449,7 +447,7 @@ impl LeaseGuard {
         .await?;
         // Another process may have held the lease since this one wrote, and
         // written other bytes at a path this one recorded.
-        fyrr_reader::storage::written::forget(&fyrr_reader::storage::dataset_uri(config));
+        fyrr_storage::written::forget(&fyrr_storage::dataset_uri(config));
         Ok(guard)
     }
 
@@ -487,10 +485,8 @@ impl LeaseGuard {
     async fn stored(&self) -> Result<(ServingHead, UpdateVersion)> {
         let object = self.store.get(&self.path).await?;
         let version = version_of(&object.meta);
-        let head: ServingHead = fyrr_reader::storage::parse_stored(
-            &object.bytes().await?,
-            StorageError::PublicationInvalid,
-        )?;
+        let head: ServingHead =
+            fyrr_storage::parse_stored(&object.bytes().await?, StorageError::PublicationInvalid)?;
         if head
             .lease
             .as_ref()
@@ -652,7 +648,7 @@ mod write_and_with_tests {
             let (config, root) = tests::local_config(&format!("write-kind-{label}"));
             let head = tests::put_head(&config).await;
             let mut lease = LeaseGuard::acquire(&config).await.unwrap();
-            let store = fyrr_reader::storage::hooked::Hooked::new(lease.store.clone()).on_put(
+            let store = fyrr_storage::hooked::Hooked::new(lease.store.clone()).on_put(
                 move |_inner, path, _payload, _options| async move {
                     Err(if precondition {
                         object_store::Error::Precondition {
@@ -691,7 +687,7 @@ mod write_and_with_tests {
             let fail_release = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let armed = fail_release.clone();
             let inner = held.lease.store.clone();
-            let hooked = fyrr_reader::storage::hooked::Hooked::new(inner).on_put(
+            let hooked = fyrr_storage::hooked::Hooked::new(inner).on_put(
                 move |inner, path, payload, options| {
                     let armed = armed.clone();
                     async move {

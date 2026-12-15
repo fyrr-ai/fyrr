@@ -14,7 +14,7 @@ on:
         type: number
         default: 24
       writer_shards:
-        description: Shards for fyrr-writer (0 skips it; fyrr-core always runs as one)
+        description: Shards for fyrr-writer (0 skips it; fyrr-core and fyrr-storage always run as one each)
         type: number
         default: 12
       max_parallel:
@@ -57,7 +57,7 @@ jobs:
             fi
           done
           matrix="$(jq -cn --argjson r "$READER" --argjson w "$WRITER" '{include: (
-            [{package: "fyrr-core", shard: "0/1"}] +
+            [{package: "fyrr-core", shard: "0/1"}, {package: "fyrr-storage", shard: "0/1"}] +
             [range($r) as $k | {package: "fyrr-reader", shard: "\($k)/\($r)"}] +
             [range($w) as $k | {package: "fyrr-writer", shard: "\($k)/\($w)"}]
           )}')"

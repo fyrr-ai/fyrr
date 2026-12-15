@@ -68,12 +68,12 @@ fn read_dies(worker: &Path, writes: usize) {
 /// Ends the cursor lease of a worker that died, as its time would.
 fn expire(worker: &Path) {
     let loaded = fyrr_core::config::load(worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(async {
             let path = ns.join("cursors").join("incremental-reconcile.json");
             let mut state: fyrr_core::connector::CursorState =
-                fyrr_reader::storage::read_contract(store.as_ref(), &path)
+                fyrr_storage::read_contract(store.as_ref(), &path)
                     .await
                     .unwrap();
             state.lease.as_mut().unwrap().expires_at = chrono::DateTime::UNIX_EPOCH;
@@ -129,7 +129,7 @@ pub(super) async fn put_listing(
 /// Puts `envelope`, under the ID of what it holds, without a cursor write.
 pub(super) async fn put_unconfirmed(config: &Path, mut envelope: PreparedEnvelope) -> String {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
         &envelope.namespace,
         &envelope.source_id,
@@ -152,7 +152,7 @@ pub(super) async fn put_unconfirmed(config: &Path, mut envelope: PreparedEnvelop
 
 async fn lose_cursor(config: &Path) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     store
         .delete(&ns.join("cursors").join("incremental-reconcile.json"))
         .await
@@ -161,7 +161,7 @@ async fn lose_cursor(config: &Path) {
 
 async fn pending_listings(config: &Path) -> Vec<String> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -370,7 +370,7 @@ async fn incremental_a_listing_takes_its_parts_from_its_chain_on_storage() {
     // A last part that does not follow the part before it, of its own listing
     // and head, deletes nothing: it is refused.
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let changes: [fn(&mut fyrr_core::envelope::ReconcilePayload); 3] = [
         |part| part.part = 1,
         |part| part.watermark += 1,
@@ -506,7 +506,7 @@ async fn incremental_a_listing_without_one_of_its_parts_is_read_again_on_storage
     for (gone, landed) in [(0, 2), (1, 2), (0, 1)] {
         let (worker, commit, root) = published();
         let loaded = fyrr_core::config::load(&worker).unwrap();
-        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let rest = [vec!["x"], vec!["y"]];
         list_late(&worker, &root, &rest, landed, async || {
             publish(&commit);
@@ -733,7 +733,7 @@ async fn incremental_an_invalid_listing_cursor_holds_the_listings_of_its_source_
     listing(&root, 2, complete(&[]));
     read_ok(&worker);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns.join("cursors").join("incremental-reconcile.json");
     let kept = store.get(&path).await.unwrap().bytes().await.unwrap();
     store
@@ -759,7 +759,7 @@ async fn incremental_a_broken_content_chain_holds_no_listing_on_storage() {
     for waits in [false, true] {
         let (worker, commit, root) = published();
         let loaded = fyrr_core::config::load(&worker).unwrap();
-        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let path = if waits {
             input(
                 &root,
@@ -936,7 +936,7 @@ async fn incremental_a_listing_adds_no_read_to_commit_and_status_on_storage() {
     assert!(of(&before, "GET cursors") > 0, "{before:?}");
     assert_eq!(of(&before, "GET cursors"), of(&after, "GET cursors"));
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     store
         .delete(&ns.join("cursors").join("incremental-permissions.json"))
         .await
@@ -1025,7 +1025,7 @@ async fn incremental_an_unreadable_listing_blocks_only_its_source_on_storage() {
     listing(&root, 2, complete(&[]));
     read_ok(&worker);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let id = listings(&worker).await.pop().unwrap().envelope_id;
     let path = ns.join("envelopes").join(format!("{id}.json"));
     let kept = store.get(&path).await.unwrap().bytes().await.unwrap();
@@ -1243,7 +1243,7 @@ async fn incremental_a_listing_that_does_not_apply_supersedes_none_on_storage() 
     type Change = fn(&mut fyrr_core::envelope::ReconcilePayload);
     let (worker, commit, root) = published_with(&["c"]);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let whole = || two_parts(&["a", "b"], &["c"]);
     let over = || complete(&["a", "b", "c"]);
     let incomplete = json!([{"last":true,"complete":false,"roots":["a","b","c"]}]);
@@ -1428,7 +1428,7 @@ async fn incremental_a_listing_that_cannot_see_the_deliveries_deletes_on_storage
         assert_eq!(parts.len(), 2);
         let base = parts[1].base_head.clone().unwrap();
         let loaded = fyrr_core::config::load(&commit).unwrap();
-        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let manifest = ns
             .clone()
             .join("publications")
@@ -1532,7 +1532,7 @@ async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_dele
         settled(&commit, json!([]));
         // No envelope was rejected, which `writer status` does not show.
         let loaded = fyrr_core::config::load(&worker).unwrap();
-        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let rejected: Vec<_> =
             futures::TryStreamExt::try_collect(store.list(Some(&ns.join("rejections"))))
                 .await

@@ -1444,16 +1444,15 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
     policy.settings.namespace.write_api.as_mut().unwrap().open = false;
     identity.principals[0].tokens = vec![0];
     identity.principals[0].key =
-        crate::storage::hash_principal(&config, "key", "alice@example.test").unwrap();
+        fyrr_storage::hash_principal(&config, "key", "alice@example.test").unwrap();
     let indexed = IndexedIdentity::from(identity.clone());
     assert!(PreparedReader::principal_tokens(&config, &indexed, &policy, None).is_ok());
     assert!(PreparedReader::predicate(&config, &indexed, &policy, None).is_ok());
 
     let mut legacy = identity.clone();
-    let legacy_key =
-        crate::storage::hash_principal(&config, "key", "  Alice@Example.TEST ").unwrap();
+    let legacy_key = fyrr_storage::hash_principal(&config, "key", "  Alice@Example.TEST ").unwrap();
     let normalized_key =
-        crate::storage::hash_principal(&config, "key", "alice@example.test").unwrap();
+        fyrr_storage::hash_principal(&config, "key", "alice@example.test").unwrap();
     // Pre-upgrade artifact with both a legacy raw stdio principal (holding
     // `stdio_readers`, token 1) and a connector-created normalized principal
     // (token 0): reader keeps using the legacy stdio principal until the writer
