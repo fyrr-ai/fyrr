@@ -1367,8 +1367,8 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
     assert_eq!(restored_t.dense_candidates_fetched, 300, "{restored_t:?}");
     assert_eq!(restored_t.dense_tie_bound_hits, 0);
     assert!(restored.iter().all(|id| (300..512).contains(id)));
-    // With it: two partitions and the same 300 rows at most, one pass; the
-    // tie it leaves is reported, not widened.
+    // With it: two partitions and as many rows (300), other ones, in one
+    // pass; the tie it leaves is reported, not widened.
     assert_eq!(widened_partitions, 2);
     assert_eq!(widened_t.dense_candidates_fetched, 300, "{widened_t:?}");
     assert_eq!(widened_t.dense_tie_bound_hits, 1);
