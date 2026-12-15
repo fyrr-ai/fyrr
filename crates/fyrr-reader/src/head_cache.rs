@@ -294,12 +294,22 @@ impl<T> Default for HeadState<T> {
         }
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct HeldHead<T> {
     started: tokio::time::Instant,
     started_at: chrono::DateTime<chrono::Utc>,
     /// Shared with every check that is handed it: a check copies no part of it.
     head: Arc<T>,
+}
+// Not derived: a copy shares the head, so `T` need not be `Clone`.
+impl<T> Clone for HeldHead<T> {
+    fn clone(&self) -> Self {
+        Self {
+            started: self.started,
+            started_at: self.started_at,
+            head: self.head.clone(),
+        }
+    }
 }
 /// A head read and the instant it started.
 type HeadRead<T> = (tokio::time::Instant, Result<Arc<T>, StorageError>);
@@ -506,9 +516,19 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             state.reading = None;
         }
         // A read that started after this one has finished: its head is the
-        // newer one, and if it failed this outcome is not to be trusted.
+        // newer one, and if it failed this outcome is not to be trusted. A
+        // read that saw an older head than the held one returns the held one,
+        // which a check is handed only while it is young.
         match state.held.as_ref() {
-            Some(held) if held.started >= read_started && self.young(held) => Ok(held.head.clone()),
+            Some(held)
+                if self.young(held)
+                    && (held.started >= read_started
+                        || outcome
+                            .as_ref()
+                            .is_ok_and(|head| Arc::ptr_eq(head, &held.head))) =>
+            {
+                Ok(held.head.clone())
+            }
             _ if state.latest.is_some_and(|latest| latest > read_started) => {
                 Err(StorageError::StorageUnavailable)
             }
@@ -518,7 +538,11 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             Some(held) if held.started == read_started => {
                 Err(StorageError::AuthorizationUnavailable)
             }
-            _ => outcome,
+            // Any other head is not one a check may use: a held head that
+            // aged out, or one no read could order and nothing holds, whose
+            // age is not known here. Only a failure passes; the next check
+            // reads again.
+            _ => outcome.and(Err(StorageError::StorageUnavailable)),
         }
     }
     /// The held copy while it is younger than two intervals, and never a read

@@ -16,13 +16,18 @@
 //! - Against main, on the same schedule (main sees each call's first attempt
 //!   and never repeats): the rule never holds a stale snapshot while main
 //!   holds the latest or nothing, and with no change of incarnation and no
-//!   deletion it reads and refuses exactly as main does.
+//!   deletion it adds no GET and no refusal.
 //!
 //! The walk advances the clock before any read event, or (with equal instants
 //! allowed, as under tokio's paused clock) not. At most one read fails
 //! transiently per schedule. Not modelled: deployment keys (no incarnation, no
 //! order between key sets), a head whose content, identity and policy move
-//! apart (one generation stands for all three), and `force_read`.
+//! apart (one generation stands for all three), `force_read`, and the age
+//! limit that `read_for` and `read_strong` apply to what a read returns. The
+//! async cases in `tests.rs` cover that limit:
+//! `a_shared_read_that_outlasts_the_age_limit_is_not_served`,
+//! `a_newer_head_that_aged_out_is_not_served_to_a_check` and
+//! `a_head_no_read_holds_is_not_served_to_a_check`.
 
 use super::order::{Decision, Ended, Order, Seen, Snapshot};
 
@@ -348,6 +353,7 @@ impl Walk<'_> {
     }
 
     fn leaf(&mut self, sim: Sim) {
+        let seen = self.seen(Some(sim.current));
         let t = &mut self.tally;
         t.schedules += 1;
         t.i1 += sim.i1 as u64;
@@ -355,7 +361,10 @@ impl Walk<'_> {
         t.stale_vs_main += sim.stale_vs_main as u64;
         t.refused_vs_main += sim.refused_vs_main as u64;
         t.main_i1 += sim.main_i1 as u64;
-        let main_holds_latest = sim.main.held.is_some_and(|held| held.id == sim.main_observed)
+        let main_holds_latest = sim
+            .main
+            .held
+            .is_some_and(|held| held.id == sim.main_observed)
             && !self.history[sim.main_observed].deleted;
         let above = sim.repeats > 0 || (sim.order.held().is_none() && main_holds_latest);
         t.gets_above_main += above as u64;
@@ -369,7 +378,7 @@ impl Walk<'_> {
         let decision = last.end(Ended {
             started: sim.time + 1,
             revision,
-            seen: self.seen(Some(sim.current)),
+            seen,
             first: true,
             clear_on_err: true,
         });
@@ -409,11 +418,27 @@ const HISTORIES: &[(&str, bool, &[Version])] = &[
     ("A", true, &[head(0, 0, 0)]),
     ("A1->A2", true, &[head(0, 0, 0), head(1, 0, 1)]),
     ("A->B", false, &[head(0, 0, 0), head(1, 1, 0)]),
-    ("A->B1->B2", false, &[head(0, 0, 0), head(1, 1, 0), head(2, 1, 1)]),
-    ("A->B->C", false, &[head(0, 0, 0), head(1, 1, 0), head(2, 2, 0)]),
+    (
+        "A->B1->B2",
+        false,
+        &[head(0, 0, 0), head(1, 1, 0), head(2, 1, 1)],
+    ),
+    (
+        "A->B->C",
+        false,
+        &[head(0, 0, 0), head(1, 1, 0), head(2, 2, 0)],
+    ),
     ("A->gone", false, &[head(0, 0, 0), gone(1)]),
-    ("A->B->gone", false, &[head(0, 0, 0), head(1, 1, 0), gone(2)]),
-    ("A->gone->B", false, &[head(0, 0, 0), gone(1), head(2, 1, 0)]),
+    (
+        "A->B->gone",
+        false,
+        &[head(0, 0, 0), head(1, 1, 0), gone(2)],
+    ),
+    (
+        "A->gone->B",
+        false,
+        &[head(0, 0, 0), gone(1), head(2, 1, 0)],
+    ),
 ];
 
 /// Walks every history and checks the invariants. Returns main's I1 breaks,

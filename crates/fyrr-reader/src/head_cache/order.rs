@@ -168,23 +168,22 @@ impl<I: Copy + Ord, S: Snapshot> Order<I, S> {
             self.latest = Some(self.latest.map_or(read.started, |l| l.max(read.started)));
         }
         let (mut kept, mut same) = (true, false);
-        self.candidates
-            .retain(|(_, other)| match (other, &mine) {
-                (Candidate::Head(other), Candidate::Head(head)) if other.same_incarnation(head) => {
-                    if head.newer(other) {
-                        false
-                    } else {
-                        kept = false;
-                        same = !other.newer(head);
-                        true
-                    }
-                }
-                (Candidate::Deleted, Candidate::Deleted) => {
+        self.candidates.retain(|(_, other)| match (other, &mine) {
+            (Candidate::Head(other), Candidate::Head(head)) if other.same_incarnation(head) => {
+                if head.newer(other) {
+                    false
+                } else {
                     kept = false;
+                    same = !other.newer(head);
                     true
                 }
-                _ => true,
-            });
+            }
+            (Candidate::Deleted, Candidate::Deleted) => {
+                kept = false;
+                true
+            }
+            _ => true,
+        });
         let older = !kept && !same;
         let newer = match &mine {
             Candidate::Head(head) if older => self.candidates.iter().find_map(|(_, c)| match c {

@@ -73,6 +73,11 @@ impl Heads {
     /// [`Heads::lagging`] with `(before, after)` for each read in turn; the
     /// last pair stands for every later read.
     fn scripted(&self, gets: &[(u64, u64)]) -> Arc<dyn ObjectStore> {
+        self.script(gets, usize::MAX)
+    }
+    /// [`Heads::scripted`], whose reads from the `answered`-th on (counted
+    /// from 0) fail after their `before` and `after` seconds instead.
+    fn script(&self, gets: &[(u64, u64)], answered: usize) -> Arc<dyn ObjectStore> {
         let reads = self.reads.clone();
         let gets = gets.to_vec();
         let mine = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -85,7 +90,14 @@ impl Heads {
                     if before > 0 {
                         tokio::time::sleep(std::time::Duration::from_secs(before)).await;
                     }
-                    let result = inner.get_opts(&location, options).await;
+                    let result = if n < answered {
+                        inner.get_opts(&location, options).await
+                    } else {
+                        Err(object_store::Error::Generic {
+                            store: "test",
+                            source: "injected failure".into(),
+                        })
+                    };
                     if after > 0 {
                         tokio::time::sleep(std::time::Duration::from_secs(after)).await;
                     }
@@ -180,11 +192,10 @@ async fn read_strong_coalesces_and_preserves_young_held_copy_on_error() {
 
     // A failed strong read returns Err to the strong caller WITHOUT clearing
     // the otherwise-young held copy.
-    let path = heads.root.clone().join("head.json");
-    heads.inner.delete(&path).await.unwrap();
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let failing = heads.script(&[(0, 0)], 0);
     let err = cache
-        .read_strong(&store, &heads.root, tokio::time::Instant::now())
+        .read_strong(&failing, &heads.root, tokio::time::Instant::now())
         .await
         .unwrap_err();
     assert_eq!(err, StorageError::StorageUnavailable);
@@ -193,6 +204,15 @@ async fn read_strong_coalesces_and_preserves_young_held_copy_on_error() {
         updated,
         "failed strong read must preserve a young held copy"
     );
+    // A strong read that finds no head observes the deletion: nothing is held.
+    let path = heads.root.clone().join("head.json");
+    heads.inner.delete(&path).await.unwrap();
+    let err = cache
+        .read_strong(&store, &heads.root, tokio::time::Instant::now())
+        .await
+        .unwrap_err();
+    assert_eq!(err, StorageError::StorageUnavailable);
+    assert!(cache.held_in_memory().is_none());
 
     // A failed refresh has no snapshot to contradict the strong read that
     // starts while it is in flight and sees the published keys.
@@ -391,10 +411,14 @@ async fn a_head_older_than_one_processed_is_neither_held_nor_returned() {
     let heads = Heads::new().await;
     let (cache, t0) = read_once(&heads).await;
     let started = heads.reads();
+    let (one, two, three) = (heads.lagging(4, 0), heads.slow(2), heads.slow(4));
     let (first, second, third, published) = tokio::join!(
-        at(t0, cache.read_fresh(heads.lagging(4, 0).as_ref(), &heads.root)),
-        at(t0 + after(10), cache.read_fresh(heads.slow(2).as_ref(), &heads.root)),
-        at(t0 + after(20), cache.read_fresh(heads.slow(4).as_ref(), &heads.root)),
+        at(t0, cache.read_fresh(one.as_ref(), &heads.root)),
+        at(t0 + after(10), cache.read_fresh(two.as_ref(), &heads.root)),
+        at(
+            t0 + after(20),
+            cache.read_fresh(three.as_ref(), &heads.root)
+        ),
         at(t0 + after(25), heads.publish(1)),
     );
     assert_eq!(*first.unwrap(), published);
@@ -413,10 +437,11 @@ async fn a_read_that_started_with_a_conflicting_one_is_not_held() {
     let heads = Heads::new().await;
     let (cache, t0) = read_once(&heads).await;
     let started = heads.reads();
+    let (one, two, three) = (heads.slow(1), heads.lagging(2, 0), heads.slow(3));
     let (first, second, third, replaced) = tokio::join!(
-        cache.read_fresh(heads.slow(1).as_ref(), &heads.root),
-        cache.read_fresh(heads.lagging(2, 0).as_ref(), &heads.root),
-        cache.read_fresh(heads.slow(3).as_ref(), &heads.root),
+        cache.read_fresh(one.as_ref(), &heads.root),
+        cache.read_fresh(two.as_ref(), &heads.root),
+        cache.read_fresh(three.as_ref(), &heads.root),
         at(t0 + after(5), heads.replace()),
     );
     assert_eq!(*first.unwrap(), heads.head);
@@ -435,13 +460,18 @@ async fn a_repeat_that_saw_an_older_head_returns_the_newer_one() {
     let heads = Heads::new().await;
     let (cache, t0) = read_once(&heads).await;
     let started = heads.reads();
+    let (one, two, three) = (
+        heads.slow(3),
+        heads.scripted(&[(3, 0), (0, 3)]),
+        heads.lagging(4, 0),
+    );
     let (first, second, third, created, published) = tokio::join!(
-        at(t0 + after(10), cache.read_fresh(heads.slow(3).as_ref(), &heads.root)),
+        at(t0 + after(10), cache.read_fresh(one.as_ref(), &heads.root)),
+        at(t0 + after(20), cache.read_fresh(two.as_ref(), &heads.root)),
         at(
-            t0 + after(20),
-            cache.read_fresh(heads.scripted(&[(3, 0), (0, 3)]).as_ref(), &heads.root)
+            t0 + after(30),
+            cache.read_fresh(three.as_ref(), &heads.root)
         ),
-        at(t0 + after(30), cache.read_fresh(heads.lagging(4, 0).as_ref(), &heads.root)),
         at(t0 + after(45), heads.recreate(0)),
         at(t0 + after(60), heads.recreate(1)),
     );
@@ -462,10 +492,14 @@ async fn a_head_found_missing_is_not_held_again() {
     let (cache, t0) = read_once(&heads).await;
     let started = heads.reads();
     let path = heads.root.clone().join("head.json");
+    let (one, two, three) = (heads.slow(1), heads.lagging(4, 0), heads.slow(1));
     let (first, second, third, deleted) = tokio::join!(
-        at(t0 + after(10), cache.read_fresh(heads.slow(1).as_ref(), &heads.root)),
-        at(t0 + after(25), cache.read_fresh(heads.lagging(4, 0).as_ref(), &heads.root)),
-        at(t0 + after(30), cache.read_fresh(heads.slow(1).as_ref(), &heads.root)),
+        at(t0 + after(10), cache.read_fresh(one.as_ref(), &heads.root)),
+        at(t0 + after(25), cache.read_fresh(two.as_ref(), &heads.root)),
+        at(
+            t0 + after(30),
+            cache.read_fresh(three.as_ref(), &heads.root)
+        ),
         at(t0 + after(50), heads.inner.delete(&path)),
     );
     deleted.unwrap();
@@ -474,6 +508,77 @@ async fn a_head_found_missing_is_not_held_again() {
     assert_eq!(*third.unwrap(), heads.head);
     assert!(cache.held_in_memory().is_none());
     assert_eq!(heads.reads() - started, 4);
+}
+
+/// `secs` seconds.
+fn secs(n: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(n)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_head_that_aged_out_is_not_served_to_a_check() {
+    // A version check holds a publication it saw late in its read. A check
+    // shares a read that saw the head before that publication and is
+    // answered after the held head aged out; a second check joins it then.
+    // Neither is handed the held head: it is older than a check may use.
+    let heads = Heads::new().await;
+    let cache = HeadCache::with_interval(secs(60));
+    let t0 = tokio::time::Instant::now();
+    let (fresh, late, store) = (heads.lagging(45, 5), heads.lagging(1, 74), heads.store());
+    let (held, first, joined, published, _) = tokio::join!(
+        cache.read_fresh(fresh.as_ref(), &heads.root),
+        at(t0 + secs(31), cache.read(&late, &heads.root)),
+        at(t0 + secs(105), cache.read(&store, &heads.root)),
+        at(t0 + secs(40), heads.publish(1)),
+        at(t0 + secs(46), heads.publish(2)),
+    );
+    assert_eq!(*held.unwrap(), published);
+    assert!(first.is_err(), "{first:?}");
+    assert!(joined.is_err(), "{joined:?}");
+    assert_eq!(heads.reads(), 2);
+    // The next check reads again.
+    assert_eq!(
+        cache
+            .read(&store, &heads.root)
+            .await
+            .unwrap()
+            .policy
+            .generation,
+        heads.head.policy.generation + 2
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_head_no_read_holds_is_not_served_to_a_check() {
+    // Two reads see the two incarnations of a namespace created again; the
+    // one that saw the old one repeats, and its repeat fails. A check whose
+    // read started before that failure was processed sees the new head, but
+    // that failure leaves nothing held, and its read outlasted the age
+    // limit: the check is not handed the head. No read starts after 5 s, so
+    // a head handed later than 65 s is older than the limit.
+    let heads = Heads::new().await;
+    let (cache, t0) = read_once(&heads).await;
+    let (repeats, quick, slow) = (heads.script(&[(0, 3)], 1), heads.store(), heads.slow(70));
+    let check = async {
+        let head = cache.read(&slow, &heads.root).await;
+        (head, tokio::time::Instant::now())
+    };
+    let (_, _, (checked, handed), replaced) = tokio::join!(
+        at(
+            t0 + secs(1),
+            cache.read_fresh(repeats.as_ref(), &heads.root)
+        ),
+        at(t0 + secs(2), cache.read_fresh(quick.as_ref(), &heads.root)),
+        at(t0 + secs(5), check),
+        at(t0 + after(15), heads.replace()),
+    );
+    assert!(
+        checked.is_err() || handed < t0 + secs(65),
+        "{checked:?} handed {:?} after the start",
+        handed - t0
+    );
+    // The next check reads again.
+    assert_eq!(*cache.read(&quick, &heads.root).await.unwrap(), replaced);
 }
 
 #[tokio::test(start_paused = true)]
@@ -517,10 +622,13 @@ async fn an_older_read_is_not_held_after_a_newer_read_failed() {
     heads.inner.delete(&path).await.unwrap();
     assert!(cache.read_fresh(store.as_ref(), &heads.root).await.is_err());
     let changed = heads.publish(1).await;
-    // The old read ends: its head is neither returned nor held.
+    // The old read ends: its head is neither returned nor held. Nothing
+    // orders it against the deletion, so it reads once more and returns the
+    // head published since.
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
-    assert!(older.await.unwrap().is_err());
+    assert_eq!(*older.await.unwrap().unwrap(), changed);
     assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(heads.reads(), 4);
 }
 
 #[tokio::test(start_paused = true)]
