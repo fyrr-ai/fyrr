@@ -2462,6 +2462,29 @@ async fn identity_write_api_infers_undeclared_attributes_on_storage() {
         post(json!({"upserts": [row("r1", "alpha", json!({"price": 1.5}))]})).await,
         (200, json!({"upserted": 1, "deleted": 0}))
     );
+    // Send the original integer tokens. A JSON Value would round them in the test client.
+    for literal in [
+        "-9223372036854775809",
+        "18446744073709551615",
+        "18446744073709551616",
+        "[ 18446744073709551617, 0.5 ]",
+    ] {
+        let response = writer
+            .documents("dense-fixture")
+            .bearer_auth(secret(WRITE_KEY))
+            .header("Content-Type", "application/json")
+            .body(format!(
+                r#"{{"patches":[{{"id":"r1","oversized":{literal}}}]}}"#
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{literal}");
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"attribute_value_invalid"})
+        );
+    }
     assert_eq!(schema().await, json!({"price": "float"}));
 
     // Published: the types come from the first values.

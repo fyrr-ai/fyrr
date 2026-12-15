@@ -305,7 +305,10 @@ with `attribute_limit_exceeded` (a 129th attribute), `attribute_name_invalid` or
 An upsert or a patch written through the API to a namespace that has published may carry an
 attribute that the schema does not declare. The attribute takes the type of its
 first value: `string`, `int`, `float` or `bool`, or an array of one of them by
-its first element. A `datetime`, `uint`, `uuid` or `bytes` attribute is declared,
+its first element. An integer literal outside the signed 64-bit range cannot
+declare an attribute. The writer returns `attribute_value_invalid` before
+changing the schema. Declare `uint` explicitly to store larger unsigned integers.
+A `datetime`, `uint`, `uuid` or `bytes` attribute is declared,
 as a string is never taken for a date. It is added to the schema as a
 [schema request](http-api.md#changing-the-schema) adds one, before the rows are
 published: a nullable column that reads `null` for the rows written earlier,
