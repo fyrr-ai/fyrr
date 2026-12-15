@@ -440,12 +440,8 @@ impl PreparedReader {
         Ok(())
     }
 
-    /// Keeps what `finished`, a request of this generation, learned. A
-    /// request of an older generation teaches nothing: its probe count is of
-    /// another index. From one of this generation it keeps the fallback probes
-    /// and, unless its head is older than the one held, the policy and identity
-    /// that head names; otherwise every request after an identity publication
-    /// finds the identity changed and purges its subject's admissions again.
+    /// Learn fallback probes only from this generation. Keep the latest policy
+    /// and identity so subsequent requests do not reload them on every bind.
     ///
     /// A stdio template has one fixed subject. It takes the request's mask
     /// when the request certified it for the head it ends with, as a worker
