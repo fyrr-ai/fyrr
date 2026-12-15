@@ -272,17 +272,22 @@ step of its namespace: the one in progress, or one that starts after a round
 of writes. No further step starts before the write is published. The
 exceptions: a run that is late (due for an hour) looks at no waiting write for
 half a `step_max_duration` or 30 seconds, whichever is shorter, and gives way
-at the first step boundary after that; and a namespace maintained by another
+to a write that waits at the first step boundary after that; and a namespace
+maintained by another
 process or an admin command keeps its lease until that ends.
 
 An acknowledgment, even of one row, can therefore take one step, up to
 `step_max_duration` (5 minutes by default,
 [`[writer.maintenance]`](reader-writer.md#writermaintenance-writerserve)), plus
 its own publication, and longer behind the work listed below as not bounded by
-a step. The server answers within 10 minutes: `503 busy` with nothing written,
-or `503 outcome_unknown` once the publication had begun
-([errors](http-api.md#errors)). Set a client's write timeout above 10 minutes,
-or treat its own timeout as an unknown outcome; the
+a step. A request that is ready to publish waits at most 10 minutes for its
+turn: the server then answers `503 busy` and publishes none of its document
+changes, or `503 outcome_unknown` once the publication had begun
+([write errors](http-api.md#write-documents)). What comes before that wait is
+not part of the 10 minutes: reading and checking the request, embedding its
+texts, and publishing a namespace or attributes it adds. Set a client's write
+timeout above 10 minutes with room for that, or treat its own timeout as an
+unknown outcome; the
 [Python](https://github.com/fyrr-ai/fyrr/blob/main/clients/python/README.md#connections-and-timeouts)
 and [TypeScript](https://github.com/fyrr-ai/fyrr/blob/main/clients/typescript/README.md#connections-and-timeouts)
 clients default to 30 seconds. A lower `step_max_duration`, such as `1m`,

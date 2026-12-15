@@ -133,10 +133,12 @@ objects, so the "no writes" rule holds while no kind is due:
 
 A worker reads no older publication: the served manifest names the newest
 envelope taken of each source and kind, so its requests do not grow with the
-history. A process keeps the manifest it read until a publication replaces
-it. Each publication wakes the worker of every source: a wake whose kinds are
-not due costs the rows above, about 8 `GET` for two kinds (3 per kind, the
-policy and the manifest), $0.0000032.
+history. A process keeps the manifest it read, within the limits of its
+cache, until a publication replaces it. A changed head wakes the worker of
+every source that is not backing off; publications that the head watch sees in
+one read share a wake. A wake whose kinds are not due costs the rows above,
+about 8 `GET` for two kinds (3 per kind, the policy and the manifest),
+$0.0000032.
 
 A sync or a commit that has work writes what it publishes: envelopes, Lance
 data and index files, a manifest and the head. Those requests grow with the
@@ -219,9 +221,10 @@ estimates:
 
 In the team example most of the cost is the new versions, at the assumed
 100 requests per publication. Of the sync workers, the 8,640 due content
-passes cost $0.20 and the 8,640 wakes by the 2,880 publications about $0.03.
-A later month costs the same as the first: no part grows with the number of
-publications.
+passes cost $0.20 and the 8,640 wakes by the 2,880 publications about $0.03,
+counting one wake of every source for each publication. At the same rate of
+changes a later month costs the same as the first: no part grows with the
+number of publications kept.
 
 Other costs to add when they apply:
 
