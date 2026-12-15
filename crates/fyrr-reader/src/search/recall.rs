@@ -71,6 +71,21 @@ impl PreparedReader {
             .with_row_id();
         scan.project(&["_rowid", "_distance"])
             .map_err(|_| StorageUnavailable)?;
+        #[cfg(test)]
+        if self
+            .test_hooks
+            .recall_plan
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let plan = scan
+                .explain_plan(true)
+                .await
+                .map_err(|_| StorageUnavailable)?;
+            assert!(
+                plan.contains("KNNVectorDistance: queries=1, k=75"),
+                "{plan}"
+            );
+        }
         let batch = scan
             .try_into_batch()
             .await

@@ -216,6 +216,8 @@ pub(crate) struct TestHooks {
     /// A dispatch found a request pending and no copy of the template free.
     pub(crate) copy_waited: tokio::sync::Notify,
     pub(crate) native_work: TestGate,
+    /// Set: each exact recall reference asserts its plan, one query for 75 rows.
+    pub(crate) recall_plan: std::sync::atomic::AtomicBool,
     pub(crate) building_answer: TestGate,
     pub(crate) completion: TestGate,
     pub(crate) authorization_output: TestGate,

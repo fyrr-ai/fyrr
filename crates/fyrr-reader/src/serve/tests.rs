@@ -46,8 +46,11 @@ async fn submit(
     tool_results(receiver)
 }
 
-/// The rows nearest `vector` by an exact scan of the rows the reader's
+/// The 75 rows nearest `vector` by an exact scan of the rows the reader's
 /// last request selected, as `(row ID, root ID, distance)`, nearest first.
+/// Fails when the 75th and 76th rows tie: the two copies of one text could
+/// then fall on either side of the reader's own 75 and its recall at 75
+/// would not have one answer.
 async fn reference_rows(reader: &PreparedReader, vector: &[f32]) -> Vec<(u64, String, f32)> {
     let mut scan = reader.dataset.scan();
     let query = arrow_array::FixedSizeListArray::new(
@@ -60,7 +63,7 @@ async fn reference_rows(reader: &PreparedReader, vector: &[f32]) -> Vec<(u64, St
         Arc::new(arrow_array::Float32Array::from(vector.to_vec())),
         None,
     );
-    scan.nearest("vector", &query, 75)
+    scan.nearest("vector", &query, 76)
         .unwrap()
         .use_index(false)
         .distance_metric(lance_linalg::distance::DistanceType::Cosine)
@@ -78,12 +81,21 @@ async fn reference_rows(reader: &PreparedReader, vector: &[f32]) -> Vec<(u64, St
         .as_any()
         .downcast_ref::<arrow_array::Float32Array>()
         .unwrap();
-    crate::search::strings(&batch, "root_id")
+    let mut rows: Vec<_> = crate::search::strings(&batch, "root_id")
         .unwrap()
         .iter()
         .enumerate()
         .map(|(i, root)| (ids.value(i), root.unwrap().to_owned(), distances.value(i)))
-        .collect()
+        .collect();
+    if rows.len() == 76 {
+        assert!(
+            rows[74].2 < rows[75].2,
+            "rows 75 and 76 tie at {}",
+            rows[74].2
+        );
+    }
+    rows.truncate(75);
+    rows
 }
 
 /// `POST /recall` reports the mean recall that this test computes from
@@ -103,6 +115,9 @@ async fn recall_matches_an_exact_reference_of_the_test() {
     .config;
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
+    // Every reference below is one query for 75 rows: Lance's serial
+    // flat-KNN loop, which leaves at most one distance job when dropped.
+    reader.test_hooks.recall_plan.store(true, Ordering::SeqCst);
     assert_eq!(
         reader.published().settings().dense_metric,
         fyrr_core::config::DenseMetric::Cosine
