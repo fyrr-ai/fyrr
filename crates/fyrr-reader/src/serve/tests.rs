@@ -60,7 +60,7 @@ async fn submit(
     if let ToolCall::Search(args) = &request {
         args.validate().unwrap();
     }
-    let permit = Arc::new(service.slots.clone().try_acquire_owned().unwrap());
+    let response_claims = ResponseClaims::reserved(service);
     let (reply, receiver) = oneshot::channel();
     let now = Instant::now();
     service
@@ -69,8 +69,7 @@ async fn submit(
             request,
             reply: Reply::Mcp(reply),
             subject: None,
-            _permit: permit,
-            response_claims: Arc::default(),
+            response_claims,
             strong: false,
             queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             timing: RequestTiming {
@@ -515,23 +514,17 @@ fn exactneedle(deadline_ms: u64) -> ToolCall {
     ))
 }
 
-/// A job of `subject` with a transport permit of its own.
+/// A job of `subject` with its JSON response channel.
 fn job_of(
     subject: &crate::auth::AuthenticatedSubject,
     request: ToolCall,
 ) -> (Job, oneshot::Receiver<Result<Vec<u8>>>) {
-    let permit = Arc::new(
-        Arc::new(tokio::sync::Semaphore::new(1))
-            .try_acquire_owned()
-            .unwrap(),
-    );
     let (reply, receiver) = oneshot::channel();
     let now = Instant::now();
     let job = Job {
         request,
         reply: Reply::Json(reply),
         subject: Some(subject.clone()),
-        _permit: permit,
         response_claims: Arc::default(),
         strong: false,
         queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),

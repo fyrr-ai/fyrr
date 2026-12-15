@@ -3,7 +3,9 @@ use super::*;
 async fn response_frame_keeps_claim_after_body_drop() {
     use hyper::body::Body;
     let claims = Arc::new(crate::serve::ResponseClaims::default());
-    let weak = Arc::downgrade(&claims);
+    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+    claims.admit(&slots).unwrap();
+    assert!(matches!(claims.admit(&slots), Err(Busy)));
     let mut body = AccountedBody {
         body: axum::body::Body::from("bounded response"),
         _claims: claims,
@@ -14,8 +16,8 @@ async fn response_frame_keeps_claim_after_body_drop() {
         .unwrap();
     let bytes = frame.into_data().unwrap();
     drop(body);
-    assert!(weak.upgrade().is_some());
+    assert_eq!(slots.available_permits(), 1);
     assert_eq!(bytes.as_ref(), b"bounded response");
     drop(bytes);
-    assert!(weak.upgrade().is_none());
+    assert_eq!(slots.available_permits(), 2);
 }

@@ -94,41 +94,19 @@ where
                     let valid = parsed.is_ok();
                     request.request.extensions_mut().insert(parsed);
                     if valid {
-                        let cancellation = CancellationToken::new();
-                        let mut permit = self.slots.clone().try_acquire_owned().ok().map(Arc::new);
-                        let mut registration = None;
-                        if permit.is_some() {
-                            if let Ok(mut registry) = self.cancellations.lock() {
-                                let key = ("stdio".into(), request.id.clone());
-                                match registry.entry(key.clone()) {
-                                    std::collections::hash_map::Entry::Vacant(entry) => {
-                                        entry.insert(cancellation.clone());
-                                        registration = Some(Arc::new(CancellationRegistration {
-                                            key,
-                                            registry: self.cancellations.clone(),
-                                            token: cancellation.clone(),
-                                        }));
-                                    }
-                                    std::collections::hash_map::Entry::Occupied(_) => {
-                                        permit = None;
-                                    }
-                                }
-                            } else {
-                                permit = None;
-                            }
-                        }
-                        if let Some(permit) = &permit {
-                            let claims = Arc::new(ResponseClaims::default());
-                            *crate::sync::lock(&claims.admission) = Some(permit.clone());
+                        let admission: StdioAdmission = Admitted::new(
+                            &self.slots,
+                            &self.cancellations,
+                            Arc::default(),
+                            ("stdio".into(), request.id.clone()),
+                            CancellationToken::new(),
+                        )
+                        .ok();
+                        if let Some(admitted) = &admission {
                             crate::sync::lock(&self.response_claims)
-                                .insert(request.id.clone(), claims.clone());
-                            request.request.extensions_mut().insert(claims);
+                                .insert(request.id.clone(), admitted.claims.clone());
                         }
-                        request.request.extensions_mut().insert(StdioAdmissionSlot {
-                            permit,
-                            cancellation,
-                            _registration: registration,
-                        });
+                        request.request.extensions_mut().insert(admission);
                     }
                 }
                 request.request.extensions_mut().insert(Instant::now());

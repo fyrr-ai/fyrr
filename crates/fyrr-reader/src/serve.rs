@@ -32,24 +32,45 @@ struct RequestTiming {
     deadline: Instant,
     cancelled: CancellationToken,
 }
-/// Reserve stdio capacity at decoded arrival, before SDK task scheduling can reorder it.
-#[derive(Clone)]
-struct StdioAdmissionSlot {
-    permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-    cancellation: CancellationToken,
-    /// The call's entry in the cancellation registry, which goes with the
-    /// request: when the call ends, or when the SDK answers it without one.
-    _registration: Option<Arc<CancellationRegistration>>,
-}
 type CancellationRegistry =
     Arc<std::sync::Mutex<std::collections::HashMap<(String, RequestId), CancellationToken>>>;
-/// Remove completed/disconnected requests without retaining identity-scoped cancellation state.
-struct CancellationRegistration {
+/// Stdio reserves at arrival, before SDK tasks can reorder calls. A refusal
+/// must reach the handler too, so it cannot try to admit the call a second time.
+type StdioAdmission = Option<Arc<Admitted>>;
+
+/// The cancellation entry lives with the call. The job and the transport
+/// also hold the claims until they finish work and release the response.
+struct Admitted {
+    claims: Arc<ResponseClaims>,
     key: (String, RequestId),
     registry: CancellationRegistry,
     token: CancellationToken,
 }
-impl Drop for CancellationRegistration {
+impl Admitted {
+    fn new(
+        slots: &Arc<tokio::sync::Semaphore>,
+        registry: &CancellationRegistry,
+        claims: Arc<ResponseClaims>,
+        key: (String, RequestId),
+        token: CancellationToken,
+    ) -> Result<Arc<Self>> {
+        claims.admit(slots)?;
+        {
+            let mut active = registry.lock().map_err(|_| AuthorizationUnavailable)?;
+            let std::collections::hash_map::Entry::Vacant(entry) = active.entry(key.clone()) else {
+                return Err(InvalidArgument);
+            };
+            entry.insert(token.clone());
+        }
+        Ok(Arc::new(Self {
+            claims,
+            key,
+            registry: registry.clone(),
+            token,
+        }))
+    }
+}
+impl Drop for Admitted {
     fn drop(&mut self) {
         self.token.cancel();
         if let Ok(mut registry) = self.registry.lock() {
@@ -60,8 +81,20 @@ impl Drop for CancellationRegistration {
 /// Account a response until the transport sends it or drops the disconnected body.
 #[derive(Default)]
 pub(crate) struct ResponseClaims {
-    admission: std::sync::Mutex<Option<Arc<tokio::sync::OwnedSemaphorePermit>>>,
+    admission: std::sync::OnceLock<tokio::sync::OwnedSemaphorePermit>,
     scratch: std::sync::Mutex<Option<Arc<tokio::sync::OwnedSemaphorePermit>>>,
+}
+impl ResponseClaims {
+    pub(crate) fn admit(&self, slots: &Arc<tokio::sync::Semaphore>) -> Result<()> {
+        let permit = slots.clone().try_acquire_owned().map_err(|_| Busy)?;
+        self.admission.set(permit).map_err(|_| Busy)
+    }
+    #[cfg(test)]
+    fn reserved(service: &McpService) -> Arc<Self> {
+        let claims = Arc::new(Self::default());
+        claims.admit(&service.slots).unwrap();
+        claims
+    }
 }
 type StdioResponseClaims =
     Arc<std::sync::Mutex<std::collections::HashMap<RequestId, Arc<ResponseClaims>>>>;
@@ -90,7 +123,6 @@ struct Job {
     reply: Reply,
     timing: RequestTiming,
     subject: Option<crate::auth::AuthenticatedSubject>,
-    _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     response_claims: Arc<ResponseClaims>,
     /// Whether the call waits for a version check that started after it
     /// arrived (`consistency: "strong"`).
@@ -286,7 +318,7 @@ pub(crate) async fn cache_test_enqueue_for(
     subject: crate::auth::AuthenticatedSubject,
     within: Duration,
 ) -> oneshot::Receiver<CallToolResult> {
-    let permit = Arc::new(service.slots.clone().try_acquire_owned().unwrap());
+    let response_claims = ResponseClaims::reserved(service);
     let (reply, receiver) = oneshot::channel();
     let now = Instant::now();
     service
@@ -295,8 +327,7 @@ pub(crate) async fn cache_test_enqueue_for(
             request,
             reply: Reply::Mcp(reply),
             subject: Some(subject),
-            _permit: permit,
-            response_claims: Arc::default(),
+            response_claims,
             strong: false,
             queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             timing: RequestTiming {

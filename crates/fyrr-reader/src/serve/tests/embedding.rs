@@ -13,8 +13,11 @@ impl EmbeddingWire {
     }
     /// A stdio client of `service` that has sent nothing yet.
     fn connect(service: McpService) -> Self {
+        Self::connect_over(service, 1024 * 1024)
+    }
+    fn connect_over(service: McpService, buffer: usize) -> Self {
         use tokio::io::AsyncBufReadExt;
-        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let (client, server) = tokio::io::duplex(buffer);
         let (read, write) = tokio::io::split(server);
         let transport = StdioTransport {
             inner: rmcp::transport::async_rw::AsyncRwTransport::new_server(read, write),
@@ -272,8 +275,11 @@ impl ParkedEmbedding {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real publication and stdio"]
 async fn a_stdio_call_refused_before_dispatch_leaves_its_id_free_on_storage() {
+    use tokio::io::AsyncBufReadExt;
+
     let fixture = ParkedEmbedding::open("10s").await;
-    let mut wire = EmbeddingWire::connect(fixture.service.clone());
+    // A reply cannot fit in this pipe until the client reads it.
+    let mut wire = EmbeddingWire::connect_over(fixture.service.clone(), 32);
     let count = json!({"aggregations":[{"op":"count"}]});
     wire.call(7, "aggregate", count.clone()).await;
     let refused = wire.reply().await;
@@ -288,10 +294,45 @@ async fn a_stdio_call_refused_before_dispatch_leaves_its_id_free_on_storage() {
     .await
     .expect("no registration stays for the refused call");
     wire.initialize().await;
+    fixture
+        .hooks
+        .native_work
+        .enabled
+        .store(true, Ordering::SeqCst);
+    wire.call(7, "aggregate", count.clone()).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.hooks.native_work.entered.notified(),
+    )
+    .await
+    .unwrap();
     wire.call(7, "aggregate", count).await;
+    let duplicate = wire.reply().await;
+    assert_eq!(
+        duplicate["result"]["structuredContent"]["code"], "busy",
+        "{duplicate}"
+    );
+    fixture.hooks.native_work.release.add_permits(1);
+
+    // Once the worker finishes, only the blocked send holds the slot.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        fixture.hooks.request_finished.notified().await;
+        assert!(!wire.lines.get_mut().fill_buf().await.unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.service.slots.available_permits(), 1);
     let answered = wire.reply().await;
     assert_eq!(answered["id"], 7, "{answered}");
     assert_ne!(answered["result"]["isError"], true, "{answered}");
+    let all = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.service.slots.acquire_many(2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(all);
     wire.close().await;
     fixture.close().await;
 }

@@ -437,6 +437,12 @@ At most twice as many requests as slots are admitted, including waiting
 requests. Further requests to that namespace get `busy`. Requests may finish
 out of arrival order.
 
+Give every outstanding `tools/call` a distinct JSON-RPC `id`. Over HTTP, the
+reader matches cancellations by authenticated subject and request ID. Clients
+sharing an API key or OIDC subject must coordinate IDs or generate unique
+ones. A duplicate can return `invalid_argument`, and cancelling that ID can
+stop the original call. Over stdio a duplicate returns `busy`.
+
 Deadlines start when the complete input frame arrives (HTTP: at arrival,
 including authentication), default to 10 s and cannot exceed 300 s. Queue
 expiry performs no storage work. `notifications/cancelled` with

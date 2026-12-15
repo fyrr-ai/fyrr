@@ -1083,11 +1083,6 @@ mod accounting_tests {
         let make_job = |queued: bool| {
             let (reply, _rx) = oneshot::channel();
             let now = Instant::now();
-            let permit = Arc::new(
-                Arc::new(tokio::sync::Semaphore::new(1))
-                    .try_acquire_owned()
-                    .unwrap(),
-            );
             Job {
                 request: ToolCall::Report,
                 reply: Reply::Json(reply),
@@ -1097,7 +1092,6 @@ mod accounting_tests {
                     cancelled: CancellationToken::new(),
                 },
                 subject: None,
-                _permit: permit,
                 response_claims: Arc::default(),
                 strong: true,
                 queued: Arc::new(std::sync::atomic::AtomicBool::new(queued)),
