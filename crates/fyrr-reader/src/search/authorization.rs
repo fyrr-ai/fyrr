@@ -88,6 +88,7 @@ impl PreparedReader {
         let stage = Instant::now();
         let mut telemetry = Telemetry::default();
         self.refresh_authorization().await?;
+        self.current.granted = true;
         // An HTTP request has no rights before its subject is bound.
         if self.namespace.config.reader.http.is_some() && self.scope.principal().is_none() {
             return Err(AuthorizationUnavailable);
@@ -1078,22 +1079,39 @@ impl PreparedReader {
         Ok(())
     }
 
-    /// Encoding an answer can outlast the grant the tool checked. Use the
-    /// scheduler's latest observation without adding a read or a wait.
-    pub(crate) fn observed_publication(&self) -> Result<Arc<ServingHead>> {
+    /// Encoding can outlast a grant or a retired publication. Reports have
+    /// no row grant, but follow the same publication lifetime as tool results.
+    pub(crate) fn check_answer(&self, require_row_grant: bool) -> Result<()> {
         let head = self
             .namespace
             .head_cache
             .held_in_memory()
             .ok_or(StorageUnavailable)?;
         self.check_publication(&head)?;
-        Ok(head)
+        if require_row_grant
+            && (head.policy != self.head.policy || head.identity != self.head.identity)
+        {
+            return Err(AuthorizationUnavailable);
+        }
+        self.check_pin(&head)
     }
 
-    pub(crate) fn check_answer_grant(&self) -> Result<()> {
-        let head = self.observed_publication()?;
-        if head.policy != self.head.policy || head.identity != self.head.identity {
-            return Err(AuthorizationUnavailable);
+    /// The latest observation can precede the scheduler retiring the pin.
+    /// Only a superseded publication has an age limit.
+    fn check_pin(&self, head: &ServingHead) -> Result<()> {
+        let pin = &self.generation.publication.mirror_pin;
+        if head
+            .content
+            .as_ref()
+            .is_some_and(|p| p.sequence > self.manifest.sequence)
+        {
+            pin.retire();
+        }
+        if pin.retired() {
+            self.expire_pin();
+            if pin.expired() {
+                return Err(StorageUnavailable);
+            }
         }
         Ok(())
     }
@@ -1117,16 +1135,7 @@ impl PreparedReader {
             }
             return Err(AuthorizationUnavailable);
         }
-        if self
-            .head
-            .content
-            .as_ref()
-            .is_some_and(|p| p.sequence > self.manifest.sequence)
-        {
-            self.generation.publication.mirror_pin.retire();
-        }
-        self.expire_pin();
-        let expired = self.generation.publication.mirror_pin.expired();
+        let pin = self.check_pin(&self.head);
         if self.policy.namespace != self.published().name()
             || self.identity.namespace != self.published().name()
             || self.policy.generation != self.head.policy.generation
@@ -1139,9 +1148,7 @@ impl PreparedReader {
         {
             return Err(AuthorizationUnavailable);
         }
-        if expired {
-            return Err(StorageUnavailable);
-        }
+        pin?;
         if self.namespace.config.reader.http.is_none() || self.scope.principal().is_some() {
             self.check_principal()?;
         }
