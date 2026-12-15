@@ -561,12 +561,26 @@ It also stops once it has searched every partition that holds one of the
 caller's rows, so a caller whose rows sit in fewer partitions than either
 bound searches all of them.
 
-A caller who may read every row of a segment is bound by the first rule only:
-it searches `nprobes` partitions, or one or two more when the nearest ones are
-smaller than average. Indexed rows include deleted rows that the index still
-holds, so for a caller who may read every live row of a segment with deletions
-*s* is just below 1, and the second rule ends its search after about `nprobes`
-partitions.
+A caller who may read every indexed row of a segment is bound by the first
+rule only: it searches `nprobes` partitions, or one or two more when the
+nearest ones are smaller than average. The indexed rows of a segment also
+count rows no caller reads: rows deleted since the index was built, the state
+markers the writer keeps for deleted documents, and the rows of a retired
+source until it is purged. They lower *s* for every caller, so a caller who
+may read every document still gets the second rule. With a share *d* of such
+rows it searches about `nprobes` ÷ (1 − *d*) partitions by the first rule and
+stops after `nprobes` × (1 ÷ (1 − *d*))^`probe_widening` by the second: at the
+defaults (`nprobes` 256, `0.35`), 257 instead of about 259 partitions at 1 %,
+266 instead of about 284 at 10 % and 291 instead of about 366 at 30 %.
+
+A search whose walk the second rule cut short in any segment (it stopped
+before the first rule would have, with partitions holding the caller's rows
+left) rescores its pool once. When the rows at the cutoff of that pool all
+tie, it does not double the pool and search again, as other searches do up to
+sixteen times the 75 candidates: it answers with the tied rows in key order
+and counts the tie in `dense_tie_bound_hits` of its telemetry. Such a search
+therefore never searches more partitions or rescores more rows than the same
+search with `probe_widening = 1`.
 
 The first rule alone makes a caller who may read a small share of the rows
 search about `nprobes` ÷ *s* partitions, and one whose few rows are spread over
