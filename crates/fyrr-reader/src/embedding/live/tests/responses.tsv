@@ -432,6 +432,15 @@ non-ascii string in embedding at the limit for 1 by 1	embedding_response_invalid
 non-ascii string in number at the limit for 1 by 1	embedding_response_invalid
 non-ascii string in ignored at the limit for 1 by 1	ok
 non-ascii string in key at the limit for 1 by 1	ok
+late-escaped string in top at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in model at the limit for 1 by 1	ok model_mismatch
+late-escaped string in data at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in item at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in index at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in embedding at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in number at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in ignored at the limit for 1 by 1	ok
+late-escaped string in key at the limit for 1 by 1	ok
 one embedding filling the body at the limit for 1 by 1	embedding_invalid
 items filling the body at the limit for 1 by 1	embedding_response_invalid
 an ignored array filling the body at the limit for 1 by 1	ok
@@ -464,6 +473,15 @@ non-ascii string in embedding at the limit for 16 by 8	embedding_response_invali
 non-ascii string in number at the limit for 16 by 8	embedding_response_invalid
 non-ascii string in ignored at the limit for 16 by 8	ok
 non-ascii string in key at the limit for 16 by 8	ok
+late-escaped string in top at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in model at the limit for 16 by 8	ok model_mismatch
+late-escaped string in data at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in item at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in index at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in embedding at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in number at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in ignored at the limit for 16 by 8	ok
+late-escaped string in key at the limit for 16 by 8	ok
 one embedding filling the body at the limit for 16 by 8	embedding_invalid
 items filling the body at the limit for 16 by 8	embedding_response_invalid
 an ignored array filling the body at the limit for 16 by 8	ok
@@ -496,6 +514,15 @@ non-ascii string in embedding at the limit for 3 by 1024	embedding_response_inva
 non-ascii string in number at the limit for 3 by 1024	embedding_response_invalid
 non-ascii string in ignored at the limit for 3 by 1024	ok
 non-ascii string in key at the limit for 3 by 1024	ok
+late-escaped string in top at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in model at the limit for 3 by 1024	ok model_mismatch
+late-escaped string in data at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in item at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in index at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in embedding at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in number at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in ignored at the limit for 3 by 1024	ok
+late-escaped string in key at the limit for 3 by 1024	ok
 one embedding filling the body at the limit for 3 by 1024	embedding_invalid
 items filling the body at the limit for 3 by 1024	embedding_response_invalid
 an ignored array filling the body at the limit for 3 by 1024	ok

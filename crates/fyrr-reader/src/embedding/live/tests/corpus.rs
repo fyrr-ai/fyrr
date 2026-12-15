@@ -88,21 +88,32 @@ fn bodies_at_the_limit(items: usize, dims: usize) -> Vec<(String, Vec<u8>)> {
     let valid = valid_body(items, dims);
     let room = limit - 200;
     let mut bodies = vec![("valid".to_owned(), padded(valid.clone().into(), limit))];
-    for (unit, kind) in [("a", "plain"), ("\\n", "escaped"), ("é", "non-ascii")] {
-        let text = long_string(unit, room);
+    for (unit, kind) in [
+        ("a", "plain"),
+        ("\\n", "escaped"),
+        ("é", "non-ascii"),
+        ("a", "late-escaped"),
+    ] {
+        let mut text = long_string(unit, room);
+        if kind == "late-escaped" {
+            text.replace_range(text.len() - 3.., r#"\/""#);
+        }
         for (slot, body) in [
             ("top", text.clone()),
             ("model", format!(r#"{{"model":{text},"data":[]}}"#)),
             ("data", format!(r#"{{"data":{text}}}"#)),
             ("item", format!(r#"{{"data":[{text}]}}"#)),
-            ("index", format!(r#"{{"data":[{{"index":{text}}}]}}"#)),
+            (
+                "index",
+                format!(r#"{{"data":[{{"embedding":[1],"index":{text}}}]}}"#),
+            ),
             (
                 "embedding",
-                format!(r#"{{"data":[{{"embedding":{text}}}]}}"#),
+                format!(r#"{{"data":[{{"index":0,"embedding":{text}}}]}}"#),
             ),
             (
                 "number",
-                format!(r#"{{"data":[{{"embedding":[{text}]}}]}}"#),
+                format!(r#"{{"data":[{{"index":0,"embedding":[{text}]}}]}}"#),
             ),
             ("ignored", format!(r#"{{"usage":{text},"data":[]}}"#)),
             ("key", format!(r#"{{{text}:1,"data":[]}}"#)),
@@ -170,7 +181,7 @@ fn responses() -> Vec<Case> {
     case(
         c,
         "model with escapes",
-        r#"{"model":"test\/model","data":[{"index":0,"embedding":[1.0,0.0]}]}"#,
+        r#"{"model":"test\/\u006dodel","data":[{"index":0,"embedding":[1.0,0.0]}]}"#,
     );
     case(
         c,
@@ -203,7 +214,7 @@ fn responses() -> Vec<Case> {
     case(
         c,
         "escaped keys",
-        r#"{"data":[{"index":0,"embedding":[1,1]}]}"#,
+        r#"{"\u0064ata":[{"in\u0064ex":0,"embeddin\u0067":[1,1]}]}"#,
     );
     case(c, "non-ascii unknown key", r#"{"données":"x","data":[]}"#);
     // Numbers.
@@ -422,7 +433,11 @@ fn responses() -> Vec<Case> {
         ),
         ("an ignored member", br#"{"x":""#, br#"","data":[]}"#),
         ("a key", br#"{""#, br#"":1,"data":[]}"#),
-        ("an index", br#"{"data":[{"index":""#, br#""}]}"#),
+        (
+            "an index",
+            br#"{"data":[{"embedding":[1,0],"index":""#,
+            br#""}]}"#,
+        ),
     ] {
         for (name, bytes) in [
             ("invalid utf-8", b"\xff".as_slice()),
@@ -496,8 +511,8 @@ fn catalogs() -> Vec<(String, Vec<u8>)> {
         ("openai", r#"{"object":"list","data":[{"id":"other","object":"model","created":1,"owned_by":"x"},{"id":"test/model","object":"model"}]}"#),
         ("absent", r#"{"data":[{"id":"other"},{"id":"test/model2"}]}"#),
         ("empty", r#"{"data":[]}"#),
-        ("escaped id", r#"{"data":[{"id":"test\/model"}]}"#),
-        ("escaped key", r#"{"x":"ignored","data":[{"extra":1,"id":"other"},{"id":"test/model"}]}"#),
+        ("escaped id", r#"{"data":[{"id":"test\/\u006dodel"}]}"#),
+        ("escaped key", r#"{"\u0078":"ignored","data":[{"extra":1,"id":"other"},{"id":"test/model"}]}"#),
         ("non-ascii ids", r#"{"data":[{"id":"modèle"},{"id":"模型"},{"id":"test/model"}]}"#),
         ("array model", r#"{"data":[["test/model"]]}"#),
         ("array model of two", r#"{"data":[["test/model","x"]]}"#),
@@ -542,6 +557,15 @@ fn catalogs() -> Vec<(String, Vec<u8>)> {
             .into(),
         ));
     }
+    // An id whose only escape is its last character, filling the largest
+    // catalog body: the unescaped copy of the id grows only at the escape.
+    let size = 4 * 1024 * 1024;
+    let late = format!(r#"{{"data":[{{"id":"{}\/"}}]}}"#, "a".repeat(size - 22));
+    assert_eq!(late.len(), size);
+    cases.push((
+        "late escape in an id filling the body".to_owned(),
+        late.into(),
+    ));
     let valid = br#"{"data":[{"id":"a"},{"id":"test/model"}]}"#;
     for end in 0..valid.len() {
         cases.push((format!("truncated at {end}"), valid[..end].to_vec()));

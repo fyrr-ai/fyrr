@@ -174,17 +174,16 @@ thread_local! {
     };
 }
 
-/// Reads `T` from a JSON object only (with `ARRAY`, also from an array of its
-/// fields, as a derived struct reads one). Any other value fails, a string
+/// Reads `T` from a JSON object only. Any other value fails, a string
 /// without being copied into the error.
-struct Object<T, const ARRAY: bool = false>(PhantomData<T>);
-impl<T, const ARRAY: bool> Clone for Object<T, ARRAY> {
+struct Object<T>(PhantomData<T>);
+impl<T> Clone for Object<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T, const ARRAY: bool> Copy for Object<T, ARRAY> {}
-impl<'de, T: Deserialize<'de>, const ARRAY: bool> DeserializeSeed<'de> for Object<T, ARRAY> {
+impl<T> Copy for Object<T> {}
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for Object<T> {
     type Value = T;
     fn deserialize<D: de::Deserializer<'de>>(
         self,
@@ -193,7 +192,7 @@ impl<'de, T: Deserialize<'de>, const ARRAY: bool> DeserializeSeed<'de> for Objec
         deserializer.deserialize_any(self)
     }
 }
-impl<'de, T: Deserialize<'de>, const ARRAY: bool> Visitor<'de> for Object<T, ARRAY> {
+impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
     type Value = T;
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("an object")
@@ -203,12 +202,6 @@ impl<'de, T: Deserialize<'de>, const ARRAY: bool> Visitor<'de> for Object<T, ARR
     }
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<T, A::Error> {
         T::deserialize(de::value::MapAccessDeserializer::new(map))
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<T, A::Error> {
-        if !ARRAY {
-            return Err(de::Error::invalid_type(de::Unexpected::Seq, &self));
-        }
-        T::deserialize(de::value::SeqAccessDeserializer::new(seq))
     }
 }
 
@@ -323,54 +316,231 @@ impl<'de> DeserializeSeed<'de> for RejectExtraItem {
     }
 }
 
-/// Scans a catalog JSON body for `expected` without buffering `Vec<Model>`.
+/// Compares a JSON string against `expected` without allocating a `String` or
+/// invoking `serde_json`'s `peek_invalid_type` string formatting.
 #[cfg(feature = "writer-support")]
-fn catalog_has_model(bytes: &[u8], expected: &str) -> std::result::Result<bool, serde_json::Error> {
-    thread_local! {
-        static EXPECTED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    }
-    #[derive(Deserialize)]
-    struct Catalog {
-        #[serde(deserialize_with = "any_expected")]
-        data: bool,
-    }
-    #[derive(Deserialize)]
-    struct Model<'a> {
-        #[serde(borrow)]
-        id: std::borrow::Cow<'a, str>,
-    }
-    fn any_expected<'de, D: de::Deserializer<'de>>(
+struct MatchesStr<'a>(&'a str);
+#[cfg(feature = "writer-support")]
+impl<'de> DeserializeSeed<'de> for MatchesStr<'_> {
+    type Value = bool;
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
         deserializer: D,
     ) -> std::result::Result<bool, D::Error> {
-        struct Models;
-        impl<'de> Visitor<'de> for Models {
+        struct StrVisitor<'a>(&'a str);
+        impl Visitor<'_> for StrVisitor<'_> {
             type Value = bool;
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a sequence of catalog models")
+                formatter.write_str("a string")
             }
-            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<bool, E> {
-                Err(de::Error::custom("expected catalog sequence"))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<bool, A::Error> {
-                let mut found = false;
-                while let Some(model) =
-                    seq.next_element_seed(Object::<Model<'de>, true>(PhantomData))?
-                {
-                    found |= EXPECTED.with_borrow(|expected| model.id == *expected);
-                }
-                Ok(found)
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<bool, E> {
+                Ok(value == self.0)
             }
         }
-        deserializer.deserialize_any(Models)
+        deserializer.deserialize_any(StrVisitor(self.0))
     }
-    EXPECTED.with_borrow_mut(|model| expected.clone_into(model));
+}
+
+/// Scans a catalog JSON body for `expected` without buffering `Vec<Model>` or
+/// allocating `String` keys/IDs.
+#[cfg(feature = "writer-support")]
+fn catalog_has_model(bytes: &[u8], expected: &str) -> std::result::Result<bool, serde_json::Error> {
+    enum ModelField {
+        Id,
+        Ignore,
+    }
+    impl<'de> de::Deserialize<'de> for ModelField {
+        fn deserialize<D: de::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl Visitor<'_> for FieldVisitor {
+                type Value = ModelField;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a catalog model field")
+                }
+                fn visit_str<E: de::Error>(
+                    self,
+                    value: &str,
+                ) -> std::result::Result<ModelField, E> {
+                    Ok(match value {
+                        "id" => ModelField::Id,
+                        _ => ModelField::Ignore,
+                    })
+                }
+                fn visit_bytes<E: de::Error>(
+                    self,
+                    value: &[u8],
+                ) -> std::result::Result<ModelField, E> {
+                    Ok(match value {
+                        b"id" => ModelField::Id,
+                        _ => ModelField::Ignore,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(FieldVisitor)
+        }
+    }
+    struct ModelSeed<'a>(&'a str);
+    impl<'de> DeserializeSeed<'de> for ModelSeed<'_> {
+        type Value = bool;
+        fn deserialize<D: de::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<bool, D::Error> {
+            struct MapVisitor<'a>(&'a str);
+            impl<'de> Visitor<'de> for MapVisitor<'_> {
+                type Value = bool;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a catalog model object")
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<bool, E> {
+                    Err(de::Error::custom("expected catalog model"))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> std::result::Result<bool, A::Error> {
+                    let matched = seq
+                        .next_element_seed(MatchesStr(self.0))?
+                        .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                    let _ = seq.next_element_seed(RejectExtraItem)?;
+                    Ok(matched)
+                }
+                fn visit_map<A: MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<bool, A::Error> {
+                    let mut matched = None;
+                    while let Some(field) = map.next_key::<ModelField>()? {
+                        match field {
+                            ModelField::Id => {
+                                if matched.is_some() {
+                                    return Err(de::Error::duplicate_field("id"));
+                                }
+                                matched = Some(map.next_value_seed(MatchesStr(self.0))?);
+                            }
+                            ModelField::Ignore => {
+                                let _ = map.next_value::<de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    matched.ok_or_else(|| de::Error::missing_field("id"))
+                }
+            }
+            deserializer.deserialize_any(MapVisitor(self.0))
+        }
+    }
+    struct CatalogData<'a>(&'a str);
+    impl<'de> DeserializeSeed<'de> for CatalogData<'_> {
+        type Value = bool;
+        fn deserialize<D: de::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<bool, D::Error> {
+            struct SeqVisitor<'a>(&'a str);
+            impl<'de> Visitor<'de> for SeqVisitor<'_> {
+                type Value = bool;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a sequence of catalog models")
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<bool, E> {
+                    Err(de::Error::custom("expected catalog sequence"))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> std::result::Result<bool, A::Error> {
+                    let mut found = false;
+                    while let Some(matched) = seq.next_element_seed(ModelSeed(self.0))? {
+                        found |= matched;
+                    }
+                    Ok(found)
+                }
+            }
+            deserializer.deserialize_any(SeqVisitor(self.0))
+        }
+    }
+    enum CatalogField {
+        Data,
+        Ignore,
+    }
+    impl<'de> de::Deserialize<'de> for CatalogField {
+        fn deserialize<D: de::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl Visitor<'_> for FieldVisitor {
+                type Value = CatalogField;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a catalog object field")
+                }
+                fn visit_str<E: de::Error>(
+                    self,
+                    value: &str,
+                ) -> std::result::Result<CatalogField, E> {
+                    Ok(match value {
+                        "data" => CatalogField::Data,
+                        _ => CatalogField::Ignore,
+                    })
+                }
+                fn visit_bytes<E: de::Error>(
+                    self,
+                    value: &[u8],
+                ) -> std::result::Result<CatalogField, E> {
+                    Ok(match value {
+                        b"data" => CatalogField::Data,
+                        _ => CatalogField::Ignore,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(FieldVisitor)
+        }
+    }
+    struct CatalogSeed<'a>(&'a str);
+    impl<'de> DeserializeSeed<'de> for CatalogSeed<'_> {
+        type Value = bool;
+        fn deserialize<D: de::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<bool, D::Error> {
+            struct MapVisitor<'a>(&'a str);
+            impl<'de> Visitor<'de> for MapVisitor<'_> {
+                type Value = bool;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a model catalog object")
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<bool, E> {
+                    Err(de::Error::custom("expected catalog object"))
+                }
+                fn visit_map<A: MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<bool, A::Error> {
+                    let mut found = None;
+                    while let Some(field) = map.next_key::<CatalogField>()? {
+                        match field {
+                            CatalogField::Data => {
+                                if found.is_some() {
+                                    return Err(de::Error::duplicate_field("data"));
+                                }
+                                found = Some(map.next_value_seed(CatalogData(self.0))?);
+                            }
+                            CatalogField::Ignore => {
+                                let _ = map.next_value::<de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    found.ok_or_else(|| de::Error::missing_field("data"))
+                }
+            }
+            deserializer.deserialize_any(MapVisitor(self.0))
+        }
+    }
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let catalog = Object::<Catalog>(PhantomData).deserialize(&mut de)?;
+    let found = CatalogSeed(expected).deserialize(&mut de)?;
     de.end()?;
-    Ok(catalog.data)
+    Ok(found)
 }
 
 /// Decodes an embedding response while bounding `data` and each `embedding`

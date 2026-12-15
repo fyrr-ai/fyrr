@@ -32,6 +32,7 @@ invalid utf-8 in an id	err
 127 arrays deep in a model	true
 128 arrays deep in a model	true
 129 arrays deep in a model	true
+late escape in an id filling the body	false
 truncated at 0	err
 truncated at 1	err
 truncated at 2	err
