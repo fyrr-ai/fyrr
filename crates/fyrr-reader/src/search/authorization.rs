@@ -172,82 +172,11 @@ impl PreparedReader {
             cache
                 .admission_flights
                 .join_or_start(&key, Result::is_err, &mut stale, |id| {
-                    let publication = &self.generation.publication;
-                    Self::build_admission_flight(
-                        publication.unmirrored.clone(),
-                        flight_mirror,
-                        publication.mirror_pin.clone(),
-                        publication.indexes.clone(),
-                        self.policy.clone(),
-                        predicate,
-                        self.fallback_probes,
-                        FlightGuard::new(
-                            self.namespace.admission_cache.clone(),
-                            key.clone(),
-                            id,
-                            FlightKind::Admission,
-                        ),
-                        #[cfg(test)]
-                        self.test_hooks.clone(),
-                    )
-                    .boxed()
+                    self.flight(&key, id, FlightKind::Admission, flight_mirror)
+                        .admit(self.policy.clone(), predicate)
+                        .boxed()
                 });
         Ok(AdmissionPlan::Wait(shared))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn build_admission_flight(
-        unmirrored: Arc<Dataset>,
-        flight_mirror: crate::mirror::MirrorStore,
-        _mirror_pin: Arc<MirrorLease>,
-        indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
-        policy: Arc<PolicyArtifact>,
-        predicate: String,
-        fallback_probes: usize,
-        guard: FlightGuard,
-        #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
-    ) -> AdmissionResult {
-        let dataset = unmirrored
-            .with_object_store_wrappers([Arc::new(flight_mirror) as Arc<dyn WrappingObjectStore>]);
-        let started = Instant::now();
-        let retired = if policy.retired_sources.is_empty() {
-            "0"
-        } else {
-            "1"
-        };
-        #[cfg(test)]
-        test_hooks.admission_scan.wait_once().await;
-        let (mut eligible, admitted) =
-            Self::admission_rows(&dataset, &predicate, &policy.retired_sources).await?;
-        // Converts containers to runs where that is smaller; the rows are unchanged.
-        eligible.optimize();
-        let unindexed = Self::unindexed_rows(&eligible, |fragment| {
-            indexes
-                .iter()
-                .filter(|i| i.name == Layout::VECTOR_INDEX)
-                .any(|i| {
-                    i.fragment_bitmap
-                        .as_ref()
-                        .is_some_and(|b| b.contains(fragment))
-                })
-        })?;
-        let eligible = Arc::new(RowAddrMask::from_allowed(eligible));
-        let admission = Arc::new(Admission {
-            eligible,
-            admitted,
-            unindexed,
-            maps: None,
-            fallback_probes,
-        });
-        let kept = guard.keep(admission)?;
-        let labels = [("retired", retired)];
-        crate::metrics::observe(&crate::metrics::ADMISSION_BUILD, &labels, started.elapsed());
-        crate::metrics::add(
-            &crate::metrics::ADMISSION_ROWS,
-            &labels,
-            i64::try_from(admitted).unwrap_or(i64::MAX),
-        );
-        Ok(kept)
     }
 
     /// Without retired sources the permission predicate alone decides admission.
@@ -322,27 +251,17 @@ impl PreparedReader {
                     |result| result.outcome.is_err(),
                     &mut stale,
                     |id| {
-                        // A shared walk needs the pin and its roots, but must
-                        // not keep the generation's native cache claim alive.
-                        let publication = &self.generation.publication;
-                        Self::build_route_flight(
-                            publication.unmirrored.clone(),
+                        self.flight(
+                            &key,
+                            id,
+                            FlightKind::Route,
                             self.mirror.for_current_request(),
-                            publication.mirror_pin.clone(),
-                            publication.indexes.clone(),
+                        )
+                        .route(
+                            admission.clone(),
                             self.generation.roots.clone(),
                             self.generation.reservation.clone(),
-                            admission.clone(),
-                            self.fallback_probes,
-                            FlightGuard::new(
-                                self.namespace.admission_cache.clone(),
-                                key.clone(),
-                                id,
-                                FlightKind::Route,
-                            ),
                             roots_elapsed,
-                            #[cfg(test)]
-                            self.test_hooks.clone(),
                         )
                         .boxed()
                     },
@@ -355,11 +274,11 @@ impl PreparedReader {
             AdmissionPlan::Wait(shared) => {
                 let result = shared.await;
                 self.fallback_probes = self.fallback_probes.max(result.fallback_probes);
-                if result.cache_unavailable {
-                    return Err(AuthorizationUnavailable);
-                }
-                if let Ok(Some(admission)) = result.outcome {
-                    self.bind(admission);
+                match result.outcome {
+                    Ok(Some(admission)) => self.bind(admission),
+                    Err(AuthorizationUnavailable) => return Err(AuthorizationUnavailable),
+                    // A missing or unreadable map leaves the row grant intact.
+                    Ok(None) | Err(_) => {}
                 }
             }
         }
@@ -446,7 +365,7 @@ impl PreparedReader {
                 let table = if segments.is_empty() {
                     0
                 } else {
-                    self.partition_table_bytes()?
+                    partition_table_bytes(&self.dataset, &self.generation.publication.indexes)
                 };
                 let bytes = segments.iter().map(|root| root.deep_size_of() as u64).sum();
                 let (warm, excess) = self.generation.reservation.settle(bytes, table)?;
@@ -607,29 +526,139 @@ impl PreparedReader {
         })
     }
 
-    /// The partition maps of `admission.eligible`, shared across concurrent
-    /// cold routes for the same cache key.
-    #[allow(clippy::too_many_arguments)]
-    async fn build_route_flight(
-        dataset: Arc<Dataset>,
-        flight_mirror: crate::mirror::MirrorStore,
-        _mirror_pin: Arc<MirrorLease>,
-        indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
-        vector_roots: Arc<tokio::sync::OnceCell<Option<VectorRoots>>>,
-        preparation_reservation: Arc<PreparationReservation>,
-        admission: Arc<Admission>,
-        mut fallback_probes: usize,
-        guard: FlightGuard,
-        roots_elapsed: std::time::Duration,
-        #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
-    ) -> RouteResult {
-        let Some(roots) = vector_roots.get().and_then(Option::as_ref) else {
-            return RouteResult {
-                outcome: Err(PartitionMapUnavailable),
-                fallback_probes,
-                cache_unavailable: false,
-            };
+    fn flight(
+        &self,
+        key: &AuthorizationCacheKey,
+        id: u64,
+        kind: FlightKind,
+        mirror: crate::mirror::MirrorStore,
+    ) -> AdmissionFlight {
+        let publication = &self.generation.publication;
+        AdmissionFlight {
+            guard: FlightGuard::new(
+                self.namespace.admission_cache.clone(),
+                key.clone(),
+                id,
+                kind,
+            ),
+            unmirrored: publication.unmirrored.clone(),
+            mirror,
+            indexes: publication.indexes.clone(),
+            _pin: publication.mirror_pin.clone(),
+            fallback_probes: self.fallback_probes,
+            #[cfg(test)]
+            test_hooks: self.test_hooks.clone(),
+        }
+    }
+}
+
+/// A shared scan or partition walk can outlive the request that starts it.
+/// Retain the scan inputs and mirror pin without keeping the request, its
+/// execution slot or the publication's native-session reservation alive.
+struct AdmissionFlight {
+    guard: FlightGuard,
+    unmirrored: Arc<Dataset>,
+    mirror: crate::mirror::MirrorStore,
+    indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
+    _pin: Arc<MirrorLease>,
+    fallback_probes: usize,
+    #[cfg(test)]
+    test_hooks: Arc<crate::serve::TestHooks>,
+}
+
+impl AdmissionFlight {
+    async fn admit(self, policy: Arc<PolicyArtifact>, predicate: String) -> AdmissionResult {
+        let dataset = self
+            .unmirrored
+            .with_object_store_wrappers([Arc::new(self.mirror) as Arc<dyn WrappingObjectStore>]);
+        let started = Instant::now();
+        let retired = if policy.retired_sources.is_empty() {
+            "0"
+        } else {
+            "1"
         };
+        #[cfg(test)]
+        self.test_hooks.admission_scan.wait_once().await;
+        let (mut eligible, admitted) =
+            PreparedReader::admission_rows(&dataset, &predicate, &policy.retired_sources).await?;
+        // Converts containers to runs where that is smaller; the rows are unchanged.
+        eligible.optimize();
+        let unindexed = PreparedReader::unindexed_rows(&eligible, |fragment| {
+            self.indexes
+                .iter()
+                .filter(|i| i.name == Layout::VECTOR_INDEX)
+                .any(|i| {
+                    i.fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|b| b.contains(fragment))
+                })
+        })?;
+        let eligible = Arc::new(RowAddrMask::from_allowed(eligible));
+        let admission = Arc::new(Admission {
+            eligible,
+            admitted,
+            unindexed,
+            maps: None,
+            fallback_probes: self.fallback_probes,
+        });
+        let kept = self.guard.keep(admission)?;
+        let labels = [("retired", retired)];
+        crate::metrics::observe(&crate::metrics::ADMISSION_BUILD, &labels, started.elapsed());
+        crate::metrics::add(
+            &crate::metrics::ADMISSION_ROWS,
+            &labels,
+            i64::try_from(admitted).unwrap_or(i64::MAX),
+        );
+        Ok(kept)
+    }
+
+    async fn route(
+        mut self,
+        admission: Arc<Admission>,
+        vector_roots: Arc<tokio::sync::OnceCell<Option<VectorRoots>>>,
+        reservation: Arc<PreparationReservation>,
+        roots_elapsed: std::time::Duration,
+    ) -> RouteResult {
+        let maps = self
+            .partition_maps(
+                &admission.eligible,
+                &vector_roots,
+                &reservation,
+                roots_elapsed,
+            )
+            .await;
+        let fallback_probes = self.fallback_probes;
+        let outcome = maps.and_then(|maps| {
+            if maps.is_empty() {
+                return Ok(None);
+            }
+            self.guard
+                .keep(Arc::new(Admission {
+                    eligible: Arc::clone(&admission.eligible),
+                    admitted: admission.admitted,
+                    unindexed: admission.unindexed.clone(),
+                    maps: Some(maps),
+                    fallback_probes,
+                }))
+                .map(Some)
+        });
+        RouteResult {
+            outcome,
+            fallback_probes,
+        }
+    }
+
+    async fn partition_maps(
+        &mut self,
+        eligible: &RowAddrMask,
+        vector_roots: &tokio::sync::OnceCell<Option<VectorRoots>>,
+        reservation: &PreparationReservation,
+        roots_elapsed: std::time::Duration,
+    ) -> Result<Vec<PartitionMap>> {
+        let roots = vector_roots
+            .get()
+            .and_then(Option::as_ref)
+            .ok_or(PartitionMapUnavailable)?;
         crate::metrics::observe(
             &crate::metrics::PARTITION_WALK,
             &[("phase", "roots")],
@@ -640,18 +669,7 @@ impl PreparedReader {
         let reached = std::sync::atomic::AtomicUsize::new(0);
         let table = roots
             .table
-            .get_or_try_init(|| {
-                Self::partition_table(
-                    &dataset,
-                    &flight_mirror,
-                    &indexes,
-                    &preparation_reservation,
-                    roots,
-                    &reached,
-                    #[cfg(test)]
-                    &test_hooks,
-                )
-            })
+            .get_or_try_init(|| self.partition_table(reservation, roots, &reached))
             .await;
         let reached = match table {
             Ok(Some(_)) => roots.len(),
@@ -660,25 +678,19 @@ impl PreparedReader {
             Err(_) => reached.into_inner(),
         };
         for index in roots.iter().take(reached) {
-            fallback_probes = fallback_probes.max(index.total_partitions());
+            self.fallback_probes = self.fallback_probes.max(index.total_partitions());
         }
-        let table = match table {
-            Ok(table) => table,
-            Err(error) => {
-                return RouteResult {
-                    outcome: Err(error),
-                    fallback_probes,
-                    cache_unavailable: false,
-                };
-            }
-        };
+        let table = table?;
         let started = Instant::now();
-        let segments = indexes.iter().filter(|i| i.name == Layout::VECTOR_INDEX);
+        let segments = self
+            .indexes
+            .iter()
+            .filter(|i| i.name == Layout::VECTOR_INDEX);
         let maps = table.as_ref().and_then(|table| {
             segments
                 .zip(table.iter())
                 .map(|(metadata, table)| {
-                    let (admitted, foreign) = table.count(&admission.eligible)?;
+                    let (admitted, foreign) = table.count(eligible)?;
                     Some(PartitionMap {
                         segment: metadata.uuid.to_string(),
                         admitted,
@@ -688,54 +700,15 @@ impl PreparedReader {
                 })
                 .collect::<Option<Vec<_>>>()
         });
-        let maps = if let Some(maps) = maps {
+        if let Some(maps) = maps {
             crate::metrics::observe(
                 &crate::metrics::PARTITION_WALK,
                 &[("phase", "count")],
                 started.elapsed(),
             );
-            maps
+            Ok(maps)
         } else {
-            match Self::walk_by_row(
-                &flight_mirror,
-                &indexes,
-                &admission.eligible,
-                roots,
-                &mut fallback_probes,
-                #[cfg(test)]
-                &test_hooks,
-            )
-            .await
-            {
-                Ok(maps) => maps,
-                Err(error) => {
-                    return RouteResult {
-                        outcome: Err(error),
-                        fallback_probes,
-                        cache_unavailable: false,
-                    };
-                }
-            }
-        };
-        if maps.is_empty() {
-            return RouteResult {
-                outcome: Ok(None),
-                fallback_probes,
-                cache_unavailable: false,
-            };
-        }
-        let routed = Arc::new(Admission {
-            eligible: Arc::clone(&admission.eligible),
-            admitted: admission.admitted,
-            unindexed: admission.unindexed.clone(),
-            maps: Some(maps),
-            fallback_probes,
-        });
-        let kept = guard.keep(routed);
-        RouteResult {
-            cache_unavailable: kept.is_err(),
-            outcome: kept.map(Some),
-            fallback_probes,
+            self.walk_by_row(eligible, roots).await
         }
     }
 
@@ -743,34 +716,31 @@ impl PreparedReader {
     /// generation's partition table. `None` when it cannot stand for the walk
     /// by row ([`row_masks::SegmentTable::add`]).
     async fn partition_table(
-        dataset: &Dataset,
-        flight_mirror: &crate::mirror::MirrorStore,
-        indexes: &[lance_table::format::IndexMetadata],
+        &self,
         preparation_reservation: &PreparationReservation,
         roots: &VectorRoots,
         reached: &std::sync::atomic::AtomicUsize,
-        #[cfg(test)] test_hooks: &Arc<crate::serve::TestHooks>,
     ) -> Result<Option<Arc<Vec<row_masks::SegmentTable>>>> {
-        // Without room kept at the settlement, no table: every grant walks by
-        // row, as on main, and nothing is read here.
+        // Without room for a table, walk by row instead.
         if !preparation_reservation.table_room() {
             return Ok(None);
         }
         let started = Instant::now();
         let mut physical = BTreeMap::new();
-        for fragment in dataset.manifest().fragments.iter() {
+        for fragment in self.unmirrored.manifest().fragments.iter() {
             let (Ok(id), Some(rows)) = (u32::try_from(fragment.id), fragment.physical_rows) else {
                 return Ok(None);
             };
             physical.insert(id, rows as u64);
         }
-        let mut budget = Self::partition_table_bytes_of(dataset, indexes)?;
+        let mut budget = partition_table_bytes(&self.unmirrored, &self.indexes);
         let (mut tables, mut partitions, mut read) = (Vec::new(), 0u64, 0u64);
         let mut complete = true;
         let mut prewarmed = false;
         let metrics = DenseSearchMetrics::new();
         let roots_before = roots.mirror.counters();
-        for (metadata, index) in indexes
+        for (metadata, index) in self
+            .indexes
             .iter()
             .filter(|i| i.name == Layout::VECTOR_INDEX)
             .zip(roots.iter())
@@ -779,7 +749,7 @@ impl PreparedReader {
             // Held before the segment's partitions are read, so leader-cancel
             // tests observe real partition I/O after the leader resets.
             #[cfg(test)]
-            test_hooks.partition_walk.wait_once().await;
+            self.test_hooks.partition_walk.wait_once().await;
             // This first walk needs every partition. Beyond one wave of reads,
             // let Lance fill its cache in contiguous windows instead of reading
             // each partition separately and fetching it again for the search.
@@ -819,7 +789,7 @@ impl PreparedReader {
                 Ok(next) => next,
                 Err(error) => {
                     if prewarmed || metrics.read_iops() > 0 {
-                        flight_mirror.add_request_counters(
+                        self.mirror.add_request_counters(
                             roots.mirror.counters().saturating_sub(roots_before),
                         );
                     }
@@ -848,7 +818,7 @@ impl PreparedReader {
         // Lance's prewarm has no metrics argument. Its reads are visible only
         // through the shared mirror, even when every partition_reader hits.
         if prewarmed || metrics.read_iops() > 0 {
-            flight_mirror
+            self.mirror
                 .add_request_counters(roots.mirror.counters().saturating_sub(roots_before));
         }
         crate::metrics::observe(
@@ -869,53 +839,27 @@ impl PreparedReader {
         Ok(complete.then(|| Arc::new(tables)))
     }
 
-    /// The bound of the generation's partition table, which its settlement keeps.
-    fn partition_table_bytes(&self) -> Result<u64> {
-        Self::partition_table_bytes_of(&self.dataset, &self.generation.publication.indexes)
-    }
-
-    fn partition_table_bytes_of(
-        dataset: &Dataset,
-        indexes: &[lance_table::format::IndexMetadata],
-    ) -> Result<u64> {
-        let manifest = dataset.manifest();
-        let segments = indexes
-            .iter()
-            .filter(|i| i.name == Layout::VECTOR_INDEX)
-            .count();
-        // A fragment of unknown rows refuses the table (`partition_table`).
-        Ok(PreparationReservation::partition_table_bytes(
-            manifest
-                .fragments
-                .iter()
-                .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64),
-            segments as u64,
-        ))
-    }
-
     /// The partition maps of `eligible` from a read of every partition, row
     /// by row: for a generation whose partition table cannot stand for it.
     async fn walk_by_row(
-        flight_mirror: &crate::mirror::MirrorStore,
-        indexes: &[lance_table::format::IndexMetadata],
+        &mut self,
         eligible: &RowAddrMask,
         roots: &VectorRoots,
-        fallback_probes: &mut usize,
-        #[cfg(test)] test_hooks: &Arc<crate::serve::TestHooks>,
     ) -> Result<Vec<PartitionMap>> {
         let mut maps = Vec::new();
         let (started, mut partitions, mut read) = (Instant::now(), 0u64, 0u64);
         let metrics = DenseSearchMetrics::new();
         let roots_before = roots.mirror.counters();
-        for (metadata, index) in indexes
+        for (metadata, index) in self
+            .indexes
             .iter()
             .filter(|i| i.name == Layout::VECTOR_INDEX)
             .zip(roots.iter())
         {
-            *fallback_probes = (*fallback_probes).max(index.total_partitions());
+            self.fallback_probes = self.fallback_probes.max(index.total_partitions());
             // Held before the segment's partitions are read.
             #[cfg(test)]
-            test_hooks.partition_walk.wait_once().await;
+            self.test_hooks.partition_walk.wait_once().await;
             let covered = |fragment: u32| {
                 metadata
                     .fragment_bitmap
@@ -954,7 +898,7 @@ impl PreparedReader {
                     Ok(counts) => counts,
                     Err(error) => {
                         if metrics.read_iops() > 0 {
-                            flight_mirror.add_request_counters(
+                            self.mirror.add_request_counters(
                                 roots.mirror.counters().saturating_sub(roots_before),
                             );
                         }
@@ -973,7 +917,7 @@ impl PreparedReader {
             });
         }
         if metrics.read_iops() > 0 {
-            flight_mirror
+            self.mirror
                 .add_request_counters(roots.mirror.counters().saturating_sub(roots_before));
         }
         crate::metrics::observe(
@@ -991,9 +935,27 @@ impl PreparedReader {
             &[],
             i64::try_from(read).unwrap_or(i64::MAX),
         );
-        Ok::<_, ReaderError>(maps)
+        Ok(maps)
     }
+}
 
+fn partition_table_bytes(dataset: &Dataset, indexes: &[lance_table::format::IndexMetadata]) -> u64 {
+    let manifest = dataset.manifest();
+    let segments = indexes
+        .iter()
+        .filter(|i| i.name == Layout::VECTOR_INDEX)
+        .count();
+    // A fragment of unknown rows refuses the table (`partition_table`).
+    PreparationReservation::partition_table_bytes(
+        manifest
+            .fragments
+            .iter()
+            .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64),
+        segments as u64,
+    )
+}
+
+impl PreparedReader {
     /// Resolves `config.identity.stdio_user` against `identity`.
     ///
     /// For rolling-upgrade compatibility, if the raw `stdio_user` differs from
@@ -1698,7 +1660,6 @@ pub(super) enum FlightKind {
 pub(super) struct RouteResult {
     pub(super) outcome: Result<Option<Arc<Admission>>>,
     pub(super) fallback_probes: usize,
-    pub(super) cache_unavailable: bool,
 }
 
 /// Removes an in-flight entry if its shared future finishes with an error or is
