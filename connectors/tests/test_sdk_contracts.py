@@ -152,3 +152,83 @@ def test_testkit_requires_a_minimum_in_the_installed_series(
     else:
         with pytest.raises(AssertionError, match=refusal):
             testkit.check_provider_info(info)
+
+
+def _nullable(schema, null_first=False):
+    null = {"type": "null"}
+    return {"anyOf": [null, schema] if null_first else [schema, null]}
+
+
+@pytest.mark.parametrize("null_first", [False, True])
+def test_secret_checks_unwrap_a_nullable_any_of_as_the_writer_does(null_first):
+    schema = _secret_schema()
+    schema["properties"]["token"] = _nullable({"$ref": "#/$defs/secret~1key~0"}, null_first)
+    assert [path for path, _ in testkit._secret_properties(schema)] == [
+        "accounts[].token",
+        "token",
+    ]
+    info = sample_provider.info()
+    info["config_schema"]["settings"] = schema
+    testkit.check_provider_info(info)
+
+
+def test_secret_checks_walk_a_nested_nullable_any_of_beside_its_properties():
+    schema = {
+        "type": "object",
+        "properties": {
+            "nested": {
+                "anyOf": [{"type": "null"}, _nullable({"type": "string"})],
+                "properties": {"extra": {SECRET_MARK: True}},
+            }
+        },
+    }
+    assert [path for path, _ in testkit._secret_properties(schema)] == ["nested.extra"]
+
+
+@pytest.mark.parametrize(
+    "any_of",
+    [
+        [{"type": "string"}, {"type": "integer"}],
+        [{"type": "null"}, {"type": "null"}],
+        [{"type": "null", "description": "none"}, {"type": "string"}],
+        [{"type": "string"}],
+        [{"type": "string"}, {"type": "null"}, {"type": "integer"}],
+    ],
+)
+def test_secret_checks_refuse_any_other_any_of(any_of):
+    schema = _secret_schema()
+    schema["properties"]["token"] = {"anyOf": any_of}
+    with pytest.raises(AssertionError, match="secret schema traversal does not support anyOf"):
+        testkit._secret_properties(schema)
+
+
+def test_secret_checks_bound_a_deep_nullable_any_of():
+    deep = {SECRET_MARK: True}
+    for _ in range(65):
+        deep = _nullable(deep)
+    with pytest.raises(AssertionError, match="64 levels"):
+        testkit._secret_properties({"type": "object", "properties": {"token": deep}})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"$anchor": "a"},
+        {"$dynamicAnchor": "a"},
+        {"$id": "urn:example:account"},
+    ],
+)
+def test_secret_checks_refuse_what_the_writer_refuses(change):
+    schema = _secret_schema()
+    schema["$defs"]["account"].update(change)
+    with pytest.raises(AssertionError, match="secret schema"):
+        testkit._secret_properties(schema)
+
+
+def test_secret_references_with_percent_escapes_fail_closed():
+    # The writer refuses any `%` in a reference, even one that would resolve.
+    schema = _secret_schema()
+    schema["$defs"]["secret%key"] = schema["$defs"].pop("secret/key~")
+    schema["$defs"]["account"]["properties"]["token"]["$ref"] = "#/$defs/secret%key"
+    with pytest.raises(AssertionError, match="secret schema references"):
+        testkit._secret_properties(schema)

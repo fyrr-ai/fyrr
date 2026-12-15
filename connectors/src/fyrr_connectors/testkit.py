@@ -129,8 +129,17 @@ def _secret_properties(schema, prefix="", *, root=None, depth=0) -> list[tuple[s
                 )
             return isinstance(node, list) and any(contains_secret(v) for v in node)
 
+        def has_nested_id(node, is_root):
+            if isinstance(node, Mapping):
+                return (not is_root and "$id" in node) or any(
+                    has_nested_id(v, False) for v in node.values()
+                )
+            return isinstance(node, list) and any(has_nested_id(v, False) for v in node)
+
         if not contains_secret(schema):
             return []
+        # A nested `$id` changes the base that `$ref` resolves against.
+        _require(not has_nested_id(schema, True), "secret schema traversal does not support $id")
         root = schema
     _require(
         depth <= 64 and isinstance(schema, Mapping | bool),
@@ -144,7 +153,9 @@ def _secret_properties(schema, prefix="", *, root=None, depth=0) -> list[tuple[s
     if "$ref" in schema:
         reference = schema["$ref"]
         _require(
-            isinstance(reference, str) and (reference == "#" or reference.startswith("#/")),
+            isinstance(reference, str)
+            and (reference == "#" or reference.startswith("#/"))
+            and "%" not in reference,
             "secret schema references must be local JSON pointers",
         )
         target = root
@@ -157,7 +168,6 @@ def _secret_properties(schema, prefix="", *, root=None, depth=0) -> list[tuple[s
         found.extend(_secret_properties(target, prefix, root=root, depth=depth + 1))
     for keyword in (
         "allOf",
-        "anyOf",
         "oneOf",
         "not",
         "if",
@@ -168,6 +178,8 @@ def _secret_properties(schema, prefix="", *, root=None, depth=0) -> list[tuple[s
         "prefixItems",
         "contains",
         "$dynamicRef",
+        "$anchor",
+        "$dynamicAnchor",
     ):
         _require(keyword not in schema, f"secret schema traversal does not support {keyword}")
     for keyword in ("additionalProperties", "unevaluatedProperties", "unevaluatedItems"):
@@ -175,12 +187,31 @@ def _secret_properties(schema, prefix="", *, root=None, depth=0) -> list[tuple[s
             not isinstance(schema.get(keyword), Mapping),
             f"secret schema traversal does not support {keyword} schemas",
         )
+    if "anyOf" in schema:
+        branch = _nullable_branch(schema["anyOf"])
+        _require(branch is not None, "secret schema traversal does not support anyOf")
+        found.extend(_secret_properties(branch, prefix, root=root, depth=depth + 1))
     for name, prop in (schema.get("properties") or {}).items():
         path = f"{prefix}.{name}" if prefix else name
         found.extend(_secret_properties(prop, path, root=root, depth=depth + 1))
     if "items" in schema:
         found.extend(_secret_properties(schema["items"], f"{prefix}[]", root=root, depth=depth + 1))
     return found
+
+
+def _nullable_branch(any_of):
+    """The other branch of a nullable `anyOf` (`[T, {"type": "null"}]` in either
+    order), as the writer unwraps it; None for any other `anyOf`."""
+
+    def is_null(node):
+        return isinstance(node, Mapping) and dict(node) == {"type": "null"}
+
+    if not isinstance(any_of, list) or len(any_of) != 2:
+        return None
+    first, second = any_of
+    if is_null(first) != is_null(second):
+        return second if is_null(first) else first
+    return None
 
 
 def check_config(
