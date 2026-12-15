@@ -241,13 +241,17 @@ The writer checks the key of a document write (`POST
 the storage root, with a read that started after the request arrived: a key
 removed from the published set is refused, and a new one admitted, from the
 next request on. A bearer that is not shaped like an API key, or longer than
-the bearer bound, is answered `401` without a read; every other bearer, known
-or not, costs a read of the key set, one `GET`. The reads of a writer process
+the bearer bound, is answered `401` without a read. A check that reaches
+storage, of a known key or an unknown one, uses one `GET` of the key set: its
+own, or one it shares with the requests that arrived with it. The reads of a
+writer process
 run one at a time, and the requests that arrive during one share the next, so
 a caller without a valid key can keep the process reading the key set back to
 back, never more than one `GET` at a time, and a request waits for at most the
 rest of one read and one more. When the key set cannot be read, every such
-request is answered `503`. The writer listener is for callers that hold a key:
+request is answered `503 unavailable`; a key set written under an older
+contract major answers `409 namespace_layout_old`. The writer listener is for
+callers that hold a key:
 a listener that is not on loopback needs TLS termination in front of it
 (`tls_terminated`, [writer settings](reader-writer.md#writermaintenance-writerserve)).
 

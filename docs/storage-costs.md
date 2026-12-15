@@ -169,8 +169,8 @@ namespace, read `api-keys.json` in the storage root, with a published key or
 without, and never without a request; a bearer that is not shaped like an API
 key reads nothing ([API keys](security.md#api-keys)). A process has at most one
 such read in flight and one waiting (CI bound), however many requests it holds:
-those that arrive during a read share the next one. Requests sent one after the
-other cost one `GET` each, $0.0004 per 1,000 requests.
+those that arrive during a read share the next one. Requests that reach that
+read one after the other cost one `GET` each, $0.0004 per 1,000 requests.
 
 ## New versions
 
