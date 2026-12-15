@@ -1,5 +1,7 @@
-# The hundredth successful dense search schedules an exact reference over
-# the same allowed rows. Include its storage reads and outcome in the diff.
+# On main the hundredth successful dense search scheduled a background exact
+# reference over the same allowed rows. The reader no longer samples: the
+# hundredth search reads what the others read, and the explicit recall
+# answers as before.
 [fixture]
 reader_live = false
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
@@ -35,8 +37,8 @@ http = { repeat = 99, method = "POST", path = "/v1/namespaces/diff-fixture/query
 snapshot = false
 
 [[step]]
-name = "sample the hundredth search"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 1 }, limit = 1, output = "metadata" }, settle = 0.5, metrics = { port = 2, prefixes = ["fyrr_reader_recall_samples"] } }
+name = "the hundredth search"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 1 }, limit = 1, output = "metadata" }, settle = 0.5, metrics = { port = 2, prefixes = ["fyrr_reader_object_store", "fyrr_reader_mirror_hits", "fyrr_reader_recall_samples"] } }
 snapshot = false
 
 [[step]]

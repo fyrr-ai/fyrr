@@ -28,10 +28,6 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     sleeps: bool,
     room: Option<Room>,
 ) -> Result<McpService> {
-    #[cfg(test)]
-    let (sample_events, _) = tokio::sync::broadcast::channel(16);
-    #[cfg(test)]
-    let observed_samples = sample_events.clone();
     let http = reader.namespace.config.reader.http.is_some();
     let instructions = reader
         .namespace
@@ -89,16 +85,12 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 served,
                 worker_count,
                 cap,
-                #[cfg(test)]
-                observed_samples,
             )
             .run()
             .await;
         });
     });
     Ok(McpService {
-        #[cfg(test)]
-        sample_events,
         #[cfg(test)]
         native_slots: observed_native_slots,
         http,
@@ -135,11 +127,7 @@ struct Scheduler {
     reported_at: Option<Instant>,
     /// Whether the reservation changed since the last accounting line.
     unreported: bool,
-    running: FuturesUnordered<tokio::task::JoinHandle<ExecutionResult>>,
-    sample_cancel: CancellationToken,
-    successful_dense: u64,
-    selected_samples: u64,
-    completed_samples: u64,
+    running: FuturesUnordered<tokio::task::JoinHandle<PreparedReader>>,
     pending: VecDeque<Job>,
     hup: tokio::signal::unix::Signal,
     tick: tokio::time::Interval,
@@ -152,7 +140,7 @@ struct Scheduler {
     /// The request copies of the template that may be alive at once, the
     /// `worker_count` the generation's memory reservation counts besides the
     /// template. A copy holds its permit until it is dropped, also while its
-    /// finished result waits in `running` and while it serves a recall sample.
+    /// finished result waits in `running`.
     copies: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     copies_total: usize,
@@ -161,8 +149,6 @@ struct Scheduler {
     control: mpsc::Receiver<oneshot::Sender<Result<Value>>>,
     served: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
     cap: usize,
-    #[cfg(test)]
-    sample_events: tokio::sync::broadcast::Sender<Value>,
 }
 
 impl Scheduler {
@@ -179,7 +165,6 @@ impl Scheduler {
         served: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
         worker_count: usize,
         cap: usize,
-        #[cfg(test)] sample_events: tokio::sync::broadcast::Sender<Value>,
     ) -> Self {
         let context = PreparationContext {
             namespace: template.namespace.clone(),
@@ -220,10 +205,6 @@ impl Scheduler {
             reported_at: None,
             unreported: false,
             running: FuturesUnordered::new(),
-            sample_cancel: CancellationToken::new(),
-            successful_dense: 0,
-            selected_samples: 0,
-            completed_samples: 0,
             pending: VecDeque::new(),
             hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                 .unwrap_or_else(|error| panic!("signal: {error:?}")),
@@ -241,26 +222,18 @@ impl Scheduler {
             control,
             served,
             cap,
-            #[cfg(test)]
-            sample_events,
         }
     }
     async fn run(mut self) {
-        // Only one recall can run at a time. Run it on a blocking thread off
-        // this loop so flat-KNN CPU scans cannot stall job intake, dispatch,
-        // cancellation, or stall detection.
-        let mut sampling: Option<tokio::task::JoinHandle<SampleResult>> = None;
         let mut control_closed = false;
         // When the loop waited idle, remember its timer (if any).
         let mut idle_wait = None;
         loop {
             let now = Instant::now();
             self.checks.notice_stall(now, idle_wait);
-            let sampling_idle = sampling.is_none();
             self.end_prewarm(now);
             if !self.foreground_queued()
                 && self.running.is_empty()
-                && sampling_idle
                 && self.preparation.is_none()
                 && self.warm.requested_until.is_none()
                 && !self.handover
@@ -291,11 +264,8 @@ impl Scheduler {
                 self.reported_reserved = Some(reserved);
             }
             self.refresh_template_state().await;
-            self.prepare_if_due(now, sampling_idle);
+            self.prepare_if_due(now);
             self.start_warming(now);
-            if self.eof || control_closed || self.foreground_queued() || self.preparing() {
-                self.sample_cancel.cancel();
-            }
             let mut retained = VecDeque::new();
             while let Some(job) = self.pending.pop_front() {
                 let code = if job.timing.cancelled.is_cancelled() {
@@ -317,10 +287,10 @@ impl Scheduler {
             }
             self.pending = retained;
             self.dispatch(now);
-            if self.eof && self.pending.is_empty() && self.running.is_empty() && sampling_idle {
+            if self.eof && self.pending.is_empty() && self.running.is_empty() {
                 break;
             }
-            let busy = self.busy(now, sampling_idle);
+            let busy = self.busy(now);
             let timer = if busy { None } else { self.timer(now) };
             idle_wait = (!busy).then_some(timer);
             tokio::select! {
@@ -340,7 +310,6 @@ impl Scheduler {
                         self.request_reload();
                     } else {
                         control_closed = true;
-                        self.sample_cancel.cancel();
                     }
                 },
                 Some(prepared) = futures::future::OptionFuture::from(self.preparation.as_mut()),
@@ -353,18 +322,7 @@ impl Scheduler {
                         self.fail("request_task_failed").await;
                         break;
                     };
-                    if let Some(work) = self.on_finished(result, sampling_idle) {
-                        sampling = Some(work.spawn());
-                    }
-                },
-                Some(result) = futures::future::OptionFuture::from(sampling.as_mut()),
-                    if !sampling_idle => {
-                    sampling = None;
-                    let Ok(result) = result else {
-                        self.fail("recall_task_failed").await;
-                        break;
-                    };
-                    self.on_sample(result);
+                    self.on_finished(result);
                 },
                 job = self.input.recv(), if !self.eof && self.pending.len() < self.cap => {
                     self.on_job(job);
@@ -376,7 +334,6 @@ impl Scheduler {
         // Publish failure before dropping readers and native sessions:
         // their cleanup can delay destruction of the input receiver.
         self.input.close();
-        self.sample_cancel.cancel();
         self.warm.cancel();
         self.served.write().await.ready = false;
         #[cfg(test)]
@@ -386,12 +343,11 @@ impl Scheduler {
         ));
     }
     /// Whether the loop has work that needs it to pass every tick: a request
-    /// pending or running, a recall sample, a check, a warming, a prewarm, a
-    /// handover, or a warming that is due but waits for the requests' pins.
-    fn busy(&self, now: Instant, sampling_idle: bool) -> bool {
+    /// pending or running, a check, a warming, a prewarm, a handover, or a
+    /// warming that is due but waits for the requests' pins.
+    fn busy(&self, now: Instant) -> bool {
         !self.pending.is_empty()
             || !self.running.is_empty()
-            || !sampling_idle
             || self.preparation.is_some()
             || self.warm.active.is_some()
             || self.warm.requested_until.is_some()
@@ -417,13 +373,13 @@ impl Scheduler {
         ];
         due.into_iter().flatten().min()
     }
-    fn prepare_if_due(&mut self, now: Instant, sampling_idle: bool) {
+    fn prepare_if_due(&mut self, now: Instant) {
         if self.preparation.is_some() {
             return;
         }
         let trigger = if self.handover {
             // Release the old generation only after its users have drained.
-            if !self.running.is_empty() || !sampling_idle || self.warm.active.is_some() {
+            if !self.running.is_empty() || self.warm.active.is_some() {
                 return;
             }
             if self.template.take().is_some() {
@@ -483,7 +439,6 @@ impl Scheduler {
             let Some(job) = self.pending.remove(next) else {
                 unreachable!("dispatch requires a pending job");
             };
-            let selected_samples = self.selected_samples;
             let mut reader = template.request();
             reader.current.copy_claim = Some(Arc::new(copy));
             #[cfg(test)]
@@ -519,9 +474,9 @@ impl Scheduler {
                             clean_up(&mut reader).await;
                         }
                         reader.current.execution_slot.take();
-                        return (reader, None);
+                        return reader;
                     }
-                    let finished = execute(reader, job, selected_samples).await;
+                    let finished = execute(reader, job).await;
                     #[cfg(test)]
                     hooks.request_return.wait_once().await;
                     finished
@@ -530,7 +485,6 @@ impl Scheduler {
         }
     }
     fn request_reload(&mut self) {
-        self.sample_cancel.cancel();
         self.reload_force = true;
         if self.preparation.is_none() && !self.handover {
             self.prepare(Trigger::Reload);
@@ -623,119 +577,26 @@ impl Scheduler {
     fn foreground_queued(&self) -> bool {
         !self.pending.is_empty() || !self.input.is_empty()
     }
-    fn preparing(&self) -> bool {
-        self.handover || self.preparation.is_some() || self.warm.active.is_some()
-    }
-    /// Whether the generation that `reader` used is changing or was replaced.
-    fn generation_changing(&self, reader: &PreparedReader) -> bool {
-        self.preparing()
-            || self
-                .template
-                .as_ref()
-                .is_none_or(|current| !Arc::ptr_eq(&current.generation, &reader.generation))
-    }
-    fn on_finished(&mut self, result: ExecutionResult, sampling_idle: bool) -> Option<SampleWork> {
-        let (reader, dense) = result;
+    fn on_finished(&mut self, reader: PreparedReader) {
         self.checks.touch();
-        self.successful_dense += u64::from(dense.is_some());
-        if let Some((completion, expires)) = dense
-            && self.successful_dense.is_multiple_of(100)
-        {
-            self.selected_samples += 1;
-            let skip = if !sampling_idle {
-                Some(SampleSkip::InFlight)
-            } else if self.foreground_queued()
-                || (self.context.namespace.config.embedding.reader_live && !self.running.is_empty())
-            {
-                Some(SampleSkip::ForegroundQueued)
-            } else if self.generation_changing(&reader) {
-                Some(SampleSkip::Preparation)
-            } else {
-                None
-            };
-            // Acquired also for a skipped start, and held until it is reported.
-            match (skip, self.native_slots.clone().try_acquire_owned()) {
-                (None, Ok(native)) => {
-                    let sample = reader.recall_sample(completion, expires);
-                    let pin = reader.generation.publication.mirror_pin.request();
-                    self.sample_cancel = CancellationToken::new();
-                    let cancelled = self.sample_cancel.clone();
-                    self.report_sample(Ok(json!({"recall_started":1,"recall_in_flight":1})));
-                    return Some(SampleWork {
-                        reader,
-                        sample,
-                        pin,
-                        native,
-                        cancelled,
-                        expires,
-                    });
-                }
-                (skip, _native) => {
-                    self.report_sample(Err(skip.unwrap_or(SampleSkip::ForegroundQueued)));
-                }
-            }
-        }
         if let Some(template) = &mut self.template {
             template.learn(reader);
         }
         #[cfg(test)]
         self.context.test_hooks.request_finished.notify_one();
-
-        None
-    }
-    fn on_sample(&mut self, sample: SampleResult) {
-        let (reader, result, expires) = sample;
-
-        // Foreground arrival or activation may race a ready reference.
-        // Only the scheduler records measurements, after these checks.
-        let result = if self.sample_cancel.is_cancelled()
-            || self.eof
-            || self.foreground_queued()
-            || self.generation_changing(&reader)
-        {
-            Err(SampleSkip::Cancelled)
-        } else if expires.is_some_and(|expiry| {
-            !crate::auth::unexpired(expiry, fyrr_core::clock::now().timestamp())
-        }) {
-            Err(SampleSkip::AuthorizationChanged)
-        } else {
-            result
-        };
-        if result.is_ok() {
-            self.completed_samples += 1;
-        }
-        self.report_sample(result);
-        if let Some(template) = &mut self.template {
-            template.learn(reader);
-        }
     }
     fn on_job(&mut self, job: Option<Job>) {
         let Some(job) = job else {
-            self.sample_cancel.cancel();
             self.eof = true;
             return;
         };
         // Ignore a job whose caller already answered it in the channel before
-        // cancelling recall, waking a dormant namespace, or scheduling a check.
+        // waking a dormant namespace or scheduling a check.
         if !job.queued.swap(false, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
-        self.sample_cancel.cancel();
         self.checks.on_job(&job, self.preparation.is_some());
         self.pending.push_back(job);
-    }
-
-    fn report_sample(&self, result: Result<Value, SampleSkip>) {
-        let event = recall_telemetry(
-            self.successful_dense,
-            self.selected_samples,
-            self.completed_samples,
-            result,
-        );
-        #[cfg(test)]
-        let _ = self.sample_events.send(event);
-        #[cfg(not(test))]
-        drop(event);
     }
 }
 
@@ -942,7 +803,6 @@ mod accounting_tests {
             served,
             worker_count,
             cap,
-            tokio::sync::broadcast::channel(16).0,
         );
         (scheduler, sender)
     }
@@ -1055,7 +915,6 @@ mod accounting_tests {
         // No timer may fall due between the poll and the count.
         tokio::time::pause();
         scheduler.warm.next = Instant::now() + Duration::from_secs(3600);
-        let sample = scheduler.sample_cancel.clone();
 
         let wakes = Arc::new(Wakes::default());
         let waker = std::task::Waker::from(wakes.clone());
@@ -1066,7 +925,6 @@ mod accounting_tests {
         assert!(polled.is_pending());
         // Delivers the wake a loop that spent its task budget defers.
         tokio::task::yield_now().await;
-        assert!(sample.is_cancelled());
         assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -1099,13 +957,11 @@ mod accounting_tests {
         };
 
         scheduler.on_job(Some(make_job(false)));
-        assert!(!scheduler.sample_cancel.is_cancelled());
         assert!(scheduler.checks.dormant());
         assert!(!scheduler.checks.advance_if_due(now));
         assert!(scheduler.pending.is_empty());
 
         scheduler.on_job(Some(make_job(true)));
-        assert!(scheduler.sample_cancel.is_cancelled());
         assert_eq!(scheduler.pending.len(), 1);
         assert!(scheduler.checks.advance_if_due(now));
 
@@ -1119,9 +975,8 @@ mod accounting_tests {
         assert!(!scheduler.checks.dormant());
         assert!(!scheduler.checks.awaits_check(&scheduler.pending[0], now));
 
-        scheduler.sample_cancel = CancellationToken::new();
         scheduler.on_job(None);
-        assert!(scheduler.sample_cancel.is_cancelled() && scheduler.eof);
+        assert!(scheduler.eof);
     }
 
     #[tokio::test]

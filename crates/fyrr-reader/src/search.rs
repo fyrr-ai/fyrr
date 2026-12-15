@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub(crate) struct DenseCompletion {
+struct DenseCompletion {
     vector: Vec<f32>,
     rows: Vec<u64>,
     // Exact, pre-fusion dense distances for ties outside the flat reference.
@@ -234,10 +234,6 @@ impl PublicationResources {
 /// a filter or permits for an in-flight request.
 #[derive(Debug, Default)]
 pub(crate) struct RequestState {
-    /// Per-lane stage keys of the current search while recording
-    /// (`record_stages`); `None` otherwise.
-    #[cfg(test)]
-    stage_trace: Option<serde_json::Value>,
     pub(crate) admission_build_us: u64,
     pub(crate) filter: Option<FilterSelection>,
     pub(crate) response_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
@@ -353,7 +349,6 @@ pub(crate) use crate::retrieval::{SelectedHit, select_hits};
 #[cfg(test)]
 use authorization::{Admission, AuthorizationCacheKey, CachedAdmission};
 use authorization::{AuthorizationCache, ContentRows, PartitionMap, RowSelection};
-pub(crate) use recall::RecallSample;
 #[cfg(test)]
 use recall::recall_at_k;
 use verification::INDEX_OPEN_CONCURRENCY;

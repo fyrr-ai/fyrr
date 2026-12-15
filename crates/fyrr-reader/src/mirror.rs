@@ -70,7 +70,6 @@ static PIN_CONFLICTS_LOGGED: std::sync::Mutex<std::collections::BTreeSet<String>
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct MirrorTestHooks {
-    sample_read: Arc<crate::serve::TestGate>,
     verified_read: Arc<crate::serve::TestGate>,
     sweep_runs: Arc<AtomicU64>,
     room_probes: Arc<RoomProbes>,
@@ -1205,11 +1204,6 @@ impl MirrorStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
-    }
-    /// The gate a test holds a sampled read at.
-    #[cfg(test)]
-    pub(crate) fn sample_read(&self) -> Arc<crate::serve::TestGate> {
-        self.shared.test.sample_read.clone()
     }
     /// Separate a worker's counters while sharing the immutable-file miss lock.
     pub(crate) fn worker(&self) -> Self {

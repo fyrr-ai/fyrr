@@ -317,10 +317,6 @@ impl MirrorStore {
             return Ok(bytes);
         }
         if let Some((opened, metadata)) = self.current_blob(&file, None).await? {
-            #[cfg(test)]
-            if location.as_ref().contains("/data/") {
-                self.shared.test.sample_read.wait_once().await;
-            }
             let resolved: Vec<std::ops::Range<u64>> = ranges
                 .iter()
                 .map(|r| {
@@ -345,10 +341,6 @@ impl MirrorStore {
             ColdRead::Direct => coalesce(object_store::OBJECT_STORE_COALESCE_DEFAULT).await,
             ColdRead::Whole => coalesce(range::COALESCE_GAP).await,
             ColdRead::Pages(size) => {
-                #[cfg(test)]
-                if location.as_ref().contains("/data/") {
-                    self.shared.test.sample_read.wait_once().await;
-                }
                 self.read_pages_ranges(location, ranges, size, &file, &counters)
                     .await
             }
@@ -634,11 +626,6 @@ impl MirrorStore {
         options: GetOptions,
         fill: Option<Fill>,
     ) -> Result<(GetResult, bool)> {
-        // Test-only gate on a real native data-file read, including mirror hits.
-        #[cfg(test)]
-        if !options.head && location.as_ref().contains("/data/") {
-            self.shared.test.sample_read.wait_once().await;
-        }
         let counters = self.counters.read().expect("counter scope lock").clone();
         if !self.immutable(location)
             || options.if_match.is_some()

@@ -88,11 +88,11 @@ async fn filtered_ann_on_storage() {
                 serde_json::from_value(input).unwrap()
             };
             let unfiltered = reader
-                .search_input(&query(serde_json::Value::Null), None, None)
+                .search_input(&query(serde_json::Value::Null), None)
                 .await
                 .unwrap();
             let selected = reader
-                .search_input(&query(serde_json::json!(all_sources)), None, None)
+                .search_input(&query(serde_json::json!(all_sources)), None)
                 .await
                 .unwrap();
             assert_eq!(selected.hits, unfiltered.hits);

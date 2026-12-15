@@ -5,7 +5,7 @@ use lance::cache::DeepSizeOf;
 pub(super) const BATCH_HIT_BYTES: u64 = 1 << 20;
 
 type LexicalRows = (Vec<Candidate>, u64, u64);
-type DenseQuery = Result<(Vec<Candidate>, Option<Arc<[f32]>>)>;
+type DenseQuery = Result<Vec<Candidate>>;
 
 fn record_lexical(
     telemetry: &mut Telemetry,
@@ -19,25 +19,7 @@ fn record_lexical(
 impl PreparedReader {
     /// Runs one search, as `fyrr reader search` and the MCP `search` tool do.
     pub async fn search(&mut self, args: &QueryRequest) -> Result<SearchOutput> {
-        self.search_input(args, None, None).await
-    }
-    /// Records the stage keys of the next search for `take_stages`: the
-    /// dense and lexical candidates (`[source, root, record, score]`) and
-    /// the composed order (`[source, root, record]`) for tests.
-    #[cfg(test)]
-    pub(crate) fn record_stages(&mut self) {
-        self.current.stage_trace = Some(serde_json::Value::Null);
-    }
-    /// The stage keys recorded since `record_stages`; stops recording.
-    #[cfg(test)]
-    pub(crate) fn take_stages(&mut self) -> Option<serde_json::Value> {
-        self.current.stage_trace.take()
-    }
-    #[cfg(test)]
-    fn trace_stages(&mut self, trace: impl FnOnce(&mut serde_json::Value)) {
-        if let Some(stages) = &mut self.current.stage_trace {
-            trace(stages);
-        }
+        self.search_input(args, None).await
     }
     pub(crate) fn selected_rows(&self) -> &Arc<RowAddrMask> {
         match &self.current.filter {
@@ -86,7 +68,6 @@ impl PreparedReader {
     pub(crate) async fn search_input(
         &mut self,
         args: &QueryRequest,
-        completion: Option<(&mut Option<DenseCompletion>, usize)>,
         deadline: Option<Instant>,
     ) -> Result<SearchOutput> {
         args.validate().map_err(|_| InvalidArgument)?;
@@ -111,7 +92,7 @@ impl PreparedReader {
                 .min(deadline.saturating_duration_since(Instant::now()) / 10);
         self.current.response_claim = None;
         let outcome = self
-            .search_admitted(args, embedding_deadline, telemetry, completion)
+            .search_admitted(args, embedding_deadline, telemetry)
             .await;
         let stage = Instant::now();
         let counters = self.mirror.counters();
@@ -168,7 +149,6 @@ impl PreparedReader {
         args: &QueryRequest,
         embedding_deadline: Instant,
         mut telemetry: Telemetry,
-        mut completion: Option<(&mut Option<DenseCompletion>, usize)>,
     ) -> Result<SearchOutput> {
         if let Some(subs) = &args.members.sub_queries {
             return self
@@ -339,15 +319,8 @@ impl PreparedReader {
             self.stage(&mut telemetry, "fusion", start, counters);
             ranked
         } else {
-            self.compose_queries(
-                args,
-                predicate,
-                lexical,
-                dense,
-                &mut completion,
-                &mut telemetry,
-            )
-            .await?
+            self.compose_queries(args, lexical, dense, &mut telemetry)
+                .await?
         };
         self.finish_search_batch(args, queries, ranked_queries, embedding_failed, telemetry)
             .await
@@ -826,9 +799,9 @@ impl PreparedReader {
                                 row.record = None;
                             }
                         }
-                        (rows, Some(vector))
+                        rows
                     }),
-                Err(_) => Ok((Vec::new(), None)),
+                Err(_) => Ok(Vec::new()),
             };
             results.push(result);
         }
@@ -863,54 +836,19 @@ impl PreparedReader {
     async fn compose_queries(
         &mut self,
         args: &QueryRequest,
-        predicate: &str,
         lexical: Vec<Result<LexicalRows>>,
         dense: Vec<DenseQuery>,
-        completion: &mut Option<(&mut Option<DenseCompletion>, usize)>,
         telemetry: &mut Telemetry,
     ) -> Result<Vec<Vec<Candidate>>> {
         let k = args.effective_limit() as usize;
         let mut ranked_queries = Vec::new();
-        for (query_index, (lexical, dense)) in lexical.into_iter().zip(dense).enumerate() {
-            let (dense, vector) = dense?;
+        for (lexical, dense) in lexical.into_iter().zip(dense) {
+            let dense = dense?;
             let (stage, counters) = (Instant::now(), self.mirror.counters());
             let lexical = record_lexical(telemetry, lexical?);
-            #[cfg(test)]
-            self.trace_stages(|stages| {
-                let keys = |rows: &[Candidate]| {
-                    rows.iter()
-                        .map(|row| serde_json::json!([row.source, row.root, row.record, row.score]))
-                        .collect::<Vec<_>>()
-                };
-                *stages = serde_json::json!({"dense":keys(&dense),"lexical":keys(&lexical)});
-            });
-            if let (Some((completion, completion_query)), Some(vector)) =
-                (completion.as_mut(), vector)
-                && query_index == *completion_query
-                && completion.is_none()
-                // The recall reference scans by SQL, which `contains` is not.
-                && self.required_mask().is_none()
-                // The recall reference searches the built-in vector.
-                && args.search.vector_attribute.is_none()
-            {
-                **completion = Some(DenseCompletion::new(
-                    vector.to_vec(),
-                    &dense,
-                    predicate.to_owned(),
-                ));
-            }
             let inputs = ranking::inputs(self, args, [&dense, &lexical]).await?;
             let selected =
                 self.rank_candidates(args, k, dense, args.has_text().then_some(lexical), inputs)?;
-            #[cfg(test)]
-            self.trace_stages(|stages| {
-                stages["composition"] = serde_json::json!(
-                    selected
-                        .iter()
-                        .map(|row| serde_json::json!([row.source, row.root, row.record]))
-                        .collect::<Vec<_>>()
-                );
-            });
             self.stage(telemetry, "fusion", stage, counters);
             ranked_queries.push(selected);
         }

@@ -185,7 +185,7 @@ fn writer_sync(config: &Path, args: &[&str]) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "real CLI worker, fake HTTP provider, local storage and native reader sampler; scripts/ci"]
+#[ignore = "real CLI worker, fake HTTP provider, local storage and native reader warming; scripts/ci"]
 async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_storage() {
     let provider = Provider::open().await;
     let (config, root) = setup();
@@ -267,8 +267,6 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
     assert_eq!(result["metadata"]["degraded"], json!([]));
     assert!(!result["hits"].as_array().unwrap().is_empty());
     drop(client);
-    let query = "routing-only query";
-    provider.reject("uncached-lexical-only");
     let text = std::fs::read_to_string(&config)
         .unwrap()
         .replace_exactly(
@@ -286,14 +284,6 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
         std::env::var_os("FYRR_ROUTING_TEST_BINARY").expect("reader libtest built by scripts/ci");
     for (selection, count) in [
         (
-            "serve::tests::recall_sampler_cadence_poor_ann_and_same_filtered_reference",
-            1,
-        ),
-        (
-            "serve::tests::recall_sampler_cancellation_during_native_scan_leaves_foreground_work",
-            1,
-        ),
-        (
             "serve::tests::warming_waits_for_a_pin_that_outlives_its_request",
             1,
         ),
@@ -302,7 +292,6 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
         let output = Command::new(&binary)
             .args([selection, "--ignored", "--nocapture"])
             .env("FYRR_TEST_RECALL_CONFIG", &config)
-            .env("FYRR_TEST_RECALL_QUERY", query)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);

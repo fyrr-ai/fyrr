@@ -135,8 +135,6 @@ struct Job {
 #[derive(Clone)]
 pub(crate) struct McpService {
     #[cfg(test)]
-    sample_events: tokio::sync::broadcast::Sender<Value>,
-    #[cfg(test)]
     native_slots: Arc<tokio::sync::Semaphore>,
     http: bool,
     instructions: Option<String>,
@@ -218,7 +216,6 @@ pub(crate) struct TestHooks {
     /// A dispatch found a request pending and no copy of the template free.
     pub(crate) copy_waited: tokio::sync::Notify,
     pub(crate) native_work: TestGate,
-    pub(crate) sample_plan: std::sync::atomic::AtomicBool,
     pub(crate) building_answer: TestGate,
     pub(crate) completion: TestGate,
     pub(crate) authorization_output: TestGate,
@@ -368,14 +365,12 @@ mod tests;
 
 pub(crate) mod mcp;
 mod preparation;
-mod recall;
 mod request;
 mod scheduler;
 mod stdio;
 use mcp::tool_error;
 use preparation::*;
-use recall::{SampleResult, SampleSkip, SampleWork, recall_telemetry};
-use request::{ExecutionResult, execute};
+use request::execute;
 pub(crate) use request::{ToolCall, fit_search};
 pub(crate) use scheduler::{start, start_guarded};
 

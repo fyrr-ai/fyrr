@@ -33,7 +33,7 @@ Setting a deployment up (topology, images, scheduling) is in
 - [Metrics](#metrics) are served in the Prometheus text format when a
   `metrics_listen` address is configured.
 - [Vector recall](#vector-recall) says how closely the vector index agrees with
-  an exact search: measured by the reader in the background, and on request.
+  an exact search, measured on request.
 - Every successful MCP tool response carries stage timings and S3 request counts in
   `metadata.telemetry`.
 - A tool call or JSON route answered under a code other than its internal one
@@ -86,7 +86,6 @@ every label has a few fixed values.
 | reader | `fyrr_reader_mirror_bytes` | Bytes of the local mirrors, as last measured. |
 | reader | `fyrr_reader_mirror_evictions_total` | Mirror files removed to make room. |
 | reader | `fyrr_reader_open_namespaces` | Namespaces held open: the configured one and those opened by request path. |
-| reader | `fyrr_reader_recall_samples_total{outcome}` | Background recall samples: `completed`, or the reason one was skipped. |
 | reader | `fyrr_reader_query_embedding_cache_total{outcome}` | Query embedding cache lookups per query position in `prepare()` (`hit` or `miss`; duplicate queries in a batch count per position, and late hits resolved in `schedule()` remain counted as misses). |
 | reader | `fyrr_reader_query_embedding_calls_total`, `fyrr_reader_query_embedding_retries_total` | Live query embedding HTTP request attempts made by the reader (including retries and attempts that fail during connect), and the retries among them. |
 | reader | `fyrr_reader_admission_build_seconds{retired}`, `fyrr_reader_admission_rows_total{retired}` | Histogram of the row mask builds of a grant (once per subject and version), and the rows they admitted; `retired` is `1` when a source is retired. |
@@ -104,36 +103,23 @@ every label has a few fixed values.
 
 Histogram buckets are 5 ms to 120 s. The metrics count since the process
 started. One that has not counted yet is absent, not `0`: a fresh process does not
-serve, for example, `fyrr_reader_mirror_evictions_total`,
-`fyrr_reader_recall_samples_total` or `fyrr_writer_rejected_envelopes_total`.
+serve, for example, `fyrr_reader_mirror_evictions_total` or
+`fyrr_writer_rejected_envelopes_total`.
 
 ## Vector recall
 
 The vector index finds the nearest rows approximately. Its recall is the share
 of the rows an exact search over the same rows would return that the index
 returned too, at the 10 and at the 75 nearest (`recall_at_10`, `recall_at_75`).
-The reader measures it two ways, both over the rows the caller may read, under
+The reader measures it on request, over the rows the caller may read, under
 the same filter and with the namespace's distance.
 
 At rank 10, equally distant rows can fill the places tied at the cutoff,
 including rows outside the exact reference's 75 IDs. At rank 75 the metric
 compares IDs, so ties at that cutoff can lower it even for exact searches.
 
-**In the background.** The reader picks every 100th successful dense search
-and, when it has no other work, replays that query as an exact search, one at a time, within
-2 seconds. A foreground request cancels it. Each pick prints one `telemetry`
-event to stderr with `recall_successful`, `recall_selected`, `recall_completed`,
-`recall_coverage` (completed over successful searches) and, for a completed
-sample, `recall_at_10`, `recall_at_75` and `recall_admitted_rows` (the rows the
-exact search scanned); a skipped one has `recall_skip_<reason>` instead.
-`fyrr_reader_recall_samples_total{outcome}` counts them by `completed` or the
-reason. The sampler needs dense searches: with the default
-`embedding.reader_live = false` the reader embeds no query text, so only
-searches by a supplied `vector` or by a cached embedding are counted, and a
-reader without them takes no sample. The request below does not wait for them.
-
-**On request.** `POST /v1/namespaces/{namespace}/recall` measures a number of
-stored vectors at once, whatever the traffic. It needs the `admin` and the `read` role of an
+`POST /v1/namespaces/{namespace}/recall` measures a number of stored vectors
+at once, whatever the traffic. It needs the `admin` and the `read` role of an
 [API key](identity.md#identityapi_keys), and the key reads only the rows its
 `readers` bind it to: they are the rows it samples and searches. See
 [Recall](http-api.md#recall) for the body and the answer. The request holds one
