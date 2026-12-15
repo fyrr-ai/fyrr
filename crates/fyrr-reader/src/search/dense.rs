@@ -1345,6 +1345,11 @@ impl PreparedReader {
                 .flatten()
                 .map(u64::from),
         );
-        Ok((result, pool, found, cut.into_inner()))
+        Ok((
+            result,
+            pool,
+            found,
+            cut.load(std::sync::atomic::Ordering::Relaxed),
+        ))
     }
 }
