@@ -159,15 +159,18 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
         answer.1["metadata"]["telemetry"]["dense_candidates_fetched"],
         76 + 304
     );
-    // A fused answer holds as many hits as the limit asks for, too.
-    let fused = async |limit: usize| {
-        let body =
-            json!({"query": "row", "vector": vec![0.5; 16], "limit": limit, "output": "metadata"});
-        roots(&ask(&reader, body).await)
+    // A small page can defer record IDs. It must still match the full
+    // ranking, including both scores when a scan returns complete keys.
+    let fused = async |limit: usize, exact: bool| {
+        let body = json!({"query": "row", "vector": vec![0.5; 16], "limit": limit,
+            "exact": exact, "group_documents": false, "fields": {"scores": true}, "output": "metadata"});
+        let answer = ask(&reader, body).await;
+        assert_eq!(roots(&answer).len(), limit);
+        answer.1["hits"].as_array().unwrap().clone()
     };
-    let deepest = fused(75).await;
-    assert_eq!(deepest.len(), 75);
-    assert_eq!(fused(50).await, deepest[..50]);
+    for exact in [false, true] {
+        assert_eq!(fused(50, exact).await, fused(75, exact).await[..50]);
+    }
 
     // A single matching identifier beats a full page of equally close vectors.
     // The match is outside the dense shortlist, even at its maximum depth.

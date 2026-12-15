@@ -130,5 +130,17 @@ requests = "local"
 snapshot = false
 
 [[step]]
+name = "hybrid page across five segments"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_ALL" }, body = { query = "row 10", vector = { "$vector" = 10 }, limit = 2, fields = { scores = true }, output = "metadata" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "hybrid page with an exact scan and the closest row denied"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "row 10", vector = { "$vector" = 10 }, exact = true, limit = 2, fields = { scores = true }, output = "metadata" } }
+requests = "local"
+snapshot = false
+
+[[step]]
 name = "stop the reader"
 stop = "reader"

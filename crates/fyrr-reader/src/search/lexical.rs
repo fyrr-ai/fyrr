@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Copy)]
 pub(super) enum LexicalTarget<'a> {
     Candidates(usize),
+    /// Match by root, keeping the complete lane for hybrid normalization.
+    Hybrid(&'a str),
     /// A single-source, one-row-per-document lane with no other ranking inputs.
     Page {
         source: &'a str,
@@ -743,7 +745,7 @@ impl PreparedReader {
         let text_query = text.query(dataset, rights, query).await?;
         let limit = match target {
             LexicalTarget::Candidates(count) => count,
-            LexicalTarget::Page { .. } => LEXICAL_CANDIDATES,
+            LexicalTarget::Page { .. } | LexicalTarget::Hybrid(_) => LEXICAL_CANDIDATES,
         };
         let fetch_bound = lexical_fetch_bound(limit);
         // One lookahead is sufficient when the cutoff is strictly above its lookahead.
@@ -823,7 +825,7 @@ impl PreparedReader {
                     }
                     Some((k, score))
                 }
-                LexicalTarget::Candidates(_) => None,
+                LexicalTarget::Candidates(_) | LexicalTarget::Hybrid(_) => None,
             };
             if unresolved && window != fetch_bound {
                 // A plain tie without repeated rows needs no exclusion mask.
@@ -845,7 +847,9 @@ impl PreparedReader {
             // for every query in a batch so shared hydration reads each
             // winner's source and record just once, even with mixed ties.
             let (columns, source): (&[&str], _) = match target {
-                LexicalTarget::Page { source, .. } => (&["root_id", "_rowid"], Some(source)),
+                LexicalTarget::Page { source, .. } | LexicalTarget::Hybrid(source) => {
+                    (&["root_id", "_rowid"], Some(source))
+                }
                 LexicalTarget::Candidates(_) => {
                     (&["source_id", "root_id", "record_id", "_rowid"], None)
                 }
