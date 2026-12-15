@@ -68,10 +68,14 @@ What a key may read still comes from `readers` in each namespace's identity,
 published by `writer commit` (a key is bound only where it holds `read` and
 its prefix matches the namespace name), so declare the key in the
 configuration of every namespace where it reads. A reader reads the object
-when it starts and at every version check interval (`POST /admin/refresh`
-too), one more `GET` each, and only then: a request never reads it. It
-refuses every key (`503`) while its copy is older than two intervals or
-missing. The [write API](http-api.md#write-documents) and the namespace routes
+at startup, on each version check, on `SIGHUP`, on `POST /admin/refresh`
+and when a stale copy wakes the refresh loop. An admitted key making a
+[strong read](http-api.md#consistency) also checks the object. If overlapping
+reads return different keys or grants, the reader drops its copy and tries
+one fresh `GET` to resolve the conflict. It refuses every key (`503`) while
+the copy is missing or older than two intervals.
+
+The [write API](http-api.md#write-documents) and the namespace routes
 of the writer's administration listener answer a request from a read of the
 object that started after the request arrived: they refuse a removed key and
 take a new one at the next request. One read runs at a time, and the requests

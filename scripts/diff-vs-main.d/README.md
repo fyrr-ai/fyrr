@@ -72,6 +72,12 @@ working tree is never cached; it is built in its own `target/` as before.
   `not_found`, `not_modified`, …) and object, and their sum by kind
   (`requests by kind GET envelopes`).
 
+By default each authorization check reads the head and API keys from storage
+(`# fyrr-test-head-check = every`). To exercise the caches as shipped, use
+`config = { worker = "# fyrr-test-head-check = held\n" }` as in
+`reader-only-http`. The first setting in the file wins. After a publication,
+use a strong request before testing what a cached request should see.
+
 `state.*` is read with main's binary on both sides, so one reader judges both.
 Run identifiers (UUIDs, publication and holder IDs, random hex such as data file
 names and digests in object names, times, Lance's full-text part numbers) are

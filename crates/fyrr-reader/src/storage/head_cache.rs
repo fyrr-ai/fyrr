@@ -8,6 +8,7 @@ use super::stores::{namespace_location, namespace_location_arc};
 use super::test_store;
 use fyrr_core::Contract;
 use fyrr_core::config::Config;
+use fyrr_core::identity::ApiKeysArtifact;
 use fyrr_core::limits::digest;
 use fyrr_core::publication::{GenerationPointer, ServingHead};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
@@ -233,9 +234,9 @@ impl<T> ArtifactCache<T> {
 /// start time, but a later start can still see an earlier snapshot. Within
 /// one incarnation the held content, identity and policy never move back.
 ///
-/// The deployment's published API keys are held the same way, with the same
-/// ages and reads: a removed key is refused within two intervals, a held copy
-/// older than that is read again, and only a failed read refuses callers.
+/// Deployment keys have the same age limit but no publication sequence.
+/// Conflicting concurrent reads invalidate the held grants until a fresh
+/// read can establish which key set is current.
 #[derive(Debug, Clone)]
 pub(crate) struct HeadCache<T = ServingHead> {
     pub(super) max_age: std::time::Duration,
@@ -260,6 +261,9 @@ struct HeadState<T> {
     /// Latest start time of a completed read that orders cache updates.
     /// A regressing snapshot advances this without refreshing `held`.
     latest: Option<tokio::time::Instant>,
+    /// Counts successful key reads, including those overtaken by a later
+    /// start. A failed GET observes no snapshot to compare.
+    key_reads: u64,
     /// The shared read in flight and when it was started. Its task removes
     /// it when it ends, so a finished read is never handed to a later check.
     reading: Option<(tokio::time::Instant, SharedHeadRead<T>)>,
@@ -273,6 +277,7 @@ impl<T> Default for HeadState<T> {
             held: None,
             latest_incarnation: None,
             latest: None,
+            key_reads: 0,
             reading: None,
             strong_reading: None,
         }
@@ -337,7 +342,7 @@ impl HeadCache {
         Self::with_file(max_age, "head.json")
     }
 }
-impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
+impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     /// The scheduler checks for a new version at least every 30 s.
     const CHECK_INTERVAL_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -519,8 +524,8 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
     /// returns the held copy if a read that started at or after `arrived`
     /// already succeeded and is still young; otherwise shares an in-flight
     /// strong read or starts one on its own task. Updates `held` on success,
-    /// and on error returns `Err` to the callers of this read without clearing
-    /// an otherwise-young `held` copy.
+    /// and on storage error preserves a young copy unless concurrent key
+    /// reads have already invalidated it.
     pub(crate) async fn read_strong(
         &self,
         store: &Arc<dyn ObjectStore>,
@@ -577,19 +582,15 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
             if wait_only {
                 continue;
             }
-            return match (&outcome, state.held.as_ref()) {
-                (Err(err), _) => Err(*err),
-                (Ok(_), Some(held)) if held.started >= read_started && self.young(held) => {
-                    Ok(held.head.clone())
-                }
-                (Ok(_), _) if state.latest.is_some_and(|latest| latest > read_started) => {
-                    Err(StorageError::StorageUnavailable)
-                }
-                (Ok(_), Some(held)) if held.started == read_started => {
-                    Err(StorageError::StorageUnavailable)
-                }
-                (Ok(head), _) => Ok(head.clone()),
-            };
+            // A concurrent refresh may have invalidated this result while
+            // the caller was waiting for the shared task to hand it back.
+            outcome?;
+            return state
+                .held
+                .as_ref()
+                .filter(|held| held.started >= read_started && self.young(held))
+                .map(|held| held.head.clone())
+                .ok_or(StorageError::StorageUnavailable);
         }
     }
     /// Reads the head from storage and holds it for the checks of requests.
@@ -614,52 +615,72 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         root: &Path,
         clear_on_err: bool,
     ) -> HeadRead<T> {
-        let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
-        let outcome = read_contract::<T>(store, &root.clone().join(self.file))
-            .await
-            .map(Arc::new);
-        let serving = outcome.as_deref().ok().and_then(as_serving_head);
-        let mut state = crate::sync::lock(&self.state);
-        let latest = state.latest.is_none_or(|latest| latest <= started);
-        if let Some(incoming) = serving
-            && let Some(held) = &state.held
-            && let Some(current) = as_serving_head(held.head.as_ref())
-            && incoming.incarnation == current.incarnation
-        {
-            if latest && serving_head_newer(current, incoming) {
-                // This GET saw an older snapshot. Neither return it nor
-                // borrow its start time to make the held head look fresh.
-                state.latest = Some(started);
-                return (started, Err(StorageError::StorageUnavailable));
-            }
-            if !latest && serving_head_newer(incoming, current) {
-                // An earlier GET observed a newer publication or revocation.
-                state.held = None;
-            }
-        }
-        if latest {
-            match &outcome {
-                Ok(head) => {
-                    state.latest = Some(started);
-                    if !self.force_read
-                        && let Some(serving) = serving
-                    {
-                        state.latest_incarnation = Some(serving.incarnation.clone());
+        let mut retry = true;
+        loop {
+            let revision = (T::NAME == ApiKeysArtifact::NAME)
+                .then(|| crate::sync::lock(&self.state).key_reads);
+            let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
+            let outcome = read_contract::<T>(store, &root.clone().join(self.file))
+                .await
+                .map(Arc::new);
+            let serving = outcome.as_deref().ok().and_then(as_serving_head);
+            let mut state = crate::sync::lock(&self.state);
+            // A later GET may have captured the older key set. When reads
+            // overlap, neither their start nor completion order can settle a
+            // disagreement. Drop both snapshots and read once after the conflict.
+            if let (Some(before), Ok(keys)) = (revision, &outcome) {
+                let overlap = before != state.key_reads;
+                state.key_reads += 1;
+                if overlap && state.held.as_ref().is_none_or(|held| held.head != *keys) {
+                    state.held = None;
+                    state.latest = Some(tokio::time::Instant::now());
+                    if std::mem::take(&mut retry) {
+                        continue;
                     }
-                    state.held = Some(HeldHead {
-                        started,
-                        started_at,
-                        head: head.clone(),
-                    });
+                    return (started, Err(StorageError::StorageUnavailable));
                 }
-                Err(_) if clear_on_err => {
+            }
+            let latest = state.latest.is_none_or(|latest| latest <= started);
+            if let Some(incoming) = serving
+                && let Some(held) = &state.held
+                && let Some(current) = as_serving_head(held.head.as_ref())
+                && incoming.incarnation == current.incarnation
+            {
+                if latest && serving_head_newer(current, incoming) {
+                    // This GET saw an older snapshot. Neither return it nor
+                    // borrow its start time to make the held head look fresh.
                     state.latest = Some(started);
+                    return (started, Err(StorageError::StorageUnavailable));
+                }
+                if !latest && serving_head_newer(incoming, current) {
+                    // An earlier GET observed a newer publication or revocation.
                     state.held = None;
                 }
-                Err(_) => {}
             }
+            if latest {
+                match &outcome {
+                    Ok(head) => {
+                        state.latest = Some(started);
+                        if !self.force_read
+                            && let Some(serving) = serving
+                        {
+                            state.latest_incarnation = Some(serving.incarnation.clone());
+                        }
+                        state.held = Some(HeldHead {
+                            started,
+                            started_at,
+                            head: head.clone(),
+                        });
+                    }
+                    Err(_) if clear_on_err => {
+                        state.latest = Some(started);
+                        state.held = None;
+                    }
+                    Err(_) => {}
+                }
+            }
+            return (started, outcome);
         }
-        (started, outcome)
     }
 }
 
