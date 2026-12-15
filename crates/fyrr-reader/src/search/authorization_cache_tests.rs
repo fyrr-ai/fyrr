@@ -1094,7 +1094,10 @@ async fn maps_come_with_the_first_dense_search(
 /// Publishes the namespace's identity again under the next generation, with
 /// the same principals, and points the head at it: an identity publication
 /// alone.
-async fn publish_identity_only(config: &fyrr_core::config::Config, head: &mut ServingHead) {
+pub(crate) async fn publish_identity_only(
+    config: &fyrr_core::config::Config,
+    head: &mut ServingHead,
+) {
     use object_store::ObjectStoreExt;
     let (store, storage_root) = namespace_store(config).unwrap();
     let path = |object: &str| object_store::path::Path::from(format!("{storage_root}/{object}"));

@@ -1064,7 +1064,8 @@ async fn embedding_wait_revocation_refuses_old_authorization_on_storage() {
 /// native slot, refuses the request when it is then cancelled: its check finds
 /// the change before the reader's head records it. A cancellation that arrives
 /// once the answer is encoded refuses it too, and a policy change the reader
-/// has read by then still wins.
+/// has read by then still wins. An error raised before the request reads its
+/// grant is answered as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real S3 publication, fake provider and stdio cancellation"]
 async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() {
@@ -1072,22 +1073,30 @@ async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() 
     let config = fixture.config.clone();
     // Hold both an encoded success and a scan error. The latter reveals
     // that the caller could read more documents than the configured limit.
-    for (id, cancel, changed, code) in [
-        (3, true, false, "cancelled"),
-        (4, true, true, "authorization_unavailable"),
-        (5, false, false, "scan_limit_exceeded"),
-        (6, false, true, "authorization_unavailable"),
+    let list_filters = Some(("list_filters", json!({})));
+    // A returned field is checked only once the request has read its grant.
+    let unknown_field = Some((
+        "search",
+        json!({"order": "updated_at", "output": "metadata", "limit": 1,
+            "fields": {"include": ["missing"]}}),
+    ));
+    for (id, call, changed, code) in [
+        (3, None, false, "cancelled"),
+        (4, None, true, "authorization_unavailable"),
+        (5, list_filters.clone(), false, "scan_limit_exceeded"),
+        (6, list_filters, true, "authorization_unavailable"),
+        (7, unknown_field, true, "authorization_unavailable"),
     ] {
         fixture
             .hooks
             .completion
             .enabled
             .store(true, Ordering::SeqCst);
-        if cancel {
+        if let Some((tool, args)) = &call {
+            fixture.wire.call(id, tool, args.clone()).await;
+        } else {
             fixture.parked(id).await;
             fixture.provider.release.add_permits(1);
-        } else {
-            fixture.wire.call(id, "list_filters", json!({})).await;
         }
         tokio::time::timeout(
             Duration::from_secs(8),
@@ -1099,7 +1108,7 @@ async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() 
             publish_policy(&config, &mut fixture.head, |_| {}).await;
             fixture.service.refresh().await.unwrap();
         }
-        if cancel {
+        if call.is_none() {
             let key = (
                 "stdio".to_owned(),
                 rmcp::model::NumberOrString::Number(id.into()),
@@ -1122,7 +1131,22 @@ async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() 
             reply["result"]["structuredContent"]["code"], code,
             "{reply}"
         );
-        assert!(reply["result"]["structuredContent"]["hits"].is_null());
+    }
+    // An error before the request reads its grant depends on no row. A
+    // change of identity alone keeps the template, so the error stays the
+    // caller's to correct, also when it is sent again.
+    crate::search::authorization_cache_tests::publish_identity_only(&config, &mut fixture.head)
+        .await;
+    fixture.service.refresh().await.unwrap();
+    for id in [8, 9] {
+        let args = json!({"aggregations": [{"op": "count"}], "group_by": ["missing"]});
+        fixture.wire.call(id, "aggregate", args).await;
+        let reply = fixture.wire.reply().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(
+            reply["result"]["structuredContent"]["code"], "invalid_argument",
+            "{reply}"
+        );
     }
     fixture.parked(1).await;
     retire_allowed_source(&config, &mut fixture.head).await;

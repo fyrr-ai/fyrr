@@ -4,17 +4,20 @@ use super::*;
 #[ignore = "real publications supplied by the dense_path mirror fixture"]
 async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
     async fn fetch(service: &McpService, root: &str) -> oneshot::Receiver<CallToolResult> {
+        let args = json!({"source_id":"incremental", "root_id":root, "deadline_ms":300000});
+        call(
+            service,
+            ToolCall::Fetch(serde_json::from_value(args).unwrap()),
+        )
+        .await
+    }
+    async fn call(service: &McpService, request: ToolCall) -> oneshot::Receiver<CallToolResult> {
         let (reply, response) = oneshot::channel();
         let now = Instant::now();
         service
             .sender
             .send(Job {
-                request: ToolCall::Fetch(
-                    serde_json::from_value(json!({
-                        "source_id":"incremental", "root_id":root, "deadline_ms":300000
-                    }))
-                    .unwrap(),
-                ),
+                request,
                 reply: Reply::Mcp(reply),
                 subject: None,
                 response_claims: ResponseClaims::reserved(service),
@@ -56,6 +59,7 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
         .unwrap();
     let reader = PreparedReader::open(&config).await.unwrap();
     let hooks = reader.test_hooks.clone();
+    let old_pin = reader.generation.publication.mirror_pin.clone();
     let service = start(reader).await.unwrap();
 
     for root in ["a", "b"] {
@@ -96,7 +100,10 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
     );
     let mut second = fetch(&service, "a").await;
     hooks.completion.entered.notified().await;
-    // Future requests pass the gate while both old responses stay held.
+    // A report describes the pinned publication and has the same age limit.
+    let report = call(&service, ToolCall::Report).await;
+    hooks.completion.entered.notified().await;
+    // Future requests pass the gate while the old responses stay held.
     hooks.completion.enabled.store(false, Ordering::SeqCst);
     store
         .put(&head_path, fyrr_core::write_contract(&latest).into())
@@ -139,16 +146,26 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
     );
     // A pin protects the files but cannot extend permission to serve the old
     // version. Keep the latest head fresh across the wall clock advance.
+    assert!(old_pin.retired() && !old_pin.expired());
     fyrr_core::clock::advance(remaining_window).unwrap();
     service.refresh().await.unwrap();
-    assert!(old_blobs.iter().all(|path| path.exists()));
-    hooks.completion.release.add_permits(1);
-    let expired = remaining.await.unwrap();
-    assert_eq!(expired.is_error, Some(true));
-    assert_eq!(
-        expired.structured_content.unwrap()["code"],
-        "storage_unavailable"
-    );
+    // The gate releases in arrival order: the other fetch, then the report.
+    for (pending, report_held) in [(remaining, true), (report, false)] {
+        hooks.completion.release.add_permits(1);
+        let expired = pending.await.unwrap();
+        assert_eq!(expired.is_error, Some(true));
+        assert_eq!(
+            expired.structured_content.unwrap()["code"],
+            "storage_unavailable"
+        );
+        // Refused for the age of its publication, not for a stale head.
+        assert!(old_pin.expired());
+        // An expired pin still protects the files of a request in flight.
+        assert!(
+            !report_held || old_blobs.iter().all(|path| path.exists()),
+            "the held report keeps the old files after the refusal"
+        );
+    }
     // Observe automatic deletion itself; no elapsed-time bound or manual eviction.
     while old_blobs.iter().any(|path| path.exists()) {
         tokio::task::yield_now().await;

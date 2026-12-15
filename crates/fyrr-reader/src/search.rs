@@ -371,7 +371,7 @@ mod filter_selection_tests;
 mod filtered_ann_tests;
 
 #[cfg(test)]
-mod authorization_cache_tests;
+pub(crate) mod authorization_cache_tests;
 
 #[cfg(test)]
 mod row_masks_tests;
