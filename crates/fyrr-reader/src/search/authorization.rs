@@ -1743,8 +1743,17 @@ impl Resident {
     }
 }
 
+/// Release permits during eviction but drop large allocations after unlocking.
+#[derive(Default)]
+struct Evicted {
+    admissions: Vec<Arc<Admission>>,
+    batches: Option<Vec<RecordBatch>>,
+}
+
 pub(crate) struct AuthorizationCache {
     pub(super) vectors: super::filtered_vectors::FilteredVectors,
+    // Always reclaimable, including during a replay or a fill of the active slot.
+    pub(super) spare_vectors: Option<super::filtered_vectors::Vectors>,
     residents: Lru<Arc<AuthorizationCacheKey>, Resident>,
     /// Running sum of `entry_estimated_bytes` over all resident entries.
     total_estimated_bytes: usize,
@@ -1780,6 +1789,7 @@ impl AuthorizationCache {
     pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
             vectors: Arc::default(),
+            spare_vectors: None,
             residents: Lru::default(),
             total_estimated_bytes: 0,
             admission_flights: FlightTable::default(),
@@ -1905,6 +1915,14 @@ impl AuthorizationCache {
         Some(self.residents.get(key)?.entry.clone())
     }
 
+    /// Return the idle batches for disposal outside the admission lock.
+    pub(super) fn reclaim_spare(&mut self, incoming: usize) -> Option<Vec<RecordBatch>> {
+        if self.budget.available_permits() >= incoming {
+            return None;
+        }
+        self.spare_vectors.take().map(|v| v.batches)
+    }
+
     /// Evict before reserving; held entries keep their permits after eviction.
     /// Verifies enough unpinned permits exist before evicting any entry so an
     /// unsatisfiable reservation never wipes the cache.
@@ -1914,7 +1932,7 @@ impl AuthorizationCache {
         key: &AuthorizationCacheKey,
         incoming: usize,
     ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
-        let mut deferred = Vec::new();
+        let mut deferred = Evicted::default();
         let claim = self.reserve_deferred(key, incoming, &mut deferred);
         drop(deferred);
         claim
@@ -1924,12 +1942,13 @@ impl AuthorizationCache {
         &mut self,
         key: &AuthorizationCacheKey,
         incoming: usize,
-        deferred: &mut Vec<Arc<Admission>>,
+        deferred: &mut Evicted,
     ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
         if incoming > self.max_bytes {
             return None;
         }
         // Admissions have priority over idle filtered vectors.
+        deferred.batches = self.reclaim_spare(incoming);
         if self.budget.available_permits() < incoming
             && let Ok(mut vectors) = self.vectors.try_write()
         {
@@ -1962,7 +1981,7 @@ impl AuthorizationCache {
         let total = &mut self.total_estimated_bytes;
         if existing.is_some()
             && let Some(value) = self.residents.remove(key)
-            && let Some(claim) = value.evict(total, deferred)
+            && let Some(claim) = value.evict(total, &mut deferred.admissions)
             && claim.num_permits() == incoming
             && Arc::strong_count(&claim) == 1
         {
@@ -1986,7 +2005,7 @@ impl AuthorizationCache {
         for value in self.residents.extract_if(|_, value| {
             self.budget.available_permits() >= incoming || value.reclaimable() > 0
         }) {
-            value.evict(total, deferred);
+            value.evict(total, &mut deferred.admissions);
             if let Some(permit) = claim() {
                 return Some(permit);
             }
@@ -2019,16 +2038,17 @@ impl AuthorizationCache {
         admission: Arc<Admission>,
         incoming: usize,
         estimated: usize,
-    ) -> (Arc<Admission>, Vec<Arc<Admission>>) {
+    ) -> (Arc<Admission>, Evicted) {
+        let mut deferred = Evicted::default();
         if admission.maps.is_none()
             && let Some(routed) = self.get(&key)
             && routed.admission.maps.is_some()
         {
-            return (routed.admission.clone(), vec![admission]);
+            deferred.admissions.push(admission);
+            return (routed.admission.clone(), deferred);
         }
         // The cache pays for the one shared admission. Workers that bind it
         // hold the same allocation, so no per-worker copy exists to charge.
-        let mut deferred = Vec::new();
         if let Some(claim) = self.reserve_deferred(&key, incoming, &mut deferred) {
             self.insert_sized(
                 key,

@@ -1,5 +1,5 @@
-//! Keep the input to one filtered flat search. The native Lance operator still
-//! computes distances, breaks ties and loads the winning keys for each query.
+//! Reuse complete inputs to filtered flat searches. Lance still computes
+//! distances, breaks ties and loads the winning keys for each query.
 use super::*;
 use futures::stream;
 use lance::dataset::scanner::Scanner;
@@ -23,7 +23,7 @@ pub(super) struct Vectors {
     publication: Weak<ContentManifest>,
     grant: Weak<RowAddrMask>,
     rows: Arc<RowAddrMask>,
-    batches: Vec<RecordBatch>,
+    pub(super) batches: Vec<RecordBatch>,
     // The slot owns the claim until the last read guard releases it.
     claim: tokio::sync::OwnedSemaphorePermit,
 }
@@ -103,12 +103,14 @@ impl PreparedReader {
         };
         // Compare outside the admissions lock. The old selection may be
         // expensive to compare or drop, and a busy slot never blocks a query.
-        if let Ok(saved) =
-            OwnedRwLockReadGuard::try_map(slot.clone().try_read_owned().ok()?, Option::as_ref)
-            && saved.publication.ptr_eq(&publication)
-            && saved.grant.ptr_eq(&grant)
-            && saved.rows == *rows
-        {
+        let matches = |saved: &Vectors| {
+            saved.publication.ptr_eq(&publication)
+                && saved.grant.ptr_eq(&grant)
+                && saved.rows == *rows
+        };
+        if let Ok(saved) = OwnedRwLockReadGuard::try_map(slot.clone().try_read_owned().ok()?, |v| {
+            v.as_ref().filter(|v| matches(v))
+        }) {
             return Some(Input::Replay(saved));
         }
         let width = self.published().embedding().dimensions as usize
@@ -118,23 +120,37 @@ impl PreparedReader {
         if bytes > limit {
             return None;
         }
+        // A single slot can be pinned, for at most half the budget. Rotate
+        // the idle selection into it before comparing the second mask.
         let mut slot = slot.try_write_owned().ok()?;
+        {
+            let mut cache = self.namespace.admission_cache.try_lock().ok()?;
+            std::mem::swap(&mut *slot, &mut cache.spare_vectors);
+        }
+        let mut slot = match OwnedRwLockWriteGuard::try_downgrade_map(slot, |v| {
+            v.as_ref().filter(|v| matches(v))
+        }) {
+            Ok(saved) => return Some(Input::Replay(saved)),
+            Err(slot) => slot,
+        };
         *slot = None;
         // Reserve only spare subject bytes, under the same lock as admission
         // eviction so its check of reclaimable space remains valid.
-        let cache = self.namespace.admission_cache.try_lock().ok()?;
+        let mut cache = self.namespace.admission_cache.try_lock().ok()?;
+        let retired = cache.reclaim_spare(limit);
         let claim = cache
             .budget
             .clone()
-            .try_acquire_many_owned(u32::try_from(limit).ok()?)
-            .ok()?;
+            .try_acquire_many_owned(u32::try_from(limit).ok()?);
+        drop(cache);
+        drop(retired);
         Some(Input::Fill(Capture {
             vectors: Vectors {
                 publication,
                 grant,
                 rows: rows.clone(),
                 batches: Vec::new(),
-                claim,
+                claim: claim.ok()?,
             },
             slot,
             remaining: limit - masks,

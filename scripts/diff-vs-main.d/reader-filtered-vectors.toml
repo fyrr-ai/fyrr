@@ -64,7 +64,12 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
-name = "same vector and filter under the other grant"
+name = "return to the narrower filter"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "8" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "the wider filter under the other grant"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "9" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
 snapshot = false
 
@@ -92,12 +97,12 @@ name = "stop the reader"
 stop = "reader"
 snapshot = false
 
-# One selection of 1,425 vectors stays charged against the same budget.
-# All other cache fields and the number of entries must match.
+# Both selections stay charged until the next miss or admission pressure.
+# Only their exact byte counts may differ at each admission.
 [[expect]]
-match = '^stop the reader \| messages\[1\]: "(authorization_cache subjects=1 estimated_private_bytes=948 accounted_bytes=)3114( capacity_subjects=1024 capacity_bytes=134217728)" -> "\1(?:2952970)\2"$'
-why = "The first subject's wider filter retains 2949856 bytes of verified input."
+match = '^stop the reader \| messages\[1\]: "(authorization_cache subjects=1 estimated_private_bytes=948 accounted_bytes=)2952970( capacity_subjects=1024 capacity_bytes=134217728)" -> "\1(?:5673722)\2"$'
+why = "The narrower input remains charged alongside the wider one."
 
 [[expect]]
-match = '^stop the reader \| messages\[2\]: "(authorization_cache subjects=2 estimated_private_bytes=1888 accounted_bytes=)6212( capacity_subjects=1024 capacity_bytes=134217728)" -> "\1(?:2956068)\2"$'
-why = "Changing grants replaces that input in the same slot."
+match = '^stop the reader \| messages\[2\]: "(authorization_cache subjects=2 estimated_private_bytes=1888 accounted_bytes=)2726964( capacity_subjects=1024 capacity_bytes=134217728)" -> "\1(?:5676820)\2"$'
+why = "The wider input stays charged after returning to the narrower filter."

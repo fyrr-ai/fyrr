@@ -108,9 +108,10 @@ async fn filtered_ann_on_storage() {
             // With the same grant, two equally large selections must never
             // share vectors. Reuse a selection across different query vectors.
             reader.prewarm_files().await.unwrap();
+            // Returning to a selection must reuse its original input too.
+            let mut cold = BTreeMap::new();
             for source in ["allowed", "denied", "allowed"] {
                 filtered_dense(&mut reader, &[source], 10, 1).await;
-                let mut first = None;
                 for seed in [1, 2, 1] {
                     let vector: Vec<_> =
                         (0..1024).map(|d| ((seed * (d + 7)) as f32).sin()).collect();
@@ -126,7 +127,7 @@ async fn filtered_ann_on_storage() {
                     assert_eq!(reads.requests, 0);
                     let ranked: Vec<_> =
                         rows.iter().map(|r| (r.row_id, r.score.to_bits())).collect();
-                    if let Some((expected, hits)) = &first {
+                    if let Some((expected, hits)) = cold.get(source) {
                         if seed == 1 {
                             assert_eq!(&ranked, expected);
                             assert!(reads.hits < *hits, "{} vs {hits}", reads.hits);
@@ -134,9 +135,20 @@ async fn filtered_ann_on_storage() {
                             assert_ne!(&ranked, expected);
                         }
                     } else {
-                        first = Some((ranked, reads.hits));
+                        cold.insert(source, (ranked, reads.hits));
                     }
                 }
+            }
+            // Even while a query holds the active selection, a new subject
+            // can reclaim the idle selection before any admission is evicted.
+            {
+                let mut cache = reader.namespace.admission_cache.lock().unwrap();
+                let _active = cache.vectors.clone().try_read_owned().unwrap();
+                let subjects = cache.len();
+                let incoming = cache.budget.available_permits() + 1;
+                let key = authorization_cache_tests::key("incoming");
+                assert!(cache.reserve(&key, incoming).is_some());
+                assert_eq!(cache.len(), subjects);
             }
             // The rescore pool grows with the square root of the rows the
             // probes inspect, from 4 to 16 rows per candidate: 8 to 32 at two.
