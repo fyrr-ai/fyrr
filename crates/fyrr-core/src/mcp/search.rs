@@ -12,6 +12,7 @@ use super::{
 use crate::config::DIMENSIONS_MAX;
 use crate::connector::is_attribute_key;
 use crate::http_api::QueryRequest;
+use crate::limits::MAX_METADATA_VALUE_BYTES;
 use crate::limits::mcp::*;
 
 fn query_item_byte_limit(schema: &mut schemars::Schema) {
@@ -69,16 +70,16 @@ pub struct SearchInput {
     #[schemars(length(min = 1, max = MAX_ORDER_KEYS))]
     pub order_by: Option<Vec<OrderKey>>,
     /// Source IDs.
-    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_FILTER_VALUE_BYTES)))]
+    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_ID_BYTES)))]
     pub sources: Option<Vec<String>>,
     /// Source types.
-    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_FILTER_VALUE_BYTES)))]
+    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_ID_BYTES)))]
     pub source_types: Option<Vec<String>>,
     /// Project IDs.
-    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_FILTER_VALUE_BYTES)))]
+    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_METADATA_VALUE_BYTES)))]
     pub projects: Option<Vec<String>>,
     /// Authors.
-    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_FILTER_VALUE_BYTES)))]
+    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_METADATA_VALUE_BYTES)))]
     pub authors: Option<Vec<String>>,
     /// Exclusive lower bound on updated_at (RFC 3339).
     pub updated_after: Option<McpTime>,
@@ -442,14 +443,10 @@ impl SearchInput {
 
     fn check_filters(&self) -> Result<(), Refused> {
         let named = Member::named;
-        for (name, values) in [
-            ("sources", &self.sources),
-            ("source_types", &self.source_types),
-            ("projects", &self.projects),
-            ("authors", &self.authors),
-        ] {
-            check_values(values, name)?;
-        }
+        check_values(&self.sources, "sources", MAX_ID_BYTES)?;
+        check_values(&self.source_types, "source_types", MAX_ID_BYTES)?;
+        check_values(&self.projects, "projects", MAX_METADATA_VALUE_BYTES)?;
+        check_values(&self.authors, "authors", MAX_METADATA_VALUE_BYTES)?;
         check(
             !matches!((self.updated_after, self.updated_before), (Some(a), Some(b)) if a >= b),
             || named("updated_before"),

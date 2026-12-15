@@ -690,15 +690,18 @@ fn valid_query_text(text: &str) -> bool {
 fn bounded_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max
 }
-/// 1 to [`MAX_FILTER_VALUES`] values of at most [`MAX_FILTER_VALUE_BYTES`]
-/// each, if any; a refusal names the member `name` or the value that fails.
-fn check_values(values: &Option<Vec<String>>, name: &'static str) -> Result<(), Refused> {
+/// The same byte limit as the stored field, applied to each exact match.
+fn check_values(
+    values: &Option<Vec<String>>,
+    name: &'static str,
+    max_bytes: usize,
+) -> Result<(), Refused> {
     if let Some(values) = values {
         check((1..=MAX_FILTER_VALUES).contains(&values.len()), || {
             Member::named(name)
         })?;
         for (at, value) in values.iter().enumerate() {
-            check(bounded_text(value, MAX_FILTER_VALUE_BYTES), || {
+            check(bounded_text(value, max_bytes), || {
                 Member::named(name).at(at)
             })?;
         }

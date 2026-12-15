@@ -662,8 +662,8 @@
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 512,
-              "x-maxUtf8Bytes": 512
+              "maxLength": 1024,
+              "x-maxUtf8Bytes": 1024
             },
             "description": "Project IDs.",
             "minItems": 1,
@@ -677,8 +677,8 @@
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 512,
-              "x-maxUtf8Bytes": 512
+              "maxLength": 1024,
+              "x-maxUtf8Bytes": 1024
             },
             "description": "Authors.",
             "minItems": 1,

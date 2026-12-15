@@ -534,12 +534,36 @@ fn validation_enforces_bytes_relations_and_bounds() {
     assert!(search(json!({"query":"é".repeat(2048)})).is_ok());
     assert!(search(json!({"query":"é".repeat(2049)})).is_err());
     assert!(search(json!({"order":"updated_at"})).is_ok());
+    let api = common::read_json("schemas/openapi.json");
+    let mcp = tool("search");
+    for (field, limit) in [
+        ("sources", 512),
+        ("source_types", 512),
+        ("projects", 1024),
+        ("authors", 1024),
+    ] {
+        for bytes in [512, 514, 1024, 1025] {
+            let text = "é".repeat(bytes / 2) + if bytes % 2 == 1 { "x" } else { "" };
+            assert_eq!(
+                search(json!({"query":"a", (field):[text]})).is_ok(),
+                bytes <= limit,
+                "{field} {bytes}"
+            );
+        }
+        for schema in [
+            &api["components"]["schemas"]["QueryRequest"],
+            &mcp["inputSchema"],
+        ] {
+            let items = &schema["properties"][field]["items"];
+            assert_eq!(items["maxLength"], limit);
+            assert_eq!(items["x-maxUtf8Bytes"], limit);
+        }
+    }
     for value in [
         json!({}),
         json!({"query":" "}),
         json!({"query":"a","limit":76}),
         json!({"query":"a","authors":[]}),
-        json!({"query":"a","authors":["é".repeat(257)]}),
         json!({"query":"a","updated_after":"2026-01-02T00:00:00Z","updated_before":"2026-01-01T00:00:00Z"}),
         json!({"query":"a","attributes":[{"key":"bad=key","values":["x"]}]}),
         json!({"query":"a","deadline_ms":0}),
