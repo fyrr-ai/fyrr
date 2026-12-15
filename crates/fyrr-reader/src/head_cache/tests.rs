@@ -37,6 +37,19 @@ impl Heads {
             .unwrap();
         head
     }
+    /// Publishes the head of a namespace created again: another incarnation.
+    async fn replace(&self) -> fyrr_core::publication::ServingHead {
+        let mut head = self.head.clone();
+        head.incarnation = "a1b2c3d4e5f60718293a4b5c6d7e8f90".into();
+        self.inner
+            .put(
+                &self.root.clone().join("head.json"),
+                fyrr_core::write_contract(&head).into(),
+            )
+            .await
+            .unwrap();
+        head
+    }
     /// The store of these heads, which counts its reads.
     fn store(&self) -> Arc<dyn ObjectStore> {
         self.slow(0)
@@ -44,14 +57,22 @@ impl Heads {
     /// The store of these heads, which answers each read with the object as
     /// it was when the read began, `seconds` later.
     fn slow(&self, seconds: u64) -> Arc<dyn ObjectStore> {
+        self.lagging(0, seconds)
+    }
+    /// The store of these heads, which answers each read with the object as
+    /// it was `before` seconds after the read began, `after` seconds later.
+    fn lagging(&self, before: u64, after: u64) -> Arc<dyn ObjectStore> {
         let reads = self.reads.clone();
         Arc::new(
             hooked::Hooked::new(self.inner.clone()).on_get(move |inner, location, options| {
                 reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async move {
+                    if before > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(before)).await;
+                    }
                     let result = inner.get_opts(&location, options).await;
-                    if seconds > 0 {
-                        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                    if after > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(after)).await;
                     }
                     result
                 }
@@ -230,13 +251,9 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
 
     // The first GET reaches storage last. A second GET takes its snapshot
     // sooner but delivers it after the first has already observed an update.
-    let before =
-        hooked::Hooked::new(heads.inner.clone()).on_get(|inner, location, options| async move {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            inner.get_opts(&location, options).await
-        });
+    let before = heads.lagging(2, 0);
     let expires = tokio::time::Instant::now() + cache.max_age;
-    let mut first = std::pin::pin!(cache.read_fresh(&before, &heads.root));
+    let mut first = std::pin::pin!(cache.read_fresh(before.as_ref(), &heads.root));
     assert!(futures::poll!(&mut first).is_pending());
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     let slow = heads.slow(5);
@@ -249,6 +266,46 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
     assert_eq!(stale, Err(StorageError::StorageUnavailable));
     tokio::time::sleep_until(expires).await;
     assert!(cache.held_in_memory().is_none());
+
+    // The first GET sees the namespace created again and the second, which
+    // started later, the one it replaced. Whichever of them ends first, no
+    // order of their starts tells which is current: the one that ends second
+    // drops the held head and reads once more, which settles it. A third
+    // read, in flight across that conflict, is not refused.
+    for (first_snapshot_after, second_answers_after) in [(2, 5), (4, 2)] {
+        let heads = Heads::new().await;
+        let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
+        cache
+            .read_fresh(heads.store().as_ref(), &heads.root)
+            .await
+            .unwrap();
+        let started = heads.reads();
+        let first = heads.lagging(first_snapshot_after, 0);
+        let mut first = std::pin::pin!(cache.read_fresh(first.as_ref(), &heads.root));
+        assert!(futures::poll!(&mut first).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        let second = heads.slow(second_answers_after);
+        let mut second = std::pin::pin!(cache.read_fresh(second.as_ref(), &heads.root));
+        assert!(futures::poll!(&mut second).is_pending());
+        let replaced = heads.replace().await;
+        let third = heads.slow(6);
+        let mut third = std::pin::pin!(cache.read_fresh(third.as_ref(), &heads.root));
+        assert!(futures::poll!(&mut third).is_pending());
+        let (first, second, third) = tokio::join!(first, second, third);
+        // In the second order the second read ends first, while nothing
+        // tells it from the head it replaced, and returns what it saw.
+        let second_saw = if second_answers_after < first_snapshot_after {
+            &heads.head
+        } else {
+            &replaced
+        };
+        assert_eq!(*first.unwrap(), replaced);
+        assert_eq!(*second.unwrap(), *second_saw);
+        assert_eq!(*third.unwrap(), replaced);
+        assert_eq!(*cache.held_in_memory().unwrap(), replaced);
+        // Three reads and the one that settled the conflict.
+        assert_eq!(heads.reads() - started, 4);
+    }
 }
 
 #[tokio::test(start_paused = true)]
