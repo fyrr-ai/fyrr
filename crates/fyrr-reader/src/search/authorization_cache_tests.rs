@@ -1863,12 +1863,12 @@ async fn authorization_cache_budget_on_storage() {
         );
         // A lost or aged observation is a storage failure, distinct from a
         // change of grant. The completion check must not read through it.
-        template.check_answer_grant().unwrap();
+        template.check_answer(true).unwrap();
         template
             .namespace
             .head_cache
             .age_wall_clock(chrono::TimeDelta::minutes(2));
-        assert_eq!(template.check_answer_grant(), Err(StorageUnavailable));
+        assert_eq!(template.check_answer(true), Err(StorageUnavailable));
         publish_identity_only(&config, &mut head).await;
         template.fresh_head().await.unwrap();
         let built = builds();

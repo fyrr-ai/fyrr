@@ -290,19 +290,23 @@ async fn deliver<T>(
         Err(AuthorizationUnavailable)
     } else if late {
         Err(DeadlineExceeded)
+    } else if matches!(
+        result,
+        Err(DeadlineExceeded | Cancelled | AuthorizationUnavailable)
+    ) {
+        // Already settled without revealing anything about selected rows.
+        result
     } else {
-        result.and_then(|answer| {
-            if matches!(request, ToolCall::Report) {
-                reader.observed_publication()?;
-            } else {
-                reader.check_answer_grant()?;
-            }
-            // The caller can cancel while the answer is sized and encoded.
-            if timing.cancelled.is_cancelled() {
-                return Err(Cancelled);
-            }
-            Ok(answer)
-        })
+        // Even a scan limit error can reveal the size of the old grant.
+        reader
+            .check_answer(!matches!(request, ToolCall::Report))
+            .and(result)
+            .and_then(|answer| {
+                if timing.cancelled.is_cancelled() {
+                    return Err(Cancelled);
+                }
+                Ok(answer)
+            })
     };
     #[cfg(test)]
     reader.test_hooks.observe_admission(reader, false);
