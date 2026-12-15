@@ -383,6 +383,12 @@ pub struct LastEnvelope {
     pub id: String,
 }
 
+impl LastEnvelope {
+    pub(crate) fn matches(&self, source: &str, kind: SyncKind) -> bool {
+        crate::envelope::chain_sequence(&self.id, source, kind) == Some(self.sequence)
+    }
+}
+
 impl Contract for ConnectorBatch {
     const NAME: &'static str = "connector-batch";
     const VERSION: SchemaVersion = CONNECTOR_CONTRACT_VERSION;
@@ -567,6 +573,19 @@ impl Contract for CursorState {
         check_id("source_id", &self.source_id)?;
         if let Some(cursor) = &self.cursor {
             check_cursor("cursor", cursor)?;
+        }
+        // A recovery can advance the sequence past the confirmed watermark.
+        if let Some(last) = &self.last
+            && (last.sequence > self.sequence || !last.matches(&self.source_id, self.kind))
+        {
+            return Err("last does not match the cursor chain position".into());
+        }
+        if let Some(lease) = &self.lease {
+            // A recovered cursor may carry a generation without a holder.
+            if !lease.holder.is_empty() || lease.expires_at != DateTime::UNIX_EPOCH {
+                check_id("lease.holder", &lease.holder)?;
+            }
+            lease.check_epoch()?;
         }
         Ok(())
     }

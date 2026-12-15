@@ -77,18 +77,21 @@ pub(crate) fn largest_permission_end(namespace: &str) -> PreparedEnvelope {
     // A source ID is of characters JSON does not escape.
     let source = "a".repeat(crate::config::SOURCE_ID_MAX_BYTES);
     let cursor = "\u{1}".repeat(crate::limits::MAX_CURSOR_BYTES);
-    let id = leased_envelope_id(
-        namespace,
-        &source,
-        SyncKind::Permissions,
-        u64::MAX,
-        u32::MAX,
-        Some(&cursor),
-        u64::MAX,
-    );
+    let id = |sequence| {
+        leased_envelope_id(
+            namespace,
+            &source,
+            SyncKind::Permissions,
+            sequence,
+            u32::MAX,
+            Some(&cursor),
+            u64::MAX,
+        )
+    };
+    let previous = Some(id(u64::MAX - 1));
     PreparedEnvelope {
         schema_version: ENVELOPE_CONTRACT_VERSION,
-        envelope_id: id.clone(),
+        envelope_id: id(u64::MAX),
         namespace: namespace.into(),
         source_id: source,
         kind: SyncKind::Permissions,
@@ -109,7 +112,7 @@ pub(crate) fn largest_permission_end(namespace: &str) -> PreparedEnvelope {
             .single()
             .unwrap_or_else(|| unreachable!("a valid time")),
         lease_generation: u64::MAX,
-        previous: Some(id),
+        previous,
         payload: EnvelopePayload::Permissions(PermissionsPayload {
             complete_read: true,
             documents: Vec::new(),
@@ -439,6 +442,12 @@ impl Contract for PreparedEnvelope {
         if self.envelope_id != expected {
             return Err("envelope_id does not match its derivation".into());
         }
+        if let Some(previous) = &self.previous
+            && chain_sequence(previous, &self.source_id, self.kind)
+                .is_none_or(|sequence| sequence >= self.sequence)
+        {
+            return Err("previous must name an earlier envelope of this source and kind".into());
+        }
         let kind = match &self.payload {
             EnvelopePayload::Content(content) => {
                 content.embedding.validate_profile()?;
@@ -592,6 +601,15 @@ pub fn chain_position(id: &str) -> Option<ChainPosition<'_>> {
         sequence: u64::from_str_radix(sequence, 16).ok()?,
         rejection_generation: u32::from_str_radix(generation, 16).ok()?,
     })
+}
+
+/// A stored link must name a bounded object on the chain being followed.
+pub(crate) fn chain_sequence(id: &str, source: &str, kind: SyncKind) -> Option<u64> {
+    if id.len() > crate::limits::MAX_ID_BYTES || id.contains('/') {
+        return None;
+    }
+    let at = chain_position(id)?;
+    (at.source_id == source && at.kind == kind).then_some(at.sequence)
 }
 
 /// Derives an envelope ID from the fields that identify one sync step:
