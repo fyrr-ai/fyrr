@@ -115,8 +115,6 @@ pub mod mcp {
     pub const MAX_HIGHLIGHTS: usize = 100;
     pub(crate) const MAX_EXCLUSIONS: usize = 100;
     pub const MAX_FILTER_VALUES: usize = 64;
-    /// Bytes of one value of `sources`, `source_types`, `projects` and `authors`.
-    pub(crate) const MAX_FILTER_VALUE_BYTES: usize = 512;
     /// Bytes of one value of an `attributes` filter.
     pub(crate) const MAX_ATTRIBUTE_FILTER_VALUE_BYTES: usize = 384;
     /// Bytes of the regular expression of a `matches` filter.

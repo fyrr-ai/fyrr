@@ -156,8 +156,20 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
                 .is_empty()
         );
     }
+    let author = counts["authors"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["value"] == "é".repeat(512))
+        .unwrap();
+    let result = body(client.call(
+        "search",
+        json!({"order":"updated_at","authors":[author["value"]]}),
+    ));
+    assert_eq!(result["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(result["hits"][0]["root_id"], "r1");
     error(
-        client.call("search", json!({"query":"x","authors":["é".repeat(257)]})),
+        client.call("search", json!({"query":"x","authors":["é".repeat(513)]})),
         "invalid_argument",
     );
     // A member the schema makes an object is one: the positional array form

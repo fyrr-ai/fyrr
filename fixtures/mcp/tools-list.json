@@ -189,8 +189,8 @@
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 512,
-              "x-maxUtf8Bytes": 512
+              "maxLength": 1024,
+              "x-maxUtf8Bytes": 1024
             },
             "maxItems": 64,
             "minItems": 1
@@ -203,8 +203,8 @@
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 512,
-              "x-maxUtf8Bytes": 512
+              "maxLength": 1024,
+              "x-maxUtf8Bytes": 1024
             },
             "maxItems": 64,
             "minItems": 1

@@ -25,10 +25,10 @@ bound; it is what applies when the request names none.
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `limits::MAX_ID_BYTES` | 512 | Source, root, record, container and listing identifiers. |
+| `limits::MAX_ID_BYTES` | 512 | Source, root, record, container and listing identifiers. Also each value in `sources` and `source_types` filters. |
 | `limits::MAX_OBJECT_KEY_BYTES` | 1,024 | An object key or file path relative to a namespace root: the `identity` and `policy` objects of a head or manifest, the files of a manifest, the manifest a head names and the snapshot object of a members envelope. |
 | `limits::MAX_URI_BYTES` | 4,096 | Canonical source URIs. |
-| `limits::MAX_METADATA_VALUE_BYTES` | 1,024 | Small metadata strings of a connector document: title, author, team, project, status, labels. |
+| `limits::MAX_METADATA_VALUE_BYTES` | 1,024 | Small metadata strings of a connector document: title, author, team, project, status, labels. Also each value in `authors` and `projects` filters. |
 | `limits::MAX_LABELS` | 32 | Labels per connector document. |
 | `limits::MAX_CONNECTOR_MAP_BYTES` | 16,384 | The connector-owned map of a document, as JSON. |
 | `limits::MAX_ATTRIBUTES` | 64 | Filterable `key=value` attributes per connector document. |
@@ -70,7 +70,6 @@ bound; it is what applies when the request names none.
 | `limits::mcp::MAX_HIGHLIGHTS` | 100 | Match ranges one excerpt reports. |
 | `limits::mcp::MAX_EXCLUSIONS` | 100 | Entries of `exclude`. |
 | `limits::mcp::MAX_FILTER_VALUES` | 64 | Values in one list of a filter or a source, project, author or attribute list. |
-| `limits::mcp::MAX_FILTER_VALUE_BYTES` | 512 | One value of `sources`, `source_types`, `projects` or `authors`. |
 | `limits::mcp::MAX_ATTRIBUTE_FILTER_VALUE_BYTES` | 384 | One value of an entry of the `attributes` filter. |
 | `limits::mcp::MAX_REGEX_BYTES` | 512 | The regular expression of a `matches` filter. |
 | `limits::mcp::MAX_REGEX_PROGRAM_BYTES` | 262,144 | The compiled program of a `matches` filter. |

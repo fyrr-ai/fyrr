@@ -84,7 +84,8 @@ empty result is not an error. Scores only order results.
 | `order_by` | 1–4 sort keys `{ field, direction }`, `direction` being `asc` or `desc`, the first key most significant. Only without `query` and `queries`, and not with `order`: it lists the documents that pass the filters. See [Ordering a listing](#ordering-a-listing). |
 | `text_hits` | 0 to the effective `limit`; a larger value, or any value with `output: "metadata"`, is `invalid_argument`. Only the top `text_hits` hits carry text, the rest metadata only. With `queries`, per query before deduplication. |
 | `excerpt_chars` | 1–1200: caps the excerpt length. |
-| `sources`, `source_types`, `projects`, `authors` | Exact-match filters, 1–64 values of 1–512 characters each. An unknown value gives an empty result. |
+| `sources`, `source_types` | Exact-match filters, 1–64 values of 1–512 UTF-8 bytes each. An unknown value gives an empty result. |
+| `projects`, `authors` | Exact-match filters, 1–64 values of 1–1024 UTF-8 bytes each. An unknown value gives an empty result. |
 | `updated_after`, `updated_before` | RFC 3339 instants of a four-digit year in UTC; exclusive bounds. |
 | `attributes` | 1–16 connector attributes as `{ key, values }` (a key of 1–128 characters, 1–64 values of 1–384 characters each): equality or IN within one key, AND across keys. |
 | `exclude` | 1–100 `{ source_id, root_id }` pairs to leave out. |
