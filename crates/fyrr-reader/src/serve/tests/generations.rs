@@ -100,11 +100,13 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
     );
     let mut second = fetch(&service, "a").await;
     hooks.completion.entered.notified().await;
-    // A report describes the pinned publication and has the same age limit.
-    let report = call(&service, ToolCall::Report).await;
-    hooks.completion.entered.notified().await;
     // Future requests pass the gate while the old responses stay held.
     hooks.completion.enabled.store(false, Ordering::SeqCst);
+    // A report describes the pinned publication and has the same age limit.
+    // It waits at a gate of its own, so each release reaches one request.
+    hooks.building_answer.enabled.store(true, Ordering::SeqCst);
+    let report = call(&service, ToolCall::Report).await;
+    hooks.building_answer.entered.notified().await;
     store
         .put(&head_path, fyrr_core::write_contract(&latest).into())
         .await
@@ -149,16 +151,17 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
     assert!(old_pin.retired() && !old_pin.expired());
     fyrr_core::clock::advance(remaining_window).unwrap();
     service.refresh().await.unwrap();
-    // The gate releases in arrival order: the other fetch, then the report.
-    for (pending, report_held) in [(remaining, true), (report, false)] {
-        hooks.completion.release.add_permits(1);
+    for (pending, gate, report_held) in [
+        (remaining, &hooks.completion, true),
+        (report, &hooks.building_answer, false),
+    ] {
+        gate.release.add_permits(1);
         let expired = pending.await.unwrap();
         assert_eq!(expired.is_error, Some(true));
         assert_eq!(
             expired.structured_content.unwrap()["code"],
             "storage_unavailable"
         );
-        // Refused for the age of its publication, not for a stale head.
         assert!(old_pin.expired());
         // An expired pin still protects the files of a request in flight.
         assert!(

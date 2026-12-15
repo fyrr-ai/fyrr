@@ -1071,21 +1071,50 @@ async fn embedding_wait_revocation_refuses_old_authorization_on_storage() {
 async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() {
     let mut fixture = ParkedEmbedding::open("10s").await;
     let config = fixture.config.clone();
+    // An error before the request reads its grant depends on no row. A
+    // change of identity alone leaves the template's head behind, so the
+    // error stays the caller's to correct, also when it is sent again. A
+    // request that reads its grant then brings the template up to date.
+    let _ = futures::FutureExt::now_or_never(fixture.hooks.request_finished.notified());
+    crate::search::authorization_cache_tests::publish_identity_only(&config, &mut fixture.head)
+        .await;
+    fixture.service.refresh().await.unwrap();
+    let unknown_group = json!({"aggregations": [{"op": "count"}], "group_by": ["missing"]});
+    for (id, tool, args, code) in [
+        (8, "aggregate", unknown_group.clone(), "invalid_argument"),
+        (9, "aggregate", unknown_group, "invalid_argument"),
+        (10, "list_filters", json!({}), "scan_limit_exceeded"),
+    ] {
+        fixture.wire.call(id, tool, args).await;
+        let reply = fixture.wire.reply().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(
+            reply["result"]["structuredContent"]["code"], code,
+            "{reply}"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.hooks.request_finished.notified(),
+        )
+        .await
+        .expect("the request returns its reader to the template");
+    }
     // Hold both an encoded success and a scan error. The latter reveals
     // that the caller could read more documents than the configured limit.
     let list_filters = Some(("list_filters", json!({})));
-    // A returned field is checked only once the request has read its grant.
-    let unknown_field = Some((
+    // An order key is checked only once the request has read its grant.
+    let unknown_order = Some((
         "search",
-        json!({"order": "updated_at", "output": "metadata", "limit": 1,
-            "fields": {"include": ["missing"]}}),
+        json!({"order_by": [{"field": "missing", "direction": "asc"}]}),
     ));
     for (id, call, changed, code) in [
         (3, None, false, "cancelled"),
         (4, None, true, "authorization_unavailable"),
         (5, list_filters.clone(), false, "scan_limit_exceeded"),
         (6, list_filters, true, "authorization_unavailable"),
-        (7, unknown_field, true, "authorization_unavailable"),
+        // Held at the hand-off, the error is replaced only by the change.
+        (11, unknown_order.clone(), false, "invalid_argument"),
+        (7, unknown_order, true, "authorization_unavailable"),
     ] {
         fixture
             .hooks
@@ -1129,22 +1158,6 @@ async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() 
         assert_eq!(reply["id"], id);
         assert_eq!(
             reply["result"]["structuredContent"]["code"], code,
-            "{reply}"
-        );
-    }
-    // An error before the request reads its grant depends on no row. A
-    // change of identity alone keeps the template, so the error stays the
-    // caller's to correct, also when it is sent again.
-    crate::search::authorization_cache_tests::publish_identity_only(&config, &mut fixture.head)
-        .await;
-    fixture.service.refresh().await.unwrap();
-    for id in [8, 9] {
-        let args = json!({"aggregations": [{"op": "count"}], "group_by": ["missing"]});
-        fixture.wire.call(id, "aggregate", args).await;
-        let reply = fixture.wire.reply().await;
-        assert_eq!(reply["id"], id);
-        assert_eq!(
-            reply["result"]["structuredContent"]["code"], "invalid_argument",
             "{reply}"
         );
     }
