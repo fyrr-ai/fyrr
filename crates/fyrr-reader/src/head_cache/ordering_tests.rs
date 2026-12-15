@@ -179,7 +179,7 @@ impl Walk<'_> {
         let mut slots = [Slot::Done; SLOTS];
         slots[..self.setup.reads].fill(Slot::Idle);
         self.step(Sim {
-            order: Order::first(first),
+            order: Order::first(0, first),
             main: Main {
                 held: Some(first),
                 latest: None,

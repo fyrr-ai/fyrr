@@ -551,7 +551,8 @@ async fn a_newer_head_that_aged_out_is_not_served_to_a_check() {
 #[tokio::test(start_paused = true)]
 async fn a_check_sharing_a_read_of_an_unchanged_head_is_served() {
     // A version check and a check's read overlap, and the head does not
-    // change: the version check's copy is held, and the check is handed it.
+    // change: the check is handed the head, and of the two equal copies the
+    // one whose read started last is held, so it ages from that start.
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(secs(60));
     let t0 = tokio::time::Instant::now();
@@ -562,6 +563,10 @@ async fn a_check_sharing_a_read_of_an_unchanged_head_is_served() {
     );
     assert_eq!(*held.unwrap(), heads.head);
     assert_eq!(*checked.unwrap(), heads.head);
+    assert_eq!(heads.reads(), 2);
+    tokio::time::sleep_until(t0 + after(605)).await;
+    assert_eq!(cache.held_in_memory().as_deref(), Some(&heads.head));
+    assert_eq!(*cache.read(&slow, &heads.root).await.unwrap(), heads.head);
     assert_eq!(heads.reads(), 2);
 }
 

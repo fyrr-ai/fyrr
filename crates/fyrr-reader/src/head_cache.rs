@@ -345,7 +345,7 @@ impl HeadCache {
                 started_at,
                 head: Arc::new(head),
             };
-            state.order = order::Order::first(held.clone());
+            state.order = order::Order::first(held.started, held.clone());
             state.held = Some(held);
         }
         Ok(Some(cache))
@@ -515,29 +515,25 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
         {
             state.reading = None;
         }
-        // A read that started after this one has finished: its head is the
-        // newer one, and if it failed this outcome is not to be trusted. A
-        // read that returned a head is handed the young held one: the copy it
-        // held, an equal one held before it, or a newer one.
-        match state.held.as_ref() {
-            Some(held) if self.young(held) && (held.started >= read_started || outcome.is_ok()) => {
-                Ok(held.head.clone())
-            }
-            _ if state.latest.is_some_and(|latest| latest > read_started) => {
-                Err(StorageError::StorageUnavailable)
-            }
-            // A read that outlasted the age limit answers with a head older
-            // than a check may use, whatever its own age on arrival: its age
-            // counts from when it started. The next check reads again.
-            Some(held) if held.started == read_started => {
-                Err(StorageError::AuthorizationUnavailable)
-            }
-            // Any other head is not one a check may use: a held head that
-            // aged out, or one no read could order and nothing holds, whose
-            // age is not known here. Only a failure passes; the next check
-            // reads again.
-            _ => outcome.and(Err(StorageError::StorageUnavailable)),
+        match order::hand_over(
+            self.held_now(&state),
+            state.latest,
+            read_started,
+            outcome.is_ok(),
+        ) {
+            order::Handover::Held(head) => Ok(head),
+            order::Handover::Unordered => Err(StorageError::StorageUnavailable),
+            order::Handover::Outlasted => Err(StorageError::AuthorizationUnavailable),
+            order::Handover::Error => outcome,
         }
+    }
+    /// The held copy for [`order::hand_over`]: when its read started, whether
+    /// it is young, and the head.
+    fn held_now(&self, state: &HeadState<T>) -> Option<(tokio::time::Instant, bool, Arc<T>)> {
+        state
+            .held
+            .as_ref()
+            .map(|held| (held.started, self.young(held), held.head.clone()))
     }
     /// The held copy while it is younger than two intervals, and never a read
     /// of storage: the version check's loop is what keeps it, so a request with
@@ -620,11 +616,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             // A concurrent refresh may have invalidated this result while
             // the caller was waiting for the shared task to hand it back.
             outcome?;
-            return state
-                .held
-                .as_ref()
-                .filter(|held| held.started >= read_started && self.young(held))
-                .map(|held| held.head.clone())
+            return order::hand_over_strong(self.held_now(&state), read_started)
                 .ok_or(StorageError::StorageUnavailable);
         }
     }
