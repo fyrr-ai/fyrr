@@ -37,7 +37,9 @@
             ],
             "items": {
               "type": "number"
-            }
+            },
+            "maxItems": 8192,
+            "minItems": 1
           },
           "vectors": {
             "type": [
@@ -48,7 +50,9 @@
               "type": "array",
               "items": {
                 "type": "number"
-              }
+              },
+              "minItems": 1,
+              "maxItems": 8192
             },
             "maxItems": 32,
             "minItems": 1

@@ -536,6 +536,27 @@ fn validation_enforces_bytes_relations_and_bounds() {
     assert!(search(json!({"order":"updated_at"})).is_ok());
     let api = common::read_json("schemas/openapi.json");
     let mcp = tool("search");
+    let schemas = &api["components"]["schemas"];
+    for schema in [
+        &mcp["inputSchema"],
+        &schemas["QueryRequest"],
+        &schemas["SubQuery"],
+    ] {
+        let fields = &schema["properties"];
+        for vector in [&fields["vector"], &fields["vectors"]["items"]] {
+            assert_eq!(vector["minItems"], 1);
+            assert_eq!(vector["maxItems"], DIMENSIONS_MAX);
+        }
+    }
+    let query = jsonschema::validator_for(&published("query")).unwrap();
+    for body in [
+        json!({"query":"a","fields":{"include":[]}}),
+        json!({"query":"a","boosts":[{"function":0,"attribute":"a","weight":1,"midpoint":1}]}),
+        json!({"query":"a","boosts":[{"function":"attribute","attribute":"a","weight":1,"midpoint":0}]}),
+    ] {
+        assert!(!query.is_valid(&body), "{body}");
+        assert!(!accepted("query", &body), "{body}");
+    }
     for (field, limit) in [
         ("sources", 512),
         ("source_types", 512),
@@ -895,6 +916,7 @@ fn bound_examples(name: &str) -> Vec<Value> {
                "exclude": [{"source_id": "s", "root_id": "r"}],
                "phrase": {"text": "p", "slop": 0}, "deadline_ms": 1, "filter": filter}),
         json!({"queries": ["a", "b"]}),
+        json!({"vector": [0.5]}),
         json!({"vectors": [[0.5]], "vector_attribute": "v"}),
         json!({"order_by": [{"field": "f", "direction": "asc"}], "limit": 1, "offset": 0}),
     ];
@@ -911,7 +933,7 @@ fn bound_examples(name: &str) -> Vec<Value> {
     let mut examples = match name {
         "search" => search.to_vec(),
         "query" => [
-            json!({"query": "q", "rerank": {"attribute": "a", "query": "r"},
+            json!({"query": "q", "fields": {"include": ["a"]}, "rerank": {"attribute": "a", "query": "r"},
                    "query_fuzziness": 1, "query_attributes": [{"attribute": "a", "weight": 1}],
                    "contains": [{"attribute": "a", "all": "x"}],
                    "boosts": [{"function": "attribute", "attribute": "a", "weight": 1, "midpoint": 1}],
@@ -923,6 +945,7 @@ fn bound_examples(name: &str) -> Vec<Value> {
             json!({"sub_queries": [{"query": "q", "vector_attribute": "v", "limit": 1,
                                     "filter": filter}]}),
             json!({"sub_queries": [{"vectors": [[0.5]], "vector_attribute": "v", "limit": 1}]}),
+            json!({"sub_queries": [{"vector": [0.5], "limit": 1}]}),
         ]
         .into_iter()
         .chain(search)
