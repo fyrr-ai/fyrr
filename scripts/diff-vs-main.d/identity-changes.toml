@@ -57,7 +57,8 @@ name = "start the reader"
 background = "reader"
 host = "worker"
 run = ["reader", "serve"]
-ready = "/readyz"
+# Count the first query after prewarm has finished its index reads.
+ready = { path = "/readyz", field = "warm_ready" }
 snapshot = false
 
 [[step]]
