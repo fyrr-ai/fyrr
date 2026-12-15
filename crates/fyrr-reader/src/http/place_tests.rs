@@ -12,7 +12,7 @@ fn live_u8(_: &u8) -> bool {
 fn a_place_is_made_by_closing_an_idle_namespace_only() {
     let mut open = Open::<u8>::new();
     let a = place(&mut open, "a", true, 2, live_u8).0.unwrap().unwrap();
-    assert!(a.set(Arc::new(1)).is_ok());
+    assert!(a.set(Ok(Arc::new(1))).is_ok());
     // `b` is held by nothing once its place is dropped.
     place(&mut open, "b", true, 2, live_u8).0.unwrap();
     assert_eq!(names(&open), ["a", "b"]);
@@ -23,7 +23,7 @@ fn a_place_is_made_by_closing_an_idle_namespace_only() {
     assert_eq!(place(&mut open, "d", true, 2, live_u8).0.unwrap_err(), Busy);
     assert_eq!(names(&open), ["a", "c"]);
     // A namespace that a request still serves is not idle either.
-    let serving = a.get().unwrap().clone();
+    let serving = a.get().unwrap().clone().unwrap();
     drop((a, c));
     assert!(place(&mut open, "d", true, 2, live_u8).0.unwrap().is_some());
     assert_eq!(names(&open), ["a", "d"]);
@@ -53,7 +53,7 @@ fn an_idle_namespace_is_closed_but_for_the_one_that_asks() {
     let mut open = Open::<u8>::new();
     for name in ["a", "b"] {
         let cell = place(&mut open, name, true, 3, live_u8).0.unwrap().unwrap();
-        assert!(cell.set(Arc::new(1)).is_ok());
+        assert!(cell.set(Ok(Arc::new(1))).is_ok());
     }
     assert_eq!(
         close_idle(&mut open, Some("a"), live_u8)
@@ -82,7 +82,7 @@ fn a_failed_open_is_not_an_idle_namespace() {
         .0
         .unwrap()
         .unwrap();
-    assert!(served.set(Arc::new(1)).is_ok());
+    assert!(served.set(Ok(Arc::new(1))).is_ok());
     drop(served);
     place(&mut open, "failed", false, 2, live_u8).0.unwrap();
     assert_eq!(names(&open), ["served", "failed"]);
@@ -107,10 +107,10 @@ fn a_closed_namespace_is_evicted_instead_of_poisoning_its_slot() {
     let mut open = Open::<AtomicBool>::new();
     let a = place(&mut open, "a", true, 2, live).0.unwrap().unwrap();
     let a_state = Arc::new(AtomicBool::new(true));
-    assert!(a.set(a_state.clone()).is_ok());
+    assert!(a.set(Ok(a_state.clone())).is_ok());
     let b = place(&mut open, "b", true, 2, live).0.unwrap().unwrap();
     let b_state = Arc::new(AtomicBool::new(true));
-    assert!(b.set(b_state.clone()).is_ok());
+    assert!(b.set(Ok(b_state.clone())).is_ok());
 
     // `a` closes while a caller still holds `a` and `a_state`: lookup evicts
     // it instead of returning the dead entry or bumping it to MRU.
@@ -125,7 +125,7 @@ fn a_closed_namespace_is_evicted_instead_of_poisoning_its_slot() {
     // room for `c` without failing with `Busy`.
     let dead = place(&mut open, "dead", true, 2, live).0.unwrap().unwrap();
     let dead_state = Arc::new(AtomicBool::new(false));
-    assert!(dead.set(dead_state).is_ok());
+    assert!(dead.set(Ok(dead_state)).is_ok());
     assert_eq!(names(&open), ["b", "dead"]);
     assert!(close_idle(&mut open, None, live).is_none());
     let (created, evicted) = place(&mut open, "c", true, 2, live);
