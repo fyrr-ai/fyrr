@@ -465,7 +465,8 @@
               "type": "array",
               "items": {
                 "$ref": "#/$defs/Filter"
-              }
+              },
+              "minItems": 1
             }
           },
           "required": [
@@ -480,7 +481,8 @@
               "type": "array",
               "items": {
                 "$ref": "#/$defs/Filter"
-              }
+              },
+              "minItems": 1
             }
           },
           "required": [

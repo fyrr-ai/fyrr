@@ -19,7 +19,7 @@ use fyrr_core::mcp::{
 };
 use fyrr_core::provider::SDK_SERIES;
 use fyrr_core::publication::{HistoryCut, PolicyArtifact};
-use fyrr_core::schemas::config_schema;
+use fyrr_core::schemas::{config_schema, filter_scalar, filter_value};
 use fyrr_core::version::Contract;
 
 /// One generated file and its path relative to the repository root.
@@ -101,22 +101,9 @@ fn operation(
 /// Reuse the derived field name, operators and recursive groups for writes,
 /// where a comparison may also name a value of the incoming row.
 fn filter_schemas(schemas: &mut serde_json::Map<String, Value>) {
-    use fyrr_core::limits::{mcp::MAX_FILTER_VALUES, schema::MAX_VALUE_BYTES};
-
+    schemas.insert("FilterScalar".into(), filter_scalar());
     let scalar = json!({"$ref":"#/components/schemas/FilterScalar"});
-    schemas.insert(
-        "FilterScalar".into(),
-        json!({"anyOf":[
-            {"type":"string","maxLength":MAX_VALUE_BYTES},
-            {"type":"boolean"}, {"type":"number"}, {"type":"integer"}, {"type":"null"}
-        ]}),
-    );
-    schemas.insert(
-        "FilterValue".into(),
-        json!({"anyOf":[scalar, {
-            "type":"array", "minItems":1, "maxItems":MAX_FILTER_VALUES, "items":scalar
-        }]}),
-    );
+    schemas.insert("FilterValue".into(), filter_value(&scalar));
     let comparison = schemas.get_mut("Comparison").unwrap();
     let value = json!({"$ref":"#/components/schemas/FilterValue"});
     comparison["properties"]["value"] = value.clone();
@@ -130,18 +117,7 @@ fn filter_schemas(schemas: &mut serde_json::Map<String, Value>) {
         json!({"anyOf":[value, {"$ref":"#/components/schemas/RowReference"}]});
     schemas.insert("WriteComparison".into(), write);
 
-    let filter = schemas.get_mut("Filter").unwrap();
-    for variant in filter["anyOf"].as_array_mut().unwrap() {
-        for key in ["and", "or"] {
-            if let Some(items) = variant
-                .get_mut("properties")
-                .and_then(|props| props.get_mut(key))
-            {
-                items["minItems"] = 1.into();
-            }
-        }
-    }
-    let mut condition = filter.clone();
+    let mut condition = schemas["Filter"].clone();
     let reference = json!({"$ref":"#/components/schemas/WriteCondition"});
     for variant in condition["anyOf"].as_array_mut().unwrap() {
         if variant["$ref"] == "#/components/schemas/Comparison" {

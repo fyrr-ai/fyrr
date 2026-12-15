@@ -345,7 +345,8 @@
                     "type": "array",
                     "items": {
                       "$ref": "#/$defs/Filter"
-                    }
+                    },
+                    "minItems": 1
                   }
                 },
                 "required": [
@@ -360,7 +361,8 @@
                     "type": "array",
                     "items": {
                       "$ref": "#/$defs/Filter"
-                    }
+                    },
+                    "minItems": 1
                   }
                 },
                 "required": [
@@ -411,7 +413,57 @@
                       "contains_none"
                     ]
                   },
-                  "value": true
+                  "value": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 4096,
+                            "x-maxUtf8Bytes": 4096
+                          },
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "maxLength": 4096,
+                              "x-maxUtf8Bytes": 4096
+                            },
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
                 },
                 "required": [
                   "field",
@@ -1587,7 +1639,8 @@
                     "type": "array",
                     "items": {
                       "$ref": "#/$defs/Filter"
-                    }
+                    },
+                    "minItems": 1
                   }
                 },
                 "required": [
@@ -1602,7 +1655,8 @@
                     "type": "array",
                     "items": {
                       "$ref": "#/$defs/Filter"
-                    }
+                    },
+                    "minItems": 1
                   }
                 },
                 "required": [
@@ -1653,7 +1707,57 @@
                       "contains_none"
                     ]
                   },
-                  "value": true
+                  "value": {
+                    "anyOf": [
+                      {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 4096,
+                            "x-maxUtf8Bytes": 4096
+                          },
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "maxLength": 4096,
+                              "x-maxUtf8Bytes": 4096
+                            },
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
                 },
                 "required": [
                   "field",

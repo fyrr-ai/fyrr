@@ -1074,6 +1074,10 @@ The counts are those of the publication that holds the request, whatever a
 later one writes. Like the counts of patches, these are best effort: a change that a later
 request of the same publication replaces or deletes counts as skipped.
 
+`delete_where` and `patch_where` use the same [datetime range comparisons](mcp-tools.md#filters)
+as reads. A bound between stored microseconds can select a different document
+set than a bound rounded to a whole microsecond.
+
 `delete_where` and `patch_where` need an [API key](identity.md#identityapi_keys)
 with the `admin` role besides `write`: how many documents a filter matches, and
 whether it matches more than the bound below, tells something about documents
