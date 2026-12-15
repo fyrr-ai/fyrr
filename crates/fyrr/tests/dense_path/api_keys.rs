@@ -1886,6 +1886,25 @@ async fn namespaces_opened_by_path_stay_inside_the_memory_budget() {
     // the envelope was taken from the budget: both are read from a reader
     // with the default budget.
     let text = std::fs::read_to_string(&deployment.worker).unwrap();
+    // The in-process reader can hold the remaining permits exactly, without
+    // racing startup RSS or a request that frees its memory.
+    let pressure = deployment.root.join("pressure-reader.toml");
+    let http = key_http(&"127.0.0.1:0".parse().unwrap(), "http://127.0.0.1:1");
+    std::fs::write(&pressure, format!("{text}{http}")).unwrap();
+    let output = Command::new(std::env::var_os("FYRR_ROUTING_TEST_BINARY").unwrap())
+        .args([
+            "http::scheduler_tests::an_exhausted_open_only_evicts_an_idle_namespace_on_storage",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("FYRR_TEST_EMBED_CONFIG", &pressure)
+        .env("FYRR_TEST_SIBLINGS", json!(&names[..3]).to_string())
+        .env(key.variable, &key.secret)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
     let mut probe = Reader::start_appended(&deployment.worker, &deployment.root, key_http).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let log = probe.stderr_text();

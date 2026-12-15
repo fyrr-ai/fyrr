@@ -247,6 +247,14 @@
       "full:fyrr:test:integration/dense_path::storage_budget::prewarm::a_version_published_during_a_prewarm_is_warmed_in_its_place": {"tier": "full", "seconds": 30.2},
       "full:fyrr:test:integration/dense_path::storage_budget::prewarm::an_http_reader_with_api_keys_reads_them_once_per_version_check": {"tier": "full", "seconds": 43.9},
       "full:fyrr:test:integration/dense_path::storage_budget::prewarm::warming_fills_the_vector_index_files_before_the_others": {"tier": "full", "seconds": 14.0}
+    },
+    "children": {
+      "full:fyrr-reader:lib:fyrr_reader/http::scheduler_tests::an_exhausted_open_only_evicts_an_idle_namespace_on_storage": {
+        "tier": "full",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::api_keys::namespaces_opened_by_path_stay_inside_the_memory_budget"
+        ]
+      }
     }
   },
   "local-publication-lifecycle": {

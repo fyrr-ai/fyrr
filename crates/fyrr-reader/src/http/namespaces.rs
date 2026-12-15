@@ -401,19 +401,28 @@ impl Namespaces {
                         _permit: permit,
                     };
                     let reader = loop {
-                        let reader = crate::search::PreparedReader::open_in(
+                        let reader = match crate::search::PreparedReader::open_in(
                             config.clone(),
                             this.budget.clone(),
                             crate::generation::AUTHORIZATION_CACHE_MAX_BYTES / MAX_OPEN_NAMESPACES,
                             Some(mirror.clone()),
                         )
-                        .await?;
-                        let funded = reader.readiness_state();
-                        if funded.state != crate::generation::GenerationState::Cold
-                            && !funded.cache_degraded
+                        .await
                         {
-                            break reader;
-                        }
+                            Ok(reader) => {
+                                let funded = reader.readiness_state();
+                                if funded.state != crate::generation::GenerationState::Cold
+                                    && !funded.cache_degraded
+                                {
+                                    break reader;
+                                }
+                                Some(reader)
+                            }
+                            // Even the cold claim needs room. Only temporary
+                            // pressure can improve when an idle reader stops.
+                            Err(PreparationBudgetExhausted) => None,
+                            Err(error) => return Err(error),
+                        };
                         // The envelope is shared by every open namespace: one it
                         // cannot fund in full takes the memory of the least
                         // recently used one that serves nothing, once that has ended.
@@ -425,10 +434,8 @@ impl Namespaces {
                                 drop(reader);
                                 let _ = tokio::time::timeout(IO_TIMEOUT, closed).await;
                             }
-                            CloseOutcome::EvictedDead => {
-                                drop(reader);
-                            }
-                            CloseOutcome::None => break reader,
+                            CloseOutcome::EvictedDead => {}
+                            CloseOutcome::None => break reader.ok_or(Busy)?,
                         }
                     };
                     let admission = Served::admission_of(&reader, this.api_keys.clone());

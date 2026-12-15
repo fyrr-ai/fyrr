@@ -52,9 +52,11 @@ warms again once a namespace has ended or 5 seconds have passed: if the files of
 the one that was closed are then still in use, it may ask for one more. With no such namespace it is read from storage
 without keeping the files, which is slower and as correct. The 8 share the
 reader's `reader.memory_max_bytes` with
-the configured namespace: a namespace that the memory left cannot fund in full
-closes the least recently used one that serves no request, and opens again, so
-the open ones stay inside the budget. Each gets an eighth of the 128 MiB
+the configured namespace. If a namespace cannot open with its full budget, the
+reader closes the least recently used idle namespace and retries. With no idle
+namespace left, the reader serves with the available memory if it can open a
+cold generation. Otherwise it answers `503 busy` while the memory is in use.
+Each gets an eighth of the 128 MiB
 subject cache the configured namespace has, so together they add one more cache
 budget of the configured size; a reader with API keys takes the memory of those
 caches from `reader.memory_max_bytes` too. One that has served no request for
