@@ -3,7 +3,6 @@
 
 use fyrr_core::Contract;
 use fyrr_core::config::Config;
-use fyrr_core::identity::ApiKeysArtifact;
 use fyrr_core::limits::digest;
 use fyrr_core::publication::{GenerationPointer, ServingHead};
 use fyrr_storage::StorageError;
@@ -235,9 +234,13 @@ impl<T> ArtifactCache<T> {
 /// start time, but a later start can still see an earlier snapshot. Within
 /// one incarnation the held content, identity and policy never move back.
 ///
-/// Deployment keys have the same age limit but no publication sequence.
-/// Conflicting concurrent reads invalidate the held grants until a fresh
-/// read can establish which key set is current.
+/// Snapshots that cannot be ordered are never held: a head of another
+/// incarnation than a read that ended during its GET saw (incarnations have
+/// no generation order), or deployment keys that differ from the held ones,
+/// or meet none, while reads overlap (keys have the same age limit but no
+/// publication sequence). Such a read drops the held head and reads once
+/// more, so that a fresh read establishes which snapshot is current; if
+/// that read cannot be ordered either, it fails.
 #[derive(Debug, Clone)]
 pub(crate) struct HeadCache<T = ServingHead> {
     pub(super) max_age: std::time::Duration,
@@ -259,12 +262,19 @@ struct HeadState<T> {
     /// even if a later failed read clears `held` so stale incarnations cannot
     /// overwrite `ArtifactCache` during transient storage errors.
     latest_incarnation: Option<String>,
-    /// Latest start time of a completed read that orders cache updates.
-    /// A regressing snapshot advances this without refreshing `held`.
+    /// Latest start time of a completed read that orders cache updates, or
+    /// the time a read that could not be ordered ended: no read that started
+    /// before it is held. A regressing snapshot advances this without
+    /// refreshing `held`.
     latest: Option<tokio::time::Instant>,
-    /// Counts successful key reads, including those overtaken by a later
-    /// start. A failed GET observes no snapshot to compare.
-    key_reads: u64,
+    /// Counts successful reads, including those overtaken by a later start,
+    /// so a read can tell that another one ended during its GET. A failed GET
+    /// observes no snapshot to compare.
+    reads: u64,
+    /// The incarnation the last successful head read saw, held or not. A read
+    /// that another one overlapped and that sees a different one cannot be
+    /// ordered; it then forgets this, so the same disagreement fails no other.
+    read_incarnation: Option<String>,
     /// The shared read in flight and when it was started. Its task removes
     /// it when it ends, so a finished read is never handed to a later check.
     reading: Option<(tokio::time::Instant, SharedHeadRead<T>)>,
@@ -278,7 +288,8 @@ impl<T> Default for HeadState<T> {
             held: None,
             latest_incarnation: None,
             latest: None,
-            key_reads: 0,
+            reads: 0,
+            read_incarnation: None,
             reading: None,
             strong_reading: None,
         }
@@ -320,6 +331,7 @@ impl HeadCache {
             if !cache.force_read {
                 state.latest_incarnation = Some(head.incarnation.clone());
             }
+            state.read_incarnation = Some(head.incarnation.clone());
             state.held = Some(HeldHead {
                 started,
                 started_at,
@@ -525,8 +537,8 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     /// returns the held copy if a read that started at or after `arrived`
     /// already succeeded and is still young; otherwise shares an in-flight
     /// strong read or starts one on its own task. Updates `held` on success,
-    /// and on storage error preserves a young copy unless concurrent key
-    /// reads have already invalidated it.
+    /// and on storage error preserves a young copy unless concurrent reads
+    /// that could not be ordered have already invalidated it.
     pub(crate) async fn read_strong(
         &self,
         store: &Arc<dyn ObjectStore>,
@@ -598,7 +610,9 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     /// A version check, a refresh, SIGHUP and the opening of a generation
     /// read here. A storage error drops a head whose read started earlier.
     /// A snapshot that would regress the cache is refused without replacing
-    /// or refreshing the held head.
+    /// or refreshing the held head. One that cannot be ordered against a read
+    /// that overlapped it drops the held head and is read once more; if the
+    /// second read cannot be ordered either, it fails.
     pub(crate) async fn read_fresh(
         &self,
         store: &dyn ObjectStore,
@@ -618,27 +632,42 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     ) -> HeadRead<T> {
         let mut retry = true;
         loop {
-            let revision = (T::NAME == ApiKeysArtifact::NAME)
-                .then(|| crate::sync::lock(&self.state).key_reads);
+            let revision = crate::sync::lock(&self.state).reads;
             let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
             let outcome = read_contract::<T>(store, &root.clone().join(self.file))
                 .await
                 .map(Arc::new);
             let serving = outcome.as_deref().ok().and_then(as_serving_head);
             let mut state = crate::sync::lock(&self.state);
-            // A later GET may have captured the older key set. When reads
+            // A later GET may have captured the older snapshot. When reads
             // overlap, neither their start nor completion order can settle a
-            // disagreement. Drop both snapshots and read once after the conflict.
-            if let (Some(before), Ok(keys)) = (revision, &outcome) {
-                let overlap = before != state.key_reads;
-                state.key_reads += 1;
-                if overlap && state.held.as_ref().is_none_or(|held| held.head != *keys) {
+            // disagreement on the key set or on the incarnation. Drop both
+            // snapshots and read once after the conflict.
+            if let Ok(snapshot) = &outcome {
+                let overlap = revision != state.reads;
+                state.reads += 1;
+                let unordered = overlap
+                    && match serving {
+                        Some(incoming) => state
+                            .read_incarnation
+                            .as_ref()
+                            .is_some_and(|seen| *seen != incoming.incarnation),
+                        None => state
+                            .held
+                            .as_ref()
+                            .is_none_or(|held| held.head != *snapshot),
+                    };
+                if unordered {
                     state.held = None;
+                    state.read_incarnation = None;
                     state.latest = Some(tokio::time::Instant::now());
                     if std::mem::take(&mut retry) {
                         continue;
                     }
                     return (started, Err(StorageError::StorageUnavailable));
+                }
+                if let Some(incoming) = serving {
+                    state.read_incarnation = Some(incoming.incarnation.clone());
                 }
             }
             let latest = state.latest.is_none_or(|latest| latest <= started);
