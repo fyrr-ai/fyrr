@@ -468,26 +468,23 @@ impl PreparedReader {
         }
         let newer = head.policy != self.head.policy || head.identity != self.head.identity;
         let certified = self.namespace.config.reader.http.is_none()
-            && finished.scope.http_key().is_none()
-            && finished.rows.complete().is_some()
-            && finished.scope.identity_for_refresh() == Some(&head.identity);
+            && finished.scope.admitted_stdio(&head.identity)
+            && finished.rows.complete().is_some();
         if !certified && !newer {
             return;
         }
         self.head = finished.head;
         self.policy = finished.policy;
         self.identity = finished.identity;
-        if certified {
-            if newer
-                || self.rows.complete().is_none()
-                || (finished.rows.maps_enabled() && !self.rows.maps_enabled())
-            {
-                self.scope = finished.scope;
-                self.rows = finished.rows;
-            }
-        } else {
+        if !certified {
             self.scope.refuse();
             self.rows = RowSelection::Pending;
+        } else if newer
+            || self.rows.complete().is_none()
+            || (finished.rows.maps_enabled() && !self.rows.maps_enabled())
+        {
+            self.scope = finished.scope;
+            self.rows = finished.rows;
         }
     }
     /// Verify all immutable mirror inputs before advertising warm readiness.
