@@ -497,8 +497,9 @@ fn responses() -> Vec<Case> {
         items: 1,
         dims: 496,
     });
-    // The tightest body the fuzzer found: a late-escaped string as the first
-    // item, after `data` has reserved its items.
+    // A valid JSON variant of the tightest body the fuzzer found: a
+    // late-escaped string as the first item, after `data` has reserved its
+    // items.
     let late = format!(r#"{{"data":["{}\n"]}}"#, "a".repeat(66_033));
     assert_eq!(late.len(), body_limit(2, 8));
     cases.push(Case {
