@@ -243,6 +243,9 @@ pub(crate) struct RequestState {
     /// The grant of the request currently running on this reader copy, set
     /// before tool execution and cleared immediately after.
     pub(crate) grant: Option<crate::auth::RequestGrant>,
+    /// Whether the request has read its grant in `request_prologue`. Nothing
+    /// before that depends on a selected row.
+    pub(crate) granted: bool,
 }
 
 #[allow(clippy::cast_possible_truncation)] // Preserve native fragment-key bit extraction.

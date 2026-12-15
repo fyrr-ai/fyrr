@@ -293,8 +293,10 @@ async fn deliver<T>(
     } else if matches!(
         result,
         Err(DeadlineExceeded | Cancelled | AuthorizationUnavailable)
-    ) {
-        // Already settled without revealing anything about selected rows.
+    ) || (result.is_err() && !reader.current.granted)
+    {
+        // Already settled, or refused before the request read its grant:
+        // neither reveals anything about selected rows.
         result
     } else {
         // Even a scan limit error can reveal the size of the old grant.

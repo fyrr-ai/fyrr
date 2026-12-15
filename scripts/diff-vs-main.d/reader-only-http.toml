@@ -164,7 +164,3 @@ why = "The refresh reports the memory and cumulative bytes read by each reader p
 [[expect]]
 match = '^overlap a strong key read with a refresh \| (request GET ok|requests by kind GET) api-keys\.json: 2 -> 3$'
 why = "A fresh GET resolves disagreement between the two overlapping reads of the key set."
-
-[[expect]]
-match = '^start the reader > refresh the deployment keys \| answer\.mirror_hits: (111 -> 113|113 -> 111)$'
-why = "Two main-vs-main runs reported 111 and 113 local mirror hits at refresh with identical per-step storage requests."

@@ -88,6 +88,7 @@ impl PreparedReader {
         let stage = Instant::now();
         let mut telemetry = Telemetry::default();
         self.refresh_authorization().await?;
+        self.current.granted = true;
         // An HTTP request has no rights before its subject is bound.
         if self.namespace.config.reader.http.is_some() && self.scope.principal().is_none() {
             return Err(AuthorizationUnavailable);
