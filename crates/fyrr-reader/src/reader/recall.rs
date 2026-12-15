@@ -8,8 +8,7 @@ impl PreparedReader {
     ) -> RecallSample {
         RecallSample {
             completion,
-            identity: self.head.identity.clone(),
-            policy: self.head.policy.clone(),
+            head: self.head.clone(),
             expires,
         }
     }
@@ -20,8 +19,8 @@ impl PreparedReader {
             Err(StorageUnavailable) => return Err(StorageUnavailable),
             _ => return Err(AuthorizationUnavailable),
         }
-        if self.head.identity != sample.identity
-            || self.head.policy != sample.policy
+        if self.head.identity != sample.head.identity
+            || self.head.policy != sample.head.policy
             || sample.expires.is_some_and(|expiry| {
                 !crate::auth::unexpired(expiry, fyrr_core::clock::now().timestamp())
             })
@@ -244,7 +243,6 @@ pub(super) fn recall_at_k(
 
 pub(crate) struct RecallSample {
     completion: DenseCompletion,
-    identity: GenerationPointer,
-    policy: GenerationPointer,
+    head: Arc<ServingHead>,
     expires: Option<i64>,
 }

@@ -2332,8 +2332,9 @@ impl PreparedReader {
     /// Marks `eligible` rows as admitted for an HTTP principal under the
     /// current head identity in unit tests.
     pub(crate) fn admit_synthetic_rows(&mut self, eligible: RowAddrMask) {
-        self.head.policy.generation = self.policy.generation;
-        self.head.identity.generation = self.identity.generation;
+        let head = Arc::make_mut(&mut self.head);
+        head.policy.generation = self.policy.generation;
+        head.identity.generation = self.identity.generation;
         let principal = self.identity.principals[0].key.clone();
         self.scope.begin(&crate::auth::AuthenticatedSubject {
             key: principal.clone(),
@@ -2432,7 +2433,7 @@ async fn synthetic_reader_in(
         }),
         dataset,
         manifest,
-        head,
+        head: Arc::new(head),
         policy,
         identity,
         scope: scope::RequestScope::new(false),
@@ -3155,6 +3156,7 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
     let mut sibling = reader.request();
     assert!(sibling.rows.maps_enabled());
     assert!(Arc::ptr_eq(&reader.generation, &sibling.generation));
+    assert!(Arc::ptr_eq(&reader.head, &sibling.head));
 
     let warm = reader.settle_roots().await.unwrap();
     assert!(!warm);

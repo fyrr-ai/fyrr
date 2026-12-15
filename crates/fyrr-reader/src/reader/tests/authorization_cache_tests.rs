@@ -1632,7 +1632,7 @@ async fn authorization_cache_budget_on_storage() {
     let cache = reader.namespace.admission_cache.clone();
     let hooks = reader.test_hooks.clone();
     hooks.cache_warming.enabled.store(true, Ordering::SeqCst);
-    let mut head = reader.head.clone();
+    let mut head = reader.head.as_ref().clone();
     let mut manifest = reader.manifest.as_ref().clone();
     let old_publication = manifest.publication_id.clone();
     let mut subjects = cache_subjects(&config, &head.identity);
@@ -1997,7 +1997,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     let head = old.fresh_head().await.unwrap();
     let new = PreparedReader::reopen(
         old.namespace.clone(),
-        Arc::unwrap_or_clone(head),
+        head,
         Arc::downgrade(&old.generation.publication.native_session),
         old.providers().clone(),
     )
@@ -2059,7 +2059,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     let head = older.fresh_head().await.unwrap();
     let mut newer = PreparedReader::reopen(
         older.namespace.clone(),
-        Arc::unwrap_or_clone(head),
+        head,
         Arc::downgrade(&older.generation.publication.native_session),
         older.providers().clone(),
     )

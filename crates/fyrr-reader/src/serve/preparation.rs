@@ -167,13 +167,8 @@ pub(super) fn prepare_version(
                     }
                 }
             }
-            let prepared = PreparedReader::reopen(
-                namespace,
-                Arc::unwrap_or_clone(head),
-                session,
-                context.providers,
-            )
-            .await?;
+            let prepared =
+                PreparedReader::reopen(namespace, head, session, context.providers).await?;
             #[cfg(test)]
             let prepared = {
                 let mut prepared = prepared;

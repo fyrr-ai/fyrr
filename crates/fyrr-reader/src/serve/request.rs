@@ -161,7 +161,7 @@ impl Job {
             ToolCall::Search(args) => !args.is_listing(),
             ToolCall::Fetch(_) | ToolCall::Recall(_) => true,
         };
-        let granted = grant(&reader.head);
+        let granted = reader.head.clone();
         let bound = bounded(&self.timing, reader.bind_subject(subject, needs_mask)).await;
         settle(reader, granted, bound).await
     }
@@ -200,7 +200,7 @@ pub(super) async fn execute(
     } else if Instant::now() >= timing.deadline {
         Err(DeadlineExceeded)
     } else {
-        let granted = grant(&reader.head);
+        let granted = reader.head.clone();
         reader.current.grant = job
             .subject
             .as_ref()
@@ -377,7 +377,7 @@ mod completion_grant_tests {
         remote
             .put(
                 &root.clone().join("head.json"),
-                write_contract(&reader.head).into(),
+                write_contract(reader.head.as_ref()).into(),
             )
             .await
             .unwrap();
