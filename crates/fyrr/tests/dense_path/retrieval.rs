@@ -197,6 +197,97 @@ async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
 
 #[tokio::test]
 #[ignore = "real executable, reader libtest and local storage; scripts/ci"]
+async fn retrieval_publication_probe_widening_on_storage() {
+    use fyrr_core::directory::{DirectoryGroup, DirectoryUser};
+    let (config, root) = setup();
+    // About 52 partitions of 32 rows: `allowed` and `denied` hold the same 768
+    // documents, `tenth` every fifth of them again.
+    let tenth = root.join("tenth");
+    std::fs::create_dir(&tenth).unwrap();
+    for row in (0..768).step_by(5) {
+        let text = format!("fixture document {row}");
+        std::fs::write(tenth.join(format!("{row}.txt")), text).unwrap();
+    }
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "[namespace]\n",
+        "[namespace]\ndense_partition_rows = 32\n",
+        1,
+    );
+    let text = format!(
+        "{text}\n[[sources]]\nid='tenth'\ntype='local-files'\npermissions='fixed'\nreaders=['grp:tenth']\n[sources.scope]\npaths=['{}']\n",
+        tenth.display()
+    );
+    std::fs::write(&config, &text).unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    let loaded = fyrr_core::config::load(&config).unwrap().config;
+    let mut directory = super::directory::snapshot(&loaded, "scim");
+    let cohorts: [(&str, &[&str]); 3] = [
+        ("tenth", &["grp:tenth"]),
+        ("half", &["grp:allow", "grp:tenth"]),
+        ("full", &["grp:allow", "grp:deny", "grp:tenth"]),
+    ];
+    let key =
+        |cohort: &str| principal_hash(&loaded, "key", &format!("fixture-{cohort}@example.test"));
+    for (cohort, _) in cohorts {
+        directory.users.push(DirectoryUser {
+            key: key(cohort),
+            token: principal_hash(
+                &loaded,
+                "tok",
+                &format!("usr:fixture-{cohort}@example.test"),
+            ),
+            active: true,
+            aliases: Vec::new(),
+            subjects: Vec::new(),
+        });
+    }
+    for token in ["grp:allow", "grp:deny", "grp:tenth"] {
+        directory.groups.push(DirectoryGroup {
+            token: principal_hash(&loaded, "tok", token),
+            members: cohorts
+                .iter()
+                .filter(|(_, groups)| groups.contains(&token))
+                .map(|(cohort, _)| key(cohort))
+                .collect(),
+        });
+    }
+    super::directory::pulled(&config, &directory);
+    let output = run(&config, &["writer", "sync"]);
+    assert!(output.status.success(), "{}", report(&output));
+    success(&config, &["writer", "commit"]);
+    let test_binary = std::env::var_os("FYRR_ROUTING_TEST_BINARY")
+        .expect("reader libtest built by real-S3 setup");
+    for (cohort, _) in cohorts {
+        let cohort_config = root.join(format!("{cohort}.toml"));
+        let cohort_text = text.replace_exactly(
+            "stdio_user = \"fixture-subject\"",
+            &format!("stdio_user = \"fixture-{cohort}@example.test\""),
+            1,
+        );
+        std::fs::write(&cohort_config, cohort_text).unwrap();
+        let output = Command::new(&test_binary)
+            .args([
+                "search::filtered_ann_tests::probe_widening_on_storage",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("FYRR_TEST_ROUTING_CONFIG", &cohort_config)
+            .output()
+            .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::write(root.join(format!("probe-widening-{cohort}.log")), &log).unwrap();
+        assert!(output.status.success(), "{cohort}: {log}");
+        assert!(log.contains("1 passed; 0 failed"), "{cohort}: {log}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "real executable, reader libtest and local storage; scripts/ci"]
 async fn retrieval_publication_authorization_cache_budget_on_storage() {
     use fyrr_core::directory::{DirectoryGroup, DirectoryUser};
     let (config, root) = setup();

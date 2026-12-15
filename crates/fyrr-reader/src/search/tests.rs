@@ -1151,6 +1151,28 @@ fn pinned_publication_serves_only_its_own_namespace_incarnation() {
 }
 
 #[test]
+fn the_earlier_stop_scales_nprobes_by_the_share_of_rows_a_subject_reads() {
+    let map = |admitted: u32| PartitionMap {
+        segment: String::new(),
+        admitted: vec![admitted; 100],
+        indexed_rows: 100 * 500,
+        foreign: false,
+    };
+    // A tenth of the rows: 256 x 10^0.35 = 573.1 partitions holding the pool.
+    assert_eq!(map(50).widened(256, 40, 0.35), Some((574, 40)));
+    assert_eq!(map(50).widened(256, 40, 0.0), Some((256, 40)));
+    assert_eq!(map(50).widened(256, 40, 0.999), Some((2_555, 40)));
+    // Fewer rows than the pool: all of them.
+    assert_eq!(map(1).widened(256, 400, 0.35), Some((2_254, 100)));
+    // Every row, no row, or a widening of 1: no earlier stop.
+    for widening in [0.0, 0.35, 1.0] {
+        assert_eq!(map(500).widened(256, 40, widening), None);
+        assert_eq!(map(0).widened(256, 40, widening), None);
+    }
+    assert_eq!(map(50).widened(256, 40, 1.0), None);
+}
+
+#[test]
 fn filtered_index_search_reads_fewer_bytes_than_the_exact_scan() {
     use super::dense::ProbePlan;
     let map = |admitted: u32| PartitionMap {

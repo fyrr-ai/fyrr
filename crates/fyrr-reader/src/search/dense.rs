@@ -1166,6 +1166,7 @@ impl PreparedReader {
             key
         };
         let nprobes = self.namespace.config.vector_nprobes();
+        let widening = self.namespace.config.reader.probe_widening;
         let cosine_routing =
             self.current.filter.is_none() && self.namespace.config.vector_search().cosine_routing;
         let tasks = scoring_tasks(
@@ -1216,6 +1217,11 @@ impl PreparedReader {
             } else {
                 ranking.insert(partition_order(index.as_ref(), &query, cosine_routing)?)
             };
+            // A request filter keeps its own probe target and cost model.
+            let widened = match self.current.filter {
+                None => map.widened(nprobes, shortlist, widening),
+                Some(_) => None,
+            };
             let (selected, selected_distances, _) = take_probes(
                 partitions
                     .values()
@@ -1225,8 +1231,10 @@ impl PreparedReader {
                 &map.admitted,
                 nprobes,
                 plan.target(map, nprobes),
+                widened,
             );
             let count = selected.len();
+            crate::metrics::add(&crate::metrics::DENSE_PARTITIONS, &[], count as i64);
             let index = index.clone();
             let metrics = Arc::clone(&metrics);
             // A segment whose files hold rows another segment answers for admits only its own

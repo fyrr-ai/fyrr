@@ -13,6 +13,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   closed code of the error: `writer_service event=maintenance_failed
   namespace=NAME code=CODE`, with `cause=CATEGORY` for storage errors as other
   events have.
+- A caller who may read only part of the rows searches fewer vector-index
+  partitions: past `nprobes`, the search of a segment can stop after
+  `nprobes` × (1 ÷ readable share)^`reader.probe_widening` partitions (default
+  `0.35`) once they hold the rows it rescores. Its dense results can change and
+  its recall can fall; `probe_widening = 1` restores the
+  [previous rule](docs/tuning.md#callers-who-read-few-rows). Searches with a
+  request filter and callers who may read every row are unchanged. The reader
+  counts the partitions it searches in `fyrr_reader_dense_partitions_searched_total`.
 - Hybrid search with a full dense candidate list now [normalizes the two
   lanes together](docs/tuning.md#namespaceretrieval). Scores and order can
   change in existing namespaces. The stored weights, raw BM25 scores,

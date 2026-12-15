@@ -1467,6 +1467,27 @@ impl PartitionMap {
     pub(crate) fn inspected_rows(&self, nprobes: usize) -> u64 {
         self.probe_target(nprobes).min(self.indexed_rows)
     }
+
+    /// The earlier stop of a subject who may read the share `s` of the
+    /// segment's rows: `ceil(nprobes × (1 ÷ s)^widening)` partitions that hold
+    /// `min(admitted, shortlist)` admitted rows. None for a subject who may read
+    /// every row, one who may read none, and `widening` 1, which leaves the walk
+    /// to [`Self::probe_target`] alone.
+    pub(crate) fn widened(
+        &self,
+        nprobes: usize,
+        shortlist: usize,
+        widening: f64,
+    ) -> Option<(usize, u64)> {
+        let admitted = self.admitted_rows();
+        if admitted == 0 || admitted >= self.indexed_rows || widening >= 1.0 {
+            return None;
+        }
+        let share = self.indexed_rows as f64 / admitted as f64;
+        // A float cast saturates: an enormous limit is no stop at all.
+        let limit = (nprobes as f64 * share.powf(widening)).ceil() as usize;
+        Some((limit, admitted.min(shortlist as u64)))
+    }
 }
 
 /// Authorized data never crosses a subject or publication boundary.

@@ -110,17 +110,23 @@ fn widened_distances<const USE_ARROW: bool>(
 /// at least `target` admitted rows, or the ranking ends. An unrestricted
 /// subject stops at `nprobes` when its partitions are of average size; a
 /// sparse subject probes further, so that it inspects about as many of its
-/// own rows as an unrestricted query inspects rows. Returns the taken
+/// own rows as an unrestricted query inspects rows. `widened`, a partition
+/// count and a row count, stops the walk earlier: once that many partitions
+/// are taken and they hold that many admitted rows. Returns the taken
 /// partitions, their distances and how many entries of `ranked` were consumed.
 pub(crate) fn take_probes(
     ranked: impl IntoIterator<Item = (u32, f32)>,
     admitted: &[u32],
     nprobes: usize,
     target: u64,
+    widened: Option<(usize, u64)>,
 ) -> (Vec<u32>, Vec<f32>, usize) {
     let (mut ids, mut distances, mut seen, mut consumed) = (Vec::new(), Vec::new(), 0u64, 0);
     for (partition, distance) in ranked {
-        if ids.len() >= nprobes && seen >= target {
+        if ids.len() >= nprobes
+            && (seen >= target
+                || widened.is_some_and(|(limit, rows)| ids.len() >= limit && seen >= rows))
+        {
             break;
         }
         consumed += 1;

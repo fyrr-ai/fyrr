@@ -8,6 +8,17 @@ async fn filtered_dense(
     k: usize,
     nprobes: usize,
 ) -> (Vec<Candidate>, Telemetry) {
+    dense_query(reader, sources, k, nprobes, 1).await
+}
+
+/// [`filtered_dense`] for the vector of the fixture's document `seed - 1`.
+async fn dense_query(
+    reader: &mut PreparedReader,
+    sources: &[&str],
+    k: usize,
+    nprobes: usize,
+    seed: usize,
+) -> (Vec<Candidate>, Telemetry) {
     Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
         .reader
         .nprobes = nprobes;
@@ -25,8 +36,7 @@ async fn filtered_dense(
         .await
         .unwrap();
     reader.route().await.unwrap();
-    // The fixture's query vector is its first document's vector.
-    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    let vector: Vec<f32> = (0..1024).map(|d| ((seed * (d + 7)) as f32).sin()).collect();
     if sources.is_empty() {
         assert!(reader.current.filter.is_none());
     }
@@ -208,6 +218,82 @@ async fn filtered_ann_on_storage() {
             let (rows, t) = filtered_dense(&mut reader, &["correlated"], 1, 1).await;
             assert!(searched_index(&t), "{t:?}");
             assert_eq!(rows.len(), 1);
+        }
+        other => panic!("unexpected fixture grant {other:?}"),
+    }
+}
+
+/// Partitions that searches by partition map searched in this process.
+fn partitions_searched() -> u64 {
+    crate::metrics::render()
+        .lines()
+        .find_map(|line| line.strip_prefix("fyrr_reader_dense_partitions_searched_total "))
+        .map_or(0, |value| value.parse().unwrap())
+}
+
+/// Each query's ranked rows and the partitions it searched, at `widening`.
+async fn widened_dense(
+    reader: &mut PreparedReader,
+    sources: &[&str],
+    widening: f64,
+) -> Vec<(Vec<(u64, u64)>, u64)> {
+    Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
+        .reader
+        .probe_widening = widening;
+    let mut answers = Vec::new();
+    for seed in 1..=12 {
+        let before = partitions_searched();
+        let (rows, t) = dense_query(reader, sources, 10, 2, seed).await;
+        assert!(searched_index(&t), "{t:?}");
+        assert_eq!(rows.len(), 10);
+        let ranked = rows.iter().map(|r| (r.row_id, r.score.to_bits())).collect();
+        answers.push((ranked, partitions_searched() - before));
+    }
+    answers
+}
+
+#[tokio::test]
+#[ignore = "real publication supplied by the dense_path probe-widening fixture"]
+async fn probe_widening_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_ROUTING_CONFIG").expect("probe-widening fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let default = config.reader.probe_widening;
+    assert_eq!(default, 0.35);
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    // About 52 partitions of 32 rows; the searches probe at least 2 of them.
+    // `allowed` and `denied` hold the same 768 documents, `tenth` every fifth.
+    match reader.rows.eligible().max_len() {
+        // A caller who may read a tenth of the rows, spread over the index:
+        // the earlier stop searches fewer partitions than the rule of `1`, and
+        // never more for any query.
+        Some(154) => {
+            let widened = widened_dense(&mut reader, UNFILTERED, default).await;
+            let restored = widened_dense(&mut reader, UNFILTERED, 1.0).await;
+            for (widened, restored) in widened.iter().zip(&restored) {
+                assert!(
+                    widened.1 >= 2 && widened.1 <= restored.1,
+                    "{widened:?} {restored:?}"
+                );
+            }
+            let total = |answers: &[(_, u64)]| answers.iter().map(|a| a.1).sum::<u64>();
+            assert!(
+                total(&widened) < total(&restored),
+                "{widened:?} {restored:?}"
+            );
+        }
+        // A caller who may read `allowed` and `tenth`: a request filter keeps
+        // the walk of the rule of `1`.
+        Some(922) => {
+            let widened = widened_dense(&mut reader, &["allowed"], default).await;
+            let restored = widened_dense(&mut reader, &["allowed"], 1.0).await;
+            assert_eq!(widened, restored);
+        }
+        // A caller who may read every row searches and answers the same.
+        Some(1690) => {
+            let widened = widened_dense(&mut reader, UNFILTERED, default).await;
+            assert_eq!(widened, widened_dense(&mut reader, UNFILTERED, 1.0).await);
         }
         other => panic!("unexpected fixture grant {other:?}"),
     }

@@ -513,6 +513,9 @@ milliseconds and recall@10:
   The rule stays: these restricted rows are an even sample of every cluster, and
   rights that select whole clusters need the rows the rule asks for
   ([#313](https://github.com/fyrr-ai/fyrr/issues/313)).
+- 2026-12-15: these numbers predate `reader.probe_widening`, which ends the
+  search of a restricted subject earlier by default; `probe_widening = 1`
+  restores the rule measured here.
 - The full-text lane of the 10% subject is 6 times the 100% one for another
   reason: 0.28 s of CPU per query; not looked into.
 
