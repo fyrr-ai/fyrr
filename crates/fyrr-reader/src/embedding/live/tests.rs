@@ -969,71 +969,6 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
         embedded(&config, 96, &["query"]).await,
         [Err(ReaderError::EmbeddingInvalid)]
     );
-    // Direct decoder checks prove bounded early-stopping (cannot pass on an
-    // unbounded decoder, which would hit the trailing non-float and return
-    // `EmbeddingResponseInvalid`, nor on a truncating decoder, which would
-    // accept the valid non-zero prefix) and that an extra item fails before
-    // deserializing its embedding.
-    assert_eq!(
-        deserialize_response(
-            br#"{"model":"test/model","data":[{"index":0,"embedding":[1.0,0.0,0.0,"not-a-float"]}]}"#,
-            "test/model",
-            1,
-            2,
-        )
-        .err(),
-        Some(EmbeddingError::EmbeddingInvalid)
-    );
-    assert_eq!(
-        deserialize_response(
-            br#"{"model":"test/model","data":[{"index":0,"embedding":[1.0,0.0]},{"index":1,"embedding":[1.0,0.0,0.0,0.0]}]}"#,
-            "test/model",
-            1,
-            2,
-        )
-        .err(),
-        Some(EmbeddingError::EmbeddingResponseInvalid)
-    );
-    #[cfg(feature = "writer-support")]
-    {
-        assert!(
-            catalog_has_model(
-                br#"{"\u0078":"ignored","data":[{"extra":1,"id":"other"},{"id":"test/model"}]}"#,
-                "test/model",
-            )
-            .unwrap()
-        );
-        assert!(catalog_has_model(br#"{"data":[["test/model"]]}"#, "test/model").unwrap());
-        // Unexpected strings in object/sequence/numeric slots must fail with a
-        // constant-size message rather than Debug-formatting the input string.
-        let err = catalog_has_model(br#""sentinel_never_echoed""#, "test/model").unwrap_err();
-        assert!(!err.to_string().contains("sentinel_never_echoed"));
-    }
-    assert_eq!(
-        deserialize_response(
-            br#"{"data":[{"index":"sentinel_never_echoed","embedding":[1.0,0.0]}]}"#,
-            "test/model",
-            1,
-            2,
-        )
-        .err(),
-        Some(EmbeddingError::EmbeddingResponseInvalid)
-    );
-    // `BoundedF32` preserves exact `serde_json` `f32` rounding (including
-    // `float_roundtrip` when enabled in the dependency graph).
-    let rounded = deserialize_response(
-        br#"{"data":[{"index":0,"embedding":[1.0000000596046448,0.0]}]}"#,
-        "test/model",
-        1,
-        2,
-    )
-    .unwrap();
-    assert_eq!(
-        rounded.data[0].embedding[0].to_bits(),
-        serde_json::from_str::<f32>("1.0000000596046448")
-            .unwrap()
-            .to_bits()
-    );
 }
 
 /// Shutting down one namespace scheduler's Tokio runtime after a keep-alive
@@ -1216,3 +1151,5 @@ async fn a_refusal_of_the_provider_is_final_and_named() {
         }
     }
 }
+
+mod corpus;

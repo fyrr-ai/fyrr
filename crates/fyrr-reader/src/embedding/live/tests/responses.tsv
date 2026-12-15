@@ -1,0 +1,530 @@
+openai	ok 0:2:1be34fa72e564cb8 1:2:25b37939791bf85a
+openai with extra fields and nested usage	ok 0:2:54acf2652686daf5 1:2:097a69ee2da301d8
+no model	ok 0:2:097a29ee2da29518 1:2:aa7ae932298bb4c8
+null model	ok 0:2:097a29ee2da29518
+other model	ok model_mismatch 0:2:097a29ee2da29518
+model with escapes	ok 0:2:097a29ee2da29518
+non-ascii model	ok model_mismatch 0:2:097a29ee2da29518
+data before model	ok 0:2:097a29ee2da29518
+reverse order	ok 1:2:097a29ee2da29518 0:2:aa7ae932298bb4c8
+empty data	ok
+empty embedding	ok 0:0:cbf29ce484222325 1:2:097a58ee2da2e4f5
+short embedding	ok 0:1:4a98c77f9ba36558 1:2:097a58ee2da2e4f5
+same index twice	ok 1:2:17dc1a18ac63aa12 1:2:097a58ee2da2e4f5
+index past the batch	ok 7:2:17dc1a18ac63aa12 1:2:097a58ee2da2e4f5
+largest index	ok 18446744073709551615:2:17dc1a18ac63aa12 1:2:097a58ee2da2e4f5
+pretty	ok 0:2:1be34fa72e564cb8 1:2:25b37939791bf85a
+escaped keys	ok 0:2:0b2d58ee2f147975
+non-ascii unknown key	ok
+integer as a number	ok 0:2:592911d7593f8dc8 1:2:097a58ee2da2e4f5
+integer as an index	ok 3:2:17dc1a18ac63aa12 1:2:097a58ee2da2e4f5
+negative as a number	ok 0:2:40016d73bc4aca28 1:2:097a58ee2da2e4f5
+negative as an index	embedding_response_invalid
+exponent as a number	ok 0:2:d66320d7cd35b190 1:2:097a58ee2da2e4f5
+exponent as an index	embedding_response_invalid
+capital exponent as a number	ok 0:2:c4f6cfe00899c4cb 1:2:097a58ee2da2e4f5
+capital exponent as an index	embedding_response_invalid
+negative zero as a number	ok 0:2:4fa353f37ef35a48 1:2:097a58ee2da2e4f5
+negative zero as an index	embedding_response_invalid
+integer negative zero as a number	ok 0:2:4fa353f37ef35a48 1:2:097a58ee2da2e4f5
+integer negative zero as an index	embedding_response_invalid
+largest f32 as a number	ok 0:2:aa6407d0a9bd1fac 1:2:097a58ee2da2e4f5
+largest f32 as an index	embedding_response_invalid
+past f32 as a number	ok 0:2:36e6238d82ef1235 1:2:097a58ee2da2e4f5	embedding_response_invalid
+past f32 as an index	embedding_response_invalid
+past f64 as a number	embedding_response_invalid
+past f64 as an index	embedding_response_invalid
+negative past f64 as a number	embedding_response_invalid
+negative past f64 as an index	embedding_response_invalid
+underflow as a number	ok 0:2:aa7ae932298bb4c8 1:2:097a58ee2da2e4f5
+underflow as an index	embedding_response_invalid
+long integer as a number	ok 0:2:361d8d1145571b2e 1:2:097a58ee2da2e4f5
+long integer as an index	embedding_response_invalid
+rounding as a number	ok 0:2:0b2d58ee2f147975 1:2:097a58ee2da2e4f5	ok 0:2:2b8cac2b39ef67d4 1:2:097a58ee2da2e4f5
+rounding as an index	embedding_response_invalid
+many digits as a number	ok 0:2:f01e84bbccda9946 1:2:097a58ee2da2e4f5
+many digits as an index	embedding_response_invalid
+leading zero as a number	embedding_response_invalid
+leading zero as an index	embedding_response_invalid
+leading plus as a number	embedding_response_invalid
+leading plus as an index	embedding_response_invalid
+bare point as a number	embedding_response_invalid
+bare point as an index	embedding_response_invalid
+trailing point as a number	embedding_response_invalid
+trailing point as an index	embedding_response_invalid
+NaN as a number	embedding_response_invalid
+NaN as an index	embedding_response_invalid
+Infinity as a number	embedding_response_invalid
+Infinity as an index	embedding_response_invalid
+negative Infinity as a number	embedding_response_invalid
+negative Infinity as an index	embedding_response_invalid
+string as a number	embedding_response_invalid
+string as an index	embedding_response_invalid
+bool as a number	embedding_response_invalid
+bool as an index	embedding_response_invalid
+null as a number	embedding_response_invalid
+null as an index	embedding_response_invalid
+array as a number	embedding_response_invalid
+array as an index	embedding_response_invalid
+object as a number	embedding_response_invalid
+object as an index	embedding_response_invalid
+index past u64	embedding_response_invalid
+negative index	embedding_response_invalid
+one item too many	embedding_response_invalid
+one item too many with a long embedding	embedding_response_invalid
+one item too many that is not an item	embedding_response_invalid
+one number too many	embedding_invalid
+a string past the dimension	embedding_response_invalid
+a number then a string past the dimension	embedding_invalid
+a long embedding then a duplicate model	embedding_invalid
+a long embedding then a syntax error	embedding_invalid
+a long embedding after a syntax error	embedding_response_invalid
+a long embedding after a missing index	embedding_response_invalid
+a long embedding before a missing index	embedding_invalid
+a long embedding before trailing content	embedding_invalid
+model twice	embedding_response_invalid
+null model twice	embedding_response_invalid
+data twice	embedding_response_invalid
+index twice	embedding_response_invalid
+embedding twice	embedding_response_invalid
+embedding twice, the second too long	embedding_response_invalid
+embedding twice, the first too long	embedding_invalid
+unknown member twice	ok
+no data	embedding_response_invalid
+no index	embedding_response_invalid
+no embedding	embedding_response_invalid
+empty object	embedding_response_invalid
+empty item	embedding_response_invalid
+data null	embedding_response_invalid
+embedding null	embedding_response_invalid
+data object	embedding_response_invalid
+data string	embedding_response_invalid
+embedding string	embedding_response_invalid
+embedding object	embedding_response_invalid
+embedding nested	embedding_response_invalid
+item string	embedding_response_invalid
+item number	embedding_response_invalid
+item null	embedding_response_invalid
+item array	embedding_response_invalid
+model number	embedding_response_invalid
+model bool	embedding_response_invalid
+model array	embedding_response_invalid
+model object	embedding_response_invalid
+top array	embedding_response_invalid
+top array of one	embedding_response_invalid
+top string	embedding_response_invalid
+top number	embedding_response_invalid
+top null	embedding_response_invalid
+top bool	embedding_response_invalid
+empty body	embedding_response_invalid
+whitespace body	embedding_response_invalid
+byte order mark	embedding_response_invalid
+trailing content	embedding_response_invalid
+two documents	embedding_response_invalid
+trailing whitespace	ok
+trailing comma in object	embedding_response_invalid
+trailing comma in data	embedding_response_invalid
+trailing comma in embedding	embedding_response_invalid
+trailing comma at the dimension	embedding_response_invalid
+missing comma	embedding_response_invalid
+single quotes	embedding_response_invalid
+unquoted key	embedding_response_invalid
+comment	embedding_response_invalid
+lone surrogate in model	embedding_response_invalid
+lone surrogate in an ignored member	ok
+lone surrogate in a key	embedding_response_invalid
+bad escape	embedding_response_invalid
+control character in a string	embedding_response_invalid
+invalid utf-8 in model	embedding_response_invalid
+overlong utf-8 in model	embedding_response_invalid
+encoded surrogate in model	embedding_response_invalid
+truncated utf-8 in model	embedding_response_invalid
+invalid utf-8 in an ignored member	ok
+overlong utf-8 in an ignored member	ok
+encoded surrogate in an ignored member	ok
+truncated utf-8 in an ignored member	ok
+invalid utf-8 in a key	embedding_response_invalid
+overlong utf-8 in a key	embedding_response_invalid
+encoded surrogate in a key	embedding_response_invalid
+truncated utf-8 in a key	embedding_response_invalid
+invalid utf-8 in an index	embedding_response_invalid
+overlong utf-8 in an index	embedding_response_invalid
+encoded surrogate in an index	embedding_response_invalid
+truncated utf-8 in an index	embedding_response_invalid
+10 arrays deep in an ignored member	ok
+10 arrays deep at the top	embedding_response_invalid
+10 arrays deep as an embedding	embedding_response_invalid
+10 objects deep in an ignored member	ok
+10 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
+126 arrays deep in an ignored member	ok
+126 arrays deep at the top	embedding_response_invalid
+126 arrays deep as an embedding	embedding_response_invalid
+126 objects deep in an ignored member	ok
+126 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
+127 arrays deep in an ignored member	ok
+127 arrays deep at the top	embedding_response_invalid
+127 arrays deep as an embedding	embedding_response_invalid
+127 objects deep in an ignored member	ok
+127 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
+128 arrays deep in an ignored member	ok
+128 arrays deep at the top	embedding_response_invalid
+128 arrays deep as an embedding	embedding_response_invalid
+128 objects deep in an ignored member	ok
+128 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
+129 arrays deep in an ignored member	ok
+129 arrays deep at the top	embedding_response_invalid
+129 arrays deep as an embedding	embedding_response_invalid
+129 objects deep in an ignored member	ok
+129 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
+1000 arrays deep in an ignored member	ok
+1000 arrays deep at the top	embedding_response_invalid
+1000 arrays deep as an embedding	embedding_response_invalid
+1000 objects deep in an ignored member	ok
+1000 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
+unclosed nesting	embedding_response_invalid
+truncated at 0	embedding_response_invalid
+truncated at 1	embedding_response_invalid
+truncated at 2	embedding_response_invalid
+truncated at 3	embedding_response_invalid
+truncated at 4	embedding_response_invalid
+truncated at 5	embedding_response_invalid
+truncated at 6	embedding_response_invalid
+truncated at 7	embedding_response_invalid
+truncated at 8	embedding_response_invalid
+truncated at 9	embedding_response_invalid
+truncated at 10	embedding_response_invalid
+truncated at 11	embedding_response_invalid
+truncated at 12	embedding_response_invalid
+truncated at 13	embedding_response_invalid
+truncated at 14	embedding_response_invalid
+truncated at 15	embedding_response_invalid
+truncated at 16	embedding_response_invalid
+truncated at 17	embedding_response_invalid
+truncated at 18	embedding_response_invalid
+truncated at 19	embedding_response_invalid
+truncated at 20	embedding_response_invalid
+truncated at 21	embedding_response_invalid
+truncated at 22	embedding_response_invalid
+truncated at 23	embedding_response_invalid
+truncated at 24	embedding_response_invalid
+truncated at 25	embedding_response_invalid
+truncated at 26	embedding_response_invalid
+truncated at 27	embedding_response_invalid
+truncated at 28	embedding_response_invalid
+truncated at 29	embedding_response_invalid
+truncated at 30	embedding_response_invalid
+truncated at 31	embedding_response_invalid
+truncated at 32	embedding_response_invalid
+truncated at 33	embedding_response_invalid
+truncated at 34	embedding_response_invalid
+truncated at 35	embedding_response_invalid
+truncated at 36	embedding_response_invalid
+truncated at 37	embedding_response_invalid
+truncated at 38	embedding_response_invalid
+truncated at 39	embedding_response_invalid
+truncated at 40	embedding_response_invalid
+truncated at 41	embedding_response_invalid
+truncated at 42	embedding_response_invalid
+truncated at 43	embedding_response_invalid
+truncated at 44	embedding_response_invalid
+truncated at 45	embedding_response_invalid
+truncated at 46	embedding_response_invalid
+truncated at 47	embedding_response_invalid
+truncated at 48	embedding_response_invalid
+truncated at 49	embedding_response_invalid
+truncated at 50	embedding_response_invalid
+truncated at 51	embedding_response_invalid
+truncated at 52	embedding_response_invalid
+truncated at 53	embedding_response_invalid
+truncated at 54	embedding_response_invalid
+truncated at 55	embedding_response_invalid
+truncated at 56	embedding_response_invalid
+truncated at 57	embedding_response_invalid
+truncated at 58	embedding_response_invalid
+truncated at 59	embedding_response_invalid
+truncated at 60	embedding_response_invalid
+truncated at 61	embedding_response_invalid
+truncated at 62	embedding_response_invalid
+truncated at 63	embedding_response_invalid
+truncated at 64	embedding_response_invalid
+truncated at 65	embedding_response_invalid
+truncated at 66	embedding_response_invalid
+truncated at 67	embedding_response_invalid
+truncated at 68	embedding_response_invalid
+truncated at 69	embedding_response_invalid
+truncated at 70	embedding_response_invalid
+truncated at 71	embedding_response_invalid
+truncated at 72	embedding_response_invalid
+truncated at 73	embedding_response_invalid
+truncated at 74	embedding_response_invalid
+truncated at 75	embedding_response_invalid
+truncated at 76	embedding_response_invalid
+truncated at 77	embedding_response_invalid
+truncated at 78	embedding_response_invalid
+truncated at 79	embedding_response_invalid
+truncated at 80	embedding_response_invalid
+truncated at 81	embedding_response_invalid
+truncated at 82	embedding_response_invalid
+truncated at 83	embedding_response_invalid
+truncated at 84	embedding_response_invalid
+truncated at 85	embedding_response_invalid
+truncated at 86	embedding_response_invalid
+truncated at 87	embedding_response_invalid
+truncated at 88	embedding_response_invalid
+truncated at 89	embedding_response_invalid
+truncated at 90	embedding_response_invalid
+truncated at 91	embedding_response_invalid
+truncated at 92	embedding_response_invalid
+truncated at 93	embedding_response_invalid
+truncated at 94	embedding_response_invalid
+truncated at 95	embedding_response_invalid
+truncated at 96	embedding_response_invalid
+truncated at 97	embedding_response_invalid
+truncated at 98	embedding_response_invalid
+truncated at 99	embedding_response_invalid
+truncated at 100	embedding_response_invalid
+truncated at 101	embedding_response_invalid
+truncated at 102	embedding_response_invalid
+truncated at 103	embedding_response_invalid
+truncated at 104	embedding_response_invalid
+truncated at 105	embedding_response_invalid
+truncated at 106	embedding_response_invalid
+truncated at 107	embedding_response_invalid
+truncated at 108	embedding_response_invalid
+truncated at 109	embedding_response_invalid
+truncated at 110	embedding_response_invalid
+truncated at 111	embedding_response_invalid
+truncated at 112	embedding_response_invalid
+truncated at 113	embedding_response_invalid
+truncated at 114	embedding_response_invalid
+truncated at 115	embedding_response_invalid
+truncated at 116	embedding_response_invalid
+truncated at 117	embedding_response_invalid
+truncated at 118	embedding_response_invalid
+truncated at 119	embedding_response_invalid
+truncated at 120	embedding_response_invalid
+truncated at 121	embedding_response_invalid
+truncated at 122	embedding_response_invalid
+truncated at 123	embedding_response_invalid
+truncated at 124	embedding_response_invalid
+truncated at 125	embedding_response_invalid
+truncated at 126	embedding_response_invalid
+truncated at 127	embedding_response_invalid
+truncated at 128	embedding_response_invalid
+truncated at 129	embedding_response_invalid
+truncated at 130	embedding_response_invalid
+truncated at 131	embedding_response_invalid
+truncated at 132	embedding_response_invalid
+truncated at 133	embedding_response_invalid
+truncated at 134	embedding_response_invalid
+truncated at 135	embedding_response_invalid
+truncated at 136	embedding_response_invalid
+truncated at 137	embedding_response_invalid
+truncated at 138	embedding_response_invalid
+truncated at 139	embedding_response_invalid
+truncated at 140	embedding_response_invalid
+truncated at 141	embedding_response_invalid
+truncated at 142	embedding_response_invalid
+truncated at 143	embedding_response_invalid
+truncated at 144	embedding_response_invalid
+truncated at 145	embedding_response_invalid
+truncated at 146	embedding_response_invalid
+truncated at 147	embedding_response_invalid
+truncated at 148	embedding_response_invalid
+truncated at 149	embedding_response_invalid
+truncated at 150	embedding_response_invalid
+truncated at 151	embedding_response_invalid
+truncated at 152	embedding_response_invalid
+truncated at 153	embedding_response_invalid
+truncated at 154	embedding_response_invalid
+truncated at 155	embedding_response_invalid
+truncated at 156	embedding_response_invalid
+truncated at 157	embedding_response_invalid
+truncated at 158	embedding_response_invalid
+truncated at 159	embedding_response_invalid
+truncated at 160	embedding_response_invalid
+truncated at 161	embedding_response_invalid
+truncated at 162	embedding_response_invalid
+truncated at 163	embedding_response_invalid
+truncated at 164	embedding_response_invalid
+truncated at 165	embedding_response_invalid
+truncated at 166	embedding_response_invalid
+truncated at 167	embedding_response_invalid
+truncated at 168	embedding_response_invalid
+truncated at 169	embedding_response_invalid
+truncated at 170	embedding_response_invalid
+truncated at 171	embedding_response_invalid
+truncated at 172	embedding_response_invalid
+truncated at 173	embedding_response_invalid
+truncated at 174	embedding_response_invalid
+truncated at 175	embedding_response_invalid
+truncated at 176	embedding_response_invalid
+truncated at 177	embedding_response_invalid
+truncated at 178	embedding_response_invalid
+truncated at 179	embedding_response_invalid
+truncated at 180	embedding_response_invalid
+truncated at 181	embedding_response_invalid
+truncated at 182	embedding_response_invalid
+truncated at 183	embedding_response_invalid
+truncated at 184	embedding_response_invalid
+truncated at 185	embedding_response_invalid
+truncated at 186	embedding_response_invalid
+truncated at 187	embedding_response_invalid
+truncated at 188	embedding_response_invalid
+truncated at 189	embedding_response_invalid
+truncated at 190	embedding_response_invalid
+truncated at 191	embedding_response_invalid
+truncated at 192	embedding_response_invalid
+truncated at 193	embedding_response_invalid
+truncated at 194	embedding_response_invalid
+truncated at 195	embedding_response_invalid
+truncated at 196	embedding_response_invalid
+truncated at 197	embedding_response_invalid
+truncated at 198	embedding_response_invalid
+truncated at 199	embedding_response_invalid
+truncated at 200	embedding_response_invalid
+truncated at 201	embedding_response_invalid
+truncated at 202	embedding_response_invalid
+truncated at 203	embedding_response_invalid
+truncated at 204	embedding_response_invalid
+truncated at 205	embedding_response_invalid
+truncated at 206	embedding_response_invalid
+truncated at 207	embedding_response_invalid
+truncated at 208	embedding_response_invalid
+truncated at 209	embedding_response_invalid
+truncated at 210	embedding_response_invalid
+truncated at 211	embedding_response_invalid
+truncated at 212	embedding_response_invalid
+truncated at 213	embedding_response_invalid
+truncated at 214	embedding_response_invalid
+truncated at 215	embedding_response_invalid
+truncated at 216	embedding_response_invalid
+truncated at 217	embedding_response_invalid
+truncated at 218	embedding_response_invalid
+truncated at 219	embedding_response_invalid
+truncated at 220	embedding_response_invalid
+late-escaped model then a halfway number at the limit for 1 by 496	ok model_mismatch 0:1:4b72477f9c5c2f98
+late-escaped item at the limit for 2 by 8	embedding_response_invalid
+valid 1 by 1	ok 0:1:4c4b367f9d140375
+valid at the limit for 1 by 1	ok 0:1:4c4b367f9d140375
+plain string in top at the limit for 1 by 1	embedding_response_invalid
+plain string in model at the limit for 1 by 1	ok model_mismatch
+plain string in data at the limit for 1 by 1	embedding_response_invalid
+plain string in item at the limit for 1 by 1	embedding_response_invalid
+plain string in index at the limit for 1 by 1	embedding_response_invalid
+plain string in embedding at the limit for 1 by 1	embedding_response_invalid
+plain string in number at the limit for 1 by 1	embedding_response_invalid
+plain string in ignored at the limit for 1 by 1	ok
+plain string in key at the limit for 1 by 1	ok
+escaped string in top at the limit for 1 by 1	embedding_response_invalid
+escaped string in model at the limit for 1 by 1	ok model_mismatch
+escaped string in data at the limit for 1 by 1	embedding_response_invalid
+escaped string in item at the limit for 1 by 1	embedding_response_invalid
+escaped string in index at the limit for 1 by 1	embedding_response_invalid
+escaped string in embedding at the limit for 1 by 1	embedding_response_invalid
+escaped string in number at the limit for 1 by 1	embedding_response_invalid
+escaped string in ignored at the limit for 1 by 1	ok
+escaped string in key at the limit for 1 by 1	ok
+non-ascii string in top at the limit for 1 by 1	embedding_response_invalid
+non-ascii string in model at the limit for 1 by 1	ok model_mismatch
+non-ascii string in data at the limit for 1 by 1	embedding_response_invalid
+non-ascii string in item at the limit for 1 by 1	embedding_response_invalid
+non-ascii string in index at the limit for 1 by 1	embedding_response_invalid
+non-ascii string in embedding at the limit for 1 by 1	embedding_response_invalid
+non-ascii string in number at the limit for 1 by 1	embedding_response_invalid
+non-ascii string in ignored at the limit for 1 by 1	ok
+non-ascii string in key at the limit for 1 by 1	ok
+late-escaped string in top at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in model at the limit for 1 by 1	ok model_mismatch
+late-escaped string in data at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in item at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in index at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in embedding at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in number at the limit for 1 by 1	embedding_response_invalid
+late-escaped string in ignored at the limit for 1 by 1	ok
+late-escaped string in key at the limit for 1 by 1	ok
+one embedding filling the body at the limit for 1 by 1	embedding_invalid
+items filling the body at the limit for 1 by 1	embedding_response_invalid
+an ignored array filling the body at the limit for 1 by 1	ok
+valid 16 by 8	ok 0:8:0783862f0b9ea086 1:8:b42c689160a8eb8f 2:8:3c49284ae27438a9 3:8:56f80e02a537b124 4:8:04eaae06395b2dce 5:8:c672745423081800 6:8:13acada000bd0f6a 7:8:8b323f4b50d50dc3 8:8:ae6a5bc0f6fd9d27 9:8:149c0db1684519ef 10:8:cc770cbbd3cb04ce 11:8:5d12a44a624d4684 12:8:6ac59e7d8d7438fe 13:8:b02f5994de9444b6 14:8:b9b28f8d833d32db 15:8:49205cbd19abb985
+valid at the limit for 16 by 8	ok 0:8:0783862f0b9ea086 1:8:b42c689160a8eb8f 2:8:3c49284ae27438a9 3:8:56f80e02a537b124 4:8:04eaae06395b2dce 5:8:c672745423081800 6:8:13acada000bd0f6a 7:8:8b323f4b50d50dc3 8:8:ae6a5bc0f6fd9d27 9:8:149c0db1684519ef 10:8:cc770cbbd3cb04ce 11:8:5d12a44a624d4684 12:8:6ac59e7d8d7438fe 13:8:b02f5994de9444b6 14:8:b9b28f8d833d32db 15:8:49205cbd19abb985
+plain string in top at the limit for 16 by 8	embedding_response_invalid
+plain string in model at the limit for 16 by 8	ok model_mismatch
+plain string in data at the limit for 16 by 8	embedding_response_invalid
+plain string in item at the limit for 16 by 8	embedding_response_invalid
+plain string in index at the limit for 16 by 8	embedding_response_invalid
+plain string in embedding at the limit for 16 by 8	embedding_response_invalid
+plain string in number at the limit for 16 by 8	embedding_response_invalid
+plain string in ignored at the limit for 16 by 8	ok
+plain string in key at the limit for 16 by 8	ok
+escaped string in top at the limit for 16 by 8	embedding_response_invalid
+escaped string in model at the limit for 16 by 8	ok model_mismatch
+escaped string in data at the limit for 16 by 8	embedding_response_invalid
+escaped string in item at the limit for 16 by 8	embedding_response_invalid
+escaped string in index at the limit for 16 by 8	embedding_response_invalid
+escaped string in embedding at the limit for 16 by 8	embedding_response_invalid
+escaped string in number at the limit for 16 by 8	embedding_response_invalid
+escaped string in ignored at the limit for 16 by 8	ok
+escaped string in key at the limit for 16 by 8	ok
+non-ascii string in top at the limit for 16 by 8	embedding_response_invalid
+non-ascii string in model at the limit for 16 by 8	ok model_mismatch
+non-ascii string in data at the limit for 16 by 8	embedding_response_invalid
+non-ascii string in item at the limit for 16 by 8	embedding_response_invalid
+non-ascii string in index at the limit for 16 by 8	embedding_response_invalid
+non-ascii string in embedding at the limit for 16 by 8	embedding_response_invalid
+non-ascii string in number at the limit for 16 by 8	embedding_response_invalid
+non-ascii string in ignored at the limit for 16 by 8	ok
+non-ascii string in key at the limit for 16 by 8	ok
+late-escaped string in top at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in model at the limit for 16 by 8	ok model_mismatch
+late-escaped string in data at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in item at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in index at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in embedding at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in number at the limit for 16 by 8	embedding_response_invalid
+late-escaped string in ignored at the limit for 16 by 8	ok
+late-escaped string in key at the limit for 16 by 8	ok
+one embedding filling the body at the limit for 16 by 8	embedding_invalid
+items filling the body at the limit for 16 by 8	embedding_response_invalid
+an ignored array filling the body at the limit for 16 by 8	ok
+valid 3 by 1024	ok 0:1024:5f1020bbf326d5ce 1:1024:08780fc9168e1ff1 2:1024:46a00e626a463e20
+valid at the limit for 3 by 1024	ok 0:1024:5f1020bbf326d5ce 1:1024:08780fc9168e1ff1 2:1024:46a00e626a463e20
+plain string in top at the limit for 3 by 1024	embedding_response_invalid
+plain string in model at the limit for 3 by 1024	ok model_mismatch
+plain string in data at the limit for 3 by 1024	embedding_response_invalid
+plain string in item at the limit for 3 by 1024	embedding_response_invalid
+plain string in index at the limit for 3 by 1024	embedding_response_invalid
+plain string in embedding at the limit for 3 by 1024	embedding_response_invalid
+plain string in number at the limit for 3 by 1024	embedding_response_invalid
+plain string in ignored at the limit for 3 by 1024	ok
+plain string in key at the limit for 3 by 1024	ok
+escaped string in top at the limit for 3 by 1024	embedding_response_invalid
+escaped string in model at the limit for 3 by 1024	ok model_mismatch
+escaped string in data at the limit for 3 by 1024	embedding_response_invalid
+escaped string in item at the limit for 3 by 1024	embedding_response_invalid
+escaped string in index at the limit for 3 by 1024	embedding_response_invalid
+escaped string in embedding at the limit for 3 by 1024	embedding_response_invalid
+escaped string in number at the limit for 3 by 1024	embedding_response_invalid
+escaped string in ignored at the limit for 3 by 1024	ok
+escaped string in key at the limit for 3 by 1024	ok
+non-ascii string in top at the limit for 3 by 1024	embedding_response_invalid
+non-ascii string in model at the limit for 3 by 1024	ok model_mismatch
+non-ascii string in data at the limit for 3 by 1024	embedding_response_invalid
+non-ascii string in item at the limit for 3 by 1024	embedding_response_invalid
+non-ascii string in index at the limit for 3 by 1024	embedding_response_invalid
+non-ascii string in embedding at the limit for 3 by 1024	embedding_response_invalid
+non-ascii string in number at the limit for 3 by 1024	embedding_response_invalid
+non-ascii string in ignored at the limit for 3 by 1024	ok
+non-ascii string in key at the limit for 3 by 1024	ok
+late-escaped string in top at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in model at the limit for 3 by 1024	ok model_mismatch
+late-escaped string in data at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in item at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in index at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in embedding at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in number at the limit for 3 by 1024	embedding_response_invalid
+late-escaped string in ignored at the limit for 3 by 1024	ok
+late-escaped string in key at the limit for 3 by 1024	ok
+one embedding filling the body at the limit for 3 by 1024	embedding_invalid
+items filling the body at the limit for 3 by 1024	embedding_response_invalid
+an ignored array filling the body at the limit for 3 by 1024	ok

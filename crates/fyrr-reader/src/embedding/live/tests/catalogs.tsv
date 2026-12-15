@@ -1,0 +1,76 @@
+openai	true
+absent	false
+empty	false
+escaped id	true
+escaped key	true
+non-ascii ids	true
+array model	true
+array model of two	err
+array model with a trailing comma	err
+empty array model	err
+array model of a number	err
+string model	err
+number model	err
+null model	err
+id twice	err
+no id	err
+null id	err
+number id	err
+array id	err
+data twice	err
+no data	err
+data null	err
+data object	err
+data string	err
+top array	err
+top string	err
+top null	err
+trailing content	err
+lone surrogate in an id	err
+found, then invalid	err
+invalid utf-8 in an id	err
+127 arrays deep in a model	true
+128 arrays deep in a model	true
+129 arrays deep in a model	true
+late escape in an id filling the body	false
+truncated at 0	err
+truncated at 1	err
+truncated at 2	err
+truncated at 3	err
+truncated at 4	err
+truncated at 5	err
+truncated at 6	err
+truncated at 7	err
+truncated at 8	err
+truncated at 9	err
+truncated at 10	err
+truncated at 11	err
+truncated at 12	err
+truncated at 13	err
+truncated at 14	err
+truncated at 15	err
+truncated at 16	err
+truncated at 17	err
+truncated at 18	err
+truncated at 19	err
+truncated at 20	err
+truncated at 21	err
+truncated at 22	err
+truncated at 23	err
+truncated at 24	err
+truncated at 25	err
+truncated at 26	err
+truncated at 27	err
+truncated at 28	err
+truncated at 29	err
+truncated at 30	err
+truncated at 31	err
+truncated at 32	err
+truncated at 33	err
+truncated at 34	err
+truncated at 35	err
+truncated at 36	err
+truncated at 37	err
+truncated at 38	err
+truncated at 39	err
+truncated at 40	err
