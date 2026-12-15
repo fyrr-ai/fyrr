@@ -3,7 +3,7 @@ use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use rusqlite::Connection;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) const ERROR: WriterError = WriterError::RestoreWorkingSpaceExhausted;
@@ -114,10 +114,7 @@ fn reap_dead_commands(base: &Path, current_scope: Option<&str>) -> Result<()> {
                 continue;
             }
         }
-        if meta.is_dir()
-            && meta.uid() == rustix::process::geteuid().as_raw()
-            && meta.mode() & 0o077 == 0
-        {
+        if fyrr_storage::is_private_directory(&meta) {
             match std::fs::remove_dir_all(entry.path()) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -145,7 +142,7 @@ fn base(config: &Config) -> Result<PathBuf> {
         .create(&base)
         .map_err(|_| ERROR)?;
     let owner = std::fs::symlink_metadata(&base).map_err(|_| ERROR)?;
-    if !owner.is_dir() || owner.mode() & 0o777 != 0o700 || owner.uid() != uid {
+    if !fyrr_storage::is_private_directory(&owner) {
         return Err(ERROR);
     }
     Ok(base)
@@ -166,7 +163,7 @@ pub(crate) fn unlinked_file(config: &Config) -> std::io::Result<std::fs::File> {
                 .mode(0o700)
                 .create(&dir)?;
             let owner = std::fs::symlink_metadata(&dir)?;
-            if !owner.is_dir() || owner.mode() & 0o777 != 0o700 || owner.uid() != uid {
+            if !fyrr_storage::is_private_directory(&owner) {
                 return Err(std::io::Error::other("scratch directory ownership invalid"));
             }
             dir

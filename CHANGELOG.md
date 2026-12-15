@@ -57,6 +57,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   apply to searches with a request filter or in a segment whose indexed rows
   the caller may all read. The reader counts the partitions it searches in
   `fyrr_reader_dense_partitions_searched_total`.
+- Every private local directory (local storage root and staging, reader
+  mirror, writer scratch, writer embedding cache) is checked by one rule: a
+  directory, not a symlink, owned by the process's effective user ID, with no
+  group or other permission bits. The mirror and local storage compared the
+  real user ID; the embedding cache did not check its owner and did not check
+  `embedding.local_cache` itself, and now refuses either with
+  `embedding_local_cache_configuration_invalid`.
+
 - Hybrid search with a full dense candidate list now [normalizes the two
   lanes together](docs/tuning.md#namespaceretrieval). Scores and order can
   change in existing namespaces. The stored weights, raw BM25 scores,

@@ -143,7 +143,7 @@ pub fn code_hint(code: &str) -> Option<&'static str> {
 mod local;
 pub use local::e_tag as local_file_e_tag;
 pub use local::new_tag as random_tag;
-pub use local::private_directory;
+pub use local::{is_private_directory, private_directory};
 
 mod sync;
 mod telemetry;

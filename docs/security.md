@@ -366,6 +366,21 @@ and the host checks the message again before it sets any of it.
 The [deployment guide](deployment.md#topology) covers reader hosts; the
 [reader settings](reader-writer.md#reader) specify mirror ownership and modes.
 
+### Private local directories
+
+Every local directory that holds data only fyrr may read passes one check
+before use: it is a directory, not a symlink, owned by the process's effective
+user ID (which owns every file the process creates) and with no group or other
+permission bits. A missing one is created with mode 0700. A directory that
+fails the check is refused with the code of its caller:
+
+| Directory | Code |
+| --- | --- |
+| Local storage root and its staging directory | `storage_unavailable` |
+| Reader mirror and the directory above it | `storage_unavailable` |
+| Writer scratch `fyrr-writer-<uid>` in `TMPDIR`, else beside the mirror, and its command directories | `restore_working_space_exhausted` |
+| Writer `embedding.local_cache` and each per-source directory in it | `embedding_local_cache_configuration_invalid` |
+
 ## HTTP boundary
 
 See [HTTP boundary](http-users.md#http-boundary) for host and origin checks,

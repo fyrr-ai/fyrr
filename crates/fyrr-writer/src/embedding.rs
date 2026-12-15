@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -428,13 +428,13 @@ fn scope_for(
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(WriterError::EmbeddingLocalCacheUnavailable),
     }
-    let metadata =
-        fs::symlink_metadata(&local).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
-    if !metadata.is_dir()
-        || metadata.file_type().is_symlink()
-        || metadata.permissions().mode() & 0o077 != 0
-    {
-        return Err(WriterError::EmbeddingLocalCacheConfigurationInvalid);
+    // Whoever owns the base can replace the scope directory inside it.
+    for directory in [&base, &local] {
+        let metadata = fs::symlink_metadata(directory)
+            .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+        if !fyrr_storage::is_private_directory(&metadata) {
+            return Err(WriterError::EmbeddingLocalCacheConfigurationInvalid);
+        }
     }
     Ok((local, cap))
 }
@@ -1649,21 +1649,27 @@ mod tests {
         .config
     }
 
-    /// A cache directory that others may read is refused: the vectors of the
-    /// documents stay the writer's.
+    /// A cache directory, or the base above it, that others may read is
+    /// refused: the vectors of the documents stay the writer's.
     #[tokio::test]
     async fn a_cache_directory_others_may_read_is_refused() {
         let scratch = Scratch::new();
         let config = scratch_config(&scratch, "endpoint=''");
         let (scope_dir, _) = scope(&config, "source").unwrap();
-        fs::set_permissions(&scope_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut opened =
-            WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
-                .unwrap();
-        assert_eq!(
-            opened.embed(&["text"]).await.unwrap_err(),
-            WriterError::EmbeddingLocalCacheConfigurationInvalid
-        );
+        let base = scope_dir.parent().unwrap().to_owned();
+        for (shared, private) in [(&scope_dir, &base), (&base, &scope_dir)] {
+            fs::set_permissions(private, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(shared, fs::Permissions::from_mode(0o750)).unwrap();
+            let mut opened =
+                WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
+                    .unwrap();
+            assert_eq!(
+                opened.embed(&["text"]).await.unwrap_err(),
+                WriterError::EmbeddingLocalCacheConfigurationInvalid,
+                "{}",
+                shared.display()
+            );
+        }
     }
 
     #[tokio::test]

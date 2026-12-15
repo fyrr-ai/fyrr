@@ -930,7 +930,7 @@ impl LocalStore {
         };
         let file = File::from(file);
         let meta = file.metadata()?;
-        if meta.uid() != rustix::process::getuid().as_raw() || meta.mode() & 0o077 != 0 {
+        if !is_private_directory(&meta) {
             return Err(std::io::Error::other("staging directory is not private"));
         }
         Ok(Some(Directory {
@@ -979,7 +979,7 @@ impl LocalStore {
     fn reap(&self, root: &Directory) -> std::io::Result<()> {
         let private = |entry: &rustix::fs::Stat| {
             is_regular(entry)
-                && entry.st_uid == rustix::process::getuid().as_raw()
+                && entry.st_uid == rustix::process::geteuid().as_raw()
                 && entry.st_mode & 0o077 == 0
         };
         let foreign = || std::io::Error::other("staging object is not a private regular file");
@@ -1681,19 +1681,25 @@ pub fn private_directory(directory: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn verify_existing_private_directory(directory: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     match std::fs::symlink_metadata(directory) {
-        Ok(meta)
-            if meta.is_dir()
-                && !meta.file_type().is_symlink()
-                && meta.uid() == rustix::process::getuid().as_raw()
-                && meta.permissions().mode() & 0o077 == 0 =>
-        {
-            Ok(())
-        }
+        Ok(meta) if is_private_directory(&meta) => Ok(()),
         Ok(_) => Err(std::io::Error::other("storage_unavailable")),
         Err(error) => Err(error),
     }
+}
+
+/// The one rule for a directory private to this process: `meta`, read without
+/// following a symlink, is a directory that this process's effective user ID
+/// owns, with no group or other permission bits. The effective user ID owns
+/// every file and directory this process creates, so a directory it made
+/// itself always passes.
+pub fn is_private_directory(meta: &std::fs::Metadata) -> bool {
+    private_directory_of(meta, rustix::process::geteuid().as_raw())
+}
+
+fn private_directory_of(meta: &std::fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid && meta.mode() & 0o077 == 0
 }
 
 #[cfg(not(feature = "writer-support"))]
