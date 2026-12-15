@@ -243,7 +243,7 @@
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_are_listed_within_the_prefix_of_the_key": {"tier": "quick", "seconds": 40.0},
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_opened_by_path_stay_inside_the_memory_budget": {"tier": "full", "seconds": 90.0},
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_opened_by_path_stay_inside_the_mirror_budget": {"tier": "full", "seconds": 200.0},
-      "full:fyrr:test:integration/dense_path::storage_budget::prewarm::a_prewarm_in_progress_is_authorized_as_any_request": {"tier": "full", "seconds": 24.4},
+      "full:fyrr:test:integration/dense_path::storage_budget::prewarm::a_prewarm_in_progress_is_authorized_as_any_request": {"tier": "full", "seconds": 75.0},
       "full:fyrr:test:integration/dense_path::storage_budget::prewarm::a_prewarm_stays_within_the_budget_of_a_first_request": {"tier": "full", "seconds": 19.3},
       "full:fyrr:test:integration/dense_path::storage_budget::prewarm::a_prewarmed_namespace_is_awake_until_it_is_warm": {"tier": "full", "seconds": 36.0},
       "full:fyrr:test:integration/dense_path::storage_budget::prewarm::a_version_published_during_a_prewarm_is_warmed_in_its_place": {"tier": "full", "seconds": 30.2},
