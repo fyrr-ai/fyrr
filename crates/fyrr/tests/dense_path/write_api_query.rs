@@ -2946,13 +2946,13 @@ fn one_edit(term: &str, before: &str, most: usize) -> Vec<String> {
 /// places to the next words. Ten families of sixty such words and a target the
 /// read key is granted, one edit from a base: a request of the ten bases finds
 /// the targets of the first eight, which take the eight checks of the request.
-/// A family the key is granted whole keeps main's answer under a filter that
-/// selects its target, and once its other documents are deleted.
+/// Once the key is granted the whole family, neither a filter on the target
+/// nor deleting the other documents removes their words from a retained segment.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_gives_near_word_places_of_ungranted_documents_to_granted_ones_on_storage()
  {
-    let (config, root, writer) = started("").await;
+    let (config, root, writer) = started("[writer.serve]\nmaintenance = false").await;
     let bases = [
         "bebra", "cebra", "debra", "febra", "gebra", "hebra", "kebra", "lebra", "mebra", "nebra",
     ];
@@ -2993,7 +2993,10 @@ async fn identity_write_api_gives_near_word_places_of_ungranted_documents_to_gra
     }
 
     // The read key granted every document of the first family.
-    upsert(&families[0], "usr:x").await;
+    // A live row keeps the segment and its vocabulary after the delete.
+    let mut granted = families[0].clone();
+    granted.push("zulu".to_owned());
+    upsert(&granted, "usr:x").await;
     let filtered = json!({"query": bases[0],
         "filter": {"field": "root_id", "op": "in", "value": [target(bases[0])]}});
     assert_eq!(ask_fuzzy(filtered).await, [] as [String; 0]);
