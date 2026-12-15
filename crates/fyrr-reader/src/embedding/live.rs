@@ -814,18 +814,9 @@ impl EmbeddingClient {
             crate::provider::RuntimeHttp::new_embedding(timeout).map(Arc::new)
         })
     }
-    /// The HTTP client of a provider whose attempts time out after `timeout`.
-    pub(crate) fn http(timeout: Duration) -> Option<reqwest::Client> {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(timeout.min(Duration::from_secs(5)))
-            .timeout(timeout)
-            .build()
-            .ok()
-    }
     /// [`new`](Self::new) over the per-runtime HTTP client pool `http` gives
     /// for the timeout of `config`, which other clients may share.
-    pub(crate) fn with_http(
+    pub(super) fn with_http(
         config: &EmbeddingConfig,
         pool: Option<Arc<Semaphore>>,
         http: impl FnOnce(Duration) -> Option<Arc<crate::provider::RuntimeHttp>>,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::embedding::EmbeddingError;
+use crate::embedding::{EmbeddingError, QueryEmbeddings};
 use axum::{
     Json, Router,
     extract::{ConnectInfo, State},
@@ -722,8 +722,7 @@ async fn overlapping_query_embeddings_share_the_provider_and_keep_each_deadline(
     let server = server().await;
     server.fake.case.store(10, Ordering::Relaxed);
     let config = config(&server);
-    let cache =
-        crate::embedding::QueryEmbeddings::new(&config, Arc::new(Semaphore::new(1 << 16))).unwrap();
+    let cache = QueryEmbeddings::new(&config, Arc::new(Semaphore::new(1 << 16))).unwrap();
     let run = async |texts: &[&str], timeout, element| {
         let mut work = cache.prepare(texts).unwrap();
         cache
@@ -787,9 +786,7 @@ async fn a_refused_batch_does_not_discard_an_overlapping_callers_vectors() {
 async fn check_overlapping_refusal(status: u16, expected: crate::ReaderError) {
     let server = server().await;
     server.fake.amber_status.store(status, Ordering::Relaxed);
-    let cache =
-        crate::embedding::QueryEmbeddings::new(&config(&server), Arc::new(Semaphore::new(1 << 16)))
-            .unwrap();
+    let cache = QueryEmbeddings::new(&config(&server), Arc::new(Semaphore::new(1 << 16))).unwrap();
     let run = async |texts: &[&str]| {
         let mut work = cache.prepare(texts).unwrap();
         cache
@@ -845,7 +842,6 @@ async fn check_overlapping_refusal(status: u16, expected: crate::ReaderError) {
 /// opened its own connections (#922, R4-07). No query reads the model catalog.
 #[tokio::test]
 async fn the_namespaces_of_a_process_share_one_http_client() {
-    use crate::embedding::QueryEmbeddings;
     let server = server().await;
     let config = config(&server);
     let memory = Arc::new(Semaphore::new(1 << 16));
@@ -860,7 +856,7 @@ async fn the_namespaces_of_a_process_share_one_http_client() {
     let connections = || server.fake.peers.lock().unwrap().len();
     // As each namespace opened them before: a client each.
     let separate: Vec<_> = (0..3)
-        .map(|_| QueryEmbeddings::charging(&config, memory.clone(), Arc::default()).unwrap())
+        .map(|_| QueryEmbeddings::new(&config, memory.clone()).unwrap())
         .collect();
     let mut answers = Vec::new();
     for (n, embeddings) in separate.iter().enumerate() {
@@ -871,7 +867,7 @@ async fn the_namespaces_of_a_process_share_one_http_client() {
     server.fake.peers.lock().unwrap().clear();
     let spent = crate::provider::Spent::default();
     let shared: Vec<_> = (0..3)
-        .map(|_| spent.query_embeddings(&config, memory.clone()).unwrap())
+        .map(|_| QueryEmbeddings::charging(&config, memory.clone(), &spent).unwrap())
         .collect();
     for (n, embeddings) in shared.iter().enumerate() {
         assert_eq!(query(embeddings, &format!("query {n}")).await, answers[n]);
@@ -880,7 +876,7 @@ async fn the_namespaces_of_a_process_share_one_http_client() {
     // Another timeout builds another HTTP client.
     let mut slower = config.clone();
     slower.timeout = fyrr_core::units::ConfigDuration::from_secs(61);
-    let other = spent.query_embeddings(&slower, memory.clone()).unwrap();
+    let other = QueryEmbeddings::charging(&slower, memory.clone(), &spent).unwrap();
     assert!(query(&other, "query 0").await.is_ok());
     assert_eq!(connections(), 2);
     assert_eq!(server.fake.probes.load(Ordering::Relaxed), 0);
@@ -895,9 +891,7 @@ async fn a_query_cache_refuses_a_configuration_no_call_could_honor() {
     let server = server().await;
     let spent = crate::provider::Spent::default();
     let refused = |config: &EmbeddingConfig| {
-        spent
-            .query_embeddings(config, Arc::new(Semaphore::new(1 << 16)))
-            .unwrap_err()
+        QueryEmbeddings::charging(config, Arc::new(Semaphore::new(1 << 16)), &spent).unwrap_err()
     };
     let mut batch = config(&server);
     batch.batch_size = 0;
@@ -926,9 +920,9 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
     let config = config(&server);
     let spent = crate::provider::Spent::default();
     let embedded = async |config: &EmbeddingConfig, memory: u32, queries: &[&str]| {
-        let embeddings = spent
-            .query_embeddings(config, Arc::new(Semaphore::new(memory as usize)))
-            .unwrap();
+        let embeddings =
+            QueryEmbeddings::charging(config, Arc::new(Semaphore::new(memory as usize)), &spent)
+                .unwrap();
         let mut work = embeddings.prepare(queries).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         embeddings
@@ -1077,13 +1071,13 @@ fn shutting_down_one_runtime_does_not_break_another_runtimes_provider_calls() {
     let memory = Arc::new(Semaphore::new(1 << 16));
     // Construct both namespaces' handles outside their scheduler runtimes, as
     // `PreparedReader::open` and `PreparedReader::open_in` do on the HTTP runtime.
-    let qe_a = spent.query_embeddings(&cfg, memory.clone()).unwrap();
-    let qe_b = spent.query_embeddings(&cfg, memory).unwrap();
+    let qe_a = QueryEmbeddings::charging(&cfg, memory.clone(), &spent).unwrap();
+    let qe_b = QueryEmbeddings::charging(&cfg, memory, &spent).unwrap();
     let rr_a = spent.reranker().unwrap();
     let rr_b = spent.reranker().unwrap();
     assert!(Arc::ptr_eq(&rr_a, &rr_b));
 
-    let embed_once = |qe: Arc<crate::embedding::QueryEmbeddings>, text: &'static str| async move {
+    let embed_once = |qe: Arc<QueryEmbeddings>, text: &'static str| async move {
         let mut work = qe.prepare(&[text]).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         qe.complete(&mut work, &[text], true, deadline, DenseElement::F32)

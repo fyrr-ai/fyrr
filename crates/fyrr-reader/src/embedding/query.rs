@@ -1,4 +1,4 @@
-//! Process-owned query vectors. Entries and live request copies are charged;
+//! Namespace-owned query vectors. Entries and live request copies are charged;
 //! cache-only copies use the native generation's existing request scratch.
 //!
 //! Concurrent requests for the same uncached text share one in-flight provider
@@ -155,26 +155,13 @@ impl QueryWork {
 impl QueryEmbeddings {
     #[cfg(test)]
     pub(crate) fn new(config: &EmbeddingConfig, memory: Arc<Semaphore>) -> Result<Arc<Self>> {
-        Self::charging(config, memory, Arc::default())
+        Self::charging(config, memory, &crate::provider::Spent::default())
     }
-    /// A cache whose live calls are charged to `spent`, shared with other caches.
-    #[cfg(test)]
+    /// Build a namespace cache with the process's spend counter and HTTP pool.
     pub(crate) fn charging(
         config: &EmbeddingConfig,
         memory: Arc<Semaphore>,
-        spent: Arc<std::sync::atomic::AtomicU64>,
-    ) -> Result<Arc<Self>> {
-        Self::charging_with(config, memory, spent, |timeout| {
-            crate::provider::RuntimeHttp::new_embedding(timeout).map(Arc::new)
-        })
-    }
-    /// [`charging`](Self::charging) over the per-runtime HTTP client pool
-    /// `http` gives, which other caches may share.
-    pub(crate) fn charging_with(
-        config: &EmbeddingConfig,
-        memory: Arc<Semaphore>,
-        spent: Arc<std::sync::atomic::AtomicU64>,
-        http: impl FnOnce(std::time::Duration) -> Option<Arc<crate::provider::RuntimeHttp>>,
+        spent: &crate::provider::Spent,
     ) -> Result<Arc<Self>> {
         if config.reader_live && config.spend.is_none() {
             return Err(EmbeddingSpendLimitRequired);
@@ -183,7 +170,10 @@ impl QueryEmbeddings {
             config: config.clone(),
             profile_fingerprint: config.identity().fingerprint,
             client: Arc::new(
-                EmbeddingClient::with_http(config, Some(memory.clone()), http)?.charging(spent),
+                EmbeddingClient::with_http(config, Some(memory.clone()), |timeout| {
+                    spent.embedding_http(timeout)
+                })?
+                .charging(spent.embedding.clone()),
             ),
             memory,
             capacity: Arc::new(Semaphore::new(CACHE_PAGES as usize)),

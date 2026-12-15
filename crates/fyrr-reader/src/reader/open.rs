@@ -153,9 +153,11 @@ impl PreparedReader {
         let query_embeddings = match queries {
             Some(shared) if shared.serves(published.embedding()) => shared,
             // The first open, or a namespace recreated with another profile.
-            _ => preparation_budget
-                .spent
-                .query_embeddings(published.embedding(), preparation_budget.permits.clone())?,
+            _ => embedding::QueryEmbeddings::charging(
+                published.embedding(),
+                preparation_budget.permits.clone(),
+                &preparation_budget.spent,
+            )?,
         };
         let mirror = Arc::new(namespace.mirror.for_publication(&manifest));
         if config.reader.http.is_none() {
