@@ -111,6 +111,7 @@ fn probes_stop_at_nprobes_for_full_partitions_and_widen_for_sparse_ones() {
 /// no partition that the walk without it does not, and stops at the first
 /// position where either stop holds.
 #[test]
+#[allow(clippy::cast_possible_truncation)] // Generated values are small.
 fn the_earlier_stop_walks_a_prefix_of_the_walk_without_it() {
     let mut rng = fyrr_test_support::testgen::Rng::new(1_365);
     let mut earlier = 0;

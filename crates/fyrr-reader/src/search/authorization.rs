@@ -1484,7 +1484,8 @@ impl PartitionMap {
             return None;
         }
         let share = self.indexed_rows as f64 / admitted as f64;
-        // A float cast saturates: an enormous limit is no stop at all.
+        // The cast saturates: a limit beyond `usize` is no stop at all.
+        #[allow(clippy::cast_possible_truncation)]
         let limit = (nprobes as f64 * share.powf(widening)).ceil() as usize;
         Some((limit, admitted.min(shortlist as u64)))
     }
