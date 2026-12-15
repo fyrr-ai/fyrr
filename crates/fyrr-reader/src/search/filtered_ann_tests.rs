@@ -231,13 +231,16 @@ fn partitions_searched() -> u64 {
         .map_or(0, |value| value.parse().unwrap())
 }
 
-/// Each query's ranked rows, the partitions it searched and the rows it
-/// rescored, at `widening`.
+/// One query's ranked rows, the partitions it searched and the rows it
+/// rescored.
+type Answer = (Vec<(u64, u64)>, u64, u64);
+
+/// Each query's [`Answer`] at `widening`.
 async fn widened_dense(
     reader: &mut PreparedReader,
     sources: &[&str],
     widening: f64,
-) -> Vec<(Vec<(u64, u64)>, u64, u64)> {
+) -> Vec<Answer> {
     Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
         .reader
         .probe_widening = widening;
@@ -259,10 +262,7 @@ async fn widened_dense(
 
 /// The earlier stop searches fewer partitions in all than the rule of `1`,
 /// and no query searches more partitions or rescores more rows.
-fn searches_less(
-    widened: &[(Vec<(u64, u64)>, u64, u64)],
-    restored: &[(Vec<(u64, u64)>, u64, u64)],
-) {
+fn searches_less(widened: &[Answer], restored: &[Answer]) {
     for (widened, restored) in widened.iter().zip(restored) {
         assert!(
             widened.1 >= 2 && widened.1 <= restored.1 && widened.2 <= restored.2,
@@ -295,8 +295,11 @@ async fn probe_widening_on_storage() {
             searches_less(&widened, &widened_dense(&mut reader, UNFILTERED, 1.0).await);
         }
         // A caller who may read `allowed` and `tenth`, 55 % of the rows. Its
-        // walk needs 3 partitions and 40 rows, about 18 in 3 partitions: the
-        // partitions end it. A request filter keeps the walk of the rule of `1`.
+        // walk needs 3 partitions and 40 rows, about 18 rows per partition:
+        // two partitions hold too few rows, the third meets both conditions.
+        // A partition limit that alone ends a walk is covered by the
+        // `routing` unit tests. A request filter keeps the walk of the rule
+        // of `1`.
         Some(922) => {
             let widened = widened_dense(&mut reader, UNFILTERED, default).await;
             searches_less(&widened, &widened_dense(&mut reader, UNFILTERED, 1.0).await);

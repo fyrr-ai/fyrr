@@ -1332,6 +1332,8 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
         maps_enabled: true,
     };
     assert!(reader.settle_roots().await.unwrap());
+    // The counter is process-wide: exact only while no other test searches at
+    // the same time, as under `RUST_TEST_THREADS=1` in `scripts/ci`.
     let searched = || {
         crate::metrics::render()
             .lines()
