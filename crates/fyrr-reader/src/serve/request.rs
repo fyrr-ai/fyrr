@@ -195,6 +195,10 @@ pub(super) async fn execute(
     let authorization_build_us = reader.current.admission_build_us;
     let wait = u64::try_from(timing.arrived.elapsed().as_millis()).unwrap_or(u64::MAX);
     crate::metrics::observe(&crate::metrics::QUEUE_WAIT, &[], timing.arrived.elapsed());
+    reader.current.grant = job
+        .subject
+        .map(crate::auth::AuthenticatedSubject::into_grant);
+    let expires = reader.current.grant.as_ref().map(|grant| grant.expires);
     let mut stopped = false;
     let outcome = if timing.cancelled.is_cancelled() {
         Err(Cancelled)
@@ -202,10 +206,6 @@ pub(super) async fn execute(
         Err(DeadlineExceeded)
     } else {
         let granted = reader.head.clone();
-        reader.current.grant = job
-            .subject
-            .as_ref()
-            .map(crate::auth::AuthenticatedSubject::request_grant);
         let work = async {
             #[cfg(test)]
             reader.test_hooks.native_work.wait_once().await;
@@ -238,7 +238,7 @@ pub(super) async fn execute(
                     .and_then(value)
                     .map(Answer::Other),
                 ToolCall::Recall(args) => reader
-                    .recall(args, job.subject.as_ref().map(|subject| subject.expires))
+                    .recall(args, expires)
                     .await
                     .and_then(value)
                     .map(Answer::Other),
@@ -246,7 +246,6 @@ pub(super) async fn execute(
             }
         };
         let result = bounded(timing, work).await;
-        reader.current.grant = None;
         // A request its deadline stopped is answered now; its cleanup runs
         // once it is answered (#399 N126).
         stopped = matches!(result, Err(DeadlineExceeded));
@@ -254,7 +253,6 @@ pub(super) async fn execute(
     };
     #[cfg(test)]
     reader.test_hooks.building_answer.wait_once().await;
-    let expires = job.subject.as_ref().map(|subject| subject.expires);
     *crate::sync::lock(&job.response_claims.scratch) = reader.current.response_claim.take();
     let result = outcome.and_then(|mut answer| {
         match &mut answer {
@@ -268,7 +266,7 @@ pub(super) async fn execute(
             )?,
             Answer::Other(value) => {
                 let with_telemetry = !matches!(request, ToolCall::Recall(_) | ToolCall::Report);
-                if with_telemetry && job.subject.is_some() {
+                if with_telemetry && reader.current.grant.is_some() {
                     value["metadata"]["telemetry"]["stage_us"]["authorization_cache_build"] =
                         json!(authorization_build_us);
                 }
@@ -281,21 +279,21 @@ pub(super) async fn execute(
         }
         Ok(answer)
     });
-    let subject = job.subject.as_ref();
     let delivered = match job.reply {
         Reply::Json(tx) => {
             let bytes = result
                 .and_then(|answer| serde_json::to_vec(&answer).map_err(|_| StorageUnavailable));
-            deliver(&reader, timing, request, subject, tx, bytes).await
+            deliver(&reader, timing, request, tx, bytes).await
         }
         Reply::Mcp(tx) => {
             let structured = result.and_then(|answer| match answer {
                 Answer::Search(output) => value(output),
                 Answer::Other(value) => Ok(value),
             });
-            deliver(&reader, timing, request, subject, tx, structured).await
+            deliver(&reader, timing, request, tx, structured).await
         }
     };
+    reader.current.grant = None;
     if stopped {
         clean_up(&mut reader).await;
     }
@@ -315,7 +313,6 @@ async fn deliver<T>(
     reader: &PreparedReader,
     timing: &RequestTiming,
     request: &ToolCall,
-    subject: Option<&crate::auth::AuthenticatedSubject>,
     reply: oneshot::Sender<Result<T>>,
     result: Result<T>,
 ) -> bool {
@@ -324,22 +321,30 @@ async fn deliver<T>(
     let late = result.is_ok() && Instant::now() >= timing.deadline;
     #[cfg(test)]
     reader.test_hooks.completion.wait().await;
-    let result =
-        if subject.is_some_and(|s| !s.grant_still_valid(fyrr_core::clock::now().timestamp())) {
-            Err(AuthorizationUnavailable)
-        } else if late {
-            Err(DeadlineExceeded)
-        } else {
-            result.and_then(|answer| {
-                if matches!(request, ToolCall::Report) {
-                    reader.observed_publication()?;
-                } else {
-                    reader.check_answer_grant()?;
-                }
-                Ok(answer)
-            })
-        };
-    let successful = result.is_ok() && !timing.cancelled.is_cancelled();
+    let result = if reader
+        .current
+        .grant
+        .as_ref()
+        .is_some_and(|grant| grant.verify().is_err())
+    {
+        Err(AuthorizationUnavailable)
+    } else if late {
+        Err(DeadlineExceeded)
+    } else {
+        result.and_then(|answer| {
+            if matches!(request, ToolCall::Report) {
+                reader.observed_publication()?;
+            } else {
+                reader.check_answer_grant()?;
+            }
+            // The caller can cancel while the answer is sized and encoded.
+            if timing.cancelled.is_cancelled() {
+                return Err(Cancelled);
+            }
+            Ok(answer)
+        })
+    };
+    let successful = result.is_ok();
     #[cfg(test)]
     reader.test_hooks.observe_admission(reader, false);
     reply.send(result).is_ok() && successful
@@ -537,7 +542,7 @@ mod completion_grant_tests {
                     .await
                     .unwrap();
             }
-            assert!(subject.grant_still_valid(fyrr_core::clock::now().timestamp()));
+            subject.clone().into_grant().verify().unwrap();
             let heads = reader.namespace.head_cache.clone();
             hooks.completion.enabled.store(true, Ordering::SeqCst);
             let (job, rx) = make_job(subject.clone());

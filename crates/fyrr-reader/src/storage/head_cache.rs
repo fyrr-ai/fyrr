@@ -1207,5 +1207,4 @@ pub(super) fn hold_in(
 }
 
 #[cfg(test)]
-#[path = "head_cache_sim_tests.rs"]
 mod sim_tests;

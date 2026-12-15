@@ -52,9 +52,11 @@ warms again once a namespace has ended or 5 seconds have passed: if the files of
 the one that was closed are then still in use, it may ask for one more. With no such namespace it is read from storage
 without keeping the files, which is slower and as correct. The 8 share the
 reader's `reader.memory_max_bytes` with
-the configured namespace: a namespace that the memory left cannot fund in full
-closes the least recently used one that serves no request, and opens again, so
-the open ones stay inside the budget. Each gets an eighth of the 128 MiB
+the configured namespace. If a namespace cannot open with its full budget, the
+reader closes the least recently used idle namespace and retries. With no idle
+namespace left, the reader serves with the available memory if it can open a
+cold generation. Otherwise it answers `503 busy` while the memory is in use.
+Each gets an eighth of the 128 MiB
 subject cache the configured namespace has, so together they add one more cache
 budget of the configured size; a reader with API keys takes the memory of those
 caches from `reader.memory_max_bytes` too. One that has served no request for
@@ -321,6 +323,12 @@ RFC 3339 string, `uint` as a number, `uuid` as 8-4-4-4-12 hexadecimal digits,
 `bytes` as base64 and an array as a JSON array of its elements); an attribute the document does not set is `null`. Only the
 columns asked for are read, in the same read as the hit's other fields, and
 only for rows the caller may read.
+
+For a listing or a single search, the reader reserves memory for the requested
+columns based on the number of hits selected. It checks the size of array
+values after reading the columns and before converting the arrays to JSON.
+If the reservation fails, the reader answers `503 busy`. Request fewer hits
+or fields to reduce the memory needed. Batches already reserve response space.
 
 ```sh
 curl https://fyrr.example.com/v1/namespaces/main/query \

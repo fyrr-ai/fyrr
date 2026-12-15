@@ -136,5 +136,4 @@ pub(crate) fn take_probes(
 }
 
 #[cfg(test)]
-#[path = "routing/tests.rs"]
 mod tests;

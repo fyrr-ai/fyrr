@@ -1047,22 +1047,16 @@ async fn readiness(State(state): State<Arc<HttpState>>) -> Response {
 /// Runs the parsed call the boundary authenticated through the scheduler that
 /// serves MCP and answers its output as plain JSON.
 async fn tool_json(request: Request) -> Response {
-    let extensions = request.extensions();
+    let mut extensions = request.into_parts().0.extensions;
     let (Some(arrived), Some(parsed), Some(claims), Some(Named::Served(served))) = (
-        extensions.get::<tokio::time::Instant>().copied(),
-        extensions
-            .get::<Result<crate::serve::ToolCall, Refused>>()
-            .cloned(),
-        extensions
-            .get::<Arc<crate::serve::ResponseClaims>>()
-            .cloned(),
-        extensions.get::<Named>().cloned(),
+        extensions.remove::<tokio::time::Instant>(),
+        extensions.remove::<Result<crate::serve::ToolCall, Refused>>(),
+        extensions.remove::<Arc<crate::serve::ResponseClaims>>(),
+        extensions.remove::<Named>(),
     ) else {
         unreachable!("the HTTP boundary parses, admits and accounts a JSON call before routing it");
     };
-    let subject = extensions
-        .get::<crate::auth::AuthenticatedSubject>()
-        .cloned();
+    let subject = extensions.remove::<crate::auth::AuthenticatedSubject>();
     let call = match parsed {
         Ok(call) => call,
         Err(refusal) => return refused(&refusal),
@@ -1097,13 +1091,11 @@ async fn tool_json(request: Request) -> Response {
 /// `POST /v1/namespaces/{namespace}/prewarm`: opens and warms the namespace in
 /// the background, for the caller the boundary has admitted. It takes no
 /// arguments: no body, or an empty object.
-async fn prewarm(State(state): State<Arc<HttpState>>, request: Request) -> Response {
+async fn prewarm(State(state): State<Arc<HttpState>>, mut request: Request) -> Response {
+    let extensions = request.extensions_mut();
     let (Some(named), Some(subject)) = (
-        request.extensions().get::<Named>().cloned(),
-        request
-            .extensions()
-            .get::<crate::auth::AuthenticatedSubject>()
-            .cloned(),
+        extensions.remove::<Named>(),
+        extensions.remove::<crate::auth::AuthenticatedSubject>(),
     ) else {
         unreachable!("the HTTP boundary admits a prewarm before routing it");
     };
@@ -1116,7 +1108,7 @@ async fn prewarm(State(state): State<Arc<HttpState>>, request: Request) -> Respo
     {
         return error(StatusCode::BAD_REQUEST, InvalidArgument);
     }
-    if !subject.grant_still_valid(fyrr_core::clock::now().timestamp()) {
+    if subject.into_grant().verify().is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable);
     }
     let started = match named {
@@ -1600,34 +1592,26 @@ pub mod fuzz {
 }
 
 #[cfg(test)]
-#[path = "http/response_memory_tests.rs"]
 mod response_memory_tests;
 
 #[cfg(test)]
-#[path = "http/scheduler_tests.rs"]
 mod scheduler_tests;
 
 #[cfg(test)]
-#[path = "http/place_tests.rs"]
 mod place_tests;
 
 #[cfg(test)]
-#[path = "http/route_tests.rs"]
 mod route_tests;
 
-#[path = "http/windows.rs"]
 mod windows;
 use windows::Windows;
 
-#[path = "http/namespaces.rs"]
 mod namespaces;
 use namespaces::{Named, Namespaces, Served, prewarm_limit};
 #[cfg(test)]
 use namespaces::{Open, Slot, close_idle, place};
 
-#[path = "http/limits.rs"]
 mod limits;
 use limits::{ControlLimits, count_principal, spend};
 
-#[path = "http/admission.rs"]
 mod admission;

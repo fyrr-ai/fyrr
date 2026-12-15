@@ -491,5 +491,4 @@ fn chained_native_wrapper(
 }
 
 #[cfg(test)]
-#[path = "diagnostics/tests.rs"]
 mod tests;

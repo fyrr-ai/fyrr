@@ -166,5 +166,4 @@ fn recency(distance: f64, midpoint: f64) -> f64 {
 }
 
 #[cfg(test)]
-#[path = "tests/boost.rs"]
 mod tests;

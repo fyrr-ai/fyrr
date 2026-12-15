@@ -1,5 +1,6 @@
 //! Authorize and select the text to rerank, then combine the returned scores.
 use super::{PreparedReader, ids, strings};
+use crate::auth::RequestGrant;
 use crate::error::*;
 use crate::provider::rerank::MAX_TEXT_BYTES;
 use crate::retrieval::Candidate;
@@ -16,6 +17,16 @@ use tokio::time::Instant;
 
 const MAX_IN_FLIGHT: usize = 4;
 
+// A refused grant must fail the whole request even if reranking is optional.
+fn check_grant(grant: Option<&RequestGrant>, refused: &AtomicBool) -> Result<()> {
+    if let Some(grant) = grant {
+        grant
+            .verify()
+            .inspect_err(|_| refused.store(true, Ordering::Release))?;
+    }
+    Ok(())
+}
+
 /// Re-checks the request's grant (token expiry and held API-key grant, 0
 /// storage reads) and the namespace serving head right before candidate text
 /// is emitted to a reranker.
@@ -25,19 +36,14 @@ async fn verify_rerank_authorization(
     admitted: &fyrr_core::publication::ServingHead,
     heads: &crate::storage::HeadCache,
     namespace: &str,
-    request_grant: Option<&crate::auth::RequestGrant>,
+    request_grant: Option<&RequestGrant>,
     refused_guard: &AtomicBool,
 ) -> Result<()> {
     #[cfg(feature = "test-store")]
     crate::storage::test_store::boundary::request_boundary("RERANK", "body-authorization")
         .await
         .map_err(|_| StorageUnavailable)?;
-    if let Some(grant) = request_grant
-        && grant.verify().is_err()
-    {
-        refused_guard.store(true, Ordering::Release);
-        return Err(AuthorizationUnavailable);
-    }
+    check_grant(request_grant, refused_guard)?;
     let current = heads.read(store, root).await?;
     // A changed grant snapshot drops the entire candidate payload:
     // no text from the old admission is sent, including revoked rows. A
@@ -51,13 +57,7 @@ async fn verify_rerank_authorization(
         refused_guard.store(true, Ordering::Release);
         return Err(AuthorizationUnavailable);
     }
-    if let Some(grant) = request_grant
-        && grant.verify().is_err()
-    {
-        refused_guard.store(true, Ordering::Release);
-        return Err(AuthorizationUnavailable);
-    }
-    Ok(())
+    check_grant(request_grant, refused_guard)
 }
 
 /// Lowercase alphanumeric terms, excluding underscores, shorter than 40 bytes,
@@ -347,23 +347,12 @@ async fn rerank_inner(
         ));
         return Ok(true);
     };
-    let request_grant = reader.current.grant.clone();
-    if let Some(grant) = &request_grant
-        && grant.verify().is_err()
-    {
-        refused_admission.store(true, Ordering::Release);
-        return Err(AuthorizationUnavailable);
-    }
+    check_grant(reader.current.grant.as_ref(), refused_admission)?;
     if reader.refresh_authorization().await? {
         return Err(AuthorizationUnavailable);
     }
     let documents = prepare_rerank_documents(reader, queries, ranked, config, column).await?;
-    if let Some(grant) = &request_grant
-        && grant.verify().is_err()
-    {
-        refused_admission.store(true, Ordering::Release);
-        return Err(AuthorizationUnavailable);
-    }
+    check_grant(reader.current.grant.as_ref(), refused_admission)?;
     if reader.refresh_authorization().await? {
         return Err(AuthorizationUnavailable);
     }
@@ -382,7 +371,7 @@ async fn rerank_inner(
             let admitted = reader.head.clone();
             let heads = reader.namespace.head_cache.clone();
             let config_snapshot = reader.namespace.config.clone();
-            let grant = request_grant.clone();
+            let grant = reader.current.grant.clone();
             let refused = refused_admission.clone();
             let refused_guard = refused.clone();
             let authorization = async move {
@@ -513,7 +502,6 @@ async fn prepare_rerank_documents(
 }
 
 #[cfg(test)]
-#[path = "tests/rerank.rs"]
 mod tests;
 
 #[cfg(test)]

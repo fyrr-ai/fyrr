@@ -716,6 +716,39 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
     assert_eq!(claims[2], claims[3]);
     // Never less than the built-in vector's.
     assert_eq!(claims[1], claims[0], "{claims:?}");
+
+    // A listing returns the requested vector without a batch of queries.
+    // Its claim must precede the take and survive through answer encoding.
+    let mut listing: QueryRequest = serde_json::from_value(json!({
+        "order": "updated_at", "output": "metadata", "limit": 1,
+        "fields": {"include": ["vector"]}
+    }))
+    .unwrap();
+    let pool = reader.namespace.budget.permits.clone();
+    let held = pool
+        .clone()
+        .try_acquire_many_owned(pool.available_permits().try_into().unwrap())
+        .unwrap();
+    let mut plain = listing.clone();
+    plain.members.fields = None;
+    assert_eq!(reader.search(&plain).await.unwrap().hits.len(), 1);
+    *crate::sync::lock(&reader.test_hooks.takes) = Some(Vec::new());
+    assert_eq!(reader.search(&listing).await.err(), Some(Busy));
+    assert!(
+        crate::sync::lock(&reader.test_hooks.takes)
+            .take()
+            .unwrap()
+            .is_empty()
+    );
+    drop(held);
+    assert_eq!(reader.search(&listing).await.unwrap().hits.len(), 1);
+    let reserved = reader.current.response_claim.take().unwrap();
+    assert!(reserved.num_permits() as u64 * crate::generation::PAGE_BYTES >= 1024 * 4);
+    listing.search.limit = Some(1000);
+    let hits = reader.search(&listing).await.unwrap().hits.len();
+    let page = reader.current.response_claim.take().unwrap();
+    assert!(page.num_permits() as u64 * crate::generation::PAGE_BYTES >= hits as u64 * 1024 * 4);
+    assert!(page.num_permits() <= reserved.num_permits() * hits);
 }
 
 /// A row of a multi-vector attribute decodes its whole list, so a batch claims
@@ -909,13 +942,59 @@ async fn embedding_wait_revocation_refuses_old_authorization_on_storage() {
 
 /// A policy published while a request waits on its embedding, without a
 /// native slot, refuses the request when it is then cancelled: its check finds
-/// the change before the reader's head records it.
+/// the change before the reader's head records it. A cancellation that arrives
+/// once the answer is encoded refuses it too, and a policy change the reader
+/// has read by then still wins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real S3 publication, fake provider and stdio cancellation"]
 async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() {
     let mut fixture = ParkedEmbedding::open("10s").await;
-    fixture.parked(1).await;
     let config = fixture.config.clone();
+    for (id, changed, code) in [
+        (3, false, "cancelled"),
+        (4, true, "authorization_unavailable"),
+    ] {
+        fixture
+            .hooks
+            .completion
+            .enabled
+            .store(true, Ordering::SeqCst);
+        fixture.parked(id).await;
+        fixture.provider.release.add_permits(1);
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            fixture.hooks.completion.entered.notified(),
+        )
+        .await
+        .expect("the answer is encoded and held");
+        if changed {
+            publish_policy(&config, &mut fixture.head, |_| {}).await;
+            fixture.service.refresh().await.unwrap();
+        }
+        let key = (
+            "stdio".to_owned(),
+            rmcp::model::NumberOrString::Number(id.into()),
+        );
+        let token = crate::sync::lock(&fixture.service.cancellations)[&key].clone();
+        fixture.wire.cancel(id).await;
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+            .await
+            .expect("the reader takes the cancellation");
+        fixture
+            .hooks
+            .completion
+            .enabled
+            .store(false, Ordering::SeqCst);
+        fixture.hooks.completion.release.add_permits(1);
+        let reply = fixture.wire.reply().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(
+            reply["result"]["structuredContent"]["code"], code,
+            "{reply}"
+        );
+        assert!(reply["result"]["structuredContent"]["hits"].is_null());
+    }
+    fixture.parked(1).await;
     retire_allowed_source(&config, &mut fixture.head).await;
     fixture.wire.cancel(1).await;
     let reply = fixture.wire.reply().await;

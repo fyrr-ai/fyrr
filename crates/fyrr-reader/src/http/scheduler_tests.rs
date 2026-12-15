@@ -333,11 +333,7 @@ async fn a_taken_request_is_answered_by_the_scheduler_after_its_deadline_on_stor
     assert!(answer.is_ok(), "{answer:?}");
 }
 
-/// `fyrr_reader_open_namespaces` counts the namespaces that opened: a place
-/// whose open is under way, or failed, is not one (#925, E595-02).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "real publication for the configured namespace"]
-async fn an_open_under_way_is_not_an_open_namespace_on_storage() {
+async fn open_namespaces() -> (Arc<Namespaces>, crate::generation::MemoryPool) {
     let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
     let config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
@@ -352,7 +348,7 @@ async fn an_open_under_way_is_not_an_open_namespace_on_storage() {
     let service = crate::serve::start(reader).await.unwrap();
     let namespaces = Namespaces::new(
         process,
-        budget,
+        budget.clone(),
         api_keys,
         Arc::new(Served {
             config: Arc::new(config),
@@ -362,6 +358,15 @@ async fn an_open_under_way_is_not_an_open_namespace_on_storage() {
         }),
         tokio::sync::mpsc::unbounded_channel().0,
     );
+    (Arc::new(namespaces), budget)
+}
+
+/// `fyrr_reader_open_namespaces` counts the namespaces that opened: a place
+/// whose open is under way, or failed, is not one (#925, E595-02).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication for the configured namespace"]
+async fn an_open_under_way_is_not_an_open_namespace_on_storage() {
+    let (namespaces, _) = open_namespaces().await;
     let gauge = || {
         crate::metrics::render()
             .lines()
@@ -372,4 +377,57 @@ async fn an_open_under_way_is_not_an_open_namespace_on_storage() {
     let place = namespaces.cell("elsewhere", true).unwrap().unwrap();
     assert!(place.get().is_none());
     assert_eq!(gauge(), Some(1), "only the configured namespace is open");
+}
+
+#[tokio::test]
+#[ignore = "the published siblings of the HTTP memory budget fixture"]
+async fn an_exhausted_open_only_evicts_an_idle_namespace_on_storage() {
+    let (namespaces, budget) = open_namespaces().await;
+    let [first, second, third]: [String; 3] =
+        serde_json::from_str(&std::env::var("FYRR_TEST_SIBLINGS").unwrap()).unwrap();
+    let (active, _) = namespaces.get(&first).await.unwrap().unwrap();
+    let (idle, _) = namespaces.get(&second).await.unwrap().unwrap();
+    // Leave no room even for a cold generation. Both siblings are in use.
+    let _pressure = budget
+        .permits
+        .clone()
+        .try_acquire_many_owned(budget.permits.available_permits().try_into().unwrap())
+        .unwrap();
+    // Hold initialization while three callers join one attempt. Dropping
+    // a caller must not let its detached task retry a failed open.
+    let attempt = namespaces.cell(&third, true).unwrap().unwrap();
+    let [first_waiter, second_waiter, cancelled] = {
+        let gate = attempt.get_or_init(std::future::pending);
+        tokio::pin!(gate);
+        assert!(futures::poll!(&mut gate).is_pending());
+        let waiters = std::array::from_fn(|_| {
+            let (namespaces, name) = (namespaces.clone(), third.clone());
+            tokio::spawn(async move { namespaces.get(&name).await.err() })
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // The map and this test each hold one more reference.
+            while Arc::strong_count(&attempt) < waiters.len() + 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        waiters[2].abort();
+        waiters
+    };
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    for waiter in [first_waiter, second_waiter] {
+        assert_eq!(waiter.await.unwrap(), Some(Busy));
+    }
+    assert!(
+        attempt.get().is_some(),
+        "open failure lost to another waiter"
+    );
+    assert!(namespaces.cell(&third, false).unwrap().is_none());
+    let former = Arc::downgrade(&idle);
+    drop(idle);
+    assert!(namespaces.get(&third).await.unwrap().is_some());
+    assert!(former.upgrade().is_none());
+    let (still_active, read) = namespaces.get(&first).await.unwrap().unwrap();
+    assert!(!read && Arc::ptr_eq(&active, &still_active));
 }

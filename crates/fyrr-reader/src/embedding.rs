@@ -154,5 +154,4 @@ pub fn stored_values(vector: &dyn Array) -> Option<Vec<f32>> {
 }
 
 #[cfg(test)]
-#[path = "embedding/tests.rs"]
 mod tests;
