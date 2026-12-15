@@ -61,7 +61,7 @@ name = "readiness without a usable signing key"
 http = { method = "GET", path = "/readyz" }
 requests = "local"
 # The reader warms the dataset in the background while the probe runs.
-ignore_requests = ['dataset\.lance/']
+ignore_requests = ['^GET ok dataset\.lance/']
 snapshot = false
 
 [[step]]

@@ -272,25 +272,26 @@ subject bindings return `503 authorization_unavailable`.
 
 ### Keys
 
-The JWKS document may hold at most 16 keys with distinct `kid`s of 1–128
-bytes in at most 256 KiB. A key can verify tokens when it is an RSA key with
-exponent 65537 (`AQAB`), its `alg`, `use` and `key_ops`, where present, are
-`RS256`, `sig` and a list holding `verify`, its `kid` is 1–128 printable ASCII
-bytes without spaces, and its `n` is unpadded base64url of an odd modulus of
-2048–4096 bits without leading zero bytes. The reader decodes each key once,
-when it fetches the set.
+The JWKS document may hold at most 16 keys in at most 256 KiB. The reader
+fetches it without redirects within 3 seconds, at most every 5 seconds (also on
+an unknown `kid`), and trusts it for 5 minutes. A fetch fails, and the previous
+set stays trusted until 5 minutes after its own fetch, when the document breaks
+these limits, when a key has no `kid`, an empty one, one over 128 bytes or one
+that another key has, or when no key is an RSA key with exponent 65537
+(`AQAB`), an `n` of 342 to 683 base64url characters (2048 to 4096 bits) and
+`alg`, `use` and `key_ops`, where present, of `RS256`, `sig` and a list holding
+`verify`.
 
-The set is fetched without redirects within 3 seconds, at most every 5 seconds
-(also on an unknown `kid`), and trusted for 5 minutes. A fetch fails when the
-document breaks these limits or none of its keys has the type, exponent,
-metadata and encoded length of `n` above; the previous set then stays trusted
-until 5 minutes after its own fetch. A key without a `kid`, or with an empty
-one or one over 128 bytes, fails the whole fetch; a `kid` with a space or
-another byte that is not printable ASCII, or a modulus that breaks the rules
-above, only makes that key unusable. Without trusted keys, or while the
-trusted set holds no key that can verify tokens, `/readyz` and every request
-whose token passes the header checks get `503 authorization_unavailable`; a
-token with a malformed header gets `401` before the keys are consulted.
+A set that passes is trusted as a whole. Within it, a key can verify tokens
+only when it meets those conditions on type, exponent, `n` and metadata itself,
+its `kid` is printable ASCII without spaces, and its `n` decodes as unpadded
+base64url to an odd modulus of 2048 to 4096 bits without leading zero bytes;
+any other key is unusable, and a token naming it gets `401`. The
+reader decodes each key once, when it fetches the set. Without trusted keys,
+or while the trusted set holds no key that can verify tokens, `/readyz` and
+every request whose token passes the header checks get
+`503 authorization_unavailable`; a token with a malformed header gets `401`
+before the keys are consulted.
 
 ### HTTP boundary
 
