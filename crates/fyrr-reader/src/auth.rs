@@ -128,26 +128,15 @@ pub(crate) struct AuthenticatedSubject {
     pub read_storage: bool,
 }
 impl AuthenticatedSubject {
-    pub(crate) fn request_grant(&self) -> RequestGrant {
+    /// Once bound, a worker needs only the live grant through delivery.
+    pub(crate) fn into_grant(self) -> RequestGrant {
         RequestGrant {
             expires: self.expires,
-            api_key: self.api_key.as_ref().and_then(|key| key.grant.clone()),
+            api_key: self.api_key.and_then(|key| key.grant),
         }
     }
     pub(crate) fn api_key_hash(&self) -> Option<&str> {
         self.api_key.as_ref().map(|key| key.hash.as_str())
-    }
-    /// Whether this subject's in-flight grant still holds at `now`, without
-    /// reading storage: token expiry for OIDC, and held `api-keys.json` grant
-    /// for API keys.
-    pub(crate) fn grant_still_valid(&self, now: i64) -> bool {
-        if !unexpired(self.expires, now) {
-            return false;
-        }
-        self.api_key
-            .as_ref()
-            .and_then(|key| key.grant.as_ref())
-            .is_none_or(|check| check.verify().is_ok())
     }
 }
 /// RFC 7519 §4.1.3: `aud` is one string or an array of strings.

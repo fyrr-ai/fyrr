@@ -644,7 +644,7 @@ mod tests {
         );
     }
 
-    /// In-flight API-key grant checks (`ApiKeyGrantCheck` / `grant_still_valid`)
+    /// In-flight API-key grant checks (`RequestGrant::verify`)
     /// reject revoked, narrowed, expired, or missing held keys with zero
     /// storage reads.
     #[tokio::test]
@@ -686,16 +686,16 @@ mod tests {
             hash: hash.clone(),
             grant: Some(check.clone()),
         });
-        let now = fyrr_core::clock::now().timestamp();
+        let live = test.subject.clone().into_grant();
         let before = test.mirror.totals().requests;
-        assert!(test.subject.grant_still_valid(now));
+        live.verify().unwrap();
         assert_eq!(test.mirror.totals().requests, before, "zero storage reads");
 
         // Narrow roles (remove `admin`), reload: in-flight check fails closed with 0 reads.
         publish(vec![grant(&[ApiKeyRole::Read], Some("ac"))]).await;
         test.admission.refresh_api_keys().await.unwrap();
         let before = test.mirror.totals().requests;
-        assert!(!test.subject.grant_still_valid(now));
+        assert_eq!(live.verify(), Err(AuthorizationUnavailable));
         assert_eq!(check.verify(), Err(AuthorizationUnavailable));
         assert_eq!(test.mirror.totals().requests, before, "zero storage reads");
 
@@ -707,7 +707,7 @@ mod tests {
         .await;
         test.admission.refresh_api_keys().await.unwrap();
         let before = test.mirror.totals().requests;
-        assert!(!test.subject.grant_still_valid(now));
+        assert_eq!(live.verify(), Err(AuthorizationUnavailable));
         assert_eq!(test.mirror.totals().requests, before, "zero storage reads");
 
         // Restore grant, then simulate wall-clock expiry past max_age: fails closed with 0 reads.
@@ -717,19 +717,19 @@ mod tests {
         )])
         .await;
         test.admission.refresh_api_keys().await.unwrap();
-        assert!(test.subject.grant_still_valid(now));
+        live.verify().unwrap();
         test.admission
             .api_keys
             .age_wall_clock(chrono::TimeDelta::seconds(65));
         let before = test.mirror.totals().requests;
-        assert!(!test.subject.grant_still_valid(now));
+        assert_eq!(live.verify(), Err(AuthorizationUnavailable));
         assert_eq!(test.mirror.totals().requests, before, "zero storage reads");
 
         // Removed key after reload: fails closed with 0 reads.
         publish(Vec::new()).await;
         test.admission.refresh_api_keys().await.unwrap();
         let before = test.mirror.totals().requests;
-        assert!(!test.subject.grant_still_valid(now));
+        assert_eq!(live.verify(), Err(AuthorizationUnavailable));
         assert_eq!(test.mirror.totals().requests, before, "zero storage reads");
     }
 
