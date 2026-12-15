@@ -306,6 +306,43 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
         // Three reads and the one that settled the conflict.
         assert_eq!(heads.reads() - started, 4);
     }
+
+    // A read that saw the old incarnation is still in flight when the
+    // conflict is detected, and ends during the read that was to settle it:
+    // that read cannot be ordered either and fails, nothing is held, and the
+    // next read holds the new head. Each read in flight with the old
+    // incarnation can cost one such refusal and one more read.
+    let heads = Heads::new().await;
+    let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
+    cache
+        .read_fresh(heads.store().as_ref(), &heads.root)
+        .await
+        .unwrap();
+    let started = heads.reads();
+    let first = heads.lagging(2, 0);
+    let mut first = std::pin::pin!(cache.read_fresh(first.as_ref(), &heads.root));
+    assert!(futures::poll!(&mut first).is_pending());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let second = heads.slow(5);
+    let mut second = std::pin::pin!(cache.read_fresh(second.as_ref(), &heads.root));
+    assert!(futures::poll!(&mut second).is_pending());
+    let straggler = heads.slow(8);
+    let mut straggler = std::pin::pin!(cache.read_fresh(straggler.as_ref(), &heads.root));
+    assert!(futures::poll!(&mut straggler).is_pending());
+    let replaced = heads.replace().await;
+    let (first, second, straggler) = tokio::join!(first, second, straggler);
+    assert_eq!(*first.unwrap(), replaced);
+    assert_eq!(second, Err(StorageError::StorageUnavailable));
+    assert_eq!(*straggler.unwrap(), heads.head);
+    assert!(cache.held_in_memory().is_none());
+    // Three reads and the one that was to settle the conflict.
+    assert_eq!(heads.reads() - started, 4);
+    assert_eq!(
+        *cache.read(&heads.store(), &heads.root).await.unwrap(),
+        replaced
+    );
+    assert_eq!(heads.reads() - started, 5);
+    assert_eq!(*cache.held_in_memory().unwrap(), replaced);
 }
 
 #[tokio::test(start_paused = true)]
