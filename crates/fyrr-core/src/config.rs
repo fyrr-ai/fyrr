@@ -930,8 +930,12 @@ pub struct WriterAdminConfig {
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
-    /// Source ID, stable for the life of the source.
-    #[schemars(regex(pattern = SOURCE_ID_PATTERN))]
+    /// Source ID, stable for the life of the source. `container`, `grp` and
+    /// `usr` are reserved.
+    #[schemars(
+        regex(pattern = SOURCE_ID_PATTERN),
+        extend("not" = { "enum": RESERVED_SOURCE_IDS })
+    )]
     pub id: String,
     /// Connector provider name, e.g. `local-files`.
     #[serde(rename = "type")]

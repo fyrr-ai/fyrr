@@ -164,7 +164,7 @@ profile, and a change needs a fresh namespace ([upgrades](operations.md#upgrades
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `id` | required | Stable for the life of the source: lowercase letters, digits, `_` and `-`, at most 63 bytes. |
+| `id` | required | Stable for the life of the source: lowercase letters, digits, `_` and `-`, at most 63 bytes. `container`, `grp` and `usr` are reserved and refused. |
 | `type` | required | Provider name, for example `local-files`, `google-drive`, `notion`, `github`, `slack`, `jira`. |
 | `permissions` | `sync` | `sync` maps the source's own permissions; `fixed` grants the listed `readers` to every document. |
 | `readers` | `[]` | Reader tokens of a fixed connection; at least one. Refused under `sync`. |

@@ -222,6 +222,14 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
 }
 
 fn patterns(config: &Config, namespace_valid: bool, error: &mut impl FnMut(&str, String)) {
+    for (index, source) in config.sources.iter().enumerate() {
+        if RESERVED_SOURCE_IDS.contains(&source.id.as_str()) {
+            error(
+                &format!("sources[{index}].id"),
+                format!("`{}` is reserved", source.id),
+            );
+        }
+    }
     // The schema's patterns and ranges (same constants as the attributes).
     let mut check = |path: &str, pattern: &str| {
         error(path, format!("does not match the pattern {pattern}"));

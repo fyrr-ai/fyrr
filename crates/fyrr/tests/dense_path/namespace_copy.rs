@@ -943,7 +943,7 @@ async fn found_by(
             &key.secret,
             2,
             "search",
-            json!({"query":"fixture query","sources":["usr","t"],"limit":20}),
+            json!({"query":"fixture query","sources":["u","t"],"limit":20}),
         )
         .await;
     assert_eq!(found["isError"], false, "{found}");
@@ -963,13 +963,12 @@ async fn found_by(
 
 /// Over HTTP with API keys (#312, design r8 S/T and r2 §G3). The rows of a
 /// source `t` were written while it was fixed, so their readers are the
-/// literals `usr:usr:alice` and `grp:staff`; the copy synchronizes `t` and a
-/// source `usr`. While the gate is closed, no key reads either source. Once
+/// literals `usr:alice` and `grp:staff`; the copy synchronizes `t` and a
+/// source `u`. While the gate is closed, no key reads either source. Once
 /// `t` has read its permissions, at the same revision, and its listing, its
-/// rows admit the key that names `grp:staff`, but not the key that names
-/// `usr:usr:alice`, which is scoped to `usr`, still pending: that key is left
-/// no token and reads nothing, with no error. Once `usr` has read both, the
-/// keys read as on main, and `usr`'s rows as its fresh permissions grant them:
+/// rows admit the keys that name `grp:staff` and `usr:alice`, and no key
+/// reads anything of `u`, still pending, with no error. Once `u` has read both, the
+/// keys read as on main, and `u`'s rows as its fresh permissions grant them:
 /// a reader removed upstream after the rights were copied reads nothing of
 /// that document, by search or by fetch, and the reader it was granted to
 /// reads it.
@@ -979,13 +978,8 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
     use super::api_key::{Key, key_http};
     use super::http_reader::Reader;
     let (config, root) = setup_sized(Backend::Local, 8);
-    let alice = Key::new(
-        "rc-alice-q7x",
-        "FYRR_TEST_RECOVERY_ALICE",
-        41,
-        "usr:usr:alice",
-    );
-    let bob = Key::new("rc-bob-q7x", "FYRR_TEST_RECOVERY_BOB", 42, "usr:usr:bob");
+    let alice = Key::new("rc-alice-q7x", "FYRR_TEST_RECOVERY_ALICE", 41, "usr:alice");
+    let bob = Key::new("rc-bob-q7x", "FYRR_TEST_RECOVERY_BOB", 42, "usr:bob");
     let carol = Key::new("rc-carol-q7x", "FYRR_TEST_RECOVERY_CAROL", 43, "grp:staff");
     let keys = [&alice, &bob, &carol];
     let t_input = root.join("t.json");
@@ -995,14 +989,14 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
             fixture.display()
         )
     };
-    let fixed = "permissions='fixed'\nreaders=['usr:usr:alice', 'grp:staff']";
+    let fixed = "permissions='fixed'\nreaders=['usr:alice', 'grp:staff']";
     let sync = "permissions='sync'\n[sources.intervals]\npermissions='5m'";
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
         format!(
             "{text}{}{}{}{}{}",
-            source("usr", sync, &root.join("input.json")),
+            source("u", sync, &root.join("input.json")),
             source("t", fixed, &t_input),
             alice.table(),
             bob.table(),
@@ -1018,7 +1012,7 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
             "permissions":[[{"id":"a","revision":"p1","readers":["usr:alice"]},
                 {"id":"b","revision":"p1","readers":["usr:alice"]}]]}),
     );
-    let readers = json!(["usr:usr:alice", "grp:staff"]);
+    let readers = json!(["usr:alice", "grp:staff"]);
     std::fs::write(
         &t_input,
         json!({"epoch":1,"content":[[{"id":"x","revision":"r1","permission_revision":"p1",
@@ -1038,7 +1032,7 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
         &[
             "writer",
             "sync",
-            "usr",
+            "u",
             "--kind",
             "content",
             "--kind",
@@ -1050,10 +1044,10 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
     // Before the copy each key reads what its reader names.
     let mut reader = Reader::start_appended(&config, &root, key_http).await;
     assert_eq!(fetched_by(&reader, &alice, "t", "x").await, 1);
-    assert_eq!(fetched_by(&reader, &alice, "usr", "b").await, 1);
+    assert_eq!(fetched_by(&reader, &alice, "u", "b").await, 1);
     assert_eq!(fetched_by(&reader, &carol, "t", "x").await, 1);
-    assert_eq!(fetched_by(&reader, &bob, "usr", "b").await, 0);
-    assert!(found_by(&reader, &alice).await.contains("usr/a"));
+    assert_eq!(fetched_by(&reader, &bob, "u", "b").await, 0);
+    assert!(found_by(&reader, &alice).await.contains("u/a"));
     reader.stop().await;
 
     // The copy synchronizes `t`.
@@ -1073,8 +1067,8 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
     let done: Value = serde_json::from_slice(&output.stdout).unwrap();
     let required = done["recovery"]["required"].as_array().unwrap();
     for entry in [
-        "usr:permissions",
-        "usr:reconcile",
+        "u:permissions",
+        "u:reconcile",
         "t:permissions",
         "t:reconcile",
     ] {
@@ -1100,14 +1094,14 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
         .to_string(),
     )
     .unwrap();
-    // What each key reads of `t/x`, `usr/a` and `usr/b` by fetch, and finds
+    // What each key reads of `t/x`, `u/a` and `u/b` by fetch, and finds
     // by search.
     let reads = async |to: &Path, key: &Key| {
         let mut reader = Reader::start_appended(to, &root, key_http).await;
         let fetched = [
             fetched_by(&reader, key, "t", "x").await,
-            fetched_by(&reader, key, "usr", "a").await,
-            fetched_by(&reader, key, "usr", "b").await,
+            fetched_by(&reader, key, "u", "a").await,
+            fetched_by(&reader, key, "u", "b").await,
         ];
         let found = found_by(&reader, key).await;
         reader.stop().await;
@@ -1121,8 +1115,8 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
         let output = keyed(to, &keys, &["writer", "status"]);
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["recovery"]["pending"].clone()
     };
-    // `t` reads both: its rows admit `grp:staff`, and `usr:usr:alice` stays
-    // scoped to `usr`, which the gate still waits for.
+    // `t` reads both: its rows admit `grp:staff` and `usr:alice`; nothing of
+    // `u`, which the gate still waits for.
     keyed(
         &to,
         &keys,
@@ -1140,30 +1134,26 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
     assert_eq!(served(&to).0["recovering"], true);
     assert_eq!(
         pending(&to),
-        json!([{"entry":"usr:permissions","reason":"awaiting_read"},
-            {"entry":"usr:reconcile","reason":"awaiting_read"}])
+        json!([{"entry":"u:permissions","reason":"awaiting_read"},
+            {"entry":"u:reconcile","reason":"awaiting_read"}])
     );
     let staff = ([1, 0, 0], BTreeSet::from(["t/x".to_owned()]));
     let withheld = async |to: &Path| {
         assert_eq!(reads(to, &carol).await, staff);
-        assert_eq!(reads(to, &alice).await, none);
+        assert_eq!(reads(to, &alice).await, staff);
         assert_eq!(reads(to, &bob).await, none);
     };
     withheld(&to).await;
-    // One of `usr`'s reads clears; the other still withholds it.
+    // One of `u`'s reads clears; the other still withholds it.
     keyed(
         &to,
         &keys,
-        &["writer", "sync", "usr", "--kind", "permissions"],
+        &["writer", "sync", "u", "--kind", "permissions"],
     );
     keyed(&to, &keys, &["writer", "commit"]);
     assert_eq!(served(&to).0["recovering"], true);
     withheld(&to).await;
-    keyed(
-        &to,
-        &keys,
-        &["writer", "sync", "usr", "--kind", "reconcile"],
-    );
+    keyed(&to, &keys, &["writer", "sync", "u", "--kind", "reconcile"]);
     keyed(&to, &keys, &["writer", "commit"]);
     assert_eq!(served(&to).0.get("recovering"), None);
 
@@ -1171,12 +1161,12 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
         reads(&to, &alice).await,
         (
             [1, 1, 0],
-            BTreeSet::from(["t/x".to_owned(), "usr/a".to_owned()])
+            BTreeSet::from(["t/x".to_owned(), "u/a".to_owned()])
         )
     );
     assert_eq!(
         reads(&to, &bob).await,
-        ([0, 0, 1], BTreeSet::from(["usr/b".to_owned()]))
+        ([0, 0, 1], BTreeSet::from(["u/b".to_owned()]))
     );
     assert_eq!(reads(&to, &carol).await, staff);
 
@@ -1209,7 +1199,7 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
         reads(&forced, &alice).await,
         (
             [1, 1, 1],
-            BTreeSet::from(["t/x".to_owned(), "usr/a".to_owned(), "usr/b".to_owned()])
+            BTreeSet::from(["t/x".to_owned(), "u/a".to_owned(), "u/b".to_owned()])
         )
     );
     assert_eq!(reads(&forced, &bob).await, none);
@@ -1732,18 +1722,13 @@ async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_stora
     use super::http_reader::Reader;
     use super::scim::{OP_TOKEN, SCIM_TOKEN};
     let (config, root) = setup_sized(Backend::Local, 8);
-    let alice = Key::new(
-        "rc-alice-m1x",
-        "FYRR_TEST_CONFIRM_ALICE",
-        45,
-        "usr:usr:alice",
-    );
+    let alice = Key::new("rc-alice-m1x", "FYRR_TEST_CONFIRM_ALICE", 45, "usr:alice");
     let scim = "\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={env='SCIM_TOKEN'}\nsync_interval='5m'\n";
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
         format!(
-            "{text}\n[[sources]]\nid='usr'\ntype='incremental-test'\npermissions='sync'\n\
+            "{text}\n[[sources]]\nid='u'\ntype='incremental-test'\npermissions='sync'\n\
              [sources.intervals]\npermissions='5m'\n[sources.scope]\nfixture='{}'\n{}{scim}\
              [writer.serve.admin]\nlisten='{}'\noperator_token={{env='OP_TOKEN'}}\n",
             root.join("input.json").display(),
@@ -1779,7 +1764,7 @@ async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_stora
         &[
             "writer",
             "sync",
-            "usr",
+            "u",
             "--kind",
             "content",
             "--kind",
@@ -1800,13 +1785,13 @@ async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_stora
     );
     assert_eq!(
         done["recovery"]["required"],
-        json!(["directory", "usr:permissions", "usr:reconcile"]),
+        json!(["directory", "u:permissions", "u:reconcile"]),
         "{done}"
     );
     succeeds(&to, &["writer", "keys"]);
     let reads = async || {
         let mut reader = Reader::start_appended(&to, &root, key_http).await;
-        let fetched = fetched_by(&reader, &alice, "usr", "a").await;
+        let fetched = fetched_by(&reader, &alice, "u", "a").await;
         reader.stop().await;
         fetched
     };
@@ -1843,8 +1828,8 @@ async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_stora
     assert_eq!(gate["cleared"], json!(["directory"]), "{gate}");
     assert_eq!(
         gate["pending"],
-        json!([{"entry":"usr:permissions","reason":"awaiting_read"},
-            {"entry":"usr:reconcile","reason":"awaiting_read"}]),
+        json!([{"entry":"u:permissions","reason":"awaiting_read"},
+            {"entry":"u:reconcile","reason":"awaiting_read"}]),
         "{gate}"
     );
     assert_eq!(reads().await, 0);
@@ -1861,7 +1846,7 @@ async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_stora
         &[
             "writer",
             "sync",
-            "usr",
+            "u",
             "--kind",
             "permissions",
             "--kind",

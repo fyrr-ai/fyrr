@@ -686,15 +686,26 @@ fn cross_field_rules_are_enforced() {
         "sources[1].id",
     );
     let synced = with_identity("encryption_key = { env = \"FYRR_ENCRYPTION_KEY\" }");
-    assert_eq!(
+    let source = |id: &str| {
         errors(
             &parse(&format!(
-                "{synced}\n[[sources]]\nid = \"a\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"1h\""
+                "{synced}\n[[sources]]\nid = \"{id}\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"1h\""
             ))
-            .unwrap()
-        ),
-        Vec::<String>::new()
-    );
+            .unwrap(),
+        )
+    };
+    assert_eq!(source("a"), Vec::<String>::new());
+    // The first part of a reader or container token cannot be a source id.
+    for id in ["container", "usr", "grp"] {
+        assert_eq!(
+            source(id),
+            [format!("error: sources[0].id: `{id}` is reserved")],
+            "{id}"
+        );
+    }
+    for id in ["container-1", "containers", "usr_1", "grp2"] {
+        assert_eq!(source(id), Vec::<String>::new(), "{id}");
+    }
 }
 
 #[test]
