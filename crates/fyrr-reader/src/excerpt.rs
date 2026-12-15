@@ -550,5 +550,4 @@ fn push_span(
 }
 
 #[cfg(test)]
-#[path = "excerpt/tests.rs"]
 mod tests;

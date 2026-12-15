@@ -134,5 +134,4 @@ impl ReaderError {
     }
 }
 #[cfg(test)]
-#[path = "error/tests.rs"]
 mod tests;

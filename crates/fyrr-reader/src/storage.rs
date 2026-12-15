@@ -3,29 +3,19 @@
 
 pub use lance::Dataset;
 #[cfg(feature = "writer-support")]
-#[path = "storage/conditional.rs"]
 mod conditional;
-#[path = "storage/diagnostics.rs"]
 mod diagnostics;
 
-#[path = "storage/control.rs"]
 mod control;
-#[path = "storage/dataset.rs"]
 mod dataset;
 #[cfg(feature = "writer-support")]
-#[path = "storage/durability.rs"]
 mod durability;
-#[path = "storage/hashing.rs"]
 mod hashing;
-#[path = "storage/head_cache.rs"]
 mod head_cache;
 #[cfg(any(test, feature = "test-store"))]
-#[path = "storage/hooked.rs"]
 pub mod hooked;
-#[path = "storage/stores.rs"]
 mod stores;
 #[cfg(feature = "writer-support")]
-#[path = "storage/written.rs"]
 pub mod written;
 pub use control::*;
 pub use dataset::*;
@@ -38,7 +28,6 @@ pub use stores::*;
 #[cfg(all(feature = "test-store", not(debug_assertions)))]
 compile_error!("test-store must not be enabled in shipping builds");
 #[cfg(feature = "test-store")]
-#[path = "storage/test_store.rs"]
 pub mod test_store;
 
 /// The listed bytes of envelope bodies a writer keeps for a commit: `held`, or a test's
@@ -149,12 +138,10 @@ pub fn code_hint(code: &str) -> Option<&'static str> {
     }
 }
 
-#[path = "storage/local.rs"]
 mod local;
 pub(crate) use local::e_tag as local_file_e_tag;
 pub(crate) use local::new_tag as random_tag;
 pub(crate) use local::private_directory;
 
 #[cfg(test)]
-#[path = "storage/tests.rs"]
 mod tests;

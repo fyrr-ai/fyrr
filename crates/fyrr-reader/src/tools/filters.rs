@@ -1194,5 +1194,4 @@ fn new_documents(batch: &RecordBatch, seen: &mut Documents, rows: &mut Vec<usize
 }
 
 #[cfg(test)]
-#[path = "scan_tests.rs"]
 mod scan_tests;

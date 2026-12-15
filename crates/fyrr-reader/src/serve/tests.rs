@@ -1,9 +1,7 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
-#[path = "tests/embedding.rs"]
 mod embedding;
-#[path = "tests/generations.rs"]
 mod generations;
 
 async fn reader() -> (PreparedReader, QueryRequest, Vec<f32>) {

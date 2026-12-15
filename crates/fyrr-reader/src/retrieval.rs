@@ -326,7 +326,6 @@ pub(crate) fn reciprocal_rank_fusion(
 }
 
 #[cfg(test)]
-#[path = "retrieval/tests.rs"]
 mod tests;
 
 /// A surviving hit carries the winning query's text policy through hydration.

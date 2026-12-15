@@ -181,5 +181,4 @@ pub(crate) use filters::ContainsScan;
 mod page;
 
 #[cfg(test)]
-#[path = "tools/cursor_tests.rs"]
 mod cursor_tests;

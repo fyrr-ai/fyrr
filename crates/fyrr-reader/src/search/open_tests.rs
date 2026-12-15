@@ -16,12 +16,11 @@ async fn publication() -> Publication {
     static INCARNATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let store = Arc::new(object_store::memory::InMemory::new());
     let manifest_text =
-        include_str!("../../../../../fixtures/contracts/content-manifest/manifest.json");
-    let policy = include_str!("../../../../../fixtures/contracts/policy-artifact/valid.json");
-    let identity =
-        include_str!("../../../../../fixtures/contracts/identity-artifact/artifact.json");
+        include_str!("../../../../fixtures/contracts/content-manifest/manifest.json");
+    let policy = include_str!("../../../../fixtures/contracts/policy-artifact/valid.json");
+    let identity = include_str!("../../../../fixtures/contracts/identity-artifact/artifact.json");
     let mut head: ServingHead = serde_json::from_str(include_str!(
-        "../../../../../fixtures/contracts/serving-head/head.json"
+        "../../../../fixtures/contracts/serving-head/head.json"
     ))
     .unwrap();
     // A namespace of its own: what another fixture read is never held for it.

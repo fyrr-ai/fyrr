@@ -1592,34 +1592,26 @@ pub mod fuzz {
 }
 
 #[cfg(test)]
-#[path = "http/response_memory_tests.rs"]
 mod response_memory_tests;
 
 #[cfg(test)]
-#[path = "http/scheduler_tests.rs"]
 mod scheduler_tests;
 
 #[cfg(test)]
-#[path = "http/place_tests.rs"]
 mod place_tests;
 
 #[cfg(test)]
-#[path = "http/route_tests.rs"]
 mod route_tests;
 
-#[path = "http/windows.rs"]
 mod windows;
 use windows::Windows;
 
-#[path = "http/namespaces.rs"]
 mod namespaces;
 use namespaces::{Named, Namespaces, Served, prewarm_limit};
 #[cfg(test)]
 use namespaces::{Open, Slot, close_idle, place};
 
-#[path = "http/limits.rs"]
 mod limits;
 use limits::{ControlLimits, count_principal, spend};
 
-#[path = "http/admission.rs"]
 mod admission;
