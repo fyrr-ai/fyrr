@@ -15,6 +15,8 @@ mod dataset;
 #[cfg(feature = "writer-support")]
 #[path = "storage/durability.rs"]
 mod durability;
+#[path = "storage/hashing.rs"]
+mod hashing;
 #[path = "storage/head_cache.rs"]
 mod head_cache;
 #[cfg(any(test, feature = "test-store"))]
@@ -25,11 +27,11 @@ mod stores;
 #[cfg(feature = "writer-support")]
 #[path = "storage/written.rs"]
 pub mod written;
-pub use crate::hashing::*;
 pub use control::*;
 pub use dataset::*;
 #[cfg(feature = "writer-support")]
 pub use durability::*;
+pub use hashing::*;
 pub use head_cache::*;
 pub use stores::*;
 

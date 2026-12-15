@@ -16,7 +16,6 @@ mod excerpt;
 mod file_digest;
 mod filter;
 mod generation;
-mod hashing;
 mod http;
 pub mod listener;
 mod lru;
