@@ -856,7 +856,7 @@ fn content_rows_are_kept_by_incarnation_and_version() {
     first.set(Some(4)).unwrap();
     assert!(Arc::ptr_eq(&cache.content_rows("first", 1), &first));
     assert_eq!(cache.content_rows("first", 1).get(), Some(&Some(4)));
-    cache.retain_content(2);
+    cache.retain_content(Some(("first", 2)));
     assert_eq!(cache.content_rows("first", 1).get(), None);
     cache.content_rows("first", 1).set(Some(4)).unwrap();
     assert_eq!(cache.content_rows("second", 1).get(), None);
@@ -963,7 +963,10 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         .admission_cache
         .lock()
         .unwrap()
-        .retain_content(reader.manifest.lance_version + 1);
+        .retain_content(Some((
+            &reader.manifest.incarnation,
+            reader.manifest.lance_version + 1,
+        )));
     let mut worker = reader.request();
     worker
         .bind_subject(&subject("FYRR_TEST_FUZZY_FULL"), true)

@@ -1862,19 +1862,22 @@ impl AuthorizationCache {
         removed
     }
 
-    /// Drops cached entries from other content versions, returning them so the
-    /// caller can drop the displaced `Arc<CachedAdmission>` values after
-    /// releasing the cache mutex.
-    pub(crate) fn retain_content(&mut self, version: u64) -> Vec<Arc<CachedAdmission>> {
-        let removed = self.retain_residents(|key| key.content == version);
+    /// A recreated namespace can reuse a Lance version. Retain its own
+    /// admissions and count together, or neither when draining for handover.
+    /// The caller drops displaced admissions outside the lock.
+    pub(crate) fn retain_content(
+        &mut self,
+        live: Option<(&str, u64)>,
+    ) -> Vec<Arc<CachedAdmission>> {
+        let keep = |incarnation: &str, version: u64| live == Some((incarnation, version));
         if self
             .content_rows
             .as_ref()
-            .is_some_and(|(_, kept, _)| *kept != version)
+            .is_some_and(|(of, version, _)| !keep(of, *version))
         {
             self.content_rows = None;
         }
-        removed
+        self.retain_residents(|key| keep(&key.incarnation, key.content))
     }
 
     pub(super) fn retire_subject_through(

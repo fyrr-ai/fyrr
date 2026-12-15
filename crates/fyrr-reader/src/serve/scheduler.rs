@@ -383,8 +383,8 @@ impl Scheduler {
                 return;
             }
             if self.template.take().is_some() {
-                let removed = crate::sync::lock(&self.context.namespace.admission_cache)
-                    .retain_content(u64::MAX);
+                let removed =
+                    crate::sync::lock(&self.context.namespace.admission_cache).retain_content(None);
                 drop(removed);
                 self.checks.check_by(now);
             }
@@ -507,8 +507,10 @@ impl Scheduler {
                 new.report_cache_degradation(self.served.read().await.cache_degraded);
                 self.warm.cancel();
                 let reader = self.template.insert(new);
-                let removed = crate::sync::lock(&self.context.namespace.admission_cache)
-                    .retain_content(reader.manifest.lance_version);
+                let removed =
+                    crate::sync::lock(&self.context.namespace.admission_cache).retain_content(
+                        Some((&reader.manifest.incarnation, reader.manifest.lance_version)),
+                    );
                 drop(removed);
                 self.context.providers = reader.providers().clone();
                 // A newer publication that this preparation met may have revoked its rows.

@@ -910,7 +910,7 @@ fn pruning_old_admissions_releases_only_unheld_reservations() {
     drop(held);
     drop(session);
     assert_eq!(pool.available_permits(), capacity);
-    cache.retain_content(2);
+    cache.retain_content(Some((&key.incarnation, 2)));
     assert_eq!(cache.backing_capacity(), 0);
     assert_eq!(
         cache.budget.available_permits(),

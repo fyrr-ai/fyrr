@@ -90,7 +90,7 @@ pub(super) fn prepare_version(
                     .admission_cache
                     .lock()
                     .map_err(|_| AuthorizationUnavailable)?
-                    .retain_content(manifest.lance_version);
+                    .retain_content(Some((&manifest.incarnation, manifest.lance_version)));
                 drop(removed);
             }
             let root = &namespace.control_root;
