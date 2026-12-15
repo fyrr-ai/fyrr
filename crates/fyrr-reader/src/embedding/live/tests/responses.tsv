@@ -1,48 +1,48 @@
-openai	ok 0:2:4661a3e3 1:2:359a2b09
-openai with base64 fields and nested usage	ok 0:2:fb7697cd 1:2:8af697cd
-no model	ok 0:2:4af697cd 1:2:49f697cd
-null model	ok 0:2:4af697cd
-other model	ok model_mismatch 0:2:4af697cd
-model with escapes	ok 0:2:4af697cd
-non-ascii model	ok model_mismatch 0:2:4af697cd
-data before model	ok 0:2:4af697cd
-reverse order	ok 1:2:4af697cd 0:2:49f697cd
+openai	ok 0:2:1be34fa72e564cb8 1:2:25b37939791bf85a
+openai with extra fields and nested usage	ok 0:2:54acf2652686daf5 1:2:097a69ee2da301d8
+no model	ok 0:2:097a29ee2da29518 1:2:aa7ae932298bb4c8
+null model	ok 0:2:097a29ee2da29518
+other model	ok model_mismatch 0:2:097a29ee2da29518
+model with escapes	ok 0:2:097a29ee2da29518
+non-ascii model	ok model_mismatch 0:2:097a29ee2da29518
+data before model	ok 0:2:097a29ee2da29518
+reverse order	ok 1:2:097a29ee2da29518 0:2:aa7ae932298bb4c8
 empty data	ok
-empty embedding	ok 0:0:811c9dc5 1:2:59f697cd
-short embedding	ok 0:1:3a4c5d1f 1:2:59f697cd
-same index twice	ok 1:2:277697cd 1:2:59f697cd
-index past the batch	ok 7:2:277697cd 1:2:59f697cd
-largest index	ok 18446744073709551615:2:277697cd 1:2:59f697cd
-pretty	ok 0:2:4661a3e3 1:2:359a2b09
-escaped keys	ok 0:2:907697cd
+empty embedding	ok 0:0:cbf29ce484222325 1:2:097a58ee2da2e4f5
+short embedding	ok 0:1:4a98c77f9ba36558 1:2:097a58ee2da2e4f5
+same index twice	ok 1:2:17dc1a18ac63aa12 1:2:097a58ee2da2e4f5
+index past the batch	ok 7:2:17dc1a18ac63aa12 1:2:097a58ee2da2e4f5
+largest index	ok 18446744073709551615:2:17dc1a18ac63aa12 1:2:097a58ee2da2e4f5
+pretty	ok 0:2:1be34fa72e564cb8 1:2:25b37939791bf85a
+escaped keys	ok 0:2:0b2d58ee2f147975
 non-ascii unknown key	ok
-integer as a number	ok 0:2:393697cd 1:2:59f697cd
-integer as an index	ok 3:2:277697cd 1:2:59f697cd
-negative as a number	ok 0:2:eb1697cd 1:2:59f697cd
+integer as a number	ok 0:2:592911d7593f8dc8 1:2:097a58ee2da2e4f5
+integer as an index	ok 3:2:17dc1a18ac63aa12 1:2:097a58ee2da2e4f5
+negative as a number	ok 0:2:40016d73bc4aca28 1:2:097a58ee2da2e4f5
 negative as an index	embedding_response_invalid
-exponent as a number	ok 0:2:6cbcf0ba 1:2:59f697cd
+exponent as a number	ok 0:2:d66320d7cd35b190 1:2:097a58ee2da2e4f5
 exponent as an index	embedding_response_invalid
-capital exponent as a number	ok 0:2:b85097cd 1:2:59f697cd
+capital exponent as a number	ok 0:2:c4f6cfe00899c4cb 1:2:097a58ee2da2e4f5
 capital exponent as an index	embedding_response_invalid
-negative zero as a number	ok 0:2:c9f697cd 1:2:59f697cd
+negative zero as a number	ok 0:2:4fa353f37ef35a48 1:2:097a58ee2da2e4f5
 negative zero as an index	embedding_response_invalid
-integer negative zero as a number	ok 0:2:c9f697cd 1:2:59f697cd
+integer negative zero as a number	ok 0:2:4fa353f37ef35a48 1:2:097a58ee2da2e4f5
 integer negative zero as an index	embedding_response_invalid
-largest f32 as a number	ok 0:2:ea86edca 1:2:59f697cd
+largest f32 as a number	ok 0:2:aa6407d0a9bd1fac 1:2:097a58ee2da2e4f5
 largest f32 as an index	embedding_response_invalid
-past f32 as a number	ok 0:2:d07697cd 1:2:59f697cd	embedding_response_invalid
+past f32 as a number	ok 0:2:36e6238d82ef1235 1:2:097a58ee2da2e4f5	embedding_response_invalid
 past f32 as an index	embedding_response_invalid
 past f64 as a number	embedding_response_invalid
 past f64 as an index	embedding_response_invalid
 negative past f64 as a number	embedding_response_invalid
 negative past f64 as an index	embedding_response_invalid
-underflow as a number	ok 0:2:49f697cd 1:2:59f697cd
+underflow as a number	ok 0:2:aa7ae932298bb4c8 1:2:097a58ee2da2e4f5
 underflow as an index	embedding_response_invalid
-long integer as a number	ok 0:2:767b6295 1:2:59f697cd
+long integer as a number	ok 0:2:361d8d1145571b2e 1:2:097a58ee2da2e4f5
 long integer as an index	embedding_response_invalid
-rounding as a number	ok 0:2:907697cd 1:2:59f697cd	ok 0:2:90741d64 1:2:59f697cd
+rounding as a number	ok 0:2:0b2d58ee2f147975 1:2:097a58ee2da2e4f5	ok 0:2:2b8cac2b39ef67d4 1:2:097a58ee2da2e4f5
 rounding as an index	embedding_response_invalid
-many digits as a number	ok 0:2:7b9f0c48 1:2:59f697cd
+many digits as a number	ok 0:2:f01e84bbccda9946 1:2:097a58ee2da2e4f5
 many digits as an index	embedding_response_invalid
 leading zero as a number	embedding_response_invalid
 leading zero as an index	embedding_response_invalid
@@ -155,32 +155,32 @@ truncated utf-8 in an index	embedding_response_invalid
 10 arrays deep at the top	embedding_response_invalid
 10 arrays deep as an embedding	embedding_response_invalid
 10 objects deep in an ignored member	ok
-10 objects deep as an item	embedding_response_invalid
+10 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
 126 arrays deep in an ignored member	ok
 126 arrays deep at the top	embedding_response_invalid
 126 arrays deep as an embedding	embedding_response_invalid
 126 objects deep in an ignored member	ok
-126 objects deep as an item	embedding_response_invalid
+126 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
 127 arrays deep in an ignored member	ok
 127 arrays deep at the top	embedding_response_invalid
 127 arrays deep as an embedding	embedding_response_invalid
 127 objects deep in an ignored member	ok
-127 objects deep as an item	embedding_response_invalid
+127 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
 128 arrays deep in an ignored member	ok
 128 arrays deep at the top	embedding_response_invalid
 128 arrays deep as an embedding	embedding_response_invalid
 128 objects deep in an ignored member	ok
-128 objects deep as an item	embedding_response_invalid
+128 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
 129 arrays deep in an ignored member	ok
 129 arrays deep at the top	embedding_response_invalid
 129 arrays deep as an embedding	embedding_response_invalid
 129 objects deep in an ignored member	ok
-129 objects deep as an item	embedding_response_invalid
+129 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
 1000 arrays deep in an ignored member	ok
 1000 arrays deep at the top	embedding_response_invalid
 1000 arrays deep as an embedding	embedding_response_invalid
 1000 objects deep in an ignored member	ok
-1000 objects deep as an item	embedding_response_invalid
+1000 objects deep in an item	ok 0:2:097a29ee2da29518 1:2:097a58ee2da2e4f5
 unclosed nesting	embedding_response_invalid
 truncated at 0	embedding_response_invalid
 truncated at 1	embedding_response_invalid
@@ -403,10 +403,10 @@ truncated at 217	embedding_response_invalid
 truncated at 218	embedding_response_invalid
 truncated at 219	embedding_response_invalid
 truncated at 220	embedding_response_invalid
-late-escaped model then a halfway number at the limit for 1 by 496	ok model_mismatch 0:1:d58c5d1f
+late-escaped model then a halfway number at the limit for 1 by 496	ok model_mismatch 0:1:4b72477f9c5c2f98
 late-escaped item at the limit for 2 by 8	embedding_response_invalid
-valid 1 by 1	ok 0:1:a9cc5d1f
-valid at the limit for 1 by 1	ok 0:1:a9cc5d1f
+valid 1 by 1	ok 0:1:4c4b367f9d140375
+valid at the limit for 1 by 1	ok 0:1:4c4b367f9d140375
 plain string in top at the limit for 1 by 1	embedding_response_invalid
 plain string in model at the limit for 1 by 1	ok model_mismatch
 plain string in data at the limit for 1 by 1	embedding_response_invalid
@@ -446,8 +446,8 @@ late-escaped string in key at the limit for 1 by 1	ok
 one embedding filling the body at the limit for 1 by 1	embedding_invalid
 items filling the body at the limit for 1 by 1	embedding_response_invalid
 an ignored array filling the body at the limit for 1 by 1	ok
-valid 16 by 8	ok 0:8:8027633a 1:8:122b9ab1 2:8:2050469d 3:8:c7146d95 4:8:0932907f 5:8:a5b5d421 6:8:14bbf26f 7:8:653cbf5d 8:8:f94179ff 9:8:fa9d3e0d 10:8:4afee8cb 11:8:56fc9917 12:8:e13806b7 13:8:fb2dec89 14:8:1d75f80d 15:8:7acf4dd1
-valid at the limit for 16 by 8	ok 0:8:8027633a 1:8:122b9ab1 2:8:2050469d 3:8:c7146d95 4:8:0932907f 5:8:a5b5d421 6:8:14bbf26f 7:8:653cbf5d 8:8:f94179ff 9:8:fa9d3e0d 10:8:4afee8cb 11:8:56fc9917 12:8:e13806b7 13:8:fb2dec89 14:8:1d75f80d 15:8:7acf4dd1
+valid 16 by 8	ok 0:8:0783862f0b9ea086 1:8:b42c689160a8eb8f 2:8:3c49284ae27438a9 3:8:56f80e02a537b124 4:8:04eaae06395b2dce 5:8:c672745423081800 6:8:13acada000bd0f6a 7:8:8b323f4b50d50dc3 8:8:ae6a5bc0f6fd9d27 9:8:149c0db1684519ef 10:8:cc770cbbd3cb04ce 11:8:5d12a44a624d4684 12:8:6ac59e7d8d7438fe 13:8:b02f5994de9444b6 14:8:b9b28f8d833d32db 15:8:49205cbd19abb985
+valid at the limit for 16 by 8	ok 0:8:0783862f0b9ea086 1:8:b42c689160a8eb8f 2:8:3c49284ae27438a9 3:8:56f80e02a537b124 4:8:04eaae06395b2dce 5:8:c672745423081800 6:8:13acada000bd0f6a 7:8:8b323f4b50d50dc3 8:8:ae6a5bc0f6fd9d27 9:8:149c0db1684519ef 10:8:cc770cbbd3cb04ce 11:8:5d12a44a624d4684 12:8:6ac59e7d8d7438fe 13:8:b02f5994de9444b6 14:8:b9b28f8d833d32db 15:8:49205cbd19abb985
 plain string in top at the limit for 16 by 8	embedding_response_invalid
 plain string in model at the limit for 16 by 8	ok model_mismatch
 plain string in data at the limit for 16 by 8	embedding_response_invalid
@@ -487,8 +487,8 @@ late-escaped string in key at the limit for 16 by 8	ok
 one embedding filling the body at the limit for 16 by 8	embedding_invalid
 items filling the body at the limit for 16 by 8	embedding_response_invalid
 an ignored array filling the body at the limit for 16 by 8	ok
-valid 3 by 1024	ok 0:1024:7464431d 1:1024:6bb531ce 2:1024:c158f59f
-valid at the limit for 3 by 1024	ok 0:1024:7464431d 1:1024:6bb531ce 2:1024:c158f59f
+valid 3 by 1024	ok 0:1024:5f1020bbf326d5ce 1:1024:08780fc9168e1ff1 2:1024:46a00e626a463e20
+valid at the limit for 3 by 1024	ok 0:1024:5f1020bbf326d5ce 1:1024:08780fc9168e1ff1 2:1024:46a00e626a463e20
 plain string in top at the limit for 3 by 1024	embedding_response_invalid
 plain string in model at the limit for 3 by 1024	ok model_mismatch
 plain string in data at the limit for 3 by 1024	embedding_response_invalid

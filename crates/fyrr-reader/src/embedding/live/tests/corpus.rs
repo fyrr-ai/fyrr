@@ -160,7 +160,7 @@ fn responses() -> Vec<Case> {
     case(c, "openai", valid_body(2, 2));
     case(
         c,
-        "openai with base64 fields and nested usage",
+        "openai with extra fields and nested usage",
         r#"{"id":"e-1","object":"list","created":1,"model":"test/model","data":[{"object":"embedding","embedding":[0.5,-0.5],"index":0},{"object":"embedding","embedding":[1,2],"index":1}],"usage":{"prompt_tokens":3,"total_tokens":3,"details":{"cached":[1,{"a":null}]}}}"#,
     );
     case(
@@ -474,8 +474,8 @@ fn responses() -> Vec<Case> {
         );
         case(
             c,
-            format!("{depth} objects deep as an item"),
-            with_data(&format!("[{objects}]")),
+            format!("{depth} objects deep in an item"),
+            with_item(&format!(r#"{{"index":0,"embedding":[1,0],"x":{objects}}}"#)),
         );
     }
     case(c, "unclosed nesting", "[".repeat(5000));
@@ -597,7 +597,8 @@ fn catalogs() -> Vec<(String, Vec<u8>)> {
 }
 
 /// What the decoder makes of `case`: its code, or `ok`, whether the model
-/// differs, and each item's index, length and a hash of its numbers' bits.
+/// differs, and each item's index, length and an FNV-1a hash of the bytes
+/// of its numbers' bits.
 fn verdict(case: &Case) -> String {
     let response = match super::deserialize_response(&case.body, MODEL, case.items, case.dims) {
         Ok(response) => response,
@@ -608,12 +609,16 @@ fn verdict(case: &Case) -> String {
         verdict.push_str(" model_mismatch");
     }
     for item in response.data {
-        let hash = item.embedding.iter().fold(0x811c_9dc5_u32, |hash, number| {
-            (hash ^ number.to_bits()).wrapping_mul(0x0100_0193)
-        });
+        let hash = item
+            .embedding
+            .iter()
+            .flat_map(|number| number.to_bits().to_le_bytes())
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
         write!(
             verdict,
-            " {}:{}:{hash:08x}",
+            " {}:{}:{hash:016x}",
             item.index,
             item.embedding.len()
         )
