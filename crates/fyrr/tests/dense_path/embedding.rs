@@ -284,6 +284,10 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
         std::env::var_os("FYRR_ROUTING_TEST_BINARY").expect("reader libtest built by scripts/ci");
     for (selection, count) in [
         (
+            "serve::tests::recall_matches_an_exact_reference_of_the_test",
+            1,
+        ),
+        (
             "serve::tests::warming_waits_for_a_pin_that_outlives_its_request",
             1,
         ),

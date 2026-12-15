@@ -246,9 +246,10 @@ impl QueryEmbeddings {
                 _copies: None,
             });
         }
-        // Four f32 copies cover a decoded vector, provider return, alias
-        // expansion and the one recall sample. Stored entries have separate
-        // owned claims.
+        // Four f32 copies: a decoded vector, the provider's return and alias
+        // expansion take three; the fourth was the background recall
+        // sample's, which the reader no longer takes. Stored entries have
+        // separate owned claims.
         let bytes: usize = queries
             .iter()
             .map(|query| self.config.dimensions as usize * 16 + query.len() * 2 + 512)

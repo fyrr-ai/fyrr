@@ -1,7 +1,7 @@
-# On main the hundredth successful dense search scheduled a background exact
-# reference over the same allowed rows. The reader no longer samples: the
-# hundredth search reads what the others read, and the explicit recall
-# answers as before.
+# A hundred dense searches, then the explicit recall of the same grant. The
+# hundredth search reads what the others read: no background exact reference
+# runs after it (the expectations are the reads of the sampler that #1459
+# removed, on its base). The explicit recall answers the same on both sides.
 [[expect]]
 match = '^the hundredth search \| (request|requests by kind) GET (ok )?head\.json: 6 -> 4$'
 why = "main's sample checked the grant before and after its exact scan, one head read each"

@@ -46,8 +46,167 @@ async fn submit(
     tool_results(receiver)
 }
 
+/// The rows nearest `vector` by an exact scan of the rows the reader's
+/// last request selected, as `(row ID, root ID, distance)`, nearest first.
+async fn reference_rows(reader: &PreparedReader, vector: &[f32]) -> Vec<(u64, String, f32)> {
+    let mut scan = reader.dataset.scan();
+    let query = arrow_array::FixedSizeListArray::new(
+        Arc::new(arrow_schema::Field::new(
+            "item",
+            arrow_schema::DataType::Float32,
+            false,
+        )),
+        i32::try_from(vector.len()).unwrap(),
+        Arc::new(arrow_array::Float32Array::from(vector.to_vec())),
+        None,
+    );
+    scan.nearest("vector", &query, 75)
+        .unwrap()
+        .use_index(false)
+        .distance_metric(lance_linalg::distance::DistanceType::Cosine)
+        .with_row_id()
+        .filter(&reader.request_predicate().unwrap())
+        .unwrap()
+        .prefilter(true)
+        .with_row_id_prefilter(reader.selected_rows().as_ref().clone());
+    scan.project(&["_rowid", "root_id", "_distance"]).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let ids = crate::search::ids(&batch).unwrap();
+    let distances = batch
+        .column_by_name("_distance")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<arrow_array::Float32Array>()
+        .unwrap();
+    crate::search::strings(&batch, "root_id")
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, root)| (ids.value(i), root.unwrap().to_owned(), distances.value(i)))
+        .collect()
+}
+
+/// `POST /recall` reports the mean recall that this test computes from
+/// the same stored vectors and the reader's dense search, against an exact
+/// scan of its own, on a fixture whose index loses rows: once over every
+/// row and once under a filter that removes the ten nearest rows of the
+/// first sample. The fixture holds two copies of one text, so exact
+/// distances tie (docs/operations.md, Vector recall).
 #[tokio::test]
-#[ignore = "real S3 publication supplied by the sampler fixture"]
+#[ignore = "real publication supplied by dense_path::embedding"]
+async fn recall_matches_an_exact_reference_of_the_test() {
+    const COUNT: usize = 50;
+    let config = fyrr_core::config::load(std::path::Path::new(
+        &std::env::var("FYRR_TEST_RECALL_CONFIG").unwrap(),
+    ))
+    .unwrap()
+    .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    assert_eq!(
+        reader.published().settings().dense_metric,
+        fyrr_core::config::DenseMetric::Cosine
+    );
+    let mut filter = Value::Null;
+    let mut excluded = Vec::new();
+    for filtered in [false, true] {
+        let args: RecallInput =
+            serde_json::from_value(json!({"count": COUNT, "filter": filter})).unwrap();
+        let output = reader.recall(&args, None).await.unwrap();
+        // `recall` ends its request; select its rows again for the searches below.
+        reader
+            .apply_filters(args.filter.as_ref(), None)
+            .await
+            .unwrap();
+        assert_eq!(reader.selected_rows().max_len(), Some(output.rows));
+        // The first rows of the selection, in storage order, as `recall` samples.
+        let mut scan = reader.dataset.scan();
+        scan.project(&["vector"])
+            .unwrap()
+            .filter(&reader.request_predicate().unwrap())
+            .unwrap()
+            .limit(Some(COUNT as i64), None)
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let vectors = batch
+            .column_by_name("vector")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::FixedSizeListArray>()
+            .unwrap();
+        assert_eq!(arrow_array::Array::len(vectors), COUNT);
+        let (mut at_10, mut at_75) = (Vec::new(), Vec::new());
+        let mut nearest_roots = Vec::new();
+        for row in 0..COUNT {
+            let vector = crate::embedding::stored_values(&*vectors.value(row)).unwrap();
+            let (approximate, by_index) = reader
+                .dense_traced(&vector, 75, false, None, &mut Default::default())
+                .await
+                .unwrap();
+            assert!(by_index);
+            let exact = reference_rows(&reader, &vector).await;
+            assert_eq!(exact.len(), 75);
+            assert!(exact.iter().all(|(_, root, _)| !excluded.contains(root)));
+            if row == 0 {
+                nearest_roots = exact[..10]
+                    .iter()
+                    .map(|(_, root, _)| root.clone())
+                    .collect();
+            }
+            let distance_of = |row: u64| {
+                exact
+                    .iter()
+                    .find(|(id, _, _)| *id == row)
+                    .map(|(_, _, distance)| *distance)
+            };
+            // Rank 75: the IDs both answers share.
+            let shared = approximate
+                .iter()
+                .filter(|candidate| distance_of(candidate.row_id).is_some())
+                .count();
+            at_75.push(shared as f64 / 75.0);
+            // Rank 10: rows closer than the tenth exact distance, then rows
+            // at that distance, which fill only the places left. A row the
+            // 75 exact IDs leave out is at it when they end on it too.
+            let boundary = exact[9].2;
+            let closer_places = exact.iter().filter(|(_, _, d)| *d < boundary).count();
+            let (mut closer, mut tied) = (0, 0);
+            for candidate in &approximate[..10] {
+                match distance_of(candidate.row_id) {
+                    Some(d) if d < boundary => closer += 1,
+                    Some(d) if d == boundary => tied += 1,
+                    Some(_) => {}
+                    None if exact[74].2 == boundary && -candidate.score == f64::from(boundary) => {
+                        tied += 1;
+                    }
+                    None => {}
+                }
+            }
+            at_10.push((closer + tied.min(10 - closer_places)) as f64 / 10.0);
+        }
+        assert!(
+            at_75.iter().any(|recall| *recall < 1.0),
+            "the fixture's index must lose a row of one sample (filtered: {filtered})"
+        );
+        let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+        assert_eq!(output.samples as usize, COUNT);
+        assert!(output.approximate);
+        for (reported, expected) in [
+            (output.recall_at_10, mean(&at_10)),
+            (output.recall_at_75, mean(&at_75)),
+        ] {
+            assert!(
+                (reported.unwrap() - expected).abs() < 1e-12,
+                "filtered {filtered}: reported {reported:?}, exact reference {expected}"
+            );
+        }
+        filter = json!({"field": "root_id", "op": "not_in", "value": nearest_roots});
+        excluded = nearest_roots;
+    }
+}
+
+#[tokio::test]
+#[ignore = "real publication supplied by dense_path::embedding"]
 async fn warming_waits_for_a_pin_that_outlives_its_request() {
     let mut config = fyrr_core::config::load(std::path::Path::new(
         &std::env::var("FYRR_TEST_RECALL_CONFIG").unwrap(),
@@ -99,7 +258,7 @@ async fn warming_waits_for_a_pin_that_outlives_its_request() {
 /// Warming never clears a failed version check: a warm-up that ends after a
 /// check failed leaves readiness to the next check.
 #[tokio::test]
-#[ignore = "real S3 publication supplied by the sampler fixture"]
+#[ignore = "real publication supplied by dense_path::embedding"]
 async fn warming_keeps_a_failed_check() {
     let mut config = fyrr_core::config::load(std::path::Path::new(
         &std::env::var("FYRR_TEST_RECALL_CONFIG").unwrap(),
