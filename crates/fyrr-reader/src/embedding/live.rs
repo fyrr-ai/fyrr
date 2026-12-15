@@ -3,9 +3,11 @@ use super::validate;
 use super::{EmbeddingError::*, Result};
 use crate::provider::BodyError;
 use fyrr_core::config::{DenseElement, EmbeddingConfig, EmbeddingRole, ProcessEnvironment};
-use serde::Serialize;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::hash::BuildHasher;
+use std::marker::PhantomData;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -142,70 +144,159 @@ struct EmbeddingRequest<'a> {
     dimensions: Option<u32>,
 }
 
+#[derive(Deserialize)]
 struct Item {
+    #[serde(deserialize_with = "index")]
     index: usize,
+    #[serde(deserialize_with = "embedding")]
     embedding: Vec<f32>,
 }
+#[derive(Deserialize)]
 struct Response {
-    model_mismatch: bool,
+    model: Option<String>,
+    #[serde(deserialize_with = "items")]
     data: Vec<Item>,
 }
 
-/// Compares a JSON string against `expected` without allocating a `String` or
-/// invoking `serde_json`'s `peek_invalid_type` string formatting.
-#[cfg(feature = "writer-support")]
-struct MatchesStr<'a>(&'a str);
-#[cfg(feature = "writer-support")]
-impl<'de> DeserializeSeed<'de> for MatchesStr<'_> {
-    type Value = bool;
+/// The batch shape the response being decoded on this thread is bounded by,
+/// and whether a vector went past it. A derived type takes no arguments, so
+/// [`deserialize_response`] sets this for the `deserialize_with` helpers before
+/// its one synchronous decode.
+#[derive(Clone, Copy)]
+struct Bounds {
+    items: usize,
+    dims: usize,
+    too_long: bool,
+}
+thread_local! {
+    static BOUNDS: Cell<Bounds> = const {
+        Cell::new(Bounds { items: 0, dims: 0, too_long: false })
+    };
+}
+
+/// Reads `T` from a JSON object only (with `ARRAY`, also from an array of its
+/// fields, as a derived struct reads one). Any other value fails, a string
+/// without being copied into the error.
+struct Object<T, const ARRAY: bool = false>(PhantomData<T>);
+impl<T, const ARRAY: bool> Clone for Object<T, ARRAY> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T, const ARRAY: bool> Copy for Object<T, ARRAY> {}
+impl<'de, T: Deserialize<'de>, const ARRAY: bool> DeserializeSeed<'de> for Object<T, ARRAY> {
+    type Value = T;
     fn deserialize<D: de::Deserializer<'de>>(
         self,
         deserializer: D,
-    ) -> std::result::Result<bool, D::Error> {
-        struct StrVisitor<'a>(&'a str);
-        impl Visitor<'_> for StrVisitor<'_> {
-            type Value = bool;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a string")
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<bool, E> {
-                Ok(value == self.0)
-            }
+    ) -> std::result::Result<T, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+impl<'de, T: Deserialize<'de>, const ARRAY: bool> Visitor<'de> for Object<T, ARRAY> {
+    type Value = T;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object")
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<T, E> {
+        Err(de::Error::custom("expected an object"))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<T, A::Error> {
+        T::deserialize(de::value::MapAccessDeserializer::new(map))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<T, A::Error> {
+        if !ARRAY {
+            return Err(de::Error::invalid_type(de::Unexpected::Seq, &self));
         }
-        deserializer.deserialize_any(StrVisitor(self.0))
+        T::deserialize(de::value::SeqAccessDeserializer::new(seq))
     }
 }
 
-/// Compares an optional JSON string (`string` or `null`) against `expected`
-/// without allocating a `String` or formatting unexpected strings in errors.
-struct MatchesOptionalStr<'a>(&'a str);
-impl<'de> DeserializeSeed<'de> for MatchesOptionalStr<'_> {
-    type Value = Option<bool>;
-    fn deserialize<D: de::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> std::result::Result<Option<bool>, D::Error> {
-        struct OptVisitor<'a>(&'a str);
-        impl Visitor<'_> for OptVisitor<'_> {
-            type Value = Option<bool>;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("an optional string")
-            }
-            fn visit_unit<E: de::Error>(self) -> std::result::Result<Option<bool>, E> {
-                Ok(None)
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Option<bool>, E> {
-                Ok(Some(value == self.0))
-            }
-        }
-        deserializer.deserialize_any(OptVisitor(self.0))
+/// Reads at most `max` elements of a JSON array with `seed`, allocated once.
+/// One more element fails. A vector's extra number is read first, so that a
+/// vector one number too long is `EmbeddingInvalid`; an extra item is not.
+#[derive(Clone, Copy)]
+struct Bounded<S> {
+    seed: S,
+    max: usize,
+    vector: bool,
+}
+impl<'de, S: DeserializeSeed<'de> + Copy> Visitor<'de> for Bounded<S> {
+    type Value = Vec<S::Value>;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a bounded array")
     }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+        Err(de::Error::custom("expected an array"))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut values = Vec::with_capacity(self.max);
+        while values.len() < self.max {
+            let Some(value) = seq.next_element_seed(self.seed)? else {
+                return Ok(values);
+            };
+            values.push(value);
+        }
+        if !self.vector {
+            let _ = seq.next_element_seed(RejectExtraItem)?;
+        } else if seq.next_element_seed(self.seed)?.is_some() {
+            BOUNDS.set(Bounds {
+                too_long: true,
+                ..BOUNDS.get()
+            });
+            return Err(de::Error::custom("embedding exceeds dimensions"));
+        }
+        Ok(values)
+    }
+}
+
+fn items<'de, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<Item>, D::Error> {
+    deserializer.deserialize_any(Bounded {
+        seed: Object::<Item>(PhantomData),
+        max: BOUNDS.get().items,
+        vector: false,
+    })
+}
+
+fn embedding<'de, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<f32>, D::Error> {
+    deserializer.deserialize_any(Bounded {
+        seed: BoundedF32,
+        max: BOUNDS.get().dims,
+        vector: true,
+    })
+}
+
+/// Decodes a `usize` via `deserialize_any` so a JSON string in an index slot
+/// never triggers `serde_json::peek_invalid_type`'s `{:?}` string formatting.
+fn index<'de, D: de::Deserializer<'de>>(deserializer: D) -> std::result::Result<usize, D::Error> {
+    struct Index;
+    impl Visitor<'_> for Index {
+        type Value = usize;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a non-negative integer")
+        }
+        fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<usize, E> {
+            usize::try_from(value).map_err(|_| de::Error::custom("index out of range"))
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<usize, E> {
+            Err(de::Error::custom("expected integer"))
+        }
+    }
+    deserializer.deserialize_any(Index)
 }
 
 /// Decodes an `f32` from a borrowed `RawValue` slice so rounding matches
 /// `serde_json`'s `deserialize_f32` (including `float_roundtrip`) bit-for-bit
 /// while non-numeric tokens (such as huge strings) fail with a fixed error
 /// without triggering `peek_invalid_type` string formatting.
+#[derive(Clone, Copy)]
 struct BoundedF32;
 impl<'de> DeserializeSeed<'de> for BoundedF32 {
     type Value = f32;
@@ -222,32 +313,6 @@ impl<'de> DeserializeSeed<'de> for BoundedF32 {
     }
 }
 
-/// Decodes a `usize` via `deserialize_any` so a JSON string in an index slot
-/// never triggers `serde_json::peek_invalid_type`'s `{:?}` string formatting.
-struct BoundedUsize;
-impl<'de> DeserializeSeed<'de> for BoundedUsize {
-    type Value = usize;
-    fn deserialize<D: de::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> std::result::Result<usize, D::Error> {
-        struct UsizeVisitor;
-        impl Visitor<'_> for UsizeVisitor {
-            type Value = usize;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a non-negative integer")
-            }
-            fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<usize, E> {
-                usize::try_from(value).map_err(|_| de::Error::custom("index out of range"))
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<usize, E> {
-                Err(de::Error::custom("expected integer"))
-            }
-        }
-        deserializer.deserialize_any(UsizeVisitor)
-    }
-}
-
 /// Fails immediately when a JSON sequence contains more items than expected,
 /// without deserializing or allocating the extra element.
 struct RejectExtraItem;
@@ -258,538 +323,75 @@ impl<'de> DeserializeSeed<'de> for RejectExtraItem {
     }
 }
 
-/// Scans a catalog JSON body for `expected` without buffering `Vec<Model>` or
-/// allocating `String` keys/IDs.
+/// Scans a catalog JSON body for `expected` without buffering `Vec<Model>`.
 #[cfg(feature = "writer-support")]
 fn catalog_has_model(bytes: &[u8], expected: &str) -> std::result::Result<bool, serde_json::Error> {
-    enum ModelField {
-        Id,
-        Ignore,
+    thread_local! {
+        static EXPECTED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
-    impl<'de> de::Deserialize<'de> for ModelField {
-        fn deserialize<D: de::Deserializer<'de>>(
-            deserializer: D,
-        ) -> std::result::Result<Self, D::Error> {
-            struct FieldVisitor;
-            impl Visitor<'_> for FieldVisitor {
-                type Value = ModelField;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a catalog model field")
-                }
-                fn visit_str<E: de::Error>(
-                    self,
-                    value: &str,
-                ) -> std::result::Result<ModelField, E> {
-                    Ok(match value {
-                        "id" => ModelField::Id,
-                        _ => ModelField::Ignore,
-                    })
-                }
-                fn visit_bytes<E: de::Error>(
-                    self,
-                    value: &[u8],
-                ) -> std::result::Result<ModelField, E> {
-                    Ok(match value {
-                        b"id" => ModelField::Id,
-                        _ => ModelField::Ignore,
-                    })
-                }
+    #[derive(Deserialize)]
+    struct Catalog {
+        #[serde(deserialize_with = "any_expected")]
+        data: bool,
+    }
+    #[derive(Deserialize)]
+    struct Model<'a> {
+        #[serde(borrow)]
+        id: std::borrow::Cow<'a, str>,
+    }
+    fn any_expected<'de, D: de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<bool, D::Error> {
+        struct Models;
+        impl<'de> Visitor<'de> for Models {
+            type Value = bool;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of catalog models")
             }
-            deserializer.deserialize_identifier(FieldVisitor)
-        }
-    }
-    struct ModelSeed<'a>(&'a str);
-    impl<'de> DeserializeSeed<'de> for ModelSeed<'_> {
-        type Value = bool;
-        fn deserialize<D: de::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<bool, D::Error> {
-            struct MapVisitor<'a>(&'a str);
-            impl<'de> Visitor<'de> for MapVisitor<'_> {
-                type Value = bool;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a catalog model object")
-                }
-                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<bool, E> {
-                    Err(de::Error::custom("expected catalog model"))
-                }
-                fn visit_seq<A: SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> std::result::Result<bool, A::Error> {
-                    let matched = seq
-                        .next_element_seed(MatchesStr(self.0))?
-                        .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                    let _ = seq.next_element_seed(RejectExtraItem)?;
-                    Ok(matched)
-                }
-                fn visit_map<A: MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> std::result::Result<bool, A::Error> {
-                    let mut matched = None;
-                    while let Some(field) = map.next_key::<ModelField>()? {
-                        match field {
-                            ModelField::Id => {
-                                if matched.is_some() {
-                                    return Err(de::Error::duplicate_field("id"));
-                                }
-                                matched = Some(map.next_value_seed(MatchesStr(self.0))?);
-                            }
-                            ModelField::Ignore => {
-                                let _ = map.next_value::<de::IgnoredAny>()?;
-                            }
-                        }
-                    }
-                    matched.ok_or_else(|| de::Error::missing_field("id"))
-                }
+            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<bool, E> {
+                Err(de::Error::custom("expected catalog sequence"))
             }
-            deserializer.deserialize_any(MapVisitor(self.0))
-        }
-    }
-    struct CatalogData<'a>(&'a str);
-    impl<'de> DeserializeSeed<'de> for CatalogData<'_> {
-        type Value = bool;
-        fn deserialize<D: de::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<bool, D::Error> {
-            struct SeqVisitor<'a>(&'a str);
-            impl<'de> Visitor<'de> for SeqVisitor<'_> {
-                type Value = bool;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a sequence of catalog models")
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<bool, A::Error> {
+                let mut found = false;
+                while let Some(model) =
+                    seq.next_element_seed(Object::<Model<'de>, true>(PhantomData))?
+                {
+                    found |= EXPECTED.with_borrow(|expected| model.id == *expected);
                 }
-                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<bool, E> {
-                    Err(de::Error::custom("expected catalog sequence"))
-                }
-                fn visit_seq<A: SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> std::result::Result<bool, A::Error> {
-                    let mut found = false;
-                    while let Some(matched) = seq.next_element_seed(ModelSeed(self.0))? {
-                        found |= matched;
-                    }
-                    Ok(found)
-                }
+                Ok(found)
             }
-            deserializer.deserialize_any(SeqVisitor(self.0))
         }
+        deserializer.deserialize_any(Models)
     }
-    enum CatalogField {
-        Data,
-        Ignore,
-    }
-    impl<'de> de::Deserialize<'de> for CatalogField {
-        fn deserialize<D: de::Deserializer<'de>>(
-            deserializer: D,
-        ) -> std::result::Result<Self, D::Error> {
-            struct FieldVisitor;
-            impl Visitor<'_> for FieldVisitor {
-                type Value = CatalogField;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a catalog object field")
-                }
-                fn visit_str<E: de::Error>(
-                    self,
-                    value: &str,
-                ) -> std::result::Result<CatalogField, E> {
-                    Ok(match value {
-                        "data" => CatalogField::Data,
-                        _ => CatalogField::Ignore,
-                    })
-                }
-                fn visit_bytes<E: de::Error>(
-                    self,
-                    value: &[u8],
-                ) -> std::result::Result<CatalogField, E> {
-                    Ok(match value {
-                        b"data" => CatalogField::Data,
-                        _ => CatalogField::Ignore,
-                    })
-                }
-            }
-            deserializer.deserialize_identifier(FieldVisitor)
-        }
-    }
-    struct CatalogSeed<'a>(&'a str);
-    impl<'de> DeserializeSeed<'de> for CatalogSeed<'_> {
-        type Value = bool;
-        fn deserialize<D: de::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<bool, D::Error> {
-            struct MapVisitor<'a>(&'a str);
-            impl<'de> Visitor<'de> for MapVisitor<'_> {
-                type Value = bool;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a model catalog object")
-                }
-                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<bool, E> {
-                    Err(de::Error::custom("expected catalog object"))
-                }
-                fn visit_map<A: MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> std::result::Result<bool, A::Error> {
-                    let mut found = None;
-                    while let Some(field) = map.next_key::<CatalogField>()? {
-                        match field {
-                            CatalogField::Data => {
-                                if found.is_some() {
-                                    return Err(de::Error::duplicate_field("data"));
-                                }
-                                found = Some(map.next_value_seed(CatalogData(self.0))?);
-                            }
-                            CatalogField::Ignore => {
-                                let _ = map.next_value::<de::IgnoredAny>()?;
-                            }
-                        }
-                    }
-                    found.ok_or_else(|| de::Error::missing_field("data"))
-                }
-            }
-            deserializer.deserialize_any(MapVisitor(self.0))
-        }
-    }
+    EXPECTED.with_borrow_mut(|model| expected.clone_into(model));
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let found = CatalogSeed(expected).deserialize(&mut de)?;
+    let catalog = Object::<Catalog>(PhantomData).deserialize(&mut de)?;
     de.end()?;
-    Ok(found)
+    Ok(catalog.data)
 }
 
 /// Decodes an embedding response while bounding `data` and each `embedding`
 /// vector during deserialization so malformed responses cannot allocate beyond
 /// the reserved batch shape.
-fn deserialize_response(
-    bytes: &[u8],
-    expected_model: &str,
-    max_items: usize,
-    max_dims: usize,
-) -> Result<Response> {
-    struct EmbeddingSeed<'a> {
-        max_dims: usize,
-        too_long: &'a mut bool,
-    }
-    impl<'de> DeserializeSeed<'de> for EmbeddingSeed<'_> {
-        type Value = Vec<f32>;
-        fn deserialize<D: de::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<Vec<f32>, D::Error> {
-            struct VecVisitor<'a> {
-                max_dims: usize,
-                too_long: &'a mut bool,
-            }
-            impl<'de> Visitor<'de> for VecVisitor<'_> {
-                type Value = Vec<f32>;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a float embedding vector")
-                }
-                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Vec<f32>, E> {
-                    Err(de::Error::custom("expected embedding vector"))
-                }
-                fn visit_seq<A: SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> std::result::Result<Vec<f32>, A::Error> {
-                    let mut values = Vec::with_capacity(self.max_dims);
-                    while values.len() < self.max_dims {
-                        let Some(value) = seq.next_element_seed(BoundedF32)? else {
-                            return Ok(values);
-                        };
-                        values.push(value);
-                    }
-                    if seq.next_element_seed(BoundedF32)?.is_some() {
-                        *self.too_long = true;
-                        return Err(de::Error::custom("embedding exceeds dimensions"));
-                    }
-                    Ok(values)
-                }
-            }
-            deserializer.deserialize_any(VecVisitor {
-                max_dims: self.max_dims,
-                too_long: self.too_long,
-            })
-        }
-    }
-    enum ItemField {
-        Index,
-        Embedding,
-        Ignore,
-    }
-    impl<'de> de::Deserialize<'de> for ItemField {
-        fn deserialize<D: de::Deserializer<'de>>(
-            deserializer: D,
-        ) -> std::result::Result<Self, D::Error> {
-            struct FieldVisitor;
-            impl Visitor<'_> for FieldVisitor {
-                type Value = ItemField;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("an embedding item field")
-                }
-                fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<ItemField, E> {
-                    Ok(match value {
-                        "index" => ItemField::Index,
-                        "embedding" => ItemField::Embedding,
-                        _ => ItemField::Ignore,
-                    })
-                }
-                fn visit_bytes<E: de::Error>(
-                    self,
-                    value: &[u8],
-                ) -> std::result::Result<ItemField, E> {
-                    Ok(match value {
-                        b"index" => ItemField::Index,
-                        b"embedding" => ItemField::Embedding,
-                        _ => ItemField::Ignore,
-                    })
-                }
-            }
-            deserializer.deserialize_identifier(FieldVisitor)
-        }
-    }
-    struct ItemSeed<'a> {
-        max_dims: usize,
-        too_long: &'a mut bool,
-    }
-    impl<'de> DeserializeSeed<'de> for ItemSeed<'_> {
-        type Value = Item;
-        fn deserialize<D: de::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<Item, D::Error> {
-            struct ItemVisitor<'a> {
-                max_dims: usize,
-                too_long: &'a mut bool,
-            }
-            impl<'de> Visitor<'de> for ItemVisitor<'_> {
-                type Value = Item;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("an embedding response item")
-                }
-                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Item, E> {
-                    Err(de::Error::custom("expected embedding item"))
-                }
-                fn visit_map<A: MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> std::result::Result<Item, A::Error> {
-                    let mut index = None;
-                    let mut embedding = None;
-                    while let Some(field) = map.next_key::<ItemField>()? {
-                        match field {
-                            ItemField::Index => {
-                                if index.is_some() {
-                                    return Err(de::Error::duplicate_field("index"));
-                                }
-                                index = Some(map.next_value_seed(BoundedUsize)?);
-                            }
-                            ItemField::Embedding => {
-                                if embedding.is_some() {
-                                    return Err(de::Error::duplicate_field("embedding"));
-                                }
-                                embedding = Some(map.next_value_seed(EmbeddingSeed {
-                                    max_dims: self.max_dims,
-                                    too_long: self.too_long,
-                                })?);
-                            }
-                            ItemField::Ignore => {
-                                let _ = map.next_value::<de::IgnoredAny>()?;
-                            }
-                        }
-                    }
-                    Ok(Item {
-                        index: index.ok_or_else(|| de::Error::missing_field("index"))?,
-                        embedding: embedding
-                            .ok_or_else(|| de::Error::missing_field("embedding"))?,
-                    })
-                }
-            }
-            deserializer.deserialize_any(ItemVisitor {
-                max_dims: self.max_dims,
-                too_long: self.too_long,
-            })
-        }
-    }
-    struct ItemsSeed<'a> {
-        max_items: usize,
-        max_dims: usize,
-        too_long: &'a mut bool,
-    }
-    impl<'de> DeserializeSeed<'de> for ItemsSeed<'_> {
-        type Value = Vec<Item>;
-        fn deserialize<D: de::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<Vec<Item>, D::Error> {
-            struct ItemsVisitor<'a> {
-                max_items: usize,
-                max_dims: usize,
-                too_long: &'a mut bool,
-            }
-            impl<'de> Visitor<'de> for ItemsVisitor<'_> {
-                type Value = Vec<Item>;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a sequence of embedding items")
-                }
-                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Vec<Item>, E> {
-                    Err(de::Error::custom("expected embedding items"))
-                }
-                fn visit_seq<A: SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> std::result::Result<Vec<Item>, A::Error> {
-                    let mut items = Vec::with_capacity(self.max_items);
-                    while items.len() < self.max_items {
-                        let Some(item) = seq.next_element_seed(ItemSeed {
-                            max_dims: self.max_dims,
-                            too_long: self.too_long,
-                        })?
-                        else {
-                            return Ok(items);
-                        };
-                        items.push(item);
-                    }
-                    let _ = seq.next_element_seed(RejectExtraItem)?;
-                    Ok(items)
-                }
-            }
-            deserializer.deserialize_any(ItemsVisitor {
-                max_items: self.max_items,
-                max_dims: self.max_dims,
-                too_long: self.too_long,
-            })
-        }
-    }
-    enum ResponseField {
-        Model,
-        Data,
-        Ignore,
-    }
-    impl<'de> de::Deserialize<'de> for ResponseField {
-        fn deserialize<D: de::Deserializer<'de>>(
-            deserializer: D,
-        ) -> std::result::Result<Self, D::Error> {
-            struct FieldVisitor;
-            impl Visitor<'_> for FieldVisitor {
-                type Value = ResponseField;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("an embedding response field")
-                }
-                fn visit_str<E: de::Error>(
-                    self,
-                    value: &str,
-                ) -> std::result::Result<ResponseField, E> {
-                    Ok(match value {
-                        "model" => ResponseField::Model,
-                        "data" => ResponseField::Data,
-                        _ => ResponseField::Ignore,
-                    })
-                }
-                fn visit_bytes<E: de::Error>(
-                    self,
-                    value: &[u8],
-                ) -> std::result::Result<ResponseField, E> {
-                    Ok(match value {
-                        b"model" => ResponseField::Model,
-                        b"data" => ResponseField::Data,
-                        _ => ResponseField::Ignore,
-                    })
-                }
-            }
-            deserializer.deserialize_identifier(FieldVisitor)
-        }
-    }
-    struct ResponseSeed<'a> {
-        expected_model: &'a str,
-        max_items: usize,
-        max_dims: usize,
-        too_long: &'a mut bool,
-    }
-    impl<'de> DeserializeSeed<'de> for ResponseSeed<'_> {
-        type Value = Response;
-        fn deserialize<D: de::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<Response, D::Error> {
-            struct ResponseVisitor<'a> {
-                expected_model: &'a str,
-                max_items: usize,
-                max_dims: usize,
-                too_long: &'a mut bool,
-            }
-            impl<'de> Visitor<'de> for ResponseVisitor<'_> {
-                type Value = Response;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("an embedding response object")
-                }
-                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Response, E> {
-                    Err(de::Error::custom("expected response object"))
-                }
-                fn visit_map<A: MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> std::result::Result<Response, A::Error> {
-                    let mut model_matches = None;
-                    let mut data = None;
-                    while let Some(field) = map.next_key::<ResponseField>()? {
-                        match field {
-                            ResponseField::Model => {
-                                if model_matches.is_some() {
-                                    return Err(de::Error::duplicate_field("model"));
-                                }
-                                model_matches = Some(
-                                    map.next_value_seed(MatchesOptionalStr(self.expected_model))?,
-                                );
-                            }
-                            ResponseField::Data => {
-                                if data.is_some() {
-                                    return Err(de::Error::duplicate_field("data"));
-                                }
-                                data = Some(map.next_value_seed(ItemsSeed {
-                                    max_items: self.max_items,
-                                    max_dims: self.max_dims,
-                                    too_long: self.too_long,
-                                })?);
-                            }
-                            ResponseField::Ignore => {
-                                let _ = map.next_value::<de::IgnoredAny>()?;
-                            }
-                        }
-                    }
-                    Ok(Response {
-                        model_mismatch: model_matches.flatten() == Some(false),
-                        data: data.ok_or_else(|| de::Error::missing_field("data"))?,
-                    })
-                }
-            }
-            deserializer.deserialize_any(ResponseVisitor {
-                expected_model: self.expected_model,
-                max_items: self.max_items,
-                max_dims: self.max_dims,
-                too_long: self.too_long,
-            })
-        }
-    }
-    let mut too_long = false;
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let response = ResponseSeed {
-        expected_model,
-        max_items,
-        max_dims,
-        too_long: &mut too_long,
-    }
-    .deserialize(&mut de)
-    .and_then(|response| {
-        de.end()?;
-        Ok(response)
+fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Result<Response> {
+    BOUNDS.set(Bounds {
+        items: max_items,
+        dims: max_dims,
+        too_long: false,
     });
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let response = Object::<Response>(PhantomData)
+        .deserialize(&mut de)
+        .and_then(|response| {
+            de.end()?;
+            Ok(response)
+        });
     match response {
         Ok(response) => Ok(response),
-        Err(_) if too_long => Err(EmbeddingInvalid),
+        Err(_) if BOUNDS.get().too_long => Err(EmbeddingInvalid),
         Err(_) => Err(EmbeddingResponseInvalid),
     }
 }
@@ -1033,10 +635,10 @@ impl EmbeddingClient {
             return Ok(());
         }
         // Buffered catalog JSON (up to 2x when chunked without Content-Length);
-        // `catalog_has_model` scans model IDs in O(1) memory without Vec<Model>.
+        // `catalog_has_model` scans model IDs without Vec<Model>.
         // `bounded_body` caps the raw response buffer at `CATALOG_MAX_BYTES`
-        // (peak <2x during growth), and `catalog_has_model` allocates no
-        // `Model`/`String` values; reserving 4x also covers worst-case
+        // (peak <2x during growth), and `catalog_has_model` holds at most one
+        // ID, copied only when escaped; reserving 4x also covers worst-case
         // `serde_json` string-unescape scratch growth on escaped keys/IDs.
         let _memory = self.reserve_memory(CATALOG_MAX_BYTES * 4)?;
         let (status, bytes) = self
@@ -1154,7 +756,8 @@ impl EmbeddingClient {
         // Phase 1 (HTTP): exact `payload_len` (no realloc or prefix copies) +
         // `bounded_body` (capacity <= `maximum`, realloc peak < 2x `maximum`).
         // Phase 2 (after `drop(body)`): `bytes` (<= `maximum`) + worst-case
-        // `serde_json` unescape scratch realloc (< 3x `maximum`) + `decoded`
+        // `serde_json` unescape scratch realloc (< 3x `maximum`, which also
+        // covers the copy of `model` beside its scratch) + `decoded`
         // (capped to exact batch shape and per-item headers).
         let maximum = texts.len() * self.config.dimensions as usize * 32 + 65536;
         let decoded = texts.len() * self.config.dimensions as usize * std::mem::size_of::<f32>()
@@ -1178,13 +781,11 @@ impl EmbeddingClient {
             return Err(unanswered(status));
         }
 
-        let response = deserialize_response(
-            &bytes,
-            &self.config.model,
-            texts.len(),
-            self.config.dimensions as usize,
-        )?;
-        if response.model_mismatch {
+        let response = deserialize_response(&bytes, texts.len(), self.config.dimensions as usize)?;
+        if response
+            .model
+            .is_some_and(|model| model != self.config.model)
+        {
             return Err(EmbeddingModelMismatch);
         }
         if response.data.len() != texts.len() {
