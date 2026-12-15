@@ -30,7 +30,7 @@ integer negative zero as a number	ok 0:2:c9f697cd 1:2:59f697cd
 integer negative zero as an index	embedding_response_invalid
 largest f32 as a number	ok 0:2:ea86edca 1:2:59f697cd
 largest f32 as an index	embedding_response_invalid
-past f32 as a number	ok 0:2:d07697cd 1:2:59f697cd
+past f32 as a number	ok 0:2:d07697cd 1:2:59f697cd	embedding_response_invalid
 past f32 as an index	embedding_response_invalid
 past f64 as a number	embedding_response_invalid
 past f64 as an index	embedding_response_invalid
@@ -40,7 +40,7 @@ underflow as a number	ok 0:2:49f697cd 1:2:59f697cd
 underflow as an index	embedding_response_invalid
 long integer as a number	ok 0:2:767b6295 1:2:59f697cd
 long integer as an index	embedding_response_invalid
-rounding as a number	ok 0:2:907697cd 1:2:59f697cd
+rounding as a number	ok 0:2:907697cd 1:2:59f697cd	ok 0:2:90741d64 1:2:59f697cd
 rounding as an index	embedding_response_invalid
 many digits as a number	ok 0:2:7b9f0c48 1:2:59f697cd
 many digits as an index	embedding_response_invalid

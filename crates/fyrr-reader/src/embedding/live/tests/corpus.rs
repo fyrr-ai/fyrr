@@ -575,10 +575,20 @@ fn verdict(case: &Case) -> String {
     verdict
 }
 
+/// Each line of `table`: a name, its verdict, and its verdict where
+/// `serde_json` has `float_roundtrip` (enabled by another crate of the
+/// workspace) if that differs.
 fn recorded(table: &str) -> Vec<(&str, &str)> {
+    // That feature refuses an `f32` past its range instead of making it infinite.
+    let roundtrip = serde_json::from_str::<f32>("1e39").is_err();
     table
         .lines()
-        .map(|line| line.split_once('\t').expect("a name and a verdict"))
+        .map(|line| {
+            let mut fields = line.split('\t');
+            let name = fields.next().expect("a name");
+            let verdict = fields.next().expect("a verdict");
+            (name, fields.next().filter(|_| roundtrip).unwrap_or(verdict))
+        })
         .collect()
 }
 
@@ -590,10 +600,15 @@ fn every_body_keeps_the_verdict_of_the_visitors() {
     let cases = responses();
     let verdicts = recorded(include_str!("responses.tsv"));
     assert_eq!(cases.len(), verdicts.len());
+    let mut changed = Vec::new();
     for (case, (name, expected)) in cases.iter().zip(verdicts) {
         assert_eq!(case.name, name);
-        assert_eq!(verdict(case), expected, "{name}");
+        let verdict = verdict(case);
+        if verdict != expected {
+            changed.push(format!("{name}: {expected} became {verdict}"));
+        }
     }
+    assert!(changed.is_empty(), "{changed:#?}");
     #[cfg(feature = "writer-support")]
     {
         let cases = catalogs();
