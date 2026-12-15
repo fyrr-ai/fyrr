@@ -66,7 +66,7 @@ pub(super) struct SampleWork {
     pub(super) reader: PreparedReader,
     pub(super) sample: crate::search::RecallSample,
     pub(super) pin: Result<crate::mirror::MirrorRequest>,
-    pub(super) native: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(super) native: tokio::sync::OwnedSemaphorePermit,
     pub(super) cancelled: CancellationToken,
     pub(super) expires: Option<i64>,
 }
