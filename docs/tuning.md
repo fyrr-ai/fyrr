@@ -172,14 +172,16 @@ namespace and answering its first search. Each index is also built and updated
 with every publication. The name follows the rules of an attribute's, and no
 attribute, no built-in column and no `text_attribute` has it. The declaration is
 fixed for the life of the namespace (`409 namespace_settings_fixed`).
-Maintenance encodes the vectors of a fragment whole, in one step, and that step
-is budgeted for the fragment of one write (at most 50,000 rows) up to 1,024
-dimensions with the default `step_max_duration`: against the largest model an
-encode step fits about 63,700 vectors of 1,024 dimensions, 22,500 of 8,192,
-and fewer with a shorter `step_max_duration`. Above that, and for rows of a
-`multi` attribute with long lists, one step encodes more than its budget; one
-that runs past `step_max_duration` is ended, and the index is skipped for the
-rest of the run and until the next content publication
+Maintenance encodes the vectors of a fragment whole, in one step. An encode
+step is budgeted for the fragment of one write (at most 50,000 rows) up to
+1,024 dimensions with the default `step_max_duration`: against the largest
+model it fits about 63,700 vectors of 1,024 dimensions and 22,500 of 8,192,
+and fewer with a shorter `step_max_duration`. The step that trains a model
+encodes with half that budget, so it can exceed it already at 1,024
+dimensions. A step over its budget (above 1,024 dimensions, with long lists
+of a `multi` attribute, or one that trains) can run past `step_max_duration`;
+it is then ended, and the index is skipped for the rest of the run and until
+the next content publication
 ([`[writer.maintenance]`](reader-writer.md#writermaintenance-writerserve)).
 
 `from` names a declared `string` attribute. A row that carries no vector for

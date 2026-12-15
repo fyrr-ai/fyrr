@@ -270,30 +270,25 @@ is late.
 A write that `writer serve` can publish waits behind at most one maintenance
 step of its namespace: the one in progress, or one that starts after a round
 of writes. No further step starts before the write is published. The
-exceptions: a run that is late (due for an hour) works `step_max_duration`
-first, and a namespace maintained by another process or an admin command keeps
-its lease until that ends.
+exceptions: a run that is late (due for an hour) looks at no waiting write for
+half a `step_max_duration` or 30 seconds, whichever is shorter, and gives way
+at the first step boundary after that; and a namespace maintained by another
+process or an admin command keeps its lease until that ends.
 
-The acknowledgment of a write, even of one row, can therefore take as long as
-one step: up to `step_max_duration` (5 minutes by default,
-[`[writer.maintenance]`](reader-writer.md#writermaintenance-writerserve)) plus
-its own publication. A late run looks at no waiting write for half a
-`step_max_duration` or 30 seconds, whichever is shorter, before it gives way
-after the step in progress. The work listed below as not bounded by a step can
-take longer. The server waits 10 minutes for the publication of a request and
-then answers `503 busy`, with nothing written, or `503 outcome_unknown` when
-its publication had begun ([errors](http-api.md#errors)). A client that writes
-sets its timeout above 10 minutes, or treats its own timeout as an unknown
-outcome; the default timeout of the
+An acknowledgment, even of one row, can therefore take one step, up to
+`step_max_duration` (5 minutes by default,
+[`[writer.maintenance]`](reader-writer.md#writermaintenance-writerserve)), plus
+its own publication, and longer behind the work listed below as not bounded by
+a step. The server answers within 10 minutes: `503 busy` with nothing written,
+or `503 outcome_unknown` once the publication had begun
+([errors](http-api.md#errors)). Set a client's write timeout above 10 minutes,
+or treat its own timeout as an unknown outcome; the
 [Python](https://github.com/fyrr-ai/fyrr/blob/main/clients/python/README.md#connections-and-timeouts)
 and [TypeScript](https://github.com/fyrr-ai/fyrr/blob/main/clients/typescript/README.md#connections-and-timeouts)
-clients is 30 seconds. An operator shortens the wait by lowering
-`writer.maintenance.step_max_duration`, for example to `1m`. Each step then does
-less: its work is sized to half of it, so the same maintenance takes more
-steps, each a publication of its own; a vector model grows to fewer
-partitions, an encode or compaction step takes fewer rows, and a full-text
-index keeps more, smaller segments. A fragment that does not fit a step is
-still rewritten or encoded whole (below).
+clients default to 30 seconds. A lower `step_max_duration`, such as `1m`,
+shortens the wait: the same maintenance then takes more steps, each a
+publication of its own, a vector model grows to fewer partitions, and a
+full-text index keeps smaller segments.
 
 Steps of the vector and full-text indexes and of compaction are sized to
 `step_max_duration`, but a fragment is rewritten or encoded whole. The size of a
