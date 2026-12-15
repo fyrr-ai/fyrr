@@ -337,10 +337,14 @@ async fn deliver<T>(
             } else {
                 reader.check_answer_grant()?;
             }
+            // The caller can cancel while the answer is sized and encoded.
+            if timing.cancelled.is_cancelled() {
+                return Err(Cancelled);
+            }
             Ok(answer)
         })
     };
-    let successful = result.is_ok() && !timing.cancelled.is_cancelled();
+    let successful = result.is_ok();
     #[cfg(test)]
     reader.test_hooks.observe_admission(reader, false);
     reply.send(result).is_ok() && successful
