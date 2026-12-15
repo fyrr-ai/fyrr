@@ -34,10 +34,11 @@ pub struct SearchInput {
     pub queries: Option<Vec<String>>,
     /// Query vector of the namespace's dimensions, instead of an embedding of query. Without query the search is dense only and makes no embedding call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = DIMENSIONS_MAX))]
     pub vector: Option<Vec<f32>>,
     /// Query vectors of a multi-vector `vector_attribute`, 1-32 of its dimensions, searched as one query. Not with vector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = MAX_QUERY_VECTORS))]
+    #[schemars(length(min = 1, max = MAX_QUERY_VECTORS), inner(length(min = 1, max = DIMENSIONS_MAX)))]
     pub vectors: Option<Vec<Vec<f32>>>,
     /// Exact search: score every row that passes the filter and the caller's permissions instead of probing the index. Refused as invalid_argument when more rows pass than the bound of an exact search.
     #[serde(default, skip_serializing_if = "Option::is_none")]

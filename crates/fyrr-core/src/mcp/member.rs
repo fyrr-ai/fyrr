@@ -121,8 +121,8 @@ impl std::fmt::Display for Member {
     }
 }
 
-/// Whether `value` holds an array or an object only where the schema `root`
-/// lets one be. serde reads a JSON array as the positional form of a struct,
+/// Check container shapes and reject numeric indices for string tags.
+/// serde reads a JSON array as the positional form of a struct,
 /// which no schema of a request allows; the arguments of every tool and the
 /// body of every JSON route are checked here before they are decoded. `Err`
 /// of the member that holds one, `None` at the top of the request or under a
@@ -191,6 +191,11 @@ pub(crate) fn misfit(value: &Value, root: &'static Value) -> Result<(), Option<M
                     match properties.and_then(|properties| properties.get_key_value(name)) {
                         // The name the schema declares.
                         Some((name, s)) => {
+                            // serde accepts a variant index for an internally
+                            // tagged enum, e.g. 0 for a boost's "attribute".
+                            if member.is_u64() && s.get("const").is_some_and(Value::is_string) {
+                                return Err(here());
+                            }
                             walk(member, s, root, &|| Some(Member::below(here(), name)))?;
                         }
                         None => {

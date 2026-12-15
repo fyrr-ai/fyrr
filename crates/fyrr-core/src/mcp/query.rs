@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Filter, McpTime, Member, bounded_text, check_dense_key, dense_key, valid_query_text};
+use crate::config::DIMENSIONS_MAX;
 use crate::limits::mcp::*;
 use crate::units::ConfigDuration;
 
@@ -192,6 +193,7 @@ pub enum Boost {
         #[schemars(range(min = 0, max = MAX_BOOST_WEIGHT))]
         weight: f64,
         /// Greater than 0, the value of `x` that earns half the weight.
+        #[schemars(extend("exclusiveMinimum" = 0))]
         midpoint: f64,
     },
     /// `weight * midpoint / (midpoint + d)`, where `d` is the distance of a
@@ -263,10 +265,11 @@ pub struct SubQuery {
     #[schemars(length(min = 1, max = MAX_QUERY_BYTES), extend("x-maxUtf8Bytes" = MAX_QUERY_BYTES))]
     pub query: Option<String>,
     /// Query vector of the namespace's dimensions, instead of an embedding of query.
+    #[schemars(length(min = 1, max = DIMENSIONS_MAX))]
     pub vector: Option<Vec<f32>>,
     /// Query vectors of a multi-vector `vector_attribute`, searched as one query. Not with vector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = MAX_QUERY_VECTORS))]
+    #[schemars(length(min = 1, max = MAX_QUERY_VECTORS), inner(length(min = 1, max = DIMENSIONS_MAX)))]
     pub vectors: Option<Vec<Vec<f32>>>,
     /// Named vector attribute this sub-query searches; default the built-in `vector`. Text needs an attribute with `from`, else send `vector`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,6 +371,7 @@ impl RerankChoice {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReturnFields {
+    #[schemars(length(min = 1))]
     pub include: Option<Vec<String>>,
     pub exclude: Option<Vec<String>>,
     /// Report the lexical score and the vector distance of each hit.

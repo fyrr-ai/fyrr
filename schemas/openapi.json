@@ -516,7 +516,9 @@
               "type": "number",
               "format": "float"
             },
-            "description": "Query vector of the namespace's dimensions, instead of an embedding of query. Without query the search is dense only and makes no embedding call."
+            "description": "Query vector of the namespace's dimensions, instead of an embedding of query. Without query the search is dense only and makes no embedding call.",
+            "minItems": 1,
+            "maxItems": 8192
           },
           "vectors": {
             "type": [
@@ -528,7 +530,9 @@
               "items": {
                 "type": "number",
                 "format": "float"
-              }
+              },
+              "minItems": 1,
+              "maxItems": 8192
             },
             "description": "Query vectors of a multi-vector `vector_attribute`, 1-32 of its dimensions, searched as one query. Not with vector.",
             "minItems": 1,
@@ -1149,7 +1153,8 @@
             ],
             "items": {
               "type": "string"
-            }
+            },
+            "minItems": 1
           },
           "exclude": {
             "type": [
@@ -1273,7 +1278,9 @@
               "type": "number",
               "format": "float"
             },
-            "description": "Query vector of the namespace's dimensions, instead of an embedding of query."
+            "description": "Query vector of the namespace's dimensions, instead of an embedding of query.",
+            "minItems": 1,
+            "maxItems": 8192
           },
           "vectors": {
             "type": [
@@ -1285,7 +1292,9 @@
               "items": {
                 "type": "number",
                 "format": "float"
-              }
+              },
+              "minItems": 1,
+              "maxItems": 8192
             },
             "description": "Query vectors of a multi-vector `vector_attribute`, searched as one query. Not with vector.",
             "minItems": 1,
@@ -1466,7 +1475,8 @@
               "midpoint": {
                 "type": "number",
                 "format": "double",
-                "description": "Greater than 0, the value of `x` that earns half the weight."
+                "description": "Greater than 0, the value of `x` that earns half the weight.",
+                "exclusiveMinimum": 0
               }
             },
             "required": [
