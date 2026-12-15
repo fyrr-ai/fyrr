@@ -45,14 +45,14 @@ fn setting(name: &str) -> Option<String> {
 /// Whether every authorization check reads the head
 /// (`# fyrr-test-head-check = every`). Suites that assert on the request
 /// right after a publication use it.
-pub(crate) fn head_check_every() -> bool {
+pub fn head_check_every() -> bool {
     static EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| setting("head-check").as_deref() == Some("every"))
 }
 
 /// Whether this process keeps no artifact in its process-wide cache
 /// (`# fyrr-test-artifact-cache = off`), as for one over its size bound.
-pub(crate) fn artifact_cache_off() -> bool {
+pub fn artifact_cache_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| setting("artifact-cache").as_deref() == Some("off"))
 }
@@ -88,7 +88,7 @@ pub(crate) fn lease_ttl() -> Option<std::time::Duration> {
 
 /// How long a prewarm may wait and keep a namespace awake
 /// (`# fyrr-test-preparation-limit = `), for suites that wait it out.
-pub(crate) fn preparation_limit() -> Option<std::time::Duration> {
+pub fn preparation_limit() -> Option<std::time::Duration> {
     static LIMIT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         setting("preparation-limit").map(|limit| {
@@ -101,7 +101,7 @@ pub(crate) fn preparation_limit() -> Option<std::time::Duration> {
 /// When the reader checks for a new version, for suites that need the switch
 /// at a known point (`# fyrr-test-version-check = `).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VersionCheck {
+pub enum VersionCheck {
     /// `every`: each request starts a check and waits for it.
     Every,
     /// `held`: a check switches only when the old version may no longer be
@@ -109,7 +109,7 @@ pub(crate) enum VersionCheck {
     Held,
 }
 
-pub(crate) fn version_check() -> Option<VersionCheck> {
+pub fn version_check() -> Option<VersionCheck> {
     static CHECK: std::sync::OnceLock<Option<VersionCheck>> = std::sync::OnceLock::new();
     *CHECK.get_or_init(|| match setting("version-check").as_deref() {
         Some("every") => Some(VersionCheck::Every),

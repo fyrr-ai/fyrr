@@ -697,22 +697,8 @@ fn an_api_key_is_hashed_in_the_namespace_it_acts_in() {
     let mut other = config.clone();
     other.namespace.name = "second".into();
     let elsewhere = api_key_subject_in(&config, "second", &secret).unwrap();
-    #[cfg(feature = "writer-support")]
-    {
-        assert_eq!(elsewhere, api_key_subject(&other, &secret).unwrap());
-        assert_ne!(elsewhere, api_key_subject(&config, &secret).unwrap());
-    }
-    #[cfg(not(feature = "writer-support"))]
-    {
-        assert_eq!(
-            elsewhere,
-            api_key_subject_in(&other, &other.namespace.name, &secret).unwrap()
-        );
-        assert_ne!(
-            elsewhere,
-            api_key_subject_in(&config, &config.namespace.name, &secret).unwrap()
-        );
-    }
+    assert_eq!(elsewhere, api_key_subject(&other, &secret).unwrap());
+    assert_ne!(elsewhere, api_key_subject(&config, &secret).unwrap());
     assert_eq!(
         crate::auth::api_key(&config, "second", &secret)
             .unwrap()

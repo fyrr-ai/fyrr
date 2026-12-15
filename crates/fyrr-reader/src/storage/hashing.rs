@@ -132,7 +132,7 @@ pub fn api_key_subject(config: &Config, secret: &str) -> Result<String, StorageE
 
 /// `api_key_subject` in the namespace `namespace`, which need not be the
 /// one `config` names.
-pub(crate) fn api_key_subject_in(
+pub fn api_key_subject_in(
     config: &Config,
     namespace: &str,
     secret: &str,
@@ -155,7 +155,7 @@ pub fn api_key_principal(config: &Config, name: &str) -> Result<String, StorageE
     hash_in_domain(config, &config.namespace.name, "key", "api-key-name", name)
 }
 
-pub(crate) fn verify_hash(
+pub fn verify_hash(
     config: &Config,
     kind: &str,
     value: &str,
