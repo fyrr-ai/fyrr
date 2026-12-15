@@ -62,6 +62,7 @@ pub(super) async fn count_principal(
     groups: Vec<String>,
 ) -> Result<(), Response> {
     let h = state.http();
+    // Admission bounds the keys of a subject by `identity.max_tokens_per_user`.
     let mut keys = vec![(format!("user:{principal}"), h.user_requests_per_minute)];
     keys.extend(api_key.map(|id| subject_limit(state, id)));
     keys.extend(
@@ -70,7 +71,9 @@ pub(super) async fn count_principal(
             .map(|g| (format!("group:{g}"), h.group_requests_per_minute)),
     );
     let mut limits = timeout_at(deadline, state.limits.lock()).await?;
-    charge(&mut limits, keys).map_err(|code| refusal(state, api_key.is_some(), code))
+    // `charge` refuses only with `RateLimited` or `AuthorizationUnavailable`,
+    // which `refusal` answers alike for every caller.
+    charge(&mut limits, keys).map_err(|code| refusal(state, false, code))
 }
 
 fn subject_limit(state: &HttpState, id: &str) -> (String, u32) {
