@@ -100,6 +100,23 @@ impl Admission {
         (identity.namespace == config.namespace.name && identity.generation == pointer.generation)
             .then_some(identity)
     }
+    /// The successful head reads so far, for [`Self::adopt`].
+    pub(super) fn head_reads(&self) -> u64 {
+        self.heads.reads()
+    }
+    /// Hands the head read that `heads` holds to the cache the checks use, which
+    /// holds or refuses it by the rules of its own reads. `revision` is
+    /// [`Self::head_reads`] from before that read, `None` when unknown.
+    pub(super) async fn adopt(
+        &self,
+        heads: &crate::head_cache::HeadCache,
+        revision: Option<u64>,
+    ) -> Result<(), ReaderError> {
+        self.heads
+            .adopt(self.store.as_ref(), &self.root, revision, heads)
+            .await?;
+        Ok(())
+    }
     /// Whether it holds a head that a check may use, with no read of storage.
     pub(super) async fn holds_head(&self) -> bool {
         self.heads

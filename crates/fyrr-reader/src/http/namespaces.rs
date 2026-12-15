@@ -475,8 +475,8 @@ impl Namespaces {
 
     /// The namespace `name` for a request to prewarm it, which does not wait for
     /// its open: the open one, or what admits callers to one that is not, read
-    /// anew when a prewarm that waits for it holds none young enough; `None` as
-    /// for [`Self::get`].
+    /// anew when a prewarm that waits for it holds none young enough and handed
+    /// to the head cache that prewarm admits by; `None` as for [`Self::get`].
     pub(super) async fn named(&self, name: &str) -> Result<Option<Named>> {
         let known = crate::sync::lock(&self.opening).get(name).cloned();
         if let Some(opening) = &known
@@ -487,10 +487,22 @@ impl Namespaces {
         if let Some(served) = self.opened(name)? {
             return Ok(Some(Named::Served(served)));
         }
+        let revision = known.as_ref().map(|known| known.admission.head_reads());
         let config = self.process.named(name);
         let Some(heads) = crate::head_cache::HeadCache::first(&config).await? else {
             return Ok(None);
         };
+        // A pending open admits by one head cache, which orders every read of
+        // it: this read is handed to it, not put in its place.
+        let pending = crate::sync::lock(&self.opening).get(name).cloned();
+        if let Some(pending) = pending {
+            let same = known
+                .as_ref()
+                .is_some_and(|known| Arc::ptr_eq(known, &pending));
+            let revision = revision.filter(|_| same);
+            pending.admission.adopt(&heads, revision).await?;
+            return Ok(Some(Named::Opening(pending)));
+        }
         let identities = known.map_or_else(Default::default, |known| known.identities.clone());
         let (store, root) = fyrr_storage::unopened_store(&config)?;
         let found = Arc::new(Opening {
@@ -504,9 +516,6 @@ impl Namespaces {
             config,
             identities,
         });
-        if let Some(known) = crate::sync::lock(&self.opening).get_mut(name) {
-            known.clone_from(&found);
-        }
         Ok(Some(Named::Opening(found)))
     }
     /// Opens a namespace in the background, as a query does, and asks it to

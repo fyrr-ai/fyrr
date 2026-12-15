@@ -134,8 +134,13 @@ read nothing from object storage.
   holds, which makes no object-store request until the head is two
   [`version_check_interval`](reader-writer.md#reader)s old (one minute by default), and
   from a read of the head after that. An identity published meanwhile is read once. A
-  published revocation so binds these requests as it binds a query. While the
-  namespace is open its version checks keep the head young. One for a namespace
+  published revocation so binds these requests as it binds a query. A head read
+  that ends after a newer one never takes its place: the prewarm keeps admitting by
+  the newer head. Two head reads that overlap and saw different incarnations of the
+  namespace are followed by one more read, which settles it. A request whose head
+  read started after the one held but saw an older head, or whose reads cannot be
+  ordered even then, answers `503 storage_unavailable`; asking again is safe.
+  While the namespace is open its version checks keep the head young. One for a namespace
   that is warm does nothing, or reads the head if the namespace was idle.
 - **Room.** It opens the namespace as a first query does, with a read of the head and the
   identity before that: one of the 8 places, the memory budget
@@ -826,7 +831,7 @@ wrong number of terms names `boosts`. A body that is not JSON names nothing.
 | --- | --- | --- |
 | `invalid_argument` | `400` | The body or its arguments are invalid. `404` when `{namespace}` is not a namespace name. |
 | `authorization_unavailable` | `503` | The caller's identity or policy cannot be decided. |
-| `storage_unavailable` | `503` | Storage could not be read, the head check of a [`strong`](#consistency) request failed, or another internal failure that no code here names, such as an embedding provider or a publication fault. The reader's log names that failure ([Monitoring](operations.md#monitoring)). |
+| `storage_unavailable` | `503` | Storage could not be read, the head check of a [`strong`](#consistency) request failed, the head it read was older than one the reader already held or could not be ordered against a concurrent read, or another internal failure that no code here names, such as an embedding provider or a publication fault. The reader's log names that failure ([Monitoring](operations.md#monitoring)). |
 | `incompatible_index` | `503` | The published index does not match this reader. |
 | `deadline_exceeded` | `408` | The deadline passed, in the queue or while executing. |
 | `cancelled` | `499` | The request was cancelled; the caller has normally gone. |

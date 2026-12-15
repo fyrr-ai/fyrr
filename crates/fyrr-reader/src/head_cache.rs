@@ -562,7 +562,8 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                         let started = tokio::time::Instant::now();
                         let (cache, store, root) = (self.clone(), store.clone(), root.clone());
                         let task = tokio::spawn(async move {
-                            let outcome = cache.fresh_inner(store.as_ref(), &root, false).await;
+                            let outcome =
+                                cache.fresh_inner(store.as_ref(), &root, false, None).await;
                             let mut state = crate::sync::lock(&cache.state);
                             if state
                                 .strong_reading
@@ -622,21 +623,53 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     }
     /// `read_fresh` with the instant its read started.
     async fn fresh(&self, store: &dyn ObjectStore, root: &Path) -> HeadRead<T> {
-        self.fresh_inner(store, root, true).await
+        self.fresh_inner(store, root, true, None).await
+    }
+    /// The number of successful reads so far, for [`Self::adopt`].
+    pub(crate) fn reads(&self) -> u64 {
+        crate::sync::lock(&self.state).reads
+    }
+    /// Hands the head that `read` holds, which another cache read from the
+    /// same object, to this one, which holds, returns or refuses it as it does
+    /// a read of its own. `revision` is [`Self::reads`] from before that read
+    /// started, `None` when this cache did not exist yet: every read of it
+    /// may then have ended during the other read.
+    pub(crate) async fn adopt(
+        &self,
+        store: &dyn ObjectStore,
+        root: &Path,
+        revision: Option<u64>,
+        read: &Self,
+    ) -> Result<Arc<T>, StorageError> {
+        let read = crate::sync::lock(&read.state)
+            .held
+            .clone()
+            .ok_or(StorageError::StorageUnavailable)?;
+        self.fresh_inner(store, root, true, Some((revision, read)))
+            .await
+            .1
     }
     async fn fresh_inner(
         &self,
         store: &dyn ObjectStore,
         root: &Path,
         clear_on_err: bool,
+        mut adopted: Option<(Option<u64>, HeldHead<T>)>,
     ) -> HeadRead<T> {
         let mut retry = true;
         loop {
-            let revision = crate::sync::lock(&self.state).reads;
-            let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
-            let outcome = read_contract::<T>(store, &root.clone().join(self.file))
-                .await
-                .map(Arc::new);
+            let (revision, started, started_at, outcome) = match adopted.take() {
+                Some((revision, read)) => (revision, read.started, read.started_at, Ok(read.head)),
+                None => {
+                    let revision = Some(crate::sync::lock(&self.state).reads);
+                    let (started, started_at) =
+                        (tokio::time::Instant::now(), fyrr_core::clock::now());
+                    let outcome = read_contract::<T>(store, &root.clone().join(self.file))
+                        .await
+                        .map(Arc::new);
+                    (revision, started, started_at, outcome)
+                }
+            };
             let serving = outcome.as_deref().ok().and_then(as_serving_head);
             let mut state = crate::sync::lock(&self.state);
             // A later GET may have captured the older snapshot. When reads
@@ -644,7 +677,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             // disagreement on the key set or on the incarnation. Drop both
             // snapshots and read once after the conflict.
             if let Ok(snapshot) = &outcome {
-                let overlap = revision != state.reads;
+                let overlap = revision != Some(state.reads);
                 state.reads += 1;
                 let unordered = overlap
                     && match serving {
