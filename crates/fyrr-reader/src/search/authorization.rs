@@ -1784,6 +1784,7 @@ impl Resident {
 }
 
 pub(crate) struct AuthorizationCache {
+    pub(super) vectors: super::filtered_vectors::FilteredVectors,
     residents: Lru<Arc<AuthorizationCacheKey>, Resident>,
     /// Running sum of `entry_estimated_bytes` over all resident entries.
     total_estimated_bytes: usize,
@@ -1818,6 +1819,7 @@ impl Default for AuthorizationCache {
 impl AuthorizationCache {
     pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
+            vectors: Arc::default(),
             residents: Lru::default(),
             total_estimated_bytes: 0,
             admission_flights: FlightTable::default(),
@@ -1957,6 +1959,12 @@ impl AuthorizationCache {
     ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
         if incoming > self.max_bytes {
             return None;
+        }
+        // Admissions have priority over idle filtered vectors.
+        if self.budget.available_permits() < incoming
+            && let Ok(mut vectors) = self.vectors.try_write()
+        {
+            *vectors = None;
         }
         let incoming_u32 = u32::try_from(incoming).ok()?;
         let existing = self.residents.peek(key);

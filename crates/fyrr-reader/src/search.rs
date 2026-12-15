@@ -333,6 +333,7 @@ mod scope;
 
 mod authorization;
 mod dense;
+mod filtered_vectors;
 mod hydrate;
 pub(crate) use hydrate::ConnectorColumns;
 mod lexical;

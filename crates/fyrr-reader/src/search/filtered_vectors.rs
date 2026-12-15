@@ -1,0 +1,195 @@
+//! Keep the input to one filtered flat search. The native Lance operator still
+//! computes distances, breaks ties and loads the winning keys for each query.
+use super::*;
+use futures::stream;
+use lance::dataset::scanner::Scanner;
+use lance::deps::datafusion::{
+    arrow::compute::concat_batches,
+    common::tree_node::{Transformed, TreeNode},
+    physical_plan::{
+        ExecutionPlanProperties, SendableRecordBatchStream,
+        execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions},
+        stream::RecordBatchStreamAdapter,
+    },
+};
+use lance::io::exec::KNNVectorDistanceExec;
+use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use std::sync::Weak;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+pub(super) type FilteredVectors = Arc<RwLock<Option<Vectors>>>;
+
+pub(super) struct Vectors {
+    publication: Weak<ContentManifest>,
+    grant: Weak<RowAddrMask>,
+    rows: Arc<RowAddrMask>,
+    batches: Vec<RecordBatch>,
+    // The slot owns the claim until the last read guard releases it.
+    claim: tokio::sync::OwnedSemaphorePermit,
+}
+
+struct Capture {
+    vectors: Vectors,
+    remaining: usize,
+    seen: RowAddrTreeMap,
+    slot: OwnedRwLockWriteGuard<Option<Vectors>>,
+}
+
+impl Capture {
+    fn push(&mut self, batch: &RecordBatch) -> bool {
+        let bytes = batch.get_array_memory_size().saturating_add(256);
+        if bytes > self.remaining
+            || !ids(batch).is_ok_and(|ids| {
+                ids.null_count() == 0
+                    && ids
+                        .values()
+                        .iter()
+                        .all(|&id| self.vectors.rows.selected(id) && self.seen.insert(id))
+            })
+        {
+            return false;
+        }
+        self.remaining -= bytes;
+        self.vectors.batches.push(batch.clone());
+        true
+    }
+
+    fn record(self, input: SendableRecordBatchStream) -> SendableRecordBatchStream {
+        let schema = input.schema();
+        let batches =
+            stream::try_unfold((input, Some(self)), |(mut input, mut capture)| async move {
+                if let Some(batch) = input.try_next().await? {
+                    if let Some(current) = &mut capture
+                        && !current.push(&batch)
+                    {
+                        capture = None;
+                    }
+                    return Ok(Some((batch, (input, capture))));
+                }
+                // A failed or interrupted scan cannot publish a partial selection.
+                if let Some(mut complete) = capture
+                    && complete.vectors.rows.allow_list() == Some(&complete.seen)
+                {
+                    drop(complete.vectors.claim.split(complete.remaining));
+                    *complete.slot = Some(complete.vectors);
+                }
+                Ok(None)
+            });
+        Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+    }
+}
+
+enum Input {
+    Replay(OwnedRwLockReadGuard<Option<Vectors>, Vectors>),
+    Fill(Capture),
+}
+
+impl PreparedReader {
+    fn vector_input(&self, eligible: usize) -> Option<Input> {
+        if self.dataset.manifest().uses_stable_row_ids()
+            || self
+                .dataset
+                .iter_fragments()
+                .any(|f| f.deletion_file.is_some())
+        {
+            return None;
+        }
+        let rows = self.selected_rows();
+        let publication = Arc::downgrade(&self.manifest);
+        let grant = Arc::downgrade(self.rows.eligible());
+        let (slot, limit) = {
+            let cache = self.namespace.admission_cache.try_lock().ok()?;
+            (cache.vectors.clone(), cache.max_bytes / 2)
+        };
+        // Compare outside the admissions lock. The old selection may be
+        // expensive to compare or drop, and a busy slot never blocks a query.
+        if let Ok(saved) =
+            OwnedRwLockReadGuard::try_map(slot.clone().try_read_owned().ok()?, Option::as_ref)
+            && saved.publication.ptr_eq(&publication)
+            && saved.grant.ptr_eq(&grant)
+            && saved.rows == *rows
+        {
+            return Some(Input::Replay(saved));
+        }
+        let width = self.published().embedding().dimensions as usize
+            * usize::try_from(self.published().settings().dense_element.bytes()).ok()?;
+        let masks = row_masks::memory_bound(rows).saturating_mul(2);
+        let bytes = eligible.saturating_mul(width + 8).saturating_add(masks);
+        if bytes > limit {
+            return None;
+        }
+        let mut slot = slot.try_write_owned().ok()?;
+        *slot = None;
+        // Reserve only spare subject bytes, under the same lock as admission
+        // eviction so its check of reclaimable space remains valid.
+        let cache = self.namespace.admission_cache.try_lock().ok()?;
+        let claim = cache
+            .budget
+            .clone()
+            .try_acquire_many_owned(u32::try_from(limit).ok()?)
+            .ok()?;
+        Some(Input::Fill(Capture {
+            vectors: Vectors {
+                publication,
+                grant,
+                rows: rows.clone(),
+                batches: Vec::new(),
+                claim,
+            },
+            slot,
+            remaining: limit - masks,
+            seen: RowAddrTreeMap::new(),
+        }))
+    }
+
+    pub(super) async fn filtered_vectors(
+        &self,
+        scan: &Scanner,
+        batch_rows: usize,
+        eligible: usize,
+    ) -> lance_core::Result<RecordBatch> {
+        let options = || LanceExecutionOptions {
+            batch_size: Some(batch_rows),
+            ..Default::default()
+        };
+        let plan = scan.create_plan().await?;
+        let plan = plan
+            .transform_up(|node| {
+                let Some(knn) = node.downcast_ref::<KNNVectorDistanceExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let schema = knn.input.schema();
+                if knn.is_batch
+                    || knn.column != "vector"
+                    || knn.input.output_partitioning().partition_count() != 1
+                    || schema.fields().len() != 2
+                    || schema.index_of("_rowid").is_err()
+                    || schema.index_of("vector").is_err()
+                {
+                    return Ok(Transformed::no(node));
+                }
+                // Single-vector, unindexed KNN has one distance operator.
+                // Keep its exact input, never a partial or approximate branch.
+                let batches: SendableRecordBatchStream = match self.vector_input(eligible) {
+                    Some(Input::Replay(read)) => {
+                        let n = read.batches.len();
+                        let stream = stream::iter((0..n).map(move |i| Ok(read.batches[i].clone())));
+                        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+                    }
+                    Some(Input::Fill(capture)) => {
+                        capture.record(execute_plan(knn.input.clone(), options())?)
+                    }
+                    None => return Ok(Transformed::no(node)),
+                };
+                Ok(Transformed::yes(node.replace_children(
+                    vec![Arc::new(OneShotExec::new(batches))],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )?))
+            })?
+            .data;
+        let stream = execute_plan(plan, options())?;
+        let schema = stream.schema();
+        let batches = stream.try_collect::<Vec<_>>().await?;
+        Ok(concat_batches(&schema, &batches)?)
+    }
+}

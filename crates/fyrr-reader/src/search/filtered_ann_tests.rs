@@ -105,6 +105,39 @@ async fn filtered_ann_on_storage() {
                 assert!(searched_index(&t), "{t:?}");
                 assert_eq!(rows.len(), 10);
             }
+            // With the same grant, two equally large selections must never
+            // share vectors. Reuse a selection across different query vectors.
+            reader.prewarm_files().await.unwrap();
+            for source in ["allowed", "denied", "allowed"] {
+                filtered_dense(&mut reader, &[source], 10, 1).await;
+                let mut first = None;
+                for seed in [1, 2, 1] {
+                    let vector: Vec<_> =
+                        (0..1024).map(|d| ((seed * (d + 7)) as f32).sin()).collect();
+                    let before = reader.mirror.counters();
+                    let (rows, index) = reader
+                        .dense_traced(&vector, 10, true, None, &mut Telemetry::default())
+                        .await
+                        .unwrap();
+                    assert!(!index);
+                    assert_eq!(rows.len(), 10);
+                    assert!(rows.iter().all(|row| row.source == source));
+                    let reads = reader.mirror.counters().saturating_sub(before);
+                    assert_eq!(reads.requests, 0);
+                    let ranked: Vec<_> =
+                        rows.iter().map(|r| (r.row_id, r.score.to_bits())).collect();
+                    if let Some((expected, hits)) = &first {
+                        if seed == 1 {
+                            assert_eq!(&ranked, expected);
+                            assert!(reads.hits < *hits, "{} vs {hits}", reads.hits);
+                        } else {
+                            assert_ne!(&ranked, expected);
+                        }
+                    } else {
+                        first = Some((ranked, reads.hits));
+                    }
+                }
+            }
             // The rescore pool grows with the square root of the rows the
             // probes inspect, from 4 to 16 rows per candidate: 8 to 32 at two.
             // The root of 4401 rows is 66, that of one probe's rows below 32.
