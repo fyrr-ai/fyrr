@@ -174,7 +174,7 @@ names the full-tier rows the `rows` job runs beside the quick job, each row on
 its own runner. `scripts/ci-rows-for-paths` maps reader and `fyrr-storage`
 sources to `local: retrieval-publication` and `local: tools`, the reader's
 authentication, HTTP and serving code also to `local: identity`, its mirror,
-scheduler and preparation also to the reader's `local storage` rows
+scheduler, preparation and serving-head cache also to the reader's `local storage` rows
 (`reader requests`, `reader version checks`, `reader prewarm and API keys`),
 `fyrr-storage`'s `lib.rs` and `local.rs` to these and the writer's `local storage`
 rows (`idle writer`, `writer service`, `writer`), writer

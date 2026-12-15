@@ -84,6 +84,12 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/serve/scheduler.rs", STORAGE_READER),
     ("crates/fyrr-reader/src/serve/preparation.rs", STORAGE_READER),
     ("crates/fyrr-reader/src/search/open.rs", STORAGE_READER),
+    # The serving head's cache: the head reads of requests and version checks
+    # in the request budgets (`storage_budget`), a namespace deleted and
+    # created again under a running reader (`mirror_identity`), and the head
+    # reads of the prewarm and API-key cases (`api_keys`).
+    ("crates/fyrr-reader/src/head_cache.rs", STORAGE_READER),
+    ("crates/fyrr-reader/src/head_cache/*", STORAGE_READER),
     ("crates/fyrr-storage/src/dataset.rs", STORAGE_READER),
     # How every request's arguments are decoded (`decode`): the code each
     # refusal answers (`error_codes`).
