@@ -707,7 +707,7 @@ mod providers {
         let mut sentinels = Sentinels::new();
         let sandbox = Sandbox::new("cli-isolation");
         let fixture = sandbox.input("docs.json", &provider_fixture(&mut sentinels));
-        let pids = sandbox.output().join("pids");
+        let pids = fixture.with_file_name("pids");
         std::fs::create_dir_all(&pids).unwrap();
         let modes = [
             (
@@ -732,7 +732,6 @@ mod providers {
         let path = sandbox.input("fyrr.toml", &config_with(&config));
         let started = std::time::Instant::now();
         let output = common::fyrr()
-            .env("FYRR_TEST_PID_DIR", &pids)
             .args(["--config", &config_arg(&path)])
             .args([
                 "writer",
@@ -971,6 +970,64 @@ mod providers {
                 );
                 assert!(!stderr.contains("pip install fyrr-connectors"), "{stderr}");
                 assert!(!stderr.contains("the worker failed"), "{stderr}");
+            }
+        }
+    }
+
+    /// A provider's environment holds the allow-listed variables and those its
+    /// own source references, never the deployment's keys, the storage
+    /// credentials, another source's references or anything else.
+    #[test]
+    fn a_provider_sees_only_the_allow_list_and_its_sources_references() {
+        let sandbox = Sandbox::new("cli-provider-environment");
+        let (a, b) = (sandbox.input("a.json", "{}"), sandbox.input("b.json", "{}"));
+        let config = sandbox.input(
+            "fyrr.toml",
+            &config_with(&format!(
+                "{}{}",
+                source(
+                    "a",
+                    "sentinel-secret",
+                    &a,
+                    "access = { env = \"SOURCE_A_TOKEN\" }"
+                ),
+                source(
+                    "b",
+                    "sentinel-secret",
+                    &b,
+                    "access = { env = \"SOURCE_B_TOKEN\" }"
+                ),
+            )),
+        );
+        let output = common::fyrr()
+            .env("FYRR_ENCRYPTION_KEY", common::SANDBOX_ENCRYPTION_KEY)
+            .env("AWS_SECRET_ACCESS_KEY", "storage")
+            .env("UNRELATED_VARIABLE", "unrelated")
+            .env("TZ", "UTC")
+            .env("SOURCE_A_TOKEN", "a")
+            .env("SOURCE_B_TOKEN", "b")
+            .args(["--config", &config_arg(&config)])
+            .args(["writer", "sync", "--dry-run"])
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&output);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        for (fixture, own, other) in [
+            (&a, "SOURCE_A_TOKEN", "SOURCE_B_TOKEN"),
+            (&b, "SOURCE_B_TOKEN", "SOURCE_A_TOKEN"),
+        ] {
+            let seen = std::fs::read_to_string(fixture.with_extension("environ")).unwrap();
+            let seen: Vec<&str> = seen.lines().collect();
+            for present in ["TZ", "PATH", "VIRTUAL_ENV", "PYTHONPATH", own] {
+                assert!(seen.contains(&present), "{present} missing: {seen:?}");
+            }
+            for absent in [
+                "FYRR_ENCRYPTION_KEY",
+                "AWS_SECRET_ACCESS_KEY",
+                "UNRELATED_VARIABLE",
+                other,
+            ] {
+                assert!(!seen.contains(&absent), "{absent} present: {seen:?}");
             }
         }
     }

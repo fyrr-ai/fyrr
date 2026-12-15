@@ -428,6 +428,15 @@ what a provider author can observe:
   `RuntimeError("host_callback_failed")`. When the worker refuses a request
   (a storage failure), catching the error and carrying
   on never lets the run count as a complete read.
+- **The environment holds the source's references and an allow-list.**
+  `os.environ` has the variables the source's `settings` and `scope`
+  reference (`{ env = "NAME" }`) and those that running Python and reaching
+  the network need: `PATH`, `HOME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`,
+  `VIRTUAL_ENV`, `PYTHON*`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and
+  `ALL_PROXY` in both cases, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`. Nothing else of the writer's
+  environment reaches a provider: read every setting through a field of your
+  `Settings` or `Scope`, not from a variable the source does not name.
 - **Credentials are in `os.environ` before the SDK imports your provider**,
   set by the host from the stored credentials the source references, and
   never in its initial environment (`/proc/<pid>/environ`). Start-up code

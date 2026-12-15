@@ -616,7 +616,7 @@ mod tests {
         let lease = crate::sync_lease::CursorLease::acquire(&config, "own", SyncKind::Content)
             .await
             .unwrap();
-        let credentials = Vec::new();
+        let credentials = crate::secrets::Credentials::default();
         let preparation = Preparation {
             config: &config,
             source: &config.sources[0],

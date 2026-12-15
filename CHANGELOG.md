@@ -9,6 +9,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- **Breaking:** a provider host no longer inherits the writer's whole
+  environment. It gets the variables its source's `settings` and `scope`
+  reference and an allow-list for Python and the network (`PATH`, `HOME`,
+  locale, `TZ`, `TMPDIR`, `VIRTUAL_ENV`, `PYTHON*`, proxy and CA-bundle
+  variables); see [how a provider runs](docs/connectors/authoring.md#how-a-provider-runs).
+  Compatibility: a provider that reads a variable its source does not
+  reference, such as `AWS_*` or a deployment key, no longer sees it; reference
+  it from the source's configuration instead (#1113).
 - `writer serve` logs a failed maintenance turn with its namespace and the
   closed code of the error: `writer_service event=maintenance_failed
   namespace=NAME code=CODE`, with `cause=CATEGORY` for storage errors as other

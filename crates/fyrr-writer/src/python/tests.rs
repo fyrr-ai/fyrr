@@ -107,7 +107,7 @@ impl Scripted {
             ("FAKE_MODE".to_owned(), mode.to_owned()),
             ("FAKE_LOG".to_owned(), log.display().to_string()),
         ];
-        let host = Host::launch(python(), &["-P", "-c", PEER], &environment, &[]).await?;
+        let host = Host::launch(python(), &["-P", "-c", PEER], &environment).await?;
         Ok(Self { host, log })
     }
 }
@@ -175,8 +175,12 @@ async fn credentials_reach_the_provider_only_through_the_socket_and_bad_ones_sta
     // would the old value of a credential whose name is also exported here.
     assert!(std::env::var_os("HOME").is_some());
     // Names of the configured lengths are taken by the real host.
-    let credentials = ["HOME".to_owned(), "N".repeat(129), "N".repeat(256)]
-        .map(|name| (name, "SECRET-VALUE".to_owned()));
+    let credentials = Credentials {
+        stored: ["HOME".to_owned(), "N".repeat(129), "N".repeat(256)]
+            .map(|name| (name, "SECRET-VALUE".to_owned()))
+            .into(),
+        inherited: Vec::new(),
+    };
     let mut host = Host::start_with(python(), &credentials).await.unwrap();
     let environ = std::fs::read(format!("/proc/{}/environ", host.pid())).unwrap();
     assert!(!environ.windows(12).any(|window| window == b"SECRET-VALUE"));
@@ -206,7 +210,11 @@ async fn credentials_reach_the_provider_only_through_the_socket_and_bad_ones_sta
         ("PYTHONPATH", "SECRET-VALUE"),
         ("LD_PRELOAD", "SECRET-VALUE"),
     ] {
-        let error = Host::start_with(python(), &[(name.to_owned(), value.to_owned())])
+        let credentials = Credentials {
+            stored: vec![(name.to_owned(), value.to_owned())],
+            inherited: Vec::new(),
+        };
+        let error = Host::start_with(python(), &credentials)
             .await
             .err()
             .unwrap();
@@ -232,7 +240,7 @@ async fn an_interpreter_without_pyarrow_ends_at_start_as_one_without_the_sdk() {
         "PYTHONPATH".to_owned(),
         shadow.to_string_lossy().into_owned(),
     )];
-    let error = Host::launch(python(), &entry(MIN_PYTHON), &environment, &[])
+    let error = Host::launch(python(), &entry(MIN_PYTHON), &environment)
         .await
         .err()
         .unwrap();
@@ -242,7 +250,7 @@ async fn an_interpreter_without_pyarrow_ends_at_start_as_one_without_the_sdk() {
 
 #[tokio::test]
 async fn an_interpreter_older_than_the_minimum_ends_at_the_version_check_and_says_so() {
-    let error = Host::launch(python(), &entry((99, 0)), &[], &[])
+    let error = Host::launch(python(), &entry((99, 0)), &[])
         .await
         .err()
         .unwrap();
