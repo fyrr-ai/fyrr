@@ -940,9 +940,10 @@ export interface Telemetry {
   /** Dense candidates read, including repeated fetches for cutoff ties. */
   dense_candidates_fetched?: number | bigint;
   /**
-   * Unresolved dense cutoff ties (zero or one): at the fixed fetch bound,
-   * or in the single pass of a search whose partition walk
-   * `reader.probe_widening` cut short.
+   * Unresolved dense cutoff ties, at most one per dense search: at the
+   * fixed fetch bound, or in the last pass of a search whose partition
+   * walk `reader.probe_widening` cut short. A request that runs several
+   * dense searches, such as one with sub-queries, adds theirs.
    */
   dense_tie_bound_hits?: number | bigint;
   s3_requests: number | bigint;
