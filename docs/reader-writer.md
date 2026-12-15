@@ -57,7 +57,7 @@ Pin `concurrency = 2` to retain the previous request and queue limits.
 | `listen` | required | IP socket address (`IP:port`). The listener speaks plain HTTP; see [HTTP boundary](http-users.md#http-boundary). |
 | `public_url` | required | 1–2048 characters: the `https://…/mcp` URL clients use (the path must be `/mcp`; plain HTTP only on loopback); the `Host` header must match its authority on every route except `/readyz`. |
 | `operator_credential` | absent | `{ env = "VAR" }` for `POST /admin/refresh`; separate from OIDC access tokens and API keys. Absent, the route is not served (404); readers still pick up new versions with their version check. |
-| `user_requests_per_minute` | `120` | At least 1, per [canonical user](architecture.md#terms); linked subjects share it. Each API key is counted as one user. |
+| `user_requests_per_minute` | `120` | At least 1, per [canonical user](architecture.md#terms); linked subjects share it. Each API key is counted as one user, with one allowance for `/mcp` and the `/v1/` routes of every namespace; cancellations do not spend it. |
 | `group_requests_per_minute` | `120` | At least 1, per published group membership. |
 | `metrics_listen` | absent | IP socket address (`IP:port`) of an extra listener that serves `GET /metrics` in the Prometheus text format; absent, there is none. It has no authentication: bind it to a loopback or private address. See [Metrics](operations.md#metrics). |
 

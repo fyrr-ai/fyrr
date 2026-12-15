@@ -52,59 +52,64 @@ impl ControlLimits {
     }
 }
 
-/// Counts a request of `principal` and each of its `groups` against their
-/// per-minute limits.
+/// Namespace routes charge the key before opening a namespace. On MCP
+/// the key, principal and groups spend their allowances together.
 pub(super) async fn count_principal(
     state: &HttpState,
     deadline: tokio::time::Instant,
+    api_key: Option<&str>,
     principal: String,
     groups: Vec<String>,
 ) -> Result<(), Response> {
     let h = state.http();
-    let mut limits = timeout_at(deadline, state.limits.lock()).await?;
-    limits.expire(Instant::now());
     let mut keys = vec![(format!("user:{principal}"), h.user_requests_per_minute)];
+    keys.extend(api_key.map(|id| subject_limit(state, id)));
     keys.extend(
         groups
             .into_iter()
             .map(|g| (format!("group:{g}"), h.group_requests_per_minute)),
     );
-    // Admission bounds the keys of a subject by `identity.max_tokens_per_user`.
-    if limits.len() + keys.iter().filter(|(k, _)| !limits.contains_key(k)).count()
+    let mut limits = timeout_at(deadline, state.limits.lock()).await?;
+    charge(&mut limits, keys).map_err(|code| refusal(state, api_key.is_some(), code))
+}
+
+fn subject_limit(state: &HttpState, id: &str) -> (String, u32) {
+    (
+        format!("subject:{id}"),
+        state.http().user_requests_per_minute,
+    )
+}
+
+/// Count the deployment-wide API key hash or OIDC subject before opening.
+pub(super) async fn spend(state: &HttpState, id: &str) -> Result<(), ReaderError> {
+    let mut limits = state.limits.lock().await;
+    charge(&mut limits, [subject_limit(state, id)])
+}
+
+/// Check the entire set before incrementing any counter.
+fn charge(
+    limits: &mut Windows<String, u32>,
+    keys: impl AsRef<[(String, u32)]> + IntoIterator<Item = (String, u32)>,
+) -> Result<(), ReaderError> {
+    limits.expire(Instant::now());
+    let charges = keys.as_ref();
+    if limits.len()
+        + charges
+            .iter()
+            .filter(|(k, _)| !limits.contains_key(k))
+            .count()
         > MAX_TRACKED_RATE_KEYS
     {
-        return Err(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            AuthorizationUnavailable,
-        ));
+        return Err(AuthorizationUnavailable);
     }
-    if keys
+    if charges
         .iter()
         .any(|(k, cap)| limits.get(k).is_some_and(|(_, n)| n >= cap))
     {
-        return Err(error(StatusCode::TOO_MANY_REQUESTS, RateLimited));
-    }
-    for (key, _) in keys {
-        let count = limits.or_insert(key, Instant::now(), 0);
-        count.1 += 1;
-    }
-    drop(limits);
-    Ok(())
-}
-
-/// Counts a request of the caller `id`, a deployment-wide hash of an API key or
-/// an OIDC subject, against the per-user limit.
-pub(super) async fn spend(state: &HttpState, id: &str) -> Result<(), ReaderError> {
-    let mut limits = state.limits.lock().await;
-    limits.expire(Instant::now());
-    let key = format!("subject:{id}");
-    if !limits.contains_key(&key) && limits.len() >= MAX_TRACKED_RATE_KEYS {
-        return Err(AuthorizationUnavailable);
-    }
-    let count = limits.or_insert(key, Instant::now(), 0);
-    if count.1 >= state.http().user_requests_per_minute {
         return Err(RateLimited);
     }
-    count.1 += 1;
+    for (key, _) in keys {
+        limits.or_insert(key, Instant::now(), 0).1 += 1;
+    }
     Ok(())
 }
