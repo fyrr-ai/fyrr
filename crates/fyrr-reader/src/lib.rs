@@ -9,8 +9,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 mod auth;
-mod boost;
-mod cap;
 pub mod cli;
 pub mod embedding;
 mod error;

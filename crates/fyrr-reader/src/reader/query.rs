@@ -92,8 +92,7 @@ impl PreparedReader {
         // An unknown included attribute is refused even when nothing matches.
         self.returned_columns(args.members.fields.as_ref())?;
         crate::rerank::scored_column(self, args.members.rerank.as_ref())?;
-        crate::boost::check(self, args.members.boosts.as_deref())?;
-        crate::cap::check(self, args.members.caps.as_deref())?;
+        ranking::check(&self.manifest.settings.namespace.attributes, args)?;
         let deadline = deadline.unwrap_or_else(|| {
             total
                 + std::time::Duration::from_millis(u64::from(
@@ -848,7 +847,7 @@ impl PreparedReader {
                     predicate.to_owned(),
                 ));
             }
-            let inputs = crate::cap::ranking_inputs(self, args, [&dense, &lexical]).await?;
+            let inputs = ranking::inputs(self, args, [&dense, &lexical]).await?;
             let selected =
                 self.rank_candidates(args, k, dense, args.has_text().then_some(lexical), inputs)?;
             #[cfg(test)]

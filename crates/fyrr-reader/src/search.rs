@@ -346,6 +346,8 @@ use lexical::{FUZZY_CHECKS, FtsIndexCache, FuzzyRights, LexicalTarget, TextMatch
 mod open;
 #[path = "reader/query.rs"]
 mod query;
+#[path = "reader/ranking.rs"]
+mod ranking;
 #[path = "reader/recall.rs"]
 mod recall;
 #[path = "reader/report.rs"]
