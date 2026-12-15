@@ -164,11 +164,13 @@ kept publications from the manifests the run reads anyway (CI bound, with an
 old sidecar and an orphan in the namespace). A scan of a publication without a
 file above 1 MiB lists nothing.
 
-**Document writes of the HTTP API** read `api-keys.json` in the storage root,
-with a published key or without, and never without a request. A process has at
-most one such read in flight and one waiting (CI bound), however many requests
-it holds: those that arrive during a read share the next one. Requests sent one
-after the other cost one `GET` each.
+**Document writes of the HTTP API**, and `PATCH` and `DELETE` of a
+namespace, read `api-keys.json` in the storage root, with a published key or
+without, and never without a request; a bearer that is not shaped like an API
+key reads nothing ([API keys](security.md#api-keys)). A process has at most one
+such read in flight and one waiting (CI bound), however many requests it holds:
+those that arrive during a read share the next one. Requests sent one after the
+other cost one `GET` each, $0.0004 per 1,000 requests.
 
 ## New versions
 
