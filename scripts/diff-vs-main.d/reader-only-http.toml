@@ -3,6 +3,7 @@
 
 [fixture]
 documents = 4
+reader = "filter_count_max_rows = 1\n"
 # The first `head-check` line wins, so this overrides the runner's `every`.
 config = { worker = "# fyrr-test-head-check = held\n" }
 env = { FYRR_TEST_READER_OPERATOR = "diff-reader-operator-token-0002", FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
@@ -71,6 +72,12 @@ snapshot = false
 [[step]]
 name = "cached fetch in steady state"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { documents = [{ source_id = "incremental", root_id = "a" }], deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "refuse an aggregate over the scan limit"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 400, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { aggregations = [{ op = "count" }] } }
 requests = "local"
 snapshot = false
 
@@ -157,3 +164,7 @@ why = "The refresh reports the memory and cumulative bytes read by each reader p
 [[expect]]
 match = '^overlap a strong key read with a refresh \| (request GET ok|requests by kind GET) api-keys\.json: 2 -> 3$'
 why = "A fresh GET resolves disagreement between the two overlapping reads of the key set."
+
+[[expect]]
+match = '^start the reader > refresh the deployment keys \| answer\.mirror_hits: (111 -> 113|113 -> 111)$'
+why = "Two main-vs-main runs reported 111 and 113 local mirror hits at refresh with identical per-step storage requests."

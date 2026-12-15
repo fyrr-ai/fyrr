@@ -68,7 +68,7 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
                 .is_empty()
         );
     }
-    // Initial warming must finish before holding the sole old foreground pin.
+    // Initial warming must finish before holding the old foreground pins.
     while service.publication().await["warm_ready"] != true {
         tokio::task::yield_now().await;
     }
@@ -94,7 +94,9 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
         ),
         "old response is held on its generation pin"
     );
-    // Future requests pass the gate, while this request stays held.
+    let mut second = fetch(&service, "a").await;
+    hooks.completion.entered.notified().await;
+    // Future requests pass the gate while both old responses stay held.
     hooks.completion.enabled.store(false, Ordering::SeqCst);
     store
         .put(&head_path, fyrr_core::write_contract(&latest).into())
@@ -117,14 +119,35 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
         old_blobs.iter().all(|path| path.exists()),
         "held old pin protects every obsolete blob"
     );
+    // Serve well into the window. Leave room for real time spent publishing
+    // the fixture, since the test clock advances on top of wall time.
+    let window = config.writer.purge_window.as_duration();
+    let remaining_window = window / 16;
+    fyrr_core::clock::advance(window - remaining_window).unwrap();
+    service.refresh().await.unwrap();
     hooks.completion.release.add_permits(1);
-    let previous = held.await.unwrap();
+    let (previous, remaining) = tokio::select! {
+        first = &mut held => (first.unwrap(), second),
+        next = &mut second => (next.unwrap(), held),
+    };
     assert_ne!(previous.is_error, Some(true));
     let previous = previous.structured_content.unwrap();
     assert!(!previous["documents"].as_array().unwrap().is_empty());
     assert_eq!(
         previous["metadata"]["publication_id"],
         old.content.as_ref().unwrap().publication_id
+    );
+    // A pin protects the files but cannot extend permission to serve the old
+    // version. Keep the latest head fresh across the wall clock advance.
+    fyrr_core::clock::advance(remaining_window).unwrap();
+    service.refresh().await.unwrap();
+    assert!(old_blobs.iter().all(|path| path.exists()));
+    hooks.completion.release.add_permits(1);
+    let expired = remaining.await.unwrap();
+    assert_eq!(expired.is_error, Some(true));
+    assert_eq!(
+        expired.structured_content.unwrap()["code"],
+        "storage_unavailable"
     );
     // Observe automatic deletion itself; no elapsed-time bound or manual eviction.
     while old_blobs.iter().any(|path| path.exists()) {

@@ -890,8 +890,13 @@ async fn maintenance_reader_switch_keeps_inflight_pin_and_evicts_old_mirror(back
         }
     }
     let publications = root.join("mirror-publications.json");
-    // The child uses the dispatcher completion hook to hold exactly the old
-    // foreground pin; background S3 checks cannot steal that boundary.
+    // Hold two old responses across the switch using the shipped head cache.
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace_exactly("# fyrr-test-head-check = every", "", 1),
+    )
+    .unwrap();
     std::fs::write(
         &publications,
         serde_json::to_vec(&json!({

@@ -1070,36 +1070,46 @@ async fn embedding_wait_revocation_refuses_old_authorization_on_storage() {
 async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() {
     let mut fixture = ParkedEmbedding::open("10s").await;
     let config = fixture.config.clone();
-    for (id, changed, code) in [
-        (3, false, "cancelled"),
-        (4, true, "authorization_unavailable"),
+    // Hold both an encoded success and a scan error. The latter reveals
+    // that the caller could read more documents than the configured limit.
+    for (id, cancel, changed, code) in [
+        (3, true, false, "cancelled"),
+        (4, true, true, "authorization_unavailable"),
+        (5, false, false, "scan_limit_exceeded"),
+        (6, false, true, "authorization_unavailable"),
     ] {
         fixture
             .hooks
             .completion
             .enabled
             .store(true, Ordering::SeqCst);
-        fixture.parked(id).await;
-        fixture.provider.release.add_permits(1);
+        if cancel {
+            fixture.parked(id).await;
+            fixture.provider.release.add_permits(1);
+        } else {
+            fixture.wire.call(id, "list_filters", json!({})).await;
+        }
         tokio::time::timeout(
             Duration::from_secs(8),
             fixture.hooks.completion.entered.notified(),
         )
         .await
-        .expect("the answer is encoded and held");
+        .expect("the result is held before delivery");
         if changed {
             publish_policy(&config, &mut fixture.head, |_| {}).await;
             fixture.service.refresh().await.unwrap();
         }
-        let key = (
-            "stdio".to_owned(),
-            rmcp::model::NumberOrString::Number(id.into()),
-        );
-        let token = crate::sync::lock(&fixture.service.cancellations)[&key].clone();
-        fixture.wire.cancel(id).await;
-        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
-            .await
-            .expect("the reader takes the cancellation");
+        if cancel {
+            let key = (
+                "stdio".to_owned(),
+                rmcp::model::NumberOrString::Number(id.into()),
+            );
+            let token = crate::sync::lock(&fixture.service.cancellations)[&key].clone();
+            fixture.wire.cancel(id).await;
+            tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+                .await
+                .expect("the reader takes the cancellation");
+        }
         fixture
             .hooks
             .completion
