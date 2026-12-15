@@ -113,24 +113,29 @@ fn widened_distances<const USE_ARROW: bool>(
 /// own rows as an unrestricted query inspects rows. `widened`, a partition
 /// count and a row count, stops the walk earlier: once that many partitions
 /// are taken and they hold that many admitted rows. Returns the taken
-/// partitions, their distances and how many entries of `ranked` were consumed.
+/// partitions, their distances and whether that stop cut the walk short: the
+/// walk without it would have taken another partition.
 pub(crate) fn take_probes(
     ranked: impl IntoIterator<Item = (u32, f32)>,
     admitted: &[u32],
     nprobes: usize,
     target: u64,
     widened: Option<(usize, u64)>,
-) -> (Vec<u32>, Vec<f32>, usize) {
-    let (mut ids, mut distances, mut seen, mut consumed) = (Vec::new(), Vec::new(), 0u64, 0);
-    for (partition, distance) in ranked {
-        if ids.len() >= nprobes
-            && (seen >= target
-                || widened.is_some_and(|(limit, rows)| ids.len() >= limit && seen >= rows))
-        {
-            break;
+) -> (Vec<u32>, Vec<f32>, bool) {
+    let rows_of = |partition: u32| admitted.get(partition as usize).copied().unwrap_or(0);
+    let (mut ids, mut distances, mut seen) = (Vec::new(), Vec::new(), 0u64);
+    let mut ranked = ranked.into_iter();
+    while let Some((partition, distance)) = ranked.next() {
+        if ids.len() >= nprobes {
+            if seen >= target {
+                break;
+            }
+            if widened.is_some_and(|(limit, rows)| ids.len() >= limit && seen >= rows) {
+                let cut = rows_of(partition) > 0 || ranked.any(|(p, _)| rows_of(p) > 0);
+                return (ids, distances, cut);
+            }
         }
-        consumed += 1;
-        let rows = admitted.get(partition as usize).copied().unwrap_or(0);
+        let rows = rows_of(partition);
         if rows == 0 {
             continue;
         }
@@ -138,7 +143,7 @@ pub(crate) fn take_probes(
         distances.push(distance);
         seen += u64::from(rows);
     }
-    (ids, distances, consumed)
+    (ids, distances, false)
 }
 
 #[cfg(test)]

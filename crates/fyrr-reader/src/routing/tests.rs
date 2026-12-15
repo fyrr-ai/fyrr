@@ -75,24 +75,25 @@ fn probes_stop_at_nprobes_for_full_partitions_and_widen_for_sparse_ones() {
     // Sparse subject: one admitted row per partition, every other partition
     // empty. It keeps probing until it has seen as many rows as the target.
     let sparse: Vec<u32> = (0..40).map(|p| u32::from(p % 2 == 0)).collect();
-    let (ids, distances, consumed) = take_probes(ranked(40), &sparse, 3, 5, None);
+    let (ids, distances, cut) = take_probes(ranked(40), &sparse, 3, 5, None);
     assert_eq!(ids, vec![0, 2, 4, 6, 8]);
     assert_eq!(distances, vec![0.0, 2.0, 4.0, 6.0, 8.0]);
-    assert_eq!(consumed, 9);
+    assert!(!cut);
     // A subject with fewer rows than the target probes all its partitions.
-    let (ids, _, consumed) = take_probes(ranked(40), &sparse, 3, 1_000, None);
+    let (ids, _, cut) = take_probes(ranked(40), &sparse, 3, 1_000, None);
     assert_eq!(ids.len(), 20);
-    assert_eq!(consumed, 40);
+    assert!(!cut);
     // Large admitted partitions never cut the probe count below nprobes.
     assert_eq!(
         take_probes(ranked(8), &[1_000; 8], 3, 30, None).0,
         vec![0, 1, 2]
     );
     // The earlier stop: 4 partitions holding 2 rows end the walk that the
-    // target would take to 20 partitions. Only partitions with a row count.
-    let (ids, _, consumed) = take_probes(ranked(40), &sparse, 3, 1_000, Some((4, 2)));
+    // target would take to 20 partitions: it cuts the walk short. Only
+    // partitions with a row count.
+    let (ids, _, cut) = take_probes(ranked(40), &sparse, 3, 1_000, Some((4, 2)));
     assert_eq!(ids, vec![0, 2, 4, 6]);
-    assert_eq!(consumed, 7);
+    assert!(cut);
     // It needs its rows as well as its partitions.
     let (ids, _, _) = take_probes(ranked(40), &sparse, 3, 1_000, Some((4, 6)));
     assert_eq!(ids.len(), 6);
@@ -101,9 +102,13 @@ fn probes_stop_at_nprobes_for_full_partitions_and_widen_for_sparse_ones() {
     assert_eq!(ids.len(), 3);
     // A subject whose rows sit in fewer partitions than the limit searches
     // all of them, as without the earlier stop.
-    let (ids, _, consumed) = take_probes(ranked(40), &sparse, 3, 1_000, Some((30, 1)));
+    let (ids, _, cut) = take_probes(ranked(40), &sparse, 3, 1_000, Some((30, 1)));
     assert_eq!(ids.len(), 20);
-    assert_eq!(consumed, 40);
+    assert!(!cut);
+    // A stop after the last partition with a row cuts nothing short.
+    let (ids, _, cut) = take_probes(ranked(40), &sparse, 3, 1_000, Some((20, 1)));
+    assert_eq!(ids.len(), 20);
+    assert!(!cut);
 }
 
 /// Over generated rankings, admitted counts, targets and earlier stops, the
@@ -138,13 +143,14 @@ fn the_earlier_stop_walks_a_prefix_of_the_walk_without_it() {
         let nprobes = rng.between(1, 64) as usize;
         let target = rng.below(admitted.iter().map(|&r| u64::from(r)).sum::<u64>() * 2 + 2);
         let widened = (rng.between(0, 400) as usize, rng.below(2_000));
-        let (today, today_distances, today_consumed) =
+        let (today, today_distances, today_cut) =
             take_probes(ranked.clone(), &admitted, nprobes, target, None);
-        let (ids, distances, consumed) =
-            take_probes(ranked, &admitted, nprobes, target, Some(widened));
+        let (ids, distances, cut) = take_probes(ranked, &admitted, nprobes, target, Some(widened));
         assert!(today.starts_with(&ids), "{ids:?} of {today:?}");
         assert!(today_distances.starts_with(&distances));
-        assert!(consumed <= today_consumed);
+        // It reports a cut exactly when it took fewer partitions.
+        assert!(!today_cut);
+        assert_eq!(cut, ids.len() < today.len());
         // It stops only where a stop holds or the ranking ends.
         let seen = |taken: &[u32]| {
             taken
