@@ -78,7 +78,7 @@ impl<K: Ord + Clone, V> Windows<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fyrr_core::testgen::Rng;
+    use fyrr_test_support::testgen::Rng;
     use std::time::Duration;
 
     /// Against a map expired by a scan (`retain`), with the moments of a request

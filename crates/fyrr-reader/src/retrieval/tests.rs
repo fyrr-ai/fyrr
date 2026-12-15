@@ -571,7 +571,7 @@ fn a_record_of_both_lanes_is_the_dense_row_with_the_sum_of_their_scores() {
 #[test]
 fn reciprocal_rank_fusion_matches_its_definition() {
     use fyrr_core::mcp::FusionMethod;
-    let mut rng = fyrr_core::testgen::Rng::new(288);
+    let mut rng = fyrr_test_support::testgen::Rng::new(288);
     let documents = ["a", "b", "c", "d", "e", "f", "g", "h"];
     for case in 0..20_000 {
         let lists: Vec<Vec<Candidate>> = (0..rng.between(1, 4))

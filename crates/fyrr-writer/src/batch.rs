@@ -1139,7 +1139,7 @@ mod tests {
     /// A generated value: mostly `valid`, else text of letters around `edge`
     /// bytes, `valid` with whitespace or a control character after it, or any
     /// text.
-    fn field(rng: &mut fyrr_core::testgen::Rng, valid: &str, edge: usize) -> String {
+    fn field(rng: &mut fyrr_test_support::testgen::Rng, valid: &str, edge: usize) -> String {
         if rng.chance(0.85) {
             return valid.to_owned();
         }
@@ -1156,7 +1156,7 @@ mod tests {
     /// A generated row: an id, readers, a title and attributes that are
     /// valid, empty, too long or hold whitespace and control characters, a
     /// root of an earlier row now and then, and no section or some.
-    fn generated_row(rng: &mut fyrr_core::testgen::Rng, roots: &[String]) -> Row {
+    fn generated_row(rng: &mut fyrr_test_support::testgen::Rng, roots: &[String]) -> Row {
         use fyrr_core::limits::{MAX_ID_BYTES, MAX_METADATA_VALUE_BYTES, MAX_READER_REF_BYTES};
         let root_id = if !roots.is_empty() && rng.chance(0.1) {
             rng.pick(roots).clone()
@@ -1202,7 +1202,7 @@ mod tests {
     /// order read the same; a column repeated is refused.
     #[test]
     fn generated_rows_are_taken_exactly_by_the_documented_rules() {
-        let mut rng = fyrr_core::testgen::Rng::new(2718);
+        let mut rng = fyrr_test_support::testgen::Rng::new(2718);
         let mut taken = 0;
         for case in 0..2_000 {
             let mut rows: Vec<Row> = Vec::new();

@@ -1329,7 +1329,7 @@ mod tests {
         assert!(errors.iter().all(|e| e.to_string() == e.code()));
     }
 
-    use crate::testgen::Rng;
+    use fyrr_test_support::testgen::Rng;
 
     /// Generated names near the rule are accepted exactly as documented: not
     /// reserved (a built-in column or a leading `_`), then a lowercase ASCII

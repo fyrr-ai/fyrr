@@ -6,7 +6,7 @@
 //! inferred, and the request carries no settings, conditions or filter writes.
 
 use super::*;
-use fyrr_core::testgen::Rng;
+use fyrr_test_support::testgen::Rng;
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

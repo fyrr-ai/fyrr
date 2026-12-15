@@ -425,7 +425,7 @@ mod tests {
         }
     }
 
-    fn generated_json(rng: &mut fyrr_core::testgen::Rng, depth: u32) -> Value {
+    fn generated_json(rng: &mut fyrr_test_support::testgen::Rng, depth: u32) -> Value {
         match rng.below(if depth < 3 { 7 } else { 5 }) {
             0 => Value::Null,
             1 => json!(rng.chance(0.5)),
@@ -483,7 +483,7 @@ mod tests {
     /// request or the base itself changes nothing.
     #[test]
     fn a_request_laid_over_settings_sets_its_members_and_keeps_the_rest() {
-        let mut rng = fyrr_core::testgen::Rng::new(10);
+        let mut rng = fyrr_test_support::testgen::Rng::new(10);
         for case in 0..20_000 {
             let base = generated_json(&mut rng, 0);
             let patch = generated_json(&mut rng, 0);

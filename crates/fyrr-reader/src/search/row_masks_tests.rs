@@ -93,7 +93,7 @@ mod on_main {
     }
 }
 
-use fyrr_core::testgen::Rng;
+use fyrr_test_support::testgen::Rng;
 
 /// How a scan hands its rows over: Lance's scans are ascending, a scalar
 /// index or a partition file need not be.

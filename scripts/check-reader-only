@@ -44,8 +44,8 @@ for variant in full reader; do
   flags=()
   [[ "$variant" == full ]] || flags+=(--no-default-features)
   features="$(cargo tree --locked -p fyrr -e normal,build --prefix none -f '{p} features={f}' "${flags[@]}")"
-  if grep -Eq 'features=([^ ]*,)?(test-store|test-clock|testgen)(,|$)' <<<"$features"; then
-    die "$variant normal/build graph enables test-store, test-clock or testgen"
+  if grep -Eq '^fyrr-test-support |features=([^ ]*,)?(test-store|test-clock)(,|$)' <<<"$features"; then
+    die "$variant normal/build graph includes test-store, test-clock or fyrr-test-support"
   fi
   if [[ "$variant" == full ]]; then
     grep -Eq '^fyrr-reader .*features=([^ ]*,)?writer-support(,|$)' <<<"$features" ||

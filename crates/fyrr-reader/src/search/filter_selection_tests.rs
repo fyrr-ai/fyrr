@@ -1233,7 +1233,7 @@ type TextTest = fn(&str, &str) -> bool;
 /// the strings themselves, selects. No value is taken for SQL.
 #[tokio::test]
 async fn a_text_value_is_compared_as_written_whatever_it_holds() {
-    let mut rng = fyrr_core::testgen::Rng::new(1233);
+    let mut rng = fyrr_test_support::testgen::Rng::new(1233);
     let mut values: Vec<String> = (0..40).map(|_| rng.text(10)).collect();
     // Values that differ from another by an edge: a prefix, a space, a quote.
     for at in 0..12 {

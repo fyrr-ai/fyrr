@@ -1721,7 +1721,7 @@ fn every_hashed_input_has_its_own_framed_mac() {
     )
     .unwrap()
     .config;
-    let mut rng = fyrr_core::testgen::Rng::new(1237);
+    let mut rng = fyrr_test_support::testgen::Rng::new(1237);
     // The input of each MAC: key variable, scope, domain, value.
     let mut seen: HashMap<String, [String; 4]> = HashMap::new();
     for case in 0..1_500 {

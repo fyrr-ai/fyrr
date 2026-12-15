@@ -420,7 +420,7 @@ mod tests {
     /// is text bounded by `MAX_ID_BYTES`.
     #[test]
     fn text_and_identifiers_are_accepted_exactly_by_the_documented_rule() {
-        let mut rng = crate::testgen::Rng::new(186);
+        let mut rng = fyrr_test_support::testgen::Rng::new(186);
         for case in 0..20_000 {
             let max_bytes = *rng.pick(&[1, 4, 64, super::MAX_ID_BYTES]);
             // Mostly letters, so that a long value can be valid and reach the bound.

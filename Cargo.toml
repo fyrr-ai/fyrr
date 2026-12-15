@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/fyrr-core",
+    "crates/fyrr-test-support",
     "crates/fyrr-reader",
     "crates/fyrr-writer",
     "crates/fyrr",
@@ -20,6 +21,7 @@ repository = "https://github.com/fyrr-ai/fyrr"
 [workspace.dependencies]
 lance-table = { version = "=15.0.0", default-features = false }
 fyrr-core = { path = "crates/fyrr-core" }
+fyrr-test-support = { path = "crates/fyrr-test-support" }
 fyrr-reader = { path = "crates/fyrr-reader" }
 fyrr-writer = { path = "crates/fyrr-writer" }
 

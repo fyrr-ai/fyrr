@@ -5,7 +5,7 @@
 //! application, and deadlock-free withdrawal/cancellation.
 
 use super::*;
-use fyrr_core::sim::{Choice, Config, Failure, Model, Tape, replay, run};
+use fyrr_test_support::sim::{Choice, Config, Failure, Model, Tape, replay, run};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

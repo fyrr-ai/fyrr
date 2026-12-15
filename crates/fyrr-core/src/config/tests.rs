@@ -4,7 +4,7 @@ use super::{
     CommitConfig, DirectoryConfig, IdentityConfig, MaintenanceConfig, ReaderConfig, Severity,
     SourceIntervals, WriterConfig, WriterServeConfig, is_namespace_name, parse,
 };
-use crate::testgen::Rng;
+use fyrr_test_support::testgen::Rng;
 use serde_json::Value as Json;
 
 const EXAMPLE: &str = include_str!("../../../../config/fyrr.example.toml");

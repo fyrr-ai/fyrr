@@ -318,12 +318,12 @@ mod tests {
     /// every version writes the one text that parses back to it.
     #[test]
     fn versions_parse_exactly_by_the_documented_grammar_and_round_trip() {
-        let mut rng = crate::testgen::Rng::new(53);
+        let mut rng = fyrr_test_support::testgen::Rng::new(53);
         let alphabet = ['0', '1', '6', '9', '5', '.', '.', '+', '-', ' '];
         for case in 0..50_000 {
             let text = if rng.chance(0.3) {
                 // Around the bound of each number.
-                let number = |rng: &mut crate::testgen::Rng| {
+                let number = |rng: &mut fyrr_test_support::testgen::Rng| {
                     *rng.pick(&[0, 1, 9, 10, 65_535, 65_536, 99_999, 4_294_967_296_u64])
                 };
                 format!("{}.{}", number(&mut rng), number(&mut rng))
@@ -360,7 +360,9 @@ mod tests {
     /// replaced, inserted or cut off. A document is refused or read, never
     /// panics; a refusal repeats no part of the marker; a document read writes
     /// a document that reads back as the same. Returns the documents tried.
-    fn fuzz<T: Contract + PartialEq + fmt::Debug>(rng: &mut crate::testgen::Rng) -> usize {
+    fn fuzz<T: Contract + PartialEq + fmt::Debug>(
+        rng: &mut fyrr_test_support::testgen::Rng,
+    ) -> usize {
         let root = std::path::PathBuf::from(
             std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| unreachable!("set by Cargo")),
         );
@@ -402,7 +404,7 @@ mod tests {
 
     #[test]
     fn mutated_contract_documents_are_refused_without_their_values_or_read_back() {
-        let mut rng = crate::testgen::Rng::new(171);
+        let mut rng = fyrr_test_support::testgen::Rng::new(171);
         let tried = [
             fuzz::<crate::connector::ConnectorBatch>(&mut rng),
             fuzz::<crate::connector::CursorState>(&mut rng),
@@ -468,7 +470,7 @@ mod tests {
     /// with the outcome and the error of `reference_parse`; the named ones
     /// with a refusal of their own also with that refusal. Returns the
     /// documents tried.
-    fn same_outcome<T: Contract>(rng: &mut crate::testgen::Rng) -> usize {
+    fn same_outcome<T: Contract>(rng: &mut fyrr_test_support::testgen::Rng) -> usize {
         use serde_json::{Value, json};
         let outcome = |bytes: &[u8]| parse_contract::<T>(bytes).map(|read| write_contract(&read));
         let before = |bytes: &[u8]| reference_parse::<T>(bytes).map(|read| write_contract(&read));
@@ -862,7 +864,7 @@ mod tests {
     /// always read first: the same document, or the same refusal.
     #[test]
     fn every_contract_reads_each_document_as_with_the_members_read_first() {
-        let mut rng = crate::testgen::Rng::new(1083);
+        let mut rng = fyrr_test_support::testgen::Rng::new(1083);
         let tried = [
             same_outcome::<crate::connector::ConnectorBatch>(&mut rng),
             same_outcome::<crate::connector::CursorState>(&mut rng),

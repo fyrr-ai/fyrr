@@ -139,7 +139,7 @@ fn every_selector_round_trips_and_the_earlier_form_is_refused() {
 }
 
 /// Generated text of 1 to `max` bytes, of any characters.
-fn bounded_text(rng: &mut fyrr_core::testgen::Rng, max: usize) -> String {
+fn bounded_text(rng: &mut fyrr_test_support::testgen::Rng, max: usize) -> String {
     let mut text = rng.text(max);
     text.truncate(text.floor_char_boundary(max));
     if text.is_empty() {
@@ -150,7 +150,7 @@ fn bounded_text(rng: &mut fyrr_core::testgen::Rng, max: usize) -> String {
 
 /// 1 to 5 documents with identifiers at and below their bounds, each with or
 /// without a window, which has an end or a context.
-fn generated_documents(rng: &mut fyrr_core::testgen::Rng) -> Vec<FetchDocument> {
+fn generated_documents(rng: &mut fyrr_test_support::testgen::Rng) -> Vec<FetchDocument> {
     (0..rng.between(1, 5))
         .map(|_| FetchDocument {
             source_id: bounded_text(rng, 512),
@@ -187,7 +187,7 @@ fn documents_cursor(documents: Vec<FetchDocument>) -> String {
 #[test]
 fn cursor_documents_round_trip_and_read_only_their_one_encoding() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    let mut rng = fyrr_core::testgen::Rng::new(91);
+    let mut rng = fyrr_test_support::testgen::Rng::new(91);
     for case in 0..4_000 {
         let documents = generated_documents(&mut rng);
         let written = documents_cursor(documents.clone());

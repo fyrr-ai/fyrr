@@ -8,7 +8,7 @@ use super::input::{Grants, merge};
 use fyrr_core::connector::ContainerGrant;
 use fyrr_core::envelope::PermissionsPayload;
 use fyrr_core::identity::IdentityArtifact;
-use fyrr_core::sim::{Choice, Config as SimConfig, Failure, Model, Tape, replay, run};
+use fyrr_test_support::sim::{Choice, Config as SimConfig, Failure, Model, Tape, replay, run};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

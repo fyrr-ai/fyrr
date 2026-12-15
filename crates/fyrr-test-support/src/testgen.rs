@@ -1,9 +1,6 @@
 //! Seeded inputs for property tests, without a dependency: splitmix64 and
 //! strings drawn from the characters that break text handling (whitespace of
 //! every kind, controls, quotes, escapes, multibyte and combining characters).
-//! Built for tests only: the dev-only `test-clock` feature, which shipping
-//! builds refuse, makes it available to the other crates' tests, and the
-//! `testgen` feature to this crate's integration tests.
 
 /// splitmix64: a seeded stream of numbers.
 #[derive(Debug)]
