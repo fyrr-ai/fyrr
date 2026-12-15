@@ -539,11 +539,12 @@ def test_a_page_a_copy_shows_is_never_deleted_by_it(notion: FakeNotion, index: I
     assert "target" in index.published()
 
 
+@pytest.mark.parametrize(("days", "kept"), [(30, False), (1_000_000, True), (2**32 - 1, True)])
 def test_a_page_a_copy_shows_past_the_retention_is_not_handed_over(
-    notion: FakeNotion, index: Index
+    notion: FakeNotion, index: Index, days: int, kept: bool
 ) -> None:
     # The worker would make the upsert of a page edited that long ago a delete.
     _copy_first(notion)
     notion.hidden.add(ident("target"))
-    index.limits["retention_days"] = 30
-    assert "target" not in {name for batch in _batches(index) for name in batch}
+    index.limits["retention_days"] = days
+    assert ("target" in {name for batch in _batches(index) for name in batch}) == kept

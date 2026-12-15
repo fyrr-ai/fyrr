@@ -394,7 +394,8 @@ async fn google_drive_full_sync_indexes_the_name_of_a_file_published_without_it_
             json!({"owner":OWNER,"name":"Rename the quokka marshaller"}),
         )
         .await;
-    let (worker, commit, root) = fixture(&drive, FIXED);
+    // The full retention range must keep a dated file without a cutoff before year one.
+    let (worker, commit, root) = fixture(&drive, &format!("{FIXED}\nretention_days={}", u32::MAX));
     root.embedding.insert_both(
         "fixture document 9",
         root.embedding.vector("fixture document 9"),
