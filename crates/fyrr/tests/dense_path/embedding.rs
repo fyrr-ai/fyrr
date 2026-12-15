@@ -576,7 +576,13 @@ async fn tools_batch_claims_the_lists_of_a_copied_namespace_on_storage() {
 async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
     let (config, root, writer) = super::write_service::started("").await;
     mirrored(&config);
-    posted(&writer, lists(&[(1, true); 3000], 0, true)).await;
+    let mut body = lists(&[(1, true); 3000], 0, true);
+    body["settings"]["attributes"] = json!({"numbers": {"array":"int"}});
+    // Each of the rows tied for the first vector has the same large field.
+    for row in (1..3000).step_by(1024) {
+        body["upserts"][row]["numbers"] = json!(vec![0; 65536]);
+    }
+    posted(&writer, body).await;
     drop(writer);
     for test in [
         "an_index_search_batch_claims_no_flat_scan_on_storage",

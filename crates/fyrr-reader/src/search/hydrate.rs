@@ -355,17 +355,8 @@ impl PreparedReader {
         })
     }
 
-    /// Reserve the columns a caller asked to return. Batches already hold a
-    /// claim for their hits. Listings and single searches know the actual
-    /// number of authorized hits only after selection.
-    fn projection_claim(
-        &self,
-        fields: &[String],
-        hits: usize,
-    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
-        if fields.is_empty() || self.current.response_claim.is_some() {
-            return Ok(None);
-        }
+    /// Estimate the fixed part of one hit before reading its columns.
+    fn projected_bytes(&self, fields: &[String]) -> Result<u64> {
         let settings = &self.manifest.settings;
         let mut bytes = 0u64;
         for name in fields {
@@ -390,12 +381,19 @@ impl PreparedReader {
             };
             bytes += value + 2 * name.len() as u64 + std::mem::size_of::<Value>() as u64;
         }
-        Ok(Some(
-            self.namespace
-                .budget
-                .try_claim(bytes.saturating_mul(hits as u64))
-                .ok_or(Busy)?,
-        ))
+        Ok(bytes)
+    }
+
+    fn reserve_response(&mut self, bytes: u64) -> Result<()> {
+        if bytes != 0 {
+            let more = self.namespace.budget.try_claim(bytes).ok_or(Busy)?;
+            // Excerpt tasks and the transport share the claim only after hydration.
+            match &mut self.current.response_claim {
+                Some(claim) => Arc::get_mut(claim).ok_or(Busy)?.merge(more),
+                slot @ None => *slot = Some(Arc::new(more)),
+            }
+        }
+        Ok(())
     }
 
     async fn hydration_rows<'q>(
@@ -430,30 +428,17 @@ impl PreparedReader {
                 .into_iter()
                 .filter(|name| !returned.iter().any(|r| r == name)),
         );
-        let projection = self.projection_claim(returned, selected.len())?;
+        let hits = selected.len() as u64;
+        let covered = if self.current.response_claim.is_some() {
+            query::BATCH_HIT_BYTES * hits
+        } else {
+            0
+        };
+        let fixed = self.projected_bytes(returned)? * hits;
+        self.reserve_response(fixed.saturating_sub(covered))?;
         let batch = self
             .rows_by_id(&row_ids, &columns, PublicationInvalid)
             .await?;
-        if let Some(mut claim) = projection {
-            for name in returned {
-                if let Some(items) = batch
-                    .column_by_name(name)
-                    .ok_or(PublicationRowsInvalid)?
-                    .as_any()
-                    .downcast_ref::<ListArray>()
-                {
-                    // Reserve the copies before expanding the Arrow list into JSON values.
-                    let bytes = (items.get_buffer_memory_size() as u64)
-                        .saturating_mul(3)
-                        .saturating_add(
-                            (items.values().len() as u64)
-                                .saturating_mul(std::mem::size_of::<Value>() as u64),
-                        );
-                    claim.merge(self.namespace.budget.try_claim(bytes).ok_or(Busy)?);
-                }
-            }
-            self.current.response_claim = Some(Arc::new(claim));
-        }
         let mut metadata = BTreeMap::new();
         let rows: BTreeMap<_, _> = ids(&batch)?
             .values()
@@ -461,6 +446,40 @@ impl PreparedReader {
             .enumerate()
             .map(|(row, id)| (*id, row))
             .collect();
+        // A take reads each row once. Unfused queries can return its array
+        // several times, with a separate set of JSON values for each hit.
+        let mut arrays = 0u64;
+        for name in returned {
+            let Some(items) = batch
+                .column_by_name(name)
+                .ok_or(PublicationRowsInvalid)?
+                .as_any()
+                .downcast_ref::<ListArray>()
+            else {
+                continue;
+            };
+            let mut add = |bytes: usize, len: usize| {
+                arrays = arrays
+                    .saturating_add((bytes as u64).saturating_mul(3))
+                    .saturating_add(
+                        (len as u64).saturating_mul(std::mem::size_of::<Value>() as u64),
+                    );
+            };
+            if selected.len() == rows.len() {
+                add(items.get_buffer_memory_size(), items.values().len());
+            } else {
+                for hit in &selected {
+                    let row = *rows.get(&hit.candidate.row_id).ok_or(StorageUnavailable)?;
+                    let values = items.value(row);
+                    let bytes = values
+                        .to_data()
+                        .get_slice_memory_size()
+                        .map_err(|_| PublicationRowsInvalid)?;
+                    add(bytes, values.len());
+                }
+            }
+        }
+        self.reserve_response(arrays.saturating_sub(covered.saturating_sub(fixed)))?;
         if deferred {
             let sources = strings(&batch, "source_id")?;
             let records = strings(&batch, "record_id")?;
