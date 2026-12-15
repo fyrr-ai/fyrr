@@ -278,7 +278,9 @@ async fn roles_are_isolated_without_oidc() {
     );
 
     // A fetch cursor is bound to the key it was issued to.
-    let page = reader.call(&one.secret, 6, "fetch", fetch(big)).await;
+    let page = reader
+        .call(&one.secret, 6, "fetch", fetch(big.clone()))
+        .await;
     let cursor = page["structuredContent"]["next_cursor"]
         .as_str()
         .unwrap_or_else(|| panic!("a second page: {page}"))
@@ -368,6 +370,31 @@ async fn roles_are_isolated_without_oidc() {
             assert!(!log.contains(&text["key:".len()..]));
         }
     }
+
+    // A new secret under the same name is another subject of the same
+    // principal: it reads the same content, but not with the old cursor.
+    let rotated = Key::new(one.name, one.variable, 13, "usr:u1");
+    let keys = [&rotated, &two];
+    let published = deployment.publish(&keys, &keys, "");
+    assert!(published.status.success(), "{}", report(&published));
+    refresh(&reader).await;
+    let replacement = reader.call(&rotated.secret, 9, "fetch", fetch(big)).await;
+    assert_eq!(
+        replacement["structuredContent"]["documents"],
+        page["structuredContent"]["documents"]
+    );
+    let version = |cursor: &str| {
+        let payload = cursor.rsplit_once('.').unwrap().0;
+        serde_json::from_str::<Value>(payload).unwrap()["content_version"].clone()
+    };
+    let own = replacement["structuredContent"]["next_cursor"]
+        .as_str()
+        .unwrap();
+    assert_eq!(version(own), version(&cursor));
+    let old = reader
+        .call(&rotated.secret, 10, "fetch", json!({"cursor":cursor}))
+        .await;
+    assert_eq!(old["structuredContent"]["code"], "stale_cursor", "{old}");
     reader.stop().await;
 }
 
