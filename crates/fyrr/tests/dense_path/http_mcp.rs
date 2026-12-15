@@ -945,6 +945,29 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     sign["key_ops"] = json!(["sign"]);
     let mut short = key.clone();
     short["n"] = json!("AA");
+    let mut bad_id = key.clone();
+    bad_id["kid"] = json!("not a token id");
+    let mut small = key.clone();
+    // Same encoded length as a 2048-bit modulus, one significant bit short.
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    small["n"] = json!(URL_SAFE_NO_PAD.encode([0x7f; 256]));
+    let mut malformed = key.clone();
+    malformed["n"] = json!("!".repeat(342));
+    // Refresh on an unknown id while the previous keys are still fresh.
+    // A mixed set keeps its usable key. A valid empty replacement retires it.
+    for (keys, unknown, current) in [
+        (json!([bad_id.clone(), key.clone()]), 401, 200),
+        (json!([]), 503, 503),
+    ] {
+        *issuer.state.lock().unwrap() = (200, json!({"keys":keys}));
+        advance(JWKS_REFRESH_INTERVAL);
+        for (token, status) in [(&rotated_token, unknown), (&tokens[0], current)] {
+            assert_eq!(
+                reader.rpc(token, 2, "tools/list", json!({})).await.status(),
+                status
+            );
+        }
+    }
     // A set without a key that can verify a token is no trust, as an empty
     // one: 503, and the reader is not ready.
     for (jwks, expected) in [
@@ -954,10 +977,20 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         (json!({"keys":[alg]}), 503),
         (json!({"keys":[sign]}), 503),
         (json!({"keys":[short]}), 503),
+        (json!({"keys":[bad_id]}), 503),
+        (json!({"keys":[small]}), 503),
+        (json!({"keys":[malformed]}), 503),
         (json!({"keys":[],"padding":"x".repeat(256*1024)}), 503),
     ] {
         *issuer.state.lock().unwrap() = (200, jwks);
         advance(JWKS_VALIDITY);
+        let probe = reader
+            .client
+            .get(format!("{}/readyz", reader.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(probe.status(), 503);
         assert_eq!(
             reader
                 .rpc(&tokens[0], 2, "tools/list", json!({}))
