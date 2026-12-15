@@ -260,17 +260,19 @@ async fn widened_dense(
     answers
 }
 
-/// The earlier stop searches fewer partitions in all than the rule of `1`,
-/// and no query searches more partitions or rescores more rows.
-fn searches_less(widened: &[Answer], restored: &[Answer]) {
+/// No query searches more partitions or rescores more rows under the earlier
+/// stop than under the rule of `1`. This holds for every trained index.
+fn searches_no_more(widened: &[Answer], restored: &[Answer]) {
     for (widened, restored) in widened.iter().zip(restored) {
         assert!(
             widened.1 >= 2 && widened.1 <= restored.1 && widened.2 <= restored.2,
             "{widened:?} {restored:?}"
         );
     }
-    let total = |answers: &[(_, u64, u64)]| answers.iter().map(|a| a.1).sum::<u64>();
-    assert!(total(widened) < total(restored), "{widened:?} {restored:?}");
+}
+
+fn partitions(answers: &[Answer]) -> u64 {
+    answers.iter().map(|a| a.1).sum()
 }
 
 #[tokio::test]
@@ -287,23 +289,34 @@ async fn probe_widening_on_storage() {
     // and rescore 40 rows. `allowed` and `denied` hold the same 768 documents,
     // `tenth` every fifth.
     match reader.rows.eligible().max_len() {
-        // A caller who may read a tenth of the rows, spread over the index.
-        // Its walk needs 5 partitions and 40 rows, about 13 partitions: the
-        // rows end it.
+        // A caller who may read a tenth of the rows, spread over the index,
+        // about 3 per partition. The earlier stop needs 5 partitions and 40
+        // of its rows, about 13 partitions; the rule of `1` needs 65 of its
+        // rows. The two stops coincide only if the 5 nearest partitions hold
+        // 65 of its rows or the partition that brings it to 40 holds 25. A
+        // total over 12 queries that is not lower would need that for every
+        // query.
         Some(154) => {
             let widened = widened_dense(&mut reader, UNFILTERED, default).await;
-            searches_less(&widened, &widened_dense(&mut reader, UNFILTERED, 1.0).await);
+            let restored = widened_dense(&mut reader, UNFILTERED, 1.0).await;
+            searches_no_more(&widened, &restored);
+            assert!(
+                partitions(&widened) < partitions(&restored),
+                "{widened:?} {restored:?}"
+            );
         }
-        // A caller who may read `allowed` and `tenth`, 55 % of the rows. Its
-        // walk needs 3 partitions and 40 rows, about 18 rows per partition
-        // on average. Where its walk stops depends on how the rows fall into
-        // the nearest partitions, so the case asserts only the comparison
-        // with `1`. A partition limit that alone ends a walk is covered by the
-        // `routing` unit tests. A request filter keeps the walk of the rule
-        // of `1`.
+        // A caller who may read `allowed` and `tenth`, 55 % of the rows. The
+        // earlier stop needs 3 partitions and 40 of its rows, the rule of `1`
+        // 65, about 18 per partition on average: when the 3 nearest
+        // partitions hold 65, both stop there. Whether any walk is cut
+        // depends on the trained index, so the case asserts only the
+        // per-query comparison with `1`. A walk that the earlier stop cuts
+        // is `a_walk_the_earlier_stop_cuts_short_takes_one_pass`; a partition
+        // limit that alone ends a walk is in the `routing` unit tests. A
+        // request filter keeps the walk of the rule of `1`.
         Some(922) => {
             let widened = widened_dense(&mut reader, UNFILTERED, default).await;
-            searches_less(&widened, &widened_dense(&mut reader, UNFILTERED, 1.0).await);
+            searches_no_more(&widened, &widened_dense(&mut reader, UNFILTERED, 1.0).await);
             let widened = widened_dense(&mut reader, &["allowed"], default).await;
             let restored = widened_dense(&mut reader, &["allowed"], 1.0).await;
             assert_eq!(widened, restored);
