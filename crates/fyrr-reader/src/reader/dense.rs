@@ -1053,10 +1053,16 @@ impl PreparedReader {
                 }
                 *self.test_hooks.flat_plan.lock().unwrap() = Some(plan);
             }
-            let batch = scan
-                .try_into_batch()
-                .await
-                .map_err(|_| StorageUnavailable)?;
+            let batch = if !use_index
+                && column == "vector"
+                && self.generation_state == GenerationState::WarmReady
+                && matches!(self.current.filter, Some(FilterSelection::Sql { .. }))
+            {
+                self.filtered_vectors(&scan, batch_rows, eligible).await
+            } else {
+                scan.try_into_batch().await
+            }
+            .map_err(|_| StorageUnavailable)?;
             let mut rows = Self::lane_rows(&batch, "_distance", true, self.selected_rows())?;
             telemetry.dense_candidates_fetched += rows.len() as u64;
             if rows.len() < wanted && use_index {

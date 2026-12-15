@@ -1,0 +1,103 @@
+# Each source has 0.txt through 1535.txt. Each key admits one source.
+# In filename order, root_id < "8" keeps 1,314 rows, above the 1,200-row
+# sparse take limit. Change the vector, then the filter, then the grant.
+[fixture]
+documents = 1536
+publish = false
+reader_live = false
+mirror_max_bytes = 67108864
+env = { FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_OTHER_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000052" }
+append = """
+[[identity.api_keys]]
+name = "first"
+key = { env = "FYRR_TEST_READ_KEY" }
+readers = ["grp:allow"]
+[[identity.api_keys]]
+name = "second"
+key = { env = "FYRR_TEST_OTHER_KEY" }
+readers = ["grp:deny"]
+[writer]
+threads = 1
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "commit both sources"
+host = "commit"
+run = ["writer", "commit"]
+# Concurrent writer index builds on identical binaries read these files
+# 1090 vs 1107 times. Compare every request from the reader and deletion.
+ignore_requests = ['^GET ok dataset\.lance/data/\{hex\}\.lance$']
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the keys"
+host = "commit"
+run = ["writer", "keys"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "start the reader"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "first filtered vector"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 0 }, exact = true, filter = { field = "root_id", op = "lt", value = "8" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "different vector over the same rows"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "8" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "same vector with a wider filter"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "9" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "same vector and filter under the other grant"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "9" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "delete a nearest match while the reader is running"
+files = { "sources/493.txt" = false }
+run = ["writer", "sync", "denied"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the deletion"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "the first strong response excludes the deleted match"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "9" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
+
+# One selection of 1,425 vectors stays charged against the same budget.
+# All other cache fields and the number of entries must match.
+[[expect]]
+match = '^stop the reader \| messages\[1\]: "(authorization_cache subjects=1 estimated_private_bytes=948 accounted_bytes=)3114( capacity_subjects=1024 capacity_bytes=134217728)" -> "\1(?:2952970)\2"$'
+why = "The first subject's wider filter retains 2949856 bytes of verified input."
+
+[[expect]]
+match = '^stop the reader \| messages\[2\]: "(authorization_cache subjects=2 estimated_private_bytes=1888 accounted_bytes=)6212( capacity_subjects=1024 capacity_bytes=134217728)" -> "\1(?:2956068)\2"$'
+why = "Changing grants replaces that input in the same slot."

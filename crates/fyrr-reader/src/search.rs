@@ -337,6 +337,8 @@ mod scope;
 mod authorization;
 #[path = "reader/dense.rs"]
 mod dense;
+#[path = "reader/filtered_vectors.rs"]
+mod filtered_vectors;
 #[path = "reader/hydrate.rs"]
 mod hydrate;
 pub(crate) use hydrate::ConnectorColumns;
