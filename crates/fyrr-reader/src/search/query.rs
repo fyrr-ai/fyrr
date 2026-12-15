@@ -2,6 +2,8 @@ use super::dense::RESCORED_ROWS;
 use super::*;
 use lance::cache::DeepSizeOf;
 
+pub(super) const BATCH_HIT_BYTES: u64 = 1 << 20;
+
 type LexicalRows = (Vec<Candidate>, u64, u64);
 type DenseQuery = Result<(Vec<Candidate>, Option<Arc<[f32]>>)>;
 
@@ -386,7 +388,7 @@ impl PreparedReader {
             )
             // Includes hydrated metadata/text, typed/JSON copies and escaped
             // structured + textual MCP output through transport buffering.
-            .saturating_add(documents.min(max_documents) as u64 * 1024 * 1024);
+            .saturating_add(documents.min(max_documents) as u64 * BATCH_HIT_BYTES);
         Ok(Arc::new(
             self.namespace.budget.try_claim(bytes).ok_or(Busy)?,
         ))

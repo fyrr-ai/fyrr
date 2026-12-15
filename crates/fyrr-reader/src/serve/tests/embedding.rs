@@ -869,9 +869,30 @@ async fn an_index_search_batch_claims_no_flat_scan_on_storage() {
     let sub = json!({"vector": vector, "limit": 1});
     let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
     args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
-    let _held = leave_free(&reader, 40 << 20);
+    let held = leave_free(&reader, 40 << 20);
     let answer = reader.search(&args).await.unwrap();
-    assert!(!answer.hits.is_empty());
+    assert_eq!(answer.hits.len(), 2);
+    let base = reader.current.response_claim.take().unwrap().num_permits();
+
+    // The same authorized row appears twice. A single take supplies both
+    // copies, but the batch must pay for both arrays before constructing them.
+    args.members.fields = Some(serde_json::from_value(json!({"include":["numbers"]})).unwrap());
+    assert_eq!(reader.search(&args).await.err(), Some(Busy));
+    drop(held);
+    let answer = reader.search(&args).await.unwrap();
+    assert_eq!(answer.hits.len(), 2);
+    for hit in &answer.hits {
+        let Some(fyrr_core::mcp::HitAttributes::Fields(fields)) = &hit.attributes else {
+            panic!("missing projected attributes");
+        };
+        assert_eq!(fields["numbers"].as_array().unwrap().len(), 65536);
+    }
+    let claim = reader.current.response_claim.take().unwrap();
+    let extra = (claim.num_permits() - base) as u64 * crate::generation::PAGE_BYTES;
+    assert!(
+        extra >= 2 * 65536 * std::mem::size_of::<Value>() as u64 - (2 << 20),
+        "{extra}"
+    );
 }
 
 /// A multi-vector attribute of 8,192 dimensions whose rows hold 16 vectors each:

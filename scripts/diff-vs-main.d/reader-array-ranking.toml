@@ -85,6 +85,14 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "project the same array in both results"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { sub_queries = [
+    { vector = { "$vector" = 0 }, limit = 1 },
+    { vector = { "$vector" = 0 }, limit = 1 },
+], fields = { include = ["tags"] }, output = "metadata" } }
+snapshot = false
+
+[[step]]
 name = "stop the reader"
 stop = "reader"
 snapshot = false
