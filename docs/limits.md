@@ -43,7 +43,7 @@ bound; it is what applies when the request names none.
 | `limits::MAX_PENDING_CONTENT_ENVELOPES` | 1,000 | Content envelopes of a source that wait for a publication; at it, a content sync of the source is refused before it reads (`content_backpressure`), except `--full`. Also the envelopes, of every source and kind together, that a publication group collects (`limits::MAX_GROUP_ROWS`). |
 | `limits::MAX_PENDING_CONTENT_BYTES` | 17,179,869,184 | Content of a source that waits for a publication, with the same answer. |
 | `limits::LEASE_TTL` | 60 | Seconds a namespace or cursor lease lives after its last renewal. Processes agree on it: a deletion waits it out, twice, for leases that others hold. |
-| `limits::VERSION_GRACE` | 3,600 | Seconds a version stays after it stopped serving, for a request on it and a reader that prepares it. |
+| `limits::VERSION_GRACE` | 3,600 | Minimum time in seconds that maintenance keeps a version after its successor is committed, to protect requests and readers preparing a version. |
 | `limits::MAX_PREPARATION` | 900 | Seconds by which a reader ends preparing a new generation. |
 | `limits::MAX_ENVELOPE_AGE` | 259,200 | Seconds after which a pending envelope is rejected. Lance keeps the unreferenced fragment files that it names for 7 days. |
 | `limits::mcp::MAX_QUERY_BYTES` | 4,096 | The text of one `query`. |

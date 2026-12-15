@@ -151,10 +151,21 @@ when the head or, on a reader that declares API keys, `api-keys.json` cannot be 
 reader started before the namespace's first content publication answers `503
 publication_unavailable` and tries to open the namespace at each of those intervals, or at once on
 `SIGHUP`; its metrics listener is bound only once it serves. When the namespace is deleted while it
-waits, it exits with `storage_unavailable`, as a reader started without a namespace does. A new version is
-prepared in the background and activated between requests; a failed
-preparation keeps the old version and retries. A pinned version older than
-`writer.purge_window` stops serving. When the namespace at the reader's
+waits, it exits with `storage_unavailable`, as a reader started without a namespace does.
+
+The reader prepares a new version in the background and activates it between
+requests. If preparation fails, the reader retries. Until the switch, it can
+serve the previous version only while the current permissions allow it and
+the version is younger than `writer.purge_window`, measured from publication.
+
+A version can stay current past that age. Once the reader sees a newer
+version, the age limit applies immediately. For example, with the default
+one-day window, replacing a two-day-old version can make a fetch return
+`503 storage_unavailable` until the new version is ready. The writer keeps
+the old files for at least an hour after replacement, but that does not
+extend the reader's window.
+
+When the namespace at the reader's
 storage URI is deleted, a running reader refuses every request
 (`storage_unavailable`) from its next version check on. When it is created again there, the reader refuses
 with `authorization_unavailable` until it has prepared the new namespace's
@@ -168,8 +179,9 @@ release neither reads nor sweeps it.
 
 ## Maintenance and retention
 
-Published versions are kept for `writer.purge_window` (one day) and at least
-one hour after they stop serving. `fyrr writer
+Maintenance keeps a version for at least `writer.purge_window` (one day)
+from publication and at least one hour from the commit that replaces it.
+That hour starts even if a reader is asleep. `fyrr writer
 maintain` runs in lease-held steps: it publishes pending permission changes,
 removes unreadable rows, compacts fragments, updates indexes and deletes
 retired versions, old envelopes, the publication manifests that only older

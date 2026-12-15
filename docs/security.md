@@ -145,10 +145,10 @@ The authorization gates themselves are described in
 [How fyrr works](architecture.md#authorization). What a deployment has to
 plan for:
 
-- The reader has no clock: results change only with a new publication. The
-  same query over the same published state returns the same result, and
-  nothing disappears on its own. The reader serves the last published
-  content, permissions and identity with no validity deadline.
+- The latest published content, permissions and identity have no age limit.
+  A reader that sees a newer content version can serve the previous one
+  only while current permissions allow it and it remains within the
+  [`writer.purge_window`](operations.md#reader-refresh).
 - While a connector, the directory provider or the writer is down, a revoked
   grant keeps serving until a publication carries the revocation. A failed or
   partial permission or member read publishes nothing: a permission read is
