@@ -284,7 +284,10 @@ The set is fetched without redirects within 3 seconds, at most every 5 seconds
 (also on an unknown `kid`), and trusted for 5 minutes. A fetch fails when the
 document breaks these limits or none of its keys has the type, exponent,
 metadata and encoded length of `n` above; the previous set then stays trusted
-until 5 minutes after its own fetch. Without trusted keys, or while the
+until 5 minutes after its own fetch. A key without a `kid`, or with an empty
+one or one over 128 bytes, fails the whole fetch; a `kid` with a space or
+another byte that is not printable ASCII, or a modulus that breaks the rules
+above, only makes that key unusable. Without trusted keys, or while the
 trusted set holds no key that can verify tokens, `/readyz` and every request
 whose token passes the header checks get `503 authorization_unavailable`; a
 token with a malformed header gets `401` before the keys are consulted.

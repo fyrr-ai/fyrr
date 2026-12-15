@@ -953,6 +953,15 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     small["n"] = json!(URL_SAFE_NO_PAD.encode([0x7f; 256]));
     let mut malformed = key.clone();
     malformed["n"] = json!("!".repeat(342));
+    // The fixture's 2048-bit modulus is odd and uses its top bit: each key
+    // below breaks one rule only, within the encoded length.
+    let modulus = URL_SAFE_NO_PAD.decode(key["n"].as_str().unwrap()).unwrap();
+    let mut padded = key.clone();
+    padded["n"] = json!(URL_SAFE_NO_PAD.encode([&[0][..], &modulus].concat()));
+    let mut even = key.clone();
+    let mut even_modulus = modulus.clone();
+    *even_modulus.last_mut().unwrap() &= 0xfe;
+    even["n"] = json!(URL_SAFE_NO_PAD.encode(even_modulus));
     // An unknown id refreshes the fresh keys. A set that also holds an
     // unusable key replaces them: its usable key verifies, and a key it no
     // longer holds does not. An empty set is a failed fetch: the previous
@@ -1015,6 +1024,8 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         (json!({"keys":[bad_id]}), 503),
         (json!({"keys":[small]}), 503),
         (json!({"keys":[malformed]}), 503),
+        (json!({"keys":[padded]}), 503),
+        (json!({"keys":[even]}), 503),
         (json!({"keys":[],"padding":"x".repeat(256*1024)}), 503),
     ] {
         *issuer.state.lock().unwrap() = (200, jwks);
