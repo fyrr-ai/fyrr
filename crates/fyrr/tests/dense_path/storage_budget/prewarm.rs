@@ -44,9 +44,10 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     );
     std::fs::write(&config, &text).unwrap();
     publish_kept(&config, &root);
+    let key = format!("fyrr_key_{:064}", 6);
     let keys = super::hosts::host_command(&config)
         .args(["writer", "keys"])
-        .env("FYRR_BUDGET_KEY", format!("fyrr_key_{:064}", 6))
+        .env("FYRR_BUDGET_KEY", &key)
         .env("FYRR_BUDGET_OUTSIDE", format!("fyrr_key_{:064}", 8))
         .output()
         .unwrap();
@@ -64,15 +65,17 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     .unwrap();
     success(&second, &["writer", "namespace", "create"]);
     sync_texts(&second, &root, &[("kept.txt", KEPT)]);
-    let committed = super::hosts::host_command(&second)
-        .args(["writer", "commit"])
-        .env("FYRR_BUDGET_KEY", format!("fyrr_key_{:064}", 6))
-        .output()
-        .unwrap();
-    assert!(committed.status.success(), "{}", report(&committed));
+    let commit = || with_budget_key(&second, &["writer", "commit"], &key);
+    commit();
 
     let seen = Seen::default();
-    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let second_reads = Seen::default();
+    let (all, named) = (seen.hook(), second_reads.hook());
+    let observe: BoundaryHook = Arc::new(move |request, body, after| {
+        all(request, body, after)
+            || request.contains("/namespaces/dense-fixture-two/") && named(request, body, after)
+    });
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, observe);
     let started = std::time::Instant::now();
     let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     // Requests that carry a key nobody published read no keys.
@@ -191,8 +194,7 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     );
 
     // Once it has served nothing for an interval it asks for nothing, so
-    // only the configured namespace checks its head; the next request
-    // is still answered.
+    // only the configured namespace checks its head.
     let (mark, started) = (seen.len(), std::time::Instant::now());
     tokio::time::sleep(Duration::from_secs(8)).await;
     let intervals = usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap();
@@ -202,8 +204,17 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
         0,
         intervals + 2,
     );
+    // Publish while the second namespace sleeps. Its first cached query
+    // must wait for the new version even though it never asks for strong.
+    sync_texts(&second, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
+    commit();
+    let published = super::hosts::publication(&second).await.1;
+    let mark = second_reads.len();
     let (status, body) = post("dense-fixture-two".to_owned()).await;
     assert_eq!(status, 200, "{body}");
+    assert!(second_reads.since(mark).0 > 0, "wake did not read the head");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["metadata"]["publication_id"], published.publication_id);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     reader.stop().await;
     std::fs::remove_dir_all(root).unwrap();

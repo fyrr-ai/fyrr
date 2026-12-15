@@ -449,14 +449,24 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(publication(&body), second);
 
-    // A head that cannot be read: a named, retryable refusal, not the held view.
+    // Losing storage leaves a young copy usable until a check fails.
     unreadable.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mark = seen.len();
+    let (status, body, _) = ask(Some("cached")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(publication(&body), second);
+    assert_eq!(phase(mark).0, 0, "the held copy needs no head read");
     let (status, body, retry) = ask(Some("strong")).await;
     assert_eq!(
         (status, body),
         (503, json!({"error":"storage_unavailable"}))
     );
     assert_eq!(retry.unwrap(), "1");
+    let (status, body, _) = ask(Some("cached")).await;
+    assert_eq!(
+        (status, body),
+        (503, json!({"error":"storage_unavailable"}))
+    );
     unreadable.store(false, std::sync::atomic::Ordering::SeqCst);
     let (status, body, _) = ask(Some("strong")).await;
     assert_eq!(status, 200, "{body}");
