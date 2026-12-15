@@ -273,10 +273,15 @@ subject bindings return `503 authorization_unavailable`.
 ### Keys
 
 The JWKS document may hold at most 16 keys with distinct `kid`s in at most
-256 KiB; usable keys are RSA with 2048–4096-bit moduli and exponent 65537.
-It is fetched without redirects within 3 seconds, at most every 5 seconds
-(also on an unknown `kid`), and trusted for 5 minutes; after that, without a successful fetch,
-requests get `503 authorization_unavailable`.
+256 KiB. A usable signing key has a `kid` of 1–128 printable ASCII bytes
+without spaces, an RSA modulus of 2048–4096 bits and exponent 65537.
+The reader checks the decoded keys when it fetches the set.
+
+The reader fetches without redirects within 3 seconds, at most every 5 seconds
+(including on an unknown `kid`). A failed fetch leaves the previous set valid
+for up to 5 minutes from its original fetch. A valid replacement with no
+usable signing key retires the previous set immediately. Without fresh signing
+keys, `/readyz` and requests requiring OIDC authentication return `503`.
 
 ### HTTP boundary
 
