@@ -536,14 +536,9 @@ pub(super) async fn superseded_inputs(
     let pointers = identities.into_values().map(|pointer| (pointer, false));
     let mut named = BTreeSet::new();
     for (pointer, older) in pointers.chain(older.map(|pointer| (pointer, true))) {
-        let identity: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
-            config,
-            store.as_ref(),
-            &root,
-            &began.incarnation,
-            pointer,
-        )
-        .await?;
+        let identity: std::sync::Arc<IdentityArtifact> =
+            fyrr_reader::artifact(config, store.as_ref(), &root, &began.incarnation, pointer)
+                .await?;
         for input in crate::membership::referenced(&identity)? {
             let path = Path::from(format!("{root}/{}", input.object));
             if named.insert(key(&path)) && states && input.kind == IdentityInputKind::Directory {

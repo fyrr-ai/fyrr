@@ -544,16 +544,15 @@ async fn incremental_members_of_a_newer_minor_connector_are_published_on_storage
         .await
         .unwrap()
         .unwrap();
-    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-        fyrr_reader::storage::artifact(
-            &loaded.config,
-            store.as_ref(),
-            &ns,
-            &head.incarnation,
-            &head.identity,
-        )
-        .await
-        .unwrap();
+    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> = fyrr_reader::artifact(
+        &loaded.config,
+        store.as_ref(),
+        &ns,
+        &head.incarnation,
+        &head.identity,
+    )
+    .await
+    .unwrap();
     let served = identity
         .inputs
         .iter()
@@ -725,16 +724,15 @@ async fn gated_members(to: &Path, members: bool) -> Option<fyrr_core::identity::
         .unwrap()
         .unwrap();
     assert!(head.recovering);
-    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-        fyrr_reader::storage::artifact(
-            &loaded.config,
-            store.as_ref(),
-            &ns,
-            &head.incarnation,
-            &head.identity,
-        )
-        .await
-        .unwrap();
+    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> = fyrr_reader::artifact(
+        &loaded.config,
+        store.as_ref(),
+        &ns,
+        &head.incarnation,
+        &head.identity,
+    )
+    .await
+    .unwrap();
     let gate = identity.closed().expect("closed");
     for entry in ["incremental:permissions", "incremental:reconcile"] {
         assert!(gate.required.contains(entry), "{gate:?}");
@@ -844,16 +842,15 @@ pub(super) async fn named(config: &Path) -> (BTreeSet<String>, ServingHead) {
         .await
         .unwrap()
         .unwrap();
-    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-        fyrr_reader::storage::artifact(
-            &loaded.config,
-            store.as_ref(),
-            &ns,
-            &head.incarnation,
-            &head.identity,
-        )
-        .await
-        .unwrap();
+    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> = fyrr_reader::artifact(
+        &loaded.config,
+        store.as_ref(),
+        &ns,
+        &head.incarnation,
+        &head.identity,
+    )
+    .await
+    .unwrap();
     let objects = identity
         .inputs
         .clone()

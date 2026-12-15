@@ -172,7 +172,7 @@ async fn incremental_bounded_member_groups_reach_the_newest_snapshot_before_firs
             .unwrap()
             .unwrap();
         let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-            fyrr_reader::storage::artifact(
+            fyrr_reader::artifact(
                 &loaded.config,
                 store.as_ref(),
                 &ns,
@@ -391,7 +391,7 @@ async fn incremental_empty_content_and_permissions_keep_no_members_snapshot_back
             .unwrap()
             .unwrap();
         let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-            fyrr_reader::storage::artifact(
+            fyrr_reader::artifact(
                 &loaded.config,
                 store.as_ref(),
                 &ns,

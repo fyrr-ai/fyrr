@@ -122,7 +122,7 @@ impl Model for HeadCacheModel {
         let root = Path::from("namespaces/sim-reader");
 
         let mut head: ServingHead = serde_json::from_str(include_str!(
-            "../../../../../fixtures/contracts/serving-head/head.json"
+            "../../../../fixtures/contracts/serving-head/head.json"
         ))
         .unwrap();
         head.namespace = "sim-reader".into();
@@ -691,7 +691,7 @@ impl Model for FlightCacheModel {
         let incarnation = format!("{:032x}", seed.max(1));
 
         let mut head: ServingHead = serde_json::from_str(include_str!(
-            "../../../../../fixtures/contracts/serving-head/head.json"
+            "../../../../fixtures/contracts/serving-head/head.json"
         ))
         .unwrap();
         head.namespace = ns.clone();
@@ -710,7 +710,7 @@ impl Model for FlightCacheModel {
             .unwrap();
 
         let mut policy_template: fyrr_core::publication::PolicyArtifact = serde_json::from_str(
-            include_str!("../../../../../fixtures/contracts/policy-artifact/valid.json"),
+            include_str!("../../../../fixtures/contracts/policy-artifact/valid.json"),
         )
         .unwrap();
         policy_template.namespace = ns;

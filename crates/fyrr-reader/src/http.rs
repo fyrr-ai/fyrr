@@ -1281,7 +1281,7 @@ pub(crate) async fn serve(
     };
     crate::metrics::set(&crate::metrics::OPEN_NAMESPACES, &[], 1);
     let api_keys_wake = Arc::new(tokio::sync::Notify::new());
-    let api_keys = crate::storage::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE)
+    let api_keys = crate::head_cache::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE)
         .with_stale_wake(api_keys_wake.clone());
     let admission = Served::admission_of(&reader, api_keys.clone());
     let budget = reader.namespace.budget.clone();

@@ -436,16 +436,15 @@ pub(super) async fn assert_prefixes(config: &Path) {
         *open.entry((at.source_id, at.kind)).or_insert(0) += 1;
     }
     assert!(open.values().all(|count| *count <= 2), "{open:?}");
-    let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
-        fyrr_reader::storage::artifact(
-            &loaded.config,
-            store.as_ref(),
-            &ns,
-            &head.incarnation,
-            &head.policy,
-        )
-        .await
-        .unwrap();
+    let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> = fyrr_reader::artifact(
+        &loaded.config,
+        store.as_ref(),
+        &ns,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await
+    .unwrap();
     let cursors: Vec<_> = store
         .list(Some(&ns.clone().join("cursors")))
         .try_collect()

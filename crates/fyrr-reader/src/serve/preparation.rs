@@ -143,7 +143,7 @@ pub(super) fn prepare_version(
                         == Some(crate::storage::test_store::VersionCheck::Held)
                 {
                     let policy: Arc<fyrr_core::publication::PolicyArtifact> =
-                        crate::storage::artifact(
+                        crate::head_cache::artifact(
                             config,
                             store.as_ref(),
                             root,

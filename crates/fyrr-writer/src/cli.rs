@@ -10,7 +10,8 @@ use fyrr_core::config::{self, LoadedConfig};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::exit;
 use fyrr_core::units::ConfigDuration;
-use fyrr_reader::storage::{StorageError, artifact, head_in, namespace_store};
+use fyrr_reader::artifact;
+use fyrr_reader::storage::{StorageError, head_in, namespace_store};
 
 use crate::python;
 use crate::sync::{self, SyncOptions};

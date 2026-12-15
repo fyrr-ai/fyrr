@@ -1,11 +1,12 @@
 //! The serving head and the immutable artifacts a reader shares between
 //! requests: the cached head reads and the artifacts read once per pointer.
 
-use super::StorageError;
-use super::control::{parse_stored, read_contract, unopened_head};
-use super::stores::{namespace_location, namespace_location_arc};
+use crate::storage::StorageError;
 #[cfg(feature = "test-store")]
-use super::test_store;
+use crate::storage::test_store;
+use crate::storage::{
+    namespace_location, namespace_location_arc, parse_stored, read_contract, unopened_head,
+};
 use fyrr_core::Contract;
 use fyrr_core::config::Config;
 use fyrr_core::identity::ApiKeysArtifact;
@@ -1229,3 +1230,5 @@ pub(super) fn hold_in(
 
 #[cfg(test)]
 mod sim_tests;
+#[cfg(test)]
+mod tests;

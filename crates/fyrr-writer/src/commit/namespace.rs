@@ -334,7 +334,7 @@ pub(crate) async fn rewritable_policy(
     root: &Path,
     head: &ServingHead,
 ) -> Result<PolicyArtifact> {
-    let mut policy: PolicyArtifact = (*fyrr_reader::storage::artifact_fresh::<PolicyArtifact>(
+    let mut policy: PolicyArtifact = (*fyrr_reader::artifact_fresh::<PolicyArtifact>(
         config,
         store,
         root,

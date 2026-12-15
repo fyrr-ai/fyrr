@@ -10,7 +10,8 @@ use fyrr_core::{
     limits::{Json, digest_json},
     publication::{PolicyArtifact, ServingHead},
 };
-use fyrr_reader::storage::{artifact, namespace_store};
+use fyrr_reader::artifact;
+use fyrr_reader::storage::namespace_store;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::future::Future;
 use std::sync::Arc;
