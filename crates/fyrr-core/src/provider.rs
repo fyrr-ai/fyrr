@@ -212,10 +212,11 @@ impl SdkVersion {
     /// The release part of an installed distribution version (`1.2`,
     /// `1.2.3`, `1.2.3rc1`, `1.2.3.post1`).
     pub fn parse_installed(text: &str) -> Result<Self, MalformedSdkVersion> {
-        let mut numbers = text.split('.').map_while(|part| {
-            let digits = part.bytes().take_while(u8::is_ascii_digit).count();
-            part[..digits].parse().ok()
-        });
+        // A suffix can itself contain dots and digits, as in 0.1+build.9.
+        let end = text
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(text.len());
+        let mut numbers = text[..end].split('.').map_while(|part| part.parse().ok());
         Ok(Self {
             major: numbers.next().ok_or(MalformedSdkVersion)?,
             minor: numbers.next().ok_or(MalformedSdkVersion)?,

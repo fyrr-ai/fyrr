@@ -80,7 +80,9 @@ def test_golden_fixtures_follow_the_major_rule(fixture: str, accepted: bool) -> 
 
 def test_malformed_versions_are_refused() -> None:
     assert contract_major("1.0") == 1
-    for bad in ["1", "a.b", "1.0.0"]:
+    assert contract_major("65535.65535") == 65535
+    assert accepts("1.65535")
+    for bad in ["1", "a.b", "1.0.0", "01.0", "1.01", "1.\u0660", "1.0\n", "65536.0", "1.65536"]:
         with pytest.raises(ValueError):
             contract_major(bad)
 
