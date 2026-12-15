@@ -628,6 +628,10 @@ async fn the_search_arguments_select_the_rows_of_their_former_sql() {
             .unwrap()
             .to_rfc3339()
     };
+    // The exclusive upper bound is 700 ns after row 99. The stored rows
+    // are whole hours apart, so the same rows qualify as before hour 100.
+    let fractional = chrono::DateTime::from_timestamp_micros(EPOCH + 99 * HOUR).unwrap()
+        + chrono::Duration::nanoseconds(700);
     let former = filters();
     for (name, arguments) in [
         ("source", json!({"sources": ["s0"]})),
@@ -635,6 +639,10 @@ async fn the_search_arguments_select_the_rows_of_their_former_sql() {
         (
             "time",
             json!({"updated_after": at(30), "updated_before": at(100)}),
+        ),
+        (
+            "time",
+            json!({"updated_after": at(30), "updated_before": fractional}),
         ),
         (
             "label",
@@ -948,6 +956,9 @@ async fn a_missing_attribute_matches_only_a_null_test() {
     let on_rank =
         |op: &str, value: serde_json::Value| json!({"field":"rank","op":op,"value":value});
     let on_flag = |op: &str, value: bool| json!({"field":"flag","op":op,"value":value});
+    let boundary = EPOCH + 61 * HOUR;
+    let between = chrono::DateTime::from_timestamp_micros(boundary).unwrap()
+        + chrono::Duration::nanoseconds(1);
     let after = EPOCH + 60 * HOUR;
     let after_text = chrono::DateTime::from_timestamp_micros(after)
         .unwrap()
@@ -1012,6 +1023,16 @@ async fn a_missing_attribute_matches_only_a_null_test() {
             "datetime gt",
             json!({"field":"seen","op":"gt","value":after_text}),
             Box::new(move |r| seen(r).is_some_and(|v| v > after)),
+        ),
+        (
+            "datetime lt between microseconds",
+            json!({"field":"seen","op":"lt","value":between}),
+            Box::new(move |r| seen(r).is_some_and(|v| v <= boundary)),
+        ),
+        (
+            "datetime gte between microseconds",
+            json!({"field":"seen","op":"gte","value":between}),
+            Box::new(move |r| seen(r).is_some_and(|v| v > boundary)),
         ),
         (
             "datetime null",

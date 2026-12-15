@@ -639,7 +639,19 @@ fn strip_numeric_formats(value: &mut Value) {
     }
 }
 
-fn tool(name: &str, description: String, input: Value, output: Value, title: &str) -> Value {
+fn tool(name: &str, description: String, mut input: Value, output: Value, title: &str) -> Value {
+    // Only the published read tools narrow the comparison value here. The
+    // request decoder also walks write conditions, which allow row references.
+    if let Some(variants) = input
+        .pointer_mut("/$defs/Filter/anyOf")
+        .and_then(Value::as_array_mut)
+    {
+        for variant in variants {
+            if let Some(value) = variant.pointer_mut("/properties/value") {
+                *value = crate::schemas::filter_value(&crate::schemas::filter_scalar());
+            }
+        }
+    }
     json!({"name":name,"description":description,"inputSchema":input,"outputSchema":output,"annotations":{"title":title,"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"_meta":{META_SCHEMA_VERSION_KEY:MCP_CONTRACT_VERSION.to_string()}})
 }
 

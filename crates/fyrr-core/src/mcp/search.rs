@@ -180,7 +180,9 @@ impl SearchInput {
         }
         for (op, bound) in [(Op::Gt, self.updated_after), (Op::Lt, self.updated_before)] {
             if let Some(bound) = bound {
-                terms.push(compare("updated_at", op, json!(bound)));
+                // Keep the instant until the comparison is compiled. McpTime's
+                // output format drops fractions below a microsecond.
+                terms.push(compare("updated_at", op, json!(bound.0)));
             }
         }
         for attribute in self.attributes.iter().flatten() {

@@ -1,4 +1,4 @@
-//! MCP tool contracts: the static `tools/list` stays within 16 KiB,
+//! MCP tool contracts: the static `tools/list` stays within 21 KiB,
 //! carries the required annotations, wording and effective limits, and the
 //! example requests and responses round-trip through the Rust types and match
 //! the published tool schemas.
@@ -615,7 +615,21 @@ fn validation_enforces_bytes_relations_and_bounds() {
     assert!(!filter(nested(MAX_FILTER_DEPTH + 1)));
     // Group, field and value bounds.
     let compare = |field: &str, value: Value| json!({"field":field,"op":"in","value":value});
-    assert!(filter(compare("f", json!(vec!["v"; MAX_FILTER_VALUES]))));
+    let schemas = ["search", "aggregate"].map(|name| {
+        let input = tool(name)["inputSchema"].clone();
+        let validator = jsonschema::validator_for(&input).unwrap();
+        let example = common::read_json(&format!("fixtures/mcp/examples/{name}-input.json"));
+        (validator, example)
+    });
+    let accepted = |value: &Value, valid: bool| {
+        assert_eq!(filter(value.clone()), valid, "{value}");
+        for (schema, example) in &schemas {
+            let mut input = example.clone();
+            input["filter"] = value.clone();
+            assert_eq!(schema.is_valid(&input), valid, "{value}");
+        }
+    };
+    accepted(&compare("f", json!(vec!["v"; MAX_FILTER_VALUES])), true);
     assert!(filter(compare(&"f".repeat(128), json!("é".repeat(2048)))));
     for bad in [
         json!({"and":[]}),
@@ -627,14 +641,16 @@ fn validation_enforces_bytes_relations_and_bounds() {
         compare("f", json!([])),
         compare("f", json!([["v"]])),
         compare("f", json!({"v": 1})),
-        compare("f", json!("é".repeat(2049))),
+        compare("f", json!("a".repeat(4097))),
     ] {
-        assert!(!filter(bad.clone()), "{bad}");
+        accepted(&bad, false);
     }
+    // JSON Schema maxLength counts characters, while the parser limits bytes.
+    assert!(!filter(compare("f", json!("é".repeat(2049)))));
     // Only a write condition may refer to a value of the incoming row.
     let condition = |value: Value| json!({"not":{"field":"price","op":"lt","value":value}});
     let reference = condition(json!({"row":"price"}));
-    assert!(!filter(reference.clone()));
+    accepted(&reference, false);
     let write = |condition: Value| {
         serde_json::from_value::<WriteRequest>(json!({"conditions":{"a":condition}}))
     };
@@ -686,6 +702,11 @@ fn the_filter_arguments_compile_to_one_tree() {
         })
     };
     assert_eq!(tree(json!({"query":"x"})), None);
+    let bound = "2026-09-30T09:41:12.000000700Z";
+    assert_eq!(
+        tree(json!({"query":"x","updated_before":bound})),
+        Some(compare("updated_at", Op::Lt, json!(bound)))
+    );
     // One argument is the tree itself.
     assert_eq!(
         tree(json!({"query":"x","projects":["a","b"]})),

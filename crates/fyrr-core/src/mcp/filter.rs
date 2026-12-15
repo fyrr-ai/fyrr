@@ -16,9 +16,17 @@ use crate::limits::mcp::*;
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Filter {
-    And { and: Vec<Filter> },
-    Or { or: Vec<Filter> },
-    Not { not: Box<Filter> },
+    And {
+        #[schemars(length(min = 1))]
+        and: Vec<Filter>,
+    },
+    Or {
+        #[schemars(length(min = 1))]
+        or: Vec<Filter>,
+    },
+    Not {
+        not: Box<Filter>,
+    },
     Compare(Comparison),
 }
 

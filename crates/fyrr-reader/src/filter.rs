@@ -81,6 +81,17 @@ fn comparison_sql(comparison: &Comparison, attributes: &AttributeSchema) -> Resu
         Op::Gt => ">",
         Op::Gte => ">=",
     };
+    if kind == AttributeType::Datetime {
+        // For a bound between stored microseconds, < t means <= floor(t)
+        // and >= t means > floor(t). No rounding past year 9999.
+        let (stamp, exact) = timestamp(value)?;
+        let symbol = match (op, exact) {
+            (Op::Lt, false) => "<=",
+            (Op::Gte, false) => ">",
+            _ => symbol,
+        };
+        return Ok(format!("{column} {symbol} {stamp}"));
+    }
     Ok(format!("{column} {symbol} {}", literal(kind, value)?))
 }
 
@@ -232,6 +243,19 @@ fn literals(kind: AttributeType, values: &Value) -> Result<Vec<String>> {
     values.iter().map(|value| literal(kind, value)).collect()
 }
 
+/// The stored microsecond literal and whether it represents the input exactly.
+/// A bare timestamp literal is nanoseconds and overflows past the year 2262.
+fn timestamp(value: &Value) -> Result<(String, bool)> {
+    let time = value
+        .as_str()
+        .and_then(parse_datetime)
+        .ok_or(InvalidArgument)?;
+    Ok((
+        format!("timestamp(6) '{}'", time.format("%Y-%m-%d %H:%M:%S%.6f")),
+        time.timestamp_subsec_nanos().is_multiple_of(1_000),
+    ))
+}
+
 fn literal(kind: AttributeType, value: &Value) -> Result<String> {
     match (kind, value) {
         (AttributeType::String, Value::String(text)) => Ok(sql(text)),
@@ -257,15 +281,7 @@ fn literal(kind: AttributeType, value: &Value) -> Result<String> {
                 hex::encode(bytes)
             ))
         }
-        (AttributeType::Datetime, Value::String(text)) => {
-            let time = parse_datetime(text).ok_or(InvalidArgument)?;
-            Ok(format!(
-                // Microseconds, as stored: a bare literal is nanoseconds and
-                // overflows past the year 2262.
-                "timestamp(6) '{}'",
-                time.format("%Y-%m-%d %H:%M:%S%.6f")
-            ))
-        }
+        (AttributeType::Datetime, _) => timestamp(value).map(|(stamp, _)| stamp),
         _ => Err(InvalidArgument),
     }
 }

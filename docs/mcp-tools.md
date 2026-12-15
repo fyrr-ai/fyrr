@@ -134,6 +134,11 @@ also after its offset is applied. Any other field, value or operator is
 `uuid` a string of 8-4-4-4-12 hexadecimal digits. A `bytes` attribute cannot be
 filtered: any comparison, even with `null`, is `invalid_argument`.
 
+Datetime columns store whole microseconds. Range comparisons (`lt`, `lte`,
+`gt`, `gte`, `updated_before` and `updated_after`) keep the precision of the
+bound through nanoseconds. A row at `09:41:12Z` is before `09:41:12.000000700Z`.
+Equality and list membership compare at the stored precision.
+
 A filter or a sort on an attribute that has no index, because its schema says
 `index = false` or because the index is not built yet, is answered by a scan of
 the column, bounded by the request's `deadline_ms`
