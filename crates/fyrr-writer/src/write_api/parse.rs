@@ -996,10 +996,25 @@ pub(super) fn inferred_attributes(
         let Ok(row) = read::<BTreeMap<String, &RawValue>>(raw) else {
             continue;
         };
-        for (name, value) in row {
+        for (name, raw) in row {
             if !reserved(&name) && !schema.contains_key(&name) {
-                let value =
-                    serde_json::from_str(value.get()).map_err(|_| ApiError::BODY_INVALID)?;
+                let value = read::<Value>(raw)?;
+                // serde_json promotes integer overflow to f64. Only the first
+                // element determines an array's type. Inspect that number's
+                // spelling before a rounded value can declare a float column.
+                if value.get(0).unwrap_or(&value).is_f64() {
+                    let text = raw.get();
+                    let first = text
+                        .strip_prefix('[')
+                        .unwrap_or(text)
+                        .split([',', ']'])
+                        .next()
+                        .unwrap_or_default()
+                        .trim_ascii();
+                    if first != "-0" && !first.contains(['.', 'e', 'E']) {
+                        return Err(fyrr_core::attributes::AttributeError::ValueInvalid.into());
+                    }
+                }
                 fyrr_core::attributes::resolve(&mut schema, &name, &value)?;
             }
         }
