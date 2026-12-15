@@ -189,7 +189,8 @@ class Notion(Connector[Settings, Scope]):
         updated = change.metadata.updated_at
         if days is None or updated is None:
             return True
-        return updated > datetime.now(UTC) - timedelta(days=days) + timedelta(hours=1)
+        age = datetime.now(UTC) - updated + timedelta(hours=1)
+        return age.days < days
 
     def _done(self, ref: Ref, batch: tuple[str, ...]) -> bool:
         """Whether a row a continued walk passes over was handed over before."""

@@ -115,7 +115,8 @@ impl Preparation<'_> {
                         .as_ref()
                         .and_then(|m| m.updated_at)
                         .is_some_and(|updated| {
-                            updated < fyrr_core::clock::now() - chrono::Duration::days(days as i64)
+                            fyrr_core::clock::now() - updated
+                                > chrono::Duration::days(i64::from(days))
                         })
                 })
             {
