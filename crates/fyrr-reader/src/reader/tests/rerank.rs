@@ -1,0 +1,159 @@
+use super::*;
+
+fn row(index: usize, score: f64) -> Candidate {
+    Candidate {
+        row_id: index as u64,
+        source: "a".into(),
+        root: index.to_string(),
+        record: Some("0".into()),
+        score,
+        lexical: None,
+        distance: None,
+    }
+}
+
+#[test]
+fn pilot_score_blend_and_raw_endpoints_have_stable_ties() {
+    let fusion = vec![row(0, 0.9), row(1, 0.6), row(2, 0.1)];
+    let scores = [0.2, 0.8, 0.9];
+    let mut rows = fusion.clone();
+    blend(&mut rows, &scores, 0.5);
+    // Pilot analyze.z: zf=[.752331956,.550341648,.212074818],
+    // zr=[.197545423,.632664646,.703685971]; mixing puts index 1 first.
+    assert_eq!(rows.iter().map(|r| r.row_id).collect::<Vec<_>>(), [1, 0, 2]);
+    blend(&mut rows, &[0.2, 0.8, 0.9], 0.0);
+    assert_eq!(rows[0].row_id, 1);
+    let mut rows = fusion.clone();
+    blend(&mut rows, &scores, 1.0);
+    assert_eq!(rows.iter().map(|r| r.row_id).collect::<Vec<_>>(), [2, 1, 0]);
+    let mut rows = fusion.clone();
+    assert!(
+        normalized(&[f64::MAX, f64::MAX, -f64::MAX])
+            .iter()
+            .all(|score| score.is_finite())
+    );
+    blend(&mut rows, &[f64::MAX, f64::MAX, -f64::MAX], 0.5);
+    assert_eq!(rows[0].row_id, 0);
+    let mut rows = fusion;
+    blend(&mut rows, &[1.0, 1.0, 1.0], 1.0);
+    assert_eq!(rows.iter().map(|r| r.row_id).collect::<Vec<_>>(), [0, 1, 2]);
+    blend(&mut rows, &[0.0, -0.0, 0.0], 1.0);
+    assert_eq!(rows.iter().map(|r| r.row_id).collect::<Vec<_>>(), [0, 1, 2]);
+}
+
+#[test]
+fn text_window_is_bounded_term_seeking_and_utf8_safe() {
+    assert_eq!(
+        window("short text", &terms("text"), Some(200)),
+        "short text"
+    );
+    let long = format!("{}needle haystack{}", "a ".repeat(400), " b".repeat(400));
+    assert_eq!(window(&long, &terms("needle"), None), long);
+    let chosen = window(&long, &terms("Needle"), Some(300));
+    assert_eq!(chosen.chars().count(), 300);
+    assert!(chosen.contains("needle"));
+    // No query term anywhere: the head is kept.
+    assert_eq!(window(&long, &terms("absent"), Some(300)), &long[..300]);
+    let wide = "é".repeat(500) + " cible " + &"ü".repeat(500);
+    let chosen = window(&wide, &terms("cible"), Some(240));
+    assert_eq!(chosen.chars().count(), 240);
+    assert!(chosen.contains("cible"));
+    let tail = "x".repeat(300) + " needle";
+    assert!(window(&tail, &terms("needle"), Some(200)).ends_with("needle"));
+}
+
+/// `window` as it scanned every window's text again, the reference the one
+/// pass must equal.
+fn window_by_scan<'a>(text: &'a str, query: &str, chars: usize) -> &'a str {
+    let bounds: Vec<usize> = text
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let count = bounds.len() - 1;
+    if count <= chars {
+        return text;
+    }
+    let wanted = terms(query);
+    let mut best = (0, 0);
+    for start in (0..count - chars)
+        .step_by((chars / 3).max(1))
+        .chain(std::iter::once(count - chars))
+    {
+        let found = terms(&text[bounds[start]..bounds[start + chars]])
+            .iter()
+            .filter(|term| wanted.binary_search(term).is_ok())
+            .count();
+        if found > best.0 {
+            best = (found, start);
+        }
+    }
+    &text[bounds[best.1]..bounds[best.1 + chars]]
+}
+
+/// Words a window cuts count by their part inside it, as a scan of the
+/// window's text finds them: in non-ASCII text, with `İ`, a final sigma, CJK,
+/// a no-break space, and words of 39 and 40 bytes.
+#[test]
+fn the_window_is_the_one_a_scan_of_each_window_finds() {
+    let (short, long, wide) = ("a".repeat(39), "a".repeat(40), "é".repeat(20));
+    let edges = format!("{short} {long}");
+    let words = [
+        "needle",
+        "Needle",
+        "NEEDLE",
+        "edle",
+        "nee",
+        "İstanbul",
+        "istanbul",
+        "ΟΔΟΣ",
+        "οδοσ",
+        "Straße",
+        "東京大阪",
+        "東京",
+        "café",
+        "naïve",
+        "x_y",
+        "3.14",
+        "a\u{a0}b",
+        "end.",
+        &short,
+        &long,
+        &wide,
+        "haystack",
+        "—",
+        "",
+    ];
+    let queries = [
+        "needle",
+        "İstanbul Straße",
+        "οδος ΟΔΟΣ 東京大阪",
+        "edle nee café",
+        &edges,
+        "absent",
+        "a b 3 14 x y",
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % below as u64).unwrap()
+    };
+    for _ in 0..200 {
+        let mut text = String::new();
+        for _ in 0..next(120) {
+            text.push_str(words[next(words.len())]);
+            text.push_str([" ", "  ", ". ", "\u{a0}", ",", "\n"][next(6)]);
+        }
+        for query in queries {
+            let wanted = terms(query);
+            for chars in [1, 2, 3, 7, 20, 41, 100, 333] {
+                let chosen = window(&text, &wanted, Some(chars));
+                let reference = window_by_scan(&text, query, chars);
+                let at = |part: &str| (part.as_ptr() as usize - text.as_ptr() as usize, part.len());
+                assert_eq!(at(chosen), at(reference), "{chars} {query:?} {text:?}");
+            }
+        }
+    }
+}

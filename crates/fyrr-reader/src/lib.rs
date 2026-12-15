@@ -24,7 +24,6 @@ pub mod metrics;
 mod mirror;
 mod provider;
 mod readiness;
-mod rerank;
 mod response_budget;
 mod retrieval;
 mod routing;

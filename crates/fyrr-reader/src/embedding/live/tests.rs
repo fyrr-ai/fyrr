@@ -1084,7 +1084,8 @@ fn shutting_down_one_runtime_does_not_break_another_runtimes_provider_calls() {
             .await;
         work.vectors.remove(0)
     };
-    let rerank_once = |rr: Arc<crate::rerank::Reranker>, cfg: fyrr_core::config::RerankConfig| async move {
+    let rerank_once = |rr: Arc<crate::provider::rerank::Reranker>,
+                       cfg: fyrr_core::config::RerankConfig| async move {
         let deadline = Instant::now() + Duration::from_secs(10);
         rr.scores(&cfg, "q", vec!["doc".into()], deadline, async { Ok(()) })
             .await
