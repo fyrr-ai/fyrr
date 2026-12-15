@@ -695,8 +695,9 @@ impl PreparedReader {
             let (mut rows, mut by_index) = if let Some((plan, candidates, pool, found, cut)) =
                 routed
             {
-                // A walk the earlier stop cut short has one pass: a pool that
-                // grows would search and rescore more than the walk without it.
+                // A pass in which the earlier stop cut a walk short is the
+                // last: a pool that grows would search and rescore more than
+                // the walk without it.
                 match self
                     .refine_dense_candidates(vector, candidates, wanted, k, pool, !cut, telemetry)
                     .await?

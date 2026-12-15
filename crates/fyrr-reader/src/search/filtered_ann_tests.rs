@@ -295,9 +295,10 @@ async fn probe_widening_on_storage() {
             searches_less(&widened, &widened_dense(&mut reader, UNFILTERED, 1.0).await);
         }
         // A caller who may read `allowed` and `tenth`, 55 % of the rows. Its
-        // walk needs 3 partitions and 40 rows, about 18 rows per partition:
-        // two partitions hold too few rows, the third meets both conditions.
-        // A partition limit that alone ends a walk is covered by the
+        // walk needs 3 partitions and 40 rows, about 18 rows per partition
+        // on average. Where its walk stops depends on how the rows fall into
+        // the nearest partitions, so the case asserts only the comparison
+        // with `1`. A partition limit that alone ends a walk is covered by the
         // `routing` unit tests. A request filter keeps the walk of the rule
         // of `1`.
         Some(922) => {
