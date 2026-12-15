@@ -1,7 +1,7 @@
 //! Permission-aware partition selection with Lance native search and refinement.
 use crate::telemetry::{emit, micros};
-use crate::tools::revision as record_revision;
 use fyrr_core::layout::NamespaceLayout as Layout;
+use fyrr_core::limits::record_revision;
 
 use crate::embedding::{self, digest};
 use crate::error::*;

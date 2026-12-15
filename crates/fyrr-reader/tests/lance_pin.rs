@@ -1719,7 +1719,7 @@ async fn multivector_query_on_ivf_rq_ranks_the_true_rows_under_a_mask() {
 /// of one value in an array, with the attribute's index and without it, for
 /// either sign of the literal. `array_has_any` and `array_has_all` tell the two
 /// zeros apart, so a filter writes both of them: when a count below changes, drop
-/// that from `tools/filters.rs`.
+/// that from `filter.rs`.
 #[tokio::test]
 async fn a_negative_zero_is_the_zero_a_filter_asks_for() {
     use lance_index::scalar::ScalarIndexParams;
