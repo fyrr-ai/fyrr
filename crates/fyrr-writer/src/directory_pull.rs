@@ -351,9 +351,7 @@ async fn keycloak(
             .ok_or(WriterError::DirectoryEndpointInvalid)?,
     )?;
     let realm = settings
-        .realm
-        .as_deref()
-        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .keycloak_realm()
         .ok_or(WriterError::DirectoryEndpointInvalid)?;
     let issuer = settings
         .subject_issuer()

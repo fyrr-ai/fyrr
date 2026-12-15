@@ -22,6 +22,8 @@ pub const SOURCE_ID_PATTERN: &str = r"^[a-z0-9][a-z0-9_-]{0,62}$";
 /// The longest source ID [`SOURCE_ID_PATTERN`] allows; none of its characters
 /// is escaped in JSON.
 pub(crate) const SOURCE_ID_MAX_BYTES: usize = 63;
+/// The longest bearer token any route takes: 16 KiB.
+pub const MAX_BEARER_BYTES: usize = 16 * 1024;
 /// Connector provider names.
 pub const PROVIDER_PATTERN: &str = r"^[a-z0-9][a-z0-9-]{0,62}$";
 /// Bit widths Lance accepts for an IVF_RQ index.

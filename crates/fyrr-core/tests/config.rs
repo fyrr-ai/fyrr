@@ -375,13 +375,22 @@ fn unknown_fields_are_rejected() {
 /// a mistyped one is refused, not dropped for its default. The declared ones pass.
 #[test]
 fn unknown_write_api_keys_are_rejected() {
-    let file = |keys: &str| parse(&format!("{MINIMAL}\n[namespace.write_api]\n{keys}")).unwrap();
+    let schema = jsonschema::validator_for(&fyrr_core::schemas::config_schema()).unwrap();
+    let file = |keys: &str, valid: bool| {
+        let text = format!("{MINIMAL}\n[namespace.write_api]\n{keys}");
+        assert_eq!(
+            schema.is_valid(&toml::from_str(&text).unwrap()),
+            valid,
+            "{keys}"
+        );
+        parse(&text).unwrap()
+    };
     for (keys, key) in [
         ("text_atribute = \"body\"", "text_atribute"),
         ("opn = true", "opn"),
         ("open = true\nextra = { nested = 1 }", "extra"),
     ] {
-        let issues = errors(&file(keys));
+        let issues = errors(&file(keys, false));
         assert!(
             issues.iter().any(
                 |issue| issue.contains(&format!("namespace.write_api.{key}"))
@@ -390,7 +399,7 @@ fn unknown_write_api_keys_are_rejected() {
             "{keys}: {issues:?}"
         );
     }
-    let declared = file("text_attribute = \"body\"\nopen = true");
+    let declared = file("text_attribute = \"body\"\nopen = true", true);
     assert_eq!(errors(&declared), Vec::<String>::new());
     let settings = declared.config.namespace.settings.write_api.unwrap();
     assert_eq!(
@@ -545,6 +554,17 @@ fn secrets_in_the_file_are_refused_without_echo() {
 /// some names; `config check` must say so instead of the host failing to start.
 #[test]
 fn credential_names_the_provider_host_refuses_are_configuration_errors() {
+    assert_error(
+        "[writer.credentials]\nlower = 'stored'",
+        "writer.credentials",
+    );
+    let invalid = parse(&format!(
+        "{MINIMAL}\n[[sources]]\nid='s'\ntype='custom'\n[sources.settings]\nsite={{env='lower'}}"
+    ))
+    .unwrap();
+    let mut references = Vec::new();
+    fyrr_core::config::env_references("", &invalid.config.sources[0].settings, &mut references);
+    assert!(references.is_empty());
     let long = "L".repeat(257);
     for name in [
         "PATH",
@@ -1057,7 +1077,8 @@ fn api_keys_need_a_name_readers_and_a_well_formed_unique_secret() {
         "a key states readers, nothing else"
     );
 
-    for good in [KEY_A, KEY_B] {
+    let longest = format!("{KEY_A}{}", "x".repeat(16 * 1024 - KEY_A.len()));
+    for good in [KEY_A, KEY_B, &longest] {
         assert!(fyrr_core::config::is_api_key_secret(good), "{good}");
     }
     for bad in [
@@ -1065,6 +1086,7 @@ fn api_keys_need_a_name_readers_and_a_well_formed_unique_secret() {
         "fyrr_key_",
         "aB3_Zk9Qm7aB3_Zk9Qm7aB3_Zk9Qm7aB3_Zk9Qm7aB3",
         &KEY_A[..KEY_A.len() - 1],
+        &format!("{longest}x"),
         &format!("{KEY_A}!"),
         &format!("{KEY_A} "),
         &format!("{KEY_A}\n"),
@@ -2167,6 +2189,20 @@ const KEYCLOAK_DIRECTORY: &str = "[identity.directory]\nprovider = \"keycloak\"\
 #[test]
 fn keycloak_directory_derives_oidc_issuer_profile_and_keys() {
     let base = encrypted();
+    let directory = |text: &str| errors(&parse(&format!("{base}\n{text}")).unwrap());
+    for (bytes, valid) in [(0, false), (1, true), (256, true), (257, false)] {
+        let config = KEYCLOAK_DIRECTORY.replace("acme", &"r".repeat(bytes));
+        let issues = directory(&config);
+        assert_eq!(issues.is_empty(), valid, "{bytes}: {issues:?}");
+    }
+    let insecure = directory(&format!(
+        "{KEYCLOAK_DIRECTORY}issuer = 'http://login.example'"
+    ));
+    assert!(
+        insecure
+            .iter()
+            .any(|e| e.contains("identity.directory.issuer"))
+    );
     let derived = parse(&format!(
         "{base}\n{KEYCLOAK_DIRECTORY}[identity.oidc]\naudience = \"fyrr\"\n"
     ))

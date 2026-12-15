@@ -80,9 +80,7 @@ pub fn host_env_refusal(name: &str) -> Option<&'static str> {
 /// or `scope`, as (path, name): the one walk that `config check` and the writer
 /// worker, which delivers the stored credentials, both use.
 pub fn env_references(path: &str, map: &Map<String, Value>, found: &mut Vec<(String, String)>) {
-    if map.len() == 1
-        && let Some(name) = map.get("env").and_then(Value::as_str)
-    {
+    if let Some(name) = env_name(map) {
         found.push((path.to_owned(), name.to_owned()));
     } else {
         for (key, child) in map {
@@ -270,11 +268,12 @@ fn find_inline_secrets(
 }
 
 pub fn is_secret_ref_object(object: &Map<String, Value>) -> bool {
-    object.len() == 1
-        && object
-            .get("env")
-            .and_then(Value::as_str)
-            .is_some_and(valid_env_name)
+    env_name(object).is_some()
+}
+
+fn env_name(object: &Map<String, Value>) -> Option<&str> {
+    let name = object.get("env")?.as_str()?;
+    (object.len() == 1 && valid_env_name(name)).then_some(name)
 }
 
 pub(super) fn as_secret_ref(value: &toml::Value) -> Option<SecretRef> {

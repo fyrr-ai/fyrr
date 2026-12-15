@@ -40,7 +40,7 @@ walks through it.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `name` | required | Unique ID like a source ID (`[a-z0-9][a-z0-9_-]{0,62}`). It names the key in this file; the artifacts hold only its hash. |
-| `key` | required | `{ env = "VAR" }`: the secret, `fyrr_key_` followed by at least 43 characters from `[A-Za-z0-9_-]`. Generate it with `echo "fyrr_key_$(openssl rand -hex 32)"`. Every key needs its own value. |
+| `key` | required | `{ env = "VAR" }`: the secret, `fyrr_key_` followed by at least 43 characters from `[A-Za-z0-9_-]`. Generate it with `echo "fyrr_key_$(openssl rand -hex 32)"`. Every key needs its own value of at most 16 KiB including the prefix. |
 | `readers` | `[]` | Required with the `read` role: at least one reader token (`usr:<id>`, `grp:<id>`) the key acts with, as `stdio_readers`, including source-scoped tokens for `permissions = "sync"` sources. A key without the `read` role needs none. |
 | `roles` | `["read"]` | What the key may do over HTTP: `read` (search and fetch, over `/mcp` and the [JSON API](http-api.md)), `write`, `list` and `admin`. At least one. A route whose role the key lacks answers `403 forbidden`. `admin` allows `DELETE /v1/namespaces/{namespace}` on the writer's administration listener, which [deletes the namespace](http-api.md#deleting-a-namespace) and its data; the name must be repeated in the JSON body (`{"namespace":"NAME"}`). It also allows `PATCH /v1/namespaces/{namespace}` there with `{"read_only":true}`, which [freezes the namespace](http-api.md#freezing-a-namespace) (`false` thaws it). `list` or `admin` allows `GET /v1/namespaces/{namespace}` on the reader, the [namespace report](http-api.md#namespace-report), and `GET /v1/namespaces`, the [namespace list](http-api.md#listing-namespaces), which shows the names under the key's `namespace_prefix` only. `admin` with `read` allows `POST /v1/namespaces/{namespace}/recall`, the [recall report](http-api.md#recall) of the vector index. Only `read`, `list` and `admin` have reader routes today; the other roles are granted so that later routes need no new key. |
 | `namespace_prefix` | absent | The key acts only in namespaces whose name starts with this (at most 63 characters from `[a-z0-9-]`). In any other namespace it answers `403 forbidden`. |
@@ -96,9 +96,9 @@ not need either, so removing the last key still publishes and revokes it.
 | `sync_interval` | `15m` | Pull interval of `writer serve` for the `keycloak` and `snapshot` providers. SCIM pushes need none. |
 | `credentials` | absent | `{ env = "VAR" }`: a Keycloak admin bearer token, a Keycloak client secret when `client_id` is set, or the SCIM [provider](architecture.md#terms) credential. |
 | `endpoint` | absent | Keycloak base URL (HTTPS, or explicitly allowed loopback). |
-| `realm` | absent | Keycloak realm. |
+| `realm` | absent | Keycloak requires a nonempty realm of at most 256 bytes. |
 | `client_id` | absent | Optional Keycloak service-account client. |
-| `issuer` | absent | Issuer under which the directory binds OIDC subjects; required for SCIM. A Keycloak directory without it uses `<endpoint>/realms/<realm>`. |
+| `issuer` | absent | Issuer under which the directory binds OIDC subjects; required for SCIM. For Keycloak use HTTPS or loopback HTTP. A Keycloak directory without it uses `<endpoint>/realms/<realm>`. |
 | `verified_domains` | `[]` | Corporate e-mail domains accepted for canonical users; required for SCIM and Keycloak. Slack and Jira sources without `settings.corporate_domains` use the same list. |
 | `snapshot_file` | absent | A complete directory snapshot file for `provider = "snapshot"`. |
 | `max_clock_skew` | `10m` | How far the clock of the machine that builds `snapshot_file` may run ahead of the writer's. At most `24h`. A copy behind a recovery gate takes the file for a directory read after the copy only when its `built_at` is later than the latest of the copy (`copied_at`), its rights (`rights_as_of`) and the directory it carried, by more than this ([Backup and copy](operations.md#backup-and-copy)). |

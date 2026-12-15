@@ -16,12 +16,13 @@ const API_KEY_MIN_RANDOM: usize = 43;
 /// characters from `[A-Za-z0-9_-]`. The shape does not prove the secret is
 /// random; generating it from a random source does.
 pub fn is_api_key_secret(text: &str) -> bool {
-    text.strip_prefix(API_KEY_PREFIX).is_some_and(|random| {
-        random.len() >= API_KEY_MIN_RANDOM
-            && random
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    })
+    text.len() <= MAX_BEARER_BYTES
+        && text.strip_prefix(API_KEY_PREFIX).is_some_and(|random| {
+            random.len() >= API_KEY_MIN_RANDOM
+                && random
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
 }
 
 /// What an API key may do over HTTP: `read` searches, fetches, aggregates and
@@ -97,7 +98,7 @@ impl LoadedConfig {
                 issues.push(Issue::error(
                     path,
                     format!(
-                        "must be {API_KEY_PREFIX} followed by at least {API_KEY_MIN_RANDOM} characters from [A-Za-z0-9_-]; generate it with `echo \"{API_KEY_PREFIX}$(openssl rand -hex 32)\"`"
+                        "must be {API_KEY_PREFIX} followed by at least {API_KEY_MIN_RANDOM} characters from [A-Za-z0-9_-], at most {MAX_BEARER_BYTES} bytes in total; generate it with `echo \"{API_KEY_PREFIX}$(openssl rand -hex 32)\"`"
                     ),
                 ));
             } else if let Some((other, _)) = seen.iter().find(|(_, other)| *other == secret) {

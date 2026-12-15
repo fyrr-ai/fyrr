@@ -68,6 +68,13 @@ pub(super) fn derive_defaults(config: &mut Config, raw: &toml::Table) {
 }
 
 impl DirectoryConfig {
+    /// A realm usable by the Keycloak directory pull.
+    pub fn keycloak_realm(&self) -> Option<&str> {
+        self.realm
+            .as_deref()
+            .filter(|realm| (1..=256).contains(&realm.len()))
+    }
+
     /// The issuer under which the directory binds OIDC subjects: `issuer`,
     /// or for Keycloak without it `<endpoint>/realms/<realm>`. `None` for
     /// directories that bind no single issuer.
@@ -75,7 +82,7 @@ impl DirectoryConfig {
         match self.provider {
             DirectoryProvider::Keycloak => self.issuer.clone().or_else(|| {
                 let mut url = url::Url::parse(self.endpoint.as_deref()?).ok()?;
-                let realm = self.realm.as_deref().filter(|realm| !realm.is_empty())?;
+                let realm = self.keycloak_realm()?;
                 url.path_segments_mut()
                     .ok()?
                     .pop_if_empty()
