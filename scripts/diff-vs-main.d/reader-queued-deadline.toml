@@ -1,14 +1,5 @@
-# A request that waits in the reader's queue behind `reader.concurrency`
-# pending requests (#399 N115): with a concurrency of 1, a strong read A waits
-# for a version check whose read of the head takes 5 s, and C, with a deadline
-# of 500 ms, waits in the queue behind A. Main answers C only when A leaves,
-# about 5 s later; C's own deadline passed long before. Which requests run,
-# in which order, and every other answer must stay main's; C is answered at
-# its deadline, with the error its deadline means.
-
-[[expect]]
-match = '^C waits behind A \| (answer: "timed out" -> -|answer\.error: - -> "deadline_exceeded")$'
-why = "C answers `deadline_exceeded` at its deadline; main's answer is still to come when the client stops waiting"
+# With concurrency one, A occupies the pending queue during a version
+# check. C must receive deadline_exceeded while that check is still held.
 
 [fixture]
 documents = 8
@@ -57,28 +48,55 @@ name = "start the reader"
 background = "reader"
 host = "worker"
 run = ["reader", "serve"]
-ready = "/readyz"
+ready = { path = "/readyz", field = "warm_ready" }
 snapshot = false
 
-# A strong read waits for a version check that started after it arrived; the
-# check's read of the head takes 5 s.
+# Wait for warm_ready so warming cannot consume either head read. The
+# first admits A. The second runs A's version check. Hold it until C
+# answers at its 500 ms deadline or the client times out after 3 s.
 [[step]]
 name = "A waits for a slow check"
 http = { async = "a", method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 60000 } }
-events = [{ method = "GET", path = 'head\.json$', nth = 2, do = "sleep", seconds = 5 }]
 snapshot = false
 
-# C's deadline passes after 0.5 s; an answer later than 3 s is "timed out".
-[[step]]
-name = "C waits behind A"
-sleep = 0.5
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 500 }, timeout = 3 }
-requests = false
-snapshot = false
+[[step.events]]
+method = "GET"
+path = 'head\.json$'
+nth = 2
+do = "run"
+steps = [{ name = "C waits behind A", http = { method = "POST", want = 408, path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 500 }, timeout = 3 }, requests = false, snapshot = false }]
 
 [[step]]
 name = "A's answer"
 collect = "a"
+snapshot = false
+
+# Hold one MCP call so its ID stays registered through the duplicate and cancellation.
+[[step]]
+name = "an MCP call waits for its embedding"
+embeddings = "hold"
+http = { async = "m", method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/call", params = { name = "search", arguments = { query = "held mcp query", output = "metadata", deadline_ms = 60000 } } } }
+snapshot = false
+
+[[step]]
+name = "its ID again is refused"
+wait_held = 1
+http = { method = "POST", path = "/mcp", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
+snapshot = false
+
+[[step]]
+name = "cancel the waiting call"
+http = { method = "POST", path = "/mcp", want = 202, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = 1 } } }
+snapshot = false
+
+[[step]]
+name = "the cancelled call's answer"
+collect = "m"
+snapshot = false
+
+[[step]]
+name = "release the embedding"
+embeddings = "release"
 snapshot = false
 
 [[step]]

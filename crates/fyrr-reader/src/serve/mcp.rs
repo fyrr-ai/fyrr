@@ -98,7 +98,7 @@ impl ServerHandler for McpService {
         notification: CancelledNotificationParam,
         context: rmcp::service::NotificationContext<RoleServer>,
     ) {
-        let subject = from_http::<crate::auth::AuthenticatedSubject>(&context.extensions)
+        let subject = prepared::<crate::auth::AuthenticatedSubject>(&context.extensions)
             .map_or_else(|| "stdio".into(), |s| s.key);
         if let Some(id) = notification.request_id {
             self.cancel(&subject, &id);
@@ -137,18 +137,12 @@ impl ServerHandler for McpService {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let subject = from_http::<crate::auth::AuthenticatedSubject>(&context.extensions);
+        let subject = prepared::<crate::auth::AuthenticatedSubject>(&context.extensions);
         if self.http && subject.is_none() {
             return tool_response(tool_error(AuthorizationUnavailable, None));
         }
-        let arrived = from_http::<Instant>(&context.extensions)
-            .or_else(|| context.extensions.get::<Instant>().copied())
-            .unwrap_or_else(Instant::now);
-        let parsed = context
-            .extensions
-            .get::<Result<ToolCall, Refused>>()
-            .cloned()
-            .or_else(|| from_http::<Result<ToolCall, Refused>>(&context.extensions));
+        let arrived = prepared::<Instant>(&context.extensions).unwrap_or_else(Instant::now);
+        let parsed = prepared::<Result<ToolCall, Refused>>(&context.extensions);
         let call = match parsed.unwrap_or_else(|| {
             ToolCall::parse(
                 &request.name,
@@ -160,63 +154,39 @@ impl ServerHandler for McpService {
                 return tool_response(tool_error(InvalidArgument, refused.member.as_ref()));
             }
         };
-        let permit = if let Some(slot) = context.extensions.get::<StdioAdmissionSlot>() {
-            match &slot.permit {
-                Some(p) => p.clone(),
-                None => {
-                    return tool_response(tool_error(Busy, None));
-                }
-            }
-        } else {
-            match self.slots.clone().try_acquire_owned() {
-                Ok(p) => Arc::new(p),
-                Err(_) => {
-                    return tool_response(tool_error(Busy, None));
-                }
-            }
+        let admission = match context.extensions.get::<StdioAdmission>() {
+            Some(reserved) => reserved.clone().ok_or(Busy),
+            None => Admitted::new(
+                &self.slots,
+                &self.cancellations,
+                prepared(&context.extensions).unwrap_or_default(),
+                (
+                    subject
+                        .as_ref()
+                        .map_or_else(|| "stdio".into(), |s| s.key.clone()),
+                    context.id.clone(),
+                ),
+                context.ct.clone(),
+            ),
         };
-        let response_claims = context
-            .extensions
-            .get::<Arc<ResponseClaims>>()
-            .cloned()
-            .or_else(|| from_http::<Arc<ResponseClaims>>(&context.extensions))
-            .unwrap_or_default();
-        *crate::sync::lock(&response_claims.admission) = Some(permit.clone());
-        let key = (
-            subject
-                .as_ref()
-                .map_or_else(|| "stdio".into(), |s| s.key.clone()),
-            context.id.clone(),
-        );
-        // A stdio call was registered as it arrived, and its registration
-        // goes with the request; any other call registers here.
-        let (cancellation, _registration) =
-            if let Some(slot) = context.extensions.get::<StdioAdmissionSlot>() {
-                (slot.cancellation.clone(), None)
-            } else {
-                let mut registry = self.cancellations.lock().map_err(|_| {
-                    rmcp::ErrorData::internal_error("authorization_unavailable", None)
-                })?;
-                if registry.contains_key(&key) {
-                    return tool_response(tool_error(InvalidArgument, None));
-                }
-                registry.insert(key.clone(), context.ct.clone());
-                let registration = CancellationRegistration {
-                    key,
-                    registry: self.cancellations.clone(),
-                    token: context.ct.clone(),
-                };
-                (context.ct.clone(), Some(registration))
-            };
+        let admitted = match admission {
+            Ok(admitted) => admitted,
+            Err(AuthorizationUnavailable) => {
+                return Err(rmcp::ErrorData::internal_error(
+                    "authorization_unavailable",
+                    None,
+                ));
+            }
+            Err(code) => return tool_response(tool_error(code, None)),
+        };
         let tool = call.name();
+        let timing = call.timing(arrived, admitted.token.clone());
         let answer = self
             .run(
                 call,
                 subject,
-                arrived,
-                response_claims,
-                cancellation,
-                permit,
+                timing,
+                admitted.claims.clone(),
                 false,
                 Reply::Mcp,
             )
@@ -227,13 +197,14 @@ impl ServerHandler for McpService {
         tool_response(tool_result(answer))
     }
 }
-/// A value the HTTP transport stored on the request parts; stdio has none.
-pub(super) fn from_http<T: Clone + Send + Sync + 'static>(
-    extensions: &rmcp::model::Extensions,
-) -> Option<T> {
+/// Stdio stores prepared values on the request and HTTP on its parts.
+fn prepared<T: Clone + Send + Sync + 'static>(extensions: &rmcp::model::Extensions) -> Option<T> {
     extensions
-        .get::<axum::http::request::Parts>()
-        .and_then(|parts| parts.extensions.get::<T>())
+        .get::<T>()
+        .or_else(|| {
+            let parts = extensions.get::<axum::http::request::Parts>()?;
+            parts.extensions.get::<T>()
+        })
         .cloned()
 }
 

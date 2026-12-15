@@ -52,37 +52,36 @@ impl ToolCall {
         }
         .unwrap_or(fyrr_core::limits::mcp::DEFAULT_DEADLINE_MS)
     }
+    pub(super) fn timing(&self, arrived: Instant, cancelled: CancellationToken) -> RequestTiming {
+        RequestTiming {
+            arrived,
+            deadline: arrived + Duration::from_millis(u64::from(self.deadline_ms())),
+            cancelled,
+        }
+    }
 }
 
 impl McpService {
     /// Queues one parsed call on the scheduler and waits for its result. MCP
     /// tools and the JSON routes share this path.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run<T>(
         &self,
         call: ToolCall,
         subject: Option<crate::auth::AuthenticatedSubject>,
-        arrived: Instant,
+        timing: RequestTiming,
         response_claims: Arc<ResponseClaims>,
-        cancelled: CancellationToken,
-        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
         strong: bool,
         channel: fn(oneshot::Sender<Result<T>>) -> Reply,
     ) -> Result<T> {
         let (reply, mut response) = oneshot::channel();
-        let deadline = arrived + Duration::from_millis(u64::from(call.deadline_ms()));
+        let deadline = timing.deadline;
         let queued = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let left = cancelled.clone();
+        let left = timing.cancelled.clone();
         let job = Job {
             request: call,
             reply: channel(reply),
-            timing: RequestTiming {
-                arrived,
-                deadline,
-                cancelled,
-            },
+            timing,
             subject,
-            _permit: permit,
             response_claims,
             strong,
             queued: queued.clone(),
@@ -127,24 +126,12 @@ impl McpService {
         if subject.is_none() {
             return Err(AuthorizationUnavailable);
         }
-        let Ok(permit) = self.slots.clone().try_acquire_owned() else {
-            return Err(Busy);
-        };
-        let permit = Arc::new(permit);
-        *crate::sync::lock(&response_claims.admission) = Some(permit.clone());
+        response_claims.admit(&self.slots)?;
         let cancelled = CancellationToken::new();
         let _cancel_on_drop = cancelled.clone().drop_guard();
-        self.run(
-            call,
-            subject,
-            arrived,
-            response_claims,
-            cancelled,
-            permit,
-            strong,
-            Reply::Json,
-        )
-        .await
+        let timing = call.timing(arrived, cancelled);
+        self.run(call, subject, timing, response_claims, strong, Reply::Json)
+            .await
     }
 }
 
@@ -486,8 +473,6 @@ mod completion_grant_tests {
         let make_job = |subject: crate::auth::AuthenticatedSubject| {
             let (reply, rx) = oneshot::channel();
             let now = Instant::now();
-            let sem = Arc::new(tokio::sync::Semaphore::new(1));
-            let permit = Arc::new(sem.try_acquire_owned().unwrap());
             let timing = RequestTiming {
                 arrived: now,
                 deadline: now + Duration::from_secs(10),
@@ -498,7 +483,6 @@ mod completion_grant_tests {
                 reply: Reply::Json(reply),
                 timing,
                 subject: Some(subject),
-                _permit: permit,
                 response_claims: Arc::default(),
                 strong: false,
                 queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),
