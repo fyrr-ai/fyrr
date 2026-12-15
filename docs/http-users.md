@@ -272,16 +272,22 @@ subject bindings return `503 authorization_unavailable`.
 
 ### Keys
 
-The JWKS document may hold at most 16 keys with distinct `kid`s in at most
-256 KiB. A usable signing key has a `kid` of 1–128 printable ASCII bytes
-without spaces, an RSA modulus of 2048–4096 bits and exponent 65537.
-The reader checks the decoded keys when it fetches the set.
+The JWKS document may hold at most 16 keys with distinct `kid`s of 1–128
+bytes in at most 256 KiB. A key can verify tokens when it is an RSA key with
+exponent 65537 (`AQAB`), its `alg`, `use` and `key_ops`, where present, are
+`RS256`, `sig` and a list holding `verify`, its `kid` is 1–128 printable ASCII
+bytes without spaces, and its `n` is unpadded base64url of an odd modulus of
+2048–4096 bits without leading zero bytes. The reader decodes each key once,
+when it fetches the set.
 
-The reader fetches without redirects within 3 seconds, at most every 5 seconds
-(including on an unknown `kid`). A failed fetch leaves the previous set valid
-for up to 5 minutes from its original fetch. A valid replacement with no
-usable signing key retires the previous set immediately. Without fresh signing
-keys, `/readyz` and requests requiring OIDC authentication return `503`.
+The set is fetched without redirects within 3 seconds, at most every 5 seconds
+(also on an unknown `kid`), and trusted for 5 minutes. A fetch fails when the
+document breaks these limits or none of its keys has the type, exponent,
+metadata and encoded length of `n` above; the previous set then stays trusted
+until 5 minutes after its own fetch. Without trusted keys, or while the
+trusted set holds no key that can verify tokens, `/readyz` and every request
+whose token passes the header checks get `503 authorization_unavailable`; a
+token with a malformed header gets `401` before the keys are consulted.
 
 ### HTTP boundary
 

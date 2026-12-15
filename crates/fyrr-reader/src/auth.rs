@@ -184,9 +184,9 @@ impl Moment {
         self.0.elapsed() < age && wall.to_std().is_ok_and(|wall| wall < age)
     }
 }
-// Keep unusable IDs too. Seeing one again must not trigger an unknown-key refresh.
+/// Every key ID of the trusted set, with its decoded key when the key can
+/// verify a token. Unusable IDs stay known, as they were before decoding.
 type SigningKeys = std::collections::BTreeMap<String, Option<DecodingKey>>;
-
 struct Trust {
     keys: SigningKeys,
     fetched: Option<Moment>,
@@ -197,6 +197,10 @@ impl Trust {
     fn fresh(&mut self) -> bool {
         self.fetched = self.fetched.filter(|at| at.within(JWKS_VALIDITY));
         self.fetched.is_some()
+    }
+    /// Whether a key of the set can verify a token.
+    fn usable(&self) -> bool {
+        self.keys.values().any(Option::is_some)
     }
 }
 /// Validates an API-key bearer's shape and returns its deployment-wide hash.
@@ -298,13 +302,15 @@ pub(crate) struct Authenticator {
     waiters: Arc<Semaphore>,
 }
 impl Authenticator {
-    /// Readiness needs fresh pinned trust; uptime alone is insufficient.
+    /// Readiness needs fresh pinned trust with a key that can verify a
+    /// token; uptime alone is insufficient.
     pub(crate) async fn ready(&self) -> bool {
         let fresh = self.trust.lock().await.fresh();
         if !fresh {
             self.refresh(true).await;
         }
-        self.trust.lock().await.fresh()
+        let mut trust = self.trust.lock().await;
+        trust.fresh() && trust.usable()
     }
     /// Fetches the keys at most once per `JWKS_REFRESH_INTERVAL`. With `stale`
     /// keys the caller has nothing to verify with, so it waits for a fetch in
@@ -347,10 +353,8 @@ impl Authenticator {
             }
             if let Ok(keys) = fetched {
                 let mut trust = this.trust.lock().await;
-                // A replacement without a usable signing key must neither
-                // report readiness nor extend trust in the previous set.
-                trust.fetched = keys.values().any(Option::is_some).then(Moment::now);
                 trust.keys = keys;
+                trust.fetched = Some(Moment::now());
             }
         });
         let _ = fetch.await;
@@ -398,7 +402,8 @@ impl Authenticator {
             self.refresh(!fresh).await;
         }
         let mut trust = self.trust.lock().await;
-        if !trust.fresh() {
+        // Fresh keys none of which can verify a token admit nobody.
+        if !trust.fresh() || !trust.usable() {
             return Err(AuthorizationUnavailable);
         }
         let key = trust
@@ -461,52 +466,62 @@ impl Authenticator {
             .await
             .map_err(|_| AuthorizationUnavailable)?;
         let keys: JwkSet = serde_json::from_slice(&bytes).map_err(|_| AuthorizationUnavailable)?;
-        if keys.keys.len() > 16 {
+        // A set with no key that can verify a token admits nobody: it is
+        // not trust, and readiness does not follow it.
+        if keys.keys.len() > 16 || !keys.keys.iter().any(verifies_tokens) {
             return Err(AuthorizationUnavailable);
         }
-        let mut by_id = SigningKeys::new();
-        for key in keys.keys {
+        let mut ids = SigningKeys::new();
+        for key in &keys.keys {
             let id = key
                 .common
                 .key_id
                 .as_deref()
                 .ok_or(AuthorizationUnavailable)?;
-            if id.is_empty() || id.len() > 128 || by_id.contains_key(id) {
+            if id.is_empty() || id.len() > 128 || ids.contains_key(id) {
                 return Err(AuthorizationUnavailable);
             }
-            by_id.insert(id.to_owned(), signing_key(id, &key));
+            ids.insert(id.to_owned(), signing_key(id, key));
         }
-        Ok(by_id)
+        Ok(ids)
     }
 }
 
+/// Whether `key` can verify a token: an RS256 signature key of 2048 to 4096
+/// bits with the usual exponent.
+fn verifies_tokens(key: &jsonwebtoken::jwk::Jwk) -> bool {
+    let AlgorithmParameters::RSA(rsa) = &key.algorithm else {
+        return false;
+    };
+    key.common
+        .key_algorithm
+        .is_none_or(|a| a == KeyAlgorithm::RS256)
+        && key
+            .common
+            .public_key_use
+            .as_ref()
+            .is_none_or(|u| *u == PublicKeyUse::Signature)
+        && key
+            .common
+            .key_operations
+            .as_ref()
+            .is_none_or(|ops| ops.contains(&KeyOperations::Verify))
+        && (342..=683).contains(&rsa.n.len())
+        && rsa.e == "AQAB"
+}
+
+/// The `kid` rule for a token's header and for a usable key.
 fn valid_kid(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Validate the public components once, before this set can make the reader ready.
+/// The key that verifies tokens naming `id`, decoded once when the set is
+/// fetched; none when a token naming it could never verify.
 fn signing_key(id: &str, key: &jsonwebtoken::jwk::Jwk) -> Option<DecodingKey> {
     let AlgorithmParameters::RSA(rsa) = &key.algorithm else {
         return None;
     };
-    if !valid_kid(id)
-        || key
-            .common
-            .key_algorithm
-            .is_some_and(|a| a != KeyAlgorithm::RS256)
-        || key
-            .common
-            .public_key_use
-            .as_ref()
-            .is_some_and(|u| *u != PublicKeyUse::Signature)
-        || key
-            .common
-            .key_operations
-            .as_ref()
-            .is_some_and(|ops| !ops.contains(&KeyOperations::Verify))
-        || rsa.e != "AQAB"
-        || !(342..=683).contains(&rsa.n.len())
-    {
+    if !valid_kid(id) || !verifies_tokens(key) {
         return None;
     }
     let modulus = URL_SAFE_NO_PAD.decode(&rsa.n).ok()?;
@@ -519,6 +534,7 @@ fn signing_key(id: &str, key: &jsonwebtoken::jwk::Jwk) -> Option<DecodingKey> {
     {
         return None;
     }
+    // `verifies_tokens` admits only the exponent 65537 ("AQAB").
     Some(DecodingKey::from_rsa_raw_components(&modulus, &[1, 0, 1]))
 }
 

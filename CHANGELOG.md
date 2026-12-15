@@ -1305,10 +1305,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
-- The reader now checks OIDC signing keys before reporting readiness.
-  A valid replacement key set with no usable signing key immediately retires
-  the previous set. Readiness and OIDC authentication return 503 until the
-  issuer supplies a usable key.
+- The reader decodes OIDC signing keys when it fetches them. While the trusted
+  key set holds no key that can verify a token, `/readyz` answers 503 instead
+  of 200, and a request whose token passes the header checks gets
+  `503 authorization_unavailable` instead of 401. When keys are fetched and
+  how long they are trusted do not change.
 - Over HTTP, a `fetch` cursor worked for every subject of one principal, so the
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the
