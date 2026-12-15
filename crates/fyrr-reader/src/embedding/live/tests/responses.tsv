@@ -403,6 +403,8 @@ truncated at 217	embedding_response_invalid
 truncated at 218	embedding_response_invalid
 truncated at 219	embedding_response_invalid
 truncated at 220	embedding_response_invalid
+late-escaped model then a halfway number at the limit for 1 by 496	ok model_mismatch 0:1:d58c5d1f
+late-escaped item at the limit for 2 by 8	embedding_response_invalid
 valid 1 by 1	ok 0:1:a9cc5d1f
 valid at the limit for 1 by 1	ok 0:1:a9cc5d1f
 plain string in top at the limit for 1 by 1	embedding_response_invalid

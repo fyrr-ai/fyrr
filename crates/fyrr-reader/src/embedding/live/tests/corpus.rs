@@ -484,6 +484,29 @@ fn responses() -> Vec<Case> {
     for end in 0..valid.len() {
         case(c, format!("truncated at {end}"), &valid.as_bytes()[..end]);
     }
+    // A late-escaped model filling the body, then a number halfway between
+    // two `f32`s, which `float_roundtrip` parses on its slow path.
+    let late = format!(
+        r#"{{"model":"{}\/","data":[{{"embedding":[1.000000059604644775390625],"index":0}}]}}"#,
+        "a".repeat(81_332)
+    );
+    assert_eq!(late.len(), body_limit(1, 496));
+    cases.push(Case {
+        name: "late-escaped model then a halfway number at the limit for 1 by 496".to_owned(),
+        body: late.into(),
+        items: 1,
+        dims: 496,
+    });
+    // The tightest body the fuzzer found: a late-escaped string as the first
+    // item, after `data` has reserved its items.
+    let late = format!(r#"{{"data":["{}\n"]}}"#, "a".repeat(66_033));
+    assert_eq!(late.len(), body_limit(2, 8));
+    cases.push(Case {
+        name: "late-escaped item at the limit for 2 by 8".to_owned(),
+        body: late.into(),
+        items: 2,
+        dims: 8,
+    });
     // Batch shapes other than two by two.
     for (items, dims) in [(1, 1), (16, 8), (3, 1024)] {
         cases.push(Case {
@@ -576,12 +599,12 @@ fn catalogs() -> Vec<(String, Vec<u8>)> {
 /// What the decoder makes of `case`: its code, or `ok`, whether the model
 /// differs, and each item's index, length and a hash of its numbers' bits.
 fn verdict(case: &Case) -> String {
-    let response = match super::deserialize_response(&case.body, case.items, case.dims) {
+    let response = match super::deserialize_response(&case.body, MODEL, case.items, case.dims) {
         Ok(response) => response,
         Err(error) => return error.as_str().into(),
     };
     let mut verdict = String::from("ok");
-    if response.model.is_some_and(|model| model != MODEL) {
+    if response.model_mismatch {
         verdict.push_str(" model_mismatch");
     }
     for item in response.data {
@@ -616,11 +639,10 @@ fn recorded(table: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// Every corpus body keeps the verdict the hand-written visitors gave it,
-/// recorded in `responses.tsv` and `catalogs.tsv` before derived types
-/// replaced them.
+/// Every corpus body keeps the verdict recorded for it in `responses.tsv`
+/// and `catalogs.tsv`, so a change to a decoder shows each answer it changes.
 #[test]
-fn every_body_keeps_the_verdict_of_the_visitors() {
+fn every_body_keeps_its_recorded_verdict() {
     let cases = responses();
     let verdicts = recorded(include_str!("responses.tsv"));
     assert_eq!(cases.len(), verdicts.len());
