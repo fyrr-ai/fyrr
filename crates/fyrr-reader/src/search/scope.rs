@@ -53,19 +53,22 @@ impl RequestScope {
             Subject::Unbound => None,
         }
     }
-    /// A binding `begin` started and nothing has refused yet: its principal
-    /// is still to be resolved, from the identity the refresh then serves.
-    pub(super) fn binding(&self) -> bool {
-        matches!(
-            self.subject,
-            Subject::Binding {
-                expected: Some(_),
-                ..
-            }
-        )
+    /// Only a completed admission of the fixed stdio user can teach a
+    /// template its mask. An HTTP binding expectation is never sufficient.
+    pub(super) fn admitted_stdio(&self, identity: &GenerationPointer) -> bool {
+        matches!(&self.subject, Subject::Stdio { admitted: Some(granted) } if granted == identity)
+    }
+
+    /// A refused binding or an HTTP caller without a matching admission
+    /// must rebind. A binding in progress can still use the new identity.
+    pub(super) fn must_rebind(&self, identity: &GenerationPointer) -> bool {
+        match &self.subject {
+            Subject::Stdio { .. } | Subject::Unbound => false,
+            Subject::Binding { expected, .. } => expected.is_none(),
+            Subject::Http { admitted, .. } => admitted.as_ref() != Some(identity),
+        }
     }
     pub(super) fn begin(&mut self, subject: &crate::auth::AuthenticatedSubject) {
-        self.refuse();
         self.subject = Subject::Binding {
             key: subject.key.clone(),
             expected: subject.identity.clone(),
