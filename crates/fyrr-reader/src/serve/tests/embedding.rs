@@ -716,6 +716,39 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
     assert_eq!(claims[2], claims[3]);
     // Never less than the built-in vector's.
     assert_eq!(claims[1], claims[0], "{claims:?}");
+
+    // A listing returns the requested vector without a batch of queries.
+    // Its claim must precede the take and survive through answer encoding.
+    let mut listing: QueryRequest = serde_json::from_value(json!({
+        "order": "updated_at", "output": "metadata", "limit": 1,
+        "fields": {"include": ["vector"]}
+    }))
+    .unwrap();
+    let pool = reader.namespace.budget.permits.clone();
+    let held = pool
+        .clone()
+        .try_acquire_many_owned(pool.available_permits().try_into().unwrap())
+        .unwrap();
+    let mut plain = listing.clone();
+    plain.members.fields = None;
+    assert_eq!(reader.search(&plain).await.unwrap().hits.len(), 1);
+    *crate::sync::lock(&reader.test_hooks.takes) = Some(Vec::new());
+    assert_eq!(reader.search(&listing).await.err(), Some(Busy));
+    assert!(
+        crate::sync::lock(&reader.test_hooks.takes)
+            .take()
+            .unwrap()
+            .is_empty()
+    );
+    drop(held);
+    assert_eq!(reader.search(&listing).await.unwrap().hits.len(), 1);
+    let reserved = reader.current.response_claim.take().unwrap();
+    assert!(reserved.num_permits() as u64 * crate::generation::PAGE_BYTES >= 1024 * 4);
+    listing.search.limit = Some(1000);
+    let hits = reader.search(&listing).await.unwrap().hits.len();
+    let page = reader.current.response_claim.take().unwrap();
+    assert!(page.num_permits() as u64 * crate::generation::PAGE_BYTES >= hits as u64 * 1024 * 4);
+    assert!(page.num_permits() <= reserved.num_permits() * hits);
 }
 
 /// A row of a multi-vector attribute decodes its whole list, so a batch claims
