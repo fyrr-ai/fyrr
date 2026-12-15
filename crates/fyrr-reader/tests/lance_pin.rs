@@ -919,7 +919,7 @@ async fn string_filters_use_the_btree_and_the_ngram_index_where_they_can() {
 /// The `_distance` of a stored vector under each metric is the one the
 /// namespace documents, on both element types the namespace may store: one
 /// minus the cosine similarity, the squared Euclidean distance, and one minus
-/// the dot product. The rescoring and the recall sample rank by it.
+/// the dot product. The rescoring and the recall reference rank by it.
 #[tokio::test]
 async fn flat_distance_of_each_metric_on_both_element_types() {
     use arrow_array::{FixedSizeListArray, Float16Array, types::Float16Type, types::Float32Type};

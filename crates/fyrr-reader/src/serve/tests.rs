@@ -4,51 +4,14 @@ use std::sync::atomic::Ordering;
 mod embedding;
 mod generations;
 
-async fn reader() -> (PreparedReader, QueryRequest, Vec<f32>) {
-    let config = fyrr_core::config::load(std::path::Path::new(
-        &std::env::var("FYRR_TEST_RECALL_CONFIG").unwrap(),
-    ))
-    .unwrap()
-    .config;
-    let query = std::env::var("FYRR_TEST_RECALL_QUERY").unwrap();
-    let (args, vector) = query_of(&config.embedding, &query).await;
-    let mut reader = PreparedReader::open(&config).await.unwrap();
-    reader.prewarm().await.unwrap();
-    assert_eq!(
-        reader.generation_state,
-        crate::generation::GenerationState::WarmReady
-    );
-    (reader, args, vector)
-}
-/// The search of `query` for one hit, and its vector as the namespace's
-/// provider embeds it.
-async fn query_of(
-    config: &fyrr_core::config::EmbeddingConfig,
-    query: &str,
-) -> (QueryRequest, Vec<f32>) {
-    let client = crate::embedding::EmbeddingClient::new(config, None).unwrap();
-    let vector = client
-        .embed(
-            &[query],
-            crate::embedding::Role::Query,
-            &mut Default::default(),
-        )
-        .await
-        .unwrap()
-        .remove(0);
-    let args = serde_json::from_value(json!({"query":query,"limit":1})).unwrap();
-    (args, vector)
-}
-async fn enqueue(
-    service: &McpService,
-    request: ToolCall,
-    cancelled: bool,
-) -> oneshot::Receiver<CallToolResult> {
-    let token = CancellationToken::new();
-    if cancelled {
-        token.cancel();
-    }
-    submit(service, request, Duration::from_secs(10), &token).await
+async fn enqueue(service: &McpService, request: ToolCall) -> oneshot::Receiver<CallToolResult> {
+    submit(
+        service,
+        request,
+        Duration::from_secs(10),
+        &CancellationToken::new(),
+    )
+    .await
 }
 /// Sends `request` to the scheduler with `deadline`, cancelled by `token`.
 async fn submit(
@@ -82,56 +45,13 @@ async fn submit(
         .unwrap();
     tool_results(receiver)
 }
-async fn search(service: &McpService, args: &QueryRequest) {
-    let reply = enqueue(service, ToolCall::Search(Box::new(args.clone())), false)
-        .await
-        .await
-        .unwrap();
-    assert_ne!(
-        reply.is_error,
-        Some(true),
-        "tool error code: {}",
-        reply
-            .structured_content
-            .as_ref()
-            .map_or(Value::Null, |value| value["code"].clone())
-    );
-}
-async fn hundred(service: &McpService, args: &QueryRequest) {
-    for _ in 0..100 {
-        search(service, args).await;
-    }
-}
-async fn event(events: &mut tokio::sync::broadcast::Receiver<Value>, key: &str) -> Value {
-    loop {
-        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(event.as_object().unwrap().values().all(Value::is_number));
-        if event.get(key).is_some() {
-            return event;
-        }
-    }
-}
-/// Root ids of the dense candidates `search` ranks, nearest first.
-async fn dense_roots(reader: &mut PreparedReader, args: &QueryRequest) -> Vec<String> {
-    reader.record_stages();
-    reader.search(args).await.unwrap();
-    let stages = reader.take_stages().unwrap();
-    let dense = stages["dense"].as_array().unwrap();
-    assert_eq!(dense.len(), 75);
-    assert!(dense.iter().all(|row| row[0] == "allowed"));
-    dense
-        .iter()
-        .map(|row| row[1].as_str().unwrap().to_owned())
-        .collect()
-}
-async fn reference_rows(
-    reader: &PreparedReader,
-    vector: &[f32],
-    rows: usize,
-) -> Vec<(String, f32)> {
+
+/// The 75 rows nearest `vector` by an exact scan of the rows the reader's
+/// last request selected, as `(row ID, root ID, distance)`, nearest first.
+/// Fails when the 75th and 76th rows tie: the two copies of one text could
+/// then fall on either side of the reader's own 75 and its recall at 75
+/// would not have one answer.
+async fn reference_rows(reader: &PreparedReader, vector: &[f32]) -> Vec<(u64, String, f32)> {
     let mut scan = reader.dataset.scan();
     let query = arrow_array::FixedSizeListArray::new(
         Arc::new(arrow_schema::Field::new(
@@ -143,184 +63,165 @@ async fn reference_rows(
         Arc::new(arrow_array::Float32Array::from(vector.to_vec())),
         None,
     );
-    scan.nearest("vector", &query, rows)
+    scan.nearest("vector", &query, 76)
         .unwrap()
         .use_index(false)
         .distance_metric(lance_linalg::distance::DistanceType::Cosine)
+        .with_row_id()
         .filter(&reader.request_predicate().unwrap())
         .unwrap()
         .prefilter(true)
-        .with_row_id_prefilter(reader.rows.eligible().as_ref().clone());
-    scan.project(&["root_id", "_distance"]).unwrap();
+        .with_row_id_prefilter(reader.selected_rows().as_ref().clone());
+    scan.project(&["_rowid", "root_id", "_distance"]).unwrap();
     let batch = scan.try_into_batch().await.unwrap();
+    let ids = crate::search::ids(&batch).unwrap();
     let distances = batch
         .column_by_name("_distance")
         .unwrap()
         .as_any()
         .downcast_ref::<arrow_array::Float32Array>()
         .unwrap();
-    crate::search::strings(&batch, "root_id")
+    let mut rows: Vec<_> = crate::search::strings(&batch, "root_id")
         .unwrap()
         .iter()
         .enumerate()
-        .map(|(i, root)| (root.unwrap().to_owned(), distances.value(i)))
-        .collect()
-}
-
-#[tokio::test]
-#[ignore = "real S3 publication supplied by the sampler fixture"]
-async fn recall_sampler_cadence_poor_ann_and_same_filtered_reference() {
-    let (mut reader, args, _) = reader().await;
-    // `k == 75` compares the sets; a smaller `k` compares by distance, so ties
-    // at the cutoff count as found.
-    let recall = |approximate: &[String], reference: &[(String, f32)], k: usize| {
-        approximate[..k]
-            .iter()
-            .filter(|root| {
-                reference.iter().any(|(exact, distance)| {
-                    exact == *root && (k == 75 || *distance <= reference[k - 1].1)
-                })
-            })
-            .count() as f64
-            / k as f64
-    };
-    // The filtered index path probes until it has seen as many selected rows
-    // as an unfiltered query, so recall on this fixture is high but the
-    // RaBitQ shortlist still loses rows. The measured recall below only
-    // proves something if it is not trivially 1. The index is trained anew
-    // with each fixture, so one query may find all its rows (#399 N128): the
-    // first of eight queries that does not is the one measured.
-    let base = args.search.query.clone().unwrap();
-    let mut found = Vec::new();
-    let mut measured = None;
-    for n in 0..8 {
-        let query = if n == 0 {
-            base.clone()
-        } else {
-            format!("{base} {n}")
-        };
-        let (args, vector) = query_of(reader.published().embedding(), &query).await;
-        // The exact order of the subject's rows: 75 for the plain request, and
-        // ten more for the request that excludes the ten nearest.
-        let exact = reference_rows(&reader, &vector, 85).await;
-        assert_eq!(exact.len(), 85);
-        let approximate = dense_roots(&mut reader, &args).await;
-        let at_75 = recall(&approximate, &exact[..75], 75);
-        found.push(at_75);
-        if at_75 < 1.0 {
-            measured = Some((args, exact, approximate));
-            break;
-        }
-    }
-    let Some((args, exact, approximate)) = measured else {
-        panic!("fixture must have imperfect ANN recall for one of eight queries: {found:?}");
-    };
-    let reference = &exact[..75];
-    // The same request excluding the ten nearest: its reference is the same
-    // filtered scan, so the sampler must measure against `exact[10..]`.
-    let excluded: Vec<_> = exact[..10]
-        .iter()
-        .map(|(root, _)| json!({"source_id":"allowed","root_id":root}))
+        .map(|(i, root)| (ids.value(i), root.unwrap().to_owned(), distances.value(i)))
         .collect();
-    let filtered: QueryRequest = serde_json::from_value(
-        json!({"query":args.search.query,"limit":1,"sources":["allowed"],"exclude":excluded}),
-    )
-    .unwrap();
-    let filtered_approximate = dense_roots(&mut reader, &filtered).await;
-    assert!(
-        exact[..10]
-            .iter()
-            .all(|(root, _)| !filtered_approximate.contains(root)),
-        "an excluded root was returned"
+    if rows.len() == 76 {
+        assert!(
+            rows[74].2 < rows[75].2,
+            "rows 75 and 76 tie at {}",
+            rows[74].2
+        );
+    }
+    rows.truncate(75);
+    rows
+}
+
+/// `POST /recall` reports the mean recall that this test computes from
+/// the same stored vectors and the reader's dense search, against an exact
+/// scan of its own, on a fixture whose index loses rows: once over every
+/// row and once under a filter that removes the ten nearest rows of the
+/// first sample. The fixture holds two copies of one text, so exact
+/// distances tie (docs/operations.md, Vector recall).
+#[tokio::test]
+#[ignore = "real publication supplied by dense_path::embedding"]
+async fn recall_matches_an_exact_reference_of_the_test() {
+    const COUNT: usize = 50;
+    let config = fyrr_core::config::load(std::path::Path::new(
+        &std::env::var("FYRR_TEST_RECALL_CONFIG").unwrap(),
+    ))
+    .unwrap()
+    .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    // Every reference below is one query for 75 rows: Lance's serial
+    // flat-KNN loop, which leaves at most one distance job when dropped.
+    reader.test_hooks.recall_plan.store(true, Ordering::SeqCst);
+    assert_eq!(
+        reader.published().settings().dense_metric,
+        fyrr_core::config::DenseMetric::Cosine
     );
-    let service = start(reader).await.unwrap();
-    let mut events = service.sample_events.subscribe();
-    for _ in 0..99 {
-        search(&service, &args).await;
-    }
-    let cancelled = enqueue(&service, ToolCall::Search(Box::new(args.clone())), true)
-        .await
-        .await
-        .unwrap();
-    assert_eq!(cancelled.structured_content.unwrap()["code"], "cancelled");
-    let lexical: QueryRequest =
-        serde_json::from_value(json!({"query":"uncached-lexical-only","limit":1})).unwrap();
-    search(&service, &lexical).await;
-    let listing: QueryRequest =
-        serde_json::from_value(json!({"sources":["allowed"],"order":"updated_at","limit":1}))
+    let mut filter = Value::Null;
+    let mut excluded = Vec::new();
+    for filtered in [false, true] {
+        let args: RecallInput =
+            serde_json::from_value(json!({"count": COUNT, "filter": filter})).unwrap();
+        let output = reader.recall(&args, None).await.unwrap();
+        // `recall` ends its request; select its rows again for the searches below.
+        reader
+            .apply_filters(args.filter.as_ref(), None)
+            .await
             .unwrap();
-    search(&service, &listing).await;
-    assert!(matches!(
-        events.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-    ));
-    search(&service, &args).await;
-    let measured = event(&mut events, "recall_at_75").await;
-    assert_eq!(measured["recall_successful"], 100);
-    assert_eq!(measured["recall_selected"], 1);
-    assert_eq!(measured["recall_completed"], 1);
-    assert_eq!(measured["recall_coverage"], 0.01);
-    for (key, k) in [("recall_at_10", 10), ("recall_at_75", 75)] {
-        let expected = recall(&approximate, reference, k);
-        assert!((measured[key].as_f64().unwrap() - expected).abs() < 1e-12);
-    }
-    hundred(&service, &filtered).await;
-    let measured = event(&mut events, "recall_at_75").await;
-    assert_eq!(measured["recall_successful"], 200);
-    assert_eq!(measured["recall_completed"], 2);
-    for (key, k) in [("recall_at_10", 10), ("recall_at_75", 75)] {
-        let expected = recall(&filtered_approximate, &exact[10..], k);
-        assert!((measured[key].as_f64().unwrap() - expected).abs() < 1e-12);
+        assert_eq!(reader.selected_rows().max_len(), Some(output.rows));
+        // The first rows of the selection, in storage order, as `recall` samples.
+        let mut scan = reader.dataset.scan();
+        scan.project(&["vector"])
+            .unwrap()
+            .filter(&reader.request_predicate().unwrap())
+            .unwrap()
+            .limit(Some(COUNT as i64), None)
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let vectors = batch
+            .column_by_name("vector")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::FixedSizeListArray>()
+            .unwrap();
+        assert_eq!(arrow_array::Array::len(vectors), COUNT);
+        let (mut at_10, mut at_75) = (Vec::new(), Vec::new());
+        let mut nearest_roots = Vec::new();
+        for row in 0..COUNT {
+            let vector = crate::embedding::stored_values(&*vectors.value(row)).unwrap();
+            let (approximate, by_index) = reader
+                .dense_traced(&vector, 75, false, None, &mut Default::default())
+                .await
+                .unwrap();
+            assert!(by_index);
+            let exact = reference_rows(&reader, &vector).await;
+            assert_eq!(exact.len(), 75);
+            assert!(exact.iter().all(|(_, root, _)| !excluded.contains(root)));
+            if row == 0 {
+                nearest_roots = exact[..10]
+                    .iter()
+                    .map(|(_, root, _)| root.clone())
+                    .collect();
+            }
+            let distance_of = |row: u64| {
+                exact
+                    .iter()
+                    .find(|(id, _, _)| *id == row)
+                    .map(|(_, _, distance)| *distance)
+            };
+            // Rank 75: the IDs both answers share.
+            let shared = approximate
+                .iter()
+                .filter(|candidate| distance_of(candidate.row_id).is_some())
+                .count();
+            at_75.push(shared as f64 / 75.0);
+            // Rank 10: rows closer than the tenth exact distance, then rows
+            // at that distance, which fill only the places left. A row the
+            // 75 exact IDs leave out is at it when they end on it too.
+            let boundary = exact[9].2;
+            let closer_places = exact.iter().filter(|(_, _, d)| *d < boundary).count();
+            let (mut closer, mut tied) = (0, 0);
+            for candidate in &approximate[..10] {
+                match distance_of(candidate.row_id) {
+                    Some(d) if d < boundary => closer += 1,
+                    Some(d) if d == boundary => tied += 1,
+                    Some(_) => {}
+                    None if exact[74].2 == boundary && -candidate.score == f64::from(boundary) => {
+                        tied += 1;
+                    }
+                    None => {}
+                }
+            }
+            at_10.push((closer + tied.min(10 - closer_places)) as f64 / 10.0);
+        }
+        assert!(
+            at_75.iter().any(|recall| *recall < 1.0),
+            "the fixture's index must lose a row of one sample (filtered: {filtered})"
+        );
+        let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+        assert_eq!(output.samples as usize, COUNT);
+        assert!(output.approximate);
+        for (reported, expected) in [
+            (output.recall_at_10, mean(&at_10)),
+            (output.recall_at_75, mean(&at_75)),
+        ] {
+            assert!(
+                (reported.unwrap() - expected).abs() < 1e-12,
+                "filtered {filtered}: reported {reported:?}, exact reference {expected}"
+            );
+        }
+        filter = json!({"field": "root_id", "op": "not_in", "value": nearest_roots});
+        excluded = nearest_roots;
     }
 }
 
 #[tokio::test]
-#[ignore = "real S3 publication supplied by the sampler fixture"]
-async fn recall_sampler_cancellation_during_native_scan_leaves_foreground_work() {
-    let (reader, args, _) = reader().await;
-    let hooks = reader.test_hooks.clone();
-    let read = reader.mirror.sample_read();
-    hooks.sample_plan.store(true, Ordering::SeqCst);
-    let service = start(reader).await.unwrap();
-    let mut events = service.sample_events.subscribe();
-    for _ in 0..99 {
-        search(&service, &args).await;
-    }
-    // Finish dense foreground I/O before arming the one-shot read boundary.
-    hooks.completion.enabled.store(true, Ordering::SeqCst);
-    let hundredth = enqueue(&service, ToolCall::Search(Box::new(args.clone())), false).await;
-    hooks.completion.entered.notified().await;
-    read.enabled.store(true, Ordering::SeqCst);
-    hooks.completion.enabled.store(false, Ordering::SeqCst);
-    hooks.completion.release.add_permits(1);
-    assert_ne!(hundredth.await.unwrap().is_error, Some(true));
-    let started = event(&mut events, "recall_started").await;
-    assert_eq!(started["recall_selected"], 1);
-    tokio::time::timeout(Duration::from_secs(30), read.entered.notified())
-        .await
-        .unwrap();
-    // The native flat scan is held at a data read, before it can finish.
-    // Keep that read held while foreground work completes.
-    let listing: QueryRequest =
-        serde_json::from_value(json!({"sources":["allowed"],"order":"updated_at","limit":1}))
-            .unwrap();
-    let foreground = enqueue(&service, ToolCall::Search(Box::new(listing)), false).await;
-    let skipped = event(&mut events, "recall_skip_cancelled").await;
-    assert_eq!(skipped["recall_selected"], 1);
-    assert_eq!(skipped["recall_completed"], 0);
-    assert!(skipped.get("recall_at_10").is_none());
-    assert!(skipped.get("recall_at_75").is_none());
-    assert_ne!(foreground.await.unwrap().is_error, Some(true));
-    assert_eq!(read.release.available_permits(), 0);
-    assert!(matches!(
-        events.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-    ));
-    read.release.add_permits(1);
-}
-
-#[tokio::test]
-#[ignore = "real S3 publication supplied by the sampler fixture"]
+#[ignore = "real publication supplied by dense_path::embedding"]
 async fn warming_waits_for_a_pin_that_outlives_its_request() {
     let mut config = fyrr_core::config::load(std::path::Path::new(
         &std::env::var("FYRR_TEST_RECALL_CONFIG").unwrap(),
@@ -339,7 +240,7 @@ async fn warming_waits_for_a_pin_that_outlives_its_request() {
     let exercise = async {
         hooks.cache_warming.entered.notified().await;
         // A request runs, and a pin outlives it, as excerpt work can.
-        let reply = enqueue(&service, ToolCall::Report, false).await;
+        let reply = enqueue(&service, ToolCall::Report).await;
         hooks.completion.entered.notified().await;
         let residue = lease.request().unwrap();
         hooks.cache_warming.release.add_permits(1);
@@ -372,7 +273,7 @@ async fn warming_waits_for_a_pin_that_outlives_its_request() {
 /// Warming never clears a failed version check: a warm-up that ends after a
 /// check failed leaves readiness to the next check.
 #[tokio::test]
-#[ignore = "real S3 publication supplied by the sampler fixture"]
+#[ignore = "real publication supplied by dense_path::embedding"]
 async fn warming_keeps_a_failed_check() {
     let mut config = fyrr_core::config::load(std::path::Path::new(
         &std::env::var("FYRR_TEST_RECALL_CONFIG").unwrap(),

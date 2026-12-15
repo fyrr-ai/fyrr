@@ -556,13 +556,7 @@
           "full:fyrr:test:integration/dense_path::retrieval::retrieval_publication_rabitq_authorized_routing_on_storage"
         ]
       },
-      "full:fyrr-reader:lib:fyrr_reader/serve::tests::recall_sampler_cadence_poor_ann_and_same_filtered_reference": {
-        "tier": "full",
-        "parents": [
-          "full:fyrr:test:integration/dense_path::embedding::tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_storage"
-        ]
-      },
-      "full:fyrr-reader:lib:fyrr_reader/serve::tests::recall_sampler_cancellation_during_native_scan_leaves_foreground_work": {
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::recall_matches_an_exact_reference_of_the_test": {
         "tier": "full",
         "parents": [
           "full:fyrr:test:integration/dense_path::embedding::tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_storage"

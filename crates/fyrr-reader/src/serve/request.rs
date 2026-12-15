@@ -166,17 +166,7 @@ enum Answer {
     Other(Value),
 }
 
-pub(super) type ExecutionResult = (
-    PreparedReader,
-    Option<(crate::search::DenseCompletion, Option<i64>)>,
-);
-
-pub(super) async fn execute(
-    mut reader: PreparedReader,
-    job: Job,
-    selected_samples: u64,
-) -> ExecutionResult {
-    let mut dense = None;
+pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedReader {
     let request = &job.request;
     let timing = &job.timing;
     let authorization_build_us = reader.current.admission_build_us;
@@ -197,20 +187,10 @@ pub(super) async fn execute(
             #[cfg(test)]
             reader.test_hooks.native_work.wait_once().await;
             match request {
-                ToolCall::Search(args) => {
-                    // Keep the sampling counter's wrapping policy.
-                    #[allow(clippy::cast_possible_truncation)]
-                    let query_index = selected_samples as usize
-                        % args.search.queries.as_ref().map_or(1, Vec::len);
-                    reader
-                        .search_input(
-                            args,
-                            Some((&mut dense, query_index)),
-                            Some(timing.deadline.into_std()),
-                        )
-                        .await
-                        .map(|output| Answer::Search(Box::new(output)))
-                }
+                ToolCall::Search(args) => reader
+                    .search_input(args, Some(timing.deadline.into_std()))
+                    .await
+                    .map(|output| Answer::Search(Box::new(output))),
                 ToolCall::Fetch(args) => {
                     reader.fetch(args).await.and_then(value).map(Answer::Other)
                 }
@@ -266,33 +246,26 @@ pub(super) async fn execute(
         }
         Ok(answer)
     });
-    let delivered = match job.reply {
+    match job.reply {
         Reply::Json(tx) => {
             let bytes = result
                 .and_then(|answer| serde_json::to_vec(&answer).map_err(|_| StorageUnavailable));
-            deliver(&reader, timing, request, tx, bytes).await
+            deliver(&reader, timing, request, tx, bytes).await;
         }
         Reply::Mcp(tx) => {
             let structured = result.and_then(|answer| match answer {
                 Answer::Search(output) => value(output),
                 Answer::Other(value) => Ok(value),
             });
-            deliver(&reader, timing, request, tx, structured).await
+            deliver(&reader, timing, request, tx, structured).await;
         }
-    };
+    }
     reader.current.grant = None;
     if stopped {
         clean_up(&mut reader).await;
     }
     reader.current.execution_slot.take();
-    (
-        reader,
-        if delivered {
-            dense.map(|completion| (completion, expires))
-        } else {
-            None
-        },
-    )
+    reader
 }
 
 /// Finish sizing and encoding before checking the grant and sending.
@@ -302,7 +275,7 @@ async fn deliver<T>(
     request: &ToolCall,
     reply: oneshot::Sender<Result<T>>,
     result: Result<T>,
-) -> bool {
+) {
     // Sizing and encoding are synchronous. Count that work against the
     // deadline, but keep an answer completed in time even if delivery waits.
     let late = result.is_ok() && Instant::now() >= timing.deadline;
@@ -331,10 +304,9 @@ async fn deliver<T>(
             Ok(answer)
         })
     };
-    let successful = result.is_ok();
     #[cfg(test)]
     reader.test_hooks.observe_admission(reader, false);
-    reply.send(result).is_ok() && successful
+    let _ = reply.send(result);
 }
 
 /// Suppress empty search telemetry and fit the output to the transport budget.
@@ -492,7 +464,7 @@ mod completion_grant_tests {
 
         // Control: valid API key delivers the report and clears `reader.current.grant`.
         let (job, rx) = make_job(subject.clone());
-        let (reader, _) = execute(reader, job, 0).await;
+        let reader = execute(reader, job).await;
         assert!(rx.await.unwrap().is_ok());
         assert!(reader.current.grant.is_none());
 
@@ -502,7 +474,7 @@ mod completion_grant_tests {
         tokio::time::pause();
         let (job, rx) = make_job(subject.clone());
         let deadline = job.timing.deadline;
-        let ((reader, _), ()) = tokio::join!(execute(reader, job, 0), async {
+        let (reader, ()) = tokio::join!(execute(reader, job), async {
             tokio::time::timeout(
                 Duration::from_secs(5),
                 hooks.building_answer.entered.notified(),
@@ -530,37 +502,33 @@ mod completion_grant_tests {
             let heads = reader.namespace.head_cache.clone();
             hooks.completion.enabled.store(true, Ordering::SeqCst);
             let (job, rx) = make_job(subject.clone());
-            let ((finished, _), gets_before_release) =
-                tokio::join!(execute(reader, job, 0), async {
-                    tokio::time::timeout(
-                        Duration::from_secs(5),
-                        hooks.completion.entered.notified(),
-                    )
+            let (finished, gets_before_release) = tokio::join!(execute(reader, job), async {
+                tokio::time::timeout(Duration::from_secs(5), hooks.completion.entered.notified())
                     .await
                     .expect("execute reaches completion hook");
-                    if replace {
-                        let mut head = heads.held_in_memory().unwrap().as_ref().clone();
-                        head.incarnation = "a".repeat(32);
-                        remote
-                            .put(
-                                &root.clone().join("head.json"),
-                                write_contract(&head).into(),
-                            )
-                            .await
-                            .unwrap();
-                        heads.read_fresh(store.as_ref(), &root).await.unwrap();
-                    } else {
-                        publish_keys(&[ApiKeyRole::Write]).await;
-                        api_keys
-                            .read_fresh(store.as_ref(), &keys_root)
-                            .await
-                            .unwrap();
-                    }
-                    let count = gets.load(Ordering::SeqCst);
-                    hooks.completion.enabled.store(false, Ordering::SeqCst);
-                    hooks.completion.release.add_permits(1);
-                    count
-                });
+                if replace {
+                    let mut head = heads.held_in_memory().unwrap().as_ref().clone();
+                    head.incarnation = "a".repeat(32);
+                    remote
+                        .put(
+                            &root.clone().join("head.json"),
+                            write_contract(&head).into(),
+                        )
+                        .await
+                        .unwrap();
+                    heads.read_fresh(store.as_ref(), &root).await.unwrap();
+                } else {
+                    publish_keys(&[ApiKeyRole::Write]).await;
+                    api_keys
+                        .read_fresh(store.as_ref(), &keys_root)
+                        .await
+                        .unwrap();
+                }
+                let count = gets.load(Ordering::SeqCst);
+                hooks.completion.enabled.store(false, Ordering::SeqCst);
+                hooks.completion.release.add_permits(1);
+                count
+            });
             assert_eq!(
                 rx.await.unwrap().unwrap_err(),
                 AuthorizationUnavailable,

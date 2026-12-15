@@ -93,7 +93,7 @@ snapshot = false
 [[step]]
 name = "next, same key"
 sleep = 3
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 60000 }, metrics = { port = 2, prefixes = ["fyrr_reader_open_namespaces", "fyrr_reader_admission_rows", "fyrr_reader_filter_mask_rows", "fyrr_reader_partition_walk_rows", "fyrr_reader_partition_walk_partitions", "fyrr_reader_recall_samples", "fyrr_reader_mirror_evictions"] } }
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 60000 }, metrics = { port = 2, prefixes = ["fyrr_reader_open_namespaces", "fyrr_reader_admission_rows", "fyrr_reader_filter_mask_rows", "fyrr_reader_partition_walk_rows", "fyrr_reader_partition_walk_partitions", "fyrr_reader_mirror_evictions"] } }
 requests = false
 snapshot = false
 

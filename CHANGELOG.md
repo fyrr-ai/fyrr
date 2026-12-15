@@ -892,8 +892,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `admin` and `read` roles) measures the vector index against an exact search on up to 100
   stored vectors, optionally under a filter, and returns `recall_at_10`,
   `recall_at_75` and the row counts, never a document. It runs within the
-  request deadline and holds one query slot. It has no MCP tool. The background
-  recall sampler is now described too. See
+  request deadline and holds one query slot. It has no MCP tool. See
   [Recall](docs/http-api.md#recall) and
   [Vector recall](docs/operations.md#vector-recall).
 - `fyrr writer namespace read-only true|false` and `PATCH /v1/namespaces/{namespace}`
@@ -1296,6 +1295,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   fit the limit. Going back to an earlier release on the same index is not
   supported for Google Drive: its revision order now includes the rendering,
   so the earlier release would skip edits and deletions of published files.
+
+### Removed
+
+- The reader no longer samples every 100th dense search in the background: the
+  `telemetry` events with `recall_*` fields and the metric
+  `fyrr_reader_recall_samples_total` are gone. Measure recall with
+  [`POST /v1/namespaces/{namespace}/recall`](docs/http-api.md#recall).
 
 ### Fixed
 

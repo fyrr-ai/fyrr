@@ -755,8 +755,8 @@ group by fewer fields.
 ## Recall
 
 `POST /v1/namespaces/{namespace}/recall` measures how closely the vector index
-agrees with an exact search, as the [background sampler](operations.md#vector-recall)
-does, but for the number of stored vectors it is asked. It needs both the `admin`
+agrees with an exact search (see [Vector recall](operations.md#vector-recall)),
+for the number of stored vectors it is asked. It needs both the `admin`
 and the `read` role of an API key: `read` binds the key to the rows it samples,
 which `readers` name, and `admin` keeps the route to operators, since a filter
 and `samples` would tell any caller something of values it may not see. A key

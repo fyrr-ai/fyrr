@@ -523,7 +523,7 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
     for (subs, vector_index) in [([&empty, &supplied], 1), ([&supplied, &empty], 0)] {
         let mut args: QueryRequest = serde_json::from_value(json!({"output":"metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries":subs})).unwrap();
-        let reply = enqueue(&fixture.service, ToolCall::Search(Box::new(args)), false).await;
+        let reply = enqueue(&fixture.service, ToolCall::Search(Box::new(args))).await;
         let (failed, result) = answer(reply).await;
         assert!(!failed, "{result}");
         assert_eq!(result["metadata"]["degraded"], json!([]));
@@ -547,7 +547,7 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
     let mut fixture = ParkedEmbedding::open("10s").await;
     let (mut held, _token) = parked(&fixture, 1, Duration::from_secs(10)).await;
     let fetch = ToolCall::parse("fetch", json!({"uri": "test://shared"})).unwrap();
-    let fetched = enqueue(&fixture.service, fetch, false).await;
+    let fetched = enqueue(&fixture.service, fetch).await;
     let (failed, fetched) = answer(fetched).await;
     assert!(!failed, "{fetched}");
     assert!(
@@ -593,7 +593,7 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
     .await
     .unwrap();
     let fetch = ToolCall::parse("fetch", json!({"uri": "test://shared"})).unwrap();
-    let fetched = enqueue(&fixture.service, fetch, false).await;
+    let fetched = enqueue(&fixture.service, fetch).await;
     // The scheduler takes the fetch while the sub-queries hold the slot: then
     // only the release can wake it.
     let sender = &fixture.service.sender;

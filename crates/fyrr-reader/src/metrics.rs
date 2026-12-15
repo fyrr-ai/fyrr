@@ -361,10 +361,6 @@ pub(crate) static FILTER_MASK_ROWS: Metric = Metric::counter(
     "Rows of the request row masks that the grant admits, by kind; a fetch counts no \
      located row outside the grant, and none when it falls back to the whole grant.",
 );
-pub(crate) static RECALL_SAMPLES: Metric = Metric::counter(
-    "fyrr_reader_recall_samples_total",
-    "Background recall samples by outcome: completed or the reason it was skipped.",
-);
 pub(crate) static QUERY_EMBEDDING_CACHE: Metric = Metric::counter(
     "fyrr_reader_query_embedding_cache_total",
     "Query embedding cache lookups, by outcome: `hit` or `miss`.",

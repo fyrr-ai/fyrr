@@ -1,11 +1,7 @@
 use super::*;
 
 impl PreparedReader {
-    pub(crate) fn recall_sample(
-        &self,
-        completion: DenseCompletion,
-        expires: Option<i64>,
-    ) -> RecallSample {
+    fn recall_sample(&self, completion: DenseCompletion, expires: Option<i64>) -> RecallSample {
         RecallSample {
             completion,
             head: self.head.clone(),
@@ -30,11 +26,7 @@ impl PreparedReader {
         Ok(())
     }
 
-    pub(crate) async fn recall_reference(
-        &mut self,
-        sample: &RecallSample,
-        background: bool,
-    ) -> Result<Option<(f64, f64, u64)>> {
+    async fn recall_reference(&mut self, sample: &RecallSample) -> Result<Option<(f64, f64)>> {
         self.recall_authorization(sample).await?;
         let DenseCompletion {
             vector,
@@ -43,12 +35,6 @@ impl PreparedReader {
             predicate,
         } = &sample.completion;
         let mut scan = self.dataset.scan();
-        if background {
-            // Foreground arrivals cancel this scan. Limit speculative reads to
-            // about one encoded page so cancellation leaves less work in flight.
-            let default = *lance::dataset::scanner::DEFAULT_IO_BUFFER_SIZE;
-            scan.io_buffer_size(default.min(8 * 1024 * 1024));
-        }
         // A one-query batch selects Lance's serial flat-KNN loop (knn.rs
         // execute_batch), instead of its CPU-count-buffered scalar path.
         // At most one distance job survives drop: <=256 KiB of vector
@@ -88,7 +74,7 @@ impl PreparedReader {
         #[cfg(test)]
         if self
             .test_hooks
-            .sample_plan
+            .recall_plan
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             let plan = scan
@@ -118,19 +104,15 @@ impl PreparedReader {
         }
         let distances = column::<Float32Array>(&batch, "_distance", StorageUnavailable)?;
         let recall = |k| recall_at_k(rows, top_distances, reference, distances, k);
-        Ok(Some((
-            recall(10),
-            recall(75),
-            self.selected_rows().max_len().unwrap_or(0),
-        )))
+        Ok(Some((recall(10), recall(75))))
     }
 
     /// The recall of the vector index on `args.count` stored vectors of the
     /// rows the caller may read and `args.filter` selects. One admission and
-    /// filter selection serves the whole run; each sample is one of the
-    /// background sampler: the nearest rows of the stored vector, then the
-    /// exact reference over the same predicate. A change of the caller's
-    /// permissions fails the reference check, never a sample.
+    /// filter selection serves the whole run; each sample is the nearest rows
+    /// of the stored vector, then the exact reference over the same
+    /// predicate. A change of the caller's permissions fails the reference
+    /// check, never a sample.
     pub(crate) async fn recall(
         &mut self,
         args: &RecallInput,
@@ -157,7 +139,7 @@ impl PreparedReader {
                 expires,
             );
             // The selection can lose its rows between the two searches.
-            if let Some((recall_10, recall_75, _)) = self.recall_reference(&sample, false).await? {
+            if let Some((recall_10, recall_75)) = self.recall_reference(&sample).await? {
                 samples += 1;
                 at_10 += recall_10;
                 at_75 += recall_75;
@@ -206,7 +188,7 @@ impl PreparedReader {
     }
 }
 
-/// The ranks a recall run compares: the deepest one the sampler reports.
+/// The ranks a recall run compares: the deepest one it reports.
 const MAX_RECALL_RANK: usize = fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize;
 
 pub(super) fn recall_at_k(
@@ -241,7 +223,7 @@ pub(super) fn recall_at_k(
     (closer + tied.min(denominator - strictly_closer)) as f64 / denominator as f64
 }
 
-pub(crate) struct RecallSample {
+struct RecallSample {
     completion: DenseCompletion,
     head: Arc<ServingHead>,
     expires: Option<i64>,
