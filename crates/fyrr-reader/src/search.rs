@@ -9,6 +9,7 @@ use crate::generation::{
     AUTHORIZATION_CACHE_MAX_BYTES, GenerationState, MemoryPool, NativeSession,
     PreparationReservation,
 };
+use crate::head_cache::{ArtifactCache, HeadCache};
 use crate::mirror::{MirrorLease, MirrorRequest, MirrorStore};
 use crate::retrieval::{
     Bonus, Candidate, DENSE_CANDIDATES, LEXICAL_CANDIDATES, RESCORE_INITIAL, RESCORE_MAXIMUM,

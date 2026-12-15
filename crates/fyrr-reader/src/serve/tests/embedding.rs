@@ -181,7 +181,7 @@ impl ParkedEmbedding {
         let pin = reader.generation.publication.mirror_pin.clone();
         let head = reader.head.as_ref().clone();
         let (store, root) = crate::storage::namespace_store(&config).unwrap();
-        let policy = (*crate::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
+        let policy = (*crate::head_cache::artifact::<fyrr_core::publication::PolicyArtifact>(
             &config,
             store.as_ref(),
             &root,
@@ -1159,7 +1159,7 @@ async fn publish_policy(
     use object_store::ObjectStoreExt;
 
     let (store, root) = crate::storage::namespace_store(config).unwrap();
-    let mut policy: PolicyArtifact = (*crate::storage::artifact::<PolicyArtifact>(
+    let mut policy: PolicyArtifact = (*crate::head_cache::artifact::<PolicyArtifact>(
         config,
         store.as_ref(),
         &root,

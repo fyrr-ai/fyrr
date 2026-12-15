@@ -633,7 +633,7 @@ impl Run {
             .unwrap()
             .unwrap();
         let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-            fyrr_reader::storage::artifact(
+            fyrr_reader::artifact(
                 &loaded.config,
                 store.as_ref(),
                 &ns,

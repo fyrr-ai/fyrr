@@ -9,21 +9,21 @@ use object_store::{ObjectStore, path::Path};
 pub(super) struct Admission {
     store: Arc<dyn ObjectStore>,
     root: Path,
-    cached_identity: crate::storage::ArtifactCache<IndexedIdentity>,
-    heads: crate::storage::HeadCache,
+    cached_identity: crate::head_cache::ArtifactCache<IndexedIdentity>,
+    heads: crate::head_cache::HeadCache,
     /// The deployment's published API keys, held as the head is: read at each
     /// version check, by the loop that makes it, and by nothing else; a request
     /// with no copy younger than two intervals is refused without a read.
-    api_keys: crate::storage::HeadCache<ApiKeysArtifact>,
+    api_keys: crate::head_cache::HeadCache<ApiKeysArtifact>,
     keys_root: Path,
 }
 impl Admission {
     pub(super) fn new(
         store: Arc<dyn ObjectStore>,
         root: Path,
-        cached_identity: crate::storage::ArtifactCache<IndexedIdentity>,
-        heads: crate::storage::HeadCache,
-        api_keys: crate::storage::HeadCache<ApiKeysArtifact>,
+        cached_identity: crate::head_cache::ArtifactCache<IndexedIdentity>,
+        heads: crate::head_cache::HeadCache,
+        api_keys: crate::head_cache::HeadCache<ApiKeysArtifact>,
     ) -> Self {
         let keys_root = crate::storage::deployment_root(&root);
         Self {
@@ -76,7 +76,7 @@ impl Admission {
     }
     /// Shared handle to the deployment's `api-keys.json` cache for pure
     /// in-memory in-flight grant re-checks.
-    pub(super) fn api_keys(&self) -> crate::storage::HeadCache<ApiKeysArtifact> {
+    pub(super) fn api_keys(&self) -> crate::head_cache::HeadCache<ApiKeysArtifact> {
         self.api_keys.clone()
     }
     /// Whether this process holds a fresh in-memory copy of `api-keys.json`,
@@ -350,8 +350,8 @@ mod tests {
                 mirror.wrap("control", remote.clone()),
                 Path::from("namespace"),
                 Default::default(),
-                crate::storage::HeadCache::with_interval(std::time::Duration::ZERO),
-                crate::storage::HeadCache::with_file(
+                crate::head_cache::HeadCache::with_interval(std::time::Duration::ZERO),
+                crate::head_cache::HeadCache::with_file(
                     std::time::Duration::from_secs(60),
                     crate::storage::API_KEYS_FILE,
                 ),
@@ -447,7 +447,7 @@ mod tests {
             Arc::new(slow),
             Path::from("namespace"),
             Default::default(),
-            crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60)),
+            crate::head_cache::HeadCache::with_interval(std::time::Duration::from_secs(60)),
             test.admission.api_keys.clone(),
         );
         assert!(test.authorize().await.unwrap().3);
@@ -478,7 +478,7 @@ mod tests {
             test.admission.root.clone(),
             Default::default(),
             test.admission.heads.clone(),
-            crate::storage::HeadCache::with_file(
+            crate::head_cache::HeadCache::with_file(
                 std::time::Duration::from_secs(60),
                 crate::storage::API_KEYS_FILE,
             ),
@@ -610,7 +610,7 @@ mod tests {
         // A copy older than two intervals is never read for a request: it is
         // refused without a read of storage until the loop reads again.
         test.subject.api_key = Some(crate::auth::ApiKeyAuth::new(hash.clone()));
-        test.admission.api_keys = crate::storage::HeadCache::with_file(
+        test.admission.api_keys = crate::head_cache::HeadCache::with_file(
             std::time::Duration::from_millis(10),
             crate::storage::API_KEYS_FILE,
         );
@@ -742,7 +742,7 @@ mod tests {
         let hash = format!("key:{}", "5".repeat(64));
         test.subject.api_key = Some(crate::auth::ApiKeyAuth::new(hash.clone()));
         let wake = Arc::new(tokio::sync::Notify::new());
-        let api_keys = crate::storage::HeadCache::with_file(
+        let api_keys = crate::head_cache::HeadCache::with_file(
             std::time::Duration::from_secs(60),
             crate::storage::API_KEYS_FILE,
         )
@@ -872,8 +872,8 @@ mod tests {
             Arc::new(hooked),
             Path::from("namespaces/acme"),
             Default::default(),
-            crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60)),
-            crate::storage::HeadCache::with_file(
+            crate::head_cache::HeadCache::with_interval(std::time::Duration::from_secs(60)),
+            crate::head_cache::HeadCache::with_file(
                 std::time::Duration::from_secs(60),
                 crate::storage::API_KEYS_FILE,
             ),
@@ -1045,7 +1045,7 @@ mod tests {
             Arc::new(hooked),
             Path::from("namespace"),
             Default::default(),
-            crate::storage::HeadCache::with_interval(std::time::Duration::ZERO),
+            crate::head_cache::HeadCache::with_interval(std::time::Duration::ZERO),
             test.admission.api_keys.clone(),
         );
 
@@ -1133,7 +1133,7 @@ mod tests {
             Arc::new(race_hooked),
             Path::from("namespace"),
             Default::default(),
-            crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60)),
+            crate::head_cache::HeadCache::with_interval(std::time::Duration::from_secs(60)),
             test.admission.api_keys.clone(),
         );
         // Use a fresh incarnation name so `gen1` misses process-wide ARTIFACTS

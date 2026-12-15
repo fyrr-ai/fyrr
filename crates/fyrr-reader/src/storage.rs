@@ -11,7 +11,6 @@ mod dataset;
 #[cfg(feature = "writer-support")]
 mod durability;
 mod hashing;
-mod head_cache;
 #[cfg(any(test, feature = "test-store"))]
 pub mod hooked;
 mod stores;
@@ -22,7 +21,6 @@ pub use dataset::*;
 #[cfg(feature = "writer-support")]
 pub use durability::*;
 pub use hashing::*;
-pub use head_cache::*;
 pub use stores::*;
 
 #[cfg(all(feature = "test-store", not(debug_assertions)))]

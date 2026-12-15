@@ -808,7 +808,7 @@ mod tests {
             .await
             .unwrap();
         let read: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
-            fyrr_reader::storage::artifact(config, &store, &root, "incarnation", &pointer)
+            fyrr_reader::artifact(config, &store, &root, "incarnation", &pointer)
                 .await
                 .unwrap();
         assert_eq!(*read, policy);
@@ -820,7 +820,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fyrr_reader::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
+            fyrr_reader::artifact::<fyrr_core::publication::PolicyArtifact>(
                 config,
                 &store,
                 &root,

@@ -146,16 +146,15 @@ async fn incremental_read_only_namespace_refuses_syncs_and_commits_what_was_prep
     let (head, _) = publication(&worker).await;
     let loaded = fyrr_core::config::load(&worker).unwrap();
     let (store, namespace_root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
-        fyrr_reader::storage::artifact(
-            &loaded.config,
-            store.as_ref(),
-            &namespace_root,
-            &head.incarnation,
-            &head.policy,
-        )
-        .await
-        .unwrap();
+    let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> = fyrr_reader::artifact(
+        &loaded.config,
+        store.as_ref(),
+        &namespace_root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await
+    .unwrap();
     assert!(policy.read_only);
     assert_eq!(policy.schema_version.to_string(), "5.0");
 

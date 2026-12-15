@@ -16,6 +16,7 @@ mod excerpt;
 mod file_digest;
 mod filter;
 mod generation;
+mod head_cache;
 mod http;
 pub mod listener;
 mod lru;
@@ -41,6 +42,7 @@ pub use auth::{MAX_BEARER_BYTES, bearer};
 pub use error::{IndexVerificationError, ReaderError};
 pub use excerpt::{analyzer_params, fts_params};
 pub use filter::filter_sql;
+pub use head_cache::{artifact, artifact_fresh};
 pub use http::V1_ROUTES;
 /// Entry points of the fuzz targets in `fuzz/`; `cargo fuzz` alone builds them.
 #[cfg(fuzzing)]

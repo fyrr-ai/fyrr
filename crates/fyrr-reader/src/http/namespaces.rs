@@ -19,7 +19,7 @@ impl Served {
     /// The admission of `reader`; every namespace shares the deployment's API keys.
     pub(super) fn admission_of(
         reader: &crate::search::PreparedReader,
-        api_keys: crate::storage::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
+        api_keys: crate::head_cache::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
     ) -> Arc<admission::Admission> {
         Arc::new(admission::Admission::new(
             reader.control_store.clone(),
@@ -35,7 +35,7 @@ impl Served {
 pub(super) struct Opening {
     pub(super) config: Config,
     pub(super) admission: admission::Admission,
-    identities: crate::storage::ArtifactCache<fyrr_core::identity::IndexedIdentity>,
+    identities: crate::head_cache::ArtifactCache<fyrr_core::identity::IndexedIdentity>,
 }
 
 /// What a route that names a namespace acts on: the namespace, open, or what
@@ -57,7 +57,7 @@ pub(super) struct Namespaces {
     /// The configuration the file holds, to which a namespace's name is added.
     process: Arc<Config>,
     budget: crate::generation::MemoryPool,
-    api_keys: crate::storage::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
+    api_keys: crate::head_cache::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
     configured: Arc<Served>,
     open: std::sync::Mutex<Open<Served>>,
     /// The namespaces that a prewarm waits for.
@@ -219,7 +219,7 @@ impl Namespaces {
     pub(super) fn new(
         process: Arc<Config>,
         budget: crate::generation::MemoryPool,
-        api_keys: crate::storage::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
+        api_keys: crate::head_cache::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
         configured: Arc<Served>,
         asks: tokio::sync::mpsc::UnboundedSender<(String, Arc<crate::serve::RoomReply>)>,
     ) -> Self {
@@ -488,7 +488,7 @@ impl Namespaces {
             return Ok(Some(Named::Served(served)));
         }
         let config = self.process.named(name);
-        let Some(heads) = crate::storage::HeadCache::first(&config).await? else {
+        let Some(heads) = crate::head_cache::HeadCache::first(&config).await? else {
             return Ok(None);
         };
         let identities = known.map_or_else(Default::default, |known| known.identities.clone());

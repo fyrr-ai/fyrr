@@ -34,7 +34,7 @@ async fn verify_rerank_authorization(
     store: &Arc<dyn object_store::ObjectStore>,
     root: &object_store::path::Path,
     admitted: &fyrr_core::publication::ServingHead,
-    heads: &crate::storage::HeadCache,
+    heads: &crate::head_cache::HeadCache,
     namespace: &str,
     request_grant: Option<&RequestGrant>,
     refused_guard: &AtomicBool,
@@ -629,10 +629,11 @@ mod api_key_tests {
         reader.control_store = store.clone();
         let namespace = Arc::get_mut(&mut reader.namespace).unwrap();
         namespace.control_root = root.clone();
-        namespace.head_cache = crate::storage::HeadCache::with_interval(std::time::Duration::ZERO);
+        namespace.head_cache =
+            crate::head_cache::HeadCache::with_interval(std::time::Duration::ZERO);
 
         let hash = format!("key:{}", "3".repeat(64));
-        let api_keys = crate::storage::HeadCache::<ApiKeysArtifact>::with_file(
+        let api_keys = crate::head_cache::HeadCache::<ApiKeysArtifact>::with_file(
             std::time::Duration::from_secs(60),
             crate::storage::API_KEYS_FILE,
         );

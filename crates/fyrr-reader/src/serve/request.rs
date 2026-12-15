@@ -417,7 +417,7 @@ mod completion_grant_tests {
         let namespace = Arc::get_mut(&mut reader.namespace).unwrap();
         namespace.control_root = root.clone();
         namespace.head_cache =
-            crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60));
+            crate::head_cache::HeadCache::with_interval(std::time::Duration::from_secs(60));
         reader
             .namespace
             .head_cache
@@ -426,7 +426,7 @@ mod completion_grant_tests {
             .unwrap();
 
         let hash = format!("key:{}", "2".repeat(64));
-        let api_keys = crate::storage::HeadCache::<ApiKeysArtifact>::with_file(
+        let api_keys = crate::head_cache::HeadCache::<ApiKeysArtifact>::with_file(
             std::time::Duration::from_secs(60),
             crate::storage::API_KEYS_FILE,
         );
