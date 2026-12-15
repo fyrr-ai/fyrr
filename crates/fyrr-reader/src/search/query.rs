@@ -275,12 +275,14 @@ impl PreparedReader {
                 && args.members.caps.is_none()
                 && rerank::configured(self, args.members.rerank.as_ref()).is_none()
         });
-        // Before the mirror is warm, splitting the projection can fetch
-        // extra pages on the second take. A hybrid also needs full keys
-        // to match a record across the two lanes.
+        // On a warm mirror both lanes can match documents by root alone.
+        // On a cold one the second take can fetch extra identity pages.
+        let dense_requested = self.published().embedding().reader_live
+            || args.search.vector.is_some()
+            || args.search.vectors.is_some();
         let dense_source = page_source.filter(|_| {
-            self.generation_state == GenerationState::WarmReady
-                && !args.has_text()
+            dense_requested
+                && self.generation_state == GenerationState::WarmReady
                 && k < DENSE_CANDIDATES
                 && self.selected_rows().max_len().unwrap_or(0) > k as u64
         });
@@ -291,9 +293,7 @@ impl PreparedReader {
             if matches!(self.manifest.settings.namespace.attributes.get(name),
                 Some(fyrr_core::attributes::AttributeType::String)));
         let target = if let Some(source) = page_source
-            && !self.published().embedding().reader_live
-            && args.search.vector.is_none()
-            && args.search.vectors.is_none()
+            && !dense_requested
             && (text.attributes.is_empty() || single_string)
         {
             LexicalTarget::Page {
@@ -301,6 +301,8 @@ impl PreparedReader {
                 limit: k,
                 weight: 1.0 - self.published().settings().retrieval.dense_weight,
             }
+        } else if let Some(source) = dense_source {
+            LexicalTarget::Hybrid(source)
         } else {
             LexicalTarget::Candidates(LEXICAL_CANDIDATES)
         };
@@ -652,6 +654,36 @@ impl PreparedReader {
             // A vector without text has no lexical lane.
             let result = if !args.has_text() {
                 Ok((Vec::new(), 0, 0))
+            } else if let LexicalTarget::Hybrid(source) = target
+                && args.search.vector.is_some()
+                && !fuzzy
+                && lexical_predicate.is_none()
+            {
+                // Both lanes are ready now. A join on the caller's task makes
+                // synchronous vector work stall the text scan and key reads.
+                // Dropping the set cancels the scan with the request.
+                let dataset = self.dataset.clone();
+                let selected = self.selected_rows().clone();
+                let query = query.to_string();
+                let text = text.clone();
+                let source = source.to_owned();
+                let mut scan = tokio::task::JoinSet::new();
+                scan.spawn(async move {
+                    Self::lexical(
+                        &dataset,
+                        &selected,
+                        None,
+                        &query,
+                        &text,
+                        None,
+                        LexicalTarget::Hybrid(&source),
+                    )
+                    .await
+                });
+                match scan.join_next().await {
+                    Some(Ok(rows)) => rows,
+                    _ => Err(StorageUnavailable),
+                }
             } else {
                 Self::lexical(
                     &self.dataset,
@@ -777,7 +809,16 @@ impl PreparedReader {
                         telemetry,
                     )
                     .await
-                    .map(|rows| (rows, Some(vector))),
+                    .map(|mut rows| {
+                        // Named vectors and exact or fallback scans return full keys.
+                        // Match the lexical lane's key before combining raw scores.
+                        if single_source.is_some() && args.has_text() {
+                            for row in &mut rows {
+                                row.record = None;
+                            }
+                        }
+                        (rows, Some(vector))
+                    }),
                 Err(_) => Ok((Vec::new(), None)),
             };
             results.push(result);
