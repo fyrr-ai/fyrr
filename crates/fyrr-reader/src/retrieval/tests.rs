@@ -227,6 +227,36 @@ fn composition_cases() {
             assert_eq!(result.len(), 3);
         }
     }
+
+    // A common term matches the runner-up and many other records equally.
+    // It should not erase a clear distance lead, but can decide a close race.
+    for (distance, weight, first) in [
+        (0.5, 0.5, "nearest"),
+        (0.01, 0.5, "both"),
+        (0.5, 0.1, "both"),
+        (0.01, 0.99, "nearest"),
+    ] {
+        let mut dense = vec![
+            row("s", "nearest", "1", 0.0),
+            row("s", "both", "1", -distance),
+        ];
+        dense.extend((2..DENSE_CANDIDATES).map(|i| row("s", &format!("d{i}"), "1", -1.0)));
+        let mut lexical = vec![row("s", "both", "1", 1.0)];
+        lexical.extend((1..LEXICAL_CANDIDATES).map(|i| row("s", &format!("l{i}"), "1", 1.0)));
+        let hits = compose(
+            dense,
+            lexical,
+            1,
+            &RetrievalConfig {
+                dense_weight: weight,
+                ..RetrievalConfig::default()
+            },
+            &Bonus::new(),
+            &Selection::default(),
+        )
+        .unwrap();
+        assert_eq!(hits[0].root, first, "distance={distance}, weight={weight}");
+    }
 }
 
 #[test]

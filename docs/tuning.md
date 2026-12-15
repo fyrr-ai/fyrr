@@ -407,6 +407,19 @@ A query takes 75 candidates from the dense lane and 200 from the lexical one,
 and its answer holds as many of the fused hits as its `limit` asks for (at
 most 75).
 
+When both lanes have hits and positive weights and the dense lane fills its
+75 slots, the reader measures how much closer each neighbor is than the last
+one. It divides these distance gains and the BM25 scores by the L2 norm of
+their respective lists. A lane with zero norm shares its contribution equally.
+This keeps a single matching identifier competitive and gives less credit to
+a term that matches many records equally well. The reader divides both lists
+by their shared maximum before weighting them, so relevance stays in the
+0–1 range before boosts.
+
+With fewer dense candidates, an empty lane or a zero weight, each lane uses
+the logistic function of its standardized scores. Vector-only queries skip
+fusion.
+
 | Key | Default | Range | Meaning |
 | --- | --- | --- | --- |
 | `dense_weight` | `0.5` | 0–1 | Weight of the dense lane in fusion; lexical gets the rest. |
