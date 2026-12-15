@@ -285,10 +285,7 @@ async fn boundary(
     response
 }
 async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next) -> Response {
-    let h = state.http();
-    let public = &state.public;
-    let expected = public.authority().to_owned();
-    let foreign_host = match screen(&request, &expected) {
+    let foreign_host = match screen(&request, state.public.authority()) {
         Ok(foreign_host) => foreign_host,
         Err((status, code)) => return error(status, code),
     };
@@ -311,43 +308,14 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
         return error(StatusCode::PAYLOAD_TOO_LARGE, InvalidArgument);
     }
     if request.uri().path() == "/mcp" || tool.is_some() {
-        let token = bearer(request.headers()).map(str::to_owned);
-        let Call {
-            parts,
-            bytes,
-            message,
-            invalid,
-            deadline,
-        } = match read_call(request, tool).await {
+        let call = match read_call(request, tool).await {
             Ok(call) => call,
             Err(response) => return response,
         };
-        let strong = parts.extensions.get::<StrongRead>().is_some();
-        let arrived = parts
-            .extensions
-            .get::<tokio::time::Instant>()
-            .copied()
-            .unwrap_or_else(tokio::time::Instant::now);
-        let _control = match cancellation_of(&message) {
-            Some(_) => match state.controls.clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, Busy),
-            },
-            None => None,
-        };
-        let (subject, named) = match authenticate_mcp(
-            &state, h, token, &message, invalid, strong, arrived, deadline, &expected, &needs,
-        )
-        .await
-        {
-            Ok(admitted) => admitted,
+        request = match admit_call(&state, call, &needs).await {
+            Ok(request) => request,
             Err(response) => return response,
         };
-        request = Request::from_parts(parts, axum::body::Body::from(bytes));
-        request.extensions_mut().insert(subject);
-        if let Some(named) = named {
-            request.extensions_mut().insert(named);
-        }
     }
     if foreign_host {
         return next.run(request).await.status().into_response();
@@ -393,6 +361,7 @@ struct Call {
     message: Option<rmcp::model::ClientJsonRpcMessage>,
     /// The MCP message names one of its own members twice: no valid request.
     invalid: bool,
+    arrived: tokio::time::Instant,
     /// The deadline of its tool call, or the default one, from its arrival.
     deadline: tokio::time::Instant,
 }
@@ -431,10 +400,10 @@ async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Re
     if let Some(parsed) = parsed {
         parts.extensions.insert(parsed);
     }
-    let Some(arrived) = parts.extensions.get::<tokio::time::Instant>() else {
+    let Some(&arrived) = parts.extensions.get::<tokio::time::Instant>() else {
         unreachable!("the HTTP boundary records arrival before reading the body");
     };
-    let deadline = *arrived + Duration::from_millis(u64::from(ms));
+    let deadline = arrived + Duration::from_millis(u64::from(ms));
     if tokio::time::Instant::now() >= deadline {
         return Err(error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded));
     }
@@ -443,6 +412,7 @@ async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Re
         bytes,
         message,
         invalid,
+        arrived,
         deadline,
     })
 }
@@ -691,39 +661,46 @@ async fn accounted(mut request: Request, next: Next) -> Response {
         }),
     )
 }
-/// Authenticates and admits an MCP or JSON request whose body reads as
-/// `message`, and runs a cancellation. A message that is `invalid` is
-/// answered once its caller is admitted, before anything it asks for runs.
-#[allow(clippy::too_many_arguments)]
-async fn authenticate_mcp(
-    state: &HttpState,
-    h: &fyrr_core::config::HttpConfig,
-    token: Option<String>,
-    message: &Option<rmcp::model::ClientJsonRpcMessage>,
-    invalid: bool,
-    strong: bool,
-    arrived: tokio::time::Instant,
-    deadline: tokio::time::Instant,
-    expected: &str,
-    needs: &Needs<'_>,
-) -> Result<(crate::auth::AuthenticatedSubject, Option<Named>), Response> {
-    let cancellation = cancellation_of(message);
-    let fingerprint: [u8; 32] = Sha256::digest(token.as_deref().unwrap_or("").as_bytes()).into();
-    if cancellation.is_some() {
+/// Return the request to forward, or `Err` with a refusal or cancellation
+/// response. A cancellation takes a control slot before authentication.
+/// Refuse invalid envelopes after admitting the caller and before acting
+/// on the message.
+async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<Request, Response> {
+    let deadline = call.deadline;
+    let token = bearer(&call.parts.headers);
+    let cancellation = if let Some(cancel) = cancellation_of(&call.message) {
+        let permit = state
+            .controls
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, Busy))?;
+        let fingerprint = Sha256::digest(token.unwrap_or_default().as_bytes()).into();
         let mut limits = timeout_at(deadline, state.control_limits.lock()).await?;
         if !limits.before_auth(fingerprint) {
             return Err(error(StatusCode::TOO_MANY_REQUESTS, RateLimited));
         }
-    }
+        Some((cancel, fingerprint, permit))
+    } else {
+        None
+    };
     // An API key is hashed in the namespace it acts in, as that identity binds it.
     let namespace = needs
         .namespace
         .unwrap_or(state.config.namespace.name.as_str());
-    let mut subject = authenticate(state, token, namespace, deadline, expected).await?;
+    let mut subject = authenticate(state, token, namespace, deadline).await?;
     let api_key = subject.api_key.is_some();
-    let refuse = |code| refusal(state, expected, api_key, code);
-    let (named, opened) =
-        open_named(state, &subject, needs, strong, arrived, deadline, refuse).await?;
+    let refuse = |code| refusal(state, api_key, code);
+    let strong = call.parts.extensions.get::<StrongRead>().is_some();
+    let (named, opened) = open_named(
+        state,
+        &subject,
+        needs,
+        strong,
+        call.arrived,
+        deadline,
+        refuse,
+    )
+    .await?;
     let (config, admission): (_, &admission::Admission) = match &named {
         Some(Named::Served(served)) => (&*served.config, &served.admission),
         Some(Named::Opening(opening)) => (&opening.config, &opening.admission),
@@ -754,7 +731,7 @@ async fn authenticate_mcp(
         let (principal, groups, identity, read) = admit().await?;
         subject.identity = Some(identity);
         subject.read_storage = opened || read;
-        count_principal(state, h, deadline, principal, groups).await?;
+        count_principal(state, deadline, principal, groups).await?;
     }
     if let Some(key) = subject.api_key.as_mut() {
         key.grant = Some(crate::auth::ApiKeyGrantCheck::new(
@@ -765,22 +742,26 @@ async fn authenticate_mcp(
             config.namespace.name.clone(),
         ));
     }
-    if invalid {
+    if call.invalid {
         return Err(invalid_request());
     }
-    if let Some(cancel) = cancellation {
+    if let Some((cancel, fingerprint, _permit)) = cancellation {
         return Err(control(state, cancel, fingerprint, &subject.key, deadline).await);
     }
-    Ok((subject, named))
+    let mut request = Request::from_parts(call.parts, axum::body::Body::from(call.bytes));
+    request.extensions_mut().insert(subject);
+    if let Some(named) = named {
+        request.extensions_mut().insert(named);
+    }
+    Ok(request)
 }
 /// The caller that `token` authenticates in `namespace`: an API key on a reader
 /// whose configuration declares API keys, an OIDC token otherwise.
 async fn authenticate(
     state: &HttpState,
-    token: Option<String>,
+    token: Option<&str>,
     namespace: &str,
     deadline: tokio::time::Instant,
-    expected: &str,
 ) -> Result<crate::auth::AuthenticatedSubject, Response> {
     let authenticated = timeout_at(deadline, async {
         match (token, &state.auth) {
@@ -790,20 +771,20 @@ async fn authenticate(
                 if !state.config.identity.api_keys.is_empty()
                     && token.starts_with(fyrr_core::config::API_KEY_PREFIX) =>
             {
-                crate::auth::api_key(&state.config, namespace, &token)
+                crate::auth::api_key(&state.config, namespace, token)
             }
-            (Some(token), Some(auth)) => auth.authenticate(&token).await,
+            (Some(token), Some(auth)) => auth.authenticate(token).await,
             _ => Err(Unauthorized),
         }
     })
     .await?;
-    authenticated.map_err(|code| authentication_failure(state, code, expected))
+    authenticated.map_err(|code| authentication_failure(state, code))
 }
 /// The answer to an authenticated caller that admission refuses with `code`;
 /// `api_key` when the caller presented one.
-fn refusal(state: &HttpState, expected: &str, api_key: bool, code: ReaderError) -> Response {
+fn refusal(state: &HttpState, api_key: bool, code: ReaderError) -> Response {
     match code {
-        Unauthorized => authentication_failure(state, code, expected),
+        Unauthorized => authentication_failure(state, code),
         Forbidden => error(StatusCode::FORBIDDEN, Forbidden),
         InvalidArgument => error(StatusCode::NOT_FOUND, InvalidArgument),
         RateLimited => error(StatusCode::TOO_MANY_REQUESTS, RateLimited),
@@ -920,7 +901,7 @@ async fn control(
 /// 401 for an unauthenticated caller and 503 when authentication cannot be
 /// decided. The challenge points at the OIDC resource metadata only when an
 /// authorization server exists.
-fn authentication_failure(state: &HttpState, code: ReaderError, expected: &str) -> Response {
+fn authentication_failure(state: &HttpState, code: ReaderError) -> Response {
     let mut response = error(
         if code == Unauthorized {
             StatusCode::UNAUTHORIZED
@@ -934,7 +915,7 @@ fn authentication_failure(state: &HttpState, code: ReaderError, expected: &str) 
             "Bearer resource_metadata=\"{}://{}/.well-known/oauth-protected-resource\", \
                 scope=\"{}\"",
             state.public.scheme(),
-            expected,
+            state.public.authority(),
             oidc.scope
         ),
         None => "Bearer".to_owned(),
