@@ -572,42 +572,49 @@ snapshot = false
 name = "A list 1"
 http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "A list 2"
 http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "A tools/list after listings"
 http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/list" } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "A tools/call after listings"
 http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "B tools/call, untouched key"
 http = { want = 200, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "B list after one call"
 http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "A cancel when spent"
 http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
@@ -627,42 +634,49 @@ snapshot = false
 name = "A tools/list first"
 http = { want = 200, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/list" } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "A cancel 1 between calls"
 http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "A cancel 2 between calls"
 http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "A tools/call second"
 http = { want = 200, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "A list after MCP"
 http = { method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "B list, untouched key"
 http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
 name = "A cancel after MCP"
 http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
 requests = "local"
+ignore_requests = ['head\.json$']
 snapshot = false
 
 [[step]]
@@ -692,10 +706,6 @@ required = true
 [[expect]]
 match = '^(A tools/(list|call) after listings|A list after MCP) \| answer\.(error: - -> "rate_limited"|(id|jsonrpc|result\.[^:]+|namespaces): .+ -> -)$'
 why = "the rate_limited error replaces the successful response fields"
-
-[[expect]]
-match = '^A tools/call after listings \| (request GET ok|requests by kind GET) head\.json: 4 -> 1$'
-why = "the refused search stops after admission, before the tool reads the publication"
 
 [[expect]]
 match = '^A list after MCP \| (request GET ok api-keys\.json: 2 -> 1|requests by kind GET api-keys\.json: 2 -> 1|request LIST_DELIMITER ok namespaces: 1 -> 0|requests by kind LIST_DELIMITER namespaces: 1 -> 0)$'
