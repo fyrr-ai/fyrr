@@ -939,7 +939,11 @@ export interface Telemetry {
   lexical_tie_bound_hits?: number | bigint;
   /** Dense candidates read, including repeated fetches for cutoff ties. */
   dense_candidates_fetched?: number | bigint;
-  /** Unresolved dense cutoff ties at the fixed fetch bound (zero or one). */
+  /**
+   * Unresolved dense cutoff ties (zero or one): at the fixed fetch bound,
+   * or in the single pass of a search whose partition walk
+   * `reader.probe_widening` cut short.
+   */
   dense_tie_bound_hits?: number | bigint;
   s3_requests: number | bigint;
   s3_bytes: number | bigint;

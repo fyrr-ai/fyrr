@@ -749,7 +749,10 @@ class Telemetry(TypedDict):
     dense_candidates_fetched: NotRequired[int]
     """Dense candidates read, including repeated fetches for cutoff ties."""
     dense_tie_bound_hits: NotRequired[int]
-    """Unresolved dense cutoff ties at the fixed fetch bound (zero or one)."""
+    """Unresolved dense cutoff ties (zero or one): at the fixed fetch bound,
+    or in the single pass of a search whose partition walk
+    `reader.probe_widening` cut short.
+    """
     s3_requests: int
     s3_bytes: int
 
