@@ -39,8 +39,14 @@ impl Heads {
     }
     /// Publishes the head of a namespace created again: another incarnation.
     async fn replace(&self) -> fyrr_core::publication::ServingHead {
+        self.recreate(0).await
+    }
+    /// [`Heads::replace`], with the new incarnation's policy generation
+    /// advanced by `step`.
+    async fn recreate(&self, step: u64) -> fyrr_core::publication::ServingHead {
         let mut head = self.head.clone();
         head.incarnation = "a1b2c3d4e5f60718293a4b5c6d7e8f90".into();
+        head.policy.generation += step;
         self.inner
             .put(
                 &self.root.clone().join("head.json"),
@@ -62,10 +68,19 @@ impl Heads {
     /// The store of these heads, which answers each read with the object as
     /// it was `before` seconds after the read began, `after` seconds later.
     fn lagging(&self, before: u64, after: u64) -> Arc<dyn ObjectStore> {
+        self.scripted(&[(before, after)])
+    }
+    /// [`Heads::lagging`] with `(before, after)` for each read in turn; the
+    /// last pair stands for every later read.
+    fn scripted(&self, gets: &[(u64, u64)]) -> Arc<dyn ObjectStore> {
         let reads = self.reads.clone();
+        let gets = gets.to_vec();
+        let mine = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         Arc::new(
             hooked::Hooked::new(self.inner.clone()).on_get(move |inner, location, options| {
                 reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let n = mine.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (before, after) = gets[n.min(gets.len() - 1)];
                 async move {
                     if before > 0 {
                         tokio::time::sleep(std::time::Duration::from_secs(before)).await;
@@ -246,7 +261,9 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
         changed
     );
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
-    assert_eq!(*older.await.unwrap().unwrap(), heads.head);
+    // It saw an older head of the incarnation the cache holds: the call
+    // returns the newer one it already processed.
+    assert_eq!(*older.await.unwrap().unwrap(), changed);
     assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
 
     // The first GET reaches storage last. A second GET takes its snapshot
@@ -263,15 +280,15 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
     assert_eq!(*first.await.unwrap(), latest);
     let stale = second.await;
     assert_eq!(*cache.held_in_memory().unwrap(), latest);
-    assert_eq!(stale, Err(StorageError::StorageUnavailable));
+    assert_eq!(*stale.unwrap(), latest);
     tokio::time::sleep_until(expires).await;
     assert!(cache.held_in_memory().is_none());
 
     // The first GET sees the namespace created again and the second, which
-    // started later, the one it replaced. Whichever of them ends first, no
-    // order of their starts tells which is current: the one that ends second
-    // drops the held head and reads once more, which settles it. A third
-    // read, in flight across that conflict, is not refused.
+    // started later, the one it replaced; a third read is in flight across
+    // that. No order of their starts tells which incarnation is current:
+    // each read that leaves both seen reads once more, and a repeat that
+    // started after both were processed settles it.
     for (first_snapshot_after, second_answers_after) in [(2, 5), (4, 2)] {
         let heads = Heads::new().await;
         let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
@@ -303,15 +320,14 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
         assert_eq!(*second.unwrap(), *second_saw);
         assert_eq!(*third.unwrap(), replaced);
         assert_eq!(*cache.held_in_memory().unwrap(), replaced);
-        // Three reads and the one that settled the conflict.
-        assert_eq!(heads.reads() - started, 4);
+        // Three reads, and a repeat for each of the two that ended with both
+        // incarnations seen.
+        assert_eq!(heads.reads() - started, 5);
     }
 
     // A read that saw the old incarnation is still in flight when the
-    // conflict is detected, and ends during the read that was to settle it:
-    // that read cannot be ordered either and fails, nothing is held, and the
-    // next read holds the new head. Each read in flight with the old
-    // incarnation can cost one such refusal and one more read.
+    // conflict is seen, and ends during the repeat that settles it: it is
+    // not held, it repeats too, and every call returns the new head.
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
     cache
@@ -332,17 +348,132 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
     let replaced = heads.replace().await;
     let (first, second, straggler) = tokio::join!(first, second, straggler);
     assert_eq!(*first.unwrap(), replaced);
-    assert_eq!(second, Err(StorageError::StorageUnavailable));
-    assert_eq!(*straggler.unwrap(), heads.head);
-    assert!(cache.held_in_memory().is_none());
-    // Three reads and the one that was to settle the conflict.
-    assert_eq!(heads.reads() - started, 4);
+    assert_eq!(*second.unwrap(), replaced);
+    assert_eq!(*straggler.unwrap(), replaced);
+    assert_eq!(*cache.held_in_memory().unwrap(), replaced);
+    assert_eq!(heads.reads() - started, 5);
     assert_eq!(
         *cache.read(&heads.store(), &heads.root).await.unwrap(),
         replaced
     );
     assert_eq!(heads.reads() - started, 5);
+}
+
+/// `future`, started at `instant`.
+async fn at<F: std::future::Future>(instant: tokio::time::Instant, future: F) -> F::Output {
+    tokio::time::sleep_until(instant).await;
+    future.await
+}
+
+/// The cache of `heads` after one read, and the instant that read started.
+async fn read_once(heads: &Heads) -> (HeadCache, tokio::time::Instant) {
+    let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
+    let now = tokio::time::Instant::now();
+    cache
+        .read_fresh(heads.store().as_ref(), &heads.root)
+        .await
+        .unwrap();
+    (cache, now)
+}
+
+/// `tenths` tenths of a second: no two events of a case share an instant,
+/// as `join!` does not poll in a fixed order.
+fn after(tenths: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(100 * tenths)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_head_older_than_one_processed_is_neither_held_nor_returned() {
+    // The read that started first sees the publication, and ends after a
+    // later one that saw the head before it: the publication supersedes that
+    // head. A third read that started later still, but took its snapshot
+    // before the publication, then sees an older head than one processed.
+    let heads = Heads::new().await;
+    let (cache, t0) = read_once(&heads).await;
+    let started = heads.reads();
+    let (first, second, third, published) = tokio::join!(
+        at(t0, cache.read_fresh(heads.lagging(4, 0).as_ref(), &heads.root)),
+        at(t0 + after(10), cache.read_fresh(heads.slow(2).as_ref(), &heads.root)),
+        at(t0 + after(20), cache.read_fresh(heads.slow(4).as_ref(), &heads.root)),
+        at(t0 + after(25), heads.publish(1)),
+    );
+    assert_eq!(*first.unwrap(), published);
+    assert_eq!(*second.unwrap(), heads.head);
+    assert_eq!(*third.unwrap(), published);
+    assert_eq!(*cache.held_in_memory().unwrap(), published);
+    assert_eq!(heads.reads() - started, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_started_with_a_conflicting_one_is_not_held() {
+    // Three reads start at one instant; the namespace is created again
+    // before the second takes its snapshot. The third, which saw the old
+    // incarnation, ends after the second saw the new one: no start time
+    // orders them, so neither is held until a repeat settles it.
+    let heads = Heads::new().await;
+    let (cache, t0) = read_once(&heads).await;
+    let started = heads.reads();
+    let (first, second, third, replaced) = tokio::join!(
+        cache.read_fresh(heads.slow(1).as_ref(), &heads.root),
+        cache.read_fresh(heads.lagging(2, 0).as_ref(), &heads.root),
+        cache.read_fresh(heads.slow(3).as_ref(), &heads.root),
+        at(t0 + after(5), heads.replace()),
+    );
+    assert_eq!(*first.unwrap(), heads.head);
+    assert_eq!(*second.unwrap(), replaced);
+    assert_eq!(*third.unwrap(), replaced);
     assert_eq!(*cache.held_in_memory().unwrap(), replaced);
+    assert_eq!(heads.reads() - started, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeat_that_saw_an_older_head_returns_the_newer_one() {
+    // The second read sees the namespace created again while the first held
+    // the old one, and repeats; its repeat takes its snapshot before a
+    // publication of the new incarnation that the third read then sees, and
+    // ends last.
+    let heads = Heads::new().await;
+    let (cache, t0) = read_once(&heads).await;
+    let started = heads.reads();
+    let (first, second, third, created, published) = tokio::join!(
+        at(t0 + after(10), cache.read_fresh(heads.slow(3).as_ref(), &heads.root)),
+        at(
+            t0 + after(20),
+            cache.read_fresh(heads.scripted(&[(3, 0), (0, 3)]).as_ref(), &heads.root)
+        ),
+        at(t0 + after(30), cache.read_fresh(heads.lagging(4, 0).as_ref(), &heads.root)),
+        at(t0 + after(45), heads.recreate(0)),
+        at(t0 + after(60), heads.recreate(1)),
+    );
+    assert_ne!(created, published);
+    assert_eq!(*first.unwrap(), heads.head);
+    assert_eq!(*second.unwrap(), published);
+    assert_eq!(*third.unwrap(), published);
+    assert_eq!(*cache.held_in_memory().unwrap(), published);
+    assert_eq!(heads.reads() - started, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_head_found_missing_is_not_held_again() {
+    // A read that started before another finds the head deleted after that
+    // other one held it: nothing orders the two observations, so the read
+    // repeats, finds no head either, and nothing is held.
+    let heads = Heads::new().await;
+    let (cache, t0) = read_once(&heads).await;
+    let started = heads.reads();
+    let path = heads.root.clone().join("head.json");
+    let (first, second, third, deleted) = tokio::join!(
+        at(t0 + after(10), cache.read_fresh(heads.slow(1).as_ref(), &heads.root)),
+        at(t0 + after(25), cache.read_fresh(heads.lagging(4, 0).as_ref(), &heads.root)),
+        at(t0 + after(30), cache.read_fresh(heads.slow(1).as_ref(), &heads.root)),
+        at(t0 + after(50), heads.inner.delete(&path)),
+    );
+    deleted.unwrap();
+    assert_eq!(*first.unwrap(), heads.head);
+    assert_eq!(second, Err(StorageError::StorageUnavailable));
+    assert_eq!(*third.unwrap(), heads.head);
+    assert!(cache.held_in_memory().is_none());
+    assert_eq!(heads.reads() - started, 4);
 }
 
 #[tokio::test(start_paused = true)]

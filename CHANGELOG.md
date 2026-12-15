@@ -1313,12 +1313,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   of 200, and a request whose token passes the header checks gets
   `503 authorization_unavailable` instead of 401. When keys are fetched and
   how long they are trusted do not change.
-- When a namespace was deleted and created again while two of the reader's
-  head reads were in flight, the read that ended last decided: the reader could
-  hold the deleted namespace's head, or keep the new one out. A head read that
-  sees another incarnation than a read that ended during it now reads the head
-  once more and holds what that read sees; if that read cannot be ordered
-  either, the request answers `503 storage_unavailable`.
+- When the namespace was deleted, or deleted and created again, while several
+  of the reader's head reads were in flight, the read that ended last decided:
+  until the head aged out, the reader could hold the deleted namespace's head
+  or keep the new one out, and within one incarnation an older head could
+  replace a newer one. The reader now holds a head only when no overlapping
+  read saw another incarnation or no head. A read that leaves both reads the
+  head once more; if that read leaves both too, the request answers
+  `503 storage_unavailable`. A head read that saw an older head than one the
+  reader already has now returns the newer one instead of the older head or
+  `503 storage_unavailable`.
 - Over HTTP, a `fetch` cursor worked for every subject of one principal, so the
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the
