@@ -293,7 +293,7 @@ async fn probe_widening_on_storage() {
         // about 3 per partition. The earlier stop needs 5 partitions and 40
         // of its rows, about 13 partitions; the rule of `1` needs 65 of its
         // rows. The two stops coincide only if the 5 nearest partitions hold
-        // 65 of its rows or the partition that brings it to 40 holds 25. A
+        // 65 of its rows or the partition that brings it past 40 holds 26. A
         // total over 12 queries that is not lower would need that for every
         // query.
         Some(154) => {
