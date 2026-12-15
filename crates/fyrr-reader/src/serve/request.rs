@@ -58,7 +58,7 @@ impl McpService {
     /// Queues one parsed call on the scheduler and waits for its result. MCP
     /// tools and the JSON routes share this path.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn run(
+    pub(super) async fn run<T>(
         &self,
         call: ToolCall,
         subject: Option<crate::auth::AuthenticatedSubject>,
@@ -67,16 +67,15 @@ impl McpService {
         cancelled: CancellationToken,
         permit: Arc<tokio::sync::OwnedSemaphorePermit>,
         strong: bool,
-        sent: crate::response_budget::Sent,
-    ) -> Result<Value> {
+        channel: fn(oneshot::Sender<Result<T>>) -> Reply,
+    ) -> Result<T> {
         let (reply, mut response) = oneshot::channel();
         let deadline = arrived + Duration::from_millis(u64::from(call.deadline_ms()));
         let queued = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let left = cancelled.clone();
         let job = Job {
             request: call,
-            reply,
-            sent,
+            reply: channel(reply),
             timing: RequestTiming {
                 arrived,
                 deadline,
@@ -124,7 +123,7 @@ impl McpService {
         arrived: Instant,
         response_claims: Arc<ResponseClaims>,
         strong: bool,
-    ) -> Result<Value> {
+    ) -> Result<Vec<u8>> {
         if subject.is_none() {
             return Err(AuthorizationUnavailable);
         }
@@ -143,7 +142,7 @@ impl McpService {
             cancelled,
             permit,
             strong,
-            crate::response_budget::Sent::Json,
+            Reply::Json,
         )
         .await
     }
@@ -173,6 +172,8 @@ fn value(answer: impl serde::Serialize) -> Result<Value> {
 }
 /// What a call answers before its telemetry and the response budget: a search
 /// stays typed until the budget has trimmed it.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
 enum Answer {
     Search(Box<fyrr_core::mcp::SearchOutput>),
     Other(Value),
@@ -255,60 +256,53 @@ pub(super) async fn execute(
     reader.test_hooks.building_answer.wait_once().await;
     let expires = job.subject.as_ref().map(|subject| subject.expires);
     *crate::sync::lock(&job.response_claims.scratch) = reader.current.response_claim.take();
-    let result = outcome.and_then(|answer| match answer {
-        Answer::Search(output) => search_answer(
-            *output,
-            reader.namespace.config.reader.max_response_bytes,
-            job.sent,
-        ),
-        Answer::Other(mut value) => {
-            let with_telemetry = !matches!(request, ToolCall::Recall(_) | ToolCall::Report);
-            if with_telemetry && job.subject.is_some() {
-                value["metadata"]["telemetry"]["stage_us"]["authorization_cache_build"] =
-                    json!(authorization_build_us);
+    let result = outcome.and_then(|mut answer| {
+        match &mut answer {
+            Answer::Search(output) => fit_search(
+                output,
+                reader.namespace.config.reader.max_response_bytes,
+                match job.reply {
+                    Reply::Json(_) => crate::response_budget::Sent::Json,
+                    Reply::Mcp(_) => crate::response_budget::Sent::Mcp,
+                },
+            )?,
+            Answer::Other(value) => {
+                let with_telemetry = !matches!(request, ToolCall::Recall(_) | ToolCall::Report);
+                if with_telemetry && job.subject.is_some() {
+                    value["metadata"]["telemetry"]["stage_us"]["authorization_cache_build"] =
+                        json!(authorization_build_us);
+                }
+                if with_telemetry {
+                    value["metadata"]["telemetry"]["queue_wait_ms"] = json!(wait);
+                    value["metadata"]["telemetry"]["stage_us"]["total"] =
+                        json!(micros(timing.arrived.elapsed()));
+                }
             }
-            if with_telemetry {
-                value["metadata"]["telemetry"]["queue_wait_ms"] = json!(wait);
-                value["metadata"]["telemetry"]["stage_us"]["total"] =
-                    json!(micros(timing.arrived.elapsed()));
-            }
-            Ok(value)
         }
+        Ok(answer)
     });
-    // Sizing and encoding are synchronous. Count that work against the
-    // deadline, but keep an answer completed in time even if delivery waits.
-    let late = result.is_ok() && Instant::now() >= timing.deadline;
-    #[cfg(test)]
-    reader.test_hooks.completion.wait().await;
-    let result = if job
-        .subject
-        .as_ref()
-        .is_some_and(|s| !s.grant_still_valid(fyrr_core::clock::now().timestamp()))
-    {
-        Err(AuthorizationUnavailable)
-    } else if late {
-        Err(DeadlineExceeded)
-    } else {
-        result.and_then(|answer| {
-            if matches!(request, ToolCall::Report) {
-                reader.observed_publication()?;
-            } else {
-                reader.check_answer_grant()?;
-            }
-            Ok(answer)
-        })
+    let subject = job.subject.as_ref();
+    let delivered = match job.reply {
+        Reply::Json(tx) => {
+            let bytes = result
+                .and_then(|answer| serde_json::to_vec(&answer).map_err(|_| StorageUnavailable));
+            deliver(&reader, timing, request, subject, tx, bytes).await
+        }
+        Reply::Mcp(tx) => {
+            let structured = result.and_then(|answer| match answer {
+                Answer::Search(output) => value(output),
+                Answer::Other(value) => Ok(value),
+            });
+            deliver(&reader, timing, request, subject, tx, structured).await
+        }
     };
-    let successful = result.is_ok() && !timing.cancelled.is_cancelled();
-    #[cfg(test)]
-    reader.test_hooks.observe_admission(&reader, false);
-    let sent = job.reply.send(result).is_ok();
     if stopped {
         clean_up(&mut reader).await;
     }
     reader.current.execution_slot.take();
     (
         reader,
-        if successful && sent {
+        if delivered {
             dense.map(|completion| (completion, expires))
         } else {
             None
@@ -316,20 +310,54 @@ pub(super) async fn execute(
     )
 }
 
-/// A search's answer: without hits, no telemetry; within the response budget,
-/// sized as it is `sent`.
-pub(crate) fn search_answer(
-    mut output: fyrr_core::mcp::SearchOutput,
+/// Finish sizing and encoding before checking the grant and sending.
+async fn deliver<T>(
+    reader: &PreparedReader,
+    timing: &RequestTiming,
+    request: &ToolCall,
+    subject: Option<&crate::auth::AuthenticatedSubject>,
+    reply: oneshot::Sender<Result<T>>,
+    result: Result<T>,
+) -> bool {
+    // Sizing and encoding are synchronous. Count that work against the
+    // deadline, but keep an answer completed in time even if delivery waits.
+    let late = result.is_ok() && Instant::now() >= timing.deadline;
+    #[cfg(test)]
+    reader.test_hooks.completion.wait().await;
+    let result =
+        if subject.is_some_and(|s| !s.grant_still_valid(fyrr_core::clock::now().timestamp())) {
+            Err(AuthorizationUnavailable)
+        } else if late {
+            Err(DeadlineExceeded)
+        } else {
+            result.and_then(|answer| {
+                if matches!(request, ToolCall::Report) {
+                    reader.observed_publication()?;
+                } else {
+                    reader.check_answer_grant()?;
+                }
+                Ok(answer)
+            })
+        };
+    let successful = result.is_ok() && !timing.cancelled.is_cancelled();
+    #[cfg(test)]
+    reader.test_hooks.observe_admission(reader, false);
+    reply.send(result).is_ok() && successful
+}
+
+/// Suppress empty search telemetry and fit the output to the transport budget.
+pub(crate) fn fit_search(
+    output: &mut fyrr_core::mcp::SearchOutput,
     max_response_bytes: Option<usize>,
     sent: crate::response_budget::Sent,
-) -> Result<Value> {
+) -> Result<()> {
     if output.hits.is_empty() {
         output.metadata.telemetry = fyrr_core::mcp::Telemetry::default();
     }
     if let Some(max) = max_response_bytes {
-        crate::response_budget::fit_response(&mut output, max, sent)?;
+        crate::response_budget::fit_response(output, max, sent)?;
     }
-    serde_json::to_value(output).map_err(|_| StorageUnavailable)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -462,8 +490,7 @@ mod completion_grant_tests {
             };
             let job = Job {
                 request: ToolCall::Report,
-                reply,
-                sent: crate::response_budget::Sent::Json,
+                reply: Reply::Json(reply),
                 timing,
                 subject: Some(subject),
                 _permit: permit,

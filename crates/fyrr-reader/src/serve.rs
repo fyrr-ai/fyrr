@@ -66,13 +66,28 @@ pub(crate) struct ResponseClaims {
 type StdioResponseClaims =
     Arc<std::sync::Mutex<std::collections::HashMap<RequestId, Arc<ResponseClaims>>>>;
 
+/// The worker sends HTTP bytes or the structured value the MCP SDK needs.
+/// The reply channel also determines which representation the budget counts.
+enum Reply {
+    Json(oneshot::Sender<Result<Vec<u8>>>),
+    Mcp(oneshot::Sender<Result<Value>>),
+}
+impl Reply {
+    fn refuse(self, error: ReaderError) {
+        match self {
+            Self::Json(tx) => {
+                let _ = tx.send(Err(error));
+            }
+            Self::Mcp(tx) => {
+                let _ = tx.send(Err(error));
+            }
+        }
+    }
+}
+
 struct Job {
     request: ToolCall,
-    /// The answer, or the code it failed with. Only `call_tool` makes an MCP
-    /// tool result of it.
-    reply: oneshot::Sender<Result<Value>>,
-    /// How the answer is sent: the response budget sizes what is sent.
-    sent: crate::response_budget::Sent,
+    reply: Reply,
     timing: RequestTiming,
     subject: Option<crate::auth::AuthenticatedSubject>,
     _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
@@ -278,8 +293,7 @@ pub(crate) async fn cache_test_enqueue_for(
         .sender
         .send(Job {
             request,
-            reply,
-            sent: crate::response_budget::Sent::Mcp,
+            reply: Reply::Mcp(reply),
             subject: Some(subject),
             _permit: permit,
             response_claims: Arc::default(),
@@ -322,7 +336,7 @@ use mcp::tool_error;
 use preparation::*;
 use recall::{SampleResult, SampleSkip, SampleWork, recall_telemetry};
 use request::{ExecutionResult, execute};
-pub(crate) use request::{ToolCall, search_answer};
+pub(crate) use request::{ToolCall, fit_search};
 pub(crate) use scheduler::{start, start_guarded};
 
 /// How the reader answers a namespace that asked for room in the mirror.

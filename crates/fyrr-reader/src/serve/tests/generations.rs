@@ -15,8 +15,7 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
                     }))
                     .unwrap(),
                 ),
-                reply,
-                sent: crate::response_budget::Sent::Mcp,
+                reply: Reply::Mcp(reply),
                 subject: None,
                 response_claims: Arc::default(),
                 strong: false,

@@ -218,7 +218,7 @@ impl ServerHandler for McpService {
                 cancellation,
                 permit,
                 false,
-                crate::response_budget::Sent::Mcp,
+                Reply::Mcp,
             )
             .await;
         if let Err(code) = answer {

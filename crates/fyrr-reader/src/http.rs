@@ -1074,7 +1074,7 @@ async fn tool_json(request: Request) -> Response {
         .call_json(call, subject, arrived, claims, strong)
         .await
     {
-        Ok(value) => return axum::Json(value).into_response(),
+        Ok(bytes) => return ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
         Err(code) => {
             code.log_if_renamed(tool);
             code.mcp_code()

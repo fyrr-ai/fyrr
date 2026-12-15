@@ -6,6 +6,7 @@ use arrow_array::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use fyrr_core::attributes::{AttributeType, CONNECTOR_COLUMNS, format_uuid};
+use fyrr_core::mcp::HitAttributes;
 use serde_json::Value;
 
 /// Everything shared by hits of the same row, including any requested vector.
@@ -14,7 +15,7 @@ struct RowMetadata {
     common: fyrr_core::connector::DocumentMetadata,
     revision: String,
     bytes: u64,
-    attributes: Option<serde_json::Map<String, Value>>,
+    attributes: Option<HitAttributes>,
 }
 type ExcerptJob = (usize, usize, Arc<crate::excerpt::Terms>, u32);
 struct HydrationRows {
@@ -221,22 +222,26 @@ impl PreparedReader {
         batch: &RecordBatch,
         row: usize,
         columns: &[String],
-    ) -> Result<serde_json::Map<String, Value>> {
-        columns
-            .iter()
-            .map(|name| {
-                let array = batch.column_by_name(name).ok_or(PublicationRowsInvalid)?;
-                let value = if array.is_null(row) {
-                    Value::Null
-                } else if name == "vector" {
-                    vector_json(array, row)?
-                } else {
-                    let kind = self.manifest.settings.namespace.attributes.get(name);
-                    scalar_json(array, *kind.ok_or(PublicationRowsInvalid)?, row)?
-                };
-                Ok((name.clone(), value))
-            })
-            .collect()
+    ) -> Result<HitAttributes> {
+        let mut fields = serde_json::Map::new();
+        let mut vector = None;
+        for name in columns {
+            let array = batch.column_by_name(name).ok_or(PublicationRowsInvalid)?;
+            let value = if array.is_null(row) {
+                Value::Null
+            } else if name == "vector" {
+                vector = Some(returned_vector(array, row)?);
+                continue;
+            } else {
+                let kind = self.manifest.settings.namespace.attributes.get(name);
+                scalar_json(array, *kind.ok_or(PublicationRowsInvalid)?, row)?
+            };
+            fields.insert(name.clone(), value);
+        }
+        Ok(match vector {
+            Some(vector) => HitAttributes::WithVector { vector, fields },
+            None => HitAttributes::Fields(fields),
+        })
     }
 
     pub(crate) async fn hydrate_selected(
@@ -658,20 +663,13 @@ impl PreparedReader {
     }
 }
 
-/// A vector as numbers; every 16-bit and 32-bit value is exact as a 64-bit one.
-fn vector_json(array: &ArrayRef, row: usize) -> Result<Value> {
+/// Keep the returned vector packed until serialization.
+fn returned_vector(array: &ArrayRef, row: usize) -> Result<Vec<f32>> {
     let list = array
         .as_any()
         .downcast_ref::<FixedSizeListArray>()
         .ok_or(PublicationRowsInvalid)?;
-    let items =
-        crate::embedding::stored_values(list.value(row).as_ref()).ok_or(PublicationRowsInvalid)?;
-    Ok(Value::Array(
-        items
-            .into_iter()
-            .map(|item| f64::from(item).into())
-            .collect(),
-    ))
+    crate::embedding::stored_values(list.value(row).as_ref()).ok_or(PublicationRowsInvalid)
 }
 
 /// A typed attribute's value, as the JSON type of its kind.
