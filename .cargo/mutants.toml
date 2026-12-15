@@ -5,7 +5,7 @@
 # A whole module takes days on one host; run one package and the functions
 # that decide, against its unit tests, one cargo-mutants process at a time:
 #   cargo mutants --in-place -p fyrr-reader --features fyrr-reader/test-store \
-#     --re 'reader/row_masks.rs.* in admit' --timeout-multiplier 3 -- --lib
+#     --re 'search/row_masks.rs.* in admit' --timeout-multiplier 3 -- --lib
 # fyrr-writer needs `--features fyrr-reader/test-store` too. For fyrr-core,
 # pass `-- --lib --tests`: its contract tests are integration tests.
 # .github/workflows/mutants-full.yml runs the whole scope as shards on hosted
@@ -14,9 +14,9 @@ examine_globs = [
   # permissions and rights
   "crates/fyrr-core/src/identity.rs",
   "crates/fyrr-core/src/config/api_key.rs",
-  "crates/fyrr-reader/src/reader/row_masks.rs",
-  "crates/fyrr-reader/src/reader/authorization.rs",
-  "crates/fyrr-reader/src/reader/scope.rs",
+  "crates/fyrr-reader/src/search/row_masks.rs",
+  "crates/fyrr-reader/src/search/authorization.rs",
+  "crates/fyrr-reader/src/search/scope.rs",
   "crates/fyrr-reader/src/auth.rs",
   "crates/fyrr-reader/src/http/admission.rs",
   "crates/fyrr-reader/src/storage/hashing.rs",

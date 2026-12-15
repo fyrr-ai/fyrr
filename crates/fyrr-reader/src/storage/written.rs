@@ -396,5 +396,4 @@ impl MultipartUpload for Upload {
 }
 
 #[cfg(test)]
-#[path = "written/tests.rs"]
 mod tests;

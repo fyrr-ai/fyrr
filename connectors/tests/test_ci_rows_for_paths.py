@@ -43,7 +43,7 @@ loader.exec_module(rows)
         (
             [
                 "crates/fyrr-reader/src/generation.rs",
-                "crates/fyrr-reader/src/reader/tests/authorization_cache_tests.rs",
+                "crates/fyrr-reader/src/search/authorization_cache_tests.rs",
                 "docs/reader-writer.md",
             ],
             ["local: retrieval-publication", "local: tools"],
@@ -92,10 +92,8 @@ loader.exec_module(rows)
         (["crates/fyrr-reader/src/storage/conditional.rs"], READ),
         # A generation's open and its Lance dataset: the reader's `local storage`
         # rows, whose prewarm and request budgets count what they read.
-        (
-            ["crates/fyrr-reader/src/reader/open.rs", "crates/fyrr-reader/src/storage/dataset.rs"],
-            READ + STORAGE_READER,
-        ),
+        (["crates/fyrr-reader/src/search/open.rs"], READ + STORAGE_READER),
+        (["crates/fyrr-reader/src/storage/dataset.rs"], READ + STORAGE_READER),
         (
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
             ["local: maintenance", "local: incremental"],
@@ -216,7 +214,8 @@ loader.exec_module(rows)
         "reader-storage",
         "reader-storage-local",
         "reader-storage-other",
-        "reader-open-and-dataset",
+        "reader-open",
+        "reader-dataset",
         "writer",
         "writer-copy",
         "writer-service",
@@ -288,7 +287,7 @@ def test_paths_separated_by_nul_may_hold_any_character():
     does not, and the path selects its rows."""
     answer = subprocess.run(
         [str(SCRIPT), "-z"],
-        input="docs/a b.md\0crates/fyrr-reader/src/reader/žluťoučký.rs\0".encode(),
+        input="docs/a b.md\0crates/fyrr-reader/src/search/žluťoučký.rs\0".encode(),
         check=True,
         capture_output=True,
     )

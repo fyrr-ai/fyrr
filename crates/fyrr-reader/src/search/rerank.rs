@@ -502,7 +502,6 @@ async fn prepare_rerank_documents(
 }
 
 #[cfg(test)]
-#[path = "tests/rerank.rs"]
 mod tests;
 
 #[cfg(test)]

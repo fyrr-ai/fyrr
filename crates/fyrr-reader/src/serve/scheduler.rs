@@ -1,10 +1,8 @@
 use super::*;
 
-#[path = "checks.rs"]
 mod checks;
 use checks::{TICK, VersionChecks};
 
-#[path = "warming.rs"]
 mod warming;
 use warming::Warming;
 

@@ -508,5 +508,4 @@ async fn wait_batch(
 }
 
 #[cfg(test)]
-#[path = "query/tests.rs"]
 mod tests;

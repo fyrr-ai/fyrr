@@ -323,7 +323,6 @@ fn tool_results(answer: oneshot::Receiver<Result<Value>>) -> oneshot::Receiver<C
 }
 
 #[cfg(test)]
-#[path = "serve/tests.rs"]
 mod tests;
 
 pub(crate) mod mcp;

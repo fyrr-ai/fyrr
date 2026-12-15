@@ -1856,7 +1856,6 @@ impl ObjectStore for LocalStore {
 }
 
 #[cfg(all(test, feature = "writer-support"))]
-#[path = "local/tests.rs"]
 mod tests;
 
 #[cfg(all(test, not(feature = "writer-support")))]
@@ -1931,5 +1930,4 @@ mod read_only_tests {
 }
 
 #[cfg(all(feature = "test-store", feature = "writer-support"))]
-#[path = "local/fixture.rs"]
 pub(super) mod fixture;

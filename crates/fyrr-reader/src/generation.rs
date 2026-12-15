@@ -547,5 +547,4 @@ impl PreparationReservation {
 }
 
 #[cfg(test)]
-#[path = "generation/tests.rs"]
 mod tests;

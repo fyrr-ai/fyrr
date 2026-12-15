@@ -1210,5 +1210,4 @@ impl EmbeddingClient {
 }
 
 #[cfg(test)]
-#[path = "live/tests.rs"]
 mod tests;

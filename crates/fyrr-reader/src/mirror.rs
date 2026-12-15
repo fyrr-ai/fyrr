@@ -1727,9 +1727,7 @@ impl Read for InterruptedOnce<'_> {
 }
 
 #[cfg(test)]
-#[path = "mirror/sim_tests.rs"]
 mod sim_tests;
 
 #[cfg(test)]
-#[path = "mirror/tests.rs"]
 mod tests;

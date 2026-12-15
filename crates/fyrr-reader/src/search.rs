@@ -328,36 +328,23 @@ pub(crate) fn strings<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Stri
     column(batch, name, PublicationRowsInvalid)
 }
 
-#[path = "reader/row_masks.rs"]
 pub(crate) mod row_masks;
-#[path = "reader/scope.rs"]
 mod scope;
 
-#[path = "reader/authorization.rs"]
 mod authorization;
-#[path = "reader/dense.rs"]
 mod dense;
-#[path = "reader/hydrate.rs"]
 mod hydrate;
 pub(crate) use hydrate::ConnectorColumns;
-#[path = "reader/lexical.rs"]
 mod lexical;
 #[cfg(test)]
 pub(crate) use lexical::open_fts_stats;
 use lexical::{FUZZY_CHECKS, FtsIndexCache, FuzzyRights, LexicalTarget, TextMatch};
-#[path = "reader/open.rs"]
 mod open;
-#[path = "reader/query.rs"]
 mod query;
-#[path = "reader/ranking.rs"]
 mod ranking;
-#[path = "reader/recall.rs"]
 mod recall;
-#[path = "reader/report.rs"]
 mod report;
-#[path = "reader/rerank.rs"]
 mod rerank;
-#[path = "reader/verification.rs"]
 mod verification;
 
 pub(crate) use crate::retrieval::{SelectedHit, select_hits};
@@ -373,31 +360,24 @@ use verification::{INDEX_KINDS, attribute_columns_match, expected_indexes, verif
 pub use verification::{attribute_indexes, verify_indices};
 
 #[cfg(test)]
-#[path = "reader/tests.rs"]
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::synthetic_reader;
 
 #[cfg(test)]
-#[path = "reader/tests/fts_partition_tests.rs"]
 mod fts_partition_tests;
 
 #[cfg(test)]
-#[path = "reader/tests/filter_selection_tests.rs"]
 mod filter_selection_tests;
 
 #[cfg(test)]
-#[path = "reader/tests/filtered_ann_tests.rs"]
 mod filtered_ann_tests;
 
 #[cfg(test)]
-#[path = "reader/tests/authorization_cache_tests.rs"]
 mod authorization_cache_tests;
 
 #[cfg(test)]
-#[path = "reader/tests/row_masks_tests.rs"]
 mod row_masks_tests;
 
 #[cfg(all(test, feature = "test-store"))]
-#[path = "reader/tests/open_tests.rs"]
 mod open_tests;
