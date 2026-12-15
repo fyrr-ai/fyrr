@@ -2198,11 +2198,24 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
 
     let api_keys_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hold_data = super::boundary::Hold::default();
+    let watching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = |after| {
+        let watching = watching.clone();
+        super::boundary::RequestGate::new(move |_, _, done| {
+            done == after && watching.load(std::sync::atomic::Ordering::SeqCst)
+        })
+    };
+    let (refresh_gate, before) = gate(false);
+    let (strong_gate, after) = gate(true);
     let count_hook: super::boundary::BoundaryHook = {
         let api_keys_reads = api_keys_reads.clone();
-        std::sync::Arc::new(move |request, _, after| {
-            if !after && request.starts_with("GET ") && request.contains("/api-keys.json ") {
+        std::sync::Arc::new(move |request, body, done| {
+            if request.starts_with("GET ") && request.contains("/api-keys.json ") {
+                if done {
+                    return after(request, body, done);
+                }
                 api_keys_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return before(request, body, done);
             }
             false
         })
@@ -2213,6 +2226,8 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
         stop_proxy.clone(),
         hold_data.hook(count_hook),
     );
+    // Release blocked proxy workers before joining them on an assertion failure.
+    let (before_read, after_read) = (refresh_gate, strong_gate);
     let long_cfg = deployment.root.join("long-interval.toml");
     let shipped = std::fs::read_to_string(deployment.shipped()).unwrap();
     let mirror = PathBuf::from(cfg.reader.mirror_path.as_ref().unwrap());
@@ -2306,7 +2321,7 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
             let resp = client
                 .post(url)
                 .bearer_auth(token)
-                .json(&json!({"query":"fixture query","sources":["incremental"],"limit":5,"consistency":"strong"}))
+                .json(&json!({"query":"fixture query","sources":["incremental"],"limit":5,"deadline_ms":60_000,"consistency":"strong"}))
                 .send()
                 .await
                 .unwrap();
@@ -2409,21 +2424,18 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
         () = hold_data.entered() => {},
         early = &mut in_flight => panic!("in-flight fetch ended before data read: {early:?}"),
     }
-    assert!(deployment.keys(&[&narrowed]).status.success());
-    let reads_before_hup = api_keys_reads.load(std::sync::atomic::Ordering::SeqCst);
+    // Delay the refresh before it reads, and the later strong GET after
+    // it has read. The refresh will observe the revocation first.
+    watching.store(true, std::sync::atomic::Ordering::SeqCst);
     reader.signal("HUP");
-    wait_until_async(
-        "SIGHUP reloads narrowed api-keys.json while fetch is in flight",
-        Duration::from_secs(10),
-        Duration::from_millis(50),
-        async || {
-            let count = api_keys_reads.load(std::sync::atomic::Ordering::SeqCst);
-            (count > reads_before_hup).then_some(()).ok_or(count)
-        },
-    )
-    .await;
-    // Wait briefly for the reader to finish storing the parsed keys, then
-    // snapshot the count before releasing the in-flight request.
+    before_read.entered_async().await;
+    let mut delayed = tokio::spawn(strong_query(key.secret.clone()));
+    tokio::select! {
+        _ = after_read.entered_async() => {},
+        early = &mut delayed => panic!("strong read missed the gate: {early:?}"),
+    }
+    assert!(deployment.keys(&[&narrowed]).status.success());
+    before_read.release();
     wait_until_async(
         "reader observes narrowed key",
         Duration::from_secs(5),
@@ -2446,6 +2458,23 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
         "completion re-check must not read api-keys.json from storage"
     );
 
+    after_read.release();
+    assert_eq!(
+        delayed.await.unwrap(),
+        (403, json!({"error": "forbidden"})),
+        "a late snapshot must not restore a revoked read role"
+    );
+    assert_eq!(
+        path_query(&reader, &key.secret, &deployment.namespace)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        api_keys_reads.load(std::sync::atomic::Ordering::SeqCst),
+        reads_before_release + 1,
+        "resolve the disagreement with a single read"
+    );
     stop_proxy.store(true, std::sync::atomic::Ordering::SeqCst);
     reader.stop().await;
     drop(proxy2);

@@ -218,6 +218,36 @@ async fn read_strong_coalesces_and_preserves_young_held_copy_on_error() {
         updated,
         "failed strong read must preserve a young held copy"
     );
+
+    // A failed refresh has no snapshot to contradict the strong read that
+    // starts while it is in flight and sees the published keys.
+    let keys = fyrr_core::identity::ApiKeysArtifact {
+        schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
+        keys: Vec::new(),
+    };
+    let cache = HeadCache::<fyrr_core::identity::ApiKeysArtifact>::with_file(
+        std::time::Duration::from_secs(60),
+        API_KEYS_FILE,
+    );
+    let before = heads.reads();
+    let (failed, recovered) = tokio::join!(cache.read_fresh(slow.as_ref(), &heads.root), async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        heads
+            .inner
+            .put(
+                &heads.root.clone().join(API_KEYS_FILE),
+                fyrr_core::write_contract(&keys).into(),
+            )
+            .await
+            .unwrap();
+        cache
+            .read_strong(&slow, &heads.root, tokio::time::Instant::now())
+            .await
+    });
+    assert!(failed.is_err());
+    assert_eq!(recovered.as_deref(), Ok(&keys));
+    assert_eq!(cache.held_in_memory().as_deref(), Some(&keys));
+    assert_eq!(heads.reads() - before, 2);
 }
 
 #[tokio::test(start_paused = true)]

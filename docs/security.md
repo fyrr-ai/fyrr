@@ -179,7 +179,9 @@ plan for:
   on a coalesced wakeup when the held copy goes stale, and on a
   `consistency: "strong"` request from an admitted API key; a failed `strong`
   read answers `503 storage_unavailable` without clearing an otherwise-young
-  held copy.
+  held copy. The key set has no version number. If concurrent reads disagree,
+  the reader discards both sets and retries once. Until a fresh read succeeds,
+  all API keys are refused, including keys whose grants did not change.
 - A namespace opened by its request path that has served no request for one
   check interval stops its version checks and any cache fill and makes no
   storage request. Its next request reads the head first and is answered from
