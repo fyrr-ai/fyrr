@@ -22,10 +22,11 @@ enum Activity {
 
 pub(super) struct VersionChecks {
     activity: Activity,
-    pub(super) last_request: Instant,
-    pub(super) next: Instant,
+    last_request: Instant,
+    next: Instant,
     interval: Duration,
-    pub(super) started: Instant,
+    /// Start of the latest check.
+    started: Instant,
     /// Start of the last successful check, used by strong reads.
     checked: Option<Instant>,
     /// A gap that interrupted a check or let one fall due.
@@ -90,12 +91,33 @@ impl VersionChecks {
         Some(self.idle_at().map_or(next, |idle| idle.min(next)))
     }
 
-    pub(super) fn wake(&mut self) {
+    /// Count traffic toward the idle deadline without waking.
+    pub(super) fn touch(&mut self) {
         self.last_request = Instant::now();
+    }
+
+    /// Wake for a request or prewarm and return its timestamp.
+    pub(super) fn wake(&mut self) -> Instant {
+        self.touch();
         if self.dormant() {
             self.next = self.last_request;
             self.activity = Activity::Waking;
         }
+        self.last_request
+    }
+
+    /// Bring the next check forward to `at`, never postpone it.
+    pub(super) fn check_by(&mut self, at: Instant) {
+        self.next = self.next.min(at);
+    }
+
+    pub(super) fn start(&mut self) {
+        self.started = Instant::now();
+    }
+
+    /// Whether the most recent check started at or after `at`.
+    pub(super) fn started_at_or_after(&self, at: Instant) -> bool {
+        self.started >= at
     }
 
     pub(super) fn on_job(&mut self, job: &Job, checking: bool) {
@@ -109,13 +131,13 @@ impl VersionChecks {
             self.stalled = Some(now);
         }
         // A strong read starts a check, unless the one running began after it arrived.
-        if self.unchecked(job) && (!checking || self.started < job.timing.arrived) {
+        if self.unchecked(job) && (!checking || !self.started_at_or_after(job.timing.arrived)) {
             self.next = self.last_request;
         }
     }
 
     fn predates_stall(&self) -> bool {
-        self.stalled.is_some_and(|at| self.started < at)
+        self.stalled.is_some_and(|at| !self.started_at_or_after(at))
     }
 
     pub(super) fn finish(&mut self, success: bool) {
@@ -124,7 +146,7 @@ impl VersionChecks {
         }
         // A check begun before a gap or wake cannot clear that wait.
         if self.predates_stall()
-            || (self.activity == Activity::Waking && self.started < self.last_request)
+            || (self.activity == Activity::Waking && !self.started_at_or_after(self.last_request))
         {
             self.next = Instant::now();
         } else if success {
