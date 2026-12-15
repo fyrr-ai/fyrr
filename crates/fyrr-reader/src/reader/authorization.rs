@@ -1443,7 +1443,6 @@ pub(super) async fn content_rows(dataset: &lance::Dataset) -> Option<u64> {
     u64::try_from(live.checked_sub(markers)?).ok()
 }
 
-pub(crate) const AUTHORIZATION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub(super) const AUTHORIZATION_CACHE_SUBJECTS: usize = 1024;
 
 /// Per-partition admitted row counts of one vector segment. The map names its

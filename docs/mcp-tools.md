@@ -431,10 +431,11 @@ arrives and ends before protocol output. Telemetry contains no user data.
 Authorization is checked before retrieval and again before any result or
 error leaves the process ([how](architecture.md#authorization)).
 
-`reader.concurrency` (default 8) requests execute at once, each on an
-independent prepared reader; the waiting queue has the same bound, and
-beyond it the response is `busy`. Each namespace a reader serves has its own
-slots and queue, so one that is full does not make another answer `busy`. Requests may finish out of arrival order.
+Each namespace has its own queue and `reader.concurrency` execution slots
+(default 8). A request waiting for a live embedding can release its slot.
+At most twice as many requests as slots are admitted, including waiting
+requests. Further requests to that namespace get `busy`. Requests may finish
+out of arrival order.
 
 Deadlines start when the complete input frame arrives (HTTP: at arrival,
 including authentication), default to 10 s and cannot exceed 300 s. Queue

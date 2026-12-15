@@ -392,7 +392,7 @@ impl Namespaces {
                             .await
                             .map_err(|_| Busy)?
                             .map_err(|_| Busy)?;
-                    let config = this.process.named(&name);
+                    let config = Arc::new(this.process.named(&name));
                     // The mirror of the configured namespace: one budget for all.
                     let mirror =
                         crate::search::PreparedReader::mirror_dataset_directory(&this.process)?;
@@ -402,9 +402,9 @@ impl Namespaces {
                     };
                     let reader = loop {
                         let reader = crate::search::PreparedReader::open_in(
-                            &config,
+                            config.clone(),
                             this.budget.clone(),
-                            crate::search::AUTHORIZATION_CACHE_MAX_BYTES / MAX_OPEN_NAMESPACES,
+                            crate::generation::AUTHORIZATION_CACHE_MAX_BYTES / MAX_OPEN_NAMESPACES,
                             Some(mirror.clone()),
                         )
                         .await?;
@@ -431,11 +431,10 @@ impl Namespaces {
                             CloseOutcome::None => break reader,
                         }
                     };
-                    let config = reader.namespace.config.clone();
                     let admission = Served::admission_of(&reader, this.api_keys.clone());
                     let reply: Arc<crate::serve::RoomReply> = Arc::default();
                     let room = crate::serve::Room {
-                        name: name.clone(),
+                        name,
                         asks: this.asks.clone(),
                         reply: reply.clone(),
                     };

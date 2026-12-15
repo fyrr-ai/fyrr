@@ -1487,10 +1487,16 @@ async fn no_claim_waits_for_a_dense_search(
     assert_eq!(first.bytes(), settled);
     let returned = pages(claimed - first.bytes());
     assert_ne!(returned, 0);
+    let shared = Arc::new(config);
     let open = || async {
-        PreparedReader::open_in(&config, pool.clone(), 1024 * 1024, Some(directory.clone()))
-            .await
-            .unwrap()
+        PreparedReader::open_in(
+            shared.clone(),
+            pool.clone(),
+            1024 * 1024,
+            Some(directory.clone()),
+        )
+        .await
+        .unwrap()
     };
     let second = open().await;
     // The readers this closure opens claim as the second does, without the
