@@ -200,7 +200,7 @@ pub(crate) fn api_key_hash(config: &Config, token: &str) -> Result<String> {
     if !is_api_key_secret(token) {
         return Err(Unauthorized);
     }
-    Ok(crate::storage::api_key_deployment_hash(config, token)?)
+    Ok(fyrr_storage::api_key_deployment_hash(config, token)?)
 }
 /// The subject of an API-key bearer, if its shape is right; the shape is checked
 /// before anything is hashed. The subject says nothing about whether the key
@@ -214,7 +214,7 @@ pub(crate) fn api_key(
     let deployment = api_key_hash(config, token)?;
     Ok(AuthenticatedSubject {
         read_storage: false,
-        key: crate::storage::api_key_subject_in(config, namespace, token)?,
+        key: fyrr_storage::api_key_subject_in(config, namespace, token)?,
         expires: i64::MAX,
         identity: None,
         api_key: Some(ApiKeyAuth::new(deployment)),
@@ -237,7 +237,7 @@ pub(crate) fn check_api_key<'a>(
 #[cfg(feature = "writer-support")]
 type KeysRead = (
     tokio::time::Instant,
-    Result<Arc<ApiKeysArtifact>, crate::storage::StorageError>,
+    Result<Arc<ApiKeysArtifact>, fyrr_storage::StorageError>,
 );
 /// The published API keys of the deployment, read on demand by the writer's
 /// write API and administration routes, one read at a time.
@@ -266,13 +266,12 @@ impl PublishedKeys {
             {
                 keys.clone()?
             } else {
-                let (store, root) = crate::storage::namespace_store(config)?;
-                let path =
-                    crate::storage::deployment_root(&root).join(crate::storage::API_KEYS_FILE);
+                let (store, root) = fyrr_storage::namespace_store(config)?;
+                let path = fyrr_storage::deployment_root(&root).join(fyrr_storage::API_KEYS_FILE);
                 // Its own task: a caller that goes away does not start the read of the next one.
                 tokio::spawn(async move {
                     let started = tokio::time::Instant::now();
-                    let keys = crate::storage::read_contract(store.as_ref(), &path)
+                    let keys = fyrr_storage::read_contract(store.as_ref(), &path)
                         .await
                         .map(Arc::new);
                     *last = Some((started, keys.clone()));
@@ -432,7 +431,7 @@ impl Authenticator {
         {
             return Err(Unauthorized);
         }
-        let key = crate::storage::hash_principal(
+        let key = fyrr_storage::hash_principal(
             &self.config,
             "key",
             &format!(
@@ -620,108 +619,6 @@ mod time_tests {
             check_api_key(&artifact, &other, &[ApiKeyRole::Write], Some("team-a")),
             Err(Unauthorized)
         );
-
-        #[cfg(feature = "writer-support")]
-        {
-            use object_store::ObjectStoreExt;
-            let dir = std::env::temp_dir().join(format!(
-                "fyrr-api-key-check-{}-{}",
-                std::process::id(),
-                fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-            ));
-            let config = fyrr_core::config::parse(&format!(
-                "[namespace]\nname='team-a'\n[storage]\nuri='file://{}'\n\
-                 [embedding]\nendpoint='https://embed.invalid'\n\
-                 [identity]\nhashing_key={{env='PATH'}}\n",
-                dir.display()
-            ))
-            .unwrap()
-            .config;
-            let keys = PublishedKeys::default();
-            let secret = format!("fyrr_key_{}", "a".repeat(64));
-            let over = format!(
-                "fyrr_key_{}",
-                "a".repeat(MAX_BEARER_BYTES - "fyrr_key_".len() + 1)
-            );
-            // Over-bound and malformed bearers fail before reading storage.
-            assert_eq!(
-                keys.check(
-                    &config,
-                    &header(&format!("Bearer {over}")),
-                    &[ApiKeyRole::Write],
-                    Some("team-a"),
-                )
-                .await,
-                Err(Unauthorized)
-            );
-            assert_eq!(
-                keys.check(
-                    &config,
-                    &header("Bearer fyrr_key_short"),
-                    &[ApiKeyRole::Write],
-                    Some("team-a"),
-                )
-                .await,
-                Err(Unauthorized)
-            );
-            // Valid shape with missing api-keys.json reports StorageUnavailable.
-            assert_eq!(
-                keys.check(
-                    &config,
-                    &header(&format!("Bearer {secret}")),
-                    &[ApiKeyRole::Write],
-                    Some("team-a"),
-                )
-                .await,
-                Err(StorageUnavailable)
-            );
-            let published = ApiKeysArtifact {
-                schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
-                keys: vec![ApiKeyGrant {
-                    subject: api_key_hash(&config, &secret).unwrap(),
-                    roles: vec![ApiKeyRole::Write, ApiKeyRole::Admin],
-                    namespace_prefix: Some("team-".into()),
-                }],
-            };
-            let (store, root) = crate::storage::namespace_store(&config).unwrap();
-            let path = crate::storage::deployment_root(&root).join(crate::storage::API_KEYS_FILE);
-            store
-                .put(&path, fyrr_core::write_contract(&published).into())
-                .await
-                .unwrap();
-            let grant = keys
-                .check(
-                    &config,
-                    &header(&format!("Bearer {secret}")),
-                    &[ApiKeyRole::Write],
-                    Some("team-a"),
-                )
-                .await
-                .unwrap();
-            assert!(grant.roles.contains(&ApiKeyRole::Admin));
-            assert_eq!(
-                keys.check(
-                    &config,
-                    &header(&format!("Bearer {secret}")),
-                    &[ApiKeyRole::Admin],
-                    Some("other"),
-                )
-                .await,
-                Err(Forbidden)
-            );
-            let unknown = format!("fyrr_key_{}", "b".repeat(64));
-            assert_eq!(
-                keys.check(
-                    &config,
-                    &header(&format!("Bearer {unknown}")),
-                    &[ApiKeyRole::Write],
-                    Some("team-a"),
-                )
-                .await,
-                Err(Unauthorized)
-            );
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
     }
 
     /// An API key acting in another namespace is hashed as that namespace's own
@@ -729,7 +626,7 @@ mod time_tests {
     /// subject a caller authenticates as there.
     #[test]
     fn an_api_key_is_hashed_in_the_namespace_it_acts_in() {
-        use crate::storage::{api_key_subject, api_key_subject_in};
+        use fyrr_storage::{api_key_subject, api_key_subject_in};
         let config = fyrr_core::config::parse(
             "[namespace]\nname='first'\n[storage]\nuri='s3://bucket'\n\
              [embedding]\nendpoint='https://embed.invalid'\n\

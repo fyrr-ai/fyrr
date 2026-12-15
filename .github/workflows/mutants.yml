@@ -1,8 +1,9 @@
 # Advisory mutation testing of the lines a pull request changes in the library
-# crates (fyrr-core, fyrr-reader, fyrr-writer). It reports the mutants that no
-# unit test catches in the job summary and uploads cargo-mutants' output. It
-# never blocks a merge: it is not a required check, its mutation step cannot
-# fail the job, and it saves no cache, so it cannot evict the one `ci` restores.
+# crates (fyrr-core, fyrr-storage, fyrr-reader, fyrr-writer). It reports the
+# mutants that no unit test catches in the job summary and uploads
+# cargo-mutants' output. It never blocks a merge: it is not a required check,
+# its mutation step cannot fail the job, and it saves no cache, so it cannot
+# evict the one `ci` restores.
 # One runner per pull request, cancelled by a newer revision, and none for a
 # draft: the organization runs at most 20 jobs at once, and `rows` can take 19.
 name: mutants
@@ -12,6 +13,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/fyrr-core/src/**"
+      - "crates/fyrr-storage/src/**"
       - "crates/fyrr-reader/src/**"
       - "crates/fyrr-writer/src/**"
 
@@ -46,9 +48,9 @@ jobs:
         shell: bash
         run: |
           git diff --no-renames HEAD^1 HEAD -- \
-            crates/fyrr-core/src crates/fyrr-reader/src crates/fyrr-writer/src > "$RUNNER_TEMP/pr.diff"
+            crates/fyrr-core/src crates/fyrr-storage/src crates/fyrr-reader/src crates/fyrr-writer/src > "$RUNNER_TEMP/pr.diff"
           packages="$(git diff --no-renames --name-only HEAD^1 HEAD -- \
-            crates/fyrr-core/src crates/fyrr-reader/src crates/fyrr-writer/src |
+            crates/fyrr-core/src crates/fyrr-storage/src crates/fyrr-reader/src crates/fyrr-writer/src |
             sed -n 's|^crates/\([^/]*\)/src/.*\.rs$|\1|p' | sort -u | tr '\n' ' ')"
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
           echo "Packages: ${packages:-none}"

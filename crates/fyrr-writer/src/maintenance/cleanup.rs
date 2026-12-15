@@ -13,7 +13,7 @@ use fyrr_core::envelope::{EnvelopePayload, FileRef};
 use fyrr_core::identity::{IdentityArtifact, IdentityInputKind};
 use fyrr_core::limits::VERSION_GRACE;
 use fyrr_core::publication::{ContentManifest, HISTORY_CUT_OBJECT, HistoryCut, ServingHead};
-use fyrr_reader::storage::{namespace_store, pinned};
+use fyrr_storage::{namespace_store, pinned};
 use lance::dataset::cleanup::CleanupPolicy;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -31,7 +31,7 @@ pub(crate) async fn retained(
     oldest: Option<u64>,
 ) -> Result<Vec<ContentManifest>> {
     let (store, root) = namespace_store(config)?;
-    let mut chain = fyrr_reader::storage::manifest_chain(
+    let mut chain = fyrr_storage::manifest_chain(
         store,
         root,
         head.content.as_ref().map(|p| p.manifest.clone()),
@@ -73,7 +73,7 @@ pub(super) fn past_retention(
 
 /// [`retained`], of each manifest what maintenance reads, read only where `chain` does
 /// not have it: the walk follows the links from `head` to the cut, which it reads first,
-/// as [`fyrr_reader::storage::manifest_chain`] does.
+/// as [`fyrr_storage::manifest_chain`] does.
 pub(super) async fn retained_kept(
     config: &Config,
     head: &ServingHead,
@@ -84,7 +84,7 @@ pub(super) async fn retained_kept(
         return Ok(Vec::new());
     };
     let (store, root) = namespace_store(config)?;
-    let cut = fyrr_reader::storage::history_cut(store.as_ref(), &root).await?;
+    let cut = fyrr_storage::history_cut(store.as_ref(), &root).await?;
     let mut next = Some(pointer.manifest.clone());
     let (mut newer, mut retired, mut keep) = (None, None, Vec::new());
     while let Some(path) = next.take() {
@@ -95,9 +95,9 @@ pub(super) async fn retained_kept(
             Some(kept) => kept,
             None => {
                 let manifest = if newer.is_none() {
-                    fyrr_reader::storage::read_manifest(store.as_ref(), &root, &path).await?
+                    fyrr_storage::read_manifest(store.as_ref(), &root, &path).await?
                 } else {
-                    let older = fyrr_reader::storage::read_older_manifest(
+                    let older = fyrr_storage::read_older_manifest(
                         store.as_ref(),
                         &root,
                         &path,
@@ -152,7 +152,7 @@ pub(super) async fn verify_history(
     let (store, root) = namespace_store(config)?;
     let first = head.content.as_ref().map(|p| p.manifest.clone());
     let first = history.clone().or(first);
-    let mut chain = fyrr_reader::storage::manifest_chain(store, root, first.clone());
+    let mut chain = fyrr_storage::manifest_chain(store, root, first.clone());
     // Where the next manifest of the walk is read.
     let mut at = first;
     let mut read = 0;
@@ -241,9 +241,9 @@ pub(super) async fn superseded_history(
                             .bytes()
                             .await
                             .map_err(|_| WriterError::StorageUnavailable)?;
-                        let cut: HistoryCut = fyrr_reader::storage::parse_stored(
+                        let cut: HistoryCut = fyrr_storage::parse_stored(
                             &bytes,
-                            fyrr_reader::storage::StorageError::PublicationInvalid,
+                            fyrr_storage::StorageError::PublicationInvalid,
                         )?;
                         Ok((Some(cut), PutMode::Update(version)))
                     }
@@ -297,7 +297,7 @@ pub(super) async fn superseded_history(
         .iter()
         .map(|manifest| manifest.identity.generation)
         .fold(head.identity.generation, u64::min);
-    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let (store, root, durability) = fyrr_storage::cleanup_namespace_store(config)?;
     // The object a pointer names is kept whatever its key says: the
     // contract does not make the key the canonical name of the generation.
     // The key is the one the reader resolves, `//` and all.
@@ -306,7 +306,7 @@ pub(super) async fn superseded_history(
             .flat_map(|manifest| [&manifest.policy, &manifest.identity])
             .chain([&head.policy, &head.identity])
             .map(|pointer| {
-                fyrr_reader::storage::relative_path(
+                fyrr_storage::relative_path(
                     &Path::from(format!("{root}/{}", pointer.object)),
                     &root,
                 )
@@ -325,7 +325,7 @@ pub(super) async fn superseded_history(
             ("identity", Some(identity_floor)),
         ] {
             let superseded = |object: &object_store::ObjectMeta, named: &BTreeSet<String>| {
-                let relative = fyrr_reader::storage::relative_path(&object.location, &root);
+                let relative = fyrr_storage::relative_path(&object.location, &root);
                 !named.contains(&relative)
                     && floor.is_none_or(|floor| {
                         matches!(generation_of(&relative, prefix), Some((None, g)) if g < floor)
@@ -501,7 +501,7 @@ pub(super) async fn superseded_inputs(
         None => return Ok(Vec::new()),
     };
     let (store, root) = namespace_store(config)?;
-    let key = |path: &Path| fyrr_reader::storage::relative_path(path, &root);
+    let key = |path: &Path| fyrr_storage::relative_path(path, &root);
     let mut superseded = Vec::new();
     let mut parts = BTreeMap::<_, Vec<_>>::new();
     for prefix in ["grants", "directory", "members"] {
@@ -605,7 +605,7 @@ pub(super) async fn delete_inputs(
         return Ok((0, DeleteOutcome::Complete));
     }
     let deadline = StepDeadline::start(config);
-    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let (store, root, durability) = fyrr_storage::cleanup_namespace_store(config)?;
     let objects = futures::stream::iter(keys).map(|key| Ok(Path::from(format!("{root}/{key}"))));
     let mut deleted = 0;
     let outcome = match delete_each(
@@ -677,7 +677,7 @@ pub(super) async fn cleanup_versions(
         }
         return Ok((orphans, 0, 0, outcome));
     }
-    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let (store, root, durability) = fyrr_storage::cleanup_namespace_store(config)?;
     let (protected, plan) = deadline
         .within(async {
             let dataset = pinned(config, head).await?;
@@ -758,7 +758,7 @@ pub(super) async fn cleanup_versions(
     let result: Result<()> = async {
         for chunk in delete_chunks(&mut candidates) {
             let remaining =
-                crate::narrow_usize(fyrr_reader::storage::group_max_rows()).saturating_sub(removed);
+                crate::narrow_usize(fyrr_storage::group_max_rows()).saturating_sub(removed);
             if remaining == 0 {
                 version_outcome = DeleteOutcome::Truncated;
                 break;
@@ -883,7 +883,7 @@ pub(super) async fn orphan_sidecars(
             let orphans: HashMap<Of, Path> = listed
                 .into_iter()
                 .filter_map(|object| {
-                    let key = fyrr_reader::storage::relative_path(&object.location, &root);
+                    let key = fyrr_storage::relative_path(&object.location, &root);
                     let (path, digest) = fyrr_core::pages::sidecar_of(&key)?;
                     let old = age(object.last_modified).is_some_and(|age| age >= VERSION_GRACE);
                     old.then(|| ((path.to_owned(), digest), object.location))
@@ -956,9 +956,7 @@ async fn unneeded(
             continue;
         }
         let path = format!("publications/{}.json", manifest.publication_id);
-        let read = fyrr_reader::storage::read_manifest(store, root, &path)
-            .await
-            .ok()?;
+        let read = fyrr_storage::read_manifest(store, root, &path).await.ok()?;
         for file in read.files.iter().filter(large) {
             orphans.remove(&(file.path.clone(), file.digest.clone()));
         }
@@ -1016,7 +1014,7 @@ mod tests {
         let listed = async || {
             let mut keys: Vec<_> = store
                 .list(Some(&ns.clone().join("pages")))
-                .map_ok(|object| fyrr_reader::storage::relative_path(&object.location, &ns))
+                .map_ok(|object| fyrr_storage::relative_path(&object.location, &ns))
                 .try_collect()
                 .await
                 .unwrap();
@@ -1124,7 +1122,7 @@ mod tests {
                 inner.put(object, "x".into()).await.unwrap();
             }
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let store = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_delete({
+            let store = fyrr_storage::hooked::Hooked::new(inner.clone()).on_delete({
                 let (lease, calls) = (lease.clone(), calls.clone());
                 move |inner, location| {
                     let (lease, published) = (lease.clone(), published.clone());
@@ -1356,7 +1354,7 @@ mod tests {
             inner.put(path, "x".into()).await.unwrap();
         }
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hooked = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_delete({
+        let hooked = fyrr_storage::hooked::Hooked::new(inner.clone()).on_delete({
             let calls = calls.clone();
             move |inner, location| {
                 let call = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command};
 use std::time::Duration;
 
-const CHILD: &str = "storage::local::tests::local_store_child_process";
+const CHILD: &str = "local::tests::local_store_child_process";
 
 /// The pause, hold or sync record of `point`, under the stage names the
 /// process-kill tests set.
@@ -755,7 +755,7 @@ async fn local_store_root_is_private_and_behaves_like_s3() {
     let names = |objects: Vec<ObjectMeta>| -> Vec<String> {
         objects
             .iter()
-            .map(|o| crate::storage::relative_path(&o.location, store.root()))
+            .map(|o| crate::relative_path(&o.location, store.root()))
             .collect()
     };
     let listed = names(store.list(None).try_collect().await.unwrap());
@@ -778,7 +778,7 @@ async fn local_store_root_is_private_and_behaves_like_s3() {
         delimited
             .common_prefixes
             .iter()
-            .map(|prefix| crate::storage::relative_path(prefix, store.root()))
+            .map(|prefix| crate::relative_path(prefix, store.root()))
             .collect::<Vec<_>>(),
         ["namespaces/ns/a", "namespaces/ns/b"]
     );
@@ -797,7 +797,7 @@ async fn local_store_root_is_private_and_behaves_like_s3() {
     assert_eq!(
         top.common_prefixes
             .iter()
-            .map(|prefix| crate::storage::relative_path(prefix, store.root()))
+            .map(|prefix| crate::relative_path(prefix, store.root()))
             .collect::<Vec<_>>(),
         ["namespaces"]
     );
@@ -1133,7 +1133,7 @@ fn local_store_reaps_only_unlocked_staging_files() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-const LANCE_CHILD: &str = "storage::local::tests::lance_append_child_process";
+const LANCE_CHILD: &str = "local::tests::lance_append_child_process";
 
 /// `appends` single-row versions from one writer, each a separate commit.
 async fn lance_append(uri: &str, writer: i64, appends: i64) {
@@ -1160,7 +1160,7 @@ async fn lance_append(uri: &str, writer: i64, appends: i64) {
         // Lance rebases a lost append itself; a commit that still fails wrote
         // no version, so the row is appended again.
         let mut attempts = 0;
-        while let Err(error) = crate::storage::Dataset::write(
+        while let Err(error) = crate::Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
             uri,
             Some(params.clone()),
@@ -1264,7 +1264,7 @@ async fn lance_commits_on_a_local_root_are_exclusive() {
     assert!(control > 0);
 
     let commits = (PROCESSES + TASKS) * APPENDS;
-    let dataset = crate::storage::Dataset::open(&uri).await.unwrap();
+    let dataset = crate::Dataset::open(&uri).await.unwrap();
     assert_eq!(
         dataset.version().version,
         1 + commits as u64,

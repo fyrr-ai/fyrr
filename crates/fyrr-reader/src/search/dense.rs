@@ -439,7 +439,7 @@ impl PreparedReader {
             .sum();
         let bytes = fragments
             .iter()
-            .map(crate::storage::data_bytes)
+            .map(fyrr_storage::data_bytes)
             .fold(0, u64::saturating_add);
         self.published().settings().vectors_held(name, rows, bytes)
     }

@@ -11,7 +11,7 @@ use fyrr_core::connector::SyncKind;
 use fyrr_core::exit;
 use fyrr_core::units::ConfigDuration;
 use fyrr_reader::artifact;
-use fyrr_reader::storage::{StorageError, head_in, namespace_store};
+use fyrr_storage::{StorageError, head_in, namespace_store};
 
 use crate::python;
 use crate::sync::{self, SyncOptions};
@@ -256,7 +256,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
     }
     // A publication records the digest of each new file from the bytes this
     // process writes; a worker's files are digested where it binds them.
-    fyrr_reader::storage::written::enable();
+    fyrr_storage::written::enable();
     // Creating or deleting a namespace starts from the file's own settings.
     // A connector sync only starts workers, which take the settings themselves,
     // and a commit takes them from the policy it reads at each tick.
@@ -370,10 +370,10 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             WriterCommand::Namespace {
                 action: NamespaceAction::List { prefix },
             } => runtime_command(runtime, async {
-                let (store, root) = fyrr_reader::storage::namespace_store(config)?;
-                let root = fyrr_reader::storage::deployment_root(&root);
+                let (store, root) = fyrr_storage::namespace_store(config)?;
+                let root = fyrr_storage::deployment_root(&root);
                 let prefixes: Vec<&str> = prefix.as_deref().into_iter().collect();
-                fyrr_reader::storage::list_namespaces(store.as_ref(), &root, &prefixes)
+                fyrr_storage::list_namespaces(store.as_ref(), &root, &prefixes)
                     .await
                     .map(|namespaces| serde_json::json!({"namespaces":namespaces}))
                     .map_err(Into::into)
@@ -422,7 +422,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
 #[allow(clippy::print_stderr)]
 fn report_error(error: &WriterError) {
     eprintln!("error: {error}");
-    if let Some(hint) = fyrr_reader::storage::code_hint(error.as_str()) {
+    if let Some(hint) = fyrr_storage::code_hint(error.as_str()) {
         eprintln!("{hint}");
     }
 }
@@ -512,7 +512,7 @@ fn run_with_loaded(
     };
     let runtime = Arc::new(runtime);
     // Every request of this process runs on that one runtime.
-    fyrr_reader::storage::hold_stores(runtime.handle().id());
+    fyrr_storage::hold_stores(runtime.handle().id());
     if existing {
         let namespace = runtime.block_on(with_namespace_settings(Arc::new(loaded.config)));
         loaded.config = match namespace

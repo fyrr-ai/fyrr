@@ -141,20 +141,16 @@ pub(crate) fn effective_readers(own: Option<&[String]>, document: &[String]) -> 
 /// up once, and the hashing key is read at the first hash. A loop over tokens
 /// builds one before it.
 ///
-/// [`Hasher`]: fyrr_reader::storage::Hasher
+/// [`Hasher`]: fyrr_storage::Hasher
 #[derive(Debug)]
 pub struct SourceTokens<'a> {
-    hasher: &'a fyrr_reader::storage::Hasher<'a>,
+    hasher: &'a fyrr_storage::Hasher<'a>,
     source: &'a str,
     sync: bool,
 }
 
 impl<'a> SourceTokens<'a> {
-    pub fn new(
-        config: &Config,
-        hasher: &'a fyrr_reader::storage::Hasher<'a>,
-        source: &'a str,
-    ) -> Self {
+    pub fn new(config: &Config, hasher: &'a fyrr_storage::Hasher<'a>, source: &'a str) -> Self {
         let sync = config
             .sources
             .iter()
@@ -432,8 +428,8 @@ mod tests {
         )
         .unwrap()
         .config;
-        let hash = |text: &str| fyrr_reader::storage::hash_principal(&config, "tok", text).unwrap();
-        let hasher = fyrr_reader::storage::Hasher::new(&config);
+        let hash = |text: &str| fyrr_storage::hash_principal(&config, "tok", text).unwrap();
+        let hasher = fyrr_storage::Hasher::new(&config);
         let sync = SourceTokens::new(&config, &hasher, "drive");
         let fixed = SourceTokens::new(&config, &hasher, "notes");
         for token in ["usr:alice", "grp:eng", "staff", "drive:usr:alice", ""] {

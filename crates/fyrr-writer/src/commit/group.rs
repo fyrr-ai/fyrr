@@ -559,7 +559,7 @@ mod tests {
             store_params: Some(store_params(config).unwrap()),
             ..Default::default()
         };
-        let uri = fyrr_reader::storage::dataset_uri(config);
+        let uri = fyrr_storage::dataset_uri(config);
         Dataset::write(
             RecordBatchIterator::new([Ok(table)], schema),
             &uri,
@@ -581,7 +581,7 @@ mod tests {
             arrow_array::cast::AsArray::as_string::<i32>(row.column_by_name("root_id").unwrap())
                 .value(0)
                 .to_owned();
-        let uri = fyrr_reader::storage::dataset_uri(config);
+        let uri = fyrr_storage::dataset_uri(config);
         let params = lance::dataset::WriteParams {
             store_params: Some(store_params(config).unwrap()),
             ..Default::default()
@@ -644,7 +644,7 @@ mod tests {
         let dataset_dir = root.join("namespaces/staged-after/dataset.lance");
         std::fs::copy(dataset_dir.join(&other), dataset_dir.join(&changed_path)).unwrap();
         std::fs::remove_file(dataset_dir.join(&gone_path)).unwrap();
-        let dataset = Dataset::open(&fyrr_reader::storage::dataset_uri(&config))
+        let dataset = Dataset::open(&fyrr_storage::dataset_uri(&config))
             .await
             .unwrap();
         let rows = async |e| {
@@ -1004,7 +1004,7 @@ mod tests {
         // fragment unreadable while keeping B's staged file valid; because
         // rejected A leaves `envelopes` before `verify_content`, B publishes.
         let before_head = lease.head().await.unwrap();
-        let published_a_files: Vec<_> = Dataset::open(&fyrr_reader::storage::dataset_uri(&config))
+        let published_a_files: Vec<_> = Dataset::open(&fyrr_storage::dataset_uri(&config))
             .await
             .unwrap()
             .get_fragments()
@@ -1050,7 +1050,7 @@ mod tests {
             lease.head().await.unwrap().content.unwrap().sequence,
             before_head.content.unwrap().sequence + 1
         );
-        let published = Dataset::open(&fyrr_reader::storage::dataset_uri(&config))
+        let published = Dataset::open(&fyrr_storage::dataset_uri(&config))
             .await
             .unwrap();
         let mut scan_b = published.scan();
@@ -1478,7 +1478,7 @@ mod tests {
         };
         rewrite_env(&mut r1_env);
         rewrite_env(&mut r2_env);
-        let shared_ds = fyrr_reader::storage::pinned(&config, &head).await.unwrap();
+        let shared_ds = fyrr_storage::pinned(&config, &head).await.unwrap();
         std::fs::copy(dataset_dir.join(&r1_path), &shared_disk).unwrap();
         let batch1 = crate::apply::verified_staged(&config, &shared_ds, &r1_env, false)
             .await
@@ -1546,7 +1546,7 @@ mod tests {
         let (envelope, path) =
             staged_envelope(&config, staged_row(&config, "docs", "d", "text")).await;
         let paths = [path];
-        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let uri = fyrr_storage::dataset_uri(&config);
         let dataset = Dataset::open(&uri).await.unwrap();
         // Storage refuses the staged file's read for now.
         use std::os::unix::fs::PermissionsExt;
@@ -1591,10 +1591,7 @@ mod tests {
     async fn an_identity_at_its_last_generation_is_not_built_again() {
         let (config, root) = crate::lease::tests::created("identity-limit").await;
         let (store, namespace) = namespace_store(&config).unwrap();
-        let mut head = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         let policy = rewritable_policy(&config, store.as_ref(), &namespace, &head)
             .await
             .unwrap();
@@ -1650,10 +1647,9 @@ mod tests {
         let pointer = head_v1.content.as_ref().unwrap();
         let (store, ns) = namespace_store(&config).unwrap();
         let manifest_path = Path::from(format!("{ns}/{}", pointer.manifest));
-        let previous: ContentManifest =
-            fyrr_reader::storage::read_contract(store.as_ref(), &manifest_path)
-                .await
-                .unwrap();
+        let previous: ContentManifest = fyrr_storage::read_contract(store.as_ref(), &manifest_path)
+            .await
+            .unwrap();
         assert!(!needs_index_build(false, Some(&previous), &config));
         assert!(needs_index_build(true, Some(&previous), &config));
         assert!(needs_index_build(false, None, &config));

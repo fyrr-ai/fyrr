@@ -8,7 +8,7 @@ use fyrr_core::connector::{LastEnvelope, SyncKind};
 use fyrr_core::envelope::*;
 use fyrr_core::limits::MAX_ENVELOPE_BYTES;
 use fyrr_core::publication::*;
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +20,7 @@ pub async fn pending(config: &Config, head: &ServingHead) -> Result<Vec<Prepared
 /// What one `commit_until_stopped`, or one turn of `writer maintain`, read of the
 /// envelope log: each envelope by path, with the e-tag of the GET that read it.
 /// While a listing shows its object with that e-tag
-/// ([`fyrr_reader::storage::listed_as`]), one that is taken is not read again, nor, by
+/// ([`fyrr_storage::listed_as`]), one that is taken is not read again, nor, by
 /// the authorization drain, one of another kind; the body of any other is held, up to
 /// `READ_BYTES_MAX` of listed bytes, and not read again either. One whose read gave no
 /// e-tag, and one that does not parse, is read again.
@@ -59,7 +59,7 @@ impl Read {
     /// with the e-tag of that read.
     pub(super) fn get(&self, object: &object_store::ObjectMeta) -> Option<&Kept> {
         (self.envelopes.get(&object.location))
-            .filter(|entry| fyrr_reader::storage::listed_as(entry.e_tag.as_deref(), object))
+            .filter(|entry| fyrr_storage::listed_as(entry.e_tag.as_deref(), object))
             .map(|entry| &entry.kept)
     }
 
@@ -81,7 +81,7 @@ impl Read {
     pub(super) fn hold(
         &mut self,
         object: &object_store::ObjectMeta,
-        read: &fyrr_reader::storage::Held<PreparedEnvelope>,
+        read: &fyrr_storage::Held<PreparedEnvelope>,
         taken: bool,
         passed: bool,
     ) {
@@ -96,7 +96,7 @@ impl Read {
         };
         self.bytes -= replaced;
         let bytes = self.bytes.saturating_add(object.size);
-        let held = if passed || bytes > fyrr_reader::storage::envelope_bytes_held(READ_BYTES_MAX) {
+        let held = if passed || bytes > fyrr_storage::envelope_bytes_held(READ_BYTES_MAX) {
             Kept::Passed {
                 taken,
                 authorization: envelope.kind.is_authorization(),
@@ -212,7 +212,7 @@ pub(crate) async fn chain_log(config: &Config, source: &str, kind: SyncKind) -> 
         sequence: 0,
         rejection_generation: 0,
     };
-    let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
+    let Some(head) = fyrr_storage::optional_head(config).await? else {
         return Ok(log);
     };
     let taken = taken(config, &head).await?;
@@ -300,7 +300,7 @@ pub(crate) async fn read_envelopes_with<T>(
 pub(super) async fn read_envelopes_held<T>(
     config: &Config,
     listed: &[object_store::ObjectMeta],
-    mut keep: impl FnMut(&Path, fyrr_reader::storage::Held<PreparedEnvelope>) -> T,
+    mut keep: impl FnMut(&Path, fyrr_storage::Held<PreparedEnvelope>) -> T,
 ) -> Result<(Vec<T>, BTreeSet<String>)> {
     let (store, _) = namespace_store(config)?;
     let store = store.as_ref();
@@ -312,14 +312,14 @@ pub(super) async fn read_envelopes_held<T>(
         rest = after;
         let read = futures::future::join_all(
             run.iter()
-                .map(|object| fyrr_reader::storage::Held::read(store, &object.location)),
+                .map(|object| fyrr_storage::Held::read(store, &object.location)),
         )
         .await;
         for (object, envelope) in run.iter().zip(read) {
             let path = &object.location;
             match envelope {
                 Ok(envelope) => envelopes.push(keep(path, envelope)),
-                Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
+                Err(fyrr_storage::StorageError::PublicationInvalid) => {
                     crate::telemetry::envelope_unreadable(path);
                     if let Some(id) = envelope_id_of(path) {
                         unreadable.insert(id.to_owned());

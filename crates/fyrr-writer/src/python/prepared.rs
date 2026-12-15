@@ -109,7 +109,7 @@ async fn kind_config(
     // One head and its policy give the namespace's own settings, not this
     // file's, which define what is prepared, a retirement and the read-only
     // switch.
-    let head = fyrr_reader::storage::optional_head(&loaded.config).await?;
+    let head = fyrr_storage::optional_head(&loaded.config).await?;
     let policy = match &head {
         Some(head) => Some(crate::io::policy(&loaded.config, head).await?),
         None => None,
@@ -170,14 +170,14 @@ impl Preparation<'_> {
             ..
         } = run;
         let (preparation, config, source, lease) = (self, self.config, self.source, self.lease);
-        let head = fyrr_reader::storage::optional_head(config)
+        let head = fyrr_storage::optional_head(config)
             .await?
             .ok_or(WriterError::NamespaceUnavailable)?;
         let mut pending = preparation.scan(cache, &head).await?;
         let dataset = if head.content.is_some() {
             Some(Arc::new(
                 // A session of its own: what it caches lives only as long as this kind.
-                fyrr_reader::storage::pinned_with(config, &head, None).await?,
+                fyrr_storage::pinned_with(config, &head, None).await?,
             ))
         } else {
             None
@@ -185,10 +185,9 @@ impl Preparation<'_> {
         if kind == SyncKind::Content
             && let Some(content) = &head.content
         {
-            let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+            let (store, root) = fyrr_storage::namespace_store(config)?;
             let manifest =
-                fyrr_reader::storage::read_manifest(store.as_ref(), &root, &content.manifest)
-                    .await?;
+                fyrr_storage::read_manifest(store.as_ref(), &root, &content.manifest).await?;
             if manifest.chunk_profile != crate::prepare::chunk_identity() {
                 return Err(WriterError::ChunkProfileMismatch);
             }
@@ -213,7 +212,7 @@ impl Preparation<'_> {
         // with an envelope, whatever it repeats. Otherwise it compares them
         // with the identity's.
         let recovering = if kind == SyncKind::Permissions && head.recovering {
-            let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+            let (store, root) = fyrr_storage::namespace_store(config)?;
             let identity = crate::io::identity_in(config, store.as_ref(), &root, &head).await?;
             let awaited =
                 crate::membership::awaited(&identity, &format!("{}:permissions", source.id));

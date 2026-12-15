@@ -329,8 +329,7 @@ async fn incremental_an_envelope_gone_before_a_later_kind_reads_it_fails_that_ki
         .unwrap();
     gate_ready(&root, &mut child).await;
     let (store, _) =
-        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
-            .unwrap();
+        fyrr_storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config).unwrap();
     store.delete(&path).await.unwrap();
     std::fs::write(root.join("gate-go"), "").unwrap();
     let output = child.wait_with_output().unwrap();
@@ -378,8 +377,7 @@ async fn incremental_an_envelope_gone_before_its_kind_reads_it_fails_that_kind_o
         .unwrap();
     gate_ready(&root, &mut child).await;
     let (store, _) =
-        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
-            .unwrap();
+        fyrr_storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config).unwrap();
     store.delete(&path).await.unwrap();
     std::fs::write(root.join("gate-go"), "").unwrap();
     let output = child.wait_with_output().unwrap();
@@ -425,8 +423,7 @@ async fn incremental_an_envelope_gone_before_the_next_revisions_fails_that_kind_
         .unwrap();
     gate_ready(&root, &mut child).await;
     let (store, _) =
-        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
-            .unwrap();
+        fyrr_storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config).unwrap();
     store.delete(&path).await.unwrap();
     std::fs::write(root.join("gate-go"), "").unwrap();
     let output = child.wait_with_output().unwrap();
@@ -479,8 +476,7 @@ async fn incremental_an_envelope_replaced_after_the_row_budget_is_seen_as_replac
     gate_ready(&root, &mut child).await;
     // The same envelope, its document at r3: another object under the key.
     let (store, _) =
-        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
-            .unwrap();
+        fyrr_storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config).unwrap();
     let mut envelope: Value =
         serde_json::from_slice(&store.get(&path).await.unwrap().bytes().await.unwrap()).unwrap();
     for document in envelope["payload"]["documents"].as_array_mut().unwrap() {
@@ -536,8 +532,7 @@ async fn incremental_an_envelope_replaced_then_gone_after_its_next_read_is_seen_
         json!({"epoch":2,"gate_between":"content","gate_revisions":["pending"],"content":[]}),
     );
     let (retiring, _) =
-        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
-            .unwrap();
+        fyrr_storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config).unwrap();
     let go = root.join("gate-go");
     let retiring_key = path.clone();
     let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -571,8 +566,7 @@ async fn incremental_an_envelope_replaced_then_gone_after_its_next_read_is_seen_
     gate_ready(&root, &mut child).await;
     // The same envelope, its document at r3: another object under the key.
     let (store, _) =
-        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
-            .unwrap();
+        fyrr_storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config).unwrap();
     let mut envelope: Value =
         serde_json::from_slice(&store.get(&path).await.unwrap().bytes().await.unwrap()).unwrap();
     for document in envelope["payload"]["documents"].as_array_mut().unwrap() {
@@ -721,8 +715,7 @@ async fn incremental_an_envelope_changed_and_restored_around_its_read_is_seen_re
         .find(|(_, e)| e.kind == SyncKind::Content && e.source_id == "incremental")
         .unwrap();
     let (store, _) =
-        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
-            .unwrap();
+        fyrr_storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config).unwrap();
     let original = store.get(&path).await.unwrap().bytes().await.unwrap();
     let mut changed: Value = serde_json::from_slice(&original).unwrap();
     for document in changed["payload"]["documents"].as_array_mut().unwrap() {

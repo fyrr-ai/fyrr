@@ -9,7 +9,7 @@ use fyrr_core::config::Config;
 use fyrr_core::publication::{
     ContentManifest, ContentPointer, HISTORY_CUT_OBJECT, HistoryCut, ServingHead,
 };
-use fyrr_reader::storage::{namespace_store, pinned};
+use fyrr_storage::{namespace_store, pinned};
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
 use lance::table::format::IndexMetadata;
@@ -28,7 +28,7 @@ pub(crate) async fn restore(config: &Config, publication: &str) -> Result<serde_
     }
     // Judged before the lease, so a refusal writes nothing, and again under
     // it, where a retirement can no longer land in between.
-    if let Some(head) = fyrr_reader::storage::optional_head(config).await? {
+    if let Some(head) = fyrr_storage::optional_head(config).await? {
         restorable(config, &head).await?;
     }
     // Its one scan is of what it publishes ([`crate::sidecars::scan_published`]).
@@ -55,7 +55,7 @@ pub(crate) async fn restore(config: &Config, publication: &str) -> Result<serde_
 /// head's version holds. Everything is judged before the lease, so a refusal writes
 /// nothing, and again under it.
 pub(crate) async fn restore_missing_head(config: &Config) -> Result<serde_json::Value> {
-    let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
+    let Some(head) = fyrr_storage::optional_head(config).await? else {
         return Ok(serde_json::json!({"restored": false}));
     };
     if !manifest_missing(config, &head).await? {
@@ -215,7 +215,7 @@ async fn files_present(
     let dataset_root = root.join("dataset.lance");
     let files: BTreeSet<String> = store
         .list(Some(&dataset_root))
-        .map_ok(|object| fyrr_reader::storage::relative_path(&object.location, &dataset_root))
+        .map_ok(|object| fyrr_storage::relative_path(&object.location, &dataset_root))
         .try_collect()
         .await?;
     let kept: Vec<_> = indexes.iter().filter(|index| kept(&index.name)).collect();
@@ -229,7 +229,7 @@ async fn files_present(
     else {
         return Ok(false);
     };
-    Ok(fyrr_reader::storage::data_paths(dataset)
+    Ok(fyrr_storage::data_paths(dataset)
         .iter()
         .all(|path| files.contains(path))
         && kept.iter().zip(named).all(|(index, named)| {
@@ -260,21 +260,21 @@ pub(super) async fn newest_whole(
         .await?;
     let mut manifests = BTreeMap::new();
     for object in objects {
-        let relative = fyrr_reader::storage::relative_path(&object.location, &root);
-        match fyrr_reader::storage::read_manifest(store.as_ref(), &root, &relative).await {
+        let relative = fyrr_storage::relative_path(&object.location, &root);
+        match fyrr_storage::read_manifest(store.as_ref(), &root, &relative).await {
             Ok(manifest) => drop(manifests.insert(manifest.publication_id.clone(), manifest)),
             // One that does not parse is no link of a chain.
-            Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {}
+            Err(fyrr_storage::StorageError::PublicationInvalid) => {}
             Err(error) => return Err(error.into()),
         }
     }
     let cut: Option<HistoryCut> = match store.get(&root.clone().join(HISTORY_CUT_OBJECT)).await {
-        Ok(object) => Some(fyrr_reader::storage::parse_stored(
+        Ok(object) => Some(fyrr_storage::parse_stored(
             &object
                 .bytes()
                 .await
                 .map_err(|_| WriterError::StorageUnavailable)?,
-            fyrr_reader::storage::StorageError::PublicationInvalid,
+            fyrr_storage::StorageError::PublicationInvalid,
         )?),
         Err(object_store::Error::NotFound { .. }) => None,
         Err(_) => return Err(WriterError::StorageUnavailable),
@@ -423,7 +423,7 @@ mod tests {
         let (config, root) = crate::lease::tests::local_config("unnamed-present");
         // A namespace whose storage the writer recognizes.
         crate::lease::tests::put_head(&config).await;
-        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let uri = fyrr_storage::dataset_uri(&config);
         let (dataset, index) = crate::lease::tests::unnamed_index(&uri).await;
         let native = std::path::PathBuf::from(uri.strip_prefix("file-object-store://").unwrap());
         let prefix = format!("_indices/{}/", index.uuid);
@@ -552,7 +552,7 @@ mod tests {
         crate::commit::create(&api_config).await.unwrap();
 
         // Publish an initial document (pub 1) via the direct write API path.
-        let head1 = fyrr_reader::storage::optional_head(&api_config)
+        let head1 = fyrr_storage::optional_head(&api_config)
             .await
             .unwrap()
             .unwrap();
@@ -569,7 +569,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(reply.await, Ok(Ok(_))));
-        let pub1_head = fyrr_reader::storage::optional_head(&api_config)
+        let pub1_head = fyrr_storage::optional_head(&api_config)
             .await
             .unwrap()
             .unwrap();
@@ -592,7 +592,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let pub2_head = fyrr_reader::storage::optional_head(&api_config)
+        let pub2_head = fyrr_storage::optional_head(&api_config)
             .await
             .unwrap()
             .unwrap();
@@ -622,11 +622,11 @@ mod tests {
             .unwrap();
         let recovered = restore_missing_head(&stale_config).await.unwrap();
         assert_eq!(recovered["restored"], true);
-        let after_missing = fyrr_reader::storage::optional_head(&stale_config)
+        let after_missing = fyrr_storage::optional_head(&stale_config)
             .await
             .unwrap()
             .unwrap();
-        let after_manifest: ContentManifest = fyrr_reader::storage::read_manifest(
+        let after_manifest: ContentManifest = fyrr_storage::read_manifest(
             store.as_ref(),
             &ns,
             &after_missing.content.as_ref().unwrap().manifest,
@@ -650,7 +650,7 @@ mod tests {
         //    add the `category` column from live policy settings and pass `verify`.
         let restored = restore(&stale_config, &pub1_id).await.unwrap();
         assert_eq!(restored["restored"], true);
-        let after_restore = fyrr_reader::storage::optional_head(&stale_config)
+        let after_restore = fyrr_storage::optional_head(&stale_config)
             .await
             .unwrap()
             .unwrap();
@@ -667,7 +667,7 @@ mod tests {
         // 4. `effective_config` / `restore_missing_held` must bypass any pre-lease
         //    artifact cache: deleting the policy object after warming the cache must
         //    fail recovery instead of publishing a manifest with an unreadable policy.
-        let latest = fyrr_reader::storage::optional_head(&stale_config)
+        let latest = fyrr_storage::optional_head(&stale_config)
             .await
             .unwrap()
             .unwrap();

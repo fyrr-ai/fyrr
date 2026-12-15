@@ -24,7 +24,7 @@ pub(super) async fn published(
     if head.content.is_none() {
         return Ok(None);
     }
-    let pinned = fyrr_reader::storage::pinned(config, head).await?;
+    let pinned = fyrr_storage::pinned(config, head).await?;
     let latest = pinned.latest_version_id().await?;
     Ok(Some((pinned, latest)))
 }
@@ -46,7 +46,7 @@ pub(super) async fn interrupted_after(
     }
     let dataset = match pins {
         Some(pins) => pins.pinned(config, head).await?,
-        None => std::sync::Arc::new(fyrr_reader::storage::pinned(config, head).await?),
+        None => std::sync::Arc::new(fyrr_storage::pinned(config, head).await?),
     };
     Ok(Some(dataset.has_successor_version().await?))
 }
@@ -362,7 +362,7 @@ impl<'a> ContentWork<'a> {
                     Some(before),
                     Some(store_params(config)?),
                     None,
-                    fyrr_reader::storage::session(&uri, &head.incarnation)?,
+                    fyrr_storage::session(&uri, &head.incarnation)?,
                     false,
                 ),
                 WriterError::StorageUnavailable,

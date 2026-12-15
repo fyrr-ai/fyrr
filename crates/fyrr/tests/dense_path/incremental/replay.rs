@@ -238,7 +238,7 @@ impl Run {
             Refused => self.content(None),
             LostCursor => {
                 let loaded = fyrr_core::config::load(&self.worker).unwrap();
-                let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+                let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
                 store
                     .delete(&ns.join("cursors").join("incremental-content.json"))
                     .await

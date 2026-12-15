@@ -81,7 +81,7 @@ pub(crate) async fn apply_staged(
             // handle without an ETag commits as on main.
             let Some(e_tag) = e_tag else {
                 return Dataset::commit(
-                    fyrr_reader::storage::dataset_uri(config).as_str(),
+                    fyrr_storage::dataset_uri(config).as_str(),
                     operation,
                     Some(before),
                     params,
@@ -311,7 +311,7 @@ mod tests {
             vec![Arc::new(StringArray::from(vec!["d1"]))],
         )
         .unwrap();
-        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let uri = fyrr_storage::dataset_uri(&config);
         let mut dataset = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], schema.clone()),
             &uri,

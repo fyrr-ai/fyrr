@@ -279,7 +279,7 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     assert!(!unreadable.status.success(), "{}", report(&unreadable));
     // What is not a copy's own debris is not removed.
     let loaded = fyrr_core::config::load(&live).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     // A key under `pages/` outside the sidecars' grammar is not either.
     for kept in ["fence/kept.json", "pages/kept.json"] {
         let kept = object_store::path::Path::from(format!("{namespace}/{kept}"));
@@ -336,7 +336,7 @@ async fn overlapping_destinations_are_refused(backend: Backend) {
             BTreeSet::from_iter(files.iter().map(|file| file.display().to_string()))
         }
         StorageBackend::S3 { prefix, .. } => {
-            let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+            let (store, _) = fyrr_storage::namespace_store(&loaded.config).unwrap();
             store
                 .list(Some(&prefix.into()))
                 .map_ok(|object| object.location.to_string())
@@ -471,7 +471,7 @@ async fn a_copy_of_synchronized_rights_opens_closed_on_local_storage() {
     );
     // Debris of an earlier run under the copy's new prefixes is cleared.
     let loaded = fyrr_core::config::load(&to).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let debris = namespace.join("members").join("stopped.json");
     store.put(&debris, "{}".into()).await.unwrap();
     let done = copied(&commit, &to);

@@ -9,7 +9,7 @@ use fyrr_core::config::Config;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope};
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind, Recovery};
 use fyrr_core::publication::PolicyArtifact;
-use fyrr_reader::storage::hash_principal;
+use fyrr_storage::hash_principal;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The reads that the configuration runs and a recovery therefore requires:
@@ -162,7 +162,7 @@ pub(super) fn closed(
     // opens, while one that names none is refused as an open identity
     // refuses it. A read key always names readers.
     if !config.identity.stdio_readers.is_empty()
-        && let Some(key) = fyrr_reader::storage::stdio_principal(config)?
+        && let Some(key) = fyrr_storage::stdio_principal(config)?
     {
         grants
             .entry(key)
@@ -238,7 +238,7 @@ mod tests {
     use fyrr_core::envelope::{EnvelopePayload, PermissionsPayload, PreparedEnvelope};
     use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind, Recovery};
     use fyrr_core::publication::PolicyArtifact;
-    use fyrr_reader::storage::{hash_principal, namespace_store};
+    use fyrr_storage::{hash_principal, namespace_store};
     use std::collections::{BTreeMap, BTreeSet};
 
     /// While a recovery gate is closed, a build keeps its fresh inputs and

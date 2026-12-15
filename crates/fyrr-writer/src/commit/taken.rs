@@ -7,7 +7,7 @@ use fyrr_core::config::Config;
 use fyrr_core::connector::{LastEnvelope, SyncKind};
 use fyrr_core::envelope::*;
 use fyrr_core::publication::*;
-use fyrr_reader::storage::{namespace_location, namespace_store};
+use fyrr_storage::{namespace_location, namespace_store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -250,8 +250,7 @@ pub(super) async fn served(
         }
     }
     let (store, root) = namespace_store(config)?;
-    let manifest =
-        fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
+    let manifest = fyrr_storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
     let taken = Arc::new(Taken::of(&manifest));
     let manifest = Arc::new(manifest);
     hold_taken(
@@ -294,8 +293,7 @@ pub(crate) async fn served_files(
         return Ok(Some(manifest));
     }
     let (store, root) = namespace_store(config)?;
-    let manifest =
-        fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
+    let manifest = fyrr_storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
     Ok(Some(Arc::new(manifest)))
 }
 

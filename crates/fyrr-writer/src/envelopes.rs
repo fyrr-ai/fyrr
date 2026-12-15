@@ -11,7 +11,7 @@ use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope, chain_position};
 use fyrr_core::limits::{MAX_ENVELOPE_AGE, VERSION_GRACE};
 use fyrr_core::publication::{ContentManifest, ServingHead};
-use fyrr_reader::storage::{namespace_store, optional_head, pinned};
+use fyrr_storage::{namespace_store, optional_head, pinned};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -140,10 +140,10 @@ async fn read_status_envelope(
     namespace: &str,
     taken: &crate::commit::Taken,
 ) -> Result<ReadStatus> {
-    let envelope: StatusEnvelope = match fyrr_reader::storage::read_contract(store, path).await {
+    let envelope: StatusEnvelope = match fyrr_storage::read_contract(store, path).await {
         Ok(envelope) => envelope,
         // Attributed by the chain that names it, as the committer does.
-        Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
+        Err(fyrr_storage::StorageError::PublicationInvalid) => {
             let id = crate::commit::envelope_id_of(path)
                 .filter(|id| !taken.contains(id))
                 .map(str::to_owned);
@@ -546,7 +546,7 @@ pub(crate) async fn purge_warnings(
             .collect::<Result<_, _>>()?;
         let mut probes = 0;
         let files: BTreeSet<_> = current.files.iter().map(|f| f.path.clone()).collect();
-        let cut = fyrr_reader::storage::history_cut(store.as_ref(), &root).await?;
+        let cut = fyrr_storage::history_cut(store.as_ref(), &root).await?;
         let mut previous = if cut.as_ref() == Some(&current.publication_id) {
             None
         } else {
@@ -557,7 +557,7 @@ pub(crate) async fn purge_warnings(
                 return Ok(false);
             };
             // A maintenance that cut the history meanwhile ends the walk.
-            let older = fyrr_reader::storage::read_older_manifest(
+            let older = fyrr_storage::read_older_manifest(
                 store.as_ref(),
                 &root,
                 &format!("publications/{id}.json"),
@@ -568,7 +568,7 @@ pub(crate) async fn purge_warnings(
                 Ok(Some(manifest)) => manifest,
                 Ok(None) => return Ok(false),
                 // What a lost manifest kept is not known.
-                Err(fyrr_reader::storage::StorageError::PublicationInvalid) => return Ok(true),
+                Err(fyrr_storage::StorageError::PublicationInvalid) => return Ok(true),
                 Err(error) => return Err(error.into()),
             };
             if old(manifest.committed_at) {
@@ -707,7 +707,7 @@ async fn discard_purged_within(
     let named: BTreeSet<_> = (kept.iter().flat_map(|manifest| &manifest.files))
         .map(|file| &file.path)
         .collect();
-    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let (store, root, durability) = fyrr_storage::cleanup_namespace_store(config)?;
     let outcome: Result<(bool, bool)> = async {
         let mut batch_envelopes = Vec::new();
         let mut with_files = Vec::new();
@@ -787,7 +787,7 @@ pub(crate) async fn discard(
     if purged.is_empty() {
         return Ok(());
     }
-    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let (store, root, durability) = fyrr_storage::cleanup_namespace_store(config)?;
     let kept = crate::maintenance::retained(config, &lease.head().await?, None).await?;
     let named: BTreeSet<_> = (kept.iter().flat_map(|manifest| &manifest.files))
         .map(|file| &file.path)
@@ -861,7 +861,7 @@ pub(crate) async fn cleanup_held(
     config: &Config,
     lease: &crate::lease::LeaseGuard,
 ) -> Result<(usize, Option<BTreeSet<String>>, bool)> {
-    cleanup_held_with_limit(config, lease, fyrr_reader::storage::group_max_rows()).await
+    cleanup_held_with_limit(config, lease, fyrr_storage::group_max_rows()).await
 }
 
 async fn cleanup_held_with_limit(
@@ -879,7 +879,7 @@ async fn cleanup_held_with_limit(
         return Ok((0, None, false));
     }
     let head = lease.head().await?;
-    let (store, _, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let (store, _, durability) = fyrr_storage::cleanup_namespace_store(config)?;
     let (retired, members, unreadable, truncated) = deadline
         .within(async {
             let objects = crate::commit::envelope_objects(config).await?;
@@ -1086,7 +1086,7 @@ mod tests {
         let mut seed = None;
         while let Some(object) = listing.try_next().await.unwrap() {
             let candidate: PreparedEnvelope =
-                fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
+                fyrr_storage::read_contract(store.as_ref(), &object.location)
                     .await
                     .unwrap();
             if matches!(candidate.payload, EnvelopePayload::Content(_)) {
@@ -1177,16 +1177,15 @@ mod tests {
             .put(&prefix.clone().join(alias), write_contract(&seed).into())
             .await
             .unwrap();
-        let mut manifest: fyrr_core::publication::ContentManifest =
-            fyrr_reader::storage::read_contract(
-                store.as_ref(),
-                &Path::from(format!(
-                    "{root}/{}",
-                    head.content.as_ref().unwrap().manifest
-                )),
-            )
-            .await
-            .unwrap();
+        let mut manifest: fyrr_core::publication::ContentManifest = fyrr_storage::read_contract(
+            store.as_ref(),
+            &Path::from(format!(
+                "{root}/{}",
+                head.content.as_ref().unwrap().manifest
+            )),
+        )
+        .await
+        .unwrap();
         for (applied, rejected) in [(0..50, 50..80), (80..130, 130..170)] {
             manifest.previous_publication_id = Some(manifest.publication_id.clone());
             manifest.sequence += 1;
@@ -1493,7 +1492,7 @@ mod tests {
         let head_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         crate::lease::LeaseGuard::swap_store(&mut paced_lease, |inner| {
             let head_reads = head_reads.clone();
-            Arc::new(fyrr_reader::storage::hooked::Hooked::new(inner).on_get(
+            Arc::new(fyrr_storage::hooked::Hooked::new(inner).on_get(
                 move |inner, path, options| {
                     let head_reads = head_reads.clone();
                     async move {
@@ -1609,7 +1608,7 @@ mod tests {
 
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let hooked = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_get({
+        let hooked = fyrr_storage::hooked::Hooked::new(inner.clone()).on_get({
             let active = active.clone();
             let peak = peak.clone();
             move |store, path, options| {
@@ -1681,7 +1680,7 @@ mod tests {
         // never opens a second batch (> CONCURRENCY GETs) and cancels stalled later
         // futures in the same batch immediately on failure.
         let calls = Arc::new(AtomicUsize::new(0));
-        let failing = fyrr_reader::storage::hooked::Hooked::new(inner).on_get({
+        let failing = fyrr_storage::hooked::Hooked::new(inner).on_get({
             let calls = calls.clone();
             move |store, path, options| {
                 let calls = calls.clone();
@@ -1732,7 +1731,7 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let count = Arc::new(AtomicUsize::new(0));
-        let hooked = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_get({
+        let hooked = fyrr_storage::hooked::Hooked::new(inner.clone()).on_get({
             let active = active.clone();
             let peak = peak.clone();
             let count = count.clone();
@@ -1780,7 +1779,7 @@ mod tests {
         // 3. Deterministic order: earlier StorageUnavailable beats later Ok(true)
         //    even when the later probe finishes first.
         inner.put(&paths[4], "present".into()).await.unwrap();
-        let err_before_hit = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_get(
+        let err_before_hit = fyrr_storage::hooked::Hooked::new(inner.clone()).on_get(
             |store, path, options| async move {
                 if path.as_ref().ends_with("03.lance") {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1801,8 +1800,8 @@ mod tests {
 
         // 4. Deterministic order: earlier Ok(true) beats later StorageUnavailable
         //    even when the later error finishes first.
-        let hit_before_err = fyrr_reader::storage::hooked::Hooked::new(inner).on_get(
-            |store, path, options| async move {
+        let hit_before_err =
+            fyrr_storage::hooked::Hooked::new(inner).on_get(|store, path, options| async move {
                 if path.as_ref().ends_with("04.lance") {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
@@ -1813,8 +1812,7 @@ mod tests {
                     });
                 }
                 store.get_opts(&path, options).await
-            },
-        );
+            });
         assert_eq!(
             probe_old_files(&hit_before_err, &paths[..8], false)
                 .await

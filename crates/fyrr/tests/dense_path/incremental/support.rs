@@ -21,13 +21,12 @@ pub(super) async fn envelope_objects_of(
 pub(super) async fn taken_sequences(config: &Path) -> Vec<Vec<u64>> {
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let head = publication(config).await.0.content.unwrap();
-    let mut history: Vec<_> =
-        fyrr_reader::storage::manifest_chain(store, root, Some(head.manifest))
-            .try_collect()
-            .await
-            .unwrap();
+    let mut history: Vec<_> = fyrr_storage::manifest_chain(store, root, Some(head.manifest))
+        .try_collect()
+        .await
+        .unwrap();
     history.reverse();
     history
         .into_iter()
@@ -44,8 +43,8 @@ pub(super) async fn taken_sequences(config: &Path) -> Vec<Vec<u64>> {
 /// The stored cursor of the `incremental` source's `kind`.
 pub(super) async fn cursor_of(config: &Path, kind: SyncKind) -> fyrr_core::connector::CursorState {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    fyrr_reader::storage::read_contract(
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    fyrr_storage::read_contract(
         store.as_ref(),
         &ns.join("cursors")
             .join(format!("incremental-{}.json", kind.as_str())),
@@ -100,7 +99,7 @@ pub(super) async fn put_envelope_of(
     documents: Vec<fyrr_core::connector::DocumentPermission>,
 ) -> PreparedEnvelope {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut envelope: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
         "../../../../../fixtures/contracts/prepared-envelope/permissions.json"
     ))
@@ -144,8 +143,8 @@ pub(super) async fn put_envelope_of(
 pub(super) async fn resolved(config: &Path, id: &str) -> (bool, bool) {
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -153,7 +152,7 @@ pub(super) async fn resolved(config: &Path, id: &str) -> (bool, bool) {
         .content
         .as_ref()
         .map(|content| content.manifest.clone());
-    let chain = fyrr_reader::storage::manifest_chain(store.clone(), ns.clone(), manifest);
+    let chain = fyrr_storage::manifest_chain(store.clone(), ns.clone(), manifest);
     let manifests: Vec<_> = chain.try_collect().await.unwrap();
     let listed = |m: &ContentManifest| m.envelope_ids.iter().any(|listed| listed == id);
     if manifests.iter().any(listed) {
@@ -279,7 +278,7 @@ pub(super) fn add_source(worker: &Path, id: &str) {
 /// The envelopes that wait at `config`, in sequence order.
 pub(super) async fn pending_envelopes(config: &Path) -> Vec<PreparedEnvelope> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -293,7 +292,7 @@ pub(super) async fn pending_envelopes(config: &Path) -> Vec<PreparedEnvelope> {
 /// Makes `envelope`, stored at `config`, older than the age of an envelope.
 pub(super) async fn expire(config: &Path, envelope: &PreparedEnvelope) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut aged = envelope.clone();
     aged.created_at = fyrr_core::clock::now() - chrono::Duration::days(4);
     let path = ns
@@ -313,7 +312,7 @@ pub(super) async fn change_cursor(
     change: impl FnOnce(&mut fyrr_core::connector::CursorState),
 ) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns
         .join("cursors")
         .join(format!("incremental-{}.json", kind.as_str()));
@@ -328,7 +327,7 @@ pub(super) async fn change_cursor(
 /// `id` as old as `days`.
 pub(super) async fn age(config: &Path, id: &str, days: i64) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, _) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let (path, mut envelope) = envelopes(config)
         .await
         .into_iter()
@@ -346,7 +345,7 @@ pub(super) async fn age(config: &Path, id: &str, days: i64) {
 pub(super) async fn drop_other_sources(config: &Path) {
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let listed: Vec<_> = store
         .list(Some(&ns.clone().join("envelopes")))
         .try_collect()
@@ -354,7 +353,7 @@ pub(super) async fn drop_other_sources(config: &Path) {
         .unwrap();
     for object in listed {
         let envelope: PreparedEnvelope =
-            fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
+            fyrr_storage::read_contract(store.as_ref(), &object.location)
                 .await
                 .unwrap();
         if envelope.source_id != "incremental" {
@@ -376,7 +375,7 @@ pub(super) async fn drop_other_sources(config: &Path) {
 /// The rejection marker of `envelope`, as a committer writes it.
 pub(super) async fn put_marker(config: &Path, envelope: &PreparedEnvelope) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let marker = fyrr_core::envelope::RejectionMarker {
         schema_version: fyrr_core::envelope::ENVELOPE_CONTRACT_VERSION,
         envelope_id: envelope.envelope_id.clone(),
@@ -405,8 +404,8 @@ pub(super) async fn put_marker(config: &Path, envelope: &PreparedEnvelope) {
 pub(super) async fn assert_prefixes(config: &Path) {
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -420,7 +419,7 @@ pub(super) async fn assert_prefixes(config: &Path) {
         .map(|e| e.envelope_id)
         .collect();
     // The oldest first.
-    let mut manifests: Vec<_> = fyrr_reader::storage::manifest_chain(
+    let mut manifests: Vec<_> = fyrr_storage::manifest_chain(
         store.clone(),
         ns.clone(),
         head.content.as_ref().map(|p| p.manifest.clone()),
@@ -452,7 +451,7 @@ pub(super) async fn assert_prefixes(config: &Path) {
         .unwrap();
     for object in cursors {
         let cursor: fyrr_core::connector::CursorState =
-            fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
+            fyrr_storage::read_contract(store.as_ref(), &object.location)
                 .await
                 .unwrap();
         if policy.retired_sources.contains_key(&cursor.source_id) {
@@ -540,7 +539,7 @@ pub(super) async fn content_before_a_refused_one(
         unreachable!()
     };
     let loaded = fyrr_core::config::load(worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     store
         .delete(&object_store::path::Path::from(format!(
             "{ns}/dataset.lance/{}",
@@ -584,11 +583,13 @@ pub(super) async fn change_a(worker: &Path, root: &Path, epoch: u64, prior: &str
 /// The sequence of the first publication that applied each envelope.
 pub(super) async fn applied_by(config: &Path) -> std::collections::BTreeMap<String, u64> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let head = publication(config).await.0;
-    let manifests: Vec<_> = futures::TryStreamExt::try_collect(
-        fyrr_reader::storage::manifest_chain(store, ns, Some(head.content.unwrap().manifest)),
-    )
+    let manifests: Vec<_> = futures::TryStreamExt::try_collect(fyrr_storage::manifest_chain(
+        store,
+        ns,
+        Some(head.content.unwrap().manifest),
+    ))
     .await
     .unwrap();
     let mut at = std::collections::BTreeMap::new();
@@ -628,7 +629,7 @@ impl Dice {
 /// The IDs of the envelopes in the log.
 pub(super) async fn envelope_ids(config: &Path) -> BTreeSet<String> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     futures::TryStreamExt::try_collect::<Vec<_>>(object_store::ObjectStore::list(
         store.as_ref(),
         Some(&ns.join("envelopes")),
@@ -650,7 +651,7 @@ pub(super) async fn envelope_ids(config: &Path) -> BTreeSet<String> {
 /// lease: what a worker that died before a cursor write leaves.
 pub(super) async fn put_cursor(config: &Path, state: &fyrr_core::connector::CursorState) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     store
         .put(
             &ns.join("cursors")
@@ -664,7 +665,7 @@ pub(super) async fn put_cursor(config: &Path, state: &fyrr_core::connector::Curs
 /// Removes the content cursor of `incremental`, as an operator who lost it.
 pub(super) async fn lose_content_cursor(config: &Path) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     store
         .delete(&ns.join("cursors").join("incremental-content.json"))
         .await
@@ -750,7 +751,7 @@ pub(super) async fn killed_commit(commit: &Path, at: &'static str) {
     use std::sync::{Arc, atomic::AtomicBool};
     let head = async || {
         let loaded = fyrr_core::config::load(commit).unwrap();
-        let head = fyrr_reader::storage::optional_head(&loaded.config).await;
+        let head = fyrr_storage::optional_head(&loaded.config).await;
         head.unwrap().unwrap()
     };
     let before = head().await.content.map_or(0, |p| p.sequence);

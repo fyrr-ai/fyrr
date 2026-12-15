@@ -167,9 +167,9 @@ async fn gone(store: &Store, path: &object_store::path::Path) -> bool {
 async fn manifests(config: &Path) -> Vec<ContentManifest> {
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let head = publication(config).await.0.content.map(|p| p.manifest);
-    fyrr_reader::storage::manifest_chain(store, namespace, head)
+    fyrr_storage::manifest_chain(store, namespace, head)
         .try_collect()
         .await
         .unwrap()
@@ -502,7 +502,7 @@ async fn maintenance_restore_refuses_a_namespace_of_connector_sources_on_storage
     refused(&copy, &copied).await;
     // Its cursors lost, in a configuration that lists no source.
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let cursors: Vec<_> =
         futures::TryStreamExt::try_collect(store.list(Some(&ns.clone().join("cursors"))))
             .await
@@ -536,7 +536,7 @@ async fn maintenance_restore_publishes_again_past_a_missing_head_manifest_on_sto
     publish(&commit);
     let (head, missing) = publication(&commit).await;
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let manifest = &head.content.as_ref().unwrap().manifest;
     store
         .delete(&object_store::path::Path::from(format!("{ns}/{manifest}")))
@@ -561,7 +561,7 @@ async fn maintenance_restore_publishes_again_past_a_missing_head_manifest_on_sto
         "{}",
         report(&refused)
     );
-    let after = fyrr_reader::storage::optional_head(&loaded.config).await;
+    let after = fyrr_storage::optional_head(&loaded.config).await;
     assert_eq!(after.unwrap().unwrap().content, head.content);
 
     let restored = command(&commit, &["writer", "restore", "--missing-head"]);
@@ -740,7 +740,7 @@ async fn maintenance_retired_source_commits_are_fenced_on_storage() {
 
     publish(&commit);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -784,9 +784,9 @@ async fn maintenance_retired_source_commits_are_fenced_on_storage() {
 /// The sources and directory whose snapshots the published identity is built from.
 async fn identity_inputs(config: &Path) -> std::collections::BTreeSet<String> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let head = publication(config).await.0;
-    let identity: fyrr_core::identity::IdentityArtifact = fyrr_reader::storage::read_contract(
+    let identity: fyrr_core::identity::IdentityArtifact = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!("{namespace}/{}", head.identity.object)),
     )
@@ -880,7 +880,7 @@ async fn maintenance_reader_switch_keeps_inflight_pin_and_evicts_old_mirror(back
     publish(&commit);
     let (latest_head, latest) = publication(&commit).await;
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut obsolete_hashes = std::collections::BTreeSet::new();
     for file in &old.files {
         if file.path.starts_with("data/") && !latest.files.iter().any(|f| f.path == file.path) {
@@ -939,9 +939,8 @@ fn age_observations(request: &str, response: &mut Vec<u8>, expired: Option<&str>
                 changed = true;
             }
         } else if request.contains("list-type=")
-            && let Ok(mut objects) = serde_json::from_slice::<
-                Vec<fyrr_reader::storage::test_store::boundary::Metadata>,
-            >(body)
+            && let Ok(mut objects) =
+                serde_json::from_slice::<Vec<fyrr_storage::test_store::boundary::Metadata>>(body)
         {
             for object in &mut objects {
                 object.last_modified = "2010-01-01T00:00:00Z".parse().unwrap();
@@ -980,7 +979,7 @@ async fn published(config: &Path) -> (u64, usize) {
 /// root, its source, whether its state says its content was purged, and its revision.
 async fn rows_of(config: &Path, ids: &[String]) -> Vec<(String, String, bool, Option<String>)> {
     let ds = served(config).await;
-    let roots: Vec<_> = ids.iter().map(|id| fyrr_reader::storage::sql(id)).collect();
+    let roots: Vec<_> = ids.iter().map(|id| fyrr_storage::sql(id)).collect();
     let batch = ds
         .scan()
         .filter(&format!("root_id IN ({})", roots.join(",")))
@@ -1512,7 +1511,7 @@ async fn maintenance_purge_window_on_storage() {
     let config = proxied(&commit, &endpoint);
     command(&config, &["writer", "maintain"]);
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     // Payloads are removed before manifests so partial cleanup never loses the
     // native verification proof. Continue the bounded cleanup until it drains.
     let old_manifest = old
@@ -1551,7 +1550,7 @@ async fn maintenance_purge_window_on_storage() {
 async fn control_objects(config: &Path, prefix: &str) -> usize {
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     store
         .list(Some(&namespace.join(prefix)))
         .try_collect::<Vec<_>>()
@@ -1589,7 +1588,7 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
         publish(&commit);
     }
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let chain = manifests(&commit).await;
     assert!(chain.len() >= 10, "{} publications", chain.len());
     let oldest = chain
@@ -1798,9 +1797,7 @@ async fn maintenance_repartitions_the_vector_index_of_a_growing_namespace_on_sto
     let stats = || async {
         let loaded = fyrr_core::config::load(&config).unwrap();
         let (head, _) = publication(&config).await;
-        let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
-            .await
-            .unwrap();
+        let dataset = fyrr_storage::pinned(&loaded.config, &head).await.unwrap();
         assert_eq!(dataset.count_rows(None).await.unwrap(), FINAL_ROWS);
         serde_json::from_str::<Value>(&dataset.index_statistics("vector_idx").await.unwrap())
             .unwrap()
@@ -1900,9 +1897,7 @@ async fn vector_segment_rows(config: &Path, version: Option<u64>) -> Vec<usize> 
     use lance::index::DatasetIndexExt;
     let loaded = fyrr_core::config::load(config).unwrap();
     let (head, _) = publication(config).await;
-    let mut dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
-        .await
-        .unwrap();
+    let mut dataset = fyrr_storage::pinned(&loaded.config, &head).await.unwrap();
     if let Some(version) = version {
         dataset = dataset.checkout_version(version).await.unwrap();
     }
@@ -2379,9 +2374,7 @@ async fn joinable(config: &Path) -> Vec<usize> {
 async fn served(config: &Path) -> lance::Dataset {
     let loaded = fyrr_core::config::load(config).unwrap();
     let (head, _) = publication(config).await;
-    fyrr_reader::storage::pinned(&loaded.config, &head)
-        .await
-        .unwrap()
+    fyrr_storage::pinned(&loaded.config, &head).await.unwrap()
 }
 
 /// The rows of each fragment of the served version, and whether some are deleted.
@@ -3205,7 +3198,7 @@ async fn maintenance_ignores_an_alias_of_an_applied_member_snapshot() {
         .find(|(_, e)| e.kind == fyrr_core::connector::SyncKind::Members)
         .unwrap();
     let config = fyrr_core::config::load(&worker).unwrap().config;
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     let alias = namespace
         .join("envelopes")
         .join("env-ffffffffffffffffffffffffffffffff.json");
@@ -3291,7 +3284,7 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_then_expire
     // While the manifest is retained.
     receipt_fails(&commit, id, "receipt_unpublished");
     let config = fyrr_core::config::load(&commit).unwrap().config;
-    let (store, ns) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&config).unwrap();
     let path = ns
         .join("publications")
         .join(format!("{}.json", manifest.publication_id));
@@ -3329,7 +3322,7 @@ async fn maintenance_status_warns_of_a_missing_retained_manifest_near_the_purge_
         Some(&prior.publication_id)
     );
     let config = fyrr_core::config::load(&commit).unwrap().config;
-    let (store, ns) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&config).unwrap();
     store
         .delete(
             &ns.join("publications")

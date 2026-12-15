@@ -666,8 +666,8 @@ async fn sweep_stays_within_its_budget(idle: usize) {
     // The look at a namespace reads nothing else of it. `put`: a local object has a tag.
     let mut of = fyrr_core::config::load(&config).unwrap().config;
     of.namespace.name = "shop-0".into();
-    let (store, root_of) = fyrr_reader::storage::namespace_store(&of).unwrap();
-    let published = fyrr_reader::storage::optional_head(&of).await.unwrap();
+    let (store, root_of) = fyrr_storage::namespace_store(&of).unwrap();
+    let published = fyrr_storage::optional_head(&of).await.unwrap();
     let manifest = published.unwrap().content.unwrap().manifest;
     for object in ["head.json", &manifest] {
         let from = object_store::path::Path::from(format!("{root_of}/{object}"));

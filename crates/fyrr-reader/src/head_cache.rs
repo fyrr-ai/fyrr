@@ -1,17 +1,17 @@
 //! The serving head and the immutable artifacts a reader shares between
 //! requests: the cached head reads and the artifacts read once per pointer.
 
-use crate::storage::StorageError;
-#[cfg(feature = "test-store")]
-use crate::storage::test_store;
-use crate::storage::{
-    namespace_location, namespace_location_arc, parse_stored, read_contract, unopened_head,
-};
 use fyrr_core::Contract;
 use fyrr_core::config::Config;
 use fyrr_core::identity::ApiKeysArtifact;
 use fyrr_core::limits::digest;
 use fyrr_core::publication::{GenerationPointer, ServingHead};
+use fyrr_storage::StorageError;
+#[cfg(feature = "test-store")]
+use fyrr_storage::test_store;
+use fyrr_storage::{
+    namespace_location, namespace_location_arc, parse_stored, read_contract, unopened_head,
+};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};

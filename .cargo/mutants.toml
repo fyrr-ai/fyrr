@@ -6,8 +6,9 @@
 # that decide, against its unit tests, one cargo-mutants process at a time:
 #   cargo mutants --in-place -p fyrr-reader --features fyrr-reader/test-store \
 #     --re 'search/row_masks.rs.* in admit' --timeout-multiplier 3 -- --lib
-# fyrr-writer needs `--features fyrr-reader/test-store` too. For fyrr-core,
-# pass `-- --lib --tests`: its contract tests are integration tests.
+# fyrr-writer needs `--features fyrr-reader/test-store` too, fyrr-storage
+# `--features fyrr-storage/test-store`. For fyrr-core, pass
+# `-- --lib --tests`: its contract tests are integration tests.
 # .github/workflows/mutants-full.yml runs the whole scope as shards on hosted
 # runners.
 examine_globs = [
@@ -19,7 +20,7 @@ examine_globs = [
   "crates/fyrr-reader/src/search/scope.rs",
   "crates/fyrr-reader/src/auth.rs",
   "crates/fyrr-reader/src/http/admission.rs",
-  "crates/fyrr-reader/src/storage/hashing.rs",
+  "crates/fyrr-storage/src/hashing.rs",
   "crates/fyrr-writer/src/membership.rs",
   "crates/fyrr-writer/src/membership/*.rs",
   "crates/fyrr-writer/src/directory.rs",

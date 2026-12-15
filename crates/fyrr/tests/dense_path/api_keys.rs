@@ -6,7 +6,7 @@ use super::hosts::{host_command, worker_command};
 use super::http_reader::{Issuer, Reader, directory_snapshot, fixture};
 use super::*;
 use fyrr_core::config::ApiKeyRole;
-use fyrr_reader::storage::{api_key_principal, api_key_subject};
+use fyrr_storage::{api_key_principal, api_key_subject};
 use std::time::Duration;
 
 /// What a caller of `tools/list` is told with `token`: status, body, challenge.
@@ -662,15 +662,15 @@ async fn deployment_keys_carry_roles_and_a_namespace_prefix() {
 
     // The artifact holds hashes with roles and prefixes, nothing else of a key.
     let cfg = fyrr_core::config::load(&deployment.worker).unwrap().config;
-    let (store, root) = fyrr_reader::storage::namespace_store(&cfg).unwrap();
-    let artifact: fyrr_core::identity::ApiKeysArtifact = fyrr_reader::storage::read_contract(
+    let (store, root) = fyrr_storage::namespace_store(&cfg).unwrap();
+    let artifact: fyrr_core::identity::ApiKeysArtifact = fyrr_storage::read_contract(
         store.as_ref(),
-        &fyrr_reader::storage::deployment_root(&root).join(fyrr_reader::storage::API_KEYS_FILE),
+        &fyrr_storage::deployment_root(&root).join(fyrr_storage::API_KEYS_FILE),
     )
     .await
     .unwrap();
     let grant = artifact
-        .grant(&fyrr_reader::storage::api_key_deployment_hash(&cfg, &both.secret).unwrap())
+        .grant(&fyrr_storage::api_key_deployment_hash(&cfg, &both.secret).unwrap())
         .expect("a grant per key");
     assert_eq!(grant.roles, [ApiKeyRole::Read, ApiKeyRole::Write]);
     assert_eq!(grant.namespace_prefix.as_deref(), Some(matching.as_str()));

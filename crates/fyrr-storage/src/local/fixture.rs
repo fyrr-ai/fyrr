@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-pub(in crate::storage) fn seed(
+pub(crate) fn seed(
     root: &std::path::Path,
     namespace: &str,
     entries: Vec<(Path, Vec<u8>)>,

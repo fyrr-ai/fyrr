@@ -427,7 +427,7 @@ async fn a_sync_worker_reads_no_more_manifests_as_the_history_grows() {
     // than the 64 deletes between two revocation boundaries.
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let publications = namespace.clone().join("publications");
     let named: Vec<_> = store.list(Some(&publications)).try_collect().await.unwrap();
     let strays: Vec<_> = (0..130)
@@ -471,7 +471,7 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
     let (worker, commit, root) =
         incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let template = incremental_source::envelopes(&worker)
         .await
         .swap_remove(0)
@@ -493,7 +493,7 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
         let path = path.join(format!("{}.json", envelope.envelope_id));
         (path, write_contract(&envelope))
     });
-    fyrr_reader::storage::test_store::seed_local_fixture(&loaded.config, others.collect()).unwrap();
+    fyrr_storage::test_store::seed_local_fixture(&loaded.config, others.collect()).unwrap();
 
     let seen = Seen::default();
     let stop = Arc::new(AtomicBool::new(false));
@@ -628,10 +628,10 @@ async fn a_permissions_read_that_changes_nothing_writes_its_cursor_three_times()
     writes.retain(|request| writes_storage(request));
     assert_eq!(writes, ["PUT cursors/incremental-permissions.json"; 3]);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns.join("cursors").join("incremental-permissions.json");
     let cursor: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &path)
+        fyrr_storage::read_contract(store.as_ref(), &path)
             .await
             .unwrap();
     assert_eq!(cursor.cursor.as_deref(), Some("2-0"));
@@ -783,8 +783,8 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
     let trimmed_purged = read(&config);
     for config in [&copy, &config] {
         let loaded = fyrr_core::config::load(config).unwrap();
-        let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-        let cut = fyrr_reader::storage::history_cut(store.as_ref(), &namespace).await;
+        let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+        let cut = fyrr_storage::history_cut(store.as_ref(), &namespace).await;
         assert!(cut.unwrap().is_some(), "maintenance trimmed the chain");
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -823,13 +823,10 @@ struct Maintained {
 /// publication lists is `cleanup::tests`. Their keys.
 async fn old_sidecars(config: &std::path::Path) -> [String; 2] {
     let loaded = fyrr_core::config::load(config).unwrap().config;
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded)
-        .await
-        .unwrap()
-        .unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded).unwrap();
+    let head = fyrr_storage::optional_head(&loaded).await.unwrap().unwrap();
     let served = &head.content.unwrap().manifest;
-    let manifest = fyrr_reader::storage::read_manifest(store.as_ref(), &namespace, served)
+    let manifest = fyrr_storage::read_manifest(store.as_ref(), &namespace, served)
         .await
         .unwrap();
     let file = &manifest.files[0];
@@ -899,7 +896,7 @@ async fn maintain_requests(publications: usize) -> [Maintained; 2] {
         let [small, orphan] = old_sidecars(&config).await;
         runs.push(run());
         let loaded = fyrr_core::config::load(&config).unwrap().config;
-        let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+        let (store, namespace) = fyrr_storage::namespace_store(&loaded).unwrap();
         let at = |key: &str| object_store::path::Path::from(format!("{namespace}/{key}"));
         assert!(store.head(&at(&small)).await.is_err(), "{small} deleted");
         assert!(store.head(&at(&orphan)).await.is_err(), "{orphan} deleted");

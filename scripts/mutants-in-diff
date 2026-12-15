@@ -8,7 +8,7 @@
 #   DIFF     a unified diff, as `git diff` writes it
 #   OUT      the output directory
 #   MINUTES  the deadline for all packages together
-#   PACKAGE  fyrr-core, fyrr-reader or fyrr-writer
+#   PACKAGE  fyrr-core, fyrr-storage, fyrr-reader or fyrr-writer
 set -uo pipefail
 
 if (($# < 4)); then
@@ -26,6 +26,8 @@ for package in "$@"; do
   case "$package" in
     # Its contract tests are integration tests.
     fyrr-core) args=(-- --lib --tests) ;;
+    # Its own test store, as the reader's.
+    fyrr-storage) args=(--features fyrr-storage/test-store -- --lib) ;;
     # The reader's test store; a byte-budget test that fails under load,
     # whatever the mutant.
     fyrr-reader | fyrr-writer)

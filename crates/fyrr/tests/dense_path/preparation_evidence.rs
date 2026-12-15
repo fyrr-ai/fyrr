@@ -14,7 +14,7 @@ async fn preparation_reuses_bodies_but_discovers_new_envelopes_on_local_storage(
         incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     incremental_source::publish_initial(&worker, &commit, &root);
     let config = fyrr_core::config::load(&worker).unwrap().config;
-    let (_, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (_, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     let template = incremental_source::envelopes(&worker)
         .await
         .into_iter()
@@ -43,7 +43,7 @@ async fn preparation_reuses_bodies_but_discovers_new_envelopes_on_local_storage(
             write_contract(&envelope),
         ));
     }
-    fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
+    fyrr_storage::test_store::seed_local_fixture(&config, seed).unwrap();
     let gets = Arc::new(AtomicUsize::new(0));
     let lists = Arc::new(AtomicUsize::new(0));
     let mut late = template.clone();
@@ -81,7 +81,7 @@ async fn preparation_reuses_bodies_but_discovers_new_envelopes_on_local_storage(
             )
             && !hook_injected.swap(true, Ordering::SeqCst)
         {
-            fyrr_reader::storage::test_store::seed_local_fixture(
+            fyrr_storage::test_store::seed_local_fixture(
                 &config,
                 vec![(late_path.clone(), write_contract(&late))],
             )

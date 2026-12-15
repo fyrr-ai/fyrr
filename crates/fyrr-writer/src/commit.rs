@@ -12,7 +12,7 @@ use fyrr_core::identity::*;
 use fyrr_core::publication::*;
 use fyrr_core::write_contract;
 use fyrr_reader::embedding::digest;
-use fyrr_reader::storage::{dataset_uri, hash_principal, namespace_location, namespace_store};
+use fyrr_storage::{dataset_uri, hash_principal, namespace_location, namespace_store};
 use lance::Dataset;
 use lance::dataset::transaction::Operation;
 use lance::index::DatasetIndexExt;
@@ -100,15 +100,14 @@ pub async fn receipt(config: &Config, envelope_id: &str) -> Result<CommitReceipt
     }
     let (store, root) = namespace_store(config)?;
     let head: ServingHead =
-        fyrr_reader::storage::read_contract(store.as_ref(), &root.clone().join("head.json"))
-            .await?;
+        fyrr_storage::read_contract(store.as_ref(), &root.clone().join("head.json")).await?;
     if head.namespace != config.namespace.name {
         return Err(WriterError::PublicationNamespaceInvalid);
     }
     // The kept publications name the one that applied it.
     let mut oldest = None;
     let mut open = false;
-    let mut chain = fyrr_reader::storage::manifest_chain(
+    let mut chain = fyrr_storage::manifest_chain(
         store,
         root,
         head.content.as_ref().map(|p| p.manifest.clone()),
@@ -193,7 +192,7 @@ impl Pins {
             return Ok(dataset.clone());
         }
         kept.remove(&namespace);
-        let dataset = std::sync::Arc::new(fyrr_reader::storage::pinned(config, head).await?);
+        let dataset = std::sync::Arc::new(fyrr_storage::pinned(config, head).await?);
         kept.insert(namespace, (key, dataset.clone()));
         Ok(dataset)
     }
@@ -288,8 +287,7 @@ async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitRe
             None => {
                 let (store, root) = namespace_store(config)?;
                 Some(Arc::new(
-                    fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest)
-                        .await?,
+                    fyrr_storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?,
                 ))
             }
         },
@@ -661,7 +659,7 @@ mod read_tests {
         let path = crate::repo().join("fixtures/contracts/prepared-envelope/content.json");
         let envelope: PreparedEnvelope =
             fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
-        let read_as = |e_tag: Option<&str>| fyrr_reader::storage::Held {
+        let read_as = |e_tag: Option<&str>| fyrr_storage::Held {
             value: envelope.clone(),
             e_tag: e_tag.map(Into::into),
         };
@@ -999,7 +997,7 @@ mod chain_tests {
         let (store, ns) = namespace_store(&config).unwrap();
         // No publication yet, as on a first read.
         let head_path = ns.clone().join("head.json");
-        let mut head: ServingHead = fyrr_reader::storage::read_contract(store.as_ref(), &head_path)
+        let mut head: ServingHead = fyrr_storage::read_contract(store.as_ref(), &head_path)
             .await
             .unwrap();
         head.content = None;

@@ -318,7 +318,7 @@ pub(crate) async fn credential_put(
         .map_err(|_| WriterError::CredentialUnavailable)?;
     crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
         async {
-            let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+            let (store, root) = fyrr_storage::namespace_store(config)?;
             let path = credential_path(&root, name);
             // Refuse old envelopes after rotation, even if a fresh source secret is supplied.
             let mut mode = match held(config, store.as_ref(), &path, &secret).await? {
@@ -364,7 +364,7 @@ pub(crate) async fn credential_put(
 
 pub(crate) async fn resolve(config: &Config, reference: &SecretRef) -> Result<String> {
     if let Some(name) = config.writer.credentials.get(&reference.env) {
-        let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+        let (store, root) = fyrr_storage::namespace_store(config)?;
         String::from_utf8(
             read_bytes(
                 config,
@@ -494,7 +494,7 @@ pub(crate) mod tests {
     pub(crate) async fn store_credential(config: &mut Config, env: &str, value: &str) {
         let name = env.to_lowercase();
         config.writer.credentials.insert(env.into(), name.clone());
-        let (store, root) = fyrr_reader::storage::namespace_store(config).unwrap();
+        let (store, root) = fyrr_storage::namespace_store(config).unwrap();
         let path = credential_path(&root, &name);
         let sealed = seal(config, &path, value.as_bytes(), SEAL_MAX).unwrap();
         store
@@ -592,7 +592,7 @@ pub(crate) mod tests {
             .writer
             .credentials
             .insert("FYRR_STORED".into(), "stored".into());
-        let (store, root) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let (store, root) = fyrr_storage::namespace_store(&config).unwrap();
         let path = credential_path(&root, "stored");
         let sealed = seal(&config, &path, &[0xff, 0xfe], SEAL_MAX).unwrap();
         store

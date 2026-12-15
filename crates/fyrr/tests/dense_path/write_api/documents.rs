@@ -57,7 +57,7 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
     );
     let loaded = fyrr_core::config::load(&config).unwrap();
     assert!(
-        fyrr_reader::storage::optional_head(&loaded.config)
+        fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .is_none(),
@@ -70,12 +70,12 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
         writer.post(WRITE_KEY, namespace, &create).await,
         (200, json!({"upserted": 3, "deleted": 0}))
     );
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
-    let (store, path) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let manifest: ContentManifest = fyrr_reader::storage::read_manifest(
+    let (store, path) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let manifest: ContentManifest = fyrr_storage::read_manifest(
         store.as_ref(),
         &path,
         &head.content.as_ref().unwrap().manifest,
@@ -92,9 +92,7 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
             .iter()
             .all(|id| !head.rejected_envelope_ids.contains(id))
     );
-    let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
-        .await
-        .unwrap();
+    let dataset = fyrr_storage::pinned(&loaded.config, &head).await.unwrap();
     assert_eq!(
         dataset
             .count_rows(Some("price = 12.5 AND stock = 3".into()))
@@ -474,7 +472,7 @@ async fn identity_write_api_refuses_readers_in_an_open_namespace_on_storage() {
         refused("readers_not_enforced")
     );
     let loaded = fyrr_core::config::load(&config).unwrap().config;
-    let head = async || fyrr_reader::storage::optional_head(&loaded).await.unwrap();
+    let head = async || fyrr_storage::optional_head(&loaded).await.unwrap();
     assert!(head().await.is_none(), "nothing is created");
     assert_eq!(
         post(json!({"settings": settings, "upserts": [plain]})).await,
@@ -919,7 +917,7 @@ async fn identity_write_api_weighs_a_request_with_the_revision_it_writes_on_stor
         );
         drop(writer);
         // The first refusal is of the request that would create the namespace.
-        if fyrr_reader::storage::optional_head(&loaded)
+        if fyrr_storage::optional_head(&loaded)
             .await
             .unwrap()
             .is_some()
@@ -974,11 +972,11 @@ async fn identity_write_api_stores_the_request_revision_on_every_document_on_sto
     // of deleted ones.
     let revisions = async |roots: &[&str]| {
         let loaded = fyrr_core::config::load(&config).unwrap();
-        let head = fyrr_reader::storage::optional_head(&loaded.config)
+        let head = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();
-        let dataset = fyrr_reader::storage::pinned_with(&loaded.config, &head, None)
+        let dataset = fyrr_storage::pinned_with(&loaded.config, &head, None)
             .await
             .unwrap();
         let roots: Vec<_> = roots.iter().map(|id| format!("'{id}'")).collect();

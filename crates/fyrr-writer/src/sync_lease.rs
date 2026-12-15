@@ -4,7 +4,7 @@ use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::connector::{CursorState, SyncKind};
 use fyrr_core::parse_contract;
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,7 +47,7 @@ pub struct CursorLease {
     path: Path,
     held: Mutex<HeldCursor>,
     ttl: Duration,
-    observed: fyrr_reader::storage::ObservedDurability,
+    observed: fyrr_storage::ObservedDurability,
 }
 pub(crate) fn cursor_path(root: &Path, source: &str, kind: SyncKind) -> Path {
     root.clone()
@@ -280,7 +280,7 @@ impl CursorLease {
     ) -> Result<HeldLease<CursorState>> {
         let mut state = crate::prepare::initial_cursor(config, source, kind);
         let new = if kind == SyncKind::Reconcile
-            && let Some(head) = fyrr_reader::storage::optional_head(config).await?
+            && let Some(head) = fyrr_storage::optional_head(config).await?
             && head
                 .lease
                 .as_ref()
@@ -321,8 +321,8 @@ impl CursorLease {
             .await;
         if let Err(release_error) = release_result {
             if let Some(mut held) = created {
-                let file = fyrr_reader::storage::relative_path(path, root);
-                match fyrr_reader::storage::delete_if_match(config, &file, &held.version).await {
+                let file = fyrr_storage::relative_path(path, root);
+                match fyrr_storage::delete_if_match(config, &file, &held.version).await {
                     Ok(())
                     | Err(
                         object_store::Error::NotFound { .. }
@@ -350,11 +350,11 @@ impl CursorLease {
 
     pub async fn acquire(config: &Config, source: &str, kind: SyncKind) -> Result<Arc<Self>> {
         // Before the lease is taken: a failure after it would leave it held.
-        let observed = fyrr_reader::storage::observed_durability(config)?;
+        let observed = fyrr_storage::observed_durability(config)?;
         let (store, root) = namespace_store(config)?;
         crate::commit::sources_allowed(config, store.as_ref(), &root).await?;
         let path = cursor_path(&root, source, kind);
-        let ttl = fyrr_reader::storage::lease_ttl();
+        let ttl = fyrr_storage::lease_ttl();
         let (held, created) = match Self::read(config, store.as_ref(), &path, source, kind).await? {
             Some((state, version)) => (
                 Self::take_cursor(
@@ -399,8 +399,8 @@ impl CursorLease {
             // outlive it and be taken for the state of a new one. Only this
             // cursor goes: a new incarnation may have written its own.
             if created && error == WriterError::NamespaceUnavailable {
-                let file = fyrr_reader::storage::relative_path(&lease.path, &root);
-                let _ = fyrr_reader::storage::delete_if_match(config, &file, &version).await;
+                let file = fyrr_storage::relative_path(&lease.path, &root);
+                let _ = fyrr_storage::delete_if_match(config, &file, &version).await;
             } else {
                 let _ = lease.release().await;
             }
@@ -926,7 +926,7 @@ pub(crate) mod tests {
             .await;
             let (store, namespace) = namespace_store(&config).unwrap();
             let path = cursor_path(&namespace, source, kind);
-            let flaky = fyrr_reader::storage::hooked::Hooked::new(store.clone()).on_put({
+            let flaky = fyrr_storage::hooked::Hooked::new(store.clone()).on_put({
                 let path = path.clone();
                 move |inner, location, payload, options| {
                     let path = path.clone();
@@ -1007,7 +1007,7 @@ pub(crate) mod tests {
             .unwrap();
         let puts = Arc::new(AtomicUsize::new(0));
         let counter = puts.clone();
-        let store = fyrr_reader::storage::hooked::Hooked::new(lease.store.clone()).on_put(
+        let store = fyrr_storage::hooked::Hooked::new(lease.store.clone()).on_put(
             move |inner, path, payload, options| {
                 let counter = counter.clone();
                 async move {
@@ -1043,7 +1043,7 @@ pub(crate) mod tests {
         let ttl = second.ttl;
         let second_puts = Arc::new(AtomicUsize::new(0));
         let counter = second_puts.clone();
-        let store = fyrr_reader::storage::hooked::Hooked::new(second.store.clone()).on_put(
+        let store = fyrr_storage::hooked::Hooked::new(second.store.clone()).on_put(
             move |inner, path, payload, options| {
                 let counter = counter.clone();
                 async move {
@@ -1099,7 +1099,7 @@ pub(crate) mod tests {
             let puts = Arc::new(AtomicUsize::new(0));
             let fail_flag = fail_put.clone();
             let counter = puts.clone();
-            let store = fyrr_reader::storage::hooked::Hooked::new(lease.store.clone()).on_put(
+            let store = fyrr_storage::hooked::Hooked::new(lease.store.clone()).on_put(
                 move |inner, path, payload, options| {
                     let fail_flag = fail_flag.clone();
                     let counter = counter.clone();

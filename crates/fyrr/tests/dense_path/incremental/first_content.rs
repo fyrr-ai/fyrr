@@ -66,7 +66,7 @@ async fn incremental_a_commit_with_only_waiting_permissions_writes_nothing_on_st
         &["incremental", "--kind", "permissions", "--kind", "members"],
     );
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let listed: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(
         object_store::ObjectStore::list(store.as_ref(), Some(&ns.join("envelopes"))),
     )
@@ -75,7 +75,7 @@ async fn incremental_a_commit_with_only_waiting_permissions_writes_nothing_on_st
     let mut members = None;
     for object in listed {
         let mut envelope: PreparedEnvelope =
-            fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
+            fyrr_storage::read_contract(store.as_ref(), &object.location)
                 .await
                 .unwrap();
         if envelope.kind == SyncKind::Members && envelope.source_id == "incremental" {
@@ -150,8 +150,8 @@ async fn incremental_bounded_member_groups_reach_the_newest_snapshot_before_firs
         worker_sync(&worker, &["incremental", "--kind", "members"]);
     }
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -167,7 +167,7 @@ async fn incremental_bounded_member_groups_reach_the_newest_snapshot_before_firs
     for _ in 0..3 {
         let receipt = publish(&commit);
         assert!(receipt["publication_id"].is_null());
-        let head = fyrr_reader::storage::optional_head(&loaded.config)
+        let head = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();
@@ -382,11 +382,11 @@ async fn incremental_empty_content_and_permissions_keep_no_members_snapshot_back
         .find(|e| matches!(&e.payload, EnvelopePayload::Content(p) if p.documents.is_empty()))
         .unwrap();
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut served = Vec::new();
     for _ in 0..3 {
         assert!(publish(&commit)["publication_id"].is_null());
-        let head = fyrr_reader::storage::optional_head(&loaded.config)
+        let head = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();
@@ -694,7 +694,7 @@ async fn incremental_a_commit_with_only_waiting_deletes_writes_nothing_on_storag
     // Older than an envelope may be, the deletes still wait for the read that
     // replaces the rejected one: nothing in a commit changes.
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let listed: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(
         object_store::ObjectStore::list(store.as_ref(), Some(&ns.join("envelopes"))),
     )
@@ -702,7 +702,7 @@ async fn incremental_a_commit_with_only_waiting_deletes_writes_nothing_on_storag
     .unwrap();
     for object in listed {
         let mut envelope: PreparedEnvelope =
-            fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
+            fyrr_storage::read_contract(store.as_ref(), &object.location)
                 .await
                 .unwrap();
         if envelope.kind == SyncKind::Content {
@@ -808,12 +808,12 @@ async fn incremental_waiting_permissions_are_judged_beside_an_oversized_snapshot
 /// The identity inputs of the head of a namespace, whether or not it has a publication.
 async fn identity_inputs_of(config: &Path) -> Vec<String> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
-    let identity: fyrr_core::identity::IdentityArtifact = fyrr_reader::storage::read_contract(
+    let identity: fyrr_core::identity::IdentityArtifact = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!("{ns}/{}", head.identity.object)),
     )

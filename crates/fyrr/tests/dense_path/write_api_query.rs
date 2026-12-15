@@ -406,9 +406,7 @@ async fn identity_write_api_text_follows_the_namespace_analyzer_on_storage() {
     // The index of the text is built with the analyzer.
     let (head, _) = super::hosts::publication(&config).await;
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
-        .await
-        .unwrap();
+    let dataset = fyrr_storage::pinned(&loaded.config, &head).await.unwrap();
     let params = dataset
         .index_statistics("fts_idx")
         .await

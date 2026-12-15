@@ -426,7 +426,7 @@ mod tests {
     use fyrr_core::identity::{IdentityInput, IdentityInputKind, Recovery};
     use fyrr_core::limits::{Json, digest_json};
     use fyrr_core::publication::PolicyArtifact;
-    use fyrr_reader::storage::{Hasher, namespace_store};
+    use fyrr_storage::{Hasher, namespace_store};
     use object_store::path::Path;
     use std::collections::{BTreeMap, BTreeSet};
 

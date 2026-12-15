@@ -360,7 +360,7 @@ async fn purged_fragments_are_durable_before_their_envelope_is_unlinked() {
         .unwrap()
         .1;
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let Some(fyrr_core::config::StorageBackend::Local { root: storage }) =
         loaded.config.storage.backend()
     else {

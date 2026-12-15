@@ -96,8 +96,8 @@ pub(super) async fn source_rows_at(
     version: u64,
 ) -> arrow_array::RecordBatch {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let ds = fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
+    let ds = fyrr_storage::open_version(
+        &fyrr_storage::dataset_uri(&loaded.config),
         loaded
             .config
             .storage
@@ -137,7 +137,7 @@ pub(super) async fn source_roots(config: &Path, source: &str) -> Vec<String> {
 
 pub(super) async fn envelopes(config: &Path) -> Vec<(object_store::path::Path, PreparedEnvelope)> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, _) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let paths = fyrr_writer::commit::envelope_objects(&loaded.config)
         .await
         .unwrap()
@@ -145,7 +145,7 @@ pub(super) async fn envelopes(config: &Path) -> Vec<(object_store::path::Path, P
         .map(|object| object.location);
     let mut out = Vec::new();
     for path in paths {
-        let envelope = match fyrr_reader::storage::read_contract(store.as_ref(), &path).await {
+        let envelope = match fyrr_storage::read_contract(store.as_ref(), &path).await {
             Ok(envelope) => envelope,
             // A writer service running beside the test deletes the envelopes it
             // is done with: one listed a moment ago may be gone.

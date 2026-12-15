@@ -40,11 +40,11 @@ pub(super) async fn purge_denied(
             if !source.readers.is_empty() {
                 continue;
             }
-            format!("source_id = {}", fyrr_reader::storage::sql(&source.id))
+            format!("source_id = {}", fyrr_storage::sql(&source.id))
         } else {
             format!(
                 "source_id = {} AND empty(readers)",
-                fyrr_reader::storage::sql(&source.id)
+                fyrr_storage::sql(&source.id)
             )
         };
         let roots = denied_roots(dataset, &filter, most).await?;

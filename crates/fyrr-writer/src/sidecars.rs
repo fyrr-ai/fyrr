@@ -45,7 +45,7 @@ use fyrr_core::pages::{
     sidecar_of, trailer,
 };
 use fyrr_core::publication::{ContentManifest, ServingHead};
-use fyrr_reader::storage::written::{self, Sidecar};
+use fyrr_storage::written::{self, Sidecar};
 use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, path::Path};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -455,20 +455,20 @@ pub(crate) struct Target {
     root: Path,
     namespace: String,
     incarnation: String,
-    /// The storage and namespace, as [`fyrr_reader::storage::namespace_location`]
+    /// The storage and namespace, as [`fyrr_storage::namespace_location`]
     /// names them: what this process keeps per namespace is keyed by it.
     space: String,
 }
 
 impl Target {
     pub(crate) fn of(config: &Config, incarnation: &str) -> Result<Self> {
-        let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+        let (store, root) = fyrr_storage::namespace_store(config)?;
         Ok(Self {
             store,
             root,
             namespace: config.namespace.name.clone(),
             incarnation: incarnation.to_owned(),
-            space: fyrr_reader::storage::namespace_location(config)?,
+            space: fyrr_storage::namespace_location(config)?,
         })
     }
 
@@ -984,7 +984,7 @@ async fn may_write(job: &Job) -> std::result::Result<bool, ()> {
 async fn gone(target: &Target) -> Result<bool> {
     let (store, root) = (target.store.as_ref(), &target.root);
     let fence = crate::commit::fence_of(&target.namespace, store, root).await?;
-    let Some(head) = fyrr_reader::storage::head_in(store, root).await? else {
+    let Some(head) = fyrr_storage::head_in(store, root).await? else {
         return Ok(true);
     };
     Ok(head.incarnation != target.incarnation
@@ -1094,7 +1094,7 @@ async fn listed<'a>(
         .store
         .list(Some(&pages))
         .map_ok(|object| {
-            let key = fyrr_reader::storage::relative_path(&object.location, &target.root);
+            let key = fyrr_storage::relative_path(&object.location, &target.root);
             (key, object.size)
         })
         .try_collect()
@@ -1296,7 +1296,7 @@ pub(crate) async fn repair(config: &Config) -> Result<serde_json::Value> {
                 Err(WriterError::CommitterBusy) if Instant::now() < until => {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                Err(_) if fyrr_reader::storage::optional_head(config).await?.is_none() => {
+                Err(_) if fyrr_storage::optional_head(config).await?.is_none() => {
                     return Err(WriterError::NamespaceDeleting);
                 }
                 held => break held?,
@@ -1315,7 +1315,7 @@ pub(crate) async fn repair(config: &Config) -> Result<serde_json::Value> {
                 let Some(pointer) = &head.content else {
                     return Ok((target, Vec::new(), Vec::new(), None));
                 };
-                let manifest = fyrr_reader::storage::read_manifest(
+                let manifest = fyrr_storage::read_manifest(
                     target.store.as_ref(),
                     &target.root,
                     &pointer.manifest,
@@ -1410,7 +1410,7 @@ pub(crate) mod tests;
 mod repair_tests {
     use super::*;
     use fyrr_core::publication::{ContentPointer, Lease};
-    use fyrr_reader::storage::namespace_store;
+    use fyrr_storage::namespace_store;
 
     /// When the scan body inside `repair` fails AND lease release also fails
     /// (e.g. another holder stole the lease), `Held::with` preserves the body
@@ -1421,7 +1421,7 @@ mod repair_tests {
         let (config, root) = crate::lease::tests::created("sidecar-repair-body-err").await;
         let (store, ns) = namespace_store(&config).unwrap();
         let mut head: ServingHead =
-            fyrr_reader::storage::read_contract(store.as_ref(), &ns.clone().join("head.json"))
+            fyrr_storage::read_contract(store.as_ref(), &ns.clone().join("head.json"))
                 .await
                 .unwrap();
         let mut manifest: ContentManifest = serde_json::from_str(include_str!(

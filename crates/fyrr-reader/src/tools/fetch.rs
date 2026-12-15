@@ -32,7 +32,7 @@ impl PreparedReader {
     }
     pub(super) fn decode_cursor(&self, value: &str) -> Result<FetchCursor> {
         let (payload, signature) = value.rsplit_once('.').ok_or(StaleCursor)?;
-        crate::storage::verify_hash(
+        fyrr_storage::verify_hash(
             &self.namespace.config,
             "cursor",
             &self.cursor_mac_input(payload),

@@ -4,10 +4,10 @@
 //! incarnation changes, and wall-clock skew.
 
 use super::*;
-use crate::storage::hooked::Hooked;
 use chrono::{DateTime, TimeDelta, Utc};
 use fyrr_core::clock::VirtualClock;
 use fyrr_core::publication::ServingHead;
+use fyrr_storage::hooked::Hooked;
 use fyrr_test_support::sim::{Choice, Config, Failure, Model, Tape, replay, run};
 use object_store::memory::InMemory;
 use serde::{Deserialize, Serialize};

@@ -62,7 +62,7 @@ use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray};
 use fyrr_core::config::{Config, DenseElement};
 use fyrr_core::envelope::*;
 use fyrr_reader::embedding::digest;
-use fyrr_reader::storage::{namespace_store, sql};
+use fyrr_storage::{namespace_store, sql};
 use lance::Dataset;
 #[cfg(test)]
 use lance::dataset::WriteParams;
@@ -104,9 +104,7 @@ pub(crate) async fn reject(
     // name was never flushed: its worker may still be flushing, or be dead.
     // A re-prepared envelope has the same ID and would then count as
     // rejected. Flush what was observed before the marker exists.
-    fyrr_reader::storage::observed_durability(config)?
-        .persist()
-        .await?;
+    fyrr_storage::observed_durability(config)?.persist().await?;
     let path = root
         .join("rejections")
         .join(format!("{}.json", envelope.envelope_id));
@@ -116,7 +114,7 @@ pub(crate) async fn reject(
         // stands with its own reason: this one is a retry, not a second rejection.
         Err(WriterError::ImmutableObjectConflict) => {
             let written: RejectionMarker =
-                fyrr_reader::storage::read_contract(store.as_ref(), &path).await?;
+                fyrr_storage::read_contract(store.as_ref(), &path).await?;
             if written.envelope_id != marker.envelope_id {
                 return Err(WriterError::ImmutableObjectConflict);
             }

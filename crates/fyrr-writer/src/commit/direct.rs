@@ -62,8 +62,7 @@ impl Tried {
             return Ok(Some(false));
         };
         let (store, root) = namespace_store(config)?;
-        let mut chain =
-            fyrr_reader::storage::manifest_chain(store, root, Some(content.manifest.clone()));
+        let mut chain = fyrr_storage::manifest_chain(store, root, Some(content.manifest.clone()));
         while let Some(manifest) = chain.try_next().await? {
             if manifest.sequence == self.sequence {
                 let CommitLineage { holder, epoch, .. } = &manifest.lineage;
@@ -530,7 +529,7 @@ async fn settle(
             });
         }
         if error.is_storage_unavailable() {
-            match fyrr_reader::storage::optional_head(config).await {
+            match fyrr_storage::optional_head(config).await {
                 Ok(None) => refuse_all(&|_| WriterError::NamespaceChanged.into()),
                 Ok(Some(_)) if error == WriterError::Storage(crate::StorageCause::NotFound) => {
                     refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
@@ -692,7 +691,7 @@ async fn group(
             rows = rows.saturating_add(more_rows);
             bytes = bytes.saturating_add(more_bytes);
             if !envelopes.is_empty()
-                && (rows > fyrr_reader::storage::group_max_rows()
+                && (rows > fyrr_storage::group_max_rows()
                     || bytes > config.writer.commit.group_max_bytes.as_u64())
             {
                 break;

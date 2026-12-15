@@ -123,8 +123,8 @@ impl VersionChecks {
     pub(super) fn on_job(&mut self, job: &Job, checking: bool) {
         self.wake();
         #[cfg(feature = "test-store")]
-        if crate::storage::test_store::version_check()
-            == Some(crate::storage::test_store::VersionCheck::Every)
+        if fyrr_storage::test_store::version_check()
+            == Some(fyrr_storage::test_store::VersionCheck::Every)
         {
             let now = Instant::now();
             self.next = now;

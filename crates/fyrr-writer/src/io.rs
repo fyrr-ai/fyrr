@@ -11,7 +11,7 @@ use fyrr_core::{
     publication::{PolicyArtifact, ServingHead},
 };
 use fyrr_reader::artifact;
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::future::Future;
 use std::sync::Arc;
@@ -72,7 +72,7 @@ pub(crate) async fn permission_input(
     input: &IdentityInput,
 ) -> Result<PreparedEnvelope> {
     let path = Path::from(format!("{root}/{}", input.object));
-    let envelope: PreparedEnvelope = fyrr_reader::storage::read_contract(store, &path).await?;
+    let envelope: PreparedEnvelope = fyrr_storage::read_contract(store, &path).await?;
     crate::lease::rewritten::<PreparedEnvelope>(envelope.schema_version)?;
     checked_digest(
         envelope,
@@ -237,7 +237,7 @@ where
 mod tests {
     use super::*;
     use futures::TryStreamExt;
-    use fyrr_reader::storage::hooked::Hooked;
+    use fyrr_storage::hooked::Hooked;
     use std::sync::atomic::AtomicUsize;
 
     /// A namespace lease on local storage, and the directory to remove.
@@ -367,7 +367,7 @@ mod tests {
         for path in &paths[1..] {
             inner.put(path, "x".into()).await.unwrap();
         }
-        let store = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_delete(
+        let store = fyrr_storage::hooked::Hooked::new(inner.clone()).on_delete(
             |inner, location| async move {
                 if location.as_ref() == "o/2" {
                     return Err(object_store::Error::Generic {
@@ -396,20 +396,19 @@ mod tests {
         let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         inner.put(&Path::from("o/3"), "x".into()).await.unwrap();
         // As S3 answers a `DeleteObjects` with 404: one error, its path the keys joined.
-        let store =
-            fyrr_reader::storage::hooked::Hooked::new(inner).on_delete_stream(|_, locations| {
-                futures::stream::once(async move {
-                    let keys: Vec<String> = locations
-                        .map_ok(|key| key.to_string())
-                        .try_collect()
-                        .await?;
-                    Err::<Path, _>(object_store::Error::NotFound {
-                        path: keys.join(","),
-                        source: "404".into(),
-                    })
+        let store = fyrr_storage::hooked::Hooked::new(inner).on_delete_stream(|_, locations| {
+            futures::stream::once(async move {
+                let keys: Vec<String> = locations
+                    .map_ok(|key| key.to_string())
+                    .try_collect()
+                    .await?;
+                Err::<Path, _>(object_store::Error::NotFound {
+                    path: keys.join(","),
+                    source: "404".into(),
                 })
-                .boxed()
-            });
+            })
+            .boxed()
+        });
         let batch = |keys: &[&str]| keys.iter().map(|key| Path::from(*key)).collect::<Vec<_>>();
         assert_eq!(
             delete_all(&store, batch(&["o/1", "o/2"])).await,

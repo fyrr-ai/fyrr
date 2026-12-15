@@ -157,12 +157,12 @@ pub(super) fn committer_host(config: &Path, root: &Path) -> PathBuf {
 
 pub(super) async fn publication(config: &Path) -> (ServingHead, ContentManifest) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let head: ServingHead =
-        fyrr_reader::storage::read_contract(store.as_ref(), &root.clone().join("head.json"))
+        fyrr_storage::read_contract(store.as_ref(), &root.clone().join("head.json"))
             .await
             .unwrap();
-    let manifest = fyrr_reader::storage::read_contract(
+    let manifest = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!(
             "{root}/{}",
@@ -195,8 +195,8 @@ pub(super) async fn described_indexes(
 pub(super) async fn pinned_count(config: &Path) -> usize {
     let loaded = fyrr_core::config::load(config).unwrap();
     let (head, _) = publication(config).await;
-    fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
+    fyrr_storage::open_version(
+        &fyrr_storage::dataset_uri(&loaded.config),
         loaded
             .config
             .storage

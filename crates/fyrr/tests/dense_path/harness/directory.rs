@@ -91,8 +91,8 @@ pub(super) fn pulled(config: &Path, snapshot: &DirectorySnapshot) -> Value {
 pub(super) async fn artifact(config: &Path) -> (ServingHead, IdentityArtifact) {
     let (head, _) = publication(config).await;
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let identity = fyrr_reader::storage::read_contract(
+    let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let identity = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!("{root}/{}", head.identity.object)),
     )
@@ -115,7 +115,7 @@ pub(super) async fn published(config: &Path) -> DirectorySnapshot {
 
 pub(super) async fn stored(config: &Path, object: &str) -> DirectorySnapshot {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     fyrr_writer::secrets::read(
         &loaded.config,
         store.as_ref(),

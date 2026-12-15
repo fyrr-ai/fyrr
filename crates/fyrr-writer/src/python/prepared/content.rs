@@ -36,7 +36,7 @@ impl Preparation<'_> {
             if let Some(ds) = dataset.as_deref() {
                 ds.count_rows(Some(format!(
                     "source_id={}",
-                    fyrr_reader::storage::sql(&self.source.id)
+                    fyrr_storage::sql(&self.source.id)
                 )))
                 .await? as u64
             } else {

@@ -7,7 +7,7 @@ use fyrr_core::{
     directory::{DirectoryGroup, DirectorySnapshot, DirectoryUser},
     identity::{HashingScheme, IdentityArtifact, IdentityInputKind},
 };
-use fyrr_reader::storage::{Hasher, hash_principal, namespace_store};
+use fyrr_storage::{Hasher, hash_principal, namespace_store};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1434,10 +1434,7 @@ mod tests {
 
         // Install a closed recovery gate waiting for `directory`.
         let (store, root) = namespace_store(&config).unwrap();
-        let mut head = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         let mut identity = (*crate::io::identity_in(&config, store.as_ref(), &root, &head)
             .await
             .unwrap())
@@ -1488,10 +1485,7 @@ mod tests {
             pull_until(&config, std::time::Duration::from_secs(5), None).await,
             Err(WriterError::DirectorySnapshotInvalid)
         );
-        let after_refused = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let after_refused = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         assert!(after_refused.recovering);
         assert_eq!(after_refused.identity, head.identity);
 
@@ -1525,10 +1519,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let after_within = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let after_within = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         assert!(after_within.recovering);
         std::fs::remove_dir_all(root_dir).ok();
     }

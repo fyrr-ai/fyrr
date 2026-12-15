@@ -40,7 +40,7 @@ async fn verify_rerank_authorization(
     refused_guard: &AtomicBool,
 ) -> Result<()> {
     #[cfg(feature = "test-store")]
-    crate::storage::test_store::boundary::request_boundary("RERANK", "body-authorization")
+    fyrr_storage::test_store::boundary::request_boundary("RERANK", "body-authorization")
         .await
         .map_err(|_| StorageUnavailable)?;
     check_grant(request_grant, refused_guard)?;
@@ -594,7 +594,7 @@ mod api_key_tests {
         let pause_on_head = Arc::new(AtomicUsize::new(0));
         let paused = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let hooked = crate::storage::hooked::Hooked::new(remote.clone()).on_get({
+        let hooked = fyrr_storage::hooked::Hooked::new(remote.clone()).on_get({
             let (head_reads, api_keys_reads, pause_on_head, paused, release) = (
                 head_reads.clone(),
                 api_keys_reads.clone(),
@@ -635,7 +635,7 @@ mod api_key_tests {
         let hash = format!("key:{}", "3".repeat(64));
         let api_keys = crate::head_cache::HeadCache::<ApiKeysArtifact>::with_file(
             std::time::Duration::from_secs(60),
-            crate::storage::API_KEYS_FILE,
+            fyrr_storage::API_KEYS_FILE,
         );
         let keys_root = Path::from("");
         let publish_keys = |roles: &[ApiKeyRole]| {

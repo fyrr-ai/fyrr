@@ -59,7 +59,7 @@ async fn write_fragments(config: &Config, rows: Vec<RecordBatch>) -> Result<Vec<
             .map_err(|_| WriterError::FragmentWriteFailed)?;
         drop(batches);
         fragments.extend(
-            FragmentCreateBuilder::new(&fyrr_reader::storage::dataset_uri(config))
+            FragmentCreateBuilder::new(&fyrr_storage::dataset_uri(config))
                 .write_params(&params)
                 .write_fragments(RecordBatchIterator::new([Ok(batch)], schema))
                 .await
@@ -81,7 +81,7 @@ pub(crate) fn hold_rows(config: &Config, held: &mut (u64, u64), batch: &RecordBa
     held.1 = held
         .1
         .saturating_add(bytes.saturating_sub(ROW_OVERHEAD_BYTES));
-    if held.0 > fyrr_reader::storage::group_max_rows()
+    if held.0 > fyrr_storage::group_max_rows()
         || held.1.saturating_add(ROW_OVERHEAD_BYTES) > config.writer.commit.group_max_bytes.as_u64()
     {
         return Err(WriterError::EnvelopeBoundsInvalid);
@@ -268,7 +268,7 @@ impl Steps {
                 self.columns.resize(sizes.len(), 0);
             }
             if (!self.rows.is_empty() || row > start)
-                && (self.held.0 + 1 > fyrr_reader::storage::group_max_rows()
+                && (self.held.0 + 1 > fyrr_storage::group_max_rows()
                     || (self.columns.iter().zip(&sizes))
                         .any(|(held, size)| held + size > self.column)
                     || ROW_OVERHEAD_BYTES

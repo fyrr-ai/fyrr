@@ -1001,7 +1001,7 @@ async fn readiness(State(state): State<Arc<HttpState>>) -> Response {
             .admission
             .held_identity(&state.config, &head.identity)
             .await
-            .is_some_and(|identity| crate::storage::directory_published(&state.config, &identity))
+            .is_some_and(|identity| fyrr_storage::directory_published(&state.config, &identity))
     {
         return error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable);
     }
@@ -1281,7 +1281,7 @@ pub(crate) async fn serve(
     };
     crate::metrics::set(&crate::metrics::OPEN_NAMESPACES, &[], 1);
     let api_keys_wake = Arc::new(tokio::sync::Notify::new());
-    let api_keys = crate::head_cache::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE)
+    let api_keys = crate::head_cache::HeadCache::for_file(&config, fyrr_storage::API_KEYS_FILE)
         .with_stale_wake(api_keys_wake.clone());
     let admission = Served::admission_of(&reader, api_keys.clone());
     let budget = reader.namespace.budget.clone();

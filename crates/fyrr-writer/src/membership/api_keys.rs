@@ -6,7 +6,7 @@ use fyrr_core::config::{
     ApiKeyConfig, ApiKeyRole, Config, ProcessEnvironment, is_api_key_secret, prefix_allows,
 };
 use fyrr_core::identity::SubjectBinding;
-use fyrr_reader::storage::{api_key_deployment_hash, api_key_principal, api_key_subject};
+use fyrr_storage::{api_key_deployment_hash, api_key_principal, api_key_subject};
 use std::collections::BTreeSet;
 
 /// Each API key whose secret is set and well formed, with its subject hash in

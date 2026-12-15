@@ -374,7 +374,7 @@ mod completion_grant_tests {
             .await
             .unwrap();
         let gets = Arc::new(AtomicUsize::new(0));
-        let hooked = crate::storage::hooked::Hooked::new(remote.clone()).on_get({
+        let hooked = fyrr_storage::hooked::Hooked::new(remote.clone()).on_get({
             let gets = gets.clone();
             move |inner, location, options| {
                 let gets = gets.clone();
@@ -400,7 +400,7 @@ mod completion_grant_tests {
         let hash = format!("key:{}", "2".repeat(64));
         let api_keys = crate::head_cache::HeadCache::<ApiKeysArtifact>::with_file(
             std::time::Duration::from_secs(60),
-            crate::storage::API_KEYS_FILE,
+            fyrr_storage::API_KEYS_FILE,
         );
         let keys_root = Path::from("");
         let publish_keys = |roles: &[ApiKeyRole]| {

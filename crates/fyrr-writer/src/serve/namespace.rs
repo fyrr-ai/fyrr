@@ -480,10 +480,7 @@ impl Task {
             Err(error)
                 if error.is_storage_unavailable()
                     && run.is_idle()
-                    && matches!(
-                        fyrr_reader::storage::optional_head(&namespace).await,
-                        Ok(None)
-                    ) =>
+                    && matches!(fyrr_storage::optional_head(&namespace).await, Ok(None)) =>
             {
                 crate::telemetry::clear_pending_envelopes(&self.name);
             }
@@ -1030,10 +1027,7 @@ pub(super) mod tests {
         assert!(!shared.scheduler.contended("configured"));
         // The owner passed its last emptiness check. Wait until the real router has
         // accepted the second write, then release the owner to send its exit request.
-        let head = fyrr_reader::storage::optional_head(&target)
-            .await
-            .unwrap()
-            .unwrap();
+        let head = fyrr_storage::optional_head(&target).await.unwrap().unwrap();
         let (live, reply) = crate::commit::direct::tests::write(&target, &head.incarnation);
         let taken = live.taken.clone();
         assert!(intake.send(live).is_ok());
@@ -1241,19 +1235,13 @@ pub(super) mod tests {
             .unwrap();
         // The orphan Asked is ready. The empty-write guard has passed, but the
         // round cannot enter the read side of the park barrier yet.
-        let head = fyrr_reader::storage::optional_head(&target)
-            .await
-            .unwrap()
-            .unwrap();
+        let head = fyrr_storage::optional_head(&target).await.unwrap().unwrap();
         let (mut live, mut reply) = crate::commit::direct::tests::write(&target, &head.incarnation);
         live.ticket = shared.scheduler.accept(name);
         assert!(writes.send(live).is_ok());
         drop(between_rounds);
         let observed = tokio::time::timeout(Duration::from_secs(4), &mut reply).await;
-        let after = fyrr_reader::storage::optional_head(&target)
-            .await
-            .unwrap()
-            .unwrap();
+        let after = fyrr_storage::optional_head(&target).await.unwrap().unwrap();
         drop(other);
         shared.stop.store(true, Ordering::Release);
         shared.stop_admin.cancel();
@@ -1350,10 +1338,7 @@ pub(super) mod tests {
             received: 0,
             pins: crate::commit::Pins::default(),
         };
-        let head = fyrr_reader::storage::optional_head(&target)
-            .await
-            .unwrap()
-            .unwrap();
+        let head = fyrr_storage::optional_head(&target).await.unwrap().unwrap();
         // Make maintenance overdue so `self.maintain(true)` enters `maintenance::turn(...)`.
         let overdue = Due {
             step: false,
@@ -1413,7 +1398,7 @@ pub(super) mod tests {
             received: 0,
             pins: crate::commit::Pins::default(),
         };
-        let head2 = fyrr_reader::storage::optional_head(&target2)
+        let head2 = fyrr_storage::optional_head(&target2)
             .await
             .unwrap()
             .unwrap();
@@ -1510,10 +1495,7 @@ pub(super) mod tests {
         let config = target.named("configured");
         let shared = shared(&config);
         let (writes, mut queue) = Queue::new();
-        let head = fyrr_reader::storage::optional_head(&target)
-            .await
-            .unwrap()
-            .unwrap();
+        let head = fyrr_storage::optional_head(&target).await.unwrap().unwrap();
         let (write, reply) = crate::commit::direct::tests::write(&target, &head.incarnation);
         assert!(writes.send(write).is_ok());
         crate::commit::direct(&target, &mut queue, false, &shared.stop, &|| false)
@@ -1521,10 +1503,7 @@ pub(super) mod tests {
             .unwrap();
         assert!(matches!(reply.await, Ok(Ok(_))));
         crate::maintenance::maintain(&target).await.unwrap();
-        let head = fyrr_reader::storage::optional_head(&target)
-            .await
-            .unwrap()
-            .unwrap();
+        let head = fyrr_storage::optional_head(&target).await.unwrap().unwrap();
         let before = crate::commit::served_manifest(&target, &head)
             .await
             .unwrap()
@@ -1561,10 +1540,7 @@ pub(super) mod tests {
         assert!(!task.granted(permit).await);
         assert!(task.run.is_none());
 
-        let after_head = fyrr_reader::storage::optional_head(&target)
-            .await
-            .unwrap()
-            .unwrap();
+        let after_head = fyrr_storage::optional_head(&target).await.unwrap().unwrap();
         let after = crate::commit::served_manifest(&target, &after_head)
             .await
             .unwrap()

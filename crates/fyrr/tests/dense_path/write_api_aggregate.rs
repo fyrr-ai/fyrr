@@ -1070,13 +1070,11 @@ async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_
     // The columns are of the types the schema names, `bytes` holds its bytes
     // and has no index, and every other attribute has the index of its kind.
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
-    let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
-        .await
-        .unwrap();
+    let dataset = fyrr_storage::pinned(&loaded.config, &head).await.unwrap();
     for (column, arrow) in [
         ("big", "UInt64"),
         ("owner", "FixedSizeBinary(16)"),
@@ -2044,9 +2042,7 @@ async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on
             .collect();
         segments.sort();
         let loaded = fyrr_core::config::load(&config).unwrap();
-        let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
-            .await
-            .unwrap();
+        let dataset = fyrr_storage::pinned(&loaded.config, &head).await.unwrap();
         let params = dataset
             .index_statistics("attrfts_note_idx")
             .await

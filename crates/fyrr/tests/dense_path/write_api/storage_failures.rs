@@ -422,7 +422,7 @@ async fn identity_write_api_a_refusal_before_it_is_applied_leaves_nothing_on_sto
             lease.release().await.unwrap();
         });
         assert_eq!(answer, (409, json!({"error": "rejected"})));
-        let head = fyrr_reader::storage::optional_head(&loaded).await;
+        let head = fyrr_storage::optional_head(&loaded).await;
         let head = head.unwrap().unwrap();
         assert_eq!(head.content.map(|content| content.sequence), published);
         assert_eq!(head.rejected_envelope_ids, [""; 0]);
@@ -456,9 +456,9 @@ async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<Str
     use object_store::ObjectStore;
     use std::collections::{BTreeMap, BTreeSet};
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let (head, mut manifest) = super::hosts::publication(config).await;
-    let dataset = fyrr_reader::storage::pinned_with(&loaded.config, &head, None)
+    let dataset = fyrr_storage::pinned_with(&loaded.config, &head, None)
         .await
         .unwrap();
     let (mut kinds, mut segments) = (BTreeSet::new(), BTreeSet::new());
@@ -511,7 +511,7 @@ async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<Str
         let Some(previous) = &manifest.previous_publication_id else {
             return (kinds, segments.len());
         };
-        manifest = fyrr_reader::storage::read_contract(
+        manifest = fyrr_storage::read_contract(
             store.as_ref(),
             &object_store::path::Path::from(format!("{root}/publications/{previous}.json")),
         )

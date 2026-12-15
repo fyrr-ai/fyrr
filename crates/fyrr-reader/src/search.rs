@@ -16,7 +16,6 @@ use crate::retrieval::{
     Selection, compose,
 };
 use crate::routing::take_probes;
-use crate::storage::*;
 use arrow_array::{Array, Float32Array, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use futures::TryStreamExt;
 use fyrr_core::attributes::{
@@ -27,6 +26,7 @@ use fyrr_core::http_api::QueryRequest;
 use fyrr_core::identity::IndexedIdentity;
 use fyrr_core::mcp::*;
 use fyrr_core::publication::*;
+use fyrr_storage::*;
 use lance::Dataset;
 use lance::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
 use lance::index::prefilter::DatasetPreFilter;

@@ -6,7 +6,7 @@ use fyrr_core::{
     directory::{DirectoryGroup, DirectorySnapshot, DirectoryStatePointer, DirectoryUser},
     publication::ServingHead,
 };
-use fyrr_reader::storage::{Hasher, namespace_store};
+use fyrr_storage::{Hasher, namespace_store};
 use object_store::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -47,8 +47,8 @@ impl ScimError {
     }
 }
 type Result<T> = std::result::Result<T, ScimError>;
-impl From<fyrr_reader::storage::StorageError> for ScimError {
-    fn from(code: fyrr_reader::storage::StorageError) -> Self {
+impl From<fyrr_storage::StorageError> for ScimError {
+    fn from(code: fyrr_storage::StorageError) -> Self {
         WriterError::from(code).into()
     }
 }
@@ -930,7 +930,7 @@ pub(crate) async fn resource(config: &Config, users: bool, id: &str) -> Result<O
 }
 /// The state the published head names.
 async fn published(config: &Config) -> Result<ScimState> {
-    let head = fyrr_reader::storage::optional_head(config)
+    let head = fyrr_storage::optional_head(config)
         .await?
         .ok_or(ScimError::new(503, "temporarilyUnavailable"))?;
     let snapshot = crate::directory_pull::current(config, &head).await?;
@@ -1931,7 +1931,7 @@ mod tests {
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|m| fyrr_reader::storage::relative_path(&m.location, &ns_root))
+                .map(|m| fyrr_storage::relative_path(&m.location, &ns_root))
                 .collect()
         };
         let before_directory = directory_objects().await;

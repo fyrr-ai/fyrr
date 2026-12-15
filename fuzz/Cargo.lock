@@ -2597,9 +2597,9 @@ dependencies = [
  "constant_time_eq 0.6.2",
  "futures",
  "fyrr-core",
+ "fyrr-storage",
  "half",
  "hex",
- "hmac",
  "httpdate",
  "hyper",
  "hyper-util",
@@ -2626,6 +2626,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "fyrr-storage"
+version = "0.1.1"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "futures",
+ "fyrr-core",
+ "hex",
+ "hmac",
+ "hyper",
+ "lance",
+ "lance-io",
+ "lance-table",
+ "object_store 0.14.2",
+ "reqwest 0.12.28",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "fyrr-writer"
 version = "0.1.1"
 dependencies = [
@@ -2642,6 +2670,7 @@ dependencies = [
  "futures",
  "fyrr-core",
  "fyrr-reader",
+ "fyrr-storage",
  "half",
  "hex",
  "jsonschema",

@@ -59,7 +59,7 @@ async fn recreated_namespace_at_same_uri_never_serves_old_mirror_entries(backend
     // A new namespace at the same URI: the bucket contents are replaced, the
     // reader's mirror directory is kept.
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let objects: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
     assert!(!objects.is_empty());
     for object in objects {
@@ -106,17 +106,14 @@ const DOOMED: &str = "doomed ledger entry of the first incarnation only";
 /// `namespace delete --export` after writing the verified export it demands.
 async fn export_and_delete(config: &Path, root: &FixtureRoot) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let export = root.join(format!(
         "export-{}",
         fyrr_core::clock::now().timestamp_micros()
     ));
     let objects: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
     for object in objects {
-        let file = export.join(fyrr_reader::storage::relative_path(
-            &object.location,
-            &namespace,
-        ));
+        let file = export.join(fyrr_storage::relative_path(&object.location, &namespace));
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let bytes = store
             .get(&object.location)
@@ -729,7 +726,7 @@ async fn running_http_replacement(backend: Backend) {
     // document granted to another subject instead.
     export_and_delete(&commit, &root).await;
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, prefix) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, prefix) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let objects: Vec<_> = store.list(Some(&prefix)).try_collect().await.unwrap();
     assert!(objects.is_empty(), "{objects:?}");
     success(&commit, &["writer", "namespace", "create"]);

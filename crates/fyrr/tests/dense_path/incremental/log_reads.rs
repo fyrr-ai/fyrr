@@ -215,7 +215,7 @@ fn envelope_named(line: &str) -> Option<String> {
 /// Deletes the envelope object `name` of the namespace at `config`, from a thread with
 /// no runtime of its own.
 fn delete_envelope(config: &fyrr_core::config::Config, name: &str) {
-    let (store, ns) = fyrr_reader::storage::namespace_store(config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(config).unwrap();
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(store.delete(&ns.join("envelopes").join(name)))
@@ -265,7 +265,7 @@ async fn incremental_an_envelope_under_a_taken_name_is_passed_over_on_storage() 
     publish(&commit);
     sync_envelopes(&worker, &root, "adopted", 1);
     let config = fyrr_core::config::load(&commit).unwrap().config;
-    let (store, ns) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&config).unwrap();
     let log = ns.join("envelopes");
     let named = |sequence: u64| {
         let objects = envelope_objects_of(&config);
@@ -429,7 +429,7 @@ async fn incremental_an_envelope_replaced_before_the_drain_listing_is_read_again
     sync_envelopes(&worker, &root, "swap", 3);
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let name = envelope_name_of(&config, 2).await;
-    let (store, ns) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&config).unwrap();
     let path = ns.join("envelopes").join(name.as_str());
     let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
     // Another revision of its document, of the same length.
@@ -456,7 +456,7 @@ async fn incremental_an_envelope_replaced_before_the_drain_listing_is_read_again
             read.fetch_add(1, Ordering::SeqCst);
         }
         if request == "LIST envelopes" && seen.fetch_add(1, Ordering::SeqCst) == 1 {
-            let (store, ns) = fyrr_reader::storage::namespace_store(&hooked).unwrap();
+            let (store, ns) = fyrr_storage::namespace_store(&hooked).unwrap();
             let path = ns.join("envelopes").join(target.as_str());
             tokio::runtime::Runtime::new()
                 .unwrap()
@@ -546,7 +546,7 @@ async fn incremental_a_commit_reads_each_waiting_envelope_once_on_real_s3() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (_, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (_, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let prefix = fyrr_core::limits::digest(namespace.join("envelopes").as_ref().as_bytes())
         .trim_start_matches("sha256:")
         .to_owned();

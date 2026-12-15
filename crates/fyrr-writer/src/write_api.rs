@@ -29,7 +29,7 @@ use fyrr_core::limits::write::MAX_ROWS;
 use fyrr_core::mcp::Filter;
 use fyrr_core::publication::{NamespaceSettings, PolicyArtifact, ServingHead};
 use fyrr_reader::PublishedKeys;
-use fyrr_reader::storage::StorageError;
+use fyrr_storage::StorageError;
 use serde::Deserialize;
 use serde::de::DeserializeSeed as _;
 #[cfg(test)]
@@ -685,6 +685,122 @@ mod tests {
         assert_eq!(started.elapsed(), BODY_IDLE);
     }
 
+    /// The writer's check of published API keys: over-bound and malformed
+    /// bearers fail before storage is read, a missing `api-keys.json` reports
+    /// `StorageUnavailable`, and a published grant bounds roles and namespaces.
+    #[tokio::test]
+    async fn published_keys_check_the_bearer_and_the_published_grant() {
+        use fyrr_core::identity::ApiKeyGrant;
+        use fyrr_reader::MAX_BEARER_BYTES;
+        use fyrr_reader::ReaderError::{Forbidden, StorageUnavailable, Unauthorized};
+        use object_store::ObjectStoreExt;
+        let header = |value: &str| {
+            let mut map = axum::http::HeaderMap::new();
+            map.insert(
+                header::AUTHORIZATION,
+                header::HeaderValue::from_str(value).unwrap(),
+            );
+            map
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "fyrr-api-key-check-{}-{}",
+            std::process::id(),
+            fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+        ));
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='team-a'\n[storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='https://embed.invalid'\n\
+             [identity]\nhashing_key={{env='PATH'}}\n",
+            dir.display()
+        ))
+        .unwrap()
+        .config;
+        let keys = PublishedKeys::default();
+        let secret = format!("fyrr_key_{}", "a".repeat(64));
+        let over = format!(
+            "fyrr_key_{}",
+            "a".repeat(MAX_BEARER_BYTES - "fyrr_key_".len() + 1)
+        );
+        // Over-bound and malformed bearers fail before reading storage.
+        assert_eq!(
+            keys.check(
+                &config,
+                &header(&format!("Bearer {over}")),
+                &[ApiKeyRole::Write],
+                Some("team-a"),
+            )
+            .await,
+            Err(Unauthorized)
+        );
+        assert_eq!(
+            keys.check(
+                &config,
+                &header("Bearer fyrr_key_short"),
+                &[ApiKeyRole::Write],
+                Some("team-a"),
+            )
+            .await,
+            Err(Unauthorized)
+        );
+        // Valid shape with missing api-keys.json reports StorageUnavailable.
+        assert_eq!(
+            keys.check(
+                &config,
+                &header(&format!("Bearer {secret}")),
+                &[ApiKeyRole::Write],
+                Some("team-a"),
+            )
+            .await,
+            Err(StorageUnavailable)
+        );
+        let published = ApiKeysArtifact {
+            schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
+            keys: vec![ApiKeyGrant {
+                subject: fyrr_storage::api_key_deployment_hash(&config, &secret).unwrap(),
+                roles: vec![ApiKeyRole::Write, ApiKeyRole::Admin],
+                namespace_prefix: Some("team-".into()),
+            }],
+        };
+        let (store, root) = fyrr_storage::namespace_store(&config).unwrap();
+        let path = fyrr_storage::deployment_root(&root).join(fyrr_storage::API_KEYS_FILE);
+        store
+            .put(&path, fyrr_core::write_contract(&published).into())
+            .await
+            .unwrap();
+        let grant = keys
+            .check(
+                &config,
+                &header(&format!("Bearer {secret}")),
+                &[ApiKeyRole::Write],
+                Some("team-a"),
+            )
+            .await
+            .unwrap();
+        assert!(grant.roles.contains(&ApiKeyRole::Admin));
+        assert_eq!(
+            keys.check(
+                &config,
+                &header(&format!("Bearer {secret}")),
+                &[ApiKeyRole::Admin],
+                Some("other"),
+            )
+            .await,
+            Err(Forbidden)
+        );
+        let unknown = format!("fyrr_key_{}", "b".repeat(64));
+        assert_eq!(
+            keys.check(
+                &config,
+                &header(&format!("Bearer {unknown}")),
+                &[ApiKeyRole::Write],
+                Some("team-a"),
+            )
+            .await,
+            Err(Unauthorized)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Test fixture with a published write API key on local storage.
     async fn write_api_fixture(name: &str) -> (Config, std::path::PathBuf, Arc<WriteApi>, String) {
         use object_store::ObjectStoreExt;
@@ -693,7 +809,7 @@ mod tests {
             Some(serde_json::from_value(json!({"open": true})).unwrap());
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         let secret = format!("fyrr_key_{}", "1".repeat(64));
-        let subject = fyrr_reader::storage::api_key_deployment_hash(&config, &secret).unwrap();
+        let subject = fyrr_storage::api_key_deployment_hash(&config, &secret).unwrap();
         let artifact = ApiKeysArtifact {
             schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
             keys: vec![fyrr_core::identity::ApiKeyGrant {
@@ -702,9 +818,8 @@ mod tests {
                 namespace_prefix: None,
             }],
         };
-        let (store, store_root) = fyrr_reader::storage::namespace_store(&config).unwrap();
-        let path = fyrr_reader::storage::deployment_root(&store_root)
-            .join(fyrr_reader::storage::API_KEYS_FILE);
+        let (store, store_root) = fyrr_storage::namespace_store(&config).unwrap();
+        let path = fyrr_storage::deployment_root(&store_root).join(fyrr_storage::API_KEYS_FILE);
         store
             .put(&path, fyrr_core::write_contract(&artifact).into())
             .await
@@ -860,7 +975,7 @@ mod tests {
     /// that retried a 503 would retry for ever.
     #[test]
     fn a_namespace_of_an_earlier_fyrr_is_refused_without_a_retry() {
-        use fyrr_reader::storage::StorageError as S;
+        use fyrr_storage::StorageError as S;
         for (error, code) in [
             (
                 ApiError::from(WriterError::NamespaceLayoutOld),

@@ -121,7 +121,7 @@ fn changes(
 
 /// Every success answer follows what was written being durable.
 async fn durable(config: &Config) -> Result<(), ApiError> {
-    fyrr_reader::storage::observed_durability(config)?
+    fyrr_storage::observed_durability(config)?
         .persist()
         .await
         .map_err(|_| ApiError::UNAVAILABLE)
@@ -277,7 +277,7 @@ async fn publish_settings(
     existing: Option<ServingHead>,
 ) -> Result<ServingHead, ApiError> {
     let config = &request.config;
-    let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+    let (store, root) = fyrr_storage::namespace_store(config)?;
     match &existing {
         Some(head) => add_inferred(schema, config, head, &request.added).await?,
         None => {
@@ -299,7 +299,7 @@ async fn publish_settings(
             }
         }
     }
-    let head = fyrr_reader::storage::optional_head(config)
+    let head = fyrr_storage::optional_head(config)
         .await?
         .ok_or(ApiError::UNAVAILABLE)?;
     if let Some(checked) = &existing {
@@ -557,7 +557,7 @@ mod tests {
         for (begun, code) in [(false, "busy"), (true, "outcome_unknown")] {
             let (queue, mut writes) = tokio::sync::mpsc::unbounded_channel();
             let envelope = crate::commit::direct::tests::envelope(&config);
-            let (store, root) = fyrr_reader::storage::namespace_store(&config).unwrap();
+            let (store, root) = fyrr_storage::namespace_store(&config).unwrap();
             let file =
                 object_store::path::Path::from(format!("{root}/dataset.lance/data/rows.lance"));
             store.put(&file, "rows".into()).await.unwrap();

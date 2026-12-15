@@ -5,8 +5,8 @@ use super::*;
 /// The cursor of the permissions of `incremental`, or a blank one before any worker took it.
 async fn cursor_or_blank(config: &Path) -> fyrr_core::connector::CursorState {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    match fyrr_reader::storage::read_contract(
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    match fyrr_storage::read_contract(
         store.as_ref(),
         &ns.join("cursors").join("incremental-permissions.json"),
     )
@@ -217,7 +217,7 @@ impl Run {
 
     async fn published(&self) -> bool {
         let loaded = fyrr_core::config::load(&self.commit).unwrap();
-        fyrr_reader::storage::optional_head(&loaded.config)
+        fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .is_some_and(|head| head.content.is_some())
@@ -268,7 +268,7 @@ impl Run {
                     return;
                 };
                 let loaded = fyrr_core::config::load(&self.worker).unwrap();
-                let head = fyrr_reader::storage::optional_head(&loaded.config)
+                let head = fyrr_storage::optional_head(&loaded.config)
                     .await
                     .unwrap()
                     .unwrap();
@@ -281,10 +281,10 @@ impl Run {
                     return;
                 }
                 self.trace.push("crash_after_rejection".into());
-                let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+                let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
                 let path = ns.join("envelopes").join(format!("{}.json", last.id));
                 let mut envelope: PreparedEnvelope =
-                    fyrr_reader::storage::read_contract(store.as_ref(), &path)
+                    fyrr_storage::read_contract(store.as_ref(), &path)
                         .await
                         .unwrap();
                 envelope.created_at = fyrr_core::clock::now() - chrono::Duration::days(4);
@@ -304,7 +304,7 @@ impl Run {
                     .push("envelope_of_0.1_without_its_lease_generation".into());
                 let cursor = cursor_or_blank(&self.worker).await;
                 let loaded = fyrr_core::config::load(&self.worker).unwrap();
-                let hasher = fyrr_reader::storage::Hasher::new(&loaded.config);
+                let hasher = fyrr_storage::Hasher::new(&loaded.config);
                 let source =
                     fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, "incremental");
                 let readers = (0..9)
@@ -627,8 +627,8 @@ impl Run {
     /// The ID of the members snapshot that the served identity holds of the source.
     async fn served_members(&self) -> Option<String> {
         let loaded = fyrr_core::config::load(&self.commit).unwrap();
-        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-        let head = fyrr_reader::storage::optional_head(&loaded.config)
+        let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+        let head = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();
@@ -669,7 +669,7 @@ impl Run {
     /// An envelope no cursor confirmed, that grants `a` nine readers.
     async fn unconfirmed(&mut self, sequence: u64, previous: Option<String>, generation: u64) {
         let loaded = fyrr_core::config::load(&self.worker).unwrap();
-        let hasher = fyrr_reader::storage::Hasher::new(&loaded.config);
+        let hasher = fyrr_storage::Hasher::new(&loaded.config);
         let source = fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, "incremental");
         let readers = (0..9)
             .map(|n| source.token(&format!("grp:unconfirmed{n}")).unwrap())
@@ -693,7 +693,7 @@ impl Run {
     /// oracle expects a reader to see, whatever the writer wrote.
     fn tokens(&self, tag: &str, count: usize) -> Vec<String> {
         let loaded = fyrr_core::config::load(&self.worker).unwrap();
-        let hasher = fyrr_reader::storage::Hasher::new(&loaded.config);
+        let hasher = fyrr_storage::Hasher::new(&loaded.config);
         let source = fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, "incremental");
         let mut tokens: Vec<String> = (0..count)
             .map(|n| source.token(&format!("grp:{tag}{n}")).unwrap())
@@ -752,7 +752,7 @@ impl Run {
     /// The invariants after a publication.
     async fn check(&mut self) {
         let loaded = fyrr_core::config::load(&self.commit).unwrap();
-        let head = fyrr_reader::storage::optional_head(&loaded.config)
+        let head = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();
@@ -761,9 +761,8 @@ impl Run {
         // Every publication since the last check is checked, not only the
         // last: one commit can publish several, and none may show a wrong state.
         if let Some(content) = &head.content {
-            let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-            let mut chain =
-                fyrr_reader::storage::manifest_chain(store, ns, Some(content.manifest.clone()));
+            let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+            let mut chain = fyrr_storage::manifest_chain(store, ns, Some(content.manifest.clone()));
             let mut published = Vec::new();
             while let Some(manifest) = futures::TryStreamExt::try_next(&mut chain).await.unwrap() {
                 if manifest.sequence <= self.checked {
@@ -805,7 +804,7 @@ impl Run {
         }
         // 2. What the committer needs of the log is there: every link of the chain
         // from the cursor back to the envelope that was applied.
-        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let cursor = cursor_or_blank(&self.worker).await;
         let applied = match &head.content {
             Some(_) => publication(&self.commit)
@@ -822,7 +821,7 @@ impl Run {
             if applied.as_ref() == Some(&id) {
                 break;
             }
-            let link: PreparedEnvelope = fyrr_reader::storage::read_contract(
+            let link: PreparedEnvelope = fyrr_storage::read_contract(
                 store.as_ref(),
                 &ns.clone().join("envelopes").join(format!("{id}.json")),
             )
@@ -844,21 +843,20 @@ impl Run {
                     .map(|end| end.id.clone()),
                 None => None,
             };
-            let cursor: Option<fyrr_core::connector::CursorState> =
-                fyrr_reader::storage::read_contract(
-                    store.as_ref(),
-                    &ns.clone()
-                        .join("cursors")
-                        .join(format!("incremental-{}.json", kind.as_str())),
-                )
-                .await
-                .ok();
+            let cursor: Option<fyrr_core::connector::CursorState> = fyrr_storage::read_contract(
+                store.as_ref(),
+                &ns.clone()
+                    .join("cursors")
+                    .join(format!("incremental-{}.json", kind.as_str())),
+            )
+            .await
+            .ok();
             let mut next = cursor.and_then(|state| state.last).map(|last| last.id);
             while let Some(id) = next.take() {
                 if applied.as_ref() == Some(&id) {
                     break;
                 }
-                let link: PreparedEnvelope = fyrr_reader::storage::read_contract(
+                let link: PreparedEnvelope = fyrr_storage::read_contract(
                     store.as_ref(),
                     &ns.clone().join("envelopes").join(format!("{id}.json")),
                 )
@@ -933,7 +931,7 @@ impl Run {
         );
         self.check().await;
         let loaded = fyrr_core::config::load(&self.commit).unwrap();
-        let head = fyrr_reader::storage::optional_head(&loaded.config)
+        let head = fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap();

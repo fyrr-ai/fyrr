@@ -104,7 +104,7 @@ impl Fixture {
     /// A stored SCIM state, for a directory to name.
     async fn state(&self, content: &str) -> DirectoryStatePointer {
         let loaded = fyrr_core::config::load(&self.commit).unwrap();
-        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let digest = fyrr_reader::embedding::digest(content.as_bytes());
         let object = format!("directory/state-1-{}.json", &digest[7..]);
         let path = object_store::path::Path::from(format!("{ns}/{object}"));
@@ -320,7 +320,7 @@ async fn incremental_maintain_refuses_a_lost_snapshot_of_the_grace_on_storage() 
     fixture.add_user();
     let before = input_objects(&commit).await;
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let snapshot_path = |objects: &BTreeSet<String>| {
         let snapshot = objects.iter().find(|o| o.starts_with("directory/"));
         object_store::path::Path::from(format!("{ns}/{}", snapshot.unwrap()))
@@ -595,7 +595,7 @@ async fn incremental_maintain_keeps_the_parts_of_an_unreadable_envelope_on_stora
     assert_eq!(waiting.len(), 3);
     let read = parts(&fixture.worker).await;
     let loaded = fyrr_core::config::load(&fixture.worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns
         .join("envelopes")
         .join(format!("{}.json", read[read.len() - 2].envelope_id));

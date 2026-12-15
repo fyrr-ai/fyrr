@@ -12,7 +12,7 @@ use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope, chain_position};
 use fyrr_core::identity::{IdentityInput, IdentityInputKind};
 use fyrr_core::limits::MAX_ENVELOPE_AGE;
 use fyrr_core::publication::{PolicyArtifact, ServingHead};
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 use lance::Dataset;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -265,7 +265,7 @@ pub(super) async fn refusal(
             // its worker bounded, from the first publication on.
             let (work, bytes) = envelope_work(config, envelope)?;
             let over = (head.content.is_some() || envelope.kind == SyncKind::Permissions)
-                && (work > fyrr_reader::storage::group_max_rows()
+                && (work > fyrr_storage::group_max_rows()
                     || bytes > config.writer.commit.group_max_bytes.as_u64());
             if over {
                 Some("envelope_bounds_exceeded")
@@ -661,16 +661,13 @@ mod tests {
             !receipt.envelope_ids.contains(&bad.envelope_id),
             "bad envelope must not be applied: {receipt:?}"
         );
-        let after_bad = fyrr_reader::storage::optional_head(&config)
-            .await
-            .unwrap()
-            .unwrap();
+        let after_bad = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         let after_bad_taken = taken(&config, &after_bad).await.unwrap();
         assert!(
             after_bad_taken.open_rejections.contains(&bad.envelope_id),
             "expected bad envelope recorded in open_rejections: {after_bad_taken:?}"
         );
-        let marker: fyrr_core::envelope::RejectionMarker = fyrr_reader::storage::read_contract(
+        let marker: fyrr_core::envelope::RejectionMarker = fyrr_storage::read_contract(
             store.as_ref(),
             &ns.clone()
                 .join("rejections")

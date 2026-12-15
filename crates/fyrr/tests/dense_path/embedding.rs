@@ -211,13 +211,11 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
     let (_, manifest) = super::hosts::publication(&config).await;
     assert_eq!(manifest.settings.embedding.dimensions, 512);
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
-    let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
-        .await
-        .unwrap();
+    let dataset = fyrr_storage::pinned(&loaded.config, &head).await.unwrap();
     let batch = dataset
         .scan()
         .project(&["vector"])
@@ -319,13 +317,11 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
         before_delete + 2,
         "deletes need only startup probes, never text embedding calls"
     );
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
-    let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
-        .await
-        .unwrap();
+    let dataset = fyrr_storage::pinned(&loaded.config, &head).await.unwrap();
     let markers = dataset
         .scan()
         .filter("source_id LIKE '__fyrr_state_%'")
@@ -347,7 +343,7 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
 
 async fn envelopes(config: &Path) -> Vec<fyrr_core::envelope::PreparedEnvelope> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let listed = store
         .list_with_delimiter(Some(&root.join("envelopes")))
         .await
@@ -355,7 +351,7 @@ async fn envelopes(config: &Path) -> Vec<fyrr_core::envelope::PreparedEnvelope> 
     let mut result = Vec::new();
     for object in listed.objects {
         result.push(
-            fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
+            fyrr_storage::read_contract(store.as_ref(), &object.location)
                 .await
                 .unwrap(),
         );
@@ -431,7 +427,7 @@ async fn tools_writer_embedding_failures_deadline_spend_and_no_partial_stage_on_
             "no partially embedded envelope"
         );
         let loaded = fyrr_core::config::load(&config).unwrap();
-        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let staged = store
             .list_with_delimiter(Some(&ns.join("dataset.lance").join("data")))
             .await

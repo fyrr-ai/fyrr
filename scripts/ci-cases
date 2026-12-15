@@ -187,10 +187,11 @@ def build():
         args = ["--workspace", "--lib", "--bins", "--tests"]
         if variant == "reader":
             # Build `-p fyrr` (not `--workspace`) so `fyrr-writer` does not
-            # unify `fyrr-reader/writer-support` back on; `cli (reader-only)`,
-            # `privacy sentinel (reader-only)`, `scripts/check-reader-only`, and
-            # `scripts/diff-vs-main`'s `bin = "reader"` all execute the actual
-            # reader-only `fyrr-reader` code (#1201).
+            # unify `writer-support` of `fyrr-reader` and `fyrr-storage` back
+            # on; `cli (reader-only)`, `privacy sentinel (reader-only)`,
+            # `scripts/check-reader-only`, and `scripts/diff-vs-main`'s
+            # `bin = "reader"` all execute the actual reader-only `fyrr-reader`
+            # and `fyrr-storage` code (#1201).
             args = ["-p", "fyrr", "--test", "integration", "--no-default-features"]
         messages = output(
             [

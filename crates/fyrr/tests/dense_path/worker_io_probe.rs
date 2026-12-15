@@ -28,7 +28,7 @@ async fn revision_callback_thread_progress_measurement_on_local_storage() {
         incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     incremental_source::publish_initial(&worker, &commit, &root);
     let config = fyrr_core::config::load(&worker).unwrap().config;
-    let (_, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (_, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     let template = incremental_source::envelopes(&worker)
         .await
         .into_iter()
@@ -44,11 +44,8 @@ async fn revision_callback_thread_progress_measurement_on_local_storage() {
         .clone()
         .join("cursors")
         .join("incremental-content.json");
-    let mut cursor: fyrr_core::connector::CursorState = fyrr_reader::storage::read_contract(
-        fyrr_reader::storage::namespace_store(&config)
-            .unwrap()
-            .0
-            .as_ref(),
+    let mut cursor: fyrr_core::connector::CursorState = fyrr_storage::read_contract(
+        fyrr_storage::namespace_store(&config).unwrap().0.as_ref(),
         &cursor_path,
     )
     .await
@@ -82,12 +79,9 @@ async fn revision_callback_thread_progress_measurement_on_local_storage() {
             id: envelope.envelope_id.clone(),
         });
     }
-    fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
+    fyrr_storage::test_store::seed_local_fixture(&config, seed).unwrap();
     object_store::ObjectStoreExt::put(
-        fyrr_reader::storage::namespace_store(&config)
-            .unwrap()
-            .0
-            .as_ref(),
+        fyrr_storage::namespace_store(&config).unwrap().0.as_ref(),
         &cursor_path,
         write_contract(&cursor).into(),
     )

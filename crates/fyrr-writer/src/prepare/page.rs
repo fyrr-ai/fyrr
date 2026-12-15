@@ -37,7 +37,7 @@ pub(super) async fn content_page(
             .push(write_fragment(config, rows, Arc::default()).await?);
     }
     let quarantined_count = payload.quarantined.len() as u64;
-    fyrr_reader::storage::persist_native_files(
+    fyrr_storage::persist_native_files(
         config,
         payload
             .fragments
@@ -103,7 +103,7 @@ pub(super) async fn stage(
     } else {
         attributes
     };
-    let hasher = fyrr_reader::storage::Hasher::new(config);
+    let hasher = fyrr_storage::Hasher::new(config);
     let page = Page {
         config,
         source,
@@ -774,7 +774,7 @@ mod tests {
             ],
         }))
         .unwrap();
-        let hasher = fyrr_reader::storage::Hasher::new(&config);
+        let hasher = fyrr_storage::Hasher::new(&config);
         let page = Page {
             config: &config,
             source: &source,
@@ -1001,7 +1001,7 @@ mod tests {
         )
         .unwrap()
         .config;
-        let hasher = fyrr_reader::storage::Hasher::new(&config);
+        let hasher = fyrr_storage::Hasher::new(&config);
 
         let reference = |page: &Page<'_>,
                          rows: &DocumentRows<'_>,

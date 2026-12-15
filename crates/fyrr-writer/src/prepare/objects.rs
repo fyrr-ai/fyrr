@@ -101,7 +101,7 @@ pub(crate) async fn bind_files(
     let mut files = Vec::new();
     let mut bound = Vec::new();
     for path in paths {
-        let recorded = written.and_then(|uri| fyrr_reader::storage::written::take_under(uri, path));
+        let recorded = written.and_then(|uri| fyrr_storage::written::take_under(uri, path));
         let (file_digest, size_bytes) = match recorded {
             Some(written) => (written.digest, written.size),
             None => {

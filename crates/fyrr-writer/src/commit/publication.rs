@@ -87,7 +87,7 @@ pub(crate) async fn publish(
         Ok(_) => fyrr_reader::metrics::add(&crate::telemetry::PUBLICATIONS, &[], 1),
         // What it wrote is not published: its digests are not taken for a file
         // written at the same path later.
-        Err(_) => fyrr_reader::storage::written::forget(&fyrr_reader::storage::dataset_uri(config)),
+        Err(_) => fyrr_storage::written::forget(&fyrr_storage::dataset_uri(config)),
     }
     published
 }
@@ -208,7 +208,7 @@ pub(crate) async fn write_manifest(
     .ok_or(WriterError::IndexBuildFailed)?;
     let mut settings = config.namespace_settings();
     settings.namespace.attribute_indexes = attribute_indexes;
-    let reader_coverage = fyrr_reader::storage::coverage(&actual, "readers_idx");
+    let reader_coverage = fyrr_storage::coverage(&actual, "readers_idx");
     if dataset
         .manifest()
         .fragments
@@ -240,12 +240,12 @@ pub(crate) async fn write_manifest(
         sidecars.as_mut(),
     )
     .await?;
-    let sizes = fyrr_reader::storage::file_sizes(&files);
+    let sizes = fyrr_storage::file_sizes(&files);
     let (rows, logical_bytes) = dataset
         .manifest()
         .fragments
         .iter()
-        .map(|fragment| fyrr_reader::storage::fragment_extent(fragment, &sizes))
+        .map(|fragment| fyrr_storage::fragment_extent(fragment, &sizes))
         .fold((0, 0), |(rows, bytes), (r, b)| (rows + r, bytes + b));
     // A restore or copy takes its data from the selected version. Only a
     // normal write combines new observations with the previous guarantees.
@@ -275,7 +275,7 @@ pub(crate) async fn write_manifest(
         .flat_map(|manifest| manifest.files.iter())
         .map(|file| file.path.as_str())
         .collect();
-    fyrr_reader::storage::persist_native_files(
+    fyrr_storage::persist_native_files(
         config,
         files
             .iter()
@@ -431,7 +431,7 @@ pub(crate) async fn previous_manifest(
 ) -> Result<Option<ContentManifest>> {
     let previous_manifest = if let Some(pointer) = &head.content {
         Some(
-            fyrr_reader::storage::read_contract::<ContentManifest>(
+            fyrr_storage::read_contract::<ContentManifest>(
                 store,
                 &Path::from(format!("{root}/{}", pointer.manifest)),
             )
@@ -516,14 +516,11 @@ async fn file_inventory(
             .map_err(|_| WriterError::FileInventoryUnavailable)?;
         for object in objects {
             if object.location.prefix_match(&dataset_root).is_some() {
-                new_paths.push(fyrr_reader::storage::relative_path(
-                    &object.location,
-                    &dataset_root,
-                ));
+                new_paths.push(fyrr_storage::relative_path(&object.location, &dataset_root));
             }
         }
     } else {
-        let mut paths = fyrr_reader::storage::data_paths(dataset);
+        let mut paths = fyrr_storage::data_paths(dataset);
         paths.insert(manifest_path.to_owned());
         if let Some(transaction) = &dataset.manifest().transaction_file {
             paths.insert(format!("_transactions/{transaction}"));
@@ -553,7 +550,7 @@ async fn file_inventory(
             }
         }
     }
-    let referenced = fyrr_reader::storage::data_paths(dataset);
+    let referenced = fyrr_storage::data_paths(dataset);
     let published = |path: &str| {
         referenced.contains(path)
             || path == manifest_path
@@ -597,7 +594,7 @@ async fn file_inventory(
     // What a copy's source records for a file it reads back.
     let mut expected = HashMap::new();
     for path in new_paths {
-        let written = fyrr_reader::storage::written::take(&format!("{lance_root}/{path}"));
+        let written = fyrr_storage::written::take(&format!("{lance_root}/{path}"));
         let taken = known.contains_key(path.as_str());
         let recorded = known
             .get(path.as_str())
@@ -868,7 +865,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let path = fyrr_reader::storage::data_paths(&dataset)
+        let path = fyrr_storage::data_paths(&dataset)
             .into_iter()
             .next()
             .unwrap();
@@ -920,7 +917,7 @@ mod tests {
         .unwrap();
         let store = object_store::memory::InMemory::new();
         let root = Path::from("namespaces/inventory-exact");
-        let data_path = fyrr_reader::storage::data_paths(&dataset)
+        let data_path = fyrr_storage::data_paths(&dataset)
             .into_iter()
             .next()
             .unwrap();

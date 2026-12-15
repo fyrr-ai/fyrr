@@ -9,7 +9,7 @@ use fyrr_core::envelope::{
     ContentPayload, DocumentIntent, EnvelopePayload, FileRef, PreparedEnvelope,
     TABLE_SCHEMA_VERSION,
 };
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 use lance::Dataset;
 use lance::io::WrappingObjectStore;
 use lance::table::format::Fragment;

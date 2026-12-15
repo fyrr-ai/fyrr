@@ -113,13 +113,13 @@ pub(super) async fn resolve_namespace(
     config: &Config,
     requested: Option<&Value>,
 ) -> Result<(Option<(ServingHead, PolicyArtifact)>, NamespaceSettings), ApiError> {
-    let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
+    let Some(head) = fyrr_storage::optional_head(config).await? else {
         let settings = laid_over(&config.namespace_settings(), requested)?;
         check_settings(&settings, takes_row_key(&settings))?;
         return Ok((None, settings));
     };
     rewritten::<ServingHead>(head.schema_version)?;
-    let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+    let (store, root) = fyrr_storage::namespace_store(config)?;
     let policy = writable_policy(config, store.as_ref(), &root, &head).await?;
     let settings = match requested {
         // Validated as they were read, so their fingerprint is that of their
@@ -155,7 +155,7 @@ pub(super) async fn attribute_order(
     if let Some(head) =
         head.filter(|head| head.content.is_some() && !(attributes.is_empty() && vectors.is_empty()))
     {
-        let dataset = fyrr_reader::storage::pinned(config, head).await?;
+        let dataset = fyrr_storage::pinned(config, head).await?;
         order.extend(
             dataset
                 .schema()

@@ -512,7 +512,7 @@ class KeycloakHandler(http.server.BaseHTTPRequestHandler):
 class LocalStore:
     """Changes to objects of fyrr's local storage, made the way it makes them: a
     staged file with a new version tag, renamed over the object under the
-    object's lock (`crates/fyrr-reader/src/storage/local.rs`)."""
+    object's lock (`crates/fyrr-storage/src/local.rs`)."""
 
     def __init__(self, root):
         self.root = root

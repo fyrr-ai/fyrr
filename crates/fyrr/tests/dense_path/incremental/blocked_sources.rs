@@ -18,7 +18,7 @@ async fn incremental_maintenance_beside_an_unreadable_envelope_publishes_no_wait
     worker_sync(&worker, &["allowed", "--kind", "content"]);
     // The content envelope of `allowed` that waits is truncated on storage.
     let config = fyrr_core::config::load(&commit).unwrap().config;
-    let (store, _) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, _) = fyrr_storage::namespace_store(&config).unwrap();
     let mut allowed: Vec<_> = (envelope_objects_of(&config).await.into_iter())
         .map(|object| object.location)
         .filter(|path| {
@@ -68,7 +68,7 @@ async fn incremental_an_unreadable_envelope_blocks_only_its_source_on_storage() 
         .last
         .unwrap();
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns.join("envelopes").join(format!("{}.json", last.id));
     let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
     store
@@ -135,7 +135,7 @@ async fn incremental_an_invalid_cursor_blocks_only_its_source_on_storage() {
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     // The cursor that confirmed the pending envelope is truncated on storage.
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns.join("cursors").join("incremental-permissions.json");
     let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
     store
@@ -193,7 +193,7 @@ async fn incremental_a_purge_with_an_invalid_cursor_deletes_its_unreadable_envel
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     let last = cursor_of(&worker, SyncKind::Content).await.last.unwrap();
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let envelope = ns
         .clone()
         .join("envelopes")
@@ -240,7 +240,7 @@ async fn incremental_status_names_a_lost_cursor_of_an_unlisted_source_on_storage
     );
     std::fs::write(&commit, text.replace_exactly(&block, "", 1)).unwrap();
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     store
         .delete(&ns.join("cursors").join("incremental-permissions.json"))
         .await
@@ -287,7 +287,7 @@ async fn incremental_a_purge_of_the_blocked_source_deletes_its_unreadable_envelo
         .last
         .unwrap();
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns.join("envelopes").join(format!("{}.json", last.id));
     let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
     store
@@ -332,7 +332,7 @@ async fn incremental_a_purge_deletes_every_unreadable_envelope_of_its_source_on_
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let mut paths = Vec::new();
     for epoch in 2..4 {
         input(
@@ -395,7 +395,7 @@ async fn incremental_a_retired_source_with_an_unreadable_envelope_stops_no_other
     publish_initial(&worker, &commit, &root);
     let mut paths = Vec::new();
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     for epoch in 2..4 {
         input(
             &root,
@@ -508,18 +508,16 @@ async fn incremental_an_unreadable_removal_holds_its_source_beside_a_retired_one
     std::fs::write(root.join("sources/0.txt"), "fixture document 3").unwrap();
     worker_sync(&worker, &["allowed", "--kind", "content"]);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     for (cursor, cut) in [
         ("incremental-members.json", true),
         // The retired source's chain is broken and names nothing unreadable.
         ("allowed-content.json", false),
     ] {
-        let cursor: fyrr_core::connector::CursorState = fyrr_reader::storage::read_contract(
-            store.as_ref(),
-            &ns.clone().join("cursors").join(cursor),
-        )
-        .await
-        .unwrap();
+        let cursor: fyrr_core::connector::CursorState =
+            fyrr_storage::read_contract(store.as_ref(), &ns.clone().join("cursors").join(cursor))
+                .await
+                .unwrap();
         let path = ns
             .clone()
             .join("envelopes")
@@ -564,8 +562,8 @@ async fn incremental_an_unreadable_envelope_leaves_members_and_listings_of_other
     );
     worker_sync(&worker, &["allowed", "--kind", "content"]);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let cursor: fyrr_core::connector::CursorState = fyrr_reader::storage::read_contract(
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let cursor: fyrr_core::connector::CursorState = fyrr_storage::read_contract(
         store.as_ref(),
         &ns.clone().join("cursors").join("allowed-content.json"),
     )
@@ -653,7 +651,7 @@ fn incremental_a_purge_cut_at_any_write_is_recovered_by_the_next_commit_on_stora
             );
             let (head, manifest) = publication(&commit).await;
             let loaded = fyrr_core::config::load(&commit).unwrap();
-            let latest = fyrr_reader::storage::pinned(&loaded.config, &head)
+            let latest = fyrr_storage::pinned(&loaded.config, &head)
                 .await
                 .unwrap()
                 .latest_version_id()

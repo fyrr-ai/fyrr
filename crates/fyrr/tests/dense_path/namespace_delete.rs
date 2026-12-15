@@ -22,7 +22,7 @@ async fn rejects_publication_after_verification(backend: Backend) {
     let setup = setup_sized(backend, 8);
     let (_, commit, root) = incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let export = root.join("export");
     export_namespace(store.as_ref(), &namespace, &export).await;
     let (gate, hook) = boundary::RequestGate::new(|request, body, after| {
@@ -99,7 +99,7 @@ async fn rejects_publication_after_verification(backend: Backend) {
         !output.status.success(),
         "deletion accepted a head newer than its verified export"
     );
-    let surviving = fyrr_reader::storage::optional_head(&loaded.config)
+    let surviving = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
@@ -118,7 +118,7 @@ async fn delete_blocks_source_workers_during_verification_on_local_storage() {
     let (_, commit, root) = incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let commit = quick_lease(&commit);
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     let export = root.join("export");
     export_namespace(store.as_ref(), &namespace, &export).await;
     let (gate, hook) = boundary::RequestGate::new(|request, _, after| {
@@ -154,7 +154,7 @@ async fn delete_blocks_source_workers_during_verification_on_local_storage() {
     let output = process.finish_bounded();
     assert!(output.status.success(), "{}", report(&output));
     assert!(
-        fyrr_reader::storage::optional_head(&config)
+        fyrr_storage::optional_head(&config)
             .await
             .unwrap()
             .is_none()
@@ -180,7 +180,7 @@ async fn stale_delete_fence_advances_head_before_source_write_on_local_storage()
         .unwrap();
     assert!(!output.status.success());
     let config = fyrr_core::config::load(&commit).unwrap().config;
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     store
         .head(&namespace.clone().join(".namespace-delete.json"))
         .await
@@ -201,17 +201,14 @@ async fn stale_delete_fence_advances_head_before_source_write_on_local_storage()
     )
     .await
     .unwrap();
-    let after = fyrr_reader::storage::optional_head(&config)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
     assert!(after.lease.unwrap().epoch > before.lease.unwrap().epoch);
     assert!(matches!(
-        fyrr_reader::storage::delete_if_match(&config, "head.json", &old_version).await,
+        fyrr_storage::delete_if_match(&config, "head.json", &old_version).await,
         Err(object_store::Error::Precondition { .. })
     ));
     assert!(
-        fyrr_reader::storage::optional_head(&config)
+        fyrr_storage::optional_head(&config)
             .await
             .unwrap()
             .is_some()
@@ -225,7 +222,7 @@ async fn delete_refuses_active_source_worker_on_local_storage() {
     let setup = setup_sized(Backend::Local, 8);
     let (_, commit, root) = incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     let config = fyrr_core::config::load(&commit).unwrap().config;
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     let export = root.join("export");
     export_namespace(store.as_ref(), &namespace, &export).await;
     let source = fyrr_writer::sync_lease::CursorLease::acquire(
@@ -240,7 +237,7 @@ async fn delete_refuses_active_source_worker_on_local_storage() {
         Err(fyrr_writer::WriterError::SyncBusy)
     ));
     assert!(
-        fyrr_reader::storage::optional_head(&config)
+        fyrr_storage::optional_head(&config)
             .await
             .unwrap()
             .is_some()
@@ -256,7 +253,7 @@ async fn delete_refuses_envelope_arriving_after_export_listing() {
     let (worker, commit, root) =
         incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     let config = fyrr_core::config::load(&commit).unwrap().config;
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     let export = root.join("export");
     export_namespace(store.as_ref(), &namespace, &export).await;
     let (gate, hook) = boundary::RequestGate::new(|request, _, after| {
@@ -309,7 +306,7 @@ async fn delete_refuses_envelope_arriving_after_export_listing() {
     gate.release();
     assert!(!process.finish_bounded().status.success());
     assert!(
-        fyrr_reader::storage::optional_head(&config)
+        fyrr_storage::optional_head(&config)
             .await
             .unwrap()
             .is_some()
@@ -364,8 +361,8 @@ async fn delete_data_removes_every_object_and_the_name_is_created_again_on_local
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let commit = quick_lease(&commit);
     let name = config.namespace.name.clone();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
-    let before = fyrr_reader::storage::optional_head(&config)
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
+    let before = fyrr_storage::optional_head(&config)
         .await
         .unwrap()
         .unwrap()
@@ -379,7 +376,7 @@ async fn delete_data_removes_every_object_and_the_name_is_created_again_on_local
         report(&wrong)
     );
     assert!(
-        fyrr_reader::storage::optional_head(&config)
+        fyrr_storage::optional_head(&config)
             .await
             .unwrap()
             .is_some()
@@ -387,7 +384,7 @@ async fn delete_data_removes_every_object_and_the_name_is_created_again_on_local
     let deleted = delete_command(&commit, &["delete", "--delete-data", &name]);
     assert!(deleted.status.success(), "{}", report(&deleted));
     assert!(
-        fyrr_reader::storage::optional_head(&config)
+        fyrr_storage::optional_head(&config)
             .await
             .unwrap()
             .is_none()
@@ -424,7 +421,7 @@ async fn delete_data_removes_every_object_and_the_name_is_created_again_on_local
     assert!(left.is_empty(), "{left:?}");
     let created = delete_command(&commit, &["create"]);
     assert!(created.status.success(), "{}", report(&created));
-    let after = fyrr_reader::storage::optional_head(&config)
+    let after = fyrr_storage::optional_head(&config)
         .await
         .unwrap()
         .unwrap()
@@ -439,7 +436,7 @@ async fn delete_data_removes_every_object_and_the_name_is_created_again_on_local
     let repeated = delete_command(&commit, &["create"]);
     assert!(repeated.status.success(), "{}", report(&repeated));
     assert!(
-        fyrr_reader::storage::optional_head(&config)
+        fyrr_storage::optional_head(&config)
             .await
             .unwrap()
             .is_some()
@@ -454,7 +451,7 @@ async fn interrupted_delete_finishes_when_run_again_on_local_storage() {
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let commit = quick_lease(&commit);
     let name = config.namespace.name.clone();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     // A refused export leaves the fence behind; removing the head by hand is a
     // deletion that stopped right after unpublishing the namespace.
     let missing = root.join("missing-export");
@@ -525,7 +522,7 @@ async fn delete_ends_when_a_listed_key_is_not_removed_on_local_storage() {
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let commit = quick_lease(&commit);
     let name = config.namespace.name.clone();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     let marker = namespace.clone().join("marker");
     let listing = format!("list-type=2&prefix={namespace}/ ");
     let listed: boundary::ResponseTransform = Arc::new(move |request, response| {
@@ -570,7 +567,7 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
     let (_, commit, root) = without_sources();
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let name = config.namespace.name.clone();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     let admin = format!("fyrr_key_{:064}", 1);
     let reader = format!("fyrr_key_{:064}", 2);
     let address = free_address();
@@ -807,7 +804,7 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
         (400, json!({"error": "body_invalid"}))
     );
     assert!(
-        fyrr_reader::storage::optional_head(&config)
+        fyrr_storage::optional_head(&config)
             .await
             .unwrap()
             .is_some()
@@ -887,7 +884,7 @@ async fn delete_run_again_syncs_an_emptied_subdirectory_before_the_fence_on_loca
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let commit = quick_lease(&commit);
     let name = config.namespace.name.clone();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
     // A refused export leaves the fence; the objects removed but the fence, and
     // `policy/` made again empty, are what the killed run leaves.
     let missing = root.join("missing-export");

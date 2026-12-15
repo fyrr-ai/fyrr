@@ -25,7 +25,7 @@ impl Admission {
         heads: crate::head_cache::HeadCache,
         api_keys: crate::head_cache::HeadCache<ApiKeysArtifact>,
     ) -> Self {
-        let keys_root = crate::storage::deployment_root(&root);
+        let keys_root = fyrr_storage::deployment_root(&root);
         Self {
             store,
             root,
@@ -204,7 +204,7 @@ impl Admission {
         let scope = self.scope(subject, LIST_ROLES).await?;
         let prefixes: Vec<&str> = prefix.into_iter().chain(scope.as_deref()).collect();
         let listed =
-            crate::storage::list_namespaces(self.store.as_ref(), &self.keys_root, &prefixes).await;
+            fyrr_storage::list_namespaces(self.store.as_ref(), &self.keys_root, &prefixes).await;
         if let Some(hash) = subject.api_key_hash() {
             let keys = self
                 .api_keys
@@ -263,7 +263,7 @@ impl Admission {
         let identity = self
             .identity(config, &head.incarnation, &head.identity, &mut read)
             .await?;
-        let live = live && crate::storage::directory_published(config, &identity);
+        let live = live && fyrr_storage::directory_published(config, &identity);
         let principal =
             identity
                 .principal_for_subject(&subject.key)
@@ -353,7 +353,7 @@ mod tests {
                 crate::head_cache::HeadCache::with_interval(std::time::Duration::ZERO),
                 crate::head_cache::HeadCache::with_file(
                     std::time::Duration::from_secs(60),
-                    crate::storage::API_KEYS_FILE,
+                    fyrr_storage::API_KEYS_FILE,
                 ),
             );
             let mut test = Self {
@@ -480,7 +480,7 @@ mod tests {
             test.admission.heads.clone(),
             crate::head_cache::HeadCache::with_file(
                 std::time::Duration::from_secs(60),
-                crate::storage::API_KEYS_FILE,
+                fyrr_storage::API_KEYS_FILE,
             ),
         );
         let before = test.mirror.totals().requests;
@@ -612,7 +612,7 @@ mod tests {
         test.subject.api_key = Some(crate::auth::ApiKeyAuth::new(hash.clone()));
         test.admission.api_keys = crate::head_cache::HeadCache::with_file(
             std::time::Duration::from_millis(10),
-            crate::storage::API_KEYS_FILE,
+            fyrr_storage::API_KEYS_FILE,
         );
         publish(vec![grant(&[ApiKeyRole::Read], None)]).await;
         test.admission.refresh_api_keys().await.unwrap();
@@ -744,7 +744,7 @@ mod tests {
         let wake = Arc::new(tokio::sync::Notify::new());
         let api_keys = crate::head_cache::HeadCache::with_file(
             std::time::Duration::from_secs(60),
-            crate::storage::API_KEYS_FILE,
+            fyrr_storage::API_KEYS_FILE,
         )
         .with_stale_wake(wake.clone());
         let admission = Arc::new(Admission::new(
@@ -847,8 +847,8 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let gated = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hooked = crate::storage::hooked::Hooked::new(test.remote.clone())
-            .on_list_with_delimiter({
+        let hooked =
+            fyrr_storage::hooked::Hooked::new(test.remote.clone()).on_list_with_delimiter({
                 let (entered, release, gated) = (entered.clone(), release.clone(), gated.clone());
                 move |inner, prefix| {
                     let (entered, release, gated) =
@@ -875,7 +875,7 @@ mod tests {
             crate::head_cache::HeadCache::with_interval(std::time::Duration::from_secs(60)),
             crate::head_cache::HeadCache::with_file(
                 std::time::Duration::from_secs(60),
-                crate::storage::API_KEYS_FILE,
+                fyrr_storage::API_KEYS_FILE,
             ),
         );
         let publish = |keys: Vec<ApiKeyGrant>| {
@@ -1026,7 +1026,7 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let gated = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hooked = crate::storage::hooked::Hooked::new(test.remote.clone()).on_get({
+        let hooked = fyrr_storage::hooked::Hooked::new(test.remote.clone()).on_get({
             let (entered, release, gated) = (entered.clone(), release.clone(), gated.clone());
             move |inner, location, options| {
                 let (entered, release, gated) = (entered.clone(), release.clone(), gated.clone());
@@ -1105,7 +1105,7 @@ mod tests {
         let gate_object = Arc::new(std::sync::Mutex::new(Some(gen1.object.clone())));
         let stale_entered = Arc::new(tokio::sync::Notify::new());
         let stale_release = Arc::new(tokio::sync::Notify::new());
-        let race_hooked = crate::storage::hooked::Hooked::new(test.remote.clone()).on_get({
+        let race_hooked = fyrr_storage::hooked::Hooked::new(test.remote.clone()).on_get({
             let (gate_object, stale_entered, stale_release) = (
                 gate_object.clone(),
                 stale_entered.clone(),

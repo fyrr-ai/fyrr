@@ -6,7 +6,7 @@ use super::*;
 use chrono::{DateTime, TimeDelta, Utc};
 use fyrr_core::clock::VirtualClock;
 use fyrr_core::connector::LastEnvelope;
-use fyrr_reader::storage::hooked::Hooked;
+use fyrr_storage::hooked::Hooked;
 use fyrr_test_support::sim::{Choice, Config as SimConfig, Failure, Model, Tape, replay, run};
 use object_store::memory::InMemory;
 use serde::{Deserialize, Serialize};
@@ -87,7 +87,7 @@ impl CursorHarness {
         &self,
         store: Arc<dyn ObjectStore>,
     ) -> Result<Arc<CursorLease>, WriterError> {
-        let observed = fyrr_reader::storage::observed_durability(&self.config)?;
+        let observed = fyrr_storage::observed_durability(&self.config)?;
         let held = match CursorLease::read(
             &self.config,
             store.as_ref(),

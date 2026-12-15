@@ -792,7 +792,7 @@ pub(super) fn checked_filter_writes(
     let patch = patch
         .map(|Object(patch)| -> Result<_, ApiError> {
             compiles(&patch.filter)?;
-            let hasher = fyrr_reader::storage::Hasher::new(config);
+            let hasher = fyrr_storage::Hasher::new(config);
             let tokens = crate::apply::SourceTokens::new(config, &hasher, API_SOURCE_ID);
             let values = patch_values(Row::new(patch.set, config, text_key), config, &tokens)?;
             // A text needs the vector of its own for each document.
@@ -915,7 +915,7 @@ pub(super) fn checked(
         });
     }
     let mut patches = Vec::with_capacity(body.patches.0.len());
-    let hasher = fyrr_reader::storage::Hasher::new(config);
+    let hasher = fyrr_storage::Hasher::new(config);
     let tokens = crate::apply::SourceTokens::new(config, &hasher, API_SOURCE_ID);
     for raw in std::mem::take(&mut body.patches.0) {
         let (id, row) = Row::keyed(raw, config, text_key)?;

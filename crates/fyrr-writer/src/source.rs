@@ -10,7 +10,7 @@ use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::{PreparedEnvelope, chain_position};
 use fyrr_core::publication::{MAX_RETIRED_SOURCES, RetiredSource, ServingHead};
-use fyrr_reader::storage::{namespace_store, optional_head, pinned, sql};
+use fyrr_storage::{namespace_store, optional_head, pinned, sql};
 use object_store::ObjectStoreExt;
 
 /// Whether the published policy retires `source`.

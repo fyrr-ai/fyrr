@@ -6,7 +6,7 @@ use fyrr_core::config::Config;
 use fyrr_core::connector::{ConnectorBatch, CursorState, SyncKind};
 use fyrr_core::envelope::*;
 use fyrr_core::limits::{Json, digest_json};
-use fyrr_reader::storage::namespace_store;
+use fyrr_storage::namespace_store;
 
 /// A members part or a listing part, as one envelope that moves the cursor,
 /// unless it ends a read. The cursor write after a listing part confirms it;

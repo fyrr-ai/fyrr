@@ -59,12 +59,12 @@ pub(super) fn writer(config: &Path, keys: &[&Key]) -> Command {
 /// The identity generation the serving head names, and the identity.
 pub(super) async fn identity(config: &Path) -> (u64, fyrr_core::identity::IdentityArtifact) {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .expect("namespace head");
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let identity = fyrr_reader::storage::read_contract(
+    let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let identity = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!("{root}/{}", head.identity.object)),
     )

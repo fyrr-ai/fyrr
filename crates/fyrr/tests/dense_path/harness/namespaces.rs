@@ -83,7 +83,7 @@ pub(super) async fn export_namespace(
     use futures::TryStreamExt;
     let objects: Vec<_> = store.list(Some(namespace)).try_collect().await.unwrap();
     for object in objects {
-        let relative = fyrr_reader::storage::relative_path(&object.location, namespace);
+        let relative = fyrr_storage::relative_path(&object.location, namespace);
         let path = export.join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(

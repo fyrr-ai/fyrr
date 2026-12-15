@@ -6,7 +6,7 @@ use super::{Extent, append_indexes, compaction_fits, lineage, publish};
 use crate::{commit, lease::LeaseGuard, prepare};
 use fyrr_core::config::Config;
 use fyrr_core::publication::ServingHead;
-use fyrr_reader::storage::dataset_uri;
+use fyrr_storage::dataset_uri;
 use lance::Dataset;
 use lance::dataset::optimize::{CompactionOptions, CompactionTask, plan_compaction};
 use lance::dataset::transaction::{Operation, RewriteGroup};
@@ -71,7 +71,7 @@ pub(super) async fn compaction_tasks(
     let size = |fragment: &Fragment| Extent {
         fragments: 1,
         rows: fragment.physical_rows.unwrap_or(0) as u64,
-        bytes: fyrr_reader::storage::data_bytes(fragment),
+        bytes: fyrr_storage::data_bytes(fragment),
     };
     // shortcut: a fragment with deletions is rewritten whole, since its deleted rows must leave
     // storage. It holds at most 50,000 rows (`write::MAX_ROWS`) or, once compacted,
@@ -87,8 +87,7 @@ pub(super) async fn compaction_tasks(
     }
     let joins = selected.is_empty();
     if joins {
-        let small =
-            |f: &&Fragment| old(f.id) && size(f).rows < fyrr_reader::storage::group_max_rows();
+        let small = |f: &&Fragment| old(f.id) && size(f).rows < fyrr_storage::group_max_rows();
         selected.extend(fragments.iter().filter(small).map(|f| f.id));
     }
     let options = CompactionOptions {

@@ -139,8 +139,8 @@ pub(super) fn prepare_version(
                 pin.expire(age, config.writer.purge_window.as_duration());
                 #[cfg(feature = "test-store")]
                 if trigger != Trigger::Reload
-                    && crate::storage::test_store::version_check()
-                        == Some(crate::storage::test_store::VersionCheck::Held)
+                    && fyrr_storage::test_store::version_check()
+                        == Some(fyrr_storage::test_store::VersionCheck::Held)
                 {
                     let policy: Arc<fyrr_core::publication::PolicyArtifact> =
                         crate::head_cache::artifact(

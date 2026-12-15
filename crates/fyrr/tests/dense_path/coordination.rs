@@ -269,7 +269,7 @@ async fn coordination_stale_publish_preserves_authoritative_head(backend: Backen
     let (config, root) = setup_on(backend);
     success(&config, &["writer", "namespace", "create"]);
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns.join("head.json");
     // On S3 a proxy also records the conditional write's HTTP status.
     let statuses = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -371,7 +371,7 @@ async fn coordination_live_holder_is_busy_then_fenced_after_expiry(backend: Back
     success(&config, &["writer", "namespace", "create"]);
     worker_sync(&config, &["allowed"]);
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let path = ns.join("head.json");
     // Held without keepalive, so it expires one minute later.
     let holder = LeaseGuard::acquire(&loaded.config).await.unwrap();
@@ -433,7 +433,7 @@ async fn coordination_foreign_native_commit_cannot_publish_head_on_real_s3() {
     std::fs::remove_file(root.join("sources/0.txt")).unwrap();
     worker_sync(&worker, &["allowed"]);
     let loaded = fyrr_core::config::load(&committer).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let bucket = std::env::var("FYRR_TEST_S3_BUCKET").unwrap();
     let encoded_ns = ns.as_ref().replace('(', "%28").replace(')', "%29");
     let prefix = format!("PUT /{bucket}/{encoded_ns}/publications/");
@@ -465,7 +465,7 @@ async fn coordination_foreign_native_commit_cannot_publish_head_on_real_s3() {
     .unwrap();
     let process = CommitProcess::spawn(&proxied, Arc::new(AtomicBool::new(false)));
     let pending: ContentManifest = parse_contract(&gate.entered()).unwrap();
-    let stored: ContentManifest = fyrr_reader::storage::read_contract(
+    let stored: ContentManifest = fyrr_storage::read_contract(
         store.as_ref(),
         &ns.clone()
             .join("publications")
@@ -477,8 +477,8 @@ async fn coordination_foreign_native_commit_cannot_publish_head_on_real_s3() {
     let held = publication(&committer).await.0;
     assert_eq!(held.content, before.content);
     assert!(held.lease.as_ref().unwrap().expires_at > fyrr_core::clock::now());
-    let mut native = fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
+    let mut native = fyrr_storage::open_version(
+        &fyrr_storage::dataset_uri(&loaded.config),
         loaded
             .config
             .storage
@@ -533,7 +533,7 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
     use object_store::{PutMode, PutOptions, UpdateVersion};
     let (config, _root) = setup_on(Backend::S3);
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let key = namespace.clone().join("cas/head.json");
     let create = |body: &'static [u8]| {
         store.put_opts(
@@ -629,7 +629,7 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
     )
     .unwrap();
     let observed_config = fyrr_core::config::load(&observed_config).unwrap();
-    let (observed, _) = fyrr_reader::storage::namespace_store(&observed_config.config).unwrap();
+    let (observed, _) = fyrr_storage::namespace_store(&observed_config.config).unwrap();
     let objects: Vec<_> = observed.list(Some(&prefix)).try_collect().await.unwrap();
     assert_eq!(
         objects.len(),
@@ -716,7 +716,7 @@ async fn s3_every_written_object_is_logged_and_carries_the_kms_key() {
         .map(|record| record["key_sha256"].as_str().unwrap().to_owned())
         .collect();
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let objects: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
     for suffix in ["/head.json", ".lance", ".manifest"] {
         assert!(

@@ -35,7 +35,7 @@ impl Limits {
         source: &fyrr_core::config::SourceConfig,
     ) -> Self {
         Self {
-            max_rows: fyrr_reader::storage::group_max_rows().min(256),
+            max_rows: fyrr_storage::group_max_rows().min(256),
             max_bytes: config.writer.envelope_max_bytes().as_u64(),
             document_max_bytes: config.writer.document_max_bytes.as_u64(),
             row_error: source.row_error,

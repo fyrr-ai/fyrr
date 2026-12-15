@@ -1037,7 +1037,7 @@ impl MirrorStore {
         size: u64,
         tag: &HeaderTag,
     ) -> Result<Option<Pages>> {
-        let generation = crate::storage::random_tag()
+        let generation = fyrr_storage::random_tag()
             .map_err(|_| Self::failure())?
             .to_be_bytes();
         let header = Self::header(size, generation, tag);

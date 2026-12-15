@@ -40,7 +40,7 @@ async fn stored_content(
     let mut stored: Vec<fyrr_core::envelope::PreparedEnvelope> = Vec::new();
     for object in listed.objects {
         stored.push(
-            fyrr_reader::storage::read_contract(store, &object.location)
+            fyrr_storage::read_contract(store, &object.location)
                 .await
                 .unwrap(),
         );
@@ -52,10 +52,7 @@ async fn stored_content(
 async fn all_pending(
     config: &fyrr_core::config::Config,
 ) -> Vec<fyrr_core::envelope::PreparedEnvelope> {
-    let head = fyrr_reader::storage::optional_head(config)
-        .await
-        .unwrap()
-        .unwrap();
+    let head = fyrr_storage::optional_head(config).await.unwrap().unwrap();
     fyrr_writer::commit::pending(config, &head).await.unwrap()
 }
 
@@ -83,7 +80,7 @@ async fn published_envelopes(
     let mut applied = BTreeSet::new();
     for object in listed.objects {
         let manifest: fyrr_core::publication::ContentManifest =
-            fyrr_reader::storage::read_contract(store, &object.location)
+            fyrr_storage::read_contract(store, &object.location)
                 .await
                 .unwrap();
         applied.extend(manifest.envelope_ids);
@@ -201,7 +198,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     assert!(String::from_utf8_lossy(&failed.stdout).contains("sync_lease_lost"));
     assert!(!String::from_utf8_lossy(&failed.stdout).contains("batch_rejected"));
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, path) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, path) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let stored = stored_content(store.as_ref(), &path).await;
     assert_eq!(stored.len(), 1, "envelope PUT succeeded");
     let unconfirmed = &stored[0].envelope_id;
@@ -394,7 +391,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     synced(&config);
     assert_eq!(pending_content(&loaded.config).await.len(), 3);
     let sequence = async || {
-        fyrr_reader::storage::optional_head(&loaded.config)
+        fyrr_storage::optional_head(&loaded.config)
             .await
             .unwrap()
             .unwrap()
@@ -489,12 +486,12 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     );
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("authorization_unavailable"));
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
+    let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
-    let dataset = fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
+    let dataset = fyrr_storage::open_version(
+        &fyrr_storage::dataset_uri(&loaded.config),
         loaded
             .config
             .storage
@@ -517,7 +514,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         2,
         "the document and the tombstone of 1.txt"
     );
-    let new_token = fyrr_reader::storage::hash_principal(&loaded.config, "tok", "grp:new").unwrap();
+    let new_token = fyrr_storage::hash_principal(&loaded.config, "tok", "grp:new").unwrap();
     assert_eq!(
         dataset
             .count_rows(Some(format!("array_has(readers, '{}')", new_token)))
@@ -552,7 +549,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         format!(
             "{}:{}",
             loaded.config.storage.endpoint.as_deref().unwrap_or(""),
-            fyrr_reader::storage::dataset_uri(&loaded.config)
+            fyrr_storage::dataset_uri(&loaded.config)
         )
         .as_bytes(),
     ));
@@ -691,9 +688,7 @@ async fn cursor_state(
     store: &dyn object_store::ObjectStore,
     path: &object_store::path::Path,
 ) -> fyrr_core::connector::CursorState {
-    fyrr_reader::storage::read_contract(store, path)
-        .await
-        .unwrap()
+    fyrr_storage::read_contract(store, path).await.unwrap()
 }
 
 /// A published one-document namespace whose configuration is what `edit` makes of

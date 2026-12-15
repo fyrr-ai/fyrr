@@ -667,7 +667,7 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
     let directory = async || {
         use futures::TryStreamExt;
         let loaded = fyrr_core::config::load(&commit).unwrap();
-        let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let listed: Vec<_> = store
             .list(Some(&root.clone().join("directory")))
             .try_collect()
@@ -675,7 +675,7 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
             .unwrap();
         listed
             .iter()
-            .map(|o| fyrr_reader::storage::relative_path(&o.location, &root))
+            .map(|o| fyrr_storage::relative_path(&o.location, &root))
             .collect::<std::collections::BTreeSet<_>>()
     };
     let stored = directory().await;
@@ -1090,14 +1090,14 @@ impl Service {
     async fn requests_between(&self, config: &Path, from: u64, to: u64) -> Vec<String> {
         use futures::TryStreamExt;
         let loaded = fyrr_core::config::load(config).unwrap();
-        let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
         let listed: Vec<_> = store.list(Some(&root)).try_collect().await.unwrap();
         let mut kinds = std::collections::BTreeMap::new();
         for meta in listed {
             let key = fyrr_core::limits::digest(meta.location.as_ref().as_bytes())
                 .trim_start_matches("sha256:")
                 .to_owned();
-            let object = fyrr_reader::storage::relative_path(&meta.location, &root);
+            let object = fyrr_storage::relative_path(&meta.location, &root);
             kinds.insert(key, object_kind(&object));
         }
         let key = fyrr_core::limits::digest(root.clone().join("head.json").as_ref().as_bytes())

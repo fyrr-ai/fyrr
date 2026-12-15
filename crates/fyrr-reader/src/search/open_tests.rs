@@ -1,7 +1,7 @@
 //! The independent reads and index opens of a reader start run together, in
 //! the time of one round, and report the failure a sequential start reports.
 use super::*;
-use crate::storage::test_store::latency::LatencyStore;
+use fyrr_storage::test_store::latency::LatencyStore;
 use object_store::ObjectStoreExt;
 use std::time::Duration;
 
