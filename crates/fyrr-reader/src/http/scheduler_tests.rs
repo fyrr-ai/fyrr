@@ -379,7 +379,7 @@ async fn an_open_under_way_is_not_an_open_namespace_on_storage() {
     assert_eq!(gauge(), Some(1), "only the configured namespace is open");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[ignore = "the published siblings of the HTTP memory budget fixture"]
 async fn an_exhausted_open_only_evicts_an_idle_namespace_on_storage() {
     let (namespaces, budget) = open_namespaces().await;
@@ -393,7 +393,37 @@ async fn an_exhausted_open_only_evicts_an_idle_namespace_on_storage() {
         .clone()
         .try_acquire_many_owned(budget.permits.available_permits().try_into().unwrap())
         .unwrap();
-    assert_eq!(namespaces.get(&third).await.err(), Some(Busy));
+    // Hold initialization while three callers join one attempt. Dropping
+    // a caller must not let its detached task retry a failed open.
+    let attempt = namespaces.cell(&third, true).unwrap().unwrap();
+    let [first_waiter, second_waiter, cancelled] = {
+        let gate = attempt.get_or_init(std::future::pending);
+        tokio::pin!(gate);
+        assert!(futures::poll!(&mut gate).is_pending());
+        let waiters = std::array::from_fn(|_| {
+            let (namespaces, name) = (namespaces.clone(), third.clone());
+            tokio::spawn(async move { namespaces.get(&name).await.err() })
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // The map and this test each hold one more reference.
+            while Arc::strong_count(&attempt) < waiters.len() + 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        waiters[2].abort();
+        waiters
+    };
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    for waiter in [first_waiter, second_waiter] {
+        assert_eq!(waiter.await.unwrap(), Some(Busy));
+    }
+    assert!(
+        attempt.get().is_some(),
+        "open failure lost to another waiter"
+    );
+    assert!(namespaces.cell(&third, false).unwrap().is_none());
     let former = Arc::downgrade(&idle);
     drop(idle);
     assert!(namespaces.get(&third).await.unwrap().is_some());
