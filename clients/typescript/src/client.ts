@@ -244,6 +244,7 @@ export class Client {
     options: IterDocumentsOptions = {},
   ): AsyncGenerator<SearchHit, void, undefined> {
     const { filter, pageSize = 1000, consistency } = options;
+    if (filter) checkScanFilter(filter);
     let after: DocumentKey | undefined;
     for (;;) {
       const { hits } = await this.query(namespace, scanRequest(after, filter, pageSize, consistency));
@@ -262,7 +263,7 @@ export class Client {
     let body: string | undefined;
     if (route.body !== undefined) {
       headers["Content-Type"] = "application/json";
-      body = encode(route.body);
+      body = JSON.stringify(route.body, serialize);
     }
     for (let attempt = 0; ; attempt++) {
       let response: TransportResponse | undefined;
@@ -424,17 +425,6 @@ function parse(text: string): unknown {
   return LONG_INTEGER.test(text) ? JSON.parse(text, revive as Parameters<typeof JSON.parse>[1]) : JSON.parse(text);
 }
 
-/** A request body as JSON. The replacer, which runs once per value, only for a body with a `bigint`. */
-function encode(body: unknown): string {
-  try {
-    return JSON.stringify(body);
-  } catch (error) {
-    // `JSON.stringify` throws a TypeError on a bigint; any other failure fails again below.
-    if (!(error instanceof TypeError)) throw error;
-  }
-  return JSON.stringify(body, serialize);
-}
-
 /** An integer that a `number` cannot hold exactly is a `bigint`; the text of the answer says. */
 function revive(_key: string, value: unknown, context?: { source?: string }): unknown {
   if (
@@ -448,8 +438,9 @@ function revive(_key: string, value: unknown, context?: { source?: string }): un
   return value;
 }
 
-/** A `bigint` is written as the integer it is: `JSON.stringify` alone throws on it. */
+/** Preserve integers and refuse numbers that JSON would turn into a clearing null. */
 function serialize(_key: string, value: unknown): unknown {
+  if (typeof value === "number" && !Number.isFinite(value)) throw new TypeError("request numbers must be finite");
   return typeof value === "bigint" ? (JSON as unknown as RawJson).rawJSON(value.toString()) : value;
 }
 
@@ -547,6 +538,19 @@ export const nodeTransport: Transport = (request) =>
 
 function namespacePath(namespace: string): string {
   return `/v1/namespaces/${encodeURIComponent(namespace)}`;
+}
+
+function checkScanFilter(tree: Filter): void {
+  // The next page adds an outer AND and a five-node key comparison.
+  let remaining = 64 - 6;
+  function visit(node: Filter, depth: number): void {
+    if (remaining-- === 0 || depth > 16) throw new RangeError("filter leaves too little room for pagination");
+    if ("not" in node) visit(node.not, depth + 1);
+    else if ("and" in node || "or" in node) {
+      for (const child of "and" in node ? node.and : node.or) visit(child, depth + 1);
+    }
+  }
+  visit(tree, 2);
 }
 
 /** The next page of a scan by the document key (docs/mcp-tools.md, Paging and scanning). */

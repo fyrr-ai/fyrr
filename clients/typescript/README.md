@@ -133,7 +133,9 @@ connect timeout above, or as the `TimeoutError` of the timeout.
 (at most 1000) and yields every document the key may read once, as the hits of
 a `query` with `output: "metadata"`; read the text with `fetch`. Pages are not
 a snapshot: documents written during the scan may or may not appear. `filter`
-narrows the scan.
+narrows the scan. The filter can have up to 58 nodes in 15 levels. The iterator
+reserves six nodes and one level for the next page and rejects larger filters
+before reading the first page.
 
 `iterNamespaces` lists the names that start with `prefix` in name order. The
 API answers `too_many_namespaces` above 10,000 names; the helper then lists
