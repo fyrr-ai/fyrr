@@ -1,4 +1,6 @@
 //! Bounded operator diagnostics; storage payloads never enter log output.
+use fyrr_core::config::{Config, PermissionsMode, SourceConfig};
+use fyrr_core::connector::SyncKind;
 use fyrr_reader::metrics::Metric;
 use object_store::Error;
 
@@ -39,6 +41,93 @@ pub(crate) static SIDECAR_QUEUE_AGE: Metric = Metric::histogram(
     "fyrr_writer_sidecar_queue_age_seconds",
     "Time from a file's sidecar job being queued to its sidecar written: how long a published file above 1 MiB had none.",
 );
+
+static OLDEST_SOURCE_READ: Metric = Metric::gauge(
+    "fyrr_writer_oldest_source_read_timestamp_seconds",
+    "Oldest known successful upstream read by kind, in Unix seconds, or zero if none known. Does not indicate publication.",
+);
+static MISSING_SOURCE_READS: Metric = Metric::gauge(
+    "fyrr_writer_missing_source_reads",
+    "Active sources without a known successful upstream read by kind.",
+);
+
+/// The scheduled reads that both status and the service report.
+pub(crate) fn read_kinds(source: &SourceConfig) -> impl Iterator<Item = SyncKind> {
+    [
+        (SyncKind::Permissions, source.intervals.permissions),
+        (SyncKind::Members, source.intervals.members),
+    ]
+    .into_iter()
+    .filter_map(move |(kind, interval)| {
+        (source.permissions == PermissionsMode::Sync && interval.is_some()).then_some(kind)
+    })
+}
+
+/// Owned by the supervisor. A zero is unknown until a worker confirms a
+/// completed cursor. Source indexes refer only to this service's configuration.
+pub(crate) struct SourceReads(std::collections::BTreeMap<(usize, SyncKind), i64>);
+
+impl SourceReads {
+    pub(crate) fn new(config: &Config) -> Self {
+        let reads = Self(
+            config
+                .sources
+                .iter()
+                .enumerate()
+                .flat_map(|(i, source)| read_kinds(source).map(move |kind| ((i, kind), 0)))
+                .collect(),
+        );
+        reads.export();
+        reads
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        index: usize,
+        report: &crate::sync::PreparedReport,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let mut changed = false;
+        for outcome in report.kinds.iter().flatten() {
+            if outcome.error == Some(crate::WriterError::SourceRetired) {
+                for kind in [SyncKind::Permissions, SyncKind::Members] {
+                    changed |= self.0.remove(&(index, kind)).is_some();
+                }
+                break;
+            }
+            if outcome.error.is_none()
+                && let Some(at) = outcome.last_read_at
+                && at <= now
+                && let Some(previous) = self.0.get_mut(&(index, outcome.kind))
+            {
+                changed |= *previous != at.timestamp();
+                *previous = at.timestamp().max(0);
+            }
+        }
+        if changed {
+            self.export();
+        }
+    }
+
+    fn export(&self) {
+        for kind in [SyncKind::Permissions, SyncKind::Members] {
+            let mut oldest = None;
+            let mut missing = 0;
+            for (&(_, name), &stamp) in &self.0 {
+                if name == kind {
+                    if stamp == 0 {
+                        missing += 1;
+                    } else {
+                        oldest = Some(stamp.min(oldest.unwrap_or(stamp)));
+                    }
+                }
+            }
+            let labels = &[("kind", kind.as_str())];
+            fyrr_reader::metrics::set(&OLDEST_SOURCE_READ, labels, oldest.unwrap_or(0));
+            fyrr_reader::metrics::set(&MISSING_SOURCE_READS, labels, missing);
+        }
+    }
+}
 
 /// The last pending count of each namespace, which [`PENDING_ENVELOPES`] sums.
 static PENDING: std::sync::Mutex<std::collections::BTreeMap<String, i64>> =

@@ -142,7 +142,7 @@ pub(super) async fn idle_until(
     source: &fyrr_core::config::SourceConfig,
     kind: SyncKind,
     cache: &mut CommandCache,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+) -> Result<Option<KindOutcome>> {
     let Some(state) = crate::sync_lease::CursorLease::peek(config, &source.id, kind).await? else {
         return Ok(None);
     };
@@ -164,7 +164,7 @@ pub(super) async fn idle_until(
     {
         return Ok(None);
     }
-    Ok(next_due(source, kind, &state))
+    Ok(next_due(source, kind, &state).map(|next| not_due(kind, &state, Some(next))))
 }
 
 fn content_bytes_of(payload: &fyrr_core::envelope::ContentPayload) -> u64 {

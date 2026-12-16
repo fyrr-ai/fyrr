@@ -67,6 +67,7 @@ pub(super) fn run(
     timeout: Duration,
     stopped: &AtomicBool,
     observed: &AtomicU64,
+    mut reads: Option<crate::telemetry::SourceReads>,
 ) {
     let memory = config.writer.worker_memory_max_bytes.as_u64();
     let embedding_cap = config.embedding.spend.as_ref().map(|s| s.limit_microusd);
@@ -97,7 +98,15 @@ pub(super) fn run(
         running.retain_mut(|(i, worker)| match worker.poll() {
             Ok(None) => true,
             result => {
-                schedules[*i].finish(&config.sources[*i], now, result);
+                let source = &config.sources[*i];
+                if let Some(reads) = &mut reads
+                    && let Ok(Some(outcome)) = &result
+                    && let Some(line) = outcome.result_line()
+                    && let Some(report) = crate::sync::prepared_report(&source.id, line)
+                {
+                    reads.observe(*i, &report, fyrr_core::clock::now());
+                }
+                schedules[*i].finish(source, now, result);
                 false
             }
         });

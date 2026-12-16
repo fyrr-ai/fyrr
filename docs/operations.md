@@ -106,6 +106,8 @@ every label has a few fixed values.
 | writer | `fyrr_writer_publications_total` | Content publications: each new manifest version, from a commit group or a maintenance run. A change of the head without one, such as a rejection before the first version, is not counted. |
 | writer | `fyrr_writer_commit_rounds_total{outcome}` | Commit rounds: `published` (at least one publication), `idle`, `busy` or `failed`. An idle round can include [API writes](http-api.md#write-documents) that skipped every change. Count skipped changes from the responses. |
 | writer | `fyrr_writer_commit_duration_seconds` | Histogram of the duration of the rounds that published; a round may publish several groups. |
+| writer | `fyrr_writer_oldest_source_read_timestamp_seconds{kind}` | Oldest known successful upstream read in Unix seconds for `permissions` or `members`, zero when none is known. |
+| writer | `fyrr_writer_missing_source_reads{kind}` | Number of active sources with no known successful read of that kind. |
 | writer | `fyrr_writer_pending_envelopes` | Envelopes waiting, summed over the namespaces the writer committed, each as of its last read; an idle round does not read them again. |
 | writer | `fyrr_writer_maintenance_steps_total{step}` | Maintenance steps done: `compaction` or `index_merge`. |
 | writer | `fyrr_writer_rejected_envelopes_total` | Envelopes the committer rejected. |
@@ -113,10 +115,67 @@ every label has a few fixed values.
 | writer | `fyrr_writer_sidecar_queue_age_seconds` | Histogram of the time from a sidecar's job being queued to its sidecar being written. |
 | writer | `fyrr_writer_file_read_backs_total` | Files a publication read back to take their digest (`FileRef.digest`): written by an earlier process that stopped, or copied by Lance on the server. A file this process wrote, or one a worker prepared, is never read back. |
 
-Histogram buckets are 5 ms to 120 s. The metrics count since the process
-started. One that has not counted yet is absent, not `0`: a fresh process does not
-serve, for example, `fyrr_reader_mirror_evictions_total` or
+Histogram buckets are 5 ms to 120 s. Counters reset on restart and stay
+absent until their first update. For example, a fresh process does not serve
+`fyrr_reader_mirror_evictions_total` or
 `fyrr_writer_rejected_envelopes_total`.
+
+### Alert on source reads
+
+Scrape each `fyrr writer serve` instance. The two gauges cover the sources in
+its startup configuration with `permissions = "sync"` and an interval for
+the kind. Both start at zero for a kind with no such sources. Removing a
+source or changing its mode takes effect on restart. A configured source
+drops out of both gauges when its worker reports retirement. Until then
+(even if provider startup fails) the service counts it conservatively.
+
+After a restart every configured read starts as missing. A worker reports
+the cursor timestamp after a complete read, including one that found no
+changes. A worker that skips a read because it is not due reports the
+existing cursor timestamp. A failed or partial read leaves the previous
+observation in place, or the read missing if none was known. Each process
+learns about other writers' reads only when its own workers observe them.
+Keep the instance label. Summing counts can double count sources and taking
+the newest timestamp across writers can hide a stalled writer. Scrapes
+read only memory.
+
+This example assumes five-minute intervals and allows ten minutes since
+completion and two minutes for worker startup. Adjust the limits for the
+slowest expected read of each kind. Keep the clocks synchronized. Set the
+job name to your scrape job and monitor each expected target if discovery
+can drop individual instances.
+
+```yaml
+groups:
+  - name: fyrr-writer
+    rules:
+      - alert: FyrrWriterUnavailable
+        expr: up{job="fyrr-writer"} == 0 or absent(up{job="fyrr-writer"})
+        for: 2m
+      - alert: FyrrSourceReadMissing
+        expr: fyrr_writer_missing_source_reads{job="fyrr-writer"} > 0
+        for: 2m
+      - alert: FyrrSourceReadStale
+        expr: time() - (fyrr_writer_oldest_source_read_timestamp_seconds{job="fyrr-writer"} > 0) > 600
+```
+
+1. **Source lag.** Run `fyrr writer status` with the affected writer's
+   configuration. Find the alert's `kind` in `source_reads` and look for a
+   null `last_read_at` or the highest `age_ms`. Match `source_id` to
+   `event=worker_failed` and its retry time. Status reads storage, so it
+   can show a read another writer completed. `unsynced_source_inputs` and
+   `unsynced_sources` indicate configuration drift. A successful content
+   sync says nothing about either rights read.
+2. **Publication lag.** A completed read can still have unpublished changes.
+   Check `pending_envelopes`, `blocked_sources`, rejections and commit
+   failures on the committer. Check the published `content_sequence` and
+   `directory.identity_generation`. An unchanged read needs no publication.
+3. **Reader lag.** Once the change is published, check `/readyz` and retry
+   the affected request with `consistency: "strong"`. This checks the
+   serving head, never the upstream source. The
+   [revocation bound](security.md#revocation) starts at publication and
+   defaults to 60 seconds. If the source cannot be refreshed and access
+   must end, retire the source.
 
 ## Vector recall
 

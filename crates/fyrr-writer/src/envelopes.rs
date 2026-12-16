@@ -32,15 +32,9 @@ async fn source_reads(
     let mut targets = config
         .sources
         .iter()
-        .filter(|s| s.permissions == fyrr_core::config::PermissionsMode::Sync)
         .filter(|s| !policy.retired_sources.contains_key(&s.id))
         .flat_map(|source| {
-            [
-                (SyncKind::Permissions, source.intervals.permissions),
-                (SyncKind::Members, source.intervals.members),
-            ]
-            .into_iter()
-            .filter_map(move |(kind, interval)| interval.map(|_| (source.id.as_str(), kind)))
+            crate::telemetry::read_kinds(source).map(|kind| (source.id.as_str(), kind))
         });
     let mut in_flight = futures::stream::FuturesOrdered::new();
     let mut reads = Vec::new();

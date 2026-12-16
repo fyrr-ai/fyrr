@@ -159,7 +159,9 @@ plan for:
   stop serving it.
 - The writer reports the age of the last successful permission and member read
   per source in `fyrr writer status` (`source_reads`, null when no read ever
-  completed); alert on it. The reader never uses it.
+  completed). [Alert on missing or stale reads](operations.md#alert-on-source-reads)
+  and an unavailable writer. A successful read can still await publication.
+  The reader never uses these timestamps.
 - A retired source (`fyrr writer source retire`) is denied by every reader
   once it has read the serving head again. A namespace of connector sources
   is never restored, so no restore brings back a revoked grant; a restore of
