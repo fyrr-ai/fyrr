@@ -163,7 +163,16 @@ pub async fn head_in(
     store: &dyn ObjectStore,
     root: &Path,
 ) -> Result<Option<fyrr_core::publication::ServingHead>, StorageError> {
-    let bytes = match store.get(&root.clone().join("head.json")).await {
+    read_optional_contract(store, &root.clone().join("head.json")).await
+}
+
+/// [`read_contract`], with `None` when the store answers that there is no
+/// object at `path`.
+pub async fn read_optional_contract<T: Contract>(
+    store: &dyn ObjectStore,
+    path: &Path,
+) -> Result<Option<T>, StorageError> {
+    let bytes = match store.get(path).await {
         Ok(result) => result
             .bytes()
             .await

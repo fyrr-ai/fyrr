@@ -1427,6 +1427,17 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   rows as stored. To apply the rule to every row, [publish a fresh
   namespace alongside the old one](docs/operations.md#upgrades). Sync the
   sources, commit and verify the new namespace before switching readers.
+- When the namespace was deleted, or deleted and created again, while several
+  of the reader's head reads were in flight, the read that ended last decided:
+  until the head aged out, the reader could hold the deleted namespace's head
+  or keep the new one out, and within one incarnation an older head could
+  replace a newer one. The reader now holds a head only when no overlapping
+  read saw another incarnation or no head. A read that leaves both reads the
+  head once more; if that read leaves both too, the request answers
+  `503 storage_unavailable`. A head read that saw an older head than one the
+  reader already has now returns the newer one instead of the older head or
+  `503 storage_unavailable`. A request is answered from the held head only
+  where it was before, so a publication is never seen later than before.
 - Over HTTP, a `fetch` cursor worked for every subject of one principal, so the
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the

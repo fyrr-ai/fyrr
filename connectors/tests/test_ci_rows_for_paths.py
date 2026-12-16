@@ -103,6 +103,10 @@ loader.exec_module(rows)
         # A generation's open and its Lance dataset: the reader's `local storage`
         # rows, whose prewarm and request budgets count what they read.
         (["crates/fyrr-reader/src/search/open.rs"], READ + STORAGE_READER),
+        # The serving head's cache: the reader's `local storage` rows, which
+        # read the head under running version checks.
+        (["crates/fyrr-reader/src/head_cache.rs"], READ + STORAGE_READER),
+        (["crates/fyrr-reader/src/head_cache/order.rs"], READ + STORAGE_READER),
         (["crates/fyrr-storage/src/dataset.rs"], READ + STORAGE_READER),
         (
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
@@ -227,6 +231,8 @@ loader.exec_module(rows)
         "reader-storage-local",
         "reader-storage-other",
         "reader-open",
+        "reader-head-cache",
+        "reader-head-cache-module",
         "reader-dataset",
         "writer",
         "writer-copy",
