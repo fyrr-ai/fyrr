@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Check judged passages and held-out vector neighbors against local fyrr."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from benchlib import Server, free_address
+
+ROOT = Path(__file__).resolve().parent.parent
+PATH = "/v1/namespaces/eval/"
+READERS = ("ann", "ben")
+MODES = ("lexical", "vector", "hybrid")
+K = 10
+DIM = 64
+IDENTIFIERS = {
+    "ascii39": "a" * 39,
+    "sha1": "0123456789abcdef" * 2 + "01234567",
+    "digits64": "7" * 64,
+    "utf8": "ř" * 20,
+}
+# Root, query, required passage, expected ranks by mode (0 = miss).
+CASES = [
+    (root, token, token, (int(root == "ascii39"), 1, 1))
+    for root, token in IDENTIFIERS.items()
+] + [
+    (
+        "paraphrase",
+        "Who pays for my train?",
+        "Finance reimburses rail fares.",
+        (0, 2, 2),
+    ),
+    ("title", "Solstice", "Doors open at noon.", (1, 2, 1)),
+    ("distractor", "Orchid", "The shipment arrives Friday.", (1, 1, 1)),
+    ("private", "Cobalt", "Only Ann approves Cobalt.", (1, 1, 1)),
+]
+
+
+def axis(i):
+    return [int(j == i) for j in range(DIM)]
+
+
+def corpus():
+    rows = {}
+
+    def add(root, text, vector, group="docs", readers=READERS, title=""):
+        rows[root] = {
+            "id": root,
+            "text": text,
+            "vector": vector,
+            "section": group,
+            "readers": ["usr:" + name for name in readers],
+            "title": title,
+        }
+
+    for i, (root, token) in enumerate(IDENTIFIERS.items()):
+        add(root, "Build " + token, axis(i))
+    add(
+        "paraphrase",
+        "Finance reimburses rail fares.",
+        [0] * 4 + [1, 0.25] + [0] * (DIM - 6),
+    )
+    add("decoy", "Rail timetables are online.", axis(4))
+    # Another notice is closer, so the lexical lane changes the hybrid rank.
+    add("notice", "Closing time is eight.", axis(5))
+    add(
+        "title",
+        "Doors open at noon.",
+        [0] * 5 + [1, 0, 0, 0.25] + [0] * (DIM - 9),
+        title="Solstice",
+    )
+    add(
+        "distractor",
+        "Orchid has a new logo. "
+        + "The design is unchanged. " * 5
+        + "The shipment arrives Friday.",
+        axis(6),
+    )
+    add("private", "Only Ann approves Cobalt.", axis(7), readers=("ann",))
+
+    for i in range(4):
+        add(f"other{i}", f"Lunch menu {i}", axis(10 + i))
+    rng = random.Random(1729)
+    for i in range(800):
+        add(
+            f"v{i}",
+            f"Note {i}",
+            [rng.uniform(-1, 1) for _ in range(DIM)],
+            "wide",
+            READERS if i % 8 else ("ann",),
+        )
+    for i in range(11):
+        add(f"t{i}", f"Tie {i}", axis(1), "tie")
+    return rows
+
+
+def post(server, key, route, **body):
+    status, answer, _ = server.call(
+        "POST", PATH + route, key, json.dumps(body).encode()
+    )
+    if status != 200:
+        raise RuntimeError(f"{route} HTTP {status} {answer}")
+    return answer
+
+
+@contextmanager
+def serve(base, env, role, address):
+    command = [*base, role, "serve"]
+    if role == "writer":
+        command.extend(["--jobs", "1"])
+    server = Server(address)
+    with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL) as child:
+        try:
+            for _ in range(600):
+                if child.poll() is not None:
+                    raise RuntimeError(f"{role} exited {child.returncode}")
+                try:
+                    status, _, _ = server.call(
+                        "GET", "/readyz", env["EVAL_ANN"], timeout=5
+                    )
+                    # Only the reader exposes readiness. The writer just needs to listen.
+                    if role == "writer" or status == 200:
+                        break
+                except ConnectionRefusedError:
+                    pass
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(f"{role} startup timeout")
+            yield server
+        finally:
+            child.terminate()
+
+
+def publish(binary, work, rows):
+    writer, reader = free_address(), free_address()
+    env = dict(
+        os.environ,
+        VIRTUAL_ENV=str(ROOT / "connectors/.venv"),
+        EVAL_HASH=secrets.token_hex(32),
+        EVAL_ENCRYPT=secrets.token_hex(32),
+        EVAL_OPERATOR=secrets.token_hex(16),
+    )
+    config = work / "fyrr.toml"
+    settings = f"""[namespace]
+name = "eval"
+dense_rq_bits = 4
+[namespace.write_api]
+open = false
+[storage]
+uri = "{(work / "storage").as_uri()}"
+[identity]
+hashing_key = {{ env = "EVAL_HASH" }}
+encryption_key = {{ env = "EVAL_ENCRYPT" }}
+[writer]
+threads = 2
+[writer.serve.admin]
+listen = "{writer}"
+operator_token = {{ env = "EVAL_OPERATOR" }}
+[reader]
+mirror_path = "{work / "mirror"}"
+mirror_max_bytes = 1073741824
+[reader.http]
+listen = "{reader}"
+public_url = "http://{reader}/mcp"
+user_requests_per_minute = 10000
+group_requests_per_minute = 10000
+"""
+    for name in ("writer", *READERS):
+        var = "EVAL_" + name.upper()
+        env[var] = "fyrr_key_" + secrets.token_hex(32)
+        settings += (
+            f'[[identity.api_keys]]\nname = "{name}"\nkey = {{ env = "{var}" }}\n'
+        )
+        settings += (
+            'roles = ["write"]\n' if name == "writer" else f'readers = ["usr:{name}"]\n'
+        )
+    config.write_text(settings)
+    base = [str(binary), "--config", str(config)]
+    subprocess.run(
+        [*base, "writer", "keys"], env=env, check=True, stdout=subprocess.DEVNULL
+    )
+    with serve(base, env, "writer", writer) as server:
+        result = post(
+            server,
+            env["EVAL_WRITER"],
+            "documents",
+            upserts=list(rows.values()),
+            settings={
+                "embedding": {"model": "fixture", "dimensions": DIM},
+                "attributes": {"section": "string", "title": "string"},
+                "attribute_indexes": {"title": {"full_text": True}},
+            },
+        )
+        if result["upserted"] != len(rows):
+            raise RuntimeError("incomplete publication")
+    return serve(base, env, "reader", reader), {
+        name: env["EVAL_" + name.upper()] for name in READERS
+    }
+
+
+class Evaluation:
+    def __init__(self, server, keys, rows):
+        self.server, self.keys, self.rows = server, keys, rows
+        self.publication = None
+
+    def read(self, name, route, **body):
+        answer = post(self.server, self.keys[name], route, consistency="strong", **body)
+        meta = answer["metadata"]
+        self.publication = self.publication or meta["publication_id"]
+        if (
+            not self.publication
+            or self.publication != meta["publication_id"]
+            or meta["degraded"]
+            or meta["stale_version"]
+            or (route == "fetch" and meta["omitted_bytes"])
+        ):
+            raise RuntimeError(f"{name} {route}: changed or degraded publication")
+        return answer
+
+    def eligible(self, name, group):
+        return {
+            root
+            for root, row in self.rows.items()
+            if row["section"] == group and "usr:" + name in row["readers"]
+        }
+
+    def query(self, name, group, **body):
+        result = self.read(
+            name,
+            "query",
+            filter={"field": "section", "op": "eq", "value": group},
+            **body,
+        )
+        hits = result["hits"]
+        eligible = self.eligible(name, group)
+        seen = set()
+        for hit in hits:
+            root = hit["root_id"]
+            if hit["source_id"] != "_api" or root not in eligible or root in seen:
+                raise RuntimeError(f"{name}: denied, filtered or duplicate hit {root}")
+            seen.add(root)
+        if len(hits) > body["limit"]:
+            raise RuntimeError("too many hits")
+        return hits, result["metadata"]["telemetry"]
+
+    def passage(self, name, hit):
+        root, text = hit["root_id"], hit["excerpt"]
+        record = root + ":0"
+        original = self.rows[root]["text"]
+        data = json.dumps(
+            ["_api", root, record, original], ensure_ascii=False, separators=(",", ":")
+        )
+        revision = "sha256:" + hashlib.sha256(data.encode()).hexdigest()
+        start, end = text["start"], text["end"]
+        if (
+            hit["revision"] != revision
+            or hit["record_id"] != record
+            or not 0 <= start < end <= len(original)
+            or original[start:end] != text["text"]
+        ):
+            raise RuntimeError(f"{name} {root}: invalid excerpt or revision")
+        window = {"record_id": record, "revision": revision, "start": start, "end": end}
+        answer = self.read(name, "fetch", source_id="_api", root_id=root, window=window)
+        (doc,) = answer["documents"]
+        (span,) = doc["records"]
+        if (
+            answer["document_changed"]
+            or answer["window"] != {"record_id": record, "start": start, "end": end}
+            or doc["source_id"] != "_api"
+            or doc["root_id"] != root
+            or span["record_id"] != record
+            or span["revision"] != revision
+            or span["text"] != text["text"]
+        ):
+            raise RuntimeError(f"{name} {root}: wrong fetch")
+        return span["text"]
+
+    def judged(self, name, mode, i, root, query, expected, ranks):
+        body = {"query": query, "limit": K, "text_hits": K, "excerpt_chars": 80}
+        if mode != "hybrid":
+            body["retrieval"] = mode
+        if mode != "lexical":
+            body["vector"] = axis(i)
+        if mode != "vector" and root == "title":
+            body["query_attributes"] = [{"attribute": "title"}]
+        hits, _ = self.query(name, "docs", **body)
+        rank = 0
+        correct = False
+        for position, hit in enumerate(hits, 1):
+            passage = self.passage(name, hit)
+            if hit["root_id"] == root:
+                rank = position
+                correct = expected in passage
+        denied = name == "ben" and root == "private"
+        wanted = 0 if denied else ranks[MODES.index(mode)]
+        if expected not in self.rows[root]["text"]:
+            raise RuntimeError(f"{root}: reference passage missing from corpus")
+        want_passage = wanted > 0 and root != "distractor"
+        if rank != wanted or correct != want_passage:
+            raise RuntimeError(
+                f"{name} {mode} {root}: rank={rank}, passage={correct}, "
+                f"expected rank={wanted}, passage={want_passage}"
+            )
+        if mode == "lexical" and len(hits) != (1 if wanted else 0):
+            raise RuntimeError(f"{name} {root}: unexpected lexical matches")
+        if denied:
+            return {"no_answer": True, "returned": len(hits)}
+        return {"rank": rank, "passage_revision": correct}
+
+    def neighbors(self, name, group, vector):
+        eligible = len(self.eligible(name, group))
+        expected = min(eligible, K)
+        body = {
+            "retrieval": "vector",
+            "vector": vector,
+            "output": "metadata",
+            "fields": {"scores": True},
+        }
+        reference, exact = self.query(name, group, **body, limit=K + 1, exact=True)
+        hits, telemetry = self.query(name, group, **body, limit=K)
+        fetched = telemetry.get("dense_candidates_fetched", 0)
+        exhaustive = exact.get("dense_candidates_fetched", 0)
+        if len(reference) != min(eligible, K + 1) or exhaustive != eligible:
+            raise RuntimeError("incomplete exact reference")
+        tied = (
+            len(reference) > K
+            and reference[K - 1]["distance"] == reference[K]["distance"]
+        )
+        overlap = len(
+            {h["root_id"] for h in hits} & {h["root_id"] for h in reference[:K]}
+        )
+
+        # dense.rs: filtered, warm and <= 1,200 rows. A scan fetches all
+        # eligible vectors. The four-bit index rescores 75 * 4 candidates.
+        if not eligible:
+            path = "empty"
+        elif fetched == eligible:
+            path = "exact"
+        elif fetched == 300 < eligible and not telemetry["unindexed_rows_scanned"]:
+            path = "ann"
+        else:
+            path = "unknown"
+        return {
+            "path": path,
+            "eligible": eligible,
+            "exact_fetched": exhaustive,
+            "fetched": fetched,
+            "returned": len(hits),
+            "expected": expected,
+            "cutoff_tie": tied,
+            "overlap": None if tied or not expected else overlap,
+        }
+
+
+def scores(cases):
+    ranks = [case["rank"] for case in cases]
+    count = len(cases)
+    return {
+        "n": count,
+        "recall_at_10": sum(bool(rank) for rank in ranks) / count,
+        "ndcg_at_10": sum(1 / math.log2(rank + 1) for rank in ranks if rank) / count,
+        "passage_revision_at_10": sum(case["passage_revision"] for case in cases)
+        / count,
+    }
+
+
+def relevance(ev, mode):
+    judged, unanswered = {}, {}
+    for name in READERS:
+        for i, case in enumerate(CASES):
+            root = case[0]
+            result = ev.judged(name, mode, i, *case)
+            if "no_answer" in result:
+                unanswered[name + "/" + root] = result["returned"]
+            else:
+                judged[name + "/" + root] = result
+    slices = {
+        root: scores([v for key, v in judged.items() if key.endswith("/" + root)])
+        for root, *_ in CASES
+    }
+    return {
+        "overall": scores(judged.values()),
+        "slices": slices,
+        "judgments": judged,
+        "no_answer": {"n": len(unanswered), "returned": unanswered},
+    }
+
+
+def held_out(ev):
+    cases, errors = {}, {}
+    rng = random.Random(1994)
+    paths = {"wide": "ann", "docs": "exact", "tie": "exact", "empty": "empty"}
+    for i in range(2):
+        vector = [rng.uniform(-1, 1) for _ in range(DIM)]
+        for name in READERS:
+            for group, path in paths.items():
+                key = f"{name}/{group}/{i}"
+                try:
+                    result = ev.neighbors(name, group, vector)
+                    cases[key] = result
+                    tied = group == "tie"
+                    if result["path"] != path or result["cutoff_tie"] != tied:
+                        errors[key] = f"expected {path} and tie={tied}"
+                except (RuntimeError, OSError, KeyError, ValueError) as error:
+                    errors[key] = str(error)
+
+    ann = [r for r in cases.values() if r["path"] == "ann" and not r["cutoff_tie"]]
+    expected = sum(r["expected"] for r in ann)
+    overlap = sum(r["overlap"] for r in ann)
+    return {
+        "queries": len(cases.keys() | errors.keys()),
+        "errors": errors,
+        "exact_fallbacks": sum(r["path"] == "exact" for r in cases.values()),
+        "empty": sum(not r["expected"] for r in cases.values()),
+        "cutoff_ties": sum(r["cutoff_tie"] for r in cases.values()),
+        "short": sum(r["returned"] < r["expected"] for r in cases.values()),
+        "zero_overlap": sum(r["overlap"] == 0 for r in cases.values()),
+        "ann": {
+            "n": len(ann),
+            "expected": expected,
+            "returned": sum(r["returned"] for r in ann),
+            "overlap": overlap,
+            "recall_at_10": overlap / expected if expected and not errors else None,
+        },
+        "cases": cases,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/fyrr")
+    args = parser.parse_args()
+    rows = corpus()
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
+        reader, keys = publish(args.binary.resolve(), Path(tmp).resolve(), rows)
+        with reader as server:
+            ev = Evaluation(server, keys, rows)
+            denied = ev.read("ben", "fetch", source_id="_api", root_id="private")
+            if denied["documents"]:
+                raise RuntimeError("ben fetched a denied document")
+            results = {mode: relevance(ev, mode) for mode in MODES}
+            vectors = held_out(ev)
+    report = {"rows": len(rows), "relevance": results, "held_out": vectors}
+    print(json.dumps(report, indent=2))
+    if vectors["errors"] or vectors["short"] or vectors["zero_overlap"]:
+        raise SystemExit("incomplete held-out check")
+
+
+if __name__ == "__main__":
+    main()
