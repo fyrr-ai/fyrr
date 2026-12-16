@@ -1322,7 +1322,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   head once more; if that read leaves both too, the request answers
   `503 storage_unavailable`. A head read that saw an older head than one the
   reader already has now returns the newer one instead of the older head or
-  `503 storage_unavailable`.
+  `503 storage_unavailable`. A request is answered from the held head only
+  where it was before, so a publication is never seen later than before.
 - Over HTTP, a `fetch` cursor worked for every subject of one principal, so the
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the

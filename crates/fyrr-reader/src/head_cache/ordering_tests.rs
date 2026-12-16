@@ -19,8 +19,8 @@
 //!   deletion it adds no GET and no refusal.
 //!
 //! The walk advances the clock before any read event, or (with equal instants
-//! allowed, as under tokio's paused clock) not. At most one read fails
-//! transiently per schedule. Not modelled: deployment keys (no incarnation, no
+//! allowed, as under tokio's paused clock) not. One read, or two (three in an
+//! ignored walk), fail transiently per schedule. Not modelled: deployment keys (no incarnation, no
 //! order between key sets), a head whose content, identity and policy move
 //! apart (one generation stands for all three), `force_read`, and the age
 //! limit that `read_for` and `read_strong` apply to what a read returns. The
@@ -29,7 +29,7 @@
 //! `a_newer_head_that_aged_out_is_not_served_to_a_check` and
 //! `a_head_no_read_holds_is_not_served_to_a_check`.
 
-use super::order::{Decision, Ended, Order, Seen, Snapshot};
+use super::order::{Decision, Ended, Handover, Order, Seen, Snapshot, hand_over, hand_over_strong};
 
 type Time = u32;
 
@@ -126,6 +126,8 @@ struct Setup {
     strong_first: bool,
     /// The store answers a missing head as it answers a failure.
     not_found_is_failure: bool,
+    /// How many reads may fail transiently.
+    failures: u8,
 }
 
 const SLOTS: usize = 8;
@@ -239,7 +241,7 @@ impl Walk<'_> {
                     continue;
                 };
                 let mut seen: Vec<Option<usize>> = (from..=ticked.current).map(Some).collect();
-                if ticked.failures == 0 {
+                if ticked.failures < self.setup.failures {
                     seen.push(None);
                 }
                 for seen in seen {
@@ -293,6 +295,7 @@ impl Walk<'_> {
             seen: self.seen(seen),
             first,
             clear_on_err,
+            extra: false,
         });
         sim.slots[i] = Slot::Done;
         sim.log.push(match seen {
@@ -344,7 +347,7 @@ impl Walk<'_> {
             };
             sim.log.push(format!("r{j}"));
         }
-        let held = sim.order.held().copied();
+        let held = sim.order.held().map(|(held, _)| *held);
         let stale = self.stale(held, sim.observed);
         let main_stale = self.stale(sim.main.held, sim.main_observed);
         sim.i1 |= stale;
@@ -381,11 +384,12 @@ impl Walk<'_> {
             seen,
             first: true,
             clear_on_err: true,
+            extra: false,
         });
         let settled = if version.deleted {
             last.held().is_none()
         } else {
-            decision == Decision::Hold && last.held() == Some(&version)
+            decision == Decision::Hold && last.held().map(|(held, _)| held) == Some(&version)
         };
         if !settled {
             t.l1 += 1;
@@ -441,12 +445,32 @@ const HISTORIES: &[(&str, bool, &[Version])] = &[
     ),
 ];
 
+/// A head deleted twice: the second deletion must not be taken for the first.
+const TWO_DELETIONS: &[(&str, bool, &[Version])] = &[
+    (
+        "A->gone->B->gone",
+        false,
+        &[head(0, 0, 0), gone(1), head(2, 1, 0), gone(3)],
+    ),
+    (
+        "A->gone->B->gone->C",
+        false,
+        &[
+            head(0, 0, 0),
+            gone(1),
+            head(2, 1, 0),
+            gone(3),
+            head(4, 2, 0),
+        ],
+    ),
+];
+
 /// Walks every history and checks the invariants. Returns main's I1 breaks,
 /// so a caller can see the oracle finds main's defects.
-fn check(setup: Setup) -> u64 {
+fn check(setup: Setup, histories: &[(&str, bool, &[Version])]) -> u64 {
     let mut main_i1 = 0;
     let mut failures = Vec::new();
-    for (name, publishes, history) in HISTORIES {
+    for (name, publishes, history) in histories {
         let mut walk = Walk {
             history,
             setup,
@@ -476,39 +500,210 @@ fn setup(reads: usize, distinct: bool) -> Setup {
         distinct,
         strong_first: false,
         not_found_is_failure: false,
+        failures: 1,
     }
 }
 
 #[test]
 fn every_schedule_of_three_reads_on_a_real_clock() {
-    let main_breaks = check(setup(3, true));
+    let main_breaks = check(setup(3, true), HISTORIES);
     assert!(main_breaks > 0, "the oracle must find main's defects");
-    check(Setup {
-        strong_first: true,
-        ..setup(3, true)
-    });
-    check(Setup {
-        not_found_is_failure: true,
-        ..setup(3, true)
-    });
+    check(
+        Setup {
+            strong_first: true,
+            ..setup(3, true)
+        },
+        HISTORIES,
+    );
+    check(
+        Setup {
+            not_found_is_failure: true,
+            ..setup(3, true)
+        },
+        HISTORIES,
+    );
+    check(setup(3, true), &TWO_DELETIONS[..1]);
 }
 
 #[test]
-#[ignore = "46M schedules, not timed in an unoptimised build: cargo test -p fyrr-reader --lib ordering_tests -- --ignored"]
+fn every_schedule_of_three_reads_with_two_failures() {
+    check(
+        Setup {
+            failures: 2,
+            ..setup(3, true)
+        },
+        HISTORIES,
+    );
+}
+
+#[test]
+#[ignore = "34 s in an optimised build: cargo test -p fyrr-reader --lib ordering_tests -- --ignored"]
+fn every_schedule_of_three_reads_over_two_deletions_or_three_failures() {
+    for strong_first in [false, true] {
+        for not_found_is_failure in [false, true] {
+            check(
+                Setup {
+                    strong_first,
+                    not_found_is_failure,
+                    ..setup(3, true)
+                },
+                TWO_DELETIONS,
+            );
+        }
+    }
+    check(
+        Setup {
+            failures: 2,
+            ..setup(3, true)
+        },
+        TWO_DELETIONS,
+    );
+    check(
+        Setup {
+            failures: 3,
+            ..setup(3, true)
+        },
+        HISTORIES,
+    );
+}
+
+#[test]
+#[ignore = "46M schedules, 6 min in an optimised build: cargo test -p fyrr-reader --lib ordering_tests -- --ignored"]
 fn every_schedule_of_three_reads_with_equal_instants() {
     for strong_first in [false, true] {
         for not_found_is_failure in [false, true] {
-            check(Setup {
-                strong_first,
-                not_found_is_failure,
-                ..setup(3, false)
-            });
+            check(
+                Setup {
+                    strong_first,
+                    not_found_is_failure,
+                    ..setup(3, false)
+                },
+                HISTORIES,
+            );
         }
     }
 }
 
 #[test]
-#[ignore = "6M schedules, not timed in an unoptimised build: cargo test -p fyrr-reader --lib ordering_tests -- --ignored"]
+#[ignore = "6M schedules, 50 s in an optimised build: cargo test -p fyrr-reader --lib ordering_tests -- --ignored"]
 fn every_schedule_of_four_reads_on_a_real_clock() {
-    check(setup(4, true));
+    check(setup(4, true), HISTORIES);
+}
+
+#[test]
+fn failures_are_kept_as_one_entry_of_each_kind() {
+    let a = head(0, 0, 0);
+    let mut order = Order::first(0, a);
+    for started in 1..=1000 {
+        for first in [true, false] {
+            let revision = order.revision();
+            let decision = order.end(Ended {
+                started,
+                revision,
+                seen: Seen::Failed,
+                first,
+                clear_on_err: true,
+                extra: false,
+            });
+            assert_eq!(decision, Decision::Fail);
+        }
+    }
+    // The head, one failed first attempt and one failed repeat.
+    assert_eq!(order.len(), 3);
+    assert!(order.held().is_none());
+    let revision = order.revision();
+    let decision = order.end(Ended {
+        started: 1001,
+        revision,
+        seen: Seen::Head(a),
+        first: true,
+        clear_on_err: true,
+        extra: false,
+    });
+    assert_eq!(
+        (decision, order.len(), order.held()),
+        (Decision::Hold, 1, Some((&a, &a)))
+    );
+}
+
+/// `hand_over` and `hand_over_strong` over every combination of their inputs:
+/// the copy left (none, or its read's start before, at or after the waiting
+/// read's, young or not), the latest start processed, and whether the read
+/// returned a head.
+#[test]
+fn a_waiting_caller_is_handed_only_a_young_copy() {
+    let read_started: Time = 1;
+    let mut copies = vec![None];
+    for started in 0..=2 {
+        for young in [false, true] {
+            copies.push(Some((started, young, started)));
+        }
+    }
+    for held in copies {
+        for latest in [None, Some(0), Some(1), Some(2)] {
+            for ok in [false, true] {
+                let handed = hand_over(held, latest, read_started, ok);
+                let from_here = held.is_some_and(|(started, _, _)| started >= read_started);
+                let young = held.is_some_and(|(_, young, _)| young);
+                let later = latest.is_some_and(|latest| latest > read_started);
+                let own = held.is_some_and(|(started, _, _)| started == read_started);
+                let case = format!("{held:?} {latest:?} {ok}");
+                let expected = if young && (from_here || ok) {
+                    // A young copy, from this read or a later one, or whatever
+                    // this read saw when it returned a head.
+                    Handover::Held(held.unwrap().2)
+                } else if later {
+                    Handover::Unordered
+                } else if own {
+                    // Its own copy, aged out before the caller took the lock.
+                    Handover::Outlasted
+                } else if ok {
+                    // A head nothing young stands for.
+                    Handover::Unordered
+                } else {
+                    Handover::Error
+                };
+                assert_eq!(handed, expected, "{case}");
+                let strong = hand_over_strong(held, read_started);
+                assert_eq!(
+                    strong,
+                    (young && from_here).then(|| held.unwrap().2),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn of_equal_copies_read_at_one_instant_the_later_by_the_wall_clock_is_kept() {
+    /// A copy and the wall-clock start of its read.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct Wall(u8);
+    impl Snapshot for Wall {
+        fn same_incarnation(&self, _: &Self) -> bool {
+            true
+        }
+        fn newer(&self, _: &Self) -> bool {
+            false
+        }
+        fn started_later(&self, other: &Self) -> bool {
+            self.0 > other.0
+        }
+    }
+    for order_of_ends in [[1, 2], [2, 1]] {
+        let mut order = Order::first(0, Wall(0));
+        let revision = order.revision();
+        for wall in order_of_ends {
+            order.end(Ended {
+                started: 1,
+                revision,
+                seen: Seen::Head(Wall(wall)),
+                first: true,
+                clear_on_err: true,
+                extra: false,
+            });
+        }
+        assert_eq!(order.candidate(), Some(&Wall(2)), "{order_of_ends:?}");
+    }
 }

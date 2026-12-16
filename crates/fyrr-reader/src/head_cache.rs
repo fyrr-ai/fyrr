@@ -236,9 +236,10 @@ impl<T> ArtifactCache<T> {
 /// see an earlier snapshot, so overlapping reads of the serving head are
 /// ordered by [`order::Order`]: a head is held only when no observation that
 /// cannot be ordered against it is left (another incarnation, or a deletion,
-/// seen by a read that overlapped), and a call never returns a head older
-/// than one the cache already processed. Within one incarnation the held
-/// content, identity and policy never move back.
+/// seen by a read that overlapped) and the order of starts alone would hold
+/// one, and a call never returns a head older than one the cache already
+/// processed. Within one incarnation the held content, identity and policy
+/// never move back.
 ///
 /// Deployment keys have the same age limit but no publication sequence.
 /// Conflicting concurrent reads invalidate the held grants until a fresh
@@ -276,7 +277,8 @@ struct HeadState<T> {
     order: order::Order<tokio::time::Instant, HeldHead<T>>,
     /// The shared read in flight and when it was started. Its task removes
     /// it when it ends, so a finished read is never handed to a later check.
-    reading: Option<(tokio::time::Instant, SharedHeadRead<T>)>,
+    /// Whether it is `extra` ([`order::Ended::extra`]).
+    reading: Option<(tokio::time::Instant, bool, SharedHeadRead<T>)>,
     /// Single-flight fresh read in flight for `consistency: "strong"` callers
     /// (preserves `held` on error).
     strong_reading: Option<(tokio::time::Instant, SharedHeadRead<T>)>,
@@ -419,7 +421,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
         if let Some(held) = state.held.as_mut() {
             held.started_at -= by;
         }
-        if let Some(held) = state.order.held_mut() {
+        for held in state.order.copies_mut() {
             held.started_at -= by;
         }
     }
@@ -479,18 +481,27 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             {
                 return Ok(held.head.clone());
             }
+            // The order of starts alone would answer this check from memory.
+            let extra = state.order.by_start().is_some_and(|copy| self.young(copy));
             match &state.reading {
-                Some((_, reading)) => reading.clone(),
-                None => {
+                // A read that order would not have made is joined only while
+                // it would still answer from memory: otherwise it would read
+                // now, later than that read.
+                Some((_, joins, reading)) if !joins || extra => reading.clone(),
+                _ => {
                     *read = true;
                     let started = tokio::time::Instant::now();
                     let (cache, store, root) = (self.clone(), store.clone(), root.clone());
                     // Its own task: no waiting check has to poll it, and a
                     // cancelled check does not cancel the read of the others.
                     let task = tokio::spawn(async move {
-                        let outcome = cache.fresh(store.as_ref(), &root).await;
+                        let outcome = cache.fresh_inner(store.as_ref(), &root, true, extra).await;
                         let mut state = crate::sync::lock(&cache.state);
-                        if state.reading.as_ref().is_some_and(|(at, _)| *at == started) {
+                        if state
+                            .reading
+                            .as_ref()
+                            .is_some_and(|(at, ..)| *at == started)
+                        {
                             state.reading = None;
                         }
                         outcome
@@ -500,7 +511,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                             task.await
                                 .unwrap_or((started, Err(StorageError::StorageUnavailable)))
                         }));
-                    state.reading = Some((started, reading.clone()));
+                    state.reading = Some((started, extra, reading.clone()));
                     reading
                 }
             }
@@ -511,7 +522,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
         if state
             .reading
             .as_ref()
-            .is_some_and(|(_, current)| current.ptr_eq(&reading))
+            .is_some_and(|(.., current)| current.ptr_eq(&reading))
         {
             state.reading = None;
         }
@@ -527,13 +538,16 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             order::Handover::Error => outcome,
         }
     }
-    /// The held copy for [`order::hand_over`]: when its read started, whether
-    /// it is young, and the head.
+    /// The copy for [`order::hand_over`]: when its read started, whether it
+    /// is young, and the head. For a serving head the one observation left,
+    /// held or not ([`order::Order::candidate`]).
     fn held_now(&self, state: &HeadState<T>) -> Option<(tokio::time::Instant, bool, Arc<T>)> {
-        state
-            .held
-            .as_ref()
-            .map(|held| (held.started, self.young(held), held.head.clone()))
+        let held = if T::NAME == ApiKeysArtifact::NAME {
+            state.held.as_ref()
+        } else {
+            state.order.candidate()
+        };
+        held.map(|held| (held.started, self.young(held), held.head.clone()))
     }
     /// The held copy while it is younger than two intervals, and never a read
     /// of storage: the version check's loop is what keeps it, so a request with
@@ -580,7 +594,8 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                         let started = tokio::time::Instant::now();
                         let (cache, store, root) = (self.clone(), store.clone(), root.clone());
                         let task = tokio::spawn(async move {
-                            let outcome = cache.fresh_inner(store.as_ref(), &root, false).await;
+                            let outcome =
+                                cache.fresh_inner(store.as_ref(), &root, false, false).await;
                             let mut state = crate::sync::lock(&cache.state);
                             if state
                                 .strong_reading
@@ -623,8 +638,8 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     /// Reads the head from storage and holds it for the checks of requests.
     /// A version check, a refresh, SIGHUP and the opening of a generation
     /// read here. A storage error drops a head whose read started earlier.
-    /// A snapshot that would regress the cache is refused without replacing
-    /// or refreshing the held head.
+    /// A snapshot older than one the cache processed returns that newer head
+    /// without replacing or refreshing it.
     pub(crate) async fn read_fresh(
         &self,
         store: &dyn ObjectStore,
@@ -634,13 +649,15 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     }
     /// `read_fresh` with the instant its read started.
     async fn fresh(&self, store: &dyn ObjectStore, root: &Path) -> HeadRead<T> {
-        self.fresh_inner(store, root, true).await
+        self.fresh_inner(store, root, true, false).await
     }
+    /// `extra`: see [`order::Ended::extra`].
     async fn fresh_inner(
         &self,
         store: &dyn ObjectStore,
         root: &Path,
         clear_on_err: bool,
+        extra: bool,
     ) -> HeadRead<T> {
         if T::NAME == ApiKeysArtifact::NAME {
             return self.fresh_keys(store, root, clear_on_err).await;
@@ -674,19 +691,19 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                 seen,
                 first,
                 clear_on_err,
+                extra,
             });
-            state.held = state.order.held().cloned();
+            // The held head ages from the earlier start of it and of the copy
+            // the order of starts would hold.
+            state.held = state.order.held().map(|(held, by_start)| HeldHead {
+                started: held.started.min(by_start.started),
+                started_at: held.started_at.min(by_start.started_at),
+                head: held.head.clone(),
+            });
             state.latest = state.order.latest();
+            let current = matches!(decision, order::Decision::Hold | order::Decision::Newer(_));
             let outcome = match decision {
-                order::Decision::Hold => {
-                    if !self.force_read
-                        && let Some(serving) = returned.as_deref().and_then(as_serving_head)
-                    {
-                        state.latest_incarnation = Some(serving.incarnation.clone());
-                    }
-                    returned.ok_or(error)
-                }
-                order::Decision::Return => returned.ok_or(error),
+                order::Decision::Hold | order::Decision::Return => returned.ok_or(error),
                 order::Decision::Newer(held) => Ok(held.head),
                 order::Decision::Refuse => Err(StorageError::StorageUnavailable),
                 order::Decision::Repeat => {
@@ -695,6 +712,15 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                 }
                 order::Decision::Fail => Err(error),
             };
+            // The incarnation of the newest head processed, as on main after a
+            // read that was the latest.
+            if current
+                && !self.force_read
+                && let Ok(head) = &outcome
+                && let Some(serving) = as_serving_head(head.as_ref())
+            {
+                state.latest_incarnation = Some(serving.incarnation.clone());
+            }
             return (started, outcome);
         }
     }
@@ -765,6 +791,9 @@ impl<T: 'static> order::Snapshot for HeldHead<T> {
             (Some(head), Some(other)) => serving_head_newer(head, other),
             _ => false,
         }
+    }
+    fn started_later(&self, other: &Self) -> bool {
+        self.started_at > other.started_at
     }
 }
 

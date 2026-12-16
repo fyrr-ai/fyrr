@@ -12,7 +12,11 @@
 //! - an observation is superseded by a read that started after it was
 //!   processed; within one incarnation, the older snapshot by the newer one.
 //!   Of two equal snapshots the one whose read started last is kept: a held
-//!   copy ages from that start;
+//!   copy ages from that start. It keeps the earlier mark: a head never goes
+//!   back to an incarnation it left, so a read that started after the first
+//!   was processed and saw anything else saw a later state than both. A
+//!   deletion can recur (deleted, created again, deleted), so a deletion seen
+//!   again takes the later mark;
 //! - a read that leaves two observations that cannot be ordered holds nothing
 //!   and repeats once; a repeat that leaves two answers `StorageUnavailable`;
 //! - a GET that found no head observes the deletion, as a head would;
@@ -23,11 +27,26 @@
 //!   A repeat does not clear a failure processed during its own GET;
 //! - a call never returns a head older than one the cache already processed:
 //!   a GET that saw an older snapshot of the held incarnation returns the
-//!   held one.
+//!   held one;
+//! - failures are kept as at most one entry of each kind: the latest one
+//!   clears no later than the earlier ones would.
+//!
+//! The order also keeps the copy that the order of starts alone, as
+//! `fresh_inner` used it before, would hold: the head of the first attempt
+//! that started at or after every one processed, unless it was older than
+//! that copy; dropped when one that started earlier brings a newer snapshot
+//! of its incarnation, or when such a first attempt fails or finds no head.
+//! It does not see repeats, nor a check's read started while that copy was
+//! young (it would have answered the check from memory). The one
+//! observation left is held for checks on arrival only while that copy
+//! exists, and ages from the earlier of the two starts: a check is answered
+//! from memory only where the order of starts would answer it, so a
+//! publication is never seen later than with it. The observation stays in
+//! the order either way: no later call returns an older head.
 //!
 //! A check that waited for a read takes what [`hand_over`] decides, from the
-//! held copy at that moment: a check is handed only a young held head, or
-//! nothing.
+//! one observation left at that moment: a check is handed only a young head,
+//! or nothing.
 //!
 //! `crate::head_cache::ordering_tests` checks the order against every
 //! schedule of a few reads.
@@ -38,6 +57,12 @@ pub(super) trait Snapshot: Clone {
     /// Whether this names a later publication, identity or policy than `other`
     /// of the same incarnation.
     fn newer(&self, other: &Self) -> bool;
+    /// Of two copies whose reads started at the same monotonic instant,
+    /// whether this one's started later by the wall clock (after a suspend
+    /// only one of them may be young by it).
+    fn started_later(&self, _other: &Self) -> bool {
+        false
+    }
 }
 
 /// What one GET of the head returned.
@@ -60,6 +85,9 @@ pub(super) struct Ended<I, S> {
     pub(super) first: bool,
     /// Whether a failure may drop the held head: not for `read_strong`.
     pub(super) clear_on_err: bool,
+    /// A check's read started while the copy the order of starts would hold
+    /// was young: that order would have made no such read.
+    pub(super) extra: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -100,6 +128,10 @@ pub(super) struct Order<I, S> {
     /// The latest start of a processed first attempt, or of a failure that
     /// dropped the held head.
     latest: Option<I>,
+    /// The copy the order of starts alone would hold, and its `latest` (see
+    /// the module doc).
+    by_start: Option<S>,
+    by_start_latest: Option<I>,
 }
 
 impl<I, S> Default for Order<I, S> {
@@ -108,6 +140,8 @@ impl<I, S> Default for Order<I, S> {
             candidates: Vec::new(),
             done: 0,
             latest: None,
+            by_start: None,
+            by_start_latest: None,
         }
     }
 }
@@ -116,7 +150,8 @@ impl<I: Copy + Ord, S: Snapshot> Order<I, S> {
     /// The order after one read, alone, that started at `started` saw `head`.
     pub(super) fn first(started: I, head: S) -> Self {
         Self {
-            candidates: vec![(0, Candidate::Head(started, head))],
+            candidates: vec![(0, Candidate::Head(started, head.clone()))],
+            by_start: Some(head),
             ..Self::default()
         }
     }
@@ -126,20 +161,41 @@ impl<I: Copy + Ord, S: Snapshot> Order<I, S> {
         self.done
     }
 
-    /// The head to hold: the one observation left, when it is a head.
-    pub(super) fn held(&self) -> Option<&S> {
+    /// The head to hold for checks on arrival: the one observation left,
+    /// when it is a head and the order of starts alone would hold a copy,
+    /// with that copy (the held head ages from the earlier start of the two).
+    pub(super) fn held(&self) -> Option<(&S, &S)> {
+        self.candidate().zip(self.by_start.as_ref())
+    }
+
+    /// The copy the order of starts alone would hold.
+    pub(super) fn by_start(&self) -> Option<&S> {
+        self.by_start.as_ref()
+    }
+
+    /// The one observation left, when it is a head: no processed observation
+    /// is newer. What a read's waiting callers may be handed.
+    pub(super) fn candidate(&self) -> Option<&S> {
         match self.candidates.as_slice() {
             [(_, Candidate::Head(_, head))] => Some(head),
             _ => None,
         }
     }
 
+    /// How many observations are kept.
     #[cfg(test)]
-    pub(super) fn held_mut(&mut self) -> Option<&mut S> {
-        match self.candidates.as_mut_slice() {
+    pub(super) fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// The one observation left and the copy the order of starts would hold.
+    #[cfg(test)]
+    pub(super) fn copies_mut(&mut self) -> impl Iterator<Item = &mut S> {
+        let left = match self.candidates.as_mut_slice() {
             [(_, Candidate::Head(_, head))] => Some(head),
             _ => None,
-        }
+        };
+        left.into_iter().chain(self.by_start.as_mut())
     }
 
     /// The latest start of a read that ordered the others.
@@ -148,17 +204,22 @@ impl<I: Copy + Ord, S: Snapshot> Order<I, S> {
     }
 
     pub(super) fn end(&mut self, read: Ended<I, S>) -> Decision<S> {
+        self.order_by_start(&read);
         let mine = match read.seen {
             Seen::Head(head) => Candidate::Head(read.started, head),
             Seen::NotFound => Candidate::Deleted,
             Seen::Failed => {
                 if !read.first {
                     self.done += 1;
+                    self.candidates
+                        .retain(|(_, c)| !matches!(c, Candidate::Unknown(None)));
                     self.candidates.push((self.done, Candidate::Unknown(None)));
                 } else if read.clear_on_err {
                     self.done += 1;
                     if self.latest.is_none_or(|latest| latest <= read.started) {
                         self.latest = Some(read.started);
+                        self.candidates
+                            .retain(|(_, c)| !matches!(c, Candidate::Unknown(Some(_))));
                         self.candidates
                             .push((self.done, Candidate::Unknown(Some(read.started))));
                     }
@@ -174,9 +235,9 @@ impl<I: Copy + Ord, S: Snapshot> Order<I, S> {
         if read.first {
             self.latest = Some(self.latest.map_or(read.started, |l| l.max(read.started)));
         }
-        let (mut kept, mut same) = (true, false);
+        let (mut kept, mut same, done) = (true, false, self.done);
         self.candidates
-            .retain_mut(|(_, other)| match (other, &mine) {
+            .retain_mut(|(mark, other)| match (other, &mine) {
                 (Candidate::Head(seen, other), Candidate::Head(started, head))
                     if other.same_incarnation(head) =>
                 {
@@ -187,14 +248,19 @@ impl<I: Copy + Ord, S: Snapshot> Order<I, S> {
                         same = !other.newer(head);
                         // Of two equal copies the one whose read started last is
                         // kept: a held copy ages from that start.
-                        if same && *started > *seen {
+                        if same
+                            && (*started > *seen
+                                || (*started == *seen && head.started_later(other)))
+                        {
                             (*seen, *other) = (*started, head.clone());
                         }
                         true
                     }
                 }
+                // The head can be deleted again after a re-creation: the
+                // deletion seen now is as late as this read.
                 (Candidate::Deleted, Candidate::Deleted) => {
-                    kept = false;
+                    (kept, *mark) = (false, done);
                     true
                 }
                 _ => true,
@@ -238,6 +304,39 @@ impl<I: Copy + Ord, S: Snapshot> Order<I, S> {
         }
         Decision::Hold
     }
+
+    /// The copy the order of starts alone would hold after `read`: that
+    /// order's rule, applied to the reads it would have made.
+    fn order_by_start(&mut self, read: &Ended<I, S>) {
+        if !read.first || read.extra {
+            return;
+        }
+        let last = self
+            .by_start_latest
+            .is_none_or(|latest| latest <= read.started);
+        match &read.seen {
+            Seen::Head(head) => {
+                let held = self
+                    .by_start
+                    .as_ref()
+                    .filter(|held| held.same_incarnation(head));
+                if last {
+                    self.by_start_latest = Some(read.started);
+                    // An older snapshot leaves the held copy in place.
+                    if !held.is_some_and(|held| held.newer(head)) {
+                        self.by_start = Some(head.clone());
+                    }
+                } else if held.is_some_and(|held| head.newer(held)) {
+                    self.by_start = None;
+                }
+            }
+            _ if last && read.clear_on_err => {
+                self.by_start_latest = Some(read.started);
+                self.by_start = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// What a check that waited for a read of the head is handed (`read_for`).
@@ -255,17 +354,18 @@ pub(super) enum Handover<H> {
 
 /// The decision of a check that waited for a read which started at
 /// `read_started` and returned a head (`ok`) or an error, taken when it locks
-/// the cache. `held` is the held copy then: when its read started, whether it
-/// is young, and the head.
+/// the cache. `held` is the one observation left then, if it is a head
+/// ([`Order::candidate`]): when its read started, whether it is young, and the
+/// head.
 ///
-/// - A read that returned a head hands its checks the young held one: its own
-///   copy, an equal one held before it, or a newer one. A failed read does so
-///   only for a copy whose read started at or after its own.
+/// - A read that returned a head hands its checks the young copy left: its
+///   own, an equal one processed before it, or a newer one. A failed read
+///   does so only for a copy whose read started at or after its own.
 /// - A read that started after this one was processed: `Unordered`.
 /// - This read's own copy, no longer young: it outlasted the age limit.
-/// - Any other head is not one a check may use: a held head that aged out,
-///   or one nothing holds, whose age is not known here (`Unordered`). Only an
-///   error passes.
+/// - Any other head is not one a check may use: a copy that aged out, or a
+///   head no single observation stands for (`Unordered`). Only an error
+///   passes.
 pub(super) fn hand_over<I: Copy + Ord, H>(
     held: Option<(I, bool, H)>,
     latest: Option<I>,
