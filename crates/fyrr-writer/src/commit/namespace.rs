@@ -217,6 +217,7 @@ pub(super) async fn new_head(
         .map_err(|_| WriterError::RuntimeUnavailable)?;
     Ok(ServingHead {
         schema_version: PUBLICATION_CONTRACT_VERSION,
+        writes: None,
         namespace: config.namespace.name.clone(),
         content: None,
         identity: crate::prepare::put_generation(store, root, "identity", 1, identity).await?,

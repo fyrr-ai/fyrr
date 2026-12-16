@@ -21,7 +21,7 @@ use crate::envelope::{ChunkProfileIdentity, EmbeddingIdentity, FileRef, chain_po
 use crate::limits::{check_digest, check_id, check_object_key};
 use crate::version::{Contract, SchemaVersion};
 
-/// The version of the serving head and the history cut.
+/// The version of the history cut and heads without keyed writes.
 pub const PUBLICATION_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 2);
 /// The version of the content manifest.
 pub const MANIFEST_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
@@ -561,6 +561,23 @@ pub struct IndexIdentity {
     pub partitions: Option<u32>,
 }
 
+/// How many successful keyed writes a namespace remembers, in commit order.
+pub const WRITE_WINDOW: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WriteReceipt {
+    pub key: String,
+    pub payload: String,
+    pub response: crate::http_api::WriteResponse,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WriteWindow {
+    /// Number of successful keyed writes since creation, including evicted ones.
+    pub generation: u64,
+    pub receipts: Vec<WriteReceipt>,
+}
+
 /// The serving head: the single mutable object per namespace (CAS-updated).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ServingHead {
@@ -587,6 +604,9 @@ pub struct ServingHead {
     /// accepted, so a worker learns it without reading the identity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovering: bool,
+    /// Follows the head through restores, independent of content history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<WriteWindow>,
 }
 
 /// Points at a content publication manifest.
@@ -713,7 +733,7 @@ impl Contract for ContentManifest {
 
 impl Contract for ServingHead {
     const NAME: &'static str = "serving-head";
-    const VERSION: SchemaVersion = PUBLICATION_CONTRACT_VERSION;
+    const VERSION: SchemaVersion = SchemaVersion::new(4, 3);
 
     fn schema_version(&self) -> SchemaVersion {
         self.schema_version
@@ -732,6 +752,23 @@ impl Contract for ServingHead {
             if content.sequence == 0 {
                 return Err("content.sequence must be positive".into());
             }
+        }
+        if let Some(writes) = &self.writes {
+            if self.schema_version <= PUBLICATION_CONTRACT_VERSION
+                || writes.receipts.len() as u64 != writes.generation.min(WRITE_WINDOW as u64)
+            {
+                return Err("invalid write window".into());
+            }
+            let mut keys = BTreeSet::new();
+            for receipt in &writes.receipts {
+                check_digest("writes.key", &receipt.key)?;
+                check_digest("writes.payload", &receipt.payload)?;
+                if !keys.insert(&receipt.key) {
+                    return Err("duplicate write receipt".into());
+                }
+            }
+        } else if self.schema_version == Self::VERSION {
+            return Err("missing write window".into());
         }
         if let Some(lease) = &self.lease {
             check_id("lease.holder", &lease.holder)?;

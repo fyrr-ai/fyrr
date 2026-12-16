@@ -450,6 +450,8 @@ export interface RecallRequest {
 
 /** The body of `POST /v1/namespaces/{namespace}/documents`. */
 export interface WriteRequest {
+  /** Opaque token issued by the writer for this caller and namespace. */
+  idempotency_key?: string;
   /**
    * Part of the settings of a namespace that does not exist yet, laid over the
    * process defaults. For a namespace that is published, a request with
@@ -1041,6 +1043,11 @@ export interface RecallOutput {
   recall_at_10: number | null;
   /** As `recall_at_10` for the 75 nearest rows. */
   recall_at_75: number | null;
+}
+
+/** A fresh idempotency key for an existing, published namespace. */
+export interface WriteKey {
+  idempotency_key: string;
 }
 
 /** Explicit changes and filter matches for this request. */

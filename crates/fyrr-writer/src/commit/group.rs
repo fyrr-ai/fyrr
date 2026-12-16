@@ -150,7 +150,7 @@ pub(crate) async fn commit_as(
         .content
         .is_some()
         .then(crate::apply::DeferredFiles::default);
-    let direct = api.is_some();
+    let writes = api.as_ref().map(|group| group.writes);
     if let Some(group) = api {
         work.queued = group.queued;
     }
@@ -272,23 +272,33 @@ pub(crate) async fn commit_as(
         .await?;
     }
     head.rejected_envelope_ids = on_chains(rejected);
-    // API writes have no cursor or durable receipt to advance. Only after
-    // applying the whole group and verifying the rows do we know that every
-    // change was skipped. Recovery and index work also record transactions.
-    if let Some(current) = &head.content
-        && lineage.transactions.is_empty()
+    // Only verification determines the final per-request counts. A skipped
+    // keyed write still needs a fenced head CAS, but no new content version.
+    let skipped = lineage.transactions.is_empty()
         && !acl_changed
         && head == unchanged
         && rejected.is_empty()
         && unread.is_empty()
-        && direct
-        && !envelopes.is_empty()
-    {
+        && writes.is_some()
+        && !envelopes.is_empty();
+    let mut recorded = false;
+    for write in writes.unwrap_or_default() {
+        if let Some(retry) = &write.retry
+            && let Ok(response) = write.result(outcome)
+        {
+            retry.record(&mut head, response)?;
+            recorded = true;
+        }
+    }
+    if skipped && let Some(version) = head.content.as_ref().map(|p| p.lance_version) {
         verify_lineage(&dataset, &lineage).await?;
-        // Without a head CAS, confirm storage still names this lease before
-        // answering a condition evaluated against the served version.
-        lease.held_in_storage().await?;
-        return Ok(current.lance_version);
+        if recorded {
+            lease.publish(head).await?;
+        } else {
+            // Confirm the lease before answering a condition without a CAS.
+            lease.held_in_storage().await?;
+        }
+        return Ok(version);
     }
     let publication_start = std::time::Instant::now();
     let incarnation = head.incarnation.clone();

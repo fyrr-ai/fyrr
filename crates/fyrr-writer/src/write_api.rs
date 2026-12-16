@@ -45,6 +45,8 @@ use tokio::task::JoinSet;
 mod execute;
 mod order;
 mod parse;
+mod retry;
+pub(crate) use retry::Retry;
 mod schema;
 
 use execute::execute;
@@ -218,6 +220,9 @@ api_errors! {
     NAMESPACE_NOT_EMPTY => (409, "namespace_not_empty"),
     NAMESPACE_NOT_WRITABLE => (409, "namespace_not_writable"),
     NAMESPACE_SETTINGS_FIXED => (409, "namespace_settings_fixed"),
+    KEY_INVALID => (409, "idempotency_key_invalid"),
+    KEY_CONFLICT => (409, "idempotency_key_conflict"),
+    KEY_SCHEMA => (409, "idempotency_schema_change"),
     REJECTED => (409, "rejected"),
     STORAGE_ROOT_OLD => (409, "storage_root_old"),
     BODY_TOO_LARGE => (413, "body_too_large"),
@@ -446,11 +451,12 @@ pub(crate) async fn handle(api: &WriteApi, config: &Config, request: Request) ->
 }
 
 async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Response, ApiError> {
+    let issue = request.uri().path().ends_with("/write-key");
     let namespace = request
         .uri()
         .path()
         .strip_prefix("/v1/namespaces/")
-        .and_then(|rest| rest.strip_suffix("/documents"))
+        .and_then(|rest| rest.strip_suffix(if issue { "/write-key" } else { "/documents" }))
         .filter(|name| is_namespace_name(name));
     let Some(namespace) = namespace.filter(|_| config.namespace.settings.write_api.is_some())
     else {
@@ -477,6 +483,9 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         .try_acquire_owned()
         .map_err(|_| ApiError::BUSY)?;
     let config = &config.named(namespace);
+    if issue {
+        return retry::issue(config, &grant.subject).await;
+    }
     let headers = request.headers();
     if !headers
         .get(header::CONTENT_TYPE)
@@ -516,10 +525,19 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     // Parsed off the runtime; the body's bytes are gone once its rows exist.
     // The units go with the parse and come back with it: a caller that goes
     // away does not let other bodies in while this one is still in memory.
-    let (body, room) = tokio::task::spawn_blocking(move || (parsed(&bytes, admin), room))
-        .await
-        .map_err(|_| ApiError::UNAVAILABLE)?;
-    let body = body?;
+    let (body, room) = tokio::task::spawn_blocking(move || {
+        let body = parsed(&bytes, admin).map(|mut body| {
+            let key = body
+                .idempotency_key
+                .take()
+                .map(|key| (grant.subject, key, fyrr_core::limits::digest(&bytes)));
+            (body, key)
+        });
+        (body, room)
+    })
+    .await
+    .map_err(|_| ApiError::UNAVAILABLE)?;
+    let (body, key) = body?;
     // The work outlives a caller that goes away: a write that was begun is
     // finished, and the capacity is held until then.
     let (config, queue) = (config.clone(), api.queue.clone());
@@ -529,6 +547,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     turn.after_earlier_decisions().await;
     let removals = api.removals.clone();
     let held = Admitted {
+        key,
         schema: api.schema.clone(),
         batches: api.batches.clone(),
         room,
@@ -628,6 +647,7 @@ fn shrink_room(
 
 /// What an admitted request holds, or may take, while it is prepared.
 struct Admitted {
+    key: Option<(String, String, String)>,
     schema: SchemaAccess,
     batches: Arc<Semaphore>,
     /// The units of its body.
@@ -1375,6 +1395,7 @@ mod tests {
             serde_json::from_value(json!({"field": "price", "op": "eq", "value": 1}))
                 .expect("filter");
         let request = WriteRequest {
+            idempotency_key: Some("example".into()),
             settings: Some(Map::from_iter([("attributes".into(), json!({}))])),
             upserts: vec![row("a")],
             deletes: vec!["b".into()],
@@ -1394,6 +1415,7 @@ mod tests {
         body["conditions"]["a"] = condition.clone();
         let bytes = serde_json::to_vec(&body).unwrap();
         let payload = parsed(&bytes, true).unwrap();
+        assert_eq!(payload.idempotency_key, request.idempotency_key);
         let documented: WriteRequest = serde_json::from_slice(&bytes).unwrap();
         let documented_filters = (
             documented.delete_where.clone(),

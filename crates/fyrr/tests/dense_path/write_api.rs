@@ -165,7 +165,7 @@ async fn identity_the_documented_paths_are_the_served_ones_on_storage() {
             }
         }
     }
-    assert_eq!(served, 12, "the reader's and the writer's routes");
+    assert_eq!(served, 13, "the reader's and the writer's routes");
     let mut table: Vec<(String, String)> = fyrr_reader::V1_ROUTES
         .iter()
         .map(|(method, path)| ((*method).to_owned(), (*path).to_owned()))

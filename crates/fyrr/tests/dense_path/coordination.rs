@@ -880,7 +880,11 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
             .unwrap()
             .split_once('.')
             .unwrap();
-        let minor: u16 = minor.parse().unwrap();
+        let minor = if path.ends_with("head.json") {
+            <fyrr_core::publication::ServingHead as fyrr_core::Contract>::VERSION.minor
+        } else {
+            minor.parse().unwrap()
+        };
         document["schema_version"] = format!("{major}.{}", minor + 1).into();
         document["of_a_newer_release"] = json!({"kept": true});
         let bytes = serde_json::to_vec_pretty(&document).unwrap();

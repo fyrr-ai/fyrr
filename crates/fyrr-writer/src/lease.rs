@@ -234,7 +234,12 @@ async fn free_head_on(
     let expected = version_of(&object.meta);
     let mut head: ServingHead =
         fyrr_storage::parse_stored(&object.bytes().await?, StorageError::PublicationInvalid)?;
-    head.schema_version = rewritten::<ServingHead>(head.schema_version)?;
+    // Only the first keyed success needs the new minor. Older writers may
+    // still lease an unkeyed namespace, but cannot drop a receipt.
+    rewritten::<ServingHead>(head.schema_version)?;
+    head.schema_version = head
+        .schema_version
+        .max(fyrr_core::publication::PUBLICATION_CONTRACT_VERSION);
     if head.namespace != namespace {
         return Err(WriterError::PublicationNamespaceInvalid);
     }

@@ -1169,6 +1169,8 @@ fn stored_references_are_bounded() {
             "/previous",
             json!(link("jira-eng", SyncKind::Content, 42)),
         ),
+        (head, "/writes", Value::Null),
+        (head, "/writes/generation", json!(1)),
         (head, "/content/publication_id", json!("")),
         (head, "/content/manifest", json!("/publications/p.json")),
         (head, "/content/manifest", json!("publications/../p.json")),

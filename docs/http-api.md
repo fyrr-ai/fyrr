@@ -979,6 +979,7 @@ value of the two is written.
 
 | Key | Meaning |
 | --- | --- |
+| `idempotency_key` | Optional string from [the writer](#retrying-a-write), for a request without settings or schema changes in an already published namespace. |
 | `upserts` | Rows. A row is an object with an `id` (string, its key in the namespace), its text under the key `text_attribute`, `readers` (`usr:<id>` or `grp:<id>`; an [open](tuning.md#namespacewrite_api) namespace refuses them: `400 readers_not_enforced`), optionally its `vector` (a list of numbers; `null` is as if it was not given), a value for any [attribute](tuning.md#namespaceattributes), declared or [inferred](tuning.md#inferred-attributes) from the value, and a list of numbers, or `null`, for any declared [vector attribute](tuning.md#namespacevectors) (a list of such lists for a `multi` one). A row replaces the document with that `id`, readers included. |
 | `patches` | Rows that change a document without replacing it. A row is an object with an `id`, and the attributes to write: an [attribute](tuning.md#namespaceattributes), declared or [inferred](tuning.md#inferred-attributes) (`null` clears a declared one), `readers` (as for an upsert), or the text under the key `text_attribute` with its `vector`. Everything a patch does not name stays as stored, the vector included, and nothing is embedded. A patch of an `id` that does not exist when the request is published is skipped and never creates a document. |
 | `deletes` | IDs to delete. An ID that does not exist is a delete of nothing. |
@@ -1214,9 +1215,8 @@ its rows add, is prepared alone, after the ones before it.
 A request's applied changes are published together. The writer removes the
 data files of a refused request when it answers. For a request with changes
 to publish, the answer comes after the publication that holds it is the
-served head, and nothing of a request is kept
-for later: one whose writer dies before that publication was never made, and the
-client, which got no answer, repeats it. An answer `503 outcome_unknown` or
+served head. A crash before publication leaves the request unapplied.
+An answer `503 outcome_unknown` or
 `503 unavailable`, a client timeout or a lost connection says nothing about the outcome:
 the request was published whole, or it was not and will not be, except that one
 whose publication was under way can still appear. `503 busy` says that nothing
@@ -1224,9 +1224,9 @@ was written.
 
 If the writer confirms publication after losing the storage acknowledgment,
 it returns the original filter counts. If the client loses the HTTP response
-and sends the request again, the writer treats it as a new write. It can
-overwrite later changes to the same IDs and evaluates `delete_where` and
-`patch_where` again, including against newly added documents. Use
+and sends the request again without an `idempotency_key`, the writer treats it
+as a new write. It can overwrite later changes to the same IDs and evaluates
+`delete_where` and `patch_where` again, including against newly added documents. Use
 [conditions](#conditions) to guard changes by ID. Conditions do not guard
 filter writes. The shipped clients never retry a write with an unknown outcome.
 
@@ -1235,6 +1235,59 @@ publishes requests on the same documents of a namespace, or with a filter
 write or settings, in the order it took them in. It may publish others as
 each is ready. A request answered `200` is never refused later. A key revoked after a
 request was accepted does not cancel it.
+
+### Retrying a write
+
+For a write that must be safe to repeat, obtain a fresh key from the writer
+before sending any rows. Use the same API key throughout. The namespace must
+already have a content publication. Create it and declare new attributes
+separately. A keyed write refuses `settings` and inferred schema changes.
+
+```sh
+set -eu
+base=https://writer.example.com/v1/namespaces/main
+auth="Authorization: Bearer $FYRR_KEY"
+key=$(curl -fsS -X POST -H "$auth" "$base/write-key" | jq -er .idempotency_key)
+jq -n --arg key "$key" '{
+  idempotency_key: $key,
+  delete_where: {field: "price", op: "lt", value: 5}
+}' > write.json
+curl --fail-with-body -sS -H "$auth" -H "Content-Type: application/json" \
+  --data-binary @write.json "$base/documents"
+```
+
+After a timeout, lost reply, `503 outcome_unknown` or `503 unavailable`, repeat
+only the last command with the **same file bytes**. Issuing another key starts
+a new operation. Each attempt needs the current `write` grant and namespace
+scope, plus `admin` for filters and conditions. A committed retry returns the
+original counts even after a restart, a later edit, a content restore or a
+freeze. A frozen namespace still refuses new writes. A retry of a committed
+write does not run filters or publish again. Concurrent attempts may both prepare
+rows and pay for embeddings. Only one can apply. Use conditions as well when
+the first application must depend on the current state of a known ID.
+
+The window counts successful keyed requests across all callers in this
+namespace, including zero matches and skips. The writer accepts an unused
+key if at most 16 such requests have committed since issuance. It keeps a
+receipt until 16 more commit. Requests sharing a publication count in their
+order in that publication. Unkeyed writes, maintenance, history cleanup and
+elapsed time do not consume slots.
+
+Obtain the key just before sending the request. Under load it can expire in
+the queue or during a restart. If a key expires or the namespace is deleted
+and recreated, the writer refuses the retry. Reconcile against application
+state before considering a new write. An expired key cannot tell you whether
+the original succeeded.
+
+Issuing a key checks the grant, head and policy without writing storage.
+The first keyed success upgrades the serving head from 4.2 to 4.3. Upgrade
+all writers first, as older writers refuse that head. The 16 receipts
+and generation add at most 8,338 bytes to the serialized head, with no
+separate storage objects or history reads. The head CAS publishes counts
+and changes together. An entirely skipped keyed group also writes the head
+to record the results, without a new content publication.
+
+### Writer errors
 
 Every non-SCIM route of the writer listener (`/v1/*`, `/admin/*` and unknown
 paths) answers errors as `application/json` with `{"error":"<code>"}`
@@ -1252,6 +1305,9 @@ Only `/scim/v2/*` answers RFC 7644 SCIM error bodies (`application/scim+json`,
 | `unsupported_media_type` | `415` | Not `application/json`, or a `Content-Encoding`. |
 | `body_too_large`, `too_many_rows`, `row_too_large` (1 MiB), `settings_too_large` (64 KiB), `text_too_large`, `document_too_large`, `request_too_large` | `413` | A limit above. |
 | `invalid_argument`, `schema_change_with_rows`, `body_invalid`, `empty_request`, `id_missing`, `duplicate_id`, `text_missing`, `readers_invalid`, `readers_not_enforced`, `vector_invalid`, `vector_not_patchable`, `text_not_patchable`, `embedding_not_configured`, `document_invalid`, `condition_invalid`, `filter_invalid`, `settings_invalid`, `attribute_name_invalid`, `attribute_name_reserved`, `attribute_limit_exceeded` (the name of an [inferred](tuning.md#inferred-attributes) attribute, or one too many), `attribute_undeclared` (a value that infers no type, or a namespace with no publication yet, [inference](tuning.md#inferred-attributes)) and the value codes of [tuning](tuning.md#namespaceattributes) (`attribute_type_mismatch`, `attribute_value_invalid`, `attribute_value_too_large`) | `400` | An `/admin/*` request exceeds its path (4096 bytes) or `If-Match`/`Idempotency-Key` (256 bytes) bound (`invalid_argument`), the body or a row is invalid (an object that names a member twice, at any depth, included: `body_invalid`), or the settings of a namespace to be created are (a schema that is too large or has a bad name, and a `rerank` where the process has no `[namespace.rerank]`, included: `settings_invalid`). `readers_invalid` is a `readers` that is not a list of strings, `null` included; a list with a token that is not a valid `usr:<id>` or `grp:<id>` is `document_invalid`. `readers_not_enforced` is a list of strings in an open namespace, also an empty one: every subject reads every row there, so leave `readers` out or create the namespace with `"write_api": {"open": false}`. |
+| `idempotency_key_invalid` | `409` | Key expired, issued for another caller or namespace incarnation, or no longer verifiable. Do not retry under a fresh key without reconciling. |
+| `idempotency_key_conflict` | `409` | A retained key committed different request bytes. |
+| `idempotency_schema_change` | `409` | A keyed request included settings or would infer an attribute. |
 | `namespace_read_only`, `namespace_settings_fixed`, `namespace_not_writable`, `namespace_not_empty`, `namespace_changed`, `rejected` | `409` | The namespace is [frozen](#freezing-a-namespace), has other settings, takes its documents from connectors, is to be created over objects that a deleted namespace left ([delete it](#deleting-a-namespace) again; while a deletion runs, the answer is `503 unavailable`), was replaced by another while the request was prepared, or the committer refused the request (nothing of it is applied). |
 | `conditional_delete_unsupported`, `namespace_not_empty` | `409` | Of the `DELETE` of a namespace: the store has no conditional delete, and nothing is deleted; or a listed object is not removed by a delete ([failures](cli.md#namespace-deletion-failures)). |
 | `namespace_layout_old`, `storage_root_old` | `409` | The namespace or the local storage root was written under an older contract major; recreate it ([compatibility](operations.md#compatibility)). Not retried: no `Retry-After`. |

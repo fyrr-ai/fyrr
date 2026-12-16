@@ -2,6 +2,21 @@
 //! anywhere: what the publication holds, once.
 use super::*;
 
+async fn write_key(writer: &Writer) -> Value {
+    let response = writer
+        .client
+        .post(format!(
+            "{}/v1/namespaces/dense-fixture/write-key",
+            writer.base
+        ))
+        .bearer_auth(secret(ADMIN_KEY))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json::<Value>().await.unwrap()["idempotency_key"].take()
+}
+
 /// A publication whose head was written and whose answer was lost is not made
 /// again: the request is answered from it, with what it changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -162,7 +177,9 @@ enum Meanwhile {
     /// Another process publishes.
     Publication,
     /// Another process publishes, and maintenance cuts the history before that.
-    Cut,
+    Cut {
+        keyed: bool,
+    },
 }
 
 /// Two writes share a publication that refuses the second, whose rows are gone
@@ -192,7 +209,11 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
     assert_eq!(first.0, 200);
     let before = objects(&config, "dataset.lance/data");
     let lease = held_lease(&config).await;
-    let (taken, refused) = (row("taken"), row("refused"));
+    let (mut taken, refused) = (row("taken"), row("refused"));
+    let keyed = matches!(meanwhile, Meanwhile::Cut { keyed: true });
+    if keyed {
+        taken["idempotency_key"] = write_key(&writer).await;
+    }
     let between = async {
         staged(&config, before.len(), 1).await;
         let rows = objects(&config, "dataset.lance/data");
@@ -210,7 +231,7 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
             assert_eq!(answer.0, 200, "{answer:?}");
             drop(other);
         }
-        if meanwhile == Meanwhile::Cut {
+        if matches!(meanwhile, Meanwhile::Cut { .. }) {
             fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
             for _ in 0..2 {
                 run_when_free(&config, &["writer", "maintain"]).await;
@@ -224,7 +245,11 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
         writer.post(WRITE_KEY, "dense-fixture", &refused).await
     };
     let (one, two, ()) = tokio::join!(
-        writer.post(WRITE_KEY, "dense-fixture", &taken),
+        writer.post(
+            if keyed { ADMIN_KEY } else { WRITE_KEY },
+            "dense-fixture",
+            &taken
+        ),
         second,
         between
     );
@@ -232,7 +257,8 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
     let ok = (200, json!({"upserted": 1, "deleted": 0}));
     let unknown = (503, json!({"error": "outcome_unknown"}));
     let expected = match (written, meanwhile) {
-        (true, Meanwhile::Cut) => (unknown.clone(), unknown),
+        (true, Meanwhile::Cut { keyed: true }) => (ok, unknown),
+        (true, Meanwhile::Cut { keyed: false }) => (unknown.clone(), unknown),
         (true, _) => (ok, (409, json!({"error": "rejected"}))),
         // Neither was published: both are judged again, with the rows back.
         (false, _) => (ok.clone(), ok),
@@ -249,7 +275,7 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
     assert_eq!(count("other").await, other, "{case}");
     drop(writer);
     let manifest = super::hosts::publication(&config).await.1;
-    if meanwhile != Meanwhile::Cut {
+    if !matches!(meanwhile, Meanwhile::Cut { .. }) {
         assert_eq!(manifest.sequence, 2 + other as u64, "{case}");
     }
     assert_eq!(manifest.envelope_ids, [""; 0]);
@@ -274,11 +300,13 @@ async fn identity_write_api_a_lost_answer_is_found_behind_another_publication_on
     lost_head(true, Meanwhile::Publication).await;
 }
 
-/// Out of the kept history it is not known.
+/// Only a retained receipt can answer after a history cut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real HTTP, CLI and local storage; scripts/ci"]
 async fn identity_write_api_a_lost_answer_out_of_the_history_is_unknown_on_storage() {
-    lost_head(true, Meanwhile::Cut).await;
+    for keyed in [false, true] {
+        lost_head(true, Meanwhile::Cut { keyed }).await;
+    }
 }
 
 /// One whose head was never written is published by the next try, also after another
@@ -389,6 +417,8 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
         // The head of the attribute that the request adds, before its rows.
         ("policy-head-not-sent", "/head.json", false, false),
         ("head-response-lost", "/head.json", true, true),
+        ("keyed-before", "/head.json", false, false),
+        ("keyed-after", "/head.json", true, true),
     ];
     for (name, boundary, after, published) in cases {
         let (config, root) = setup_sized(Backend::Local, 0);
@@ -396,7 +426,12 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
         configure(&config, &address, "open = true");
         // Maintenance would publish too.
         let text = std::fs::read_to_string(&config).unwrap();
-        std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+        let mut service = text + "[writer.serve]\nmaintenance=false\n";
+        if name == "keyed-after" {
+            // Deleting the namespace waits for two lease periods.
+            service.push_str("# fyrr-test-lease-ttl = 3s\n");
+        }
+        std::fs::write(&config, service).unwrap();
         embed(&root, &["blue shirt", "red hat", "green coat"]);
         let namespace = "dense-fixture";
         let attributes = match name {
@@ -436,12 +471,18 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
         let (proxy, proxy_guard) = proxy_at_boundary(endpoint, stop.clone(), hook);
         let gate = gate; // Release a blocked request before joining the proxy on unwind.
         let mut writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
-        let request = json!({"deletes": ["gone"], "upserts": [
+        let keyed = name.starts_with("keyed-");
+        let mut request = json!({"deletes": ["gone"], "upserts": [
             {"id": "kept", "text": "green coat", "price": 1.5}, {"id": "new", "text": "green coat"}]});
+        if keyed {
+            request.as_object_mut().unwrap().remove("deletes");
+            request["idempotency_key"] = write_key(&writer).await;
+            request["delete_where"] = json!({"field": "price", "op": "eq", "value": null});
+        }
         let unanswered = tokio::spawn(
             writer
                 .documents(namespace)
-                .bearer_auth(secret(WRITE_KEY))
+                .bearer_auth(secret(if keyed { ADMIN_KEY } else { WRITE_KEY }))
                 .json(&request)
                 .send(),
         );
@@ -466,6 +507,135 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
             remaining.to_std().unwrap_or_default() + Duration::from_millis(50),
         )
         .unwrap();
+        if keyed {
+            let receipt = (
+                200,
+                json!({"upserted": 2, "deleted": 0, "delete_where_matched": 2}),
+            );
+            if !published {
+                // Two processes and two callers in the same process race the retry.
+                let writer = Writer::start(&config, &root, address).await;
+                let other = another(&config, &root, address, "other").await;
+                let (one, two, three) = tokio::join!(
+                    writer.post(ADMIN_KEY, namespace, &request),
+                    writer.post(ADMIN_KEY, namespace, &request),
+                    other.post(ADMIN_KEY, namespace, &request),
+                );
+                for answer in [one, two, three] {
+                    assert_eq!(answer, receipt);
+                }
+                assert_eq!(super::hosts::publication(&config).await.1.sequence, 2);
+            }
+            assert_eq!(served().await, whole);
+            let writer = Writer::start(&config, &root, address).await;
+            let later = json!({"upserts": [{"id": "later", "text": "red hat"},
+                {"id": "kept", "text": "blue shirt"}]});
+            assert_eq!(writer.post(WRITE_KEY, namespace, &later).await.0, 200);
+            drop(writer);
+            let writer = Writer::start(&config, &root, address).await;
+            let publication = async || super::hosts::publication(&config).await.1.publication_id;
+            let before = publication().await;
+            assert_eq!(writer.post(ADMIN_KEY, namespace, &request).await, receipt);
+            let mut changed = request.clone();
+            changed["deletes"] = json!(["later"]);
+            assert_eq!(
+                writer.post(ADMIN_KEY, namespace, &changed).await,
+                (409, json!({"error":"idempotency_key_conflict"}))
+            );
+            assert_eq!(publication().await, before);
+            assert_eq!(served().await, (3, 2, 1));
+            if !published {
+                // Skipping a missing manifest during restore keeps the receipt too.
+                drop(writer);
+                let head = super::hosts::publication(&config).await.0;
+                std::fs::remove_file(storage(&config).join(head.content.unwrap().manifest))
+                    .unwrap();
+                assert_eq!(
+                    success(&config, &["writer", "restore", "--missing-head"])["restored"],
+                    true
+                );
+                let writer = Writer::start(&config, &root, address).await;
+                assert_eq!(writer.post(ADMIN_KEY, namespace, &request).await, receipt);
+                assert_eq!(served().await, (3, 2, 1));
+            } else {
+                let key = write_key(&writer).await;
+                let fresh = json!({"idempotency_key":key,"deletes":["later"]});
+                assert_eq!(writer.freeze(ADMIN_KEY, namespace, true).await.0, 200);
+                assert_eq!(writer.post(ADMIN_KEY, namespace, &request).await, receipt);
+                assert_eq!(
+                    writer.post(ADMIN_KEY, namespace, &fresh).await,
+                    (409, json!({"error":"namespace_read_only"}))
+                );
+                assert_eq!(writer.freeze(ADMIN_KEY, namespace, false).await.0, 200);
+                for (caller, body, status) in [
+                    (
+                        WRITE_KEY,
+                        json!({"idempotency_key":key,"deletes":["later"]}),
+                        409,
+                    ),
+                    (
+                        ADMIN_KEY,
+                        json!({"idempotency_key":null,"deletes":["later"]}),
+                        400,
+                    ),
+                    (ADMIN_KEY, json!({"idempotency_key":key,"settings":{}}), 409),
+                    (
+                        ADMIN_KEY,
+                        json!({"idempotency_key":key,"patches":[{"id":"later","undeclared":42}]}),
+                        409,
+                    ),
+                ] {
+                    assert_eq!(writer.post(caller, namespace, &body).await.0, status);
+                }
+                let text = std::fs::read_to_string(&config).unwrap();
+                std::fs::write(&config, text.replace("['write','admin']", "['write']")).unwrap();
+                publish_keys(&config);
+                assert_eq!(writer.post(ADMIN_KEY, namespace, &request).await.0, 403);
+                std::fs::write(&config, text).unwrap();
+                publish_keys(&config);
+                // Even a zero-match success consumes a slot without a content publication.
+                let mut skipped = json!({"delete_where": {"field":"price","op":"eq","value":42}});
+                let zero = (
+                    200,
+                    json!({"deleted":0,"upserted":0,"delete_where_matched":0}),
+                );
+                // All keys start in the same generation. The last unused key
+                // is still admissible exactly at the window boundary.
+                let mut keys = Vec::new();
+                for _ in 0..=16 {
+                    keys.push(write_key(&writer).await);
+                }
+                for (n, key) in (1..).zip(keys) {
+                    skipped["idempotency_key"] = key;
+                    assert_eq!(writer.post(ADMIN_KEY, namespace, &skipped).await, zero);
+                    assert_eq!(writer.post(ADMIN_KEY, namespace, &skipped).await, zero);
+                    if n == 15 {
+                        assert_eq!(writer.post(ADMIN_KEY, namespace, &request).await, receipt);
+                    } else if n == 16 {
+                        assert_eq!(
+                            writer.post(ADMIN_KEY, namespace, &request).await,
+                            (409, json!({"error":"idempotency_key_invalid"}))
+                        );
+                    }
+                }
+                for invalid in [fresh, json!({"idempotency_key":"bad","deletes":["later"]})] {
+                    assert_eq!(
+                        writer.post(ADMIN_KEY, namespace, &invalid).await,
+                        (409, json!({"error":"idempotency_key_invalid"}))
+                    );
+                }
+                assert_eq!(publication().await, before);
+                let window = super::hosts::publication(&config).await.0.writes.unwrap();
+                assert_eq!((window.generation, window.receipts.len()), (18, 16));
+                assert_eq!(writer.delete(ADMIN_KEY, namespace).await.0, 200);
+                assert_eq!(writer.post(WRITE_KEY, namespace, &first).await.0, 200);
+                assert_eq!(writer.post(ADMIN_KEY, namespace, &skipped).await.0, 409);
+                drop(writer);
+            }
+            assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+            std::fs::remove_dir_all(root).unwrap();
+            continue;
+        }
         let writer = Writer::start(&config, &root, address).await;
         assert_eq!(
             writer.post(WRITE_KEY, namespace, &request).await,

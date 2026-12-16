@@ -21,6 +21,7 @@ import type {
   RecallRequest,
   SearchHit,
   SearchOutput,
+  WriteKey,
   WriteRequest,
   WriteResponse,
 } from "./models.ts";
@@ -263,6 +264,15 @@ export class Client {
       body,
       retry: "all",
       emptyAccepted: operation === "prewarm",
+    });
+  }
+
+  issueWriteKey(namespace: string): Promise<WriteKey> {
+    return this.#send({
+      service: "writer",
+      method: "POST",
+      path: `${namespacePath(namespace)}/write-key`,
+      retry: "unsent",
     });
   }
 

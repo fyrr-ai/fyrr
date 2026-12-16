@@ -365,6 +365,8 @@ class RecallRequest(TypedDict):
 
 class WriteRequest(TypedDict):
     """The body of `POST /v1/namespaces/{namespace}/documents`."""
+    idempotency_key: NotRequired[str]
+    """Opaque token issued by the writer for this caller and namespace."""
     settings: NotRequired[dict[str, Any] | None]
     """Part of the settings of a namespace that does not exist yet, laid over the
     process defaults. For a namespace that is published, a request with
@@ -837,6 +839,11 @@ class RecallOutput(TypedDict):
     """The share of the ten nearest rows by an exact search that the index also found, averaged over `samples`; `null` without a sample."""
     recall_at_75: float | None
     """As `recall_at_10` for the 75 nearest rows."""
+
+
+class WriteKey(TypedDict):
+    """A fresh idempotency key for an existing, published namespace."""
+    idempotency_key: str
 
 
 class WriteResponse(TypedDict):
