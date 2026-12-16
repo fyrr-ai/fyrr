@@ -1111,10 +1111,21 @@ that is less; `413 body_too_large`, the body is counted as it arrives) and at mo
 50,000 rows: upserts, patches and deletes together (`413 too_many_rows`). Its records
 must fit `writer.commit.group_max_bytes`, and the stored readers and metadata of its rows, with 512 bytes for each, 1.5 GiB (`413 request_too_large`).
 
-Requests are received, checked and written beside each other while their bodies
-together fit that body limit: a small request is not held up by a large one that
-waits for its embeddings. A body without a `Content-Length` takes the whole limit.
-Each is checked against the schema the requests before it left. A request that
+The writer can receive several bodies at once if they fit within that limit
+together. Send `Content-Length` when you know the size. Without it, the writer
+reserves the whole limit while reading the body, even for a small write.
+During that time, uploads to all namespaces on that writer wait for space.
+Even when there's room for another upload, a slow upload can delay later
+writes to the same namespace. The writer assigns each request its place in
+that namespace's write order as soon as it reserves space.
+
+Once the writer starts reading the body, it waits up to 30 seconds each
+time it asks for the next chunk or the end of the body. The whole read must
+finish within 5 minutes. Exceeding either limit returns `408 request_timeout`
+before anything is written.
+
+While a large request waits for embeddings, a small one can proceed. The writer
+checks each request against the schema left by earlier requests. A request that
 creates a namespace or changes its schema, by its settings or by the attributes
 its rows add, is prepared alone, after the ones before it.
 
@@ -1123,7 +1134,7 @@ refused are removed beside its answer. The answer comes after the
 publication that holds it is the served head, and nothing of a request is kept
 for later: one whose writer dies before that publication was never made, and the
 client, which got no answer, repeats it. An answer `503 outcome_unknown` or
-`503 unavailable`, a timeout or a lost connection says nothing about the outcome:
+`503 unavailable`, a client timeout or a lost connection says nothing about the outcome:
 the request was published whole, or it was not and will not be, except that one
 whose publication was under way can still appear. `503 busy` says that nothing
 was written.
@@ -1152,7 +1163,7 @@ Only `/scim/v2/*` answers RFC 7644 SCIM error bodies (`application/scim+json`,
 | `forbidden` | `403` | The key lacks the `write` role or its `namespace_prefix` excludes the namespace, or the request sets `conditions`, `delete_where` or `patch_where` and the key lacks the `admin` role. |
 | `not_found` | `404` | `{namespace}` is not a namespace name, the process has no `[namespace.write_api]`, an unknown path on the writer listener (for unknown paths under `/admin/*`, operator authentication and capacity are checked first, answering `401` or `503 busy`), or for a `PATCH` of a namespace, a namespace that does not exist. |
 | `method_not_allowed` | `405` | A method that `/v1/namespaces/{namespace}` (`PATCH` and `DELETE`), `/admin/status` (`GET`, answering `Allow: GET`), or a write route (`POST`) does not serve. |
-| `request_timeout` | `408` | The body of the request stopped arriving: the idle limit of the write route, 5 seconds for the body of `PATCH` and `DELETE` of a namespace. |
+| `request_timeout` | `408` | A write exceeded 30 seconds of inactivity while reading the body or 5 minutes of total body read time. For `PATCH` and `DELETE` of a namespace, the whole body must arrive within 5 seconds. |
 | `unsupported_media_type` | `415` | Not `application/json`, or a `Content-Encoding`. |
 | `body_too_large`, `too_many_rows`, `row_too_large` (1 MiB), `settings_too_large` (64 KiB), `text_too_large`, `document_too_large`, `request_too_large` | `413` | A limit above. |
 | `invalid_argument`, `schema_change_with_rows`, `body_invalid`, `empty_request`, `id_missing`, `duplicate_id`, `text_missing`, `readers_invalid`, `readers_not_enforced`, `vector_invalid`, `vector_not_patchable`, `text_not_patchable`, `embedding_not_configured`, `document_invalid`, `condition_invalid`, `filter_invalid`, `settings_invalid`, `attribute_name_invalid`, `attribute_name_reserved`, `attribute_limit_exceeded` (the name of an [inferred](tuning.md#inferred-attributes) attribute, or one too many), `attribute_undeclared` (a value that infers no type, or a namespace with no publication yet, [inference](tuning.md#inferred-attributes)) and the value codes of [tuning](tuning.md#namespaceattributes) (`attribute_type_mismatch`, `attribute_value_invalid`, `attribute_value_too_large`) | `400` | An `/admin/*` request exceeds its path (4096 bytes) or `If-Match`/`Idempotency-Key` (256 bytes) bound (`invalid_argument`), the body or a row is invalid (an object that names a member twice, at any depth, included: `body_invalid`), or the settings of a namespace to be created are (a schema that is too large or has a bad name, and a `rerank` where the process has no `[namespace.rerank]`, included: `settings_invalid`). `readers_invalid` is a `readers` that is not a list of strings, `null` included; a list with a token that is not a valid `usr:<id>` or `grp:<id>` is `document_invalid`. `readers_not_enforced` is a list of strings in an open namespace, also an empty one: every subject reads every row there, so leave `readers` out or create the namespace with `"write_api": {"open": false}`. |
