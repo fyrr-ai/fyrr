@@ -175,35 +175,40 @@ impl<I: Copy + Ord, S: Snapshot> Order<I, S> {
             self.latest = Some(self.latest.map_or(read.started, |l| l.max(read.started)));
         }
         let (mut kept, mut same) = (true, false);
-        self.candidates.retain_mut(|(_, other)| match (other, &mine) {
-            (Candidate::Head(seen, other), Candidate::Head(started, head))
-                if other.same_incarnation(head) =>
-            {
-                if head.newer(other) {
-                    false
-                } else {
-                    kept = false;
-                    same = !other.newer(head);
-                    // Of two equal copies the one whose read started last is
-                    // kept: a held copy ages from that start.
-                    if same && *started > *seen {
-                        (*seen, *other) = (*started, head.clone());
+        self.candidates
+            .retain_mut(|(_, other)| match (other, &mine) {
+                (Candidate::Head(seen, other), Candidate::Head(started, head))
+                    if other.same_incarnation(head) =>
+                {
+                    if head.newer(other) {
+                        false
+                    } else {
+                        kept = false;
+                        same = !other.newer(head);
+                        // Of two equal copies the one whose read started last is
+                        // kept: a held copy ages from that start.
+                        if same && *started > *seen {
+                            (*seen, *other) = (*started, head.clone());
+                        }
+                        true
                     }
+                }
+                (Candidate::Deleted, Candidate::Deleted) => {
+                    kept = false;
                     true
                 }
-            }
-            (Candidate::Deleted, Candidate::Deleted) => {
-                kept = false;
-                true
-            }
-            _ => true,
-        });
+                _ => true,
+            });
         let older = !kept && !same;
         let newer = match &mine {
-            Candidate::Head(_, head) if older => self.candidates.iter().find_map(|(_, c)| match c {
-                Candidate::Head(_, other) if other.same_incarnation(head) => Some(other.clone()),
-                _ => None,
-            }),
+            Candidate::Head(_, head) if older => {
+                self.candidates.iter().find_map(|(_, c)| match c {
+                    Candidate::Head(_, other) if other.same_incarnation(head) => {
+                        Some(other.clone())
+                    }
+                    _ => None,
+                })
+            }
             _ => None,
         };
         let deleted = matches!(mine, Candidate::Deleted);
