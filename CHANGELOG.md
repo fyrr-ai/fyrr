@@ -1380,6 +1380,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the
   first page again. Stdio cursors are unchanged.
+- The connector SDK testkit accepts nullable `anyOf` in schemas with secret
+  fields. It reports the location of unsupported forms such as other
+  `anyOf` branches, `$anchor`, `$dynamicAnchor`, a nested `$id` or a `%` in
+  a `$ref`. The testkit checks optional fields even when omitted and stops
+  after 4,096 visits. The writer walks only fields present in the supplied
+  value and allows 4,096 visits plus 16 per JSON node in that value. A
+  schema can therefore fail the testkit even if a particular source runs.
 - Restoring an older publication keeps the order of attributes added since
   that publication. Previously, a concurrent API write could silently swap
   values between attributes of the same type. If a queued write encounters
