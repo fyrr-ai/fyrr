@@ -9,6 +9,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- When the HTTP reader has no room for a new rate counter, it returns
+  `503 busy` with `Retry-After: 1`, including for MCP cancellations.
+  Requests that reach their rate limit still get `429 rate_limited`.
 - A write without `Content-Length` now reserves space as it arrives. A small
   write to another namespace can finish during the upload. If the next chunk
   cannot fit alongside other bodies, the stream gets `503 busy` with
