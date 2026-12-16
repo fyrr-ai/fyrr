@@ -46,7 +46,14 @@ Setting a deployment up (topology, images, scheduling) is in
 - `fyrr writer serve` logs a failed sync worker as
   `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE`:
   `code` is the closed code the worker's report names, or `timed_out` or
-  `worker_failure` when it has none it may name.
+  `worker_failure` when it has none it may name. When the worker's provider
+  host did not start (`provider_invalid` before any kind ran,
+  `provider_failure` for a kind), the line ends in `cause=CAUSE`:
+  `python_unavailable` (no Python 3.11 or newer found), `sdk_unavailable` (the
+  connector SDK or pyarrow cannot be imported), `protocol_mismatch` (the
+  installed SDK speaks another host protocol) or `python_failure`. Run
+  `fyrr config check` to diagnose the installation. The `writer sync`
+  report does not include the service log's `cause` field.
 - `fyrr writer serve` logs a failed maintenance turn as
   `writer_service event=maintenance_failed namespace=NAME code=CODE`: the
   namespace and the closed code of the error, never its text.
@@ -97,7 +104,7 @@ every label has a few fixed values.
 | reader | `fyrr_reader_dense_partitions_searched_total` | Vector-index partitions that dense searches by the caller's partition maps searched. Each pass adds a segment's partitions once that segment's index search returns, so a search whose rescore pool grows counts every pass; a segment whose search fails adds nothing, and segments that returned before it stay counted; see [callers who read few rows](tuning.md#callers-who-read-few-rows). The native search, including the fallback to it, is not counted. |
 | reader | `fyrr_reader_filter_mask_seconds{kind}`, `fyrr_reader_filter_mask_rows_total{kind}` | Histogram of the row masks of a request (`filter`, `contains`, `fetch`), and their rows that the caller's grant admits. |
 | writer | `fyrr_writer_publications_total` | Content publications: each new manifest version, from a commit group or a maintenance run. A change of the head without one, such as a rejection before the first version, is not counted. |
-| writer | `fyrr_writer_commit_rounds_total{outcome}` | Commit rounds: `published` (at least one group), `idle`, `busy` or `failed`. |
+| writer | `fyrr_writer_commit_rounds_total{outcome}` | Commit rounds: `published` (at least one publication), `idle`, `busy` or `failed`. An idle round can include [API writes](http-api.md#write-documents) that skipped every change. Count skipped changes from the responses. |
 | writer | `fyrr_writer_commit_duration_seconds` | Histogram of the duration of the rounds that published; a round may publish several groups. |
 | writer | `fyrr_writer_pending_envelopes` | Envelopes waiting, summed over the namespaces the writer committed, each as of its last read; an idle round does not read them again. |
 | writer | `fyrr_writer_maintenance_steps_total{step}` | Maintenance steps done: `compaction` or `index_merge`. |
@@ -300,6 +307,10 @@ shortens the wait: the same maintenance then takes more steps, each a
 publication of its own, a vector model grows to fewer partitions, and a
 full-text index keeps smaller segments.
 
+A [SCIM](identity.md#other-directory-providers) change does not wait: while a
+step, a write turn or another process holds the lease, it answers `503` with
+`Retry-After: 1` and publishes nothing, and the provider sends it again.
+
 Steps of the vector and full-text indexes and of compaction are sized to
 `step_max_duration`, but a fragment is rewritten or encoded whole. The size of a
 full-text step is an estimate from the bytes of the index files
@@ -381,7 +392,10 @@ after a delete and again when the versions are `purge_window` old.
 
 A sync worker keeps a disposable SQLite index per command. Provide a
 writable `TMPDIR` or writable mirror parent; there is no working-directory
-fallback. Scratch or disk failures report `restore_working_space_exhausted`.
+fallback. A sync worker that cannot use it (no space, an I/O, SQLite or
+ownership failure, or a `fyrr-writer-<uid>` directory there that is not
+[private to the writer's user](security.md#private-local-directories))
+reports `scratch_unavailable`.
 Cleanup preserves pending work, the envelope at the watermark of each source and
 kind, and the parts of a listing whose last part is not taken yet, unless the listing
 is refused or replaced or its source is retired. Repeat commands for further cleanup.

@@ -144,3 +144,7 @@ name = "stop the writer"
 stop = "writer"
 requests = false
 snapshot_parts = ["settings", "rows", "history"]
+
+[[expect]]
+match = '^(seed|nested row reference) \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 3 -> 2$'
+why = "The committer already read the same policy generation under this lease."

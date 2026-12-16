@@ -159,7 +159,14 @@ Upsert(
   derives record IDs from it, so a hidden section cannot renumber a
   readable one. Several sections with the same location are refused.
 - `Section.readers` narrows a restricted part (a comment with its own
-  audience). A part must never be wider than its document.
+  audience). A part is never wider than its document. With synchronized
+  permissions, a section keeps the user and group references named both by
+  the section and by the document's applied permission state (the readers of
+  its latest `DocumentPermission`, or those its content states without a
+  permission stream). A reader the document grants only through a container
+  is not kept, even if it is a member, and a section left with none is read
+  by nobody. With fixed permissions, every section uses the source's
+  configured readers.
 - `Section.vector` is the section's own embedding. It is stored in place of
   one computed from the text, so the section's text must be one chunk (at
   most 16 KiB) and the vector must have the namespace's dimension, finite

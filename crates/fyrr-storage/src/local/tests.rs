@@ -907,6 +907,59 @@ async fn local_store_root_is_private_and_behaves_like_s3() {
     std::fs::remove_dir_all(scratch_root(&root)).unwrap();
 }
 
+/// The one rule for a private directory. An owner other than this process
+/// cannot be made without privileges, so that row expects another user ID.
+#[test]
+fn private_directory_rule_refuses_every_other_directory() {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = scratch("private-rule");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let (open, shared, other, link, file) = (
+        root.join("open"),
+        root.join("shared"),
+        root.join("other"),
+        root.join("link"),
+        root.join("file"),
+    );
+    for (directory, mode) in [(&open, 0o700), (&shared, 0o750), (&other, 0o701)] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(directory)
+            .unwrap();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    std::os::unix::fs::symlink(&open, &link).unwrap();
+    for path in [&link, &link.join(""), &link.join(".")] {
+        assert!(private_directory(path).is_err(), "{}", path.display());
+    }
+    std::fs::write(&file, b"").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let uid = rustix::process::geteuid().as_raw();
+    for (path, owner, private) in [
+        (&open, uid, true),
+        (&open, uid.wrapping_add(1), false),
+        (&shared, uid, false),
+        (&other, uid, false),
+        (&link, uid, false),
+        (&file, uid, false),
+    ] {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        assert_eq!(
+            private_directory_of(&meta, owner),
+            private,
+            "{} owned by {owner}",
+            path.display()
+        );
+    }
+    assert!(is_private_directory(
+        &std::fs::symlink_metadata(&open).unwrap()
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A listing re-reads every object it found. One that a concurrent delete
 /// removed in between is gone, as on S3; it must not fail the whole listing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

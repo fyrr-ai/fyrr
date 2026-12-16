@@ -573,7 +573,7 @@ mod tests {
 
     /// An unreadable envelope is the source's when its chain names it or its
     /// ID states the source, and never one of a source whose ID only starts or
-    /// ends like it (#966).
+    /// ends like it.
     #[test]
     fn unreadable_envelopes_are_of_the_source_their_id_states() {
         let id = |source: &str, sequence| {

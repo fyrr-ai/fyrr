@@ -9,6 +9,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- `fyrr writer serve` logs why a sync worker's provider host did not start:
+  its `event=worker_failed` line ends in `cause=python_unavailable`,
+  `sdk_unavailable`, `protocol_mismatch` or `python_failure` after
+  `code=provider_invalid` or `code=provider_failure`. A sync worker that
+  cannot use its scratch space now reports `scratch_unavailable` instead of
+  `restore_working_space_exhausted`.
 - **Breaking:** a provider host no longer inherits the writer's whole
   environment. A variable reaches it when its name is on an allow-list for
   Python and the network (`PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`,
@@ -27,6 +33,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   closed code of the error: `writer_service event=maintenance_failed
   namespace=NAME code=CODE`, with `cause=CATEGORY` for storage errors as other
   events have.
+- [Storage requests](docs/storage-costs.md) drop on vector appends, commit
+  receipts and writer status reports. Readers share one verified copy of
+  identical small index files within a publication.
+- The [write API](docs/http-api.md#write-documents) keeps the current
+  publication when every change in a group is skipped and there is no
+  other work to publish. Readers can reuse it and the writer saves two
+  storage writes.
 - **Breaking:** the configuration refuses the source IDs `container`, `grp` and
   `usr` with "is reserved". They are the first part of reader and container
   tokens that no source scopes, so a source cannot take them.
@@ -57,6 +70,20 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   apply to searches with a request filter or in a segment whose indexed rows
   the caller may all read. The reader counts the partitions it searches in
   `fyrr_reader_dense_partitions_searched_total`.
+- Every private local directory (local storage root and staging, reader
+  mirror, writer scratch, writer embedding cache) is checked by one rule: a
+  directory, not a symlink, owned by the process's effective user ID, with no
+  group or other permission bits. The mirror and local storage compared the
+  real user ID; the embedding cache did not check its owner and did not check
+  `embedding.local_cache` itself, and now refuses either, or a configured
+  `embedding.local_cache` that is a symlink, with
+  `embedding_local_cache_configuration_invalid` before it creates anything in
+  it. A writer scratch directory must also give its owner read, write and
+  search. A process whose effective user ID differs from the owner of an
+  existing local storage root or mirror (for example run as root over a
+  user's directory) is now refused: run it as the owner of the data, or change
+  the owner before restarting.
+
 - Hybrid search with a full dense candidate list now [normalizes the two
   lanes together](docs/tuning.md#namespaceretrieval). Scores and order can
   change in existing namespaces. The stored weights, raw BM25 scores,
@@ -1356,11 +1383,26 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A [SCIM](docs/identity.md#other-directory-providers) change that finds the
+  namespace lease busy still returns `503` immediately. It now includes
+  `Retry-After: 1`, as do responses to other transient failures. A read
+  that finds no namespace and a change refused by a process with
+  `writer.serve.committer = false` omit the header.
 - The reader decodes OIDC signing keys when it fetches them. While the trusted
   key set holds no key that can verify a token, `/readyz` answers 503 instead
   of 200, and a request whose token passes the header checks gets
   `503 authorization_unavailable` instead of 401. When keys are fetched and
   how long they are trusted do not change.
+- A section with readers of its own keeps only those its document's readers
+  name in the first publication of a connector namespace too, as in every
+  later one. The first publication stored the section's readers as stated.
+  Rows an earlier build stored that way keep those readers until the
+  document's content gets a new revision or a permission envelope with another
+  revision arrives: a redelivered content revision and an unchanged permission
+  revision are skipped, and `writer namespace copy` and `writer restore` carry
+  rows as stored. To apply the rule to every row, [publish a fresh
+  namespace alongside the old one](docs/operations.md#upgrades). Sync the
+  sources, commit and verify the new namespace before switching readers.
 - When the namespace was deleted, or deleted and created again, while several
   of the reader's head reads were in flight, the read that ended last decided:
   until the head aged out, the reader could hold the deleted namespace's head
@@ -1376,6 +1418,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the
   first page again. Stdio cursors are unchanged.
+- The connector SDK testkit accepts nullable `anyOf` in schemas with secret
+  fields. It reports the location of unsupported forms such as other
+  `anyOf` branches, `$anchor`, `$dynamicAnchor`, a nested `$id` or a `%` in
+  a `$ref`. The testkit checks optional fields even when omitted and stops
+  after 4,096 visits. The writer walks only fields present in the supplied
+  value and allows 4,096 visits plus 16 per JSON node in that value. A
+  schema can therefore fail the testkit even if a particular source runs.
 - Restoring an older publication keeps the order of attributes added since
   that publication. Previously, a concurrent API write could silently swap
   values between attributes of the same type. If a queued write encounters

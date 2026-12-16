@@ -174,6 +174,30 @@ async fn requests_per_round(rounds: &[&[&str]], conditional: bool) -> Vec<Vec<St
         tokio::time::sleep(Duration::from_secs(3)).await;
         requests.push(seen.all(mark));
     }
+    if conditional {
+        // Both rows are skipped. The lease still takes and releases head.json,
+        // but the writer must not create another publication.
+        let mark = seen.len();
+        let body = json!({
+            "upserts": [{"id": "0", "text": texts[0]}],
+            "deletes": ["missing"],
+            "conditions": {
+                "0": {"field": "root_id", "op": "eq", "value": "other"},
+                "missing": {"field": "root_id", "op": "eq", "value": "other"},
+            },
+        });
+        assert_eq!(
+            writer.post(ADMIN_KEY, "dense-fixture", &body).await,
+            (200, json!({"upserted": 0, "deleted": 0, "skipped": 2}))
+        );
+        let skipped = seen.all(mark);
+        assert!(
+            skipped
+                .iter()
+                .all(|op| !op.starts_with("PUT ") || op == "PUT head.json"),
+            "{skipped:?}"
+        );
+    }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();
@@ -188,8 +212,8 @@ const WRITE_INDEX_READS: usize = 20;
 /// Reads of each vector segment by a commit that adds one: Lance's commit reads
 /// the type and the metric of every segment the index keeps from its file
 /// (`validate_committed_vector_segments`, `compatibility.rs:108` of Lance 15.0.0).
-/// The append itself opens only the newest live segment.
-const VECTOR_SEGMENT_READS: usize = 2;
+/// Both checks share one download. The append itself opens only the newest live segment.
+const VECTOR_SEGMENT_READS: usize = 1;
 
 /// A round after the first reads of the indexes only the newest segments: the older
 /// ones stay in the namespace's session, but for the type and the metric of each
@@ -235,18 +259,19 @@ async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_o
 /// object, as measured, to the configured namespace or to another. A kind that
 /// is not here, a cursor or an envelope, is not asked for. The writes are exact;
 /// the reads are upper bounds, for the first of the writes that are counted, which
-/// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 46 other reads).
+/// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 42 other reads).
 /// `GET other` is the least of three writes: 57 before the identity and the
 /// served manifest were kept by digest, 54 before the prepare of a write took
 /// the digest of its staged file from what it wrote (#1095), 53 before a warm
 /// commit stopped hashing each staged file a second time in `accept::refusal`
 /// (#1095), 52 before API batches bypassed staging, 50 before API documents
-/// reused the root index for record and URI lookups.
+/// reused the root index for record and URI lookups, 46 before the two segment
+/// checks shared a read and the receipt reused the published manifest.
 const API_WRITE_REQUESTS: [(&str, usize); 5] = [
     ("PUT head.json", 3),
     ("PUT other", 24),
     ("GET head.json", 3),
-    ("GET other", 46),
+    ("GET other", 42),
     ("HEAD other", 19),
 ];
 

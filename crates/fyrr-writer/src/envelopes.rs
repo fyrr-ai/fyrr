@@ -210,8 +210,8 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     let (store, root) = namespace_store(config)?;
-    let served = crate::commit::previous_manifest(store.as_ref(), &root, &head).await?;
-    let served = served.as_ref();
+    let served = crate::commit::served_manifest(config, &head).await?;
+    let served = served.as_deref();
     let taken = served.map_or_else(
         || crate::commit::Taken::of_head(&head),
         crate::commit::Taken::of,

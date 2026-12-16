@@ -699,10 +699,24 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
             .unwrap()
     });
     gate.entered();
+    // Maintenance holds the lease: a change answers at once, and says when to
+    // try again.
     let third = user("third@example.test");
-    service
-        .request(Method::POST, "/scim/v2/Users", third.clone(), None, 503)
-        .await;
+    let refused = service
+        .client
+        .post(format!("{}/scim/v2/Users", service.endpoint))
+        .bearer_auth(SCIM_TOKEN)
+        .json(&third)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            refused.status().as_u16(),
+            refused.headers()["retry-after"].to_str().unwrap()
+        ),
+        (503, "1")
+    );
     fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
     let third = service
         .request(Method::POST, "/scim/v2/Users", third, None, 201)

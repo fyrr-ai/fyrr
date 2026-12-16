@@ -2,9 +2,9 @@
 //! for, and its run of maintenance. The task of the configured namespace also has the coalescing
 //! timer and the directory timer, and pulls the directory itself.
 //!
-//! Its loop is the one loop of `writer serve` before (#892), restricted to one namespace: the same
-//! rounds and the same rules for a turn after them. Where it waits for another namespace, it waits
-//! in the scheduler, in a branch of its `select!` beside its timers.
+//! Its loop is the one loop `writer serve` had before each namespace got its own task, restricted
+//! to one namespace: the same rounds and the same rules for a turn after them. Where it waits for
+//! another namespace, it waits in the scheduler, in a branch of its `select!` beside its timers.
 
 use crate::WriterError;
 use crate::commit::Queue;
@@ -314,7 +314,7 @@ pub(super) async fn serve(
 }
 
 /// A pull of the directory or a round, whichever is ready; when both are, either, as when they
-/// were two of the four arms of the one loop before (#892 R4.2): another arm beside them does not
+/// were two of the four arms of the one loop before: another arm beside them does not
 /// change the odds between the two.
 async fn pull_or_round(
     directory: Option<&mut Interval>,
@@ -564,7 +564,9 @@ impl Task {
                     // The tick judged this from the manifest it read anyway. Of writes that
                     // gave up it read none.
                     if shared.config.writer.serve.maintenance
-                        && (tick.published || matches!(round, Round::Timer))
+                        && (tick.published
+                            || tick.maintenance.any()
+                            || matches!(round, Round::Timer))
                     {
                         self.note(&tick.maintenance);
                     }
@@ -621,7 +623,7 @@ impl Task {
     }
 
     /// A round of its writes that only gives back a lease asked for, no write to its namespace
-    /// waiting: it publishes nothing, so it needs no publication permit (Astra and Opus on #983).
+    /// waiting: it publishes nothing, so it needs no publication permit.
     /// False when a write waits: its round waits for the permit.
     #[allow(clippy::print_stderr)]
     async fn give_back(&mut self) -> bool {
@@ -832,7 +834,7 @@ pub(super) mod tests {
 
     /// The permit freed while the configured namespace pulls goes to the place behind its own,
     /// which is skipped; after the pull its place comes first, and the next pull waits for the
-    /// decision on a turn (R2.1, R3.1; Opus on #983: M3 and M6).
+    /// decision on a turn.
     #[tokio::test]
     async fn a_place_skipped_during_a_pull_comes_first_and_defers_the_next_pull() {
         let (config, _) = crate::lease::tests::local_config("pulls");
@@ -995,7 +997,7 @@ pub(super) mod tests {
     }
 
     /// A write that comes after the task's last look at its queue, while it asks the router to end, is
-    /// published: the task takes it in with its count and stays (Astra on #983).
+    /// published: the task takes it in with its count and stays.
     #[tokio::test]
     async fn a_write_that_comes_while_the_task_asks_to_end_is_published() {
         let (target, root) = api_namespace("retiring").await;
@@ -1087,8 +1089,8 @@ pub(super) mod tests {
     }
 
     /// With a pull and a timer round both ready at every choice, the task chooses either about as
-    /// often as the other, as in the one loop before, where they were two of its four arms (Astra
-    /// on #983: one round in five when they were two of the five arms of one `select!`).
+    /// often as the other, as in the one loop before, where they were two of its four arms (one
+    /// round in five when they were two of the five arms of one `select!`).
     #[tokio::test]
     async fn the_task_chooses_a_pull_and_a_timer_round_alike() {
         let (mut config, root) = crate::lease::tests::local_config("choosing");
@@ -1136,8 +1138,7 @@ pub(super) mod tests {
 
     /// A round of an API namespace that only gives back a lease asked for, its write gone, takes
     /// no publication permit: while writes to other namespaces are due before it, the lease is
-    /// given back at once and not held for turns another process waits for (Astra and Opus on
-    /// #983).
+    /// given back at once and not held for turns another process waits for.
     #[tokio::test]
     async fn a_lease_asked_for_whose_write_went_is_given_back_while_others_are_due() {
         let (target, root) = api_namespace("orphan").await;
@@ -1201,7 +1202,7 @@ pub(super) mod tests {
 
     /// A round of an API namespace that would only settle a lease asked for, its write gone, takes in
     /// a write that comes before it gives the lease back: that write waits for the publication permit,
-    /// and is not published while another namespace holds it (Astra on #983).
+    /// and is not published while another namespace holds it.
     #[tokio::test]
     async fn a_round_that_settles_a_lease_asked_for_waits_for_the_permit() {
         let (target, root) = api_namespace("settling").await;

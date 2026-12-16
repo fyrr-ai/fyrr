@@ -581,16 +581,30 @@ impl RowColumns {
         let section_ids = &rows.section_ids;
         let silent = rows.silent;
         let mut count = 0;
+        let mut document = None;
         for (section_number, section) in change.sections.iter().enumerate() {
             // A section with readers of its own has its own tokens; the others
             // share the document's.
-            let own;
-            let tokens = match (&section.readers, &rows.tokens) {
+            let (stated, own);
+            let (tokens, statement) = match (&section.readers, &rows.tokens) {
                 (Some(readers), _) => {
-                    own = Arc::from(section_tokens(page, readers)?);
-                    &own
+                    stated = section_tokens(page, readers)?;
+                    // Only those of them its document grants: the readers a
+                    // later change of the section derives from the same
+                    // statement.
+                    own = Arc::from(if source.permissions == PermissionsMode::Fixed {
+                        stated.clone()
+                    } else {
+                        let document = match &mut document {
+                            Some(document) => document,
+                            None => document
+                                .insert(page.tokens.readers(&change.readers, &change.containers)?),
+                        };
+                        crate::apply::effective_readers(Some(&stated), document)
+                    });
+                    (&own, &stated[..])
                 }
-                (None, Some(shared)) => shared,
+                (None, Some(shared)) => (shared, &shared[..]),
                 (None, None) => return Err(WriterError::DocumentInvalid),
             };
             for (chunk_number, text) in crate::chunk::chunks(&section.text).into_iter().enumerate()
@@ -626,7 +640,7 @@ impl RowColumns {
                     page,
                     &self.records,
                     text,
-                    tokens,
+                    statement,
                     section.readers.is_some(),
                 )?);
                 let common = common.as_ref().ok_or(WriterError::DocumentInvalid)?;
@@ -745,12 +759,13 @@ mod tests {
     use super::*;
 
     /// The readers staged with each row: a section without readers of its own
-    /// takes the document's readers and containers, one with its own takes only
-    /// those, and its metadata keeps them; every row's metadata states the
-    /// document's rights. The committer recomputes the published readers of a
-    /// shared section from those rights, so a wrong token of one shows only here.
+    /// takes the document's readers and containers, one with its own takes
+    /// those of them its document grants, and its metadata keeps the ones it
+    /// states; every row's metadata states the document's rights. A first
+    /// publication stores these rows as they are, and a later change derives
+    /// each row's readers from that metadata: both must give the same tokens.
     #[test]
-    fn a_section_takes_the_documents_readers_and_containers_or_only_its_own() {
+    fn a_section_takes_the_documents_readers_and_containers_or_its_own_within_them() {
         let config = fyrr_core::config::parse(
             "[namespace]\nname='tokens'\n[storage]\nuri='file:///nonexistent'\n\
              [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
@@ -770,7 +785,10 @@ mod tests {
                 {"text": "a".repeat(crate::chunk::MAX_BYTES + 1),
                  "location": {"kind": "heading", "label": "a"}},
                 {"text": "b".repeat(crate::chunk::MAX_BYTES + 1),
-                 "location": {"kind": "heading", "label": "b"}, "readers": ["usr:other"]},
+                 "location": {"kind": "heading", "label": "b"},
+                 "readers": ["usr:other", "usr:outside"]},
+                {"text": "c", "location": {"kind": "heading", "label": "c"},
+                 "readers": ["usr:outside"]},
             ],
         }))
         .unwrap();
@@ -785,8 +803,8 @@ mod tests {
         };
         let rows = DocumentRows::new(&page, &change).unwrap();
         let mut columns = RowColumns::default();
-        let mut embedded = std::iter::repeat_n(vec![0.0; 4], 4);
-        assert_eq!(columns.append(&page, &rows, &mut embedded).unwrap(), 4);
+        let mut embedded = std::iter::repeat_n(vec![0.0; 4], 5);
+        assert_eq!(columns.append(&page, &rows, &mut embedded).unwrap(), 5);
         // A row of a document without its revision is not staged.
         let mut unrevised = change.clone();
         unrevised.source_revision = None;
@@ -803,14 +821,20 @@ mod tests {
         let container = page.tokens.container("space-1").unwrap();
         assert_eq!(columns.readers[0][..], [reader.clone(), container]);
         assert_eq!(columns.readers[2][..], *std::slice::from_ref(&reader));
+        // A section none of whose readers its document names is read by nobody.
+        assert!(columns.readers[4].is_empty());
         // The chunks of a section hold its tokens once.
         assert!(Arc::ptr_eq(&columns.readers[0], &columns.readers[1]));
         assert!(Arc::ptr_eq(&columns.readers[2], &columns.readers[3]));
         let permission = (page.tokens)
             .readers(&change.readers, &change.containers)
             .unwrap();
-        let own = Some(vec![reader]);
-        for (row, own) in columns.metadata.iter().zip([None, None, own.clone(), own]) {
+        let outside = page.tokens.token("usr:outside").unwrap();
+        let own = Some(vec![reader, outside.clone()]);
+        let rows = columns.readers.iter().zip(&columns.metadata);
+        let owns = [None, None, own.clone(), own, Some(vec![outside])];
+        assert_eq!(columns.metadata.len(), owns.len());
+        for ((readers, row), own) in rows.zip(owns) {
             let metadata: serde_json::Value = serde_json::from_str(row).unwrap();
             assert_eq!(
                 metadata["_fyrr"]["permission"]["readers"],
@@ -820,6 +844,14 @@ mod tests {
                 metadata.get(crate::apply::OWN_READERS),
                 own.map(|own| serde_json::json!(own)).as_ref()
             );
+            // What a later change of the same input stores for the row.
+            let stated: Option<Vec<String>> = (metadata.get(crate::apply::OWN_READERS))
+                .map(|own| serde_json::from_value(own.clone()).unwrap());
+            let mut later = crate::apply::effective_readers(stated.as_deref(), &permission);
+            let mut staged = readers.to_vec();
+            later.sort();
+            staged.sort();
+            assert_eq!(staged, later);
         }
     }
 

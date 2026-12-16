@@ -367,7 +367,7 @@ async fn a_late_answered_renewal_holds_no_longer_than_the_expiry_it_wrote_on_loc
 }
 
 /// An acquisition whose write is answered late holds the lease no longer than
-/// the expiry it wrote, as a renewal does (#399, N94).
+/// the expiry it wrote, as a renewal does.
 #[tokio::test(start_paused = true)]
 async fn a_late_answered_acquisition_holds_no_longer_than_the_expiry_it_wrote_on_local_storage() {
     let (config, root) = local_config("late-acquisition");

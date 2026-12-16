@@ -165,7 +165,13 @@ impl PreparedReader {
                 &preparation_budget.spent,
             )?,
         };
-        let mirror = Arc::new(namespace.mirror.for_publication(&manifest));
+        // Binding checks which identical index files are already on disk.
+        let mirror = namespace.mirror.clone();
+        let (mirror, manifest) = tokio::task::spawn_blocking(move || {
+            (Arc::new(mirror.for_publication(&manifest)), manifest)
+        })
+        .await
+        .map_err(|_| StorageUnavailable)?;
         if config.reader.http.is_none() {
             Self::principal_tokens(config, &identity, &policy, None)?;
         }

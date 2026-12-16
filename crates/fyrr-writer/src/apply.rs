@@ -214,7 +214,7 @@ mod tests {
     }
 
     /// A publication's own fragments, which no index covers yet, are read once a
-    /// page (#908): 50,000 roots of a row or a few are 5 pages, not 50. Roots of
+    /// page: 50,000 roots of a row or a few are 5 pages, not 50. Roots of
     /// many rows take 1,000 a page, as before, and past those a page ends at the
     /// rows of 1,000 roots of 50 rows.
     #[test]
@@ -598,7 +598,7 @@ mod tests {
         let rows: Vec<_> = (0..5).map(|n| row(&format!("root-{n}"))).collect();
         let batch = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
         // Under the default bounds the five are one step, held as one batch:
-        // a step of one-row batches costs its write per row (#416).
+        // a step of one-row batches costs its write per row.
         let mut steps = Steps::default();
         steps.push(&config, batch.clone()).await.unwrap();
         assert_eq!(steps.rows.len(), 1, "a step holds the batch as one slice");

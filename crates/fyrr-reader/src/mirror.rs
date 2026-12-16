@@ -34,6 +34,9 @@ pub(crate) struct MirrorStore {
     version_manifests: Option<Arc<std::collections::BTreeSet<String>>>,
     /// The files of that publication, by blob name: what each must be.
     files: Option<Arc<BTreeMap<String, Expected>>>,
+    /// Small, identical index files in this publication share a verified
+    /// whole blob. Pins and sparse reads still use each file's own name.
+    identical: Arc<BTreeMap<String, String>>,
 }
 
 /// What a pinned file must be: the size and the digest its manifest states.
@@ -510,7 +513,7 @@ impl MirrorStore {
         meta.is_file()
             && !meta.file_type().is_symlink()
             && meta.nlink() == 1
-            && meta.uid() == rustix::process::getuid().as_raw()
+            && meta.uid() == rustix::process::geteuid().as_raw()
             && meta.permissions().mode() & 0o077 == 0
     }
     fn cache_name(name: &str, suffix: &str) -> bool {
@@ -675,6 +678,7 @@ impl MirrorStore {
             publication: None,
             version_manifests: None,
             files: None,
+            identical: Arc::default(),
         })
     }
     /// The same mirror with its version manifest entries bound to `manifest`.
@@ -692,12 +696,14 @@ impl MirrorStore {
     /// before it is bound or for a file without a name.
     fn expecting(&self, files: &[fyrr_core::envelope::FileRef]) -> Self {
         let mut bound = self.clone();
+        bound.identical = Arc::default();
         let key = self.shared.dataset_cache_key.get().cloned();
         let Some((prefix, root)) = key else {
             bound.files = None;
             return bound;
         };
-        let files = files
+        let mut groups = BTreeMap::new();
+        let expected = files
             .iter()
             .map(|file| {
                 let name = self.blob_name(&prefix, &format!("{root}/{}", file.path))?;
@@ -705,11 +711,43 @@ impl MirrorStore {
                     size: file.size_bytes,
                     digest: file.digest.clone(),
                 };
+                if file.path.starts_with("_indices/")
+                    && file.size_bytes <= fyrr_core::pages::PAGE_BYTES as u64
+                {
+                    groups
+                        .entry((file.size_bytes, &file.digest))
+                        .or_insert_with(Vec::new)
+                        .push(name.clone());
+                }
                 Some((name, expected))
             })
             .collect::<Option<BTreeMap<_, _>>>();
-        bound.files = files.map(Arc::new);
+        // Conflicting records for a single path cannot establish equivalence.
+        if expected
+            .as_ref()
+            .is_some_and(|map| map.len() == files.len())
+        {
+            let mut identical = BTreeMap::new();
+            for mut names in groups.into_values().filter(|names| names.len() > 1) {
+                // A new segment can sort before a warm copy. Look on disk
+                // so a restart chooses the same copy. This is only a hint,
+                // as current_blob still verifies the file against the manifest.
+                let at = names
+                    .iter()
+                    .position(|name| self.shared.directory.join(name).symlink_metadata().is_ok());
+                let original = names.swap_remove(at.unwrap_or(0));
+                for name in names {
+                    identical.insert(name, original.clone());
+                }
+            }
+            bound.identical = Arc::new(identical);
+        }
+        bound.files = expected.map(Arc::new);
         bound
+    }
+    fn whole_blob(&self, name: &str) -> PathBuf {
+        let name = self.identical.get(name).map_or(name, String::as_str);
+        self.shared.directory.join(name)
     }
     /// The version manifests among a publication's files.
     fn version_manifests(
@@ -1619,7 +1657,7 @@ impl MirrorStore {
     fn holds(&self, prefix: &str, root: &str, file: &fyrr_core::envelope::FileRef) -> bool {
         let path = Path::from(format!("{root}/{}", file.path));
         self.blob_name(prefix, path.as_ref())
-            .is_some_and(|name| self.shared.directory.join(name).symlink_metadata().is_ok())
+            .is_some_and(|name| self.whole_blob(&name).symlink_metadata().is_ok())
     }
     /// `prewarm` that reserves each missing file's room before any request,
     /// without evicting: a file the mirror has no room for costs no request and
@@ -1663,8 +1701,9 @@ impl MirrorStore {
         if result.meta.size != file.size_bytes {
             return Err(StorageUnavailable);
         }
-        let blob = self.shared.directory.join(
-            self.blob_name(prefix, path.as_ref())
+        let blob = self.whole_blob(
+            &self
+                .blob_name(prefix, path.as_ref())
                 .ok_or(StorageUnavailable)?,
         );
         if !self

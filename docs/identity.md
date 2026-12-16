@@ -144,6 +144,15 @@ pulls publish no directory snapshot.
   (`issuer`, `subject`) in the custom user extension
   `urn:fyrr:params:scim:schemas:extension:identity:2.0:User` and support
   conditional writes.
+  If a commit, a write turn, a maintenance step or another change holds
+  the namespace lease, a change returns `503` with `Retry-After: 1` at
+  once and publishes nothing. The provider should retry after one second.
+  To preserve order, finish retrying a change before sending the next one.
+  A read that finds no namespace and a change refused because
+  `writer.serve.committer = false` return `503` without that header.
+  A change that cannot read the head while taking the lease follows the
+  write API's storage error rule and includes the header, even if the
+  head is missing.
   A change has 30 seconds to read what is published and write its state,
   snapshot and identity; past them it answers `503` and publishes nothing,
   which a provider retries. The head write that publishes a change is not

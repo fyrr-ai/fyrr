@@ -246,6 +246,7 @@ async fn an_interpreter_without_pyarrow_ends_at_start_as_one_without_the_sdk() {
         .unwrap();
     std::fs::remove_dir_all(&shadow).unwrap();
     assert_eq!(error, StartError::SdkUnavailable);
+    assert_eq!(error.code(), "sdk_unavailable");
 }
 
 #[tokio::test]
@@ -380,7 +381,7 @@ async fn the_row_and_error_policies_map_each_failure_to_its_own_diagnostic() {
             "exit-early",
             W::ProviderFailure,
         ),
-        // The checker's own code (#903 W5-06): one entry over `max_rows`.
+        // The checker's own code: one entry over `max_rows`.
         (
             RowPolicy::Forbidden,
             ErrMap::NON_CONTENT,

@@ -1,5 +1,5 @@
 //! The writes of the API: a request hands its envelope, which is never stored,
-//! to the committer of its process and is answered from the publication.
+//! to the committer of its process and is answered under the writer lease.
 
 use super::*;
 use crate::apply::Applied;
@@ -555,6 +555,14 @@ struct Groups<'a> {
     contended: &'a Contended<'a>,
 }
 
+/// The inputs of an API group, prepared under one lease. Its policy is
+/// reusable only while the head still names the generation we read.
+pub(crate) struct ApiGroup<'a> {
+    pub(super) generation: &'a GenerationPointer,
+    pub(super) policy: &'a PolicyArtifact,
+    pub(super) queued: BTreeMap<&'a str, &'a crate::prepare::QueuedRows>,
+}
+
 /// `begun` are the writes of the group in hand, and `published` what came of them
 /// once they are published: the caller answers the last group, which is the first
 /// one that ends after `until`, or while another namespace is to be gone to.
@@ -572,19 +580,16 @@ async fn publish_groups(
     }: Groups<'_>,
 ) -> Result<Tick> {
     let (store, root) = namespace_store(config)?;
-    let head = lease.head().await?;
+    let initial = lease.head().await?;
     // The namespace as it is now, which decides whatever the requests saw.
-    let policy = rewritable_policy(config, store.as_ref(), &root, &head).await?;
+    let policy = rewritable_policy(config, store.as_ref(), &root, &initial).await?;
     let config = &config
         .with_settings(&policy.settings)
         .ok_or(WriterError::ConfigurationInvalid)?;
     if !config.sources.is_empty() {
         return Err(WriterError::ApiNamespaceHasSources);
     }
-    let mut tick = Tick {
-        published: false,
-        maintenance: Due::default(),
-    };
+    let mut processed = false;
     while queue.first(&config.namespace.name).is_some() && !stop.load(Ordering::Acquire) {
         let head = lease.head().await?;
         // The group before this one is served, and the lease kept.
@@ -609,7 +614,11 @@ async fn publish_groups(
                 lease,
                 group,
                 &mut outcome,
-                queued,
+                Some(ApiGroup {
+                    generation: &initial.policy,
+                    policy: &policy,
+                    queued,
+                }),
             ))
             .await;
             if let Err(error) = result {
@@ -629,17 +638,24 @@ async fn publish_groups(
                 return Err(error);
             }
             *published = Some(outcome);
-            tick.published = true;
+            processed = true;
         }
         queue.take_in();
         if Instant::now() >= until || contended() {
             break;
         }
     }
-    if tick.published {
-        (_, tick.maintenance) = served_receipt(config, &lease.head().await?).await?;
-    }
-    Ok(tick)
+    // A group of skipped changes still answers its callers and checks
+    // maintenance on the served version.
+    let maintenance = if processed {
+        served_receipt(config, &lease.head().await?).await?.1
+    } else {
+        Due::default()
+    };
+    Ok(Tick {
+        published: lease.published().await,
+        maintenance,
+    })
 }
 
 /// The envelopes of the writes that the next publication takes, which go into

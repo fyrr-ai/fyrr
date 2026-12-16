@@ -1,4 +1,4 @@
-//! The sidecars of published files (#105, [`fyrr_core::pages`]): every file
+//! The sidecars of published files ([`fyrr_core::pages`]): every file
 //! above [`SIDECAR_MIN_BYTES`] gets one, written in the background once the
 //! head that publishes the file is written ([`Pending`]). No publication waits
 //! for a sidecar: it is checked against the root its manifest records, so it

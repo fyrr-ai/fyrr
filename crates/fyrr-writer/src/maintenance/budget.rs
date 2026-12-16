@@ -8,34 +8,34 @@ use fyrr_core::knobs::Knob;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 
 // Rows × partitions × dimensions that a step encodes per second: a row is compared with every
-// centroid of the model. The slowest step measured on #319, its own work included: 150,000 rows
+// centroid of the model. The slowest step measured, its own work included: 150,000 rows
 // of 128 dimensions against 4,096 partitions in 104.0 s (350,000 rows took 80-108 s), on `writer
 // maintain`, cores 0-3, `writer.threads = 2`, a host at load 10 to 20. Re-measure with
 // `scripts/bench-scale` when the step changes.
 pub(super) const ENCODE_DISTANCES_PER_SECOND: f64 = 750e6;
 // Partitions² × `VECTOR_SAMPLE_RATE` × dimensions that training computes per second: k-means over
-// the sample and its loss against every centroid. Measured on #319: 4,096 partitions × 64 × 128
+// the sample and its loss against every centroid. Measured: 4,096 partitions × 64 × 128
 // dimensions in 66-101 s, and 1,090 × 128 × 128 in 14.2 s.
 pub(super) const TRAIN_DISTANCES_PER_SECOND: f64 = 1.3e9;
-// Rows × dimensions that a step copies per second into one segment. The slowest measured on #319:
+// Rows × dimensions that a step copies per second into one segment. The slowest measured:
 // 3,000,000 rows of 128 dimensions in 37.7 s on a host at load 20.
 pub(super) const COPY_DIMENSIONS_PER_SECOND: f64 = 9.6e6;
 // Bytes of data files that a compaction reads, writes again and adds to every index per second,
-// against small models. The slowest step measured on #332: 80,000 rows of 500 words, 293 MB, in
+// against small models. The slowest step measured: 80,000 rows of 500 words, 293 MB, in
 // 19.1 s, a debug build on tmpfs, a host at load 20; a third less for slower storage.
 pub(super) const REWRITE_BYTES_PER_SECOND: f64 = 10e6;
 // Bytes of full-text index files that a step merges into one segment per second: it decodes the
 // postings of every partition it merges and writes them again, so its time follows the bytes and
-// not the rows (a row of 240 words costs ten of 24). The slowest step measured on #319: 3,000,000
+// not the rows (a row of 240 words costs ten of 24). The slowest step measured: 3,000,000
 // rows of 24 words, about 231 MB once merged, in 110.8 s, Lance 14, a host at load 10 to 20. On
-// Lance 15 a debug build merged 13 to 38 MB a second (#381). Re-measure with `scripts/bench-scale`:
+// Lance 15 a debug build merged 13 to 38 MB a second. Re-measure with `scripts/bench-scale`:
 // a higher rate only makes the next run merge what there is into larger segments.
 pub(super) const TEXT_BYTES_PER_SECOND: f64 = 2e6;
 // Rows × names of scalar indexes that a merge of all their segments rewrites per second. The
-// slowest measured on #377: 3,000,000 rows of one index in 28.1 s.
+// slowest measured: 3,000,000 rows of one index in 28.1 s.
 pub(super) const SCALAR_ROWS_PER_SECOND: f64 = 3e6 / 28.1;
 // The seconds a step that merges several scalar indexes at once may take: a write waits behind
-// it (#1098). One index that costs more merges alone, as before.
+// it. One index that costs more merges alone, as before.
 pub(super) const SCALAR_GROUP_SECONDS: f64 = 1.0;
 // A vector index gets a new model when its rows ask for this many times the partitions of the
 // model it has, or for Lance's ceiling: each model serves until the rows about double.

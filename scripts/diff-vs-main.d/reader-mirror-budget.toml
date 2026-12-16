@@ -127,3 +127,11 @@ why = "a warm commit fetches and hashes each staged file once instead of twice (
 [[expect]]
 match = '^exact vector with a phrase in one fragment \| (answer\.metadata\.telemetry\.(s3_bytes: 38866 -> 30674|s3_requests: 6 -> 5|stage_s3_bytes\.retrieval_concurrent: 32768 -> 24576|stage_s3_requests\.retrieval_concurrent: 3 -> 2)|(request GET ok dataset\.lance/data/\{hex\}\.lance|requests by kind GET dataset\.lance): 4 -> 3)$'
 why = "The phrase mask skips a vector read of 8192 bytes outside the selected fragment."
+
+[[expect]]
+match = '^(setup: commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 1 -> 0|commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 7 -> 4|commit them \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 5 -> 3)$'
+why = "The writer keeps the immutable manifest from each successful publication for its receipt."
+
+[[expect]]
+match = '^(commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 17 -> 13|requests by kind GET dataset\.lance: 100 -> 96)|commit them \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 84 -> 81))$'
+why = "Lance checks the format and the metric of each small vector segment with one download per index commit."
