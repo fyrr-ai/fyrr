@@ -504,6 +504,59 @@ deepen it to sixteen times ([dense search under a request filter](#dense-search-
 | `memory_max_bytes` | `2304MiB` | Memory budget for native caches, publication preparation and requests. Must exceed both 128 MiB and `dedup_max_bytes`. |
 | `dedup_max_bytes` | `128MiB` | Process-wide limit for [document deduplication](http-api.md#aggregate). At least 4 KiB, rounded down to whole 4 KiB pages. |
 
+#### Measure reader startup and query embedding
+
+Run this from the checkout with Python 3, NumPy and a full build at
+`target/release/fyrr` (or pass `--binary PATH`). The driver
+writes a seeded 1,000-row namespace through the HTTP writer, runs maintenance
+and starts the HTTP reader on local storage. All embedding
+requests go to a loopback provider in the driver. To compare with a slower
+provider, repeat the same run with a delay in milliseconds.
+
+```sh
+scripts/bench-scale --reader-caches 3 --queries 24 > baseline.json
+scripts/bench-scale --reader-caches 3 --queries 24 --provider-delay 50 > delayed.json
+jq '.reader_caches.cases' delayed.json
+```
+
+Each pair starts a process with an empty mirror (`empty`), waits for full
+warming and the first answer, then restarts on that populated mirror
+(`restart`). The pairs share one publication, the largest `--memory` budget
+and the same seeded queries. The driver clears the mirror between pairs.
+The OS page cache can persist. Use one client and a fresh load per run.
+
+| Case suffix | Clock | Storage counters |
+| --- | --- | --- |
+| `_ready` | From launch to the first HTTP 200 from `/readyz` | Since launch |
+| `_first` | First text query after readiness. `since_start` also measures launch to first answer | Change around that query |
+| `_warm_ready` | From launch to the first observed `warm_ready: true`, polling through the first query | Since launch |
+
+These intervals overlap. A small reader may already be warm at readiness.
+The driver sleeps 5 ms between probes. Query latency runs from connection
+establishment through reading the body, excluding the connect time.
+
+After both milestones on each restart, the driver sends 24 more distinct
+texts one at a time. Each text gets three requests in order, first
+`unseen`, then an identical `repeat`, then `supplied` with the same text and
+the exact vector the provider returned. This gives 72 samples per warm case.
+Later requests can benefit from earlier retrieval work too.
+
+Each case reports successful samples (`n`), `errors`, nearest-rank
+`p50_ms` and `p95_ms`, and summed `storage` counters from `/metrics`.
+Divide `object_store_requests_total` by `n` for backing reads per sample.
+`mirror_hits_total` counts reads served locally. Query deltas can include
+background work such as warming. Query cases also count embedding POSTs
+(`provider_calls`). When present, `provider` times those calls at the handler
+through writing the reply. Embedding and retrieval can overlap, so subtracting
+provider time from query latency cannot isolate retrieval.
+
+Use only successful runs. The driver stops at the first error and writes a
+partial report. The `errors` field flags a failed case and cannot estimate
+an error rate. A changed publication, degraded answer, different ranked IDs
+or scores within a triple, or unexpected provider activity stops the run.
+Expect one call for each first or unseen text and zero for repeats and
+supplied vectors.
+
 #### Tune vector search for a namespace
 
 Start with the defaults. To tune one dataset, add a table under

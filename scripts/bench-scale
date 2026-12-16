@@ -46,6 +46,14 @@ tokens name: `all` every row, `p10` 10% of them, `p1` 1%. It then times:
              read, by a scan in numpy over the stored 16-bit values, and, for
              `all`, the reader's own `/recall` (`--native-recall` samples).
 
+`--reader-caches PAIRS` runs pairs of fresh processes on one small namespace
+(default 1,000 rows) at the largest `--memory`. Each pair starts on an empty
+mirror, restarts on the populated mirror and compares unseen, repeated and
+vector-supplied text on the warmed reader. The local embedding provider times
+its own calls. See docs/tuning.md for the clocks and counters.
+
+  scripts/bench-scale --reader-caches 3 --queries 24 --provider-delay 50
+
 `--authorization` measures the authorization work of #750 on one reader
 process instead of the arms, with the largest `--memory`, after an admin dense
 query and once the reader is warm. Each subject has `REPS` API keys of the
@@ -382,6 +390,7 @@ class Provider(http.server.ThreadingHTTPServer):
     def __init__(self, delay, dimensions):
         super().__init__(("127.0.0.1", 0), ProviderHandler)
         self.delay, self.dimensions = delay, dimensions
+        self.samples = None
         self.calls, self.lock = 0, threading.Lock()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -406,6 +415,7 @@ class ProviderHandler(http.server.BaseHTTPRequestHandler):
         self.reply({"data": [{"id": "caller-supplied"}]})
 
     def do_POST(self):
+        started = time.perf_counter()
         with self.server.lock:
             self.server.calls += 1
         call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -416,7 +426,16 @@ class ProviderHandler(http.server.BaseHTTPRequestHandler):
             vector = np.random.default_rng(seed).standard_normal(self.server.dimensions)
             embedding = [round(float(v), 6) for v in vector]
             data.append({"index": n, "embedding": embedding})
-        self.reply({"model": call["model"], "data": data})
+        response = {"model": call["model"], "data": data}
+        if self.server.samples is None:
+            self.reply(response)
+        else:
+            # Publish the timing before the driver can sample the completed call.
+            with self.server.lock:
+                self.reply(response)
+                self.server.samples.append(
+                    (call["input"], data[0]["embedding"], time.perf_counter() - started)
+                )
 
 
 def write_config(
@@ -973,6 +992,159 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
     return result
 
 
+def reader_caches(run, corpus, out):
+    """Repeated pairs on one publication, with one query in flight at a time."""
+    args, provider = run.args, run.provider
+    provider.samples = []
+    memory = max(args.memory)
+    out.update(pairs=args.reader_caches, memory_max_bytes=memory, cases={})
+    read = Server(run.reader_address)
+    key = run.secrets["env"]["FYRR_BENCH_KEY_ALL"]
+    path = f"/v1/namespaces/{NAMESPACE}/query"
+    mirror = run.work / "mirror"
+    _, texts = corpus.queries(args.queries + 1)
+    if len(set(texts)) != len(texts):
+        raise SystemExit("duplicate query text in reader cache comparison")
+
+    def storage_snapshot():
+        counters = storage_counters(run.metrics_address)
+        if (
+            not counters["object_store_requests_total"]
+            or not counters["object_store_bytes_total"]
+        ):
+            raise SystemExit("missing reader storage counters")
+        return counters
+
+    def case(name):
+        return out["cases"].setdefault(
+            name, {"times": [], "errors": 0, "storage": {}, "provider_times": []}
+        )
+
+    def record(sample, seconds, counters):
+        sample["times"].append(seconds)
+        totals = sample["storage"]
+        for k, v in counters.items():
+            totals[k] = totals.get(k, 0) + v
+
+    def search(name, text, *, vector=None, expected_hits=None, started=None):
+        sample = case(name)
+        sample["errors"] += 1
+        body = {"query": text, "limit": K, "output": "metadata"}
+        if vector is not None:
+            body["vector"] = vector
+        before = storage_snapshot()
+        calls = provider.calls
+        status, answer, took = read.call(
+            "POST", path, key, json.dumps(body).encode(), timeout=310
+        )
+        answered = time.perf_counter()
+        after = storage_snapshot()
+        with provider.lock:
+            count = provider.calls - calls
+            sample["provider_calls"] = sample.get("provider_calls", 0) + count
+            samples, provider.samples = provider.samples, []
+        sample["provider_times"].extend(elapsed for _, _, elapsed in samples)
+        if status != 200:
+            raise SystemExit(f"{name}: HTTP {status}")
+        metadata = answer["metadata"]
+        if metadata["degraded"] or metadata["stale_version"] or not answer["hits"]:
+            raise SystemExit(f"{name}: degraded, stale or empty answer")
+        if metadata["publication_id"] != out["publication_id"]:
+            raise SystemExit(f"{name}: publication changed")
+        expected_calls = 0 if name in ("repeat", "supplied") else 1
+        if count != len(samples) or count != expected_calls:
+            raise SystemExit(
+                f"{name}: expected calls={expected_calls}, "
+                f"observed calls={count}, timing samples={len(samples)}"
+            )
+        if samples:
+            inputs, vector, _ = samples[0]
+            if inputs != [text]:
+                raise SystemExit(f"{name}: unexpected provider input")
+        hits = [(hit["root_id"], hit["score"]) for hit in answer["hits"]]
+        if expected_hits is not None and hits != expected_hits:
+            raise SystemExit(f"{name}: different ranked IDs or scores")
+        if started is not None:
+            sample.setdefault("since_start", []).append(answered - started)
+        record(sample, took, {k: v - before[k] for k, v in after.items()})
+        sample["errors"] -= 1
+        return hits, vector
+
+    def process(mode):
+        started = time.perf_counter()
+        reader = run.spawn(["reader", "serve"], memory)
+        deadline = started + WARM_LIMIT
+
+        def observe(warm):
+            name = mode + ("_warm_ready" if warm else "_ready")
+            sample = case(name)
+            sample["errors"] += 1
+            while reader.poll() is None:
+                state = readiness(read, key, deadline)
+                if state:
+                    publication = state["publication_id"]
+                    if publication != out.setdefault("publication_id", publication):
+                        raise SystemExit(f"{name}: publication changed")
+                    if not warm or state["warm_ready"]:
+                        elapsed = time.perf_counter() - started
+                        counters = storage_snapshot()
+                        record(sample, elapsed, counters)
+                        sample["errors"] -= 1
+                        if not warm and state["warm_ready"]:
+                            record(case(mode + "_warm_ready"), elapsed, counters)
+                        return state["warm_ready"]
+                    if state["state"] == "cold" or cache_degraded(run):
+                        raise SystemExit(f"{name}: reader cannot warm")
+                time.sleep(0.005)
+            raise SystemExit(f"{name}: reader exited")
+
+        try:
+            warmed = observe(False)
+            # Warming may finish during the first query, even before embedding.
+            with concurrent.futures.ThreadPoolExecutor(1) as client:
+                first = client.submit(
+                    search, mode + "_first", texts[0], started=started
+                )
+                if not warmed:
+                    observe(True)
+                first.result()
+            if mode == "restart":
+                for text in texts[1:]:
+                    hits, vector = search("unseen", text)
+                    search("repeat", text, expected_hits=hits)
+                    search("supplied", text, vector=vector, expected_hits=hits)
+                state = readiness(read, key, time.perf_counter() + 60)
+                if (
+                    not state
+                    or not state["warm_ready"]
+                    or state["publication_id"] != out["publication_id"]
+                ):
+                    raise SystemExit("reader no longer warm on the same publication")
+        finally:
+            run.stop(reader)
+
+    try:
+        for _ in range(args.reader_caches):
+            remove(run.work, mirror)
+            if mirror.exists():
+                raise SystemExit("mirror was not cleared")
+            process("empty")
+            if not any(p.is_file() and p.stat().st_size for p in mirror.rglob("*")):
+                raise SystemExit("no populated mirror for restart")
+            process("restart")
+    finally:
+        for sample in out["cases"].values():
+            times = sample.pop("times")
+            sample.update(summary(times) if times else {"n": 0})
+            times = sample.pop("provider_times")
+            if times:
+                sample["provider"] = summary(times)
+            if "since_start" in sample:
+                sample["since_start"] = summary(sample["since_start"])
+    if provider.calls != sum(s.get("provider_calls", 0) for s in out["cases"].values()):
+        raise SystemExit("provider calls outside the measured queries")
+
+
 def isolated_admission(run, memory_max_bytes, vectors):
     """A diagnosis, not an admission time. On a cold reader the first query of
     one subject reads the files; the first query of each other subject is then
@@ -1481,7 +1653,7 @@ def table(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--binary", default=str(ROOT / "target/release/fyrr"))
-    parser.add_argument("--rows", type=int, default=3000000)
+    parser.add_argument("--rows", type=int)
     parser.add_argument("--dimensions", type=int, default=128)
     parser.add_argument(
         "--queries", type=at_least(1), default=100, help="warm queries per case"
@@ -1534,7 +1706,23 @@ def main():
         default=100,
         help="with --authorization: filtered dense and hybrid queries per subject",
     )
+    parser.add_argument(
+        "--reader-caches",
+        type=at_least(1),
+        metavar="PAIRS",
+        help="compare empty and populated mirrors, then warm text queries per pair",
+    )
     args = parser.parse_args()
+    if args.rows is None:
+        args.rows = 1000 if args.reader_caches else 3000000
+    if args.reader_caches:
+        if args.authorization or args.clients != 1 or args.reuse:
+            parser.error(
+                "--reader-caches needs a fresh load, one client and no --authorization"
+            )
+        if args.rows < 1:
+            parser.error("--reader-caches needs at least one row")
+        args.provider_delay = args.provider_delay or 0
     if args.authorization and args.clients != 1:
         parser.error("--authorization sends its queries one at a time: --clients 1")
     if args.authorization and args.provider_delay is not None:
@@ -1588,17 +1776,21 @@ def main():
         else:
             report["load"] = load(run, corpus)
             (work / "load.json").write_text(json.dumps(report["load"], indent=2))
-        vectors, texts = corpus.queries(max(args.queries, args.filter_queries) + 1)
-        stored = None if args.authorization else corpus.stored()
-        if args.authorization:
-            report["authorization"] = {}
-            authorization(
-                run, max(args.memory), vectors, texts, report["authorization"]
-            )
+        if args.reader_caches:
+            report["reader_caches"] = {}
+            reader_caches(run, corpus, report["reader_caches"])
         else:
-            report["arms"] = []
-            for memory in args.memory:
-                arm(run, corpus, memory, vectors, texts, stored, report["arms"])
+            vectors, texts = corpus.queries(max(args.queries, args.filter_queries) + 1)
+            if args.authorization:
+                report["authorization"] = {}
+                authorization(
+                    run, max(args.memory), vectors, texts, report["authorization"]
+                )
+            else:
+                stored = corpus.stored()
+                report["arms"] = []
+                for memory in args.memory:
+                    arm(run, corpus, memory, vectors, texts, stored, report["arms"])
     except BaseException as error:
         # The arms measured so far are not lost with the run.
         report["error"] = str(error) or type(error).__name__
@@ -1633,6 +1825,13 @@ def main():
         }
     )
     print(json.dumps(report, indent=2))
+    if args.reader_caches:
+        for name, result in report["reader_caches"]["cases"].items():
+            print(
+                f"{name}: n={result['n']} p50={result['p50_ms']} p95={result['p95_ms']} ms",
+                file=sys.stderr,
+            )
+        return
     if args.authorization:
         authorization_table(report["authorization"])
     else:
