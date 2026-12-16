@@ -941,6 +941,7 @@ class Run:
         self.results = []
         self.unexpected = []
         self.step_env = {}
+        self.http_values = {}
         self.publications = {}
         self.step_name = ""
         self.launched = 0
@@ -1491,7 +1492,7 @@ fixture = "{self.root / "input.json"}"
         `variables`, taken earlier), and `{"$vector": n}` (or `[n, dimensions]`)
         as the vector the Rust tests' `vector(n)` makes."""
         if variables is None:
-            variables = {**self.environment, **self.step_env}
+            variables = {**self.environment, **self.step_env, **self.http_values}
         if isinstance(value, dict):
             if set(value) == {"$vector"}:
                 n, dimensions = (
@@ -1524,7 +1525,12 @@ fixture = "{self.root / "input.json"}"
         `response_headers` (none: not recorded). `raw` sends those bytes, holds
         the connection for `hold` seconds and drops it unanswered."""
         timeout = request.get("timeout", 120)
+        saved = request.get("save", {})
+        if not isinstance(saved, dict) or not all(isinstance(v, str) for v in saved.values()):
+            die("save must map variable names to JSON field paths")
         if "raw" in request:
+            if "save" in request:
+                die("save needs a JSON response")
             with socket.create_connection(("127.0.0.1", port), timeout=timeout) as connection:
                 raw = self.expanded(request["raw"], variables).replace(
                     "{host}", f"127.0.0.1:{port}"
@@ -1539,7 +1545,7 @@ fixture = "{self.root / "input.json"}"
                 status, body, headers = self.fetch(
                     port,
                     request.get("method", "GET"),
-                    request["path"],
+                    self.expanded(request["path"], variables),
                     self.expanded(request.get("body"), variables),
                     self.expanded(request.get("headers", {}), variables),
                     timeout,
@@ -1555,9 +1561,20 @@ fixture = "{self.root / "input.json"}"
         kept = request.get("response_headers")
         kept = None if kept is None else {name.lower(): headers.get(name) for name in kept}
         try:
-            return status, normalized(json.loads(body)), kept
+            answer = json.loads(body)
         except ValueError:
+            if "save" in request:
+                die("save needs a JSON response")
             return status, text(body.decode("utf-8", "replace")), kept
+        # Later conditional writes need the original identifiers, before normalization.
+        for name, field in saved.items():
+            value = answer
+            for key in field.split("."):
+                value = value.get(key) if isinstance(value, dict) else None
+            if not isinstance(value, str):
+                die(f"{field} in the HTTP response is not a string")
+            self.http_values[name] = value
+        return status, normalized(answer), kept
 
     def server(self, request):
         name = request.get("server") or next(iter(self.background), None)
@@ -1602,10 +1619,12 @@ fixture = "{self.root / "input.json"}"
         """A request sent now and recorded by a later `collect` step; with
         `measure = true`, with the server's storage requests from its sending
         to its answer."""
+        if "save" in request:
+            die("save needs a synchronous HTTP step")
         record, port = self.server(request)
         outcome = concurrent.futures.Future()
         # The step's env as it is now: the thread may start after the step ended.
-        variables = {**self.environment, **self.step_env}
+        variables = {**self.environment, **self.step_env, **self.http_values}
         start = record.stat().st_size if record.exists() else 0
 
         def send():
@@ -1624,6 +1643,8 @@ fixture = "{self.root / "input.json"}"
     def parallel(self, requests):
         """Requests sent at once; their answers in order, and the storage
         requests of the server meanwhile."""
+        if any("save" in request for request in requests):
+            die("save needs a synchronous HTTP step")
         record, port = self.server(requests[0])
         start = record.stat().st_size if record.exists() else 0
         with concurrent.futures.ThreadPoolExecutor(len(requests)) as pool:
@@ -2147,7 +2168,7 @@ REQUEST = {
     **dict.fromkeys(
         [
             *("method", "path", "body", "headers", "async", "raw", "hold", "retry", "server"),
-            *("settle", "timeout", "want", "measure", "response_headers", "repeat"),
+            *("settle", "timeout", "want", "measure", "response_headers", "repeat", "save"),
         ]
     ),
     "metrics": {"port": None, "prefixes": None},
