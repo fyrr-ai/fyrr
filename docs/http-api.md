@@ -755,9 +755,10 @@ group by fewer fields.
 For publications that can hold several records per document, `aggregate`
 and `list_filters` share `reader.dedup_max_bytes` (default `128MiB`) across
 all namespaces in the reader process. A scan that runs out of space returns
-`503 busy` and no partial counts. Retry after concurrent scans finish or
-narrow the filter. Publications known to have one record per document use
-no deduplication space.
+`503 busy` and no partial counts. Scans reserve space as they go, so two
+concurrent scans can both return `busy` even when each fits on its own.
+Retry them one at a time or narrow the filter. Publications known to have
+one record per document use no deduplication space.
 
 The reader sets aside the greater of 128 MiB and `dedup_max_bytes` from
 `reader.memory_max_bytes` at startup. Lowering the limit keeps the remaining
