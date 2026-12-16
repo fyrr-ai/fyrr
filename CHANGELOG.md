@@ -7,6 +7,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- `fyrr writer serve` counts failed head writes, unreadable envelope reads and
+  blocked chain observations on `/metrics`, beside the existing log lines.
+
 ### Changed
 
 - Concurrent `aggregate` results share a 256 MiB limit outside

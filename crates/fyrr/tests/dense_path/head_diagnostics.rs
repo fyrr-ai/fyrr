@@ -5,9 +5,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-#[test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real S3 conditional write, untrusted HTTP response and CLI privacy sandbox"]
-fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3() {
+async fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3() {
     // The faulted commit needs synced rows to publish: a commit with nothing
     // to publish takes no lease, so it never releases one.
     let (config, root) = setup();
@@ -34,6 +34,7 @@ fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3() {
         false
     });
     let hit = observed.clone();
+    let private_marker = marker.clone();
     let transform: super::boundary::ResponseTransform = Arc::new(move |request, response| {
         if request.starts_with("PUT ")
             && request.contains("/head.json")
@@ -74,7 +75,6 @@ fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3() {
         ["writer", "commit"],
         &[],
     );
-    drop(guard);
     assert!(
         observed.load(Ordering::SeqCst),
         "the release response was faulted after real S3"
@@ -95,6 +95,50 @@ fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3() {
         error.contains("telemetry head_write=failed stage=release category=permission_denied"),
         "the bounded error category and write stage must survive: {error}"
     );
+    std::fs::remove_dir_all(root).unwrap();
+
+    // The service counts the same failure on its metrics listener, without the
+    // namespace or the answer of the store.
+    let (config, root) = setup_sized(Backend::S3, 1);
+    success(&config, &["writer", "namespace", "create"]);
+    let synced = run(&config, &["writer", "sync"]);
+    assert!(synced.status.success(), "{}", report(&synced));
+    let namespace = fyrr_core::config::load(&config)
+        .unwrap()
+        .config
+        .namespace
+        .name;
+    let metrics = free_address();
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace_exactly(&endpoint, &proxy, 1);
+    std::fs::write(
+        &config,
+        text + &format!(
+            "\n[writer.commit]\ncoalescing_timer='1s'\n[writer.serve]\nmetrics_listen='{metrics}'\n"
+        ),
+    )
+    .unwrap();
+    let mut command = super::hosts::host_command(&config);
+    command.args(["writer", "serve", "--jobs", "1"]);
+    let mut process =
+        super::hosts::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
+    let body = super::hosts::writer_metrics(metrics, |body| {
+        body.contains(
+            "fyrr_writer_head_write_failures_total{stage=\"release\",category=\"permission_denied\"} 1\n",
+        )
+    })
+    .await;
+    Command::new("kill")
+        .args(["-TERM", &process.child().id().to_string()])
+        .status()
+        .unwrap();
+    let result = process.finish();
+    assert!(result.status.success(), "{}", report(&result));
+    drop(guard);
+    for private in [namespace.as_str(), private_marker.as_str()] {
+        assert!(!body.contains(private), "{private}\n{body}");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

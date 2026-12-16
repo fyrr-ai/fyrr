@@ -86,7 +86,9 @@ authentication, so bind it to a loopback or private address. It is for
 operators only: the walk and admission totals describe the whole namespace,
 not one caller's grant. No label or
 value carries a namespace name, an identity, a query or document text, and
-every label has a few fixed values.
+every label has a few fixed values. The writer counters below cover events in the
+`fyrr writer serve` process. Separate sync workers and CLI commands log
+their own failures.
 
 | Process | Metric | Meaning |
 | --- | --- | --- |
@@ -111,6 +113,9 @@ every label has a few fixed values.
 | writer | `fyrr_writer_pending_envelopes` | Envelopes waiting, summed over the namespaces the writer committed, each as of its last read; an idle round does not read them again. |
 | writer | `fyrr_writer_maintenance_steps_total{step}` | Maintenance steps done: `compaction` or `index_merge`. |
 | writer | `fyrr_writer_rejected_envelopes_total` | Envelopes the committer rejected. |
+| writer | `fyrr_writer_head_write_failures_total{stage,category}` | Failed head writes under a lease (`telemetry head_write=failed`). The stage is `publish`, `renew` or `release`. The storage category is `precondition`, `already_exists`, `not_found`, `permission_denied`, `unauthenticated` or `storage_unavailable`. The store may have applied the write, so a failure alone does not establish lease loss. Expiry before a write attempt does not increment this counter. |
+| writer | `fyrr_writer_unreadable_envelope_reads_total` | Envelope reads that did not parse (`telemetry envelope=unreadable`). Each failed parse counts, including repeated reads of the same envelope. See [Blocked sources](#blocked-sources). |
+| writer | `fyrr_writer_blocked_chain_observations_total{kind}` | Each walk that finds a blocked chain (`telemetry chain=blocked`) counts once. The kind is `content`, `permissions`, `members` or `reconcile`. Commit rounds and `/admin/status` can observe the same chain repeatedly. Check `blocked_sources` for the affected sources. |
 | writer | `fyrr_writer_sidecars_total{outcome}` | [Sidecar](#sidecars) jobs that ended: `written`; `namespace_gone` (the namespace was deleted, is being deleted, or is another one now); `file_gone` (version cleanup removed the file first); `file_digest_mismatch`; `sidecar_too_large`; `retry_exhausted` (storage failed for 10 minutes); `stopped` (the process ended first). All but `written` leave the file to a later scan. |
 | writer | `fyrr_writer_sidecar_queue_age_seconds` | Histogram of the time from a sidecar's job being queued to its sidecar being written. |
 | writer | `fyrr_writer_file_read_backs_total` | Files a publication read back to take their digest (`FileRef.digest`): written by an earlier process that stopped, or copied by Lance on the server. A file this process wrote, or one a worker prepared, is never read back. |
