@@ -857,6 +857,10 @@ mod accounting_tests {
         assert!(Arc::ptr_eq(worker.admission(), &cached));
 
         let (mut scheduler, _tx) = scheduler_for(reader);
+        // An open may have cached the candidate's count before its last
+        // head read failed. A retry should reuse it even with the old template.
+        let candidate = crate::sync::lock(&scheduler.context.namespace.admission_cache)
+            .content_rows("replacement", worker.manifest.lance_version);
         let mut broken = fixture.head.clone();
         let pointer = broken.content.as_mut().unwrap();
         pointer.sequence += 1;
@@ -874,6 +878,7 @@ mod accounting_tests {
         .await;
         assert!(matches!(prepared, Ok(Err(_))), "{prepared:?}");
         scheduler.on_prepared(prepared).await;
+        let retained_for_retry = Arc::strong_count(&candidate) == 2;
 
         worker.bind_subject(&subject, true).await.unwrap();
         assert!(
@@ -881,8 +886,33 @@ mod accounting_tests {
             "live cached admission must survive failed preparation"
         );
 
-        // Activating a new generation evicts old-version cache entries.
+        // A replacement may reuse the Lance version. A job of the old
+        // incarnation can still look up its admission after the switch.
         fixture.put_head(&fixture.head).await;
+        let mut replacement = fixture.open_reader().await;
+        Arc::make_mut(&mut replacement.manifest).incarnation = "replacement".into();
+        scheduler
+            .running
+            .push(tokio::spawn(std::future::ready(worker)));
+        scheduler.on_prepared(Ok(Ok(Some(replacement)))).await;
+        let mut done = scheduler.running.next().await.unwrap().unwrap();
+        done.bind_subject(&subject, true).await.unwrap();
+        assert_eq!(
+            (retained_for_retry, Arc::ptr_eq(done.admission(), &cached)),
+            (true, true),
+            "keep the retry count and the running job's admission"
+        );
+        let mut worker = done.request();
+        scheduler.on_finished(done);
+        scheduler.on_prepared(Ok(Ok(None))).await;
+        worker.bind_subject(&subject, true).await.unwrap();
+        assert!(
+            !Arc::ptr_eq(worker.admission(), &cached),
+            "old incarnation drained"
+        );
+        let cached = worker.admission().clone();
+
+        // Activating a new generation evicts old-version cache entries.
         let mut next = fixture.open_reader().await;
         let mut manifest = (*next.manifest).clone();
         manifest.lance_version += 1;
