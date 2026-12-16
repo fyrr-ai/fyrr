@@ -1212,9 +1212,9 @@ impl PreparedReader {
             return Ok(None);
         }
         // A closed recovery gate's identity holds a subject only with readers
-        // of its own: one without a token there had every reader withheld,
-        // and reads nothing until the gate opens. Elsewhere one without a
-        // token is an identity this reader cannot use.
+        // of its own, so it writes none without a token; such a subject reads
+        // nothing until the gate opens. Elsewhere one without a token is an
+        // identity this reader cannot use.
         if principal.tokens.len() > config.identity.max_tokens_per_user as usize
             || (principal.tokens.is_empty() && identity.closed().is_none())
             || principal
@@ -1466,6 +1466,28 @@ impl PartitionMap {
     /// of average size, never more than the segment holds.
     pub(crate) fn inspected_rows(&self, nprobes: usize) -> u64 {
         self.probe_target(nprobes).min(self.indexed_rows)
+    }
+
+    /// The earlier stop of a subject who may read the share `s` of the
+    /// segment's rows: `ceil(nprobes × (1 ÷ s)^widening)` partitions that hold
+    /// `min(admitted, shortlist)` admitted rows. None for a subject who may read
+    /// every row, one who may read none, and `widening` 1, which leaves the walk
+    /// to [`Self::probe_target`] alone.
+    pub(crate) fn widened(
+        &self,
+        nprobes: usize,
+        shortlist: usize,
+        widening: f64,
+    ) -> Option<(usize, u64)> {
+        let admitted = self.admitted_rows();
+        if admitted == 0 || admitted >= self.indexed_rows || widening >= 1.0 {
+            return None;
+        }
+        let inverse_share = self.indexed_rows as f64 / admitted as f64;
+        // The cast saturates: a limit beyond `usize` is no stop at all.
+        #[allow(clippy::cast_possible_truncation)]
+        let limit = (nprobes as f64 * inverse_share.powf(widening)).ceil() as usize;
+        Some((limit, admitted.min(shortlist as u64)))
     }
 }
 

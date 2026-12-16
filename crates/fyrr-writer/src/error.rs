@@ -134,7 +134,6 @@ writer_errors! {
     RestoreWorkingSpaceExhausted => ("restore_working_space_exhausted", false),
     RetiredSourcesFull => ("retired_sources_full", false),
     SecretInputTooLarge => ("secret_input_too_large", false),
-    SourceUnavailable => ("source_unavailable", false),
     SourceUnknown => ("source_unknown", false),
     StaleCursor => ("stale_cursor", false),
     NamespaceLayoutOld => ("namespace_layout_old", false),

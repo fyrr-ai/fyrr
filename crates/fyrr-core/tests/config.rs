@@ -685,16 +685,49 @@ fn cross_field_rules_are_enforced() {
         "[[sources]]\nid = \"a\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"30m\"\n[[sources]]\nid = \"a\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"30m\"",
         "sources[1].id",
     );
-    let synced = with_identity("encryption_key = { env = \"FYRR_ENCRYPTION_KEY\" }");
-    assert_eq!(
-        errors(
-            &parse(&format!(
-                "{synced}\n[[sources]]\nid = \"a\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"1h\""
+    let schema = jsonschema::validator_for(&fyrr_core::schemas::config_schema()).unwrap();
+    let file = |readers: &str, id: &str| {
+        format!(
+            "{}\n[[sources]]\nid = \"{id}\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"1h\"",
+            with_identity(&format!(
+                "encryption_key = {{ env = \"FYRR_ENCRYPTION_KEY\" }}\nstdio_readers = [{readers}]"
             ))
-            .unwrap()
-        ),
-        Vec::<String>::new()
-    );
+        )
+    };
+    let source = |id: &str| {
+        let text = file("", id);
+        (
+            errors(&parse(&text).unwrap()),
+            schema.is_valid(&toml::from_str(&text).unwrap()),
+        )
+    };
+    assert_eq!(source("a"), (Vec::<String>::new(), true));
+    // The first part of a reader or container token cannot be a source id.
+    for id in ["container", "usr", "grp"] {
+        assert_eq!(
+            source(id),
+            (
+                vec![format!("error: sources[0].id: `{id}` is reserved")],
+                false
+            ),
+            "{id}"
+        );
+    }
+    for id in ["container-1", "containers", "usr_1", "grp2"] {
+        assert_eq!(source(id), (Vec::<String>::new(), true), "{id}");
+    }
+    // The stdio subject's readers are references, as a key's are.
+    let stdio = |reader: &str| errors(&parse(&file(&format!("{reader:?}"), "a")).unwrap());
+    for reader in ["a:usr:alice", "container:a:f1", "staff"] {
+        assert_eq!(
+            stdio(reader),
+            ["error: identity.stdio_readers: stdio_readers entries must be usr:<id> or grp:<id>"],
+            "{reader}"
+        );
+    }
+    for reader in ["usr:alice", "grp:staff"] {
+        assert_eq!(stdio(reader), Vec::<String>::new(), "{reader}");
+    }
 }
 
 #[test]
@@ -1749,6 +1782,16 @@ fn dense_index_settings_have_a_default_and_are_bounded() {
         identity(&tuned.config.namespace),
         identity(&parse(MINIMAL).unwrap().config.namespace)
     );
+    assert_eq!(parse(MINIMAL).unwrap().config.reader.probe_widening, 0.35);
+    let restored = parse(&format!("{MINIMAL}\n[reader]\nprobe_widening=1")).unwrap();
+    assert!(errors(&restored).is_empty());
+    assert_eq!(restored.config.reader.probe_widening, 1.0);
+    for bad in ["1.01", "-0.01", "nan", "inf"] {
+        assert_error(
+            &format!("[reader]\nprobe_widening={bad}"),
+            "reader.probe_widening",
+        );
+    }
     for (name, settings) in [
         ("ACME", "nprobes=1"),
         ("acme", "nprobes=0"),

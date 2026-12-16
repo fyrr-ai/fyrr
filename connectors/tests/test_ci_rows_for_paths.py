@@ -52,6 +52,16 @@ loader.exec_module(rows)
             ["crates/fyrr-reader/src/http/mcp.rs"],
             ["local: retrieval-publication", "local: tools", "local: identity"],
         ),
+        # The probe walk and the dense lane select the rows of the
+        # restricted-caller and model-growth cases.
+        (
+            ["crates/fyrr-reader/src/routing.rs"],
+            [*READ, "local: identity", "local: maintenance"],
+        ),
+        (
+            ["crates/fyrr-reader/src/search/dense.rs"],
+            [*READ, "local: identity", "local: maintenance"],
+        ),
         # The reader's mirror, scheduler and preparation select only the
         # reader's `local storage` rows.
         (["crates/fyrr-reader/src/mirror.rs"], READ + STORAGE_READER),
@@ -204,6 +214,8 @@ loader.exec_module(rows)
     ids=[
         "reader",
         "reader-http",
+        "reader-probe-walk",
+        "reader-dense-lane",
         "reader-mirror",
         "reader-serve",
         "storage-tests",

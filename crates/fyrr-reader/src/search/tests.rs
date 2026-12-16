@@ -1151,6 +1151,231 @@ fn pinned_publication_serves_only_its_own_namespace_incarnation() {
 }
 
 #[test]
+fn the_earlier_stop_scales_nprobes_by_the_share_of_rows_a_subject_reads() {
+    let map = |admitted: u32| PartitionMap {
+        segment: String::new(),
+        admitted: vec![admitted; 100],
+        indexed_rows: 100 * 500,
+        foreign: false,
+    };
+    // A tenth of the rows: 256 x 10^0.35 = 573.1 partitions holding the pool.
+    assert_eq!(map(50).widened(256, 40, 0.35), Some((574, 40)));
+    assert_eq!(map(50).widened(256, 40, 0.0), Some((256, 40)));
+    assert_eq!(map(50).widened(256, 40, 0.999), Some((2_555, 40)));
+    // Fewer rows than the pool: all of them.
+    assert_eq!(map(1).widened(256, 400, 0.35), Some((2_254, 100)));
+    // Every row, no row, or a widening of 1: no earlier stop.
+    for widening in [0.0, 0.35, 1.0] {
+        assert_eq!(map(500).widened(256, 40, widening), None);
+        assert_eq!(map(0).widened(256, 40, widening), None);
+    }
+    assert_eq!(map(50).widened(256, 40, 1.0), None);
+}
+
+/// A walk that the earlier stop cuts short costs no more than the walk without
+/// it. The two nearest of four partitions hold 300 rows the caller may read,
+/// all at the same distance; the third holds 212 nearer ones; the fourth 1,536
+/// the caller may not read. Without the stop the walk takes three partitions
+/// and rescores 300 rows once. The stop takes two, whose 300 rows tie at the
+/// cutoff of 75: the pool must not grow into a second pass of three
+/// partitions and 512 rows.
+#[tokio::test]
+async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
+    use arrow_array::{FixedSizeListArray, RecordBatchIterator, types::Float32Type};
+    use arrow_schema::{DataType, Field, Schema};
+    use lance::index::vector::VectorIndexParams;
+    use lance_index::vector::{bq::RQBuildParams, ivf::builder::IvfBuildParams};
+    use lance_linalg::distance::DistanceType;
+
+    const DIM: usize = 8;
+    let axis = |d: usize, length: f32, tail: Option<usize>| {
+        let mut v = [0.0f32; DIM];
+        v[d] = length;
+        if let Some(t) = tail {
+            v[t] = 0.1;
+        }
+        v
+    };
+    let list = |rows: &[[f32; DIM]]| {
+        FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            rows.iter()
+                .map(|v| Some(v.iter().copied().map(Some).collect::<Vec<_>>())),
+            i32::try_from(DIM).unwrap(),
+        )
+    };
+    // Squared distances from the query near the origin: 1, 1, 0.25 and 25.
+    let rows: Vec<_> = [
+        (150, axis(0, 1.0, None)),
+        (150, axis(1, 1.0, None)),
+        (212, axis(2, 0.5, None)),
+        (1_536, axis(3, 5.0, None)),
+    ]
+    .into_iter()
+    .flat_map(|(n, v)| std::iter::repeat_n(v, n))
+    .collect();
+    // Each row is nearest its own partition's center; the centers rank 0 to 3.
+    let centers = list(&[
+        axis(0, 0.9, Some(4)),
+        axis(1, 0.95, Some(5)),
+        axis(2, 1.0, Some(6)),
+        axis(3, 5.0, Some(7)),
+    ]);
+    let vectors = list(&rows);
+    let n = rows.len();
+    let text = |prefix: &str| {
+        Arc::new(StringArray::from(
+            (0..n)
+                .map(|i| format!("{prefix}{i:04}"))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("vector", vectors.data_type().clone(), false),
+        Field::new("source_id", DataType::Utf8, false),
+        Field::new("root_id", DataType::Utf8, false),
+        Field::new("record_id", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(vectors),
+            Arc::new(StringArray::from(vec!["s"; n])),
+            text("root-"),
+            text("record-"),
+        ],
+    )
+    .unwrap();
+    let scratch = crate::test_support::TempDir::lance_pin("cut-short-walk");
+    let dataset_path = scratch.join("dataset.lance");
+    let dataset_uri = format!("file-object-store://{}", dataset_path.display());
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &dataset_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some(Layout::VECTOR_INDEX.into()),
+            &VectorIndexParams::with_ivf_rq_params(
+                DistanceType::L2,
+                IvfBuildParams::try_with_centroids(4, Arc::new(centers)).unwrap(),
+                RQBuildParams::new(1),
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    let indexes = Arc::new(dataset.load_indices().await.unwrap().as_ref().clone());
+    let vector_uuid = indexes
+        .iter()
+        .find(|i| i.name == Layout::VECTOR_INDEX)
+        .unwrap()
+        .uuid
+        .to_string();
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.indexes = vec![fyrr_core::publication::IndexIdentity {
+        name: Layout::VECTOR_INDEX.into(),
+        uuid: vector_uuid.clone(),
+        partitions: None,
+    }];
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dataset_path.join("_indices").join(&vector_uuid)).unwrap() {
+        let entry = entry.unwrap();
+        let bytes = std::fs::read(entry.path()).unwrap();
+        files.push(fyrr_core::envelope::FileRef {
+            path: format!(
+                "_indices/{vector_uuid}/{}",
+                entry.file_name().to_str().unwrap()
+            ),
+            size_bytes: bytes.len() as u64,
+            digest: fyrr_core::pages::digest(&bytes),
+        });
+    }
+    manifest.files = files;
+    let manifest = Arc::new(manifest);
+    let mut reader = synthetic_reader_in(
+        &scratch,
+        (Arc::new(dataset), &dataset_uri),
+        indexes,
+        (manifest.clone(), manifest.as_ref()),
+        n as u64,
+        1024 * 1024,
+        Arc::new(tokio::sync::Semaphore::new(128 * 1024)),
+    )
+    .await;
+    reader.configure_publication(|config| {
+        config.embedding.dimensions = 8;
+        config.namespace.settings.dense_metric = fyrr_core::config::DenseMetric::SquaredL2;
+        config.namespace.settings.dense_element = fyrr_core::config::DenseElement::F32;
+        config.namespace.settings.dense_rq_bits = 1;
+    });
+    reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..512)));
+    reader.rows = RowSelection::Complete {
+        admission: Arc::new(Admission {
+            eligible: reader.rows.eligible().clone(),
+            admitted: 512,
+            maps: Some(vec![PartitionMap {
+                segment: vector_uuid,
+                admitted: vec![150, 150, 212, 0],
+                indexed_rows: 2_048,
+                foreign: false,
+            }]),
+            ..Admission::nothing()
+        }),
+        maps_enabled: true,
+    };
+    assert!(reader.settle_roots().await.unwrap());
+    // The counter is process-wide: exact only while no other test searches at
+    // the same time, as under `RUST_TEST_THREADS=1` in `scripts/ci`.
+    let searched = || {
+        crate::metrics::render()
+            .lines()
+            .find_map(|line| line.strip_prefix("fyrr_reader_dense_partitions_searched_total "))
+            .map_or(0, |value| value.parse::<u64>().unwrap())
+    };
+    let query = axis(7, 0.01, None);
+    let mut search = Vec::new();
+    for widening in [1.0, 0.35] {
+        let config = Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config);
+        config.reader.nprobes = 1;
+        config.reader.probe_widening = widening;
+        let mut telemetry = Telemetry::default();
+        let before = searched();
+        let (rows, by_index) = reader
+            .dense_traced(&query, 75, false, Some("s"), &mut telemetry)
+            .await
+            .unwrap();
+        assert!(by_index);
+        assert_eq!(rows.len(), 75);
+        let ids: BTreeSet<u64> = rows.iter().map(|row| row.row_id).collect();
+        search.push((ids, searched() - before, telemetry));
+    }
+    let [
+        (restored, restored_partitions, restored_t),
+        (widened, widened_partitions, widened_t),
+    ] = <[_; 2]>::try_from(search).unwrap();
+    // Without the stop: three partitions, 300 rows rescored once, the 75 of
+    // the nearest rows.
+    assert_eq!(restored_partitions, 3);
+    assert_eq!(restored_t.dense_candidates_fetched, 300, "{restored_t:?}");
+    assert_eq!(restored_t.dense_tie_bound_hits, 0);
+    assert!(restored.iter().all(|id| (300..512).contains(id)));
+    // With it: two partitions and as many rows (300), other ones, in one
+    // pass; the tie it leaves is reported, not widened.
+    assert_eq!(widened_partitions, 2);
+    assert_eq!(widened_t.dense_candidates_fetched, 300, "{widened_t:?}");
+    assert_eq!(widened_t.dense_tie_bound_hits, 1);
+    assert!(widened.iter().all(|id| *id < 300));
+}
+
+#[test]
 fn filtered_index_search_reads_fewer_bytes_than_the_exact_scan() {
     use super::dense::ProbePlan;
     let map = |admitted: u32| PartitionMap {

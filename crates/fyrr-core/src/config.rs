@@ -501,7 +501,7 @@ pub struct IdentityConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_key: Option<SecretRef>,
 
-    /// Tokens assigned to the configured stdio subject.
+    /// Reader tokens (`usr:<id>`, `grp:<id>`) of the configured stdio subject.
     #[serde(default)]
     pub stdio_readers: Vec<String>,
     /// Namespace HMAC key, required; only an environment reference is accepted.
@@ -759,6 +759,12 @@ pub struct ReaderConfig {
     #[serde(default = "default_nprobes")]
     #[schemars(range(min = 1, max = NPROBES_MAX))]
     pub nprobes: usize,
+    /// Exponent of the earlier stop for callers who may read part of a segment's rows:
+    /// once `nprobes x (indexed rows / readable rows)^probe_widening` partitions hold
+    /// as many readable rows as the rescore pool. 1 turns the earlier stop off.
+    #[serde(default = "default_probe_widening")]
+    #[schemars(range(min = 0, max = 1))]
+    pub probe_widening: f64,
     /// Vector search settings keyed by exact namespace name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vector_search: BTreeMap<String, VectorSearch>,
@@ -930,8 +936,12 @@ pub struct WriterAdminConfig {
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
-    /// Source ID, stable for the life of the source.
-    #[schemars(regex(pattern = SOURCE_ID_PATTERN))]
+    /// Source ID, stable for the life of the source. `container`, `grp` and
+    /// `usr` are reserved.
+    #[schemars(
+        regex(pattern = SOURCE_ID_PATTERN),
+        extend("not" = { "enum": RESERVED_SOURCE_IDS })
+    )]
     pub id: String,
     /// Connector provider name, e.g. `local-files`.
     #[serde(rename = "type")]

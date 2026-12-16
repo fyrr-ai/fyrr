@@ -71,18 +71,105 @@ fn probes_stop_at_nprobes_for_full_partitions_and_widen_for_sparse_ones() {
     let ranked = |n: u32| (0..n).map(|p| (p, p as f32));
     // Unrestricted subject, partitions of average size: exactly nprobes.
     let full = vec![10; 8];
-    assert_eq!(take_probes(ranked(8), &full, 3, 30).0, vec![0, 1, 2]);
+    assert_eq!(take_probes(ranked(8), &full, 3, 30, None).0, vec![0, 1, 2]);
     // Sparse subject: one admitted row per partition, every other partition
     // empty. It keeps probing until it has seen as many rows as the target.
     let sparse: Vec<u32> = (0..40).map(|p| u32::from(p % 2 == 0)).collect();
-    let (ids, distances, consumed) = take_probes(ranked(40), &sparse, 3, 5);
+    let (ids, distances, cut) = take_probes(ranked(40), &sparse, 3, 5, None);
     assert_eq!(ids, vec![0, 2, 4, 6, 8]);
     assert_eq!(distances, vec![0.0, 2.0, 4.0, 6.0, 8.0]);
-    assert_eq!(consumed, 9);
+    assert!(!cut);
     // A subject with fewer rows than the target probes all its partitions.
-    let (ids, _, consumed) = take_probes(ranked(40), &sparse, 3, 1_000);
+    let (ids, _, cut) = take_probes(ranked(40), &sparse, 3, 1_000, None);
     assert_eq!(ids.len(), 20);
-    assert_eq!(consumed, 40);
+    assert!(!cut);
     // Large admitted partitions never cut the probe count below nprobes.
-    assert_eq!(take_probes(ranked(8), &[1_000; 8], 3, 30).0, vec![0, 1, 2]);
+    assert_eq!(
+        take_probes(ranked(8), &[1_000; 8], 3, 30, None).0,
+        vec![0, 1, 2]
+    );
+    // The earlier stop: 4 partitions holding 2 rows end the walk that the
+    // target would take to 20 partitions: it cuts the walk short. Only
+    // partitions with a row count.
+    let (ids, _, cut) = take_probes(ranked(40), &sparse, 3, 1_000, Some((4, 2)));
+    assert_eq!(ids, vec![0, 2, 4, 6]);
+    assert!(cut);
+    // It needs its rows as well as its partitions.
+    let (ids, _, _) = take_probes(ranked(40), &sparse, 3, 1_000, Some((4, 6)));
+    assert_eq!(ids.len(), 6);
+    // It never stops before nprobes partitions.
+    let (ids, _, _) = take_probes(ranked(40), &sparse, 3, 1_000, Some((1, 1)));
+    assert_eq!(ids.len(), 3);
+    // A subject whose rows sit in fewer partitions than the limit searches
+    // all of them, as without the earlier stop.
+    let (ids, _, cut) = take_probes(ranked(40), &sparse, 3, 1_000, Some((30, 1)));
+    assert_eq!(ids.len(), 20);
+    assert!(!cut);
+    // A stop after the last partition with a row cuts nothing short.
+    let (ids, _, cut) = take_probes(ranked(40), &sparse, 3, 1_000, Some((20, 1)));
+    assert_eq!(ids.len(), 20);
+    assert!(!cut);
+}
+
+/// Over generated rankings, admitted counts, targets and earlier stops, the
+/// walk with an earlier stop is a prefix of the walk without it: it searches
+/// no partition that the walk without it does not, and stops at the first
+/// position where either stop holds.
+#[test]
+#[allow(clippy::cast_possible_truncation)] // Generated values are small.
+fn the_earlier_stop_walks_a_prefix_of_the_walk_without_it() {
+    let mut rng = fyrr_test_support::testgen::Rng::new(1_365);
+    let mut earlier = 0;
+    for _ in 0..20_000 {
+        let partitions = rng.between(1, 300) as usize;
+        let empty = rng.below(100) as f64 / 100.0;
+        let admitted: Vec<u32> = (0..partitions)
+            .map(|_| {
+                if rng.chance(empty) {
+                    0
+                } else {
+                    rng.between(1, 60) as u32
+                }
+            })
+            .collect();
+        let mut order: Vec<u32> = (0..partitions as u32).collect();
+        rng.shuffle(&mut order);
+        // Some rankings are cut short or name a partition the map lacks.
+        order.truncate(rng.between(0, partitions as u64) as usize + 1);
+        if rng.chance(0.1) {
+            order.push(partitions as u32 + 3);
+        }
+        let ranked = order.iter().map(|&p| (p, p as f32));
+        let nprobes = rng.between(1, 64) as usize;
+        let target = rng.below(admitted.iter().map(|&r| u64::from(r)).sum::<u64>() * 2 + 2);
+        let widened = (rng.between(0, 400) as usize, rng.below(2_000));
+        let (today, today_distances, today_cut) =
+            take_probes(ranked.clone(), &admitted, nprobes, target, None);
+        let (ids, distances, cut) = take_probes(ranked, &admitted, nprobes, target, Some(widened));
+        assert!(today.starts_with(&ids), "{ids:?} of {today:?}");
+        assert!(today_distances.starts_with(&distances));
+        // It reports a cut exactly when it took fewer partitions.
+        assert!(!today_cut);
+        assert_eq!(cut, ids.len() < today.len());
+        // It stops only where a stop holds or the ranking ends.
+        let seen = |taken: &[u32]| {
+            taken
+                .iter()
+                .map(|&p| u64::from(admitted[p as usize]))
+                .sum::<u64>()
+        };
+        if ids.len() < today.len() {
+            earlier += 1;
+            assert!(ids.len() >= nprobes && ids.len() >= widened.0);
+            assert!(seen(&ids) >= widened.1);
+        }
+        // And at the first such position: one partition fewer met neither stop.
+        if let Some((_, before)) = ids.split_last()
+            && before.len() >= nprobes
+        {
+            assert!(seen(before) < target);
+            assert!(before.len() < widened.0 || seen(before) < widened.1);
+        }
+    }
+    assert!(earlier > 1_000, "{earlier}");
 }
