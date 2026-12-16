@@ -774,6 +774,29 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
             assert!(body.contains(&line), "{line}\n{body}");
         }
     }
+    // Each read of the same malformed envelope counts again.
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, root_path) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    for path in [
+        root_path
+            .clone()
+            .join("cursors")
+            .join("incremental-content.json"),
+        root_path.join("envelopes").join("broken-envelope.json"),
+    ] {
+        use object_store::ObjectStoreExt;
+        store.put(&path, "{".into()).await.unwrap();
+    }
+    let broken = super::hosts::writer_metrics(metrics, |body| {
+        let count = |name: &str| {
+            body.lines()
+                .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        count("fyrr_writer_unreadable_envelope_reads_total ") >= 2
+            && count("fyrr_writer_blocked_chain_observations_total{kind=\"content\"} ") >= 1
+    })
+    .await;
     Command::new("kill")
         .args(["-TERM", &process.child().id().to_string()])
         .status()
@@ -793,8 +816,11 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
         "incremental",
         "other-source",
         "retired-source",
+        "broken-envelope",
     ] {
-        assert!(!body.contains(private), "{private}\n{body}");
+        for body in [&body, &broken] {
+            assert!(!body.contains(private), "{private}\n{body}");
+        }
     }
 }
 

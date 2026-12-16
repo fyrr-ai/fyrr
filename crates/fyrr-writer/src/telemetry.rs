@@ -33,6 +33,19 @@ pub(crate) static FILE_READ_BACKS: Metric = Metric::counter(
     "Files a publication read back to take their digest: written by an earlier process, or copied by Lance on the server.",
 );
 
+static HEAD_WRITE_FAILURES: Metric = Metric::counter(
+    "fyrr_writer_head_write_failures_total",
+    "Failed publish, renew and release writes of the head, by stage and storage category; not a count of lost leases.",
+);
+static UNREADABLE_ENVELOPE_READS: Metric = Metric::counter(
+    "fyrr_writer_unreadable_envelope_reads_total",
+    "Envelope reads that did not parse; one envelope counts again at each read.",
+);
+static BLOCKED_CHAIN_OBSERVATIONS: Metric = Metric::counter(
+    "fyrr_writer_blocked_chain_observations_total",
+    "Chain walks that found a chain blocked, by kind; one chain counts again at each walk.",
+);
+
 pub(crate) static SIDECARS: Metric = Metric::counter(
     "fyrr_writer_sidecars_total",
     "Sidecar jobs ended, by outcome: written, namespace_gone (deleted or being deleted), file_gone, file_digest_mismatch, sidecar_too_large, retry_exhausted or stopped.",
@@ -193,6 +206,11 @@ pub(crate) fn head_write_failed(stage: HeadWriteStage, error: &Error) {
         HeadWriteStage::Release => "release",
     };
     let category = crate::StorageCause::of(error).as_str();
+    fyrr_reader::metrics::add(
+        &HEAD_WRITE_FAILURES,
+        &[("stage", stage), ("category", category)],
+        1,
+    );
     eprintln!("telemetry head_write=failed stage={stage} category={category}");
 }
 
@@ -216,6 +234,7 @@ pub(crate) fn recovery_accepted(rights_as_of: chrono::DateTime<chrono::Utc>) {
 /// it can tell, is blocked by the chain that names it.
 #[allow(clippy::print_stderr)]
 pub(crate) fn envelope_unreadable(path: &object_store::path::Path) {
+    fyrr_reader::metrics::add(&UNREADABLE_ENVELOPE_READS, &[], 1);
     eprintln!(
         "telemetry envelope=unreadable id={}",
         crate::commit::envelope_id_of(path).unwrap_or("")
@@ -227,10 +246,9 @@ pub(crate) fn envelope_unreadable(path: &object_store::path::Path) {
 /// lists it too.
 #[allow(clippy::print_stderr)]
 pub(crate) fn chain_blocked(source: &str, kind: fyrr_core::connector::SyncKind) {
-    eprintln!(
-        "telemetry chain=blocked source={source} kind={}",
-        kind.as_str()
-    );
+    let kind = kind.as_str();
+    fyrr_reader::metrics::add(&BLOCKED_CHAIN_OBSERVATIONS, &[("kind", kind)], 1);
+    eprintln!("telemetry chain=blocked source={source} kind={kind}");
 }
 
 /// An index step that finished, at the rate it rewrote rows: `train`, `encode` or `copy` of a
