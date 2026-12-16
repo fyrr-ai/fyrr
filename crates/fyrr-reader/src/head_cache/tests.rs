@@ -569,16 +569,16 @@ async fn a_head_a_repeat_settled_ages_from_the_first_read_that_saw_it() {
     let (cache, t0) = read_once(&heads).await;
     let started = heads.reads();
     let (early, late, store) = (
-        heads.slow(40),
-        heads.scripted(&[(25, 15), (0, 40)]),
+        heads.slow(20),
+        heads.scripted(&[(13, 7), (0, 20)]),
         heads.store(),
     );
     let (old, version, created, published, checked) = tokio::join!(
-        at(t0 + secs(20), cache.read_fresh(early.as_ref(), &heads.root)),
-        at(t0 + secs(40), cache.read_fresh(late.as_ref(), &heads.root)),
-        at(t0 + secs(62), heads.recreate(0)),
-        at(t0 + secs(170), heads.recreate(1)),
-        at(t0 + secs(180), cache.read(&store, &heads.root)),
+        at(t0 + secs(10), cache.read_fresh(early.as_ref(), &heads.root)),
+        at(t0 + secs(20), cache.read_fresh(late.as_ref(), &heads.root)),
+        at(t0 + secs(31), heads.recreate(0)),
+        at(t0 + secs(85), heads.recreate(1)),
+        at(t0 + secs(90), cache.read(&store, &heads.root)),
     );
     assert_eq!(*old.unwrap(), heads.head);
     assert_eq!(*version.unwrap(), created);
@@ -596,18 +596,18 @@ async fn a_check_joins_a_read_the_order_of_starts_would_not_make_only_while_it_w
     let (cache, t0) = read_once(&heads).await;
     let started = heads.reads();
     let (early, late, slow, store) = (
+        heads.slow(20),
+        heads.scripted(&[(13, 7), (0, 20)]),
         heads.slow(40),
-        heads.scripted(&[(25, 15), (0, 40)]),
-        heads.slow(80),
         heads.store(),
     );
     let (_, version, created, first, published, second) = tokio::join!(
-        at(t0 + secs(20), cache.read_fresh(early.as_ref(), &heads.root)),
-        at(t0 + secs(40), cache.read_fresh(late.as_ref(), &heads.root)),
-        at(t0 + secs(62), heads.recreate(0)),
-        at(t0 + secs(100), cache.read(&slow, &heads.root)),
-        at(t0 + secs(125), heads.recreate(1)),
-        at(t0 + secs(170), cache.read(&store, &heads.root)),
+        at(t0 + secs(10), cache.read_fresh(early.as_ref(), &heads.root)),
+        at(t0 + secs(20), cache.read_fresh(late.as_ref(), &heads.root)),
+        at(t0 + secs(31), heads.recreate(0)),
+        at(t0 + secs(50), cache.read(&slow, &heads.root)),
+        at(t0 + secs(63), heads.recreate(1)),
+        at(t0 + secs(85), cache.read(&store, &heads.root)),
     );
     assert_eq!(*version.unwrap(), created);
     assert_eq!(*first.unwrap(), published);
@@ -626,19 +626,19 @@ async fn a_check_that_arrives_while_a_shared_read_repeats_reads_the_head_itself(
     let started = heads.reads();
     let path = heads.root.clone().join("head.json");
     let (early, late, repeating, lagging) = (
-        heads.slow(40),
-        heads.scripted(&[(25, 15)]),
-        heads.scripted(&[(0, 40)]),
-        heads.lagging(65, 15),
+        heads.slow(20),
+        heads.scripted(&[(13, 7)]),
+        heads.scripted(&[(0, 20)]),
+        heads.lagging(33, 7),
     );
     let (old, version, deleted, first, created, second, published) = tokio::join!(
-        at(t0 + secs(20), cache.read_fresh(early.as_ref(), &heads.root)),
-        at(t0 + secs(40), cache.read_fresh(late.as_ref(), &heads.root)),
-        at(t0 + secs(62), heads.inner.delete(&path)),
-        at(t0 + secs(100), cache.read(&repeating, &heads.root)),
-        at(t0 + secs(102), heads.recreate(0)),
-        at(t0 + secs(160), cache.read(&lagging, &heads.root)),
-        at(t0 + secs(220), heads.recreate(1)),
+        at(t0 + secs(10), cache.read_fresh(early.as_ref(), &heads.root)),
+        at(t0 + secs(20), cache.read_fresh(late.as_ref(), &heads.root)),
+        at(t0 + secs(31), heads.inner.delete(&path)),
+        at(t0 + secs(50), cache.read(&repeating, &heads.root)),
+        at(t0 + secs(51), heads.recreate(0)),
+        at(t0 + secs(80), cache.read(&lagging, &heads.root)),
+        at(t0 + secs(110), heads.recreate(1)),
     );
     deleted.unwrap();
     assert_eq!(*old.unwrap(), heads.head);
