@@ -578,6 +578,8 @@ async fn identity_write_api_a_later_filter_write_is_published_after_an_earlier_u
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_bodies_in_preparation_stay_within_the_largest_body_on_storage() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
@@ -590,12 +592,84 @@ async fn identity_write_api_bodies_in_preparation_stay_within_the_largest_body_o
             "coalescing_timer='10m'\ngroup_max_bytes='256KiB'",
             1,
         );
-    std::fs::write(&config, text).unwrap();
+    std::fs::write(&config, &text).unwrap();
     let writer = Writer::start(&config, &root, address).await;
     embed(&root, &["embedded text"]);
     let row = |id: &str| json!({"id": id, "text": id, "vector": vector(0, 1024)});
     let first = json!({"upserts": [row("first")]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+    // The writer sends 100 Continue when it first polls the body, after taking
+    // space and a turn. Withhold the terminator until the other write is visible.
+    let host = writer.base.strip_prefix("http://").unwrap();
+    let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+    let headers = format!(
+        "POST /v1/namespaces/dense-fixture/documents HTTP/1.1\r\nHost: {host}\r\n\
+         Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+         Expect: 100-continue\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        secret(WRITE_KEY)
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    const READY: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut reply = [0; READY.len()];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut reply))
+        .await
+        .expect("writer did not start reading the stream")
+        .unwrap();
+    assert_eq!(&reply, READY);
+    let body = json!({"upserts": [row("streamed")]}).to_string();
+    let start = format!("{:x}\r\n{body}\r\n", body.len());
+    stream.write_all(start.as_bytes()).await.unwrap();
+
+    let other = root.join("other.toml");
+    std::fs::write(
+        &other,
+        text.replace_exactly("name = \"dense-fixture\"", "name = \"other\"", 1),
+    )
+    .unwrap();
+    let small = json!({"upserts": [row("small")]});
+    let answer = tokio::time::timeout(
+        Duration::from_secs(10),
+        writer.post(WRITE_KEY, "other", &small),
+    )
+    .await
+    .expect("a streaming upload held back another namespace");
+    assert_eq!(answer, (200, json!({"upserted": 1, "deleted": 0})));
+    assert_eq!(stored(&other, "root_id = 'small'").await.num_rows(), 1);
+    assert_eq!(stored(&config, "root_id = 'streamed'").await.num_rows(), 0);
+
+    // A competing stream cannot take the whole budget while the first
+    // stream holds even one unit. It releases its share without publishing.
+    let limit = 256 << 10;
+    let mut competing = json!({"upserts": [row("competing")]}).to_string();
+    competing.push_str(&" ".repeat(limit - competing.len()));
+    let chunks = futures::stream::iter([Ok::<_, std::io::Error>(competing)]);
+    let refused = writer
+        .documents("other")
+        .bearer_auth(secret(WRITE_KEY))
+        .header("Content-Type", "application/json")
+        .body(reqwest::Body::wrap_stream(chunks))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 503);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    assert_eq!(
+        refused.json::<Value>().await.unwrap(),
+        json!({"error":"busy"})
+    );
+    assert_eq!(stored(&other, "root_id = 'competing'").await.num_rows(), 0);
+
+    // Once the other request is done, a single stream can use the whole limit.
+    let padding = limit - body.len();
+    let end = format!("{padding:x}\r\n{}\r\n0\r\n\r\n", " ".repeat(padding));
+    stream.write_all(end.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(stored(&config, "root_id = 'streamed'").await.num_rows(), 1);
+    assert_eq!(stored(&other, "root_id = 'small'").await.num_rows(), 1);
+
     // Bodies whose length is mostly blanks: their rows are small. A row with
     // its vector takes about 20 KiB.
     let padded = |body: Value, kib: usize| {
