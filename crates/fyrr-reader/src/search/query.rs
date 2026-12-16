@@ -1,11 +1,35 @@
 use super::dense::RESCORED_ROWS;
 use super::*;
 use lance::cache::DeepSizeOf;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub(super) const BATCH_HIT_BYTES: u64 = 1 << 20;
 
 type LexicalRows = (Vec<Candidate>, u64, u64);
 type DenseQuery = Result<Vec<Candidate>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VectorSource {
+    None,
+    Supplied,
+    Embedding,
+}
+
+struct Arm<'a> {
+    index: usize,
+    sub: &'a SubQuery,
+    source: VectorSource,
+    selection: Option<FilterSelection>,
+}
+
+/// Only admitted arms take scratch or send text to the provider. Keep their
+/// original positions for reranking, fusion and the response.
+struct SubQueryPlan<'a> {
+    arms: Vec<Arm<'a>>,
+    texts: Vec<&'a str>,
+    mask_claims: Vec<OwnedSemaphorePermit>,
+    response_claim: Arc<OwnedSemaphorePermit>,
+}
 
 /// The query text can still guide reranking and excerpts without running BM25.
 fn ranks_text(args: &QueryRequest) -> bool {
@@ -163,9 +187,9 @@ impl PreparedReader {
         if args.is_listing() {
             return self.listing(args, telemetry).await;
         }
-        let single = [args.search.query.as_deref().unwrap_or("")];
-        let batch = args
-            .search
+        let search = &args.search;
+        let single = [search.query.as_deref().unwrap_or("")];
+        let batch = search
             .queries
             .as_ref()
             .map(|queries| queries.iter().map(String::as_str).collect::<Vec<_>>());
@@ -174,11 +198,10 @@ impl PreparedReader {
 
         let stage = Instant::now();
         let filter_counters = self.mirror.counters();
-        let lexical_only = args.members.retrieval == Some(Retrieval::Lexical);
-        let present =
-            self.present_vector(args.search.vector_attribute.as_deref(), args.has_text())?;
+        let attribute = search.vector_attribute.as_deref();
+        let present = self.present_vector(attribute, args.has_text())?;
         self.apply_filters(
-            args.search.filter_tree().as_ref().map(ComposedFilter::tree),
+            search.filter_tree().as_ref().map(ComposedFilter::tree),
             present,
         )
         .await?;
@@ -191,11 +214,8 @@ impl PreparedReader {
         {
             self.restrict_to_matches(Arc::new(eligible));
         } else {
-            self.apply_contains(
-                args.members.contains.as_deref(),
-                args.search.phrase.as_ref(),
-            )
-            .await?;
+            self.apply_contains(args.members.contains.as_deref(), search.phrase.as_ref())
+                .await?;
         }
         let text = text?;
         let authorization = self.admission_predicate()?;
@@ -210,47 +230,34 @@ impl PreparedReader {
         // Determine participation before preparing query vectors or consulting
         // the process cache. Refused arms cannot observe shared cache membership.
         self.authorization()?;
-        if !lexical_only {
-            self.check_vector_attribute(
-                args.search.vector_attribute.as_deref(),
-                args.search.vector.as_deref(),
-                args.search.vectors.as_deref(),
-            )?;
+        let vector_source = self.vector_source(
+            args.members.retrieval,
+            attribute,
+            search.vector.as_deref(),
+            search.vectors.as_deref(),
+        )?;
+        let selected = self.selected_rows().max_len().unwrap_or(0);
+        if search.exact == Some(true) {
+            super::dense::exact_scan_bound(selected)?;
         }
-        if args.search.exact == Some(true) {
-            super::dense::exact_scan_bound(self.selected_rows().max_len().unwrap_or(0))?;
-        }
-        if self.selected_rows().max_len().unwrap_or(0) == 0 {
+        if selected == 0 {
             return Ok(self.nothing_admitted(args));
         }
-        // Reserve added batch scratch from the same pool as serving generations.
-        // Default requests retain their existing claims and executable path.
-        self.current.response_claim = if batch.is_some() {
-            let choice = (
-                args.members.retrieval,
-                args.search.vector_attribute.as_deref(),
-            );
-            Some(self.batch_claim(
-                std::iter::repeat_n(choice, queries.len()),
-                queries.len() * k,
-            )?)
-        } else {
-            None
-        };
-        let vectors = if lexical_only {
-            None
-        } else if let Some(key) = args.search.dense_key() {
-            Some(embedding::QueryWork::supplied(key.as_ref()))
-        } else {
-            Some(self.providers().query_embeddings.prepare(queries)?)
+        if batch.is_some() {
+            let lanes = std::iter::repeat_n((args.members.retrieval, attribute), queries.len());
+            self.current.response_claim = Some(self.batch_claim(lanes, queries.len() * k)?);
+        }
+        let vectors = match vector_source {
+            VectorSource::None => None,
+            VectorSource::Supplied => search
+                .dense_key()
+                .map(|key| embedding::QueryWork::supplied(&key)),
+            VectorSource::Embedding => Some(self.providers().query_embeddings.prepare(queries)?),
         };
         let dense_requested = vectors.as_ref().is_some_and(|work| {
             self.published().embedding().reader_live || work.vectors.iter().all(Result::is_ok)
         });
-        if dense_requested
-            && args.search.vector_attribute.is_none()
-            && args.search.exact != Some(true)
-        {
+        if dense_requested && attribute.is_none() && search.exact != Some(true) {
             // Routing precedes both lanes here, so its reads belong to admission.
             let (start, before) = (Instant::now(), self.mirror.counters());
             self.route_dense(DENSE_CANDIDATES).await?;
@@ -273,7 +280,7 @@ impl PreparedReader {
             dense_requested
                 && self.generation_state == GenerationState::WarmReady
                 && k < DENSE_CANDIDATES
-                && self.selected_rows().max_len().unwrap_or(0) > k as u64
+                && selected > k as u64
         });
         // A single string field scores each document once, just as the
         // default text does. A tie below the page needs no document keys.
@@ -291,7 +298,7 @@ impl PreparedReader {
             LexicalTarget::Page {
                 source,
                 limit: k,
-                weight: (!lexical_only)
+                weight: (vector_source != VectorSource::None)
                     .then(|| 1.0 - self.published().settings().retrieval.dense_weight),
             }
         } else if let Some(source) = dense_source {
@@ -304,12 +311,17 @@ impl PreparedReader {
             // A request that waits for the provider gives its slot up once its
             // lexical lane has finished, and takes one back before it reads: one
             // not back by the request's deadline answers `DeadlineExceeded`.
-            let waiting = self.published().embedding().reader_live
-                && self.selected_rows().max_len().unwrap_or(0) != 0
-                && vectors.vectors.iter().any(Result::is_err);
-            let slot = self.current.execution_slot.as_deref().filter(|_| waiting);
+            let slot = self.embedding_slot(&vectors);
             let mut lexical = std::pin::pin!(lexical);
-            let embed = self.embed_batch(args, queries, embedding_deadline, &mut vectors);
+            let embed = async {
+                self.authorization()?;
+                self.vector_dimensions(attribute)?;
+                if vector_source == VectorSource::Embedding {
+                    self.embed_batch(queries, embedding_deadline, &mut vectors)
+                        .await;
+                }
+                Ok::<_, ReaderError>(())
+            };
             let (ended, embedded) =
                 crate::sync::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
             let dense = async {
@@ -371,7 +383,7 @@ impl PreparedReader {
         &self,
         queries: impl Iterator<Item = (Option<Retrieval>, Option<&'a str>)>,
         documents: usize,
-    ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
+    ) -> Result<Arc<OwnedSemaphorePermit>> {
         let (mut dense, mut lexical, mut rescored) = (0_u64, 0_u64, 0);
         for (retrieval, attribute) in queries {
             if retrieval != Some(Retrieval::Lexical) {
@@ -404,61 +416,48 @@ impl PreparedReader {
         ))
     }
 
-    /// The `sub_queries` of a JSON `query` request, read from one pinned
-    /// publication: each is filtered, searched and ranked on its own, then
-    /// their answers follow one another in request order, or `fusion` ranks
-    /// the documents of all of them. One claim, one deadline, one reranking
-    /// and one hydration serve the whole request, and a sub-query's rows pass
-    /// the same admission as a single query's.
-    async fn search_sub_queries(
-        &mut self,
+    async fn plan_sub_queries<'a>(
+        &self,
         args: &QueryRequest,
-        subs: &[SubQuery],
-        embedding_deadline: Instant,
-        mut telemetry: Telemetry,
-    ) -> Result<SearchOutput> {
+        subs: &'a [SubQuery],
+        telemetry: &mut Telemetry,
+    ) -> Result<Option<SubQueryPlan<'a>>> {
         self.authorization()?;
-        self.current.filter = None;
         // An unknown field or a mistyped value is refused even when nothing
         // matches, before any scan. Each filter is compiled once.
-        let compile = |tree: &_| {
-            crate::filter::filter_sql(tree, &self.manifest.settings.namespace.attributes)
-        };
+        let attributes = &self.manifest.settings.namespace.attributes;
+        let compile = |tree: &_| crate::filter::filter_sql(tree, attributes);
         let request_filter = args
             .search
             .filter_tree()
-            .as_ref()
-            .map(ComposedFilter::tree)
-            .map(compile)
+            .map(|filter| compile(filter.tree()))
             .transpose()?;
-        let filters = subs
-            .iter()
-            .map(|sub| {
-                let own = sub.filter.as_ref().map(compile).transpose()?;
-                let sql = match (&request_filter, own) {
-                    (Some(shared), Some(own)) => Some(format!("({shared}) AND ({own})")),
-                    (Some(shared), None) => Some(shared.clone()),
-                    (None, own) => own,
-                };
-                if sub.retrieval != Some(Retrieval::Lexical) {
-                    self.check_vector_attribute(
-                        sub.vector_attribute.as_deref(),
-                        sub.vector.as_deref(),
-                        sub.vectors.as_deref(),
-                    )?;
-                }
-                let present =
-                    self.present_vector(sub.vector_attribute.as_deref(), sub.query.is_some())?;
-                Ok(crate::filter::selection_filter(sql, present))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let limit_sum: usize = subs.iter().map(|sub| sub.limit as usize).sum();
+        let mut filters = Vec::with_capacity(subs.len());
+        let mut limit_sum = 0;
+        for sub in subs {
+            let own = sub.filter.as_ref().map(compile).transpose()?;
+            let sql = match (&request_filter, own) {
+                (Some(shared), Some(own)) => Some(format!("({shared}) AND ({own})")),
+                (Some(shared), None) => Some(shared.clone()),
+                (None, own) => own,
+            };
+            let attribute = sub.vector_attribute.as_deref();
+            let source = self.vector_source(
+                sub.retrieval,
+                attribute,
+                sub.vector.as_deref(),
+                sub.vectors.as_deref(),
+            )?;
+            let present = self.present_vector(attribute, sub.query.is_some())?;
+            filters.push((sub, source, crate::filter::selection_filter(sql, present)));
+            limit_sum += sub.limit as usize;
+        }
         let max_documents = self.published().settings().retrieval.max_documents;
         if args.members.fusion.is_none() && limit_sum > max_documents {
             return Err(InvalidArgument);
         }
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
-            return Ok(self.nothing_admitted(args));
+            return Ok(None);
         }
         // Plan each distinct filter once. One mask fits the native request scratch;
         // charge the others while they are retained across the provider wait.
@@ -466,20 +465,17 @@ impl PreparedReader {
         let mut masks = BTreeMap::new();
         let mut mask_claims = Vec::new();
         let mut retained_bytes = 0;
-        let mut arms = Vec::new();
+        let budget = &self.namespace.budget;
+        let mut arms = Vec::with_capacity(subs.len());
+        let mut texts = Vec::new();
         let mut documents = 0;
-        for (index, (filter, sub)) in filters.into_iter().zip(subs).enumerate() {
+        for (index, (sub, source, filter)) in filters.into_iter().enumerate() {
             let selection = if let Some(predicate) = filter {
                 let retained = if let Some(rows) = masks.get(&predicate) {
                     rows
                 } else {
                     if retained_bytes > 0 {
-                        mask_claims.push(
-                            self.namespace
-                                .budget
-                                .try_claim(retained_bytes)
-                                .ok_or(Busy)?,
-                        );
+                        mask_claims.push(budget.try_claim(retained_bytes).ok_or(Busy)?);
                     }
                     let rows = self.scan_filter(&predicate).await?;
                     let rows = (rows.max_len().unwrap_or(0) != 0).then_some(rows);
@@ -496,55 +492,59 @@ impl PreparedReader {
             } else {
                 None
             };
+            if source == VectorSource::Embedding {
+                texts.push(sub.query.as_deref().ok_or(InvalidArgument)?);
+            }
             documents += sub.limit as usize;
-            arms.push((index, sub, selection));
+            arms.push(Arm {
+                index,
+                sub,
+                source,
+                selection,
+            });
         }
-        self.stage(&mut telemetry, "predicate", start, counters);
-        drop(masks);
+        self.stage(telemetry, "predicate", start, counters);
         if arms.is_empty() {
-            return Ok(self.nothing_admitted(args));
+            return Ok(None);
         }
         if args.members.fusion.is_some() {
             documents = documents.min(args.effective_limit() as usize);
         }
-        self.current.response_claim = Some(
-            self.batch_claim(
-                arms.iter()
-                    .map(|(_, sub, _)| (sub.retrieval, sub.vector_attribute.as_deref())),
-                documents,
-            )?,
-        );
-        let texts: Vec<&str> = arms
+        let lanes = arms
             .iter()
-            .filter(|(_, sub, _)| sub.retrieval != Some(Retrieval::Lexical) && !sub.has_dense())
-            .filter_map(|(_, sub, _)| sub.query.as_deref())
-            .collect();
-        let mut work = if texts.is_empty() {
+            .map(|arm| (arm.sub.retrieval, arm.sub.vector_attribute.as_deref()));
+        let response_claim = self.batch_claim(lanes, documents)?;
+        Ok(Some(SubQueryPlan {
+            arms,
+            texts,
+            mask_claims,
+            response_claim,
+        }))
+    }
+
+    async fn search_sub_queries(
+        &mut self,
+        args: &QueryRequest,
+        subs: &[SubQuery],
+        embedding_deadline: Instant,
+        mut telemetry: Telemetry,
+    ) -> Result<SearchOutput> {
+        let Some(plan) = self.plan_sub_queries(args, subs, &mut telemetry).await? else {
+            return Ok(self.nothing_admitted(args));
+        };
+        // The response outlives the selections, through hydration and transport.
+        self.current.response_claim = Some(plan.response_claim);
+        let mut work = if plan.texts.is_empty() {
             None
         } else {
-            let runtime = &self.providers().query_embeddings;
-            let mut work = runtime.prepare(&texts)?;
-            // A request waiting for the provider gives its slot to another and keeps
-            // its publication pin and its claim.
-            let slot = self
-                .current
-                .execution_slot
-                .clone()
-                .filter(|_| self.published().embedding().reader_live)
-                .filter(|_| work.vectors.iter().any(Result::is_err));
-            if let Some(slot) = &slot {
+            let mut work = self.providers().query_embeddings.prepare(&plan.texts)?;
+            let slot = self.embedding_slot(&work);
+            if let Some(slot) = slot {
                 slot.release();
             }
-            runtime
-                .complete(
-                    &mut work,
-                    &texts,
-                    true,
-                    embedding_deadline,
-                    self.published().settings().dense_element,
-                )
+            self.embed_batch(&plan.texts, embedding_deadline, &mut work)
                 .await;
-            if let Some(slot) = &slot {
+            if let Some(slot) = slot {
                 slot.reacquire().await?;
             }
             Some(work)
@@ -556,28 +556,35 @@ impl PreparedReader {
         // Only their selected rows and any request SQL vary by arm.
         let dataset = self.dataset.clone();
         let text = TextMatch::default();
-        let prefilter = arms.iter().any(|(_, sub, _)| sub.lexical_query().is_some())
+        let prefilter = plan
+            .arms
+            .iter()
+            .any(|arm| arm.sub.lexical_query().is_some())
             && self.lexical_needs_sql(&text);
-        for (index, sub, selection) in arms {
-            self.current.filter = selection;
-            let vector = if sub.retrieval == Some(Retrieval::Lexical) {
-                None
-            } else if let Some(key) = sub.dense_key() {
-                Some(Arc::<[f32]>::from(key.as_ref()))
-            } else {
-                let result = embedded
-                    .next()
-                    .ok_or(EmbeddingUnavailable)?
-                    .and_then(|vector| {
-                        self.validate_query(sub.vector_attribute.as_deref(), &vector)?;
-                        Ok(vector)
-                    });
-                match result {
-                    Ok(vector) => Some(vector),
-                    Err(code) if sub.retrieval == Some(Retrieval::Vector) => return Err(code),
-                    Err(_) => {
-                        embedding_failed = true;
-                        None
+        for arm in plan.arms {
+            self.current.filter = arm.selection;
+            let sub = arm.sub;
+            let attribute = sub.vector_attribute.as_deref();
+            let vector = match arm.source {
+                VectorSource::None => None,
+                VectorSource::Supplied => {
+                    sub.dense_key().map(|key| Arc::<[f32]>::from(key.as_ref()))
+                }
+                VectorSource::Embedding => {
+                    let result = embedded
+                        .next()
+                        .ok_or(EmbeddingUnavailable)?
+                        .and_then(|vector| {
+                            self.validate_query(attribute, &vector)?;
+                            Ok(vector)
+                        });
+                    match result {
+                        Ok(vector) => Some(vector),
+                        Err(code) if sub.retrieval == Some(Retrieval::Vector) => return Err(code),
+                        Err(_) => {
+                            embedding_failed = true;
+                            None
+                        }
                     }
                 }
             };
@@ -615,20 +622,14 @@ impl PreparedReader {
                     let Some(vector) = &vector else {
                         return Ok(Vec::new());
                     };
-                    if sub.vector_attribute.is_none() {
+                    if attribute.is_none() {
                         // Here routing overlaps the lexical lane.
                         let route_start = Instant::now();
                         self.route_dense(DENSE_CANDIDATES).await?;
                         Self::stage_time(&mut telemetry, "admission", route_start);
                     }
-                    self.dense_attribute(
-                        sub.vector_attribute.as_deref(),
-                        vector,
-                        false,
-                        None,
-                        &mut telemetry,
-                    )
-                    .await
+                    self.dense_attribute(attribute, vector, false, None, &mut telemetry)
+                        .await
                 };
                 // A failed lexical lane answers first, as when it ran alone
                 // first, and stops the dense lane, a stalled walk included.
@@ -640,7 +641,7 @@ impl PreparedReader {
                 (dense_rows?, lexical)
             };
             let (stage, counters) = (Instant::now(), self.mirror.counters());
-            ranked[index] = self.rank_candidates(
+            ranked[arm.index] = self.rank_candidates(
                 args,
                 sub.limit as usize,
                 sub.retrieval,
@@ -653,7 +654,7 @@ impl PreparedReader {
         // Every row was admitted by the caller's permissions and its own
         // sub-query's filter; reranking and hydration check the permissions again.
         self.current.filter = None;
-        drop(mask_claims);
+        drop(plan.mask_claims);
         let queries: Vec<&str> = subs
             .iter()
             .map(|sub| sub.query.as_deref().unwrap_or(""))
@@ -742,69 +743,62 @@ impl PreparedReader {
         results
     }
 
-    /// Refuses a vector attribute the namespace does not declare, a supplied
-    /// vector that does not fit it, `vectors` of an attribute that holds one
-    /// vector in a row, a `vector` of one that holds a list, and a text query
-    /// of an attribute that is not embedded from text: the namespace's model
-    /// does not make its vectors. Each of the `vectors` is checked alone, before
-    /// they are put in one list that cannot tell where one ends.
-    fn check_vector_attribute(
+    /// Check supplied vectors individually before flattening them. A named
+    /// attribute needs a text source only when the provider must supply its key.
+    fn vector_source(
         &self,
+        retrieval: Option<Retrieval>,
         attribute: Option<&str>,
         vector: Option<&[f32]>,
         vectors: Option<&[Vec<f32>]>,
-    ) -> Result<()> {
-        let dimensions = self.vector_dimensions(attribute)? as usize;
-        let invalid = |result: Result<()>| result.map_err(|_| InvalidArgument);
-        match (vector, vectors, attribute) {
-            (_, Some(_), _) | (Some(_), _, _) if vectors.is_some() != self.is_multi(attribute) => {
-                Err(InvalidArgument)
-            }
-            (_, Some(vectors), _) => vectors.iter().try_for_each(|each| {
-                if each.len() == dimensions {
-                    invalid(self.validate_query(attribute, each))
-                } else {
-                    Err(InvalidArgument)
-                }
-            }),
-            (Some(vector), None, _) => invalid(self.validate_query(attribute, vector)),
-            (None, None, Some(name))
-                if self
-                    .published()
-                    .settings()
-                    .vectors
-                    .get(name)
-                    .is_none_or(|spec| spec.from.is_none()) =>
-            {
-                Err(InvalidArgument)
-            }
-            (None, None, _) => Ok(()),
+    ) -> Result<VectorSource> {
+        if retrieval == Some(Retrieval::Lexical) {
+            return Ok(VectorSource::None);
         }
+        let dimensions = self.vector_dimensions(attribute)? as usize;
+        let attributes = &self.published().settings().vectors;
+        if vector.is_none() && vectors.is_none() {
+            if let Some(name) = attribute
+                && attributes.get(name).is_none_or(|spec| spec.from.is_none())
+            {
+                return Err(InvalidArgument);
+            }
+            return Ok(VectorSource::Embedding);
+        }
+        if vectors.is_some() != self.is_multi(attribute) {
+            return Err(InvalidArgument);
+        }
+        for each in vector
+            .into_iter()
+            .chain(vectors.into_iter().flatten().map(Vec::as_slice))
+        {
+            if each.len() != dimensions || self.validate_query(attribute, each).is_err() {
+                return Err(InvalidArgument);
+            }
+        }
+        Ok(VectorSource::Supplied)
+    }
+
+    /// Only a live provider miss can park a request. Both paths have already
+    /// excluded empty selections before looking in the embedding cache.
+    fn embedding_slot(&self, work: &embedding::QueryWork) -> Option<&crate::sync::ExecutionSlot> {
+        self.current.execution_slot.as_deref().filter(|_| {
+            self.published().embedding().reader_live && work.vectors.iter().any(Result::is_err)
+        })
     }
 
     async fn embed_batch(
         &self,
-        args: &QueryRequest,
         queries: &[&str],
-        embedding_deadline: Instant,
-        vectors: &mut embedding::QueryWork,
-    ) -> Result<()> {
-        self.authorization()?;
-        self.vector_dimensions(args.search.vector_attribute.as_deref())?;
-        if args.search.vector.is_some() || args.search.vectors.is_some() {
-            return Ok(());
-        }
+        deadline: Instant,
+        work: &mut embedding::QueryWork,
+    ) {
+        let element = self.published().settings().dense_element;
+        let admitted = self.selected_rows().max_len().unwrap_or(0) != 0;
         self.providers()
             .query_embeddings
-            .complete(
-                vectors,
-                queries,
-                self.selected_rows().max_len().unwrap_or(0) != 0,
-                embedding_deadline,
-                self.published().settings().dense_element,
-            )
+            .complete(work, queries, admitted, deadline, element)
             .await;
-        Ok(())
     }
 
     async fn dense_batch(
