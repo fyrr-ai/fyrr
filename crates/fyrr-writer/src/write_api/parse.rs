@@ -126,7 +126,9 @@ impl<'de> serde::de::Visitor<'de> for ConditionsSeed {
             present = true;
             too_many |= self.keep && given.len() as u64 == MAX_ROWS;
             if self.keep && !too_many {
-                given.insert(id, map.next_value::<Raw>()?);
+                if given.insert(id, map.next_value::<Raw>()?).is_some() {
+                    return Err(serde::de::Error::custom("repeated member"));
+                }
             } else {
                 map.next_value::<fyrr_core::mcp::Distinct>()?;
             }

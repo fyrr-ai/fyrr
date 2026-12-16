@@ -1105,6 +1105,16 @@ mod tests {
                 format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter}}}}}"#),
                 format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter},"a":{filter}}}}}"#),
             ),
+            // The first value fits its own depth budget but stops the
+            // whole-body duplicate check before it reaches the second id.
+            (
+                format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter}}}}}"#),
+                format!(
+                    r#"{{"deletes":["a"],"conditions":{{"a":{}1{},"a":{filter}}}}}"#,
+                    "[".repeat(126),
+                    "]".repeat(126)
+                ),
+            ),
             (
                 format!(r#"{{"delete_where":{filter}}}"#),
                 r#"{"delete_where":{"field":"price","field":"stock","op":"eq","value":1}}"#
