@@ -195,9 +195,16 @@ impl RequestGate {
     }
 }
 
-/// Holds every request that names one text, until it is released.
+/// Pauses matching operations before dispatch or after storage has answered.
 #[derive(Clone, Default)]
-pub(super) struct Hold(Arc<(Mutex<Option<String>>, AtomicUsize)>);
+pub(super) struct Hold(Arc<Mutex<Option<Held>>>);
+
+struct Held {
+    text: String,
+    after: bool,
+    once: bool,
+    entered: bool,
+}
 
 impl Hold {
     /// `next`, and then the hold.
@@ -205,25 +212,47 @@ impl Hold {
         let hold = self.clone();
         Arc::new(move |request: &str, body: &[u8], after: bool| {
             let verdict = next(request, body, after);
-            let named = || {
-                let text = hold.0.0.lock().unwrap();
-                text.as_ref().is_some_and(|text| request.contains(text))
-            };
-            if !after && named() {
-                hold.0.1.fetch_add(1, Ordering::SeqCst);
+            let matches = |held: &Held| held.after == after && request.contains(&held.text);
+            let pause = hold.0.lock().unwrap().as_mut().is_some_and(|held| {
+                if !matches(held) || (held.once && held.entered) {
+                    return false;
+                }
+                held.entered = true;
+                true
+            });
+            if pause {
                 wait_until(
                     &format!("the hold on {request} is released"),
                     Duration::from_secs(120),
                     Duration::from_millis(10),
-                    || (!named()).then_some(()).ok_or("held"),
+                    || {
+                        (!hold.0.lock().unwrap().as_ref().is_some_and(matches))
+                            .then_some(())
+                            .ok_or("held")
+                    },
                 );
             }
             verdict
         })
     }
     pub(super) fn set(&self, text: &str) {
-        self.0.1.store(0, Ordering::SeqCst);
-        *self.0.0.lock().unwrap() = Some(text.to_owned());
+        self.hold(text, false, false);
+    }
+    /// Holds only the first request that names `text`; later ones pass.
+    pub(super) fn set_once(&self, text: &str) {
+        self.hold(text, false, true);
+    }
+    /// The first matching read has taken its snapshot but has not delivered it.
+    pub(super) fn set_answer_once(&self, text: &str) {
+        self.hold(text, true, true);
+    }
+    fn hold(&self, text: &str, after: bool, once: bool) {
+        *self.0.lock().unwrap() = Some(Held {
+            text: text.to_owned(),
+            after,
+            once,
+            entered: false,
+        });
     }
     /// Waits until a request is held.
     pub(super) async fn entered(&self) {
@@ -232,7 +261,11 @@ impl Hold {
             Duration::from_secs(120),
             Duration::from_millis(10),
             async || {
-                (self.0.1.load(Ordering::SeqCst) > 0)
+                self.0
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|held| held.entered)
                     .then_some(())
                     .ok_or("nothing held")
             },
@@ -240,7 +273,7 @@ impl Hold {
         .await
     }
     pub(super) fn release(&self) {
-        *self.0.0.lock().unwrap() = None;
+        *self.0.lock().unwrap() = None;
     }
 }
 

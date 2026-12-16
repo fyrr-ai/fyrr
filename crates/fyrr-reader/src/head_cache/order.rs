@@ -155,7 +155,10 @@ impl<I: Copy + Ord, S: Snapshot> Order<I, S> {
     /// The order after one read, alone, that started at `started` saw `head`.
     pub(super) fn first(started: I, head: S) -> Self {
         Self {
-            candidates: vec![(0, Candidate::Head(started, head.clone()))],
+            // Revision zero is for reads already in flight before a
+            // prewarm registered this cache with its first observation.
+            done: 1,
+            candidates: vec![(1, Candidate::Head(started, head.clone()))],
             by_start: Some(head),
             ..Self::default()
         }

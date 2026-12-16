@@ -229,6 +229,7 @@ struct Prewarmed {
     second: PathBuf,
     seen: Seen,
     hold: super::boundary::Hold,
+    head: super::boundary::Hold,
     stop: Arc<AtomicBool>,
     _observer: super::boundary::ProxyGuard,
     reader: super::http_reader::Reader,
@@ -262,8 +263,12 @@ impl Prewarmed {
             request.contains(&format!("/namespaces/{}/", Self::NAME))
                 && observe(request, body, after)
         });
-        let (observed, stop, _observer) =
-            behind(root.join("observed.toml"), &first, hold.hook(hook));
+        let head = super::boundary::Hold::default();
+        let (observed, stop, _observer) = behind(
+            root.join("observed.toml"),
+            &first,
+            head.hook(hold.hook(hook)),
+        );
         sync_texts(&second, &root, &[("kept.txt", KEPT)]);
         let reader =
             super::http_reader::Reader::start_appended(&observed, &root, super::api_key::key_http)
@@ -273,6 +278,7 @@ impl Prewarmed {
             second,
             seen,
             hold,
+            head,
             stop,
             _observer,
             reader,
@@ -310,6 +316,29 @@ impl Prewarmed {
             .unwrap();
         assert!(committed.status.success(), "{}", report(&committed));
     }
+    /// Deletes the second namespace and creates it again, another incarnation,
+    /// with exactly `keys` bound in it.
+    fn recreate(&self, keys: &[usize]) {
+        let text = std::fs::read_to_string(&self.second).unwrap();
+        let text = text.split("\n[[identity.api_keys]]").next().unwrap();
+        // The deletion waits for a lease to expire: a short one.
+        let ttl = "# fyrr-test-lease-ttl = 1s\n";
+        let text = if text.contains(ttl) {
+            text.to_owned()
+        } else {
+            format!("{ttl}{text}")
+        };
+        std::fs::write(&self.second, text).unwrap();
+        for args in [
+            &["namespace", "delete", "--delete-data", Self::NAME][..],
+            &["namespace", "create"],
+        ] {
+            let done = Self::writer(&self.second).args(args).output().unwrap();
+            assert!(done.status.success(), "{}", report(&done));
+        }
+        sync_texts(&self.second, &self.root, &[("kept.txt", KEPT)]);
+        self.bind(keys);
+    }
     /// The files of the second namespace's vector index, which its open does
     /// not read and its warming reads first.
     async fn vector_files(&self) -> String {
@@ -321,22 +350,28 @@ impl Prewarmed {
             .unwrap();
         format!("/{}/dataset.lance/_indices/{}/", Self::NAME, vector.uuid)
     }
+    fn request(&self, key: usize, route: &str) -> reqwest::RequestBuilder {
+        self.reader
+            .client
+            .post(format!(
+                "{}/v1/namespaces/{}/{route}",
+                self.reader.base,
+                Self::NAME
+            ))
+            .bearer_auth(format!("fyrr_key_{key:064}"))
+            .json(&match route {
+                "query" => json!({"query": "ledger"}),
+                _ => json!({}),
+            })
+    }
     async fn post(&self, key: usize, route: &str) -> (u16, String) {
-        answered(|| {
-            self.reader
-                .client
-                .post(format!(
-                    "{}/v1/namespaces/{}/{route}",
-                    self.reader.base,
-                    Self::NAME
-                ))
-                .bearer_auth(format!("fyrr_key_{key:064}"))
-                .json(&match route {
-                    "query" => json!({"query": "ledger"}),
-                    _ => json!({}),
-                })
-        })
-        .await
+        answered(|| self.request(key, route)).await
+    }
+    /// One request, answered as it is: `storage_unavailable` is not retried.
+    async fn post_once(&self, key: usize, route: &str) -> (u16, String) {
+        let response = self.request(key, route).send().await.unwrap();
+        let status = response.status().as_u16();
+        (status, response.text().await.unwrap())
     }
     /// Asks to prewarm while every storage operation of the namespace is held:
     /// an answer says that the request read nothing of it.
@@ -432,10 +467,119 @@ async fn a_prewarm_stays_within_the_budget_of_a_first_request() {
 /// A prewarm in progress is authorized as any request is. While the head it
 /// holds is young a repeated one reads nothing, later it reads the head once,
 /// and an identity that was published meanwhile once; a binding that was revoked
-/// is refused after two intervals, however long the open takes.
+/// is refused after two intervals, however long the open takes. Head reads of
+/// prewarms that overlap a revocation or a re-creation of the namespace, in
+/// any order, never leave the pending open admitting by the older head.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_prewarm_in_progress_is_authorized_as_any_request() {
+    // Both requests start before either registers an open. The first
+    // registers with the old identity while the second reads the revocation.
+    let test = Prewarmed::new("30s").await;
+    test.hold.set(&format!("/{}/identity/", Prewarmed::NAME));
+    let mut first = Box::pin(test.post(6, "prewarm"));
+    tokio::select! {
+        () = test.hold.entered() => {}
+        reply = &mut first => panic!("missing identity read {reply:?}"),
+    }
+    test.bind(&[8]);
+    test.head.set(&format!("/{}/head.json", Prewarmed::NAME));
+    let (second, first) = tokio::join!(test.post(6, "prewarm"), async {
+        test.head.entered().await;
+        test.hold
+            .set(&format!("/{}/dataset.lance/", Prewarmed::NAME));
+        let reply = first.await;
+        test.head.release();
+        reply
+    });
+    assert_eq!(first.0, 202);
+    test.hold.entered().await;
+    let repeated = test.post(6, "prewarm").await;
+    test.hold.release();
+    test.end().await;
+    assert_eq!(second.0, 401);
+    assert_eq!(repeated.0, 401);
+
+    // A head read that took its snapshot before the revocation answers after
+    // a later one registered the open: the open keeps the newer head, and the
+    // late request is answered by it at once.
+    let test = Prewarmed::new("30s").await;
+    test.head
+        .set_answer_once(&format!("/{}/head.json", Prewarmed::NAME));
+    let mut older = Box::pin(test.post_once(6, "prewarm"));
+    tokio::select! {
+        () = test.head.entered() => {}
+        reply = &mut older => panic!("missing head read {reply:?}"),
+    }
+    test.bind(&[8]);
+    test.hold
+        .set(&format!("/{}/dataset.lance/", Prewarmed::NAME));
+    assert_eq!(test.post(8, "prewarm").await.0, 202);
+    test.hold.entered().await;
+    test.head.release();
+    let older = older.await;
+    let repeated = test.post_once(6, "prewarm").await;
+    test.hold.release();
+    test.end().await;
+    assert_eq!(older.0, 401, "{}", older.1);
+    assert_eq!(repeated.0, 401, "{}", repeated.1);
+
+    // The namespace is created again, with only the other key, between two
+    // head reads of prewarms that overlap, in either order: the pending open
+    // admits by the new incarnation's head as soon as main does, and a key of
+    // the new one is admitted without another read.
+    for old_registers in [true, false] {
+        let test = Prewarmed::new("30s").await;
+        // The first head read reaches storage after the re-creation.
+        test.head
+            .set_once(&format!("/{}/head.json", Prewarmed::NAME));
+        let key = if old_registers { 6 } else { 8 };
+        let mut first = Box::pin(test.post_once(key, "prewarm"));
+        tokio::select! {
+            () = test.head.entered() => {}
+            reply = &mut first => panic!("missing head read {reply:?}"),
+        }
+        let late = if old_registers {
+            // The second registers the open with the old incarnation's head.
+            test.hold
+                .set(&format!("/{}/dataset.lance/", Prewarmed::NAME));
+            assert_eq!(test.post(6, "prewarm").await.0, 202);
+            test.hold.entered().await;
+            test.recreate(&[8]);
+            test.head.release();
+            first.await
+        } else {
+            // The second takes the old incarnation's head and gives it after
+            // the first registered the open with the new one.
+            test.hold
+                .set_answer_once(&format!("/{}/head.json", Prewarmed::NAME));
+            let mut second = Box::pin(test.post_once(6, "prewarm"));
+            tokio::select! {
+                () = test.hold.entered() => {}
+                reply = &mut second => panic!("missing head read {reply:?}"),
+            }
+            test.recreate(&[8]);
+            // Lets the first head read go and holds the open it registers.
+            test.head
+                .set(&format!("/{}/dataset.lance/", Prewarmed::NAME));
+            assert_eq!(first.await.0, 202);
+            test.head.entered().await;
+            test.hold.release();
+            second.await
+        };
+        let repeated = test.post_once(6, "prewarm").await;
+        let mark = test.seen.len();
+        let admitted = test.post_once(8, "prewarm").await;
+        let reads = test.seen.all(mark);
+        test.head.release();
+        test.hold.release();
+        test.end().await;
+        assert_eq!(late.0, 401, "{}", late.1);
+        assert_eq!(repeated.0, 401, "{}", repeated.1);
+        assert_eq!(admitted.0, 202, "{}", admitted.1);
+        assert_eq!(reads, [] as [String; 0]);
+    }
+
     let test = Prewarmed::new("2s").await;
     let bound = Duration::from_secs(4);
     test.hold
