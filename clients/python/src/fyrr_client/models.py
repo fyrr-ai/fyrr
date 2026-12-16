@@ -836,13 +836,17 @@ class RecallOutput(TypedDict):
 
 
 class WriteResponse(TypedDict):
-    """What a write answers: the changes that applied."""
+    """Explicit changes and filter matches for this request."""
     upserted: int
     deleted: int
     patched: NotRequired[int | None]
     """Present when the request has patches."""
     skipped: NotRequired[int | None]
     """The patches and conditional changes that did not apply; present when the request has any."""
+    delete_where_matched: NotRequired[int | None]
+    """Documents matching `delete_where` before explicit changes, present when supplied."""
+    patch_where_matched: NotRequired[int | None]
+    """Documents matching `patch_where` after filter deletes and before explicit changes, present when supplied."""
 
 
 class ErrorBody(TypedDict):

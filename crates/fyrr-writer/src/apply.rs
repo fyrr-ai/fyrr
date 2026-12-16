@@ -20,12 +20,20 @@ pub(crate) struct Written {
     /// The changes, by envelope and root, whose condition was not met in an
     /// envelope with filters, which may write the document on their own.
     pub skipped: BTreeSet<(String, String)>,
+    /// Matches before explicit changes, by envelope ID.
+    pub matches: BTreeMap<String, FilterMatches>,
 }
 
-/// How many of the patches and the changes with a condition of an envelope a
-/// publication applied and serves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FilterMatches {
+    pub delete: u64,
+    pub patch: u64,
+}
+
+/// Filter matches and the patches and conditional changes a publication serves.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Applied {
+    pub matches: FilterMatches,
     pub patched: u64,
     pub upserted: u64,
     pub deleted: u64,

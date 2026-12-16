@@ -238,6 +238,10 @@ pub(crate) async fn commit_as(
         return Ok(0);
     };
     *outcome_applied = counted.applied;
+    // Later writes can replace a match before verification sees the final rows.
+    for (id, matches) in written.matches {
+        outcome_applied.entry(id).or_default().matches = matches;
+    }
     // A listing that applied every delete it derives clears what a recovery
     // gate waits for of it, in the publication that serves those deletes.
     if configures {

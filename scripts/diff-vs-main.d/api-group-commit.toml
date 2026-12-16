@@ -33,6 +33,10 @@ operator_token = { env = "FYRR_TEST_OPERATOR" }
 """
 
 [[expect]]
+match = '^mixed: answer 3 \| answer\.delete_where_matched: - -> 1$'
+why = "The write reports the document matched by delete_where."
+
+[[expect]]
 match = '^.* \| (request GET ok api-keys\.json|requests by kind GET api-keys\.json): \d+ -> \d+$'
 why = "the writer reads its API keys again on a timer: how many of those reads fall in a step is timing, also from main to main"
 

@@ -1032,7 +1032,7 @@ export interface RecallOutput {
   recall_at_75: number | null;
 }
 
-/** What a write answers: the changes that applied. */
+/** Explicit changes and filter matches for this request. */
 export interface WriteResponse {
   upserted: number | bigint;
   deleted: number | bigint;
@@ -1040,6 +1040,10 @@ export interface WriteResponse {
   patched?: number | bigint | null;
   /** The patches and conditional changes that did not apply; present when the request has any. */
   skipped?: number | bigint | null;
+  /** Documents matching `delete_where` before explicit changes, present when supplied. */
+  delete_where_matched?: number | bigint | null;
+  /** Documents matching `patch_where` after filter deletes and before explicit changes, present when supplied. */
+  patch_where_matched?: number | bigint | null;
 }
 
 /** The body of an error answer of the reader and of the writer's namespace routes. */

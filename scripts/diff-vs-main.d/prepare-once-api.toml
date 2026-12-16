@@ -24,6 +24,14 @@ operator_token = { env = "FYRR_TEST_OPERATOR" }
 """
 
 [[expect]]
+match = '^filter writes \| answer\.patch_where_matched: - -> 1$'
+why = "The write reports the document matched by patch_where."
+
+[[expect]]
+match = '^delete where \| answer\.delete_where_matched: - -> 1$'
+why = "The write reports the document matched by delete_where."
+
+[[expect]]
 match = '^[^|]+ \| (request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx|requests by kind GET dataset\.lance): \d+ -> \d+$'
 why = "Lance reads the index's auxiliary file once or twice in a publication, whichever build runs it: 1 -> 2 in one of four runs of the same two builds"
 

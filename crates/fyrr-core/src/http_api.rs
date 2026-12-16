@@ -241,7 +241,7 @@ pub struct PatchWhere {
     pub set: Map<String, Value>,
 }
 
-/// What a write answers: the changes that applied.
+/// Explicit changes and filter matches for this request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WriteResponse {
     pub upserted: u64,
@@ -252,6 +252,12 @@ pub struct WriteResponse {
     /// The patches and conditional changes that did not apply; present when the request has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<u64>,
+    /// Documents matching `delete_where` before explicit changes, present when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_where_matched: Option<u64>,
+    /// Documents matching `patch_where` after filter deletes and before explicit changes, present when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_where_matched: Option<u64>,
 }
 
 /// The body of `DELETE /v1/namespaces/{namespace}`: the name, repeated.
