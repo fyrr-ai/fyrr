@@ -122,6 +122,9 @@ struct Scheduler {
     preparation: Option<VersionPreparation>,
     warm: Warming,
     handover: bool,
+    /// Jobs still using replaced incarnations. Zero waits for a successful
+    /// check before pruning, None means there is nothing to prune.
+    replaced_jobs: Option<usize>,
     reported_reserved: Option<u64>,
     /// When the last accounting line was written.
     reported_at: Option<Instant>,
@@ -201,6 +204,7 @@ impl Scheduler {
             warm: Warming::new(&template, started, room),
             preparation: None,
             handover: false,
+            replaced_jobs: None,
             reported_reserved: None,
             reported_at: None,
             unreported: false,
@@ -383,8 +387,9 @@ impl Scheduler {
                 return;
             }
             if self.template.take().is_some() {
+                self.replaced_jobs = None;
                 let removed = crate::sync::lock(&self.context.namespace.admission_cache)
-                    .retain_content(u64::MAX);
+                    .retain_content(|_, _| false);
                 drop(removed);
                 self.checks.check_by(now);
             }
@@ -506,10 +511,8 @@ impl Scheduler {
                 // across a drain; abandoned preparations never log it.
                 new.report_cache_degradation(self.served.read().await.cache_degraded);
                 self.warm.cancel();
+                self.prune_admissions(Some(&new));
                 let reader = self.template.insert(new);
-                let removed = crate::sync::lock(&self.context.namespace.admission_cache)
-                    .retain_content(reader.manifest.lance_version);
-                drop(removed);
                 self.context.providers = reader.providers().clone();
                 // A newer publication that this preparation met may have revoked its rows.
                 if reader.namespace.head_cache.past(reader.manifest.sequence) {
@@ -521,7 +524,7 @@ impl Scheduler {
                 log_refresh("ready", reader.manifest.sequence);
                 self.warm.replaced(reader);
             }
-            Ok(Ok(None)) => {}
+            Ok(Ok(None)) => self.prune_admissions(None),
             Ok(Err(PreparationBudgetExhausted)) if self.template.is_some() => {
                 // Pause before draining, including mandatory ACL/restore switches.
                 // Running requests own their old pins and claims independently.
@@ -577,9 +580,47 @@ impl Scheduler {
     fn foreground_queued(&self) -> bool {
         !self.pending.is_empty() || !self.input.is_empty()
     }
+    /// Only a successful check can discard the candidate of a failed open.
+    fn prune_admissions(&mut self, next: Option<&PreparedReader>) {
+        let Some(live) = next.or(self.template.as_ref()) else {
+            return;
+        };
+        let live = &live.manifest;
+        if let Some(old) = &self.template
+            && old.manifest.incarnation != live.incarnation
+        {
+            // All jobs dispatched before this switch belong to older incarnations.
+            self.replaced_jobs = Some(self.running.len());
+        }
+        // A switch cancels any old warming. Later warming and requests of
+        // the live incarnation cannot refill the old admissions.
+        if self.replaced_jobs == Some(0)
+            && !self
+                .warm
+                .active
+                .as_ref()
+                .is_some_and(|task| task.cancel.is_cancelled())
+        {
+            self.replaced_jobs = None;
+        } else if next.is_none() {
+            return;
+        }
+        let removed = crate::sync::lock(&self.context.namespace.admission_cache).retain_content(
+            |of, version| {
+                (next.is_none() || version == live.lance_version)
+                    && (self.replaced_jobs.is_some() || of == live.incarnation)
+            },
+        );
+        drop(removed);
+    }
     fn on_finished(&mut self, reader: PreparedReader) {
         self.checks.touch();
         if let Some(template) = &mut self.template {
+            if let Some(remaining) = &mut self.replaced_jobs
+                && reader.manifest.incarnation != template.manifest.incarnation
+            {
+                *remaining -= 1;
+            }
             template.learn(reader);
         }
         #[cfg(test)]
@@ -855,6 +896,10 @@ mod accounting_tests {
         assert!(Arc::ptr_eq(worker.admission(), &cached));
 
         let (mut scheduler, _tx) = scheduler_for(reader);
+        // An open may have cached the candidate's count before its last
+        // head read failed. A retry should reuse it even with the old template.
+        let candidate = crate::sync::lock(&scheduler.context.namespace.admission_cache)
+            .content_rows("replacement", worker.manifest.lance_version);
         let mut broken = fixture.head.clone();
         let pointer = broken.content.as_mut().unwrap();
         pointer.sequence += 1;
@@ -872,6 +917,7 @@ mod accounting_tests {
         .await;
         assert!(matches!(prepared, Ok(Err(_))), "{prepared:?}");
         scheduler.on_prepared(prepared).await;
+        let retained_for_retry = Arc::strong_count(&candidate) == 2;
 
         worker.bind_subject(&subject, true).await.unwrap();
         assert!(
@@ -879,8 +925,43 @@ mod accounting_tests {
             "live cached admission must survive failed preparation"
         );
 
-        // Activating a new generation evicts old-version cache entries.
+        // A replacement may reuse the Lance version. A job of the old
+        // incarnation can still look up its admission after the switch.
         fixture.put_head(&fixture.head).await;
+        let mut replacement = fixture.open_reader().await;
+        Arc::make_mut(&mut replacement.manifest).incarnation = "replacement".into();
+        scheduler
+            .running
+            .push(tokio::spawn(std::future::ready(worker)));
+        scheduler.on_prepared(Ok(Ok(Some(replacement)))).await;
+        let mut done = scheduler.running.next().await.unwrap().unwrap();
+        done.bind_subject(&subject, true).await.unwrap();
+        assert_eq!(
+            (retained_for_retry, Arc::ptr_eq(done.admission(), &cached)),
+            (true, true),
+            "keep the retry count and the running job's admission"
+        );
+        let mut worker = done.request();
+        // The new incarnation stays busy across the next check.
+        let current = scheduler.template.as_ref().unwrap().request();
+        let (release, wait) = oneshot::channel();
+        scheduler.running.push(tokio::spawn(async move {
+            wait.await.unwrap();
+            current
+        }));
+        scheduler.on_finished(done);
+        scheduler.on_prepared(Ok(Ok(None))).await;
+        worker.bind_subject(&subject, true).await.unwrap();
+        assert!(
+            !Arc::ptr_eq(worker.admission(), &cached),
+            "old incarnation drained while its replacement is busy"
+        );
+        release.send(()).unwrap();
+        let current = scheduler.running.next().await.unwrap().unwrap();
+        scheduler.on_finished(current);
+        let cached = worker.admission().clone();
+
+        // Activating a new generation evicts old-version cache entries.
         let mut next = fixture.open_reader().await;
         let mut manifest = (*next.manifest).clone();
         manifest.lance_version += 1;
