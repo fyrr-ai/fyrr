@@ -166,6 +166,7 @@ const _: () =
 /// opens a one-document namespace written through the API with `vectors` named
 /// vector attributes, each with a vector and so an index, answers its first
 /// search, warms the generation, and answers a first search of each attribute.
+/// Count a shared bitmap lookup once per column for the comparison.
 async fn vector_open_requests(vectors: usize) -> usize {
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
@@ -191,6 +192,20 @@ async fn vector_open_requests(vectors: usize) -> usize {
         .await;
     assert_eq!(answer, (200, json!({"upserted": 1, "deleted": 0})));
     drop(writer);
+    // Independent builds can share different bitmap lookups. Add back only
+    // the savings predicted by the manifest, so repeated GETs still count.
+    let (_, manifest) = super::hosts::publication(&config).await;
+    let mut lookups = std::collections::BTreeSet::new();
+    let shared = manifest
+        .files
+        .iter()
+        .filter(|file| {
+            file.path.starts_with("_indices/")
+                && file.path.ends_with("/bitmap_page_lookup.lance")
+                && file.size_bytes <= fyrr_core::pages::PAGE_BYTES as u64
+        })
+        .filter(|file| !lookups.insert((file.size_bytes, &file.digest)))
+        .count();
     let seen = Seen::default();
     let (reader, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let started = std::time::Instant::now();
@@ -209,15 +224,15 @@ async fn vector_open_requests(vectors: usize) -> usize {
     let opened = seen.since(0);
     let requests = opened.1.len();
     within(
-        &format!("open and search with {vectors} vector attributes"),
+        &format!("open and search with {vectors} vector attributes, {shared} shared lookups"),
         opened,
-        usize::MAX,
+        OPEN_BUDGET + vectors * VECTOR_OPEN_BUDGET,
         allowed,
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(client);
     std::fs::remove_dir_all(root).unwrap();
-    requests
+    requests + shared
 }
 
 #[tokio::test]
@@ -229,12 +244,12 @@ async fn a_vector_attribute_costs_a_reader_a_bounded_number_of_storage_requests(
     let with = vector_open_requests(VECTORS).await;
     let added = with.saturating_sub(without);
     eprintln!(
-        "budget vectors: {without} requests without, {with} with {VECTORS}: {added} added, {:.2} per vector attribute",
+        "budget vectors before bitmap sharing: {without} without, {with} with {VECTORS}: {added} added, {:.2} per vector attribute",
         added as f64 / VECTORS as f64
     );
     assert!(
         added <= VECTORS * VECTOR_OPEN_BUDGET,
-        "{VECTORS} vector attributes added {added} storage requests ({without} without, {with} with), budget {VECTOR_OPEN_BUDGET} each"
+        "{VECTORS} vector attributes added {added} requests before bitmap sharing ({without} without, {with} with), budget {VECTOR_OPEN_BUDGET} each"
     );
 }
 
