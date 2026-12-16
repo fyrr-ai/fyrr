@@ -44,3 +44,11 @@ name = "commit, read version gone"
 host = "commit"
 run = ["writer", "commit"]
 events = [{ phase = "before", method = "PUT", path = "/_transactions/", nth = 1, do = "delete", target = '_versions/23\.manifest$' }]
+
+[[expect]]
+match = '^(setup: commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 1 -> 0|(commit|commit again|commit, read version gone) \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 3 -> 2)$'
+why = "The writer keeps the immutable manifest from each successful publication for its receipt."
+
+[[expect]]
+match = '^(commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 10 -> 8|requests by kind GET dataset\.lance: 64 -> 62)|commit again \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 89 -> 86)|commit, read version gone \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 14 -> 10|requests by kind GET dataset\.lance: 112 -> 108))$'
+why = "Lance checks the format and the metric of each small vector segment with one download per index commit."

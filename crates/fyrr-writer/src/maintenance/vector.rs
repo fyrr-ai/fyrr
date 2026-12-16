@@ -1,5 +1,7 @@
 //! The vector index step: models, copies and encoding.
 
+mod reads;
+
 use crate::{Result, WriterError};
 
 use super::{
@@ -15,8 +17,7 @@ use lance::Dataset;
 use lance::index::DatasetIndexExt;
 use lance::index::DatasetIndexInternalExt;
 use lance::index::optimize::{
-    IndexSegmentResult, OptimizeIndexMerge, OptimizeIndexTask, commit_optimize_indices,
-    plan_optimize_indices,
+    IndexSegmentResult, OptimizeIndexMerge, OptimizeIndexTask, plan_optimize_indices,
 };
 use lance::index::vector::{StageParams, ivf::build_ivf_model};
 use lance::table::format::IndexMetadata;
@@ -278,7 +279,7 @@ pub(super) async fn vector_step(
         let rows = (members.iter().flat_map(|&at| &order[at].1))
             .map(|id| fragments[id])
             .sum();
-        commit_optimize_indices(dataset, vec![result], &options).await?;
+        reads::commit(dataset, vec![result], &options).await?;
         return Ok(("copy", rows));
     }
     // The step that trained takes the smallest segment, the newest of them, which a later step
@@ -383,7 +384,7 @@ pub(super) async fn vector_step(
         });
     }
     results.push(result);
-    commit_optimize_indices(dataset, results, &options).await?;
+    reads::commit(dataset, results, &options).await?;
     Ok((kind, rows))
 }
 
@@ -673,7 +674,7 @@ async fn append<'a>(
     for merge in &plan.merges {
         merged.extend(Box::pin(merge.execute(read, &built)).await?);
     }
-    commit_optimize_indices(dataset, merged, &options).await
+    reads::commit(dataset, merged, &options).await
 }
 
 /// A vector index's task with no segment to open but its reference, the newest segment that
@@ -760,7 +761,7 @@ async fn encode_uncovered(
                 return Ok(());
             };
             result.replaces = replaces;
-            commit_optimize_indices(dataset, vec![result], &OptimizeOptions::append()).await
+            reads::commit(dataset, vec![result], &OptimizeOptions::append()).await
         };
         commit::native_step(lease, encode, WriterError::IndexBuildFailed).await?;
         commit::record_transaction(dataset, work, before).await?;
@@ -1584,7 +1585,7 @@ mod tests {
         let newest_uuid = newest_seg.uuid;
         let read_version = dataset.version().version;
         let replaces = vec![segments[2].0.uuid];
-        commit_optimize_indices(
+        lance::index::optimize::commit_optimize_indices(
             &mut dataset,
             vec![IndexSegmentResult {
                 plan_id: newest_uuid,

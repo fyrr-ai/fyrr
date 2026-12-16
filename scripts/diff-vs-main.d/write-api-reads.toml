@@ -55,6 +55,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", header
 snapshot = false
 
 [[step]]
+name = "status after a write"
+http = { method = "GET", path = "/admin/status", headers = { Authorization = "Bearer $FYRR_TEST_OPERATOR" } }
+snapshot = false
+
+[[step]]
 name = "infers"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "z", text = "z", vector = { "$vector" = 0 }, z = 1 }] }, settle = 0.3 }
 snapshot = false
@@ -133,3 +138,15 @@ why = "The four data writes added no record or URI segments."
 [[expect]]
 match = '^stop the writer \| state\.history: \["#1 v14 rows=1 files=23 deletions=0 ", "#2 v16 rows=2 files=44 deletions=0 ", "#3 v17 rows=2 files=44 deletions=0 ", "#4 v19 rows=3 files=65 deletions=0 ", "#5 v21 rows=4 files=86 deletions=0 ", "#6 v22 rows=4 files=86 deletions=0 "\] -> \["#1 v12 rows=1 files=19 deletions=0 ", "#2 v14 rows=2 files=36 deletions=0 ", "#3 v15 rows=2 files=36 deletions=0 ", "#4 v17 rows=3 files=53 deletions=0 ", "#5 v19 rows=4 files=70 deletions=0 ", "#6 v20 rows=4 files=70 deletions=0 "\]$'
 why = "The same rows and deletions at each publication, with two fewer initial versions and four fewer files per data write."
+
+[[expect]]
+match = '^(seed \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 1 -> 0|(plain|plain again) \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 2 -> 1|infers \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 4 -> 3|creates a namespace \| (request GET ok namespaces/diff-created/publications/pub-\{hex\}\.json: 1 -> 0|requests by kind GET namespaces: 69 -> 68))$'
+why = "The writer keeps the immutable manifest from each successful publication for its receipt."
+
+[[expect]]
+match = '^(plain \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 7 -> 5|requests by kind GET dataset\.lance: 37 -> 35)|infers \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 9 -> 6|requests by kind GET dataset\.lance: 48 -> 45)|plain again \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 11 -> 7|requests by kind GET dataset\.lance: 44 -> 40))$'
+why = "Lance checks the format and the metric of each small vector segment with one download per index commit."
+
+[[expect]]
+match = '^status after a write \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 2 -> 1$'
+why = "The writer checks the live head and reuses the served manifest for the status report."

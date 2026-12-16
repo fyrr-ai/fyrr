@@ -85,3 +85,7 @@ why = "The same nearest neighbor and raw scores now use L2 normalization."
 name = "stop the restarted reader"
 stop = "reader"
 snapshot = false
+
+[[expect]]
+match = '^commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 1 -> 0$'
+why = "The writer keeps the immutable manifest from each successful publication for its receipt."

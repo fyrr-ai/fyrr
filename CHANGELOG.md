@@ -27,6 +27,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   closed code of the error: `writer_service event=maintenance_failed
   namespace=NAME code=CODE`, with `cause=CATEGORY` for storage errors as other
   events have.
+- [Storage requests](docs/storage-costs.md) drop on vector appends, commit
+  receipts and writer status reports. Readers share one verified copy of
+  identical small index files within a publication.
 - **Breaking:** the configuration refuses the source IDs `container`, `grp` and
   `usr` with "is reserved". They are the first part of reader and container
   tokens that no source scopes, so a source cannot take them.

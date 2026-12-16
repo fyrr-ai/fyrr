@@ -268,7 +268,8 @@ pub(crate) async fn commit_as(
     }
     head.rejected_envelope_ids = on_chains(rejected);
     let publication_start = std::time::Instant::now();
-    let version = publish(
+    let incarnation = head.incarnation.clone();
+    let (pointer, manifest) = publish(
         config,
         lease,
         &dataset,
@@ -282,11 +283,10 @@ pub(crate) async fn commit_as(
             ..PublishOptions::default()
         },
     )
-    .await?
-    .1
-    .lance_version;
+    .await?;
+    hold_published(config, incarnation, &pointer, manifest)?;
     stage(stage_timings, "publication", publication_start);
-    Ok(version)
+    Ok(pointer.lance_version)
 }
 
 /// Whether a publication must run `build_indexes`: always when fragments

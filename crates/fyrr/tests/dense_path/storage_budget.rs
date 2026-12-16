@@ -207,10 +207,10 @@ const WARM_DELAY_SECS: u64 = 30;
 /// once. They grow with the files of a publication. Raise a budget only on
 /// purpose: every request is paid for on an object store. The five attribute
 /// columns of a connector namespace (title, team, status, labels, created_at)
-/// each have an index, and the title has a full-text index besides: 37
-/// requests, 10 more than without them (the full-text index of the title
-/// costs one).
-const OPEN_BUDGET: usize = 37;
+/// each have an index, and the title has a full-text index besides. Five
+/// small index files have identical copies in the same publication, so
+/// downloading each distinct file once takes 32 requests, down from 37.
+const OPEN_BUDGET: usize = 32;
 
 async fn readyz(reader: &super::http_reader::Reader) -> u16 {
     reader
