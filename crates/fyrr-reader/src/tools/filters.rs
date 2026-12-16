@@ -411,18 +411,21 @@ impl PreparedReader {
     /// on the same publication and grant.
     /// The session's bounded, in-memory metadata cache holds only the digest
     /// and row addresses. Narrow, often unique filters would displace indexes.
-    async fn broad_filter(
+    async fn broad_filter<F: Future<Output = Result<RowAddrMask>>>(
         &self,
         input: &Arc<RowAddrMask>,
         kind: &'static str,
         condition: impl Serialize,
-        scan: impl Future<Output = Result<RowAddrMask>>,
+        scan: impl FnOnce() -> F,
     ) -> Result<Arc<RowAddrMask>> {
+        // Keep the large Lance future off the request stack. Cache hits and
+        // waiters never construct it.
+        let scan = || Box::pin(scan());
         // An intermediate selection is private to one request.
         if self.generation_state != crate::generation::GenerationState::WarmReady
             || !Arc::ptr_eq(input, self.rows.eligible())
         {
-            return scan.await.map(Arc::new);
+            return scan().await.map(Arc::new);
         }
         let started = Instant::now();
         let session = self.dataset.session();
@@ -438,7 +441,7 @@ impl PreparedReader {
         let mut scanned = false;
         let load = async {
             scanned = true;
-            let rows = Arc::new(scan.await?);
+            let rows = Arc::new(scan().await?);
             if let (Some(matches), Some(total)) = (rows.max_len(), input.max_len())
                 && matches > 0
                 && matches >= Self::broad_threshold(total)
@@ -474,7 +477,7 @@ impl PreparedReader {
         #[cfg(test)]
         self.test_hooks.filter_scan.wait_once().await;
         let admitted = self.rows.eligible();
-        self.broad_filter(admitted, "filter", filter, async {
+        self.broad_filter(admitted, "filter", filter, || async {
             Self::filter_rows(&self.dataset, &predicate, admitted)
                 .await
                 .map(RowAddrMask::from_allowed)
@@ -541,18 +544,23 @@ impl PreparedReader {
                         break;
                     }
                     selected = self
-                        .broad_filter(&selected, "contains", (step.attribute, text, all), async {
-                            #[cfg(test)]
-                            self.test_hooks.filter_scan.wait_once().await;
-                            let scan = self.contains_query(step.attribute, text, all).await?;
-                            Self::contains_rows(
-                                &self.dataset,
-                                scan,
-                                &selected,
-                                &self.namespace.budget,
-                            )
-                            .await
-                        })
+                        .broad_filter(
+                            &selected,
+                            "contains",
+                            (step.attribute, text, all),
+                            || async {
+                                #[cfg(test)]
+                                self.test_hooks.filter_scan.wait_once().await;
+                                let scan = self.contains_query(step.attribute, text, all).await?;
+                                Self::contains_rows(
+                                    &self.dataset,
+                                    scan,
+                                    &selected,
+                                    &self.namespace.budget,
+                                )
+                                .await
+                            },
+                        )
                         .await?;
                 }
             }
