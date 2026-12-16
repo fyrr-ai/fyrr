@@ -138,6 +138,11 @@ export const navigation = [
         "How the writer passes Arrow batches to the committer and when it falls back to staged files."
       ],
       [
+        "investigations/directory-pull-ordering.md",
+        "Directory pulls and write latency",
+        "Why a write can wait for Keycloak and how the writer keeps directory changes in order."
+      ],
+      [
         "investigations/million-row-query.md",
         "Million-row query investigation",
         "Query latency, recall and cold-start cost at 3 million rows."
