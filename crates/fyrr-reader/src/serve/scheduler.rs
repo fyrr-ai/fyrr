@@ -122,8 +122,9 @@ struct Scheduler {
     preparation: Option<VersionPreparation>,
     warm: Warming,
     handover: bool,
-    /// A replaced namespace still had workers at the switch.
-    prune_replaced: bool,
+    /// Jobs still using replaced incarnations. Zero waits for a successful
+    /// check before pruning, None means there is nothing to prune.
+    replaced_jobs: Option<usize>,
     reported_reserved: Option<u64>,
     /// When the last accounting line was written.
     reported_at: Option<Instant>,
@@ -203,7 +204,7 @@ impl Scheduler {
             warm: Warming::new(&template, started, room),
             preparation: None,
             handover: false,
-            prune_replaced: false,
+            replaced_jobs: None,
             reported_reserved: None,
             reported_at: None,
             unreported: false,
@@ -386,7 +387,7 @@ impl Scheduler {
                 return;
             }
             if self.template.take().is_some() {
-                self.prune_replaced = false;
+                self.replaced_jobs = None;
                 let removed = crate::sync::lock(&self.context.namespace.admission_cache)
                     .retain_content(|_, _| false);
                 drop(removed);
@@ -504,28 +505,14 @@ impl Scheduler {
             self.served.write().await.check_failed = failed;
         }
         self.checks.finish(matches!(prepared, Ok(Ok(_))));
-        let drained = self.running.is_empty() && self.warm.active.is_none();
         match prepared {
             Ok(Ok(Some(new))) => {
                 // Serving readiness retains the last active state
                 // across a drain; abandoned preparations never log it.
                 new.report_cache_degradation(self.served.read().await.cache_degraded);
                 self.warm.cancel();
-                // Old jobs and warming may still use or refill same-version
-                // admissions. Finish pruning only after a successful check.
-                let replaced = self
-                    .template
-                    .as_ref()
-                    .is_some_and(|old| old.manifest.incarnation != new.manifest.incarnation);
-                self.prune_replaced = !drained && (replaced || self.prune_replaced);
+                self.prune_admissions(Some(&new));
                 let reader = self.template.insert(new);
-                let live = &reader.manifest;
-                let removed = crate::sync::lock(&self.context.namespace.admission_cache)
-                    .retain_content(|of, version| {
-                        version == live.lance_version
-                            && (self.prune_replaced || of == live.incarnation)
-                    });
-                drop(removed);
                 self.context.providers = reader.providers().clone();
                 // A newer publication that this preparation met may have revoked its rows.
                 if reader.namespace.head_cache.past(reader.manifest.sequence) {
@@ -537,17 +524,7 @@ impl Scheduler {
                 log_refresh("ready", reader.manifest.sequence);
                 self.warm.replaced(reader);
             }
-            Ok(Ok(None)) => {
-                if drained
-                    && self.prune_replaced
-                    && let Some(reader) = &self.template
-                {
-                    let removed = crate::sync::lock(&self.context.namespace.admission_cache)
-                        .retain_content(|of, _| of == reader.manifest.incarnation);
-                    drop(removed);
-                    self.prune_replaced = false;
-                }
-            }
+            Ok(Ok(None)) => self.prune_admissions(None),
             Ok(Err(PreparationBudgetExhausted)) if self.template.is_some() => {
                 // Pause before draining, including mandatory ACL/restore switches.
                 // Running requests own their old pins and claims independently.
@@ -603,9 +580,47 @@ impl Scheduler {
     fn foreground_queued(&self) -> bool {
         !self.pending.is_empty() || !self.input.is_empty()
     }
+    /// Only a successful check can discard the candidate of a failed open.
+    fn prune_admissions(&mut self, next: Option<&PreparedReader>) {
+        let Some(live) = next.or(self.template.as_ref()) else {
+            return;
+        };
+        let live = &live.manifest;
+        if let Some(old) = &self.template
+            && old.manifest.incarnation != live.incarnation
+        {
+            // All jobs dispatched before this switch belong to older incarnations.
+            self.replaced_jobs = Some(self.running.len());
+        }
+        // A switch cancels any old warming. Later warming and requests of
+        // the live incarnation cannot refill the old admissions.
+        if self.replaced_jobs == Some(0)
+            && !self
+                .warm
+                .active
+                .as_ref()
+                .is_some_and(|task| task.cancel.is_cancelled())
+        {
+            self.replaced_jobs = None;
+        } else if next.is_none() {
+            return;
+        }
+        let removed = crate::sync::lock(&self.context.namespace.admission_cache).retain_content(
+            |of, version| {
+                (next.is_none() || version == live.lance_version)
+                    && (self.replaced_jobs.is_some() || of == live.incarnation)
+            },
+        );
+        drop(removed);
+    }
     fn on_finished(&mut self, reader: PreparedReader) {
         self.checks.touch();
         if let Some(template) = &mut self.template {
+            if let Some(remaining) = &mut self.replaced_jobs
+                && reader.manifest.incarnation != template.manifest.incarnation
+            {
+                *remaining -= 1;
+            }
             template.learn(reader);
         }
         #[cfg(test)]
@@ -927,13 +942,23 @@ mod accounting_tests {
             "keep the retry count and the running job's admission"
         );
         let mut worker = done.request();
+        // The new incarnation stays busy across the next check.
+        let current = scheduler.template.as_ref().unwrap().request();
+        let (release, wait) = oneshot::channel();
+        scheduler.running.push(tokio::spawn(async move {
+            wait.await.unwrap();
+            current
+        }));
         scheduler.on_finished(done);
         scheduler.on_prepared(Ok(Ok(None))).await;
         worker.bind_subject(&subject, true).await.unwrap();
         assert!(
             !Arc::ptr_eq(worker.admission(), &cached),
-            "old incarnation drained"
+            "old incarnation drained while its replacement is busy"
         );
+        release.send(()).unwrap();
+        let current = scheduler.running.next().await.unwrap().unwrap();
+        scheduler.on_finished(current);
         let cached = worker.admission().clone();
 
         // Activating a new generation evicts old-version cache entries.
