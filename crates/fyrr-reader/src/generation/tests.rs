@@ -31,14 +31,11 @@ fn handover_reclaims_session_cache_and_admits_a_larger_publication() {
     let mib = 1024 * 1024u64;
     let startup = (256 * mib / 4096) as usize;
     let pool = Arc::new(tokio::sync::Semaphore::new(startup));
+    let budget = MemoryPool::new(pool.clone(), 0);
     let old = PreparationReservation::acquire(&config, &manifest, 2_796_202, pool.clone()).unwrap();
     assert_eq!(old.bytes(), 56 * mib);
     let cache = NativeSession::acquire(
-        crate::generation::MemoryPool {
-            cap: 256 * mib,
-            permits: pool.clone(),
-            spent: Default::default(),
-        },
+        budget.clone(),
         (186 * mib * 4 / 5, 0),
         old.warm_bytes(),
         None,
@@ -56,18 +53,9 @@ fn handover_reclaims_session_cache_and_admits_a_larger_publication() {
     assert_eq!(pool.available_permits(), startup);
     let new = PreparationReservation::acquire(&config, &manifest, 5_592_405, pool.clone()).unwrap();
     assert_eq!(new.bytes(), 80 * mib);
-    let cache = NativeSession::acquire(
-        crate::generation::MemoryPool {
-            cap: 256 * mib,
-            permits: pool.clone(),
-            spent: Default::default(),
-        },
-        (200 * mib, 0),
-        new.warm_bytes(),
-        weak.upgrade(),
-        "",
-    )
-    .unwrap();
+    let cache =
+        NativeSession::acquire(budget, (200 * mib, 0), new.warm_bytes(), weak.upgrade(), "")
+            .unwrap();
     assert_eq!(cache.bytes(), 96 * mib);
     assert!(new.warm(), "an undersized cache does not select exact KNN");
     assert!(cache.capacity.0 < 200 * mib);
@@ -428,10 +416,11 @@ fn default_workers_reserve_private_row_state_and_share_native_capacity() {
 #[test]
 fn a_replaced_namespace_gets_its_own_session_or_the_handover() {
     let mib = 1024 * 1024u64;
-    let pool = |cap: u64| crate::generation::MemoryPool {
-        cap,
-        permits: Arc::new(tokio::sync::Semaphore::new((cap / 4096) as usize)),
-        spent: Default::default(),
+    let pool = |cap: u64| {
+        MemoryPool::new(
+            Arc::new(tokio::sync::Semaphore::new((cap / PAGE_BYTES) as usize)),
+            0,
+        )
     };
     let needed = (64 * mib, 64 * mib);
     let tight = pool(256 * mib);
@@ -455,13 +444,12 @@ fn a_replaced_namespace_gets_its_own_session_or_the_handover() {
 #[test]
 fn native_session_retries_with_smaller_capacity_under_concurrent_claim() {
     let mib = 1024 * 1024u64;
-    let pool = MemoryPool {
-        cap: 200 * mib,
-        permits: Arc::new(tokio::sync::Semaphore::new(
+    let pool = MemoryPool::new(
+        Arc::new(tokio::sync::Semaphore::new(
             (200 * mib / PAGE_BYTES) as usize,
         )),
-        spent: Default::default(),
-    };
+        0,
+    );
     let mut stolen = None;
     let contender = pool.clone();
     let session = NativeSession::acquire_with(

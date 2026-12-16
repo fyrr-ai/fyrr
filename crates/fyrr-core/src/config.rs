@@ -775,10 +775,13 @@ pub struct ReaderConfig {
     /// Disk limit for the read-through mirror.
     #[serde(default = "default_mirror_bytes")]
     pub mirror_max_bytes: u64,
-    /// Reader memory envelope used for native caches and generation reservations;
-    /// 128 MiB of it stay unused.
+    /// Reader memory envelope for native caches, generation preparation and request headroom.
     #[serde(default = "default_reader_memory")]
     pub memory_max_bytes: ByteSize,
+    /// Process-wide document deduplication limit for aggregate and list_filters.
+    /// At least 4 KiB and below memory_max_bytes. Counts whole 4 KiB pages.
+    #[serde(default = "default_dedup_bytes")]
+    pub dedup_max_bytes: ByteSize,
     /// How often the reader reads the serving head for a new publication.
     #[serde(default = "default_version_check_interval")]
     pub version_check_interval: ConfigDuration,

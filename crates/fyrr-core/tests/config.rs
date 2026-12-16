@@ -619,6 +619,20 @@ fn cross_field_rules_are_enforced() {
         "reader.memory_max_bytes",
     );
     assert!(errors_with("[reader]\nmemory_max_bytes = \"129MiB\"").is_empty());
+    for (size, valid) in [
+        ("4095B", false),
+        ("4KiB", true),
+        ("256MiB", true),
+        ("1GiB", false),
+        ("2GiB", false),
+    ] {
+        let extra = format!("[reader]\nmemory_max_bytes = '1GiB'\ndedup_max_bytes = '{size}'");
+        if valid {
+            assert!(errors_with(&extra).is_empty(), "{size}");
+        } else {
+            assert_error(&extra, "reader.dedup_max_bytes");
+        }
+    }
     assert_error("[writer]\npurge_window = \"1h\"", "writer.purge_window");
     // The directory bounds are 1 MiB to 256 MiB.
     for key in ["max_state_bytes", "max_snapshot_bytes"] {

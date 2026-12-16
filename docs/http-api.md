@@ -752,6 +752,20 @@ the filter. [`list_filters`](mcp-tools.md#list_filters) runs the same scan and a
 the same code. More than 1000 groups is `400 invalid_argument`: narrow the filter or
 group by fewer fields.
 
+For publications that can hold several records per document, `aggregate`
+and `list_filters` share `reader.dedup_max_bytes` (default `128MiB`) across
+all namespaces in the reader process. A scan that runs out of space returns
+`503 busy` and no partial counts. Retry after concurrent scans finish or
+narrow the filter. Publications known to have one record per document use
+no deduplication space.
+
+The reader sets aside the greater of 128 MiB and `dedup_max_bytes` from
+`reader.memory_max_bytes` at startup. Lowering the limit keeps the remaining
+headroom for other requests and allocator overhead. Raising it leaves less
+room for two publications during a switch. For example, when increasing
+`dedup_max_bytes` from `128MiB` to `256MiB`, increase `memory_max_bytes` by
+128 MiB to keep the same preparation capacity.
+
 ## Recall
 
 `POST /v1/namespaces/{namespace}/recall` measures how closely the vector index

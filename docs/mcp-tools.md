@@ -331,7 +331,9 @@ most 64 values each, with readable document counts (one per
 `status: "too_many"` with no values. Nulls are absent and values sort
 bytewise. The scan inspects at most `reader.filter_count_max_rows`
 authorized rows and returns `scan_limit_exceeded` rather than partial counts
-above it.
+above it. `list_filters` and `aggregate` share `reader.dedup_max_bytes` (default `128MiB`) for
+[document deduplication](http-api.md#aggregate) across the process.
+Insufficient space returns `busy` without partial counts.
 Its only argument is `deadline_ms`, 1–300000 as for `search`.
 
 ## `aggregate`

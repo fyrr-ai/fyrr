@@ -142,7 +142,9 @@ pub(super) fn is_s3_uri(uri: &str) -> bool {
             })
 }
 
-/// The part of `reader.memory_max_bytes` generation preparation leaves unused
+/// Page size for reader memory reservations.
+pub const READER_MEMORY_PAGE: ByteSize = ByteSize::kib(4);
+/// The minimum part of `reader.memory_max_bytes` generation preparation leaves unused
 /// for requests and allocator overhead.
 pub const READER_MEMORY_HEADROOM: ByteSize = ByteSize::mib(128);
 /// Providers whose sources expose no permissions to read, so their

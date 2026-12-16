@@ -1259,6 +1259,7 @@ async fn interrupted_admission_rebuild(deadline: bool) {
     let mut config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
         .config;
+    config.reader.dedup_max_bytes = fyrr_core::units::ByteSize::kib(4);
     config.reader.concurrency = 1;
     config.embedding.reader_live = false;
     // An HTTP reader without a bound subject refuses, also where the
@@ -1286,6 +1287,15 @@ async fn interrupted_admission_rebuild(deadline: bool) {
     reader.prewarm().await.unwrap();
     let mut head = reader.head.as_ref().clone();
     let hooks = reader.test_hooks.clone();
+    // Two opens in one reader share one page, as namespaces opened by path do.
+    let mut other = PreparedReader::open_in(
+        Arc::new(config.clone()),
+        reader.namespace.budget.clone(),
+        crate::generation::AUTHORIZATION_CACHE_MAX_BYTES,
+        None,
+    )
+    .await
+    .unwrap();
     let service = start(reader).await.unwrap();
     let mut wire = EmbeddingWire::open(service).await;
     let args = json!({"query":"exactneedle","limit":4,"output":"metadata"});
@@ -1298,7 +1308,8 @@ async fn interrupted_admission_rebuild(deadline: bool) {
             .unwrap()
             .is_empty()
     );
-    // A count is stopped before its scan; the next one answers.
+    let list = serde_json::from_value(json!({})).unwrap();
+    other.list_filters(&list).await.unwrap();
     let count = json!({"aggregations":[{"op":"count"}]});
     let mut filtered = count.clone();
     filtered["filter"] = json!({"field":"source_id","op":"eq","value":"allowed"});
@@ -1310,6 +1321,7 @@ async fn interrupted_admission_rebuild(deadline: bool) {
         .await
         .expect("the count reaches its scan");
     if !deadline {
+        assert_eq!(other.list_filters(&list).await.err(), Some(Busy));
         wire.cancel(9).await;
     }
     let stopped = wire.reply().await;
@@ -1324,11 +1336,13 @@ async fn interrupted_admission_rebuild(deadline: bool) {
     );
     wire.call(10, "aggregate", filtered.clone()).await;
     let counted = wire.reply().await;
-    assert_ne!(
+    assert_eq!(
         counted["result"]["structuredContent"]["groups"][0]["values"],
-        json!([0]),
+        json!([10]),
         "{counted}"
     );
+    other.list_filters(&list).await.unwrap();
+    drop(other);
     retire_allowed_source(&config, &mut head).await;
     hooks.admission_scan.enabled.store(true, Ordering::SeqCst);
     let mut interrupted = args.clone();

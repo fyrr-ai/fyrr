@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub(crate) const AUTHORIZATION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 /// Memory pools count 4 KiB pages.
-pub(crate) const PAGE_BYTES: u64 = 4096;
+pub(crate) const PAGE_BYTES: u64 = fyrr_core::config::READER_MEMORY_PAGE.as_u64();
 
 /// Pages covering `bytes`. Counts beyond `u32::MAX` saturate instead of
 /// wrapping to a smaller claim; request paths independently bound their inputs.
@@ -21,10 +21,24 @@ pub(crate) fn pages(bytes: usize) -> u32 {
 pub(crate) struct MemoryPool {
     pub(crate) cap: u64,
     pub(crate) permits: Arc<tokio::sync::Semaphore>,
+    /// All namespaces share these pages. A scan can never block preparation
+    /// by borrowing permits from it.
+    pub(crate) dedup: Arc<tokio::sync::Semaphore>,
     /// What every namespace served from this envelope has spent.
     pub(crate) spent: crate::provider::Spent,
 }
 impl MemoryPool {
+    pub(crate) fn new(permits: Arc<tokio::sync::Semaphore>, dedup_bytes: u64) -> Self {
+        Self {
+            cap: permits.available_permits() as u64 * PAGE_BYTES,
+            permits,
+            dedup: Arc::new(tokio::sync::Semaphore::new(
+                (dedup_bytes / PAGE_BYTES) as usize,
+            )),
+            spent: Default::default(),
+        }
+    }
+
     pub(crate) fn try_claim(&self, bytes: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let pages = u32::try_from(bytes.div_ceil(PAGE_BYTES)).ok()?;
         self.permits.clone().try_acquire_many_owned(pages).ok()
@@ -239,19 +253,23 @@ impl PreparationReservation {
     pub(crate) fn pool(config: &Config) -> Result<MemoryPool> {
         let cache_count =
             1 + u64::from(config.reader.http.is_some() && !config.identity.api_keys.is_empty());
+        let dedup = config.reader.dedup_max_bytes;
         let available = config
             .reader
             .memory_max_bytes
             .as_u64()
-            .saturating_sub(fyrr_core::config::READER_MEMORY_HEADROOM.as_u64())
+            .saturating_sub(
+                dedup
+                    .max(fyrr_core::config::READER_MEMORY_HEADROOM)
+                    .as_u64(),
+            )
             .saturating_sub(AUTHORIZATION_CACHE_MAX_BYTES as u64 * cache_count)
             .saturating_sub(Self::rss()?);
         let permits = (available / PAGE_BYTES).min(u32::MAX as u64) as usize;
-        Ok(MemoryPool {
-            cap: permits as u64 * PAGE_BYTES,
-            permits: Arc::new(tokio::sync::Semaphore::new(permits)),
-            spent: crate::provider::Spent::default(),
-        })
+        Ok(MemoryPool::new(
+            Arc::new(tokio::sync::Semaphore::new(permits)),
+            dedup.as_u64(),
+        ))
     }
     pub(crate) fn rss() -> Result<u64> {
         let status =

@@ -869,6 +869,7 @@ fn pruning_old_admissions_releases_only_unheld_reservations() {
     .unwrap();
     let capacity = 128 * 1024;
     let pool = Arc::new(tokio::sync::Semaphore::new(capacity));
+    let budget = crate::generation::MemoryPool::new(pool.clone(), 0);
     let held = PreparationReservation::acquire(&config, &manifest, 1, pool.clone()).unwrap();
     let remaining = pool.available_permits();
     assert!(remaining < capacity);
@@ -883,18 +884,7 @@ fn pruning_old_admissions_releases_only_unheld_reservations() {
         policy_generation: 1,
         content: 1,
     };
-    let session = NativeSession::acquire(
-        crate::generation::MemoryPool {
-            cap: capacity as u64 * 4096,
-            permits: pool.clone(),
-            spent: Default::default(),
-        },
-        (0, 0),
-        0,
-        None,
-        "",
-    )
-    .unwrap();
+    let session = NativeSession::acquire(budget, (0, 0), 0, None, "").unwrap();
     let claim = cache.reserve(&key, 4096).unwrap();
     cache.insert(
         key.clone(),
@@ -2053,11 +2043,10 @@ async fn a_contains_of_many_matching_elements_claims_for_each_match() {
 /// A memory pool of `bytes`, whole pages.
 fn contains_pool(bytes: u64) -> crate::generation::MemoryPool {
     let pages = bytes.div_ceil(4096);
-    crate::generation::MemoryPool {
-        cap: pages * 4096,
-        permits: Arc::new(tokio::sync::Semaphore::new(usize::try_from(pages).unwrap())),
-        spent: Default::default(),
-    }
+    crate::generation::MemoryPool::new(
+        Arc::new(tokio::sync::Semaphore::new(usize::try_from(pages).unwrap())),
+        0,
+    )
 }
 
 /// The scan of `query` on the index `attrfts_tags_idx` of `dataset`.
@@ -2615,11 +2604,8 @@ async fn synthetic_reader_in(
     let dataset_mirror = mirror;
     let mirror = Arc::new(dataset_mirror.for_publication(&manifest));
     let mirror_pin = mirror.pin().await.unwrap();
-    let preparation_budget = crate::generation::MemoryPool {
-        cap: pool.available_permits() as u64 * crate::generation::PAGE_BYTES,
-        permits: pool.clone(),
-        spent: Default::default(),
-    };
+    let preparation_budget =
+        crate::generation::MemoryPool::new(pool.clone(), config.reader.dedup_max_bytes.as_u64());
     let preparation_reservation =
         PreparationReservation::acquire(&config, reservation_manifest, rows, pool.clone()).unwrap();
     let native_session =

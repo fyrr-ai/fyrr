@@ -586,6 +586,14 @@ fn reader(config: &Config, error: &mut impl FnMut(&str, String)) {
             format!("must exceed {READER_MEMORY_HEADROOM}"),
         );
     }
+    if config.reader.dedup_max_bytes < READER_MEMORY_PAGE
+        || config.reader.dedup_max_bytes >= config.reader.memory_max_bytes
+    {
+        error(
+            "reader.dedup_max_bytes",
+            format!("must be at least {READER_MEMORY_PAGE} and less than reader.memory_max_bytes"),
+        );
+    }
 }
 
 fn writer_bounds(config: &Config, namespace_valid: bool, error: &mut impl FnMut(&str, String)) {
