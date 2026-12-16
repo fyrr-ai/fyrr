@@ -44,17 +44,22 @@ impl Taken {
     /// Whether `id` is at or below the watermark of its chain, or of an older
     /// generation than an open rejection of it, which no link above has.
     pub fn contains(&self, id: &str) -> bool {
-        chain_position(id).is_some_and(|at| {
-            let open = self
-                .open_rejections
-                .iter()
-                .filter_map(|id| chain_position(id));
-            self.watermark(at.source_id, at.kind)
-                .is_some_and(|end| at.sequence <= end.sequence)
-                || open
-                    .filter(|open| (open.source_id, open.kind) == (at.source_id, at.kind))
-                    .any(|open| open.rejection_generation > at.rejection_generation)
-        })
+        chain_position(id).is_some_and(|at| self.applied(at) || self.superseded(at))
+    }
+
+    pub(super) fn applied(&self, at: ChainPosition<'_>) -> bool {
+        self.watermark(at.source_id, at.kind)
+            .is_some_and(|end| at.sequence <= end.sequence)
+    }
+
+    pub(super) fn superseded(&self, at: ChainPosition<'_>) -> bool {
+        self.open_rejections
+            .iter()
+            .filter_map(|id| chain_position(id))
+            .any(|open| {
+                (open.source_id, open.kind) == (at.source_id, at.kind)
+                    && open.rejection_generation > at.rejection_generation
+            })
     }
 
     /// The oldest open rejection of `source` and `kind`, where its replacement starts.
