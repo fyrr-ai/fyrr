@@ -33,9 +33,9 @@ impl ControlLimits {
         self.attempts.1 += 1;
         true
     }
-    pub(super) fn authenticated(&mut self, token: [u8; 32], subject: &str) -> bool {
+    pub(super) fn authenticated(&mut self, token: [u8; 32], subject: &str) -> Result<()> {
         if !self.subjects.contains_key(subject) && self.subjects.len() >= MAX_CONTROL_KEYS {
-            return false;
+            return Err(Busy);
         }
         if self.tokens.len() < MAX_CONTROL_KEYS {
             self.tokens
@@ -45,10 +45,10 @@ impl ControlLimits {
             .subjects
             .or_insert(subject.to_owned(), Instant::now(), 0);
         if *count >= MAX_CONTROL_REQUESTS_PER_MINUTE {
-            return false;
+            return Err(RateLimited);
         }
         *count += 1;
-        true
+        Ok(())
     }
 }
 
@@ -71,7 +71,7 @@ pub(super) async fn count_principal(
             .map(|g| (format!("group:{g}"), h.group_requests_per_minute)),
     );
     let mut limits = timeout_at(deadline, state.limits.lock()).await?;
-    // `charge` refuses only with `RateLimited` or `AuthorizationUnavailable`,
+    // `charge` refuses only with `RateLimited` or `Busy`,
     // which `refusal` answers alike for every caller.
     charge(&mut limits, keys).map_err(|code| refusal(state, false, code))
 }
@@ -96,6 +96,12 @@ fn charge(
 ) -> Result<(), ReaderError> {
     limits.expire(Instant::now());
     let charges = keys.as_ref();
+    if charges
+        .iter()
+        .any(|(k, cap)| limits.get(k).is_some_and(|(_, n)| n >= cap))
+    {
+        return Err(RateLimited);
+    }
     if limits.len()
         + charges
             .iter()
@@ -103,16 +109,45 @@ fn charge(
             .count()
         > MAX_TRACKED_RATE_KEYS
     {
-        return Err(AuthorizationUnavailable);
-    }
-    if charges
-        .iter()
-        .any(|(k, cap)| limits.get(k).is_some_and(|(_, n)| n >= cap))
-    {
-        return Err(RateLimited);
+        return Err(Busy);
     }
     for (key, _) in keys {
         limits.or_insert(key, Instant::now(), 0).1 += 1;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_table_still_serves_tracked_callers_with_quota() {
+        let now = Instant::now();
+        let full = |capacity: usize| {
+            let mut table = Windows::default();
+            for n in 0..capacity {
+                table.insert(n.to_string(), now, 1);
+            }
+            table
+        };
+        let mut limits = full(MAX_TRACKED_RATE_KEYS);
+        let pair = || [("0".to_owned(), 2), ("new".to_owned(), 2)];
+        assert_eq!(charge(&mut limits, pair()), Err(Busy));
+        assert!(!limits.contains_key("new"));
+        assert_eq!(charge(&mut limits, [("0".to_owned(), 2)]), Ok(()));
+        assert_eq!(charge(&mut limits, pair()), Err(RateLimited));
+
+        let mut control = ControlLimits {
+            subjects: full(MAX_CONTROL_KEYS),
+            tokens: Windows::default(),
+            attempts: (now, 0),
+        };
+        assert_eq!(control.authenticated([0; 32], "new"), Err(Busy));
+        assert_eq!(control.authenticated([1; 32], "0"), Ok(()));
+        control
+            .subjects
+            .insert("0".into(), now, MAX_CONTROL_REQUESTS_PER_MINUTE);
+        assert_eq!(control.authenticated([1; 32], "0"), Err(RateLimited));
+    }
 }
