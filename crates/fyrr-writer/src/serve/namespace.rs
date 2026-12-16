@@ -484,7 +484,12 @@ impl Task {
             {
                 crate::telemetry::clear_pending_envelopes(&self.name);
             }
-            Err(_) => eprintln!("writer_service event=maintenance_failed"),
+            Err(error) => eprintln!(
+                "writer_service event=maintenance_failed namespace={} code={}{}",
+                self.name,
+                error.as_str(),
+                error.cause_field()
+            ),
         }
         drop(permit);
         if self.run.is_none() {
