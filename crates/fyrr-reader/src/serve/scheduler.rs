@@ -1,4 +1,5 @@
 use super::*;
+use futures::future::OptionFuture;
 
 mod checks;
 use checks::{TICK, VersionChecks};
@@ -133,7 +134,7 @@ struct Scheduler {
     running: FuturesUnordered<tokio::task::JoinHandle<PreparedReader>>,
     pending: VecDeque<Job>,
     hup: tokio::signal::unix::Signal,
-    tick: tokio::time::Interval,
+    next_tick: Instant,
     eof: bool,
     reload_reply: Option<oneshot::Sender<Result<Value>>>,
     reload_force: bool,
@@ -182,21 +183,6 @@ impl Scheduler {
             .version_check_interval
             .as_duration();
         let started = Instant::now();
-        #[cfg(test)]
-        let held_tick = context
-            .test_hooks
-            .held_tick
-            .load(std::sync::atomic::Ordering::SeqCst);
-        #[cfg(not(test))]
-        let held_tick = false;
-        let mut tick = if held_tick {
-            let period = Duration::from_secs(3600);
-            tokio::time::interval_at(Instant::now() + period, period)
-        } else {
-            tokio::time::interval(TICK)
-        };
-        // A process that did not run passes once, not once per missed tick.
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self {
             context,
             checks: VersionChecks::new(started, interval, first_check, sleeps),
@@ -212,7 +198,7 @@ impl Scheduler {
             pending: VecDeque::new(),
             hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                 .unwrap_or_else(|error| panic!("signal: {error:?}")),
-            tick,
+            next_tick: started,
             eof: false,
             reload_reply: None,
             reload_force: false,
@@ -229,6 +215,13 @@ impl Scheduler {
         }
     }
     async fn run(mut self) {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.context.test_hooks.held_tick.load(SeqCst) {
+                self.next_tick += Duration::from_secs(3600);
+            }
+        }
         let mut control_closed = false;
         // When the loop waited idle, remember its timer (if any).
         let mut idle_wait = None;
@@ -236,13 +229,7 @@ impl Scheduler {
             let now = Instant::now();
             self.checks.notice_stall(now, idle_wait);
             self.end_prewarm(now);
-            if !self.foreground_queued()
-                && self.running.is_empty()
-                && self.preparation.is_none()
-                && self.warm.requested_until.is_none()
-                && !self.handover
-                && self.checks.sleep_if_due(now)
-            {
+            if !self.keeps_awake() && self.input.is_empty() && self.checks.sleep_if_due(now) {
                 // A fill that goes on would ask storage for files while asleep.
                 self.warm.cancel();
             }
@@ -270,39 +257,44 @@ impl Scheduler {
             self.refresh_template_state().await;
             self.prepare_if_due(now);
             self.start_warming(now);
-            let mut retained = VecDeque::new();
-            while let Some(job) = self.pending.pop_front() {
-                let code = if job.timing.cancelled.is_cancelled() {
-                    Some(Cancelled)
+            // Sweep once in arrival order, reusing the queue on every wake.
+            for _ in 0..self.pending.len() {
+                let job = self.pending.pop_front().expect("pending job");
+                if job.timing.cancelled.is_cancelled() {
+                    job.reply.refuse(Cancelled);
                 } else if now >= job.timing.deadline {
-                    Some(if self.handover {
+                    job.reply.refuse(if self.handover {
                         Busy
                     } else {
                         DeadlineExceeded
-                    })
+                    });
                 } else {
-                    None
-                };
-                if let Some(code) = code {
-                    job.reply.refuse(code);
-                } else {
-                    retained.push_back(job);
+                    self.pending.push_back(job);
                 }
             }
-            self.pending = retained;
             self.dispatch(now);
             if self.eof && self.pending.is_empty() && self.running.is_empty() {
                 break;
             }
-            let busy = self.busy(now);
-            let timer = if busy { None } else { self.timer(now) };
+            // A fill may run until dormancy. A pin can outlive its request
+            // and has no wakeup when it stops blocking a due fill.
+            let busy = self.keeps_awake()
+                || self.warm.active.is_some()
+                || (self.warm_due(now) && self.context.namespace.mirror.requests() > 0);
+            let timer = busy.then_some(self.next_tick).or_else(|| self.timer(now));
             idle_wait = (!busy).then_some(timer);
             tokio::select! {
-                _ = self.tick.tick(), if busy => {},
+                // Drop the sleep when an event wins, so a busy tick cannot wake an idle loop.
+                Some(()) = OptionFuture::from(timer.map(tokio::time::sleep_until)) => {
+                    if busy {
+                        // Skip missed ticks without shifting the next deadline.
+                        let now = Instant::now();
+                        let offset = (now - self.next_tick).as_nanos() % TICK.as_nanos();
+                        self.next_tick = now + TICK - Duration::from_nanos_u128(offset);
+                    }
+                },
                 () = self.released.notified() => {},
-                () = tokio::time::sleep_until(timer.unwrap_or(now)),
-                    if timer.is_some() => {},
-                Some(()) = futures::future::OptionFuture::from(
+                Some(()) = OptionFuture::from(
                     self.warm.room.as_ref().map(|room| room.reply.made.notified())
                 ) => self.warm.room_made(),
                 Some(until) = self.prewarm_asked.recv() => self.on_prewarm(until),
@@ -316,11 +308,12 @@ impl Scheduler {
                         control_closed = true;
                     }
                 },
-                Some(prepared) = futures::future::OptionFuture::from(self.preparation.as_mut()),
-                    if self.preparation.is_some() => self.on_prepared(prepared).await,
-                Some(warmed) = futures::future::OptionFuture::from(
-                    self.warm.active.as_mut().map(|active| &mut active.task)),
-                    if self.warm.active.is_some() => self.on_warmed(warmed).await,
+                Some(prepared) = OptionFuture::from(self.preparation.as_mut()) => {
+                    self.on_prepared(prepared).await;
+                },
+                Some(warmed) = OptionFuture::from(
+                    self.warm.active.as_mut().map(|active| &mut active.task)
+                ) => self.on_warmed(warmed).await,
                 Some(result) = self.running.next(), if !self.running.is_empty() => {
                     let Ok(result) = result else {
                         self.fail("request_task_failed").await;
@@ -346,17 +339,15 @@ impl Scheduler {
             "telemetry reader_scheduler=unavailable reason={reason}"
         ));
     }
-    /// Whether the loop has work that needs it to pass every tick: a request
-    /// pending or running, a check, a warming, a prewarm, a handover, or a
-    /// warming that is due but waits for the requests' pins.
-    fn busy(&self, now: Instant) -> bool {
+    /// Work that prevents dormancy. Even between slot releases and task
+    /// completions we must see cancellations and wall-clock jumps that
+    /// bring a version check or a retired pin's expiry forward.
+    fn keeps_awake(&self) -> bool {
         !self.pending.is_empty()
             || !self.running.is_empty()
             || self.preparation.is_some()
-            || self.warm.active.is_some()
             || self.warm.requested_until.is_some()
             || self.handover
-            || (self.warm_due(now) && self.context.namespace.mirror.requests() > 0)
     }
     /// When an idle loop must pass next: unless dormant, at its idle tick and
     /// its next version check; when it falls dormant; when a warming is due;
@@ -576,9 +567,6 @@ impl Scheduler {
                 let _ = reply.send(Ok(self.served.read().await.clone().into_wire()));
             }
         }
-    }
-    fn foreground_queued(&self) -> bool {
-        !self.pending.is_empty() || !self.input.is_empty()
     }
     /// Only a successful check can discard the candidate of a failed open.
     fn prune_admissions(&mut self, next: Option<&PreparedReader>) {
@@ -987,24 +975,27 @@ mod accounting_tests {
     async fn closed_control_does_not_wake_the_loop_again() {
         let fixture = LocalPublication::create("closed-control").await;
         let reader = fixture.open_reader().await;
-        reader
-            .test_hooks
-            .held_tick
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::pause();
         // `scheduler_for` drops the control sender; the input stays open.
         let (mut scheduler, _tx) = scheduler_for(reader);
-        // No timer may fall due between the poll and the count.
-        tokio::time::pause();
         scheduler.warm.next = Instant::now() + Duration::from_secs(3600);
+        // Start between ticks. The check completes on the first yield.
+        tokio::time::advance(TICK / 2).await;
+        scheduler.preparation = Some(tokio::spawn(std::future::ready(Ok(None))));
 
         let wakes = Arc::new(Wakes::default());
         let waker = std::task::Waker::from(wakes.clone());
         let mut run = std::pin::pin!(scheduler.run());
-        let polled = run
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(&waker));
-        assert!(polled.is_pending());
-        // Delivers the wake a loop that spent its task budget defers.
+        let mut poll = || {
+            run.as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+        };
+        assert!(poll().is_pending());
+        tokio::task::yield_now().await;
+        assert!(poll().is_pending());
+        wakes.0.store(0, std::sync::atomic::Ordering::SeqCst);
+        // Neither the closed channel nor the busy tick may wake the idle loop.
+        tokio::time::advance(TICK).await;
         tokio::task::yield_now().await;
         assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
