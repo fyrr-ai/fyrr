@@ -347,7 +347,10 @@ Variables that libraries read on their own no longer reach a provider unless
 its source references them in a field of the provider's schema, among them
 `GOOGLE_APPLICATION_CREDENTIALS`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
 `AWS_ROLE_ARN`, `AWS_REGION`, `KRB5*`, `OPENSSL_CONF`, `NETRC` and
-`XDG_CACHE_HOME`.
+`XDG_CACHE_HOME`. Installing provider wheels when the container starts
+(`FYRR_PROVIDER_WHEELS`, `docker/fyrr-entrypoint`) runs `pip` before `fyrr`,
+with the container's whole environment, so the start-up files of wheels
+already installed run with it too.
 
 Stored credentials a source references are sent to the host after it starts
 and set in its environment before the SDK imports any provider code; they

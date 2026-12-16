@@ -19,6 +19,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   Compatibility: give deployment secrets names outside the list. Python and a
   provider's imports must work with the list alone, since hosts that list
   providers or read their metadata have no source; a variable a sync needs,
+  such as `AWS_*`, is passed by a reference in a `Secret` field the provider
+  declares (#1113).
   such as `AWS_*`, is passed by a reference in a field the provider's schema
   has (#1113).
   environment. It gets the variables its source's `settings` and `scope`

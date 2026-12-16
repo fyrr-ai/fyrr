@@ -437,10 +437,14 @@ what a provider author can observe:
   `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and every name starting with `LC_`
   or `PYTHON` (by name alone, whatever it holds). Hosts that list providers
   or read their metadata have no source, so they get the list alone: Python
-  and your module's imports must work with it. A variable a sync needs is
-  passed by a reference in a field your `Settings` or `Scope` has; a source
-  cannot reference a key your schema lacks. Libraries that read variables on
-  their own (`GOOGLE_APPLICATION_CREDENTIALS`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
+  and your module's imports must work with it. Nothing else of the writer's
+  environment is in a provider's `os.environ`; the host still runs as the
+  writer's user and can read what that user can read. A source refuses keys
+  your schema lacks, and only a `Secret` field takes `{ env = "NAME" }`, so
+  declare a `Secret` field in your `Settings` or `Scope` for each variable a
+  sync needs; a referenced variable is inherited even if your provider never
+  calls `reveal()`. Libraries that read variables on their own
+  (`GOOGLE_APPLICATION_CREDENTIALS`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
   `AWS_ROLE_ARN`, `AWS_REGION`, `KRB5*`, `OPENSSL_CONF`, `NETRC`,
   `XDG_CACHE_HOME`) see them only that way.
 - **Credentials are in `os.environ` before the SDK imports your provider**,
