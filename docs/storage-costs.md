@@ -17,20 +17,24 @@
 ## Reader
 
 A reader serves searches from its mirror, a local copy of the files of the
-publication it serves (`reader.mirror_path`). Results change only with a new
-publication, so a running reader asks storage nothing else.
+publication it serves (`reader.mirror_path`). A warm search can use this
+copy until the next version check.
 
 | State | Requests |
 | --- | --- |
 | Searching, mirror warm | none (0 measured) |
 | Idle or busy, nothing published | one `GET` of the serving head per `reader.version_check_interval` (30 s by default) |
-| Start on an empty mirror | at most 37 for a one-document connector namespace (CI bound, head reads not counted): the control artifacts, then each index and data file once |
-| Switch to a new publication | at most 35 for a one-document connector change (CI bound, head reads not counted): the new manifest and each file the publication adds or rewrites, plus three more reads of the head |
+| Start on an empty mirror | at most 32 for a one-document connector namespace (CI bound, head reads not counted): the control artifacts, then each index and data file once |
+| Switch to a new publication | at most 30 for a one-document connector change (CI bound, head reads not counted): the new manifest and each file the publication adds or rewrites, plus three more reads of the head |
 | First dense query of a subject on a vector index merged by `writer maintain`, empty mirror | the two index files, one `GET` each, however many partitions the index has, when the mirror has free room for them (otherwise pages, as before); the query adds the data-file pages it reads (94 in all for a 6,000-row namespace, CI bound) |
-| Restart on a warm mirror | the control artifacts; files in the mirror are verified locally (from the code, not measured) |
+| Restart on a warm mirror | the control artifacts and local verification of cached files (0 index downloads in the CI fixture) |
 | HTTP reader that declares API keys | one more `GET`, of `api-keys.json` in the storage root, at start, per `reader.version_check_interval`, on `SIGHUP`, and on a coalesced wakeup when the held copy goes stale (e.g. after a host freeze); none per default request while it is readable (CI bound) |
 | HTTP JSON request with `consistency: "strong"` | one `GET` of the serving head when it has not moved (CI bound), plus one coalesced `GET` of `api-keys.json` for an admitted API-key caller; the requests of a switch when the head has moved |
 | HTTP readiness probe | none: `/readyz` answers from the head the version check holds (0 per probe, CI bound); one `GET` of the identity artifact when the reader opens and when a version check finds it changed, which requests then use |
+
+Within a publication, index files up to 4 KiB with the same size and digest
+share one verified local copy. In the one-document fixture this saves at least five
+downloads on a cold open. A warm mirror still checks the copy locally.
 
 A data file of up to 2 MiB is downloaded whole on its first read when it
 fits the mirror, so it is read once. A larger file, or one that does not fit,
@@ -38,8 +42,8 @@ is read in pages first and copied whole while the mirror warms. Open and
 switch counts grow with the files of a publication.
 
 The version check is what a reader costs while it runs: 86,400 `GET` a month
-at the default interval, about $0.03 per reader process, however many
-searches it answers. A longer interval does not cost less, because the
+at the default interval, about $0.03 per reader process. A reader with
+published API keys makes twice as many checks of storage ($0.07). A longer interval does not cost less, because the
 reader checks at least every 30 s:
 
 | `version_check_interval` | `GET` per month | Cost per month |
@@ -51,6 +55,18 @@ reader checks at least every 30 s:
 A mirror smaller than the publication (`reader.mirror_max_bytes`) cannot keep
 every file, and searches that reach a file it does not hold read it from
 storage. Size the mirror to the namespace when searches are frequent.
+
+## Probes and monitoring
+
+Use `GET /readyz` for reader readiness. Neither it nor a scrape of the
+reader's or writer's `/metrics` adds a storage request. Periodic version
+checks still run. A separate `fyrr reader check` process opens storage.
+
+`GET /admin/status` runs the writer's diagnostic report. It reads the live
+head and lists envelopes on every call, even on an idle namespace. It can
+also read envelope bodies, cursors, data and up to 64 older manifests for
+purge warnings. A running writer can reuse the current manifest when the
+head still names it. Keep this report out of frequent health checks.
 
 ## Writer service
 
@@ -140,12 +156,18 @@ one read share a wake. A wake whose kinds are not due costs the rows above,
 about 8 `GET` for two kinds (3 per kind, the policy and the manifest),
 $0.0000032.
 
-A sync or a commit that has work writes what it publishes: envelopes, Lance
-data and index files, a manifest and the head. Those requests grow with the
-changed documents, not with time, but for one kind: a commit that adds a segment to a
-vector index reads every kept segment of that index twice, the segments concurrently (a
-write of one row makes about 55 `GET`s without them, and 65, 95 and 137 with 5, 20 and 40
-segments; maintenance merges them).
+A sync or commit with work writes envelopes, Lance data and index files, a
+manifest and the head. A commit that appends a vector segment checks the
+format, metric and type of every live segment. The two opens share a single
+`GET` when Lance reads the whole immutable `index.idx` up to 64 KiB. Larger
+files and ranges keep their original reads. The writer reuses the
+manifest it just published for the receipt when the manifest fits its cache.
+
+When a vector index exceeds 64 live segments, `writer serve` schedules a
+[merge](operations.md#maintenance-and-waiting-writes) if two neighbors fit
+one step. The count can temporarily exceed 64 or stay higher if no pair
+fits. A merge itself costs requests. Check `index_segments` in
+`fyrr writer status` when diagnosing rising write costs.
 
 **Sidecars** (from the code, not measured): each file above 1 MiB that a
 publication adds gets one `PUT` of its [sidecar](operations.md#sidecars),
@@ -176,6 +198,11 @@ such read in flight and one waiting (CI bound), however many requests it holds:
 those that arrive during a read share the next one. Requests that reach that
 read one after the other cost one `GET` each, $0.0004 per 1,000 requests.
 
+When a caller already has several changes that can be published together,
+send them in [one request](http-api.md#write-documents). A batch shares the
+lease, publication and index updates. Its changes succeed or fail together.
+Avoid adding a wait for more rows when a change must be visible immediately.
+
 ## New versions
 
 Every publication costs requests twice: once when the writer writes it, and
@@ -183,8 +210,8 @@ once in every reader that switches to it.
 
 | Side | Requests per publication |
 | --- | --- |
-| Writer | the envelopes the syncs wrote, the Lance data and index files of the change, the manifest and the head: growing with the changed documents, and two `GET`s for each kept segment of a vector index that gets another; one `PUT` and two `GET`s per new file above 1 MiB, for its sidecar |
-| Each reader | the new head, manifest and policy, then each file the publication adds or rewrites, once (at most 35 non-head requests for a one-document connector change, the CI bound, plus reads of the head) |
+| Writer | the envelopes the syncs wrote, the Lance data and index files of the change, the manifest and the head: growing with the changed documents, and one validation `GET` per small vector segment on append; one `PUT` and two `GET`s per new file above 1 MiB, for its sidecar |
+| Each reader | the new head, manifest and policy, then each file the publication adds or rewrites, once (at most 30 non-head requests for a one-document connector change, the CI bound, plus reads of the head) |
 
 Changes that rewrite more index files cost more. The estimates below assume
 100 requests per publication on each side; that is an assumption, not a

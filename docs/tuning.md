@@ -141,9 +141,10 @@ sync its sources again ([operations](operations.md#upgrades)).
 
 By default a `string`, number, `datetime` or `uuid` attribute gets a B-tree index, a
 `bool` a bitmap index and an array a label-list index. A `bytes` attribute has
-no index: it is stored, and cannot be filtered or sorted by. A reader opens each index: about two storage requests per
-attribute when it opens a namespace (1.8 measured with 64 attributes; the
-storage request budget test holds it).
+no index: it is stored, and cannot be filtered or sorted by. A reader opens
+each index. Identical small files share a download. In the one-document
+fixture, 64 declared but unset attributes added 8 downloads on a cold open
+(CI budget of 16). Populated columns can have distinct index files.
 
 ### `[namespace.vectors]`
 
