@@ -285,8 +285,12 @@ def test_every_selected_row_is_a_ci_row():
     metadata = subprocess.run(
         [str(ROOT / "scripts/ci-cases"), "metadata"], check=True, capture_output=True, text=True
     ).stdout
-    titles = {line.split("\t")[2] for line in metadata.splitlines()}
-    assert {row for _, selected in rows.MAP for row in selected} <= titles
+    local = {
+        title: flag for _, _, title, flag in (line.split("\t") for line in metadata.splitlines())
+    }
+    assert {row for _, selected in rows.MAP for row in selected} <= local.keys()
+    assert local["local storage: writer"] == local["local: incremental"] == "1"
+    assert local["external: keycloak"] == local["real S3: coordination"] == "0"
 
 
 def test_the_script_reads_paths_and_prints_one_row_per_line():
