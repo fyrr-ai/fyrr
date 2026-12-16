@@ -68,6 +68,28 @@ side
 lane alone: there is no text, so nothing is matched by words. A vector of the
 wrong length, or all zeros, is `400 invalid_argument`.
 
+With text and a supplied vector, set `retrieval: "vector"` to keep the same
+distance ranking even when the words match another row. The text can guide
+the excerpt. Disable any configured reranker to keep the distance order.
+
+```sh
+curl -fsS "$READER/v1/namespaces/vectors/query" \
+  -H "Authorization: Bearer $READ_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"side","vector":[1,0,0,0,0,0,0,0],"retrieval":"vector",
+       "rerank":{"enabled":false},"fields":{"scores":true},"consistency":"strong"}' |
+  jq -c '.hits[] | [.root_id, .distance != null, .lexical_score != null]'
+```
+
+```text
+["short",true,false]
+["long",true,false]
+["side",true,false]
+```
+
+With a live model matching the namespace, omit the vector to embed the text.
+A [failed embedding](../http-api.md#retrieval) fails the search. See
+[hybrid search](hybrid-search.md) for a vector search from text.
+
 ## 3. Choose the metric
 
 The metric decides what "near" means. Create a second namespace with the same

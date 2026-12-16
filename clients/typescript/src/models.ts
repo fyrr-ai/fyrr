@@ -79,7 +79,9 @@ export interface QueryRequest {
   rerank?: RerankChoice | null;
   /** 1-16 searches of their own, each with its filter, ranking and limit, instead of `query`, `queries` and `vector`. */
   sub_queries?: SubQuery[] | null;
-  /** With `query`: `all` ranks only the documents that hold every term; default `any`. */
+  /** Choose a single lane for `query` or `queries`. Omit for hybrid text search or a vector alone. With `sub_queries`, choose per entry instead. */
+  retrieval?: Retrieval | null;
+  /** With `query` or `queries`: `all` requires every term in the lexical lane only. Default `any`. */
   query_match?: TermMatch | null;
   /** With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all`, also not `0`. */
   query_fuzziness?: Fuzziness | null;
@@ -241,6 +243,8 @@ export interface RerankChoice {
  * every sub-query as well.
  */
 export interface SubQuery {
+  /** Choose a single lane for this search. Omit for hybrid text search or a vector alone. */
+  retrieval?: Retrieval | null;
   /** Query text, 1-4096 UTF-8 bytes. */
   query?: string | null;
   /** Query vector of the namespace's dimensions, instead of an embedding of query. */
@@ -254,6 +258,13 @@ export interface SubQuery {
   /** Hits of this sub-query. Without `fusion` the limits add up to at most the namespace's `max_documents`. */
   limit: number;
 }
+
+/**
+ * Run only BM25 (`lexical`) or only vector search (`vector`). Lexical excludes
+ * vector arguments and `exact`. Vector excludes text ranking options and
+ * requires a supplied vector or a successful embedding. Reranking is separate.
+ */
+export type Retrieval = "lexical" | "vector";
 
 /**
  * The `query_match` member of a JSON `query` request: whether a document

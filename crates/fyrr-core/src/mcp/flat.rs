@@ -4,7 +4,7 @@
 use serde::Deserialize;
 use serde::de::{Deserializer, Error, Visitor};
 
-use super::{Fuzziness, McpTime, OutputMode, SearchInput, SearchOrder, TermMatch};
+use super::{Fuzziness, McpTime, OutputMode, Retrieval, SearchInput, SearchOrder, TermMatch};
 use crate::http_api::{Consistency, QueryRequest};
 
 /// The members of a `query` body that the short cut reads. Each name is one of
@@ -30,6 +30,7 @@ struct Body {
     updated_before: Option<McpTime>,
     output: Option<OutputMode>,
     exact: Option<bool>,
+    retrieval: Option<Retrieval>,
     query_match: Option<TermMatch>,
     query_fuzziness: Option<Fuzziness>,
     group_documents: Option<bool>,
@@ -135,6 +136,7 @@ pub(crate) fn query(bytes: &[u8]) -> Option<QueryRequest> {
         ..SearchInput::default()
     });
     request.consistency = body.consistency;
+    request.members.retrieval = body.retrieval;
     request.members.query_match = body.query_match;
     request.members.query_fuzziness = body.query_fuzziness;
     request.members.group_documents = body.group_documents;

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::{
     Comparison, ComposedFilter, DocumentKey, Filter, McpTime, Member, Op, Phrase, QueryMembers,
-    Refused, SubQuery, TermMatch, bounded_text, check, check_deadline, check_values,
+    Refused, Retrieval, SubQuery, TermMatch, bounded_text, check, check_deadline, check_values,
     valid_query_text,
 };
 use crate::config::DIMENSIONS_MAX;
@@ -233,6 +233,7 @@ impl SearchInput {
         let named = Member::named;
         match mode {
             Listing => {
+                check(members.retrieval.is_none(), || named("retrieval"))?;
                 check(self.exact.is_none(), || named("exact"))?;
                 check(self.vector_attribute.is_none(), || {
                     named("vector_attribute")
@@ -271,6 +272,7 @@ impl SearchInput {
                 }
             }
             SubQueries(subs) => {
+                check(members.retrieval.is_none(), || named("retrieval"))?;
                 check(self.order.is_none(), || named("order"))?;
                 check(self.order_by.is_none(), || named("order_by"))?;
                 check(self.exact.is_none(), || named("exact"))?;
@@ -290,7 +292,16 @@ impl SearchInput {
                 })?;
             }
         }
-        check_dense_key(&self.vector, &self.vectors, &self.vector_attribute)?;
+        check(
+            members.retrieval != Some(Retrieval::Lexical) || self.exact.is_none(),
+            || named("exact"),
+        )?;
+        check_dense_key(
+            &self.vector,
+            &self.vectors,
+            &self.vector_attribute,
+            members.retrieval,
+        )?;
         check(
             self.vector_attribute
                 .as_ref()
@@ -302,7 +313,8 @@ impl SearchInput {
     fn check_ranking(&self, mode: SearchMode<'_>, members: &QueryMembers) -> Result<(), Refused> {
         use SearchMode::*;
         let named = Member::named;
-        let text = matches!(mode, Single(Some(_)) | Queries(_));
+        let text = matches!(mode, Single(Some(_)) | Queries(_))
+            && members.retrieval != Some(Retrieval::Vector);
         let request_ranking = matches!(mode, Single(_) | Queries(_));
         if let Some(fusion) = &members.fusion {
             let count = match mode {
@@ -512,8 +524,21 @@ pub(super) fn check_dense_key(
     vector: &Option<Vec<f32>>,
     vectors: &Option<Vec<Vec<f32>>>,
     attribute: &Option<String>,
+    retrieval: Option<Retrieval>,
 ) -> Result<(), Member> {
     let named = Member::named;
+    if retrieval == Some(Retrieval::Lexical) {
+        for (present, field) in [
+            (vector.is_some(), "vector"),
+            (vectors.is_some(), "vectors"),
+            (attribute.is_some(), "vector_attribute"),
+        ] {
+            if present {
+                return Err(named(field));
+            }
+        }
+        return Ok(());
+    }
     let shaped = |vector: &Vec<f32>| {
         u64::try_from(vector.len()).is_ok_and(|n| (1..=DIMENSIONS_MAX).contains(&n))
             && vector.iter().all(|x| x.is_finite())

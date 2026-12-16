@@ -2,7 +2,7 @@
 
 > **In short**
 >
-> - A text `query` is a hybrid search: the lexical lane finds words and the
+> - By default a text `query` is a hybrid search: the lexical lane finds words and the
 >   dense lane finds meaning, and fyrr fuses the two rankings.
 > - `queries` or `sub_queries` with `fusion` search several ways at once and
 >   return one ranking. `weights` says how much each search counts.
@@ -103,6 +103,24 @@ curl -fsS "$READER/v1/namespaces/handbook/query" \
 
 ```text
 ["rollback","deploy","holidays","restore"]
+```
+
+To fuse BM25 and vector ranks explicitly, choose one lane per sub-query.
+Both read the same publication. Only the second embeds the text. The
+request disables reranking so RRF sees the original ranks.
+
+```sh
+curl -fsS "$READER/v1/namespaces/handbook/query" \
+  -H "Authorization: Bearer $READ_KEY" -H "Content-Type: application/json" \
+  -d '{"sub_queries":[
+         {"query":"restore backup","retrieval":"lexical","limit":2},
+         {"query":"restore backup","retrieval":"vector","limit":4}],
+       "fusion":{"method":"rrf"},"rerank":{"enabled":false},"consistency":"strong"}' |
+  jq -c '[.hits[].root_id]'
+```
+
+```text
+["restore","deploy","holidays","rollback"]
 ```
 
 ## 4. Give each search its own filter and limit

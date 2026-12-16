@@ -553,6 +553,108 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
         ),
         "{logs}"
     );
+    // Explicit retrieval keeps the text for excerpts but runs only the chosen lane.
+    let calls = root.embedding.calls();
+    let filter = json!({"field":"root_id","op":"in","value":["b","c","hidden"]});
+    let lexical = ask(
+        &reader,
+        json!({"query":"alpha bravo golf","retrieval":"lexical",
+        "filter":filter,"fields":{"scores":true}}),
+    )
+    .await;
+    assert_eq!(roots(&lexical), ["b"]);
+    let hit = &lexical.1["hits"][0];
+    assert!(hit["lexical_score"].is_number() && hit.get("distance").is_none());
+    assert_eq!(hit["score"], hit["lexical_score"]);
+    assert_eq!(lexical.1["metadata"]["degraded"], json!([]));
+    assert!(
+        lexical.1["metadata"]["telemetry"]
+            .get("dense_candidates_fetched")
+            .is_none()
+    );
+    let batch = ask(
+        &reader,
+        json!({"queries":["bravo golf","charlie"],"retrieval":"lexical"}),
+    )
+    .await;
+    assert_eq!(roots(&batch), ["b", "c"]);
+    let empty = ask(
+        &reader,
+        json!({"query":"golf","retrieval":"lexical",
+        "filter":{"field":"root_id","op":"eq","value":"hidden"}}),
+    )
+    .await;
+    assert!(roots(&empty).is_empty());
+    assert_eq!(empty.1["metadata"]["degraded"], json!([]));
+    let supplied = ask(
+        &reader,
+        json!({"query":"alpha","vector":query,
+        "retrieval":"vector","exact":true,"limit":1}),
+    )
+    .await;
+    assert_eq!(roots(&supplied), ["b"]);
+    assert_eq!(root.embedding.calls(), calls);
+
+    root.embedding.insert_both("charlie", query.clone());
+    let by_text = ask(
+        &reader,
+        json!({"query":"charlie","retrieval":"vector",
+        "filter":filter,"fields":{"scores":true}}),
+    )
+    .await;
+    assert_eq!(roots(&by_text), ["b", "c"]);
+    for hit in by_text.1["hits"].as_array().unwrap() {
+        assert!(hit.get("lexical_score").is_none());
+        assert_eq!(hit["score"], json!(-hit["distance"].as_f64().unwrap()));
+    }
+    assert!(
+        by_text.1["metadata"]["telemetry"]
+            .get("lexical_candidates_fetched")
+            .is_none()
+    );
+    assert_eq!(root.embedding.calls(), calls + 1);
+    root.embedding.insert_both("bravo", vector(2, 1024));
+    let batch = ask(
+        &reader,
+        json!({"queries":["charlie","bravo"],"retrieval":"vector","limit":1}),
+    )
+    .await;
+    assert_eq!(roots(&batch), ["b", "c"]);
+    assert_eq!(root.embedding.calls(), calls + 2);
+    for body in [
+        json!({"query":"alpha","retrieval":"vector"}),
+        json!({"queries":["charlie","alpha"],"retrieval":"vector"}),
+    ] {
+        assert_eq!(
+            ask(&reader, body).await,
+            (503, json!({"error":"storage_unavailable"}))
+        );
+    }
+    for (retrieval, member, value) in [
+        ("lexical", "vector", json!([1])),
+        ("lexical", "vectors", json!([[1]])),
+        ("lexical", "vector_attribute", json!("a")),
+        ("lexical", "exact", json!(false)),
+        ("vector", "query_match", json!("any")),
+        ("vector", "query_fuzziness", json!(0)),
+        ("vector", "query_attributes", json!([{"attribute":"title"}])),
+    ] {
+        let body = json!({"query":"a","retrieval":retrieval, (member):value});
+        assert_eq!(ask(&reader, body).await, (400, invalid(Some(member))));
+    }
+    for body in [
+        json!({"order":"updated_at","retrieval":"vector"}),
+        json!({"retrieval":"lexical","sub_queries":[{"query":"a","limit":1}]}),
+        json!({"query":"a","retrieval":"unknown"}),
+    ] {
+        assert_eq!(ask(&reader, body).await, (400, invalid(Some("retrieval"))));
+    }
+    let conflict =
+        json!({"sub_queries":[{"retrieval":"lexical","query":"a","vector":[1],"limit":1}]});
+    assert_eq!(
+        ask(&reader, conflict).await,
+        (400, invalid(Some("sub_queries[0].vector")))
+    );
     reader.stop().await;
 
     // A cached text with no lexical match must still contribute its dense hit
@@ -838,6 +940,45 @@ async fn identity_write_api_answers_sub_queries_with_their_own_filters_limits_an
     empty["filter"] = tag("absent");
     assert_eq!(roots(&ask(&reader, empty).await), Vec::<String>::new());
     assert_eq!(root.embedding.calls(), calls);
+    // Only the middle arm needs an embedding. Its text matches a different row.
+    root.embedding
+        .insert_both("charlie delta", root.embedding.vector("bravo"));
+    let mixed = json!({"fields":{"scores":true},"sub_queries":[
+        {"retrieval":"lexical","query":"alpha bravo delta","filter":tag("blue"),"limit":2},
+        {"retrieval":"vector","query":"charlie delta","limit":1},
+        {"retrieval":"vector","query":"alpha","vector":root.embedding.vector("charlie"),"limit":1}
+    ]});
+    let answer = ask(&reader, mixed).await;
+    assert_eq!(roots(&answer), ["b", "b", "c"]);
+    assert_eq!(
+        answer.1["hits"][0]["score"],
+        answer.1["hits"][0]["lexical_score"]
+    );
+    assert_eq!(indexes(&answer), [0, 1, 2]);
+    for (index, hit) in answer.1["hits"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(hit["lexical_score"].is_number(), index == 0);
+        assert_eq!(hit["distance"].is_number(), index != 0);
+    }
+    assert_eq!(root.embedding.calls(), calls + 1);
+    assert_eq!(
+        root.embedding
+            .state
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()["input"],
+        json!(["charlie delta"])
+    );
+    root.embedding.refuse("refused");
+    let failed = search(vec![
+        json!({"query":"bravo","retrieval":"lexical","limit":1}),
+        json!({"query":"refused","retrieval":"vector","limit":1}),
+    ]);
+    assert_eq!(
+        ask(&reader, failed).await,
+        (424, json!({"error":"embedding_provider_refused"}))
+    );
     // Each sub-query has its own filter and limit, and its hits come one after
     // the other in request order: two red documents, then the one blue
     // document the key may read, though delta is blue too.

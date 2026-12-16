@@ -22,7 +22,8 @@ pub(super) enum LexicalTarget<'a> {
     Page {
         source: &'a str,
         limit: usize,
-        weight: f64,
+        // Only a hybrid fallback normalizes and weights the BM25 score.
+        weight: Option<f64>,
     },
 }
 
@@ -810,10 +811,15 @@ impl PreparedReader {
                     limit: k, weight, ..
                 } => {
                     let lane = &rows[..rows.len().min(limit)];
-                    let normalize = crate::retrieval::Normalization::fit(
-                        lane.iter().map(|row| f64::from(row.1)),
-                    );
-                    let score = move |s| normalize.apply(s) * weight;
+                    let weighted = weight.map(|weight| {
+                        (
+                            crate::retrieval::Normalization::fit(
+                                lane.iter().map(|row| f64::from(row.1)),
+                            ),
+                            weight,
+                        )
+                    });
+                    let score = move |s| weighted.as_ref().map_or(s, |(norm, w)| norm.apply(s) * w);
                     if k < lane.len() {
                         let cutoff = score(f64::from(rows[k - 1].1));
                         if cutoff > score(f64::from(lane[lane.len() - 1].1)) {

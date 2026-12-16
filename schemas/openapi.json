@@ -822,6 +822,17 @@
             "minItems": 1,
             "maxItems": 16
           },
+          "retrieval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Retrieval"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Choose a single lane for `query` or `queries`. Omit for hybrid text search or a vector alone. With `sub_queries`, choose per entry instead."
+          },
           "query_match": {
             "anyOf": [
               {
@@ -831,7 +842,7 @@
                 "type": "null"
               }
             ],
-            "description": "With `query`: `all` ranks only the documents that hold every term; default `any`."
+            "description": "With `query` or `queries`: `all` requires every term in the lexical lane only. Default `any`."
           },
           "query_fuzziness": {
             "anyOf": [
@@ -1259,6 +1270,17 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "retrieval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Retrieval"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Choose a single lane for this search. Omit for hybrid text search or a vector alone."
+          },
           "query": {
             "type": [
               "string",
@@ -1333,6 +1355,14 @@
           "limit"
         ],
         "description": "One member of `sub_queries` in a JSON `query` request: a search of its own\nby text, by vector, or by both as in the `search` tool, with its own\nfilter and limit. The filter arguments and `filter` of the request apply to\nevery sub-query as well."
+      },
+      "Retrieval": {
+        "type": "string",
+        "enum": [
+          "lexical",
+          "vector"
+        ],
+        "description": "Run only BM25 (`lexical`) or only vector search (`vector`). Lexical excludes\nvector arguments and `exact`. Vector excludes text ranking options and\nrequires a supplied vector or a successful embedding. Reranking is separate."
       },
       "TermMatch": {
         "type": "string",

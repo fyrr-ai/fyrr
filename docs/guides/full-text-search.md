@@ -7,13 +7,14 @@
 >   `lexical_score` is that score.
 > - `highlights` returns the ranges of the excerpt that matched, and
 >   an English analyzer makes `restore` match `restores` and `restoring`.
-> - `query_match: "all"` ranks only rows that hold every word, and `contains`
->   requires words in a string attribute with a `full_text` index.
+> - Use `retrieval: "lexical"` with `query_match: "all"` to return only rows
+>   that hold every word. `contains` requires words in a string attribute with
+>   a `full_text` index.
 > - `query_fuzziness` also finds misspelled words.
 
-A text query runs two lanes at once: the lexical lane and the dense lane, which
-searches by the embedding of the query. [Hybrid search](hybrid-search.md) is
-about their fusion. This guide is about the lexical lane, which finds words.
+By default a text query runs the lexical lane and the dense lane together.
+The dense lane searches by the embedding of the query. See
+[Hybrid search](hybrid-search.md) for how the two rankings combine.
 The examples print `lexical_score != null` to show which hits the lexical lane
 found: a hit the dense lane found alone has no `lexical_score`.
 
@@ -75,27 +76,25 @@ dense lane can still return it, because it always returns the nearest rows.
 
 ## 3. Require every word
 
-`query_match: "all"` ranks only the rows that hold every word of the query:
+Set `retrieval: "lexical"` for BM25 alone. The reader skips query embedding
+and vector search. With `query_match: "all"`, only rows with every word qualify.
 
 ```sh
 curl -fsS "$READER/v1/namespaces/articles/query" \
   -H "Authorization: Bearer $READ_KEY" -H "Content-Type: application/json" \
-  -d '{"query":"restore backup","query_match":"all","consistency":"strong",
+  -d '{"query":"restore backup","retrieval":"lexical","query_match":"all",
+       "consistency":"strong",
        "fields":{"scores":true}}' |
   jq -c '.hits[] | [.root_id, .lexical_score != null]'
 ```
 
 ```text
 ["restore",true]
-["deploy",false]
-["holidays",false]
-["rollback",false]
 ```
 
-It narrows the lexical lane only: the dense lane still returns the other rows,
-as the output shows. To make a word a requirement of the answer,
-use `contains` on an attribute with a `full_text` index. A hit must meet every
-condition, and so must the permissions of the caller:
+In a hybrid query, `query_match` narrows only the lexical lane. To require
+words across both lanes, use `contains` on an attribute with a `full_text`
+index. A hit must meet every condition and pass the caller’s permissions.
 
 ```sh
 curl -fsS "$READER/v1/namespaces/articles/query" \

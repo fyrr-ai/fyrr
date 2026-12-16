@@ -411,7 +411,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
                 LexicalTarget::Page {
                     source: "source",
                     limit: LIMIT,
-                    weight: 1.0,
+                    weight: Some(1.0),
                 },
             )
             .await

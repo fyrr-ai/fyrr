@@ -22,7 +22,10 @@ pub struct QueryMembers {
     /// 1-16 searches of their own, each with its filter, ranking and limit, instead of `query`, `queries` and `vector`.
     #[schemars(length(min = 1, max = MAX_QUERIES))]
     pub sub_queries: Option<Vec<SubQuery>>,
-    /// With `query`: `all` ranks only the documents that hold every term; default `any`.
+    /// Choose a single lane for `query` or `queries`. Omit for hybrid text search or a vector alone. With `sub_queries`, choose per entry instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval: Option<Retrieval>,
+    /// With `query` or `queries`: `all` requires every term in the lexical lane only. Default `any`.
     pub query_match: Option<TermMatch>,
     /// With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all`, also not `0`.
     pub query_fuzziness: Option<Fuzziness>,
@@ -40,6 +43,16 @@ pub struct QueryMembers {
     /// 1-4 caps of at most `max` hits per value of an attribute; the total `limit` still applies. Not with a listing, `queries` or `sub_queries`.
     #[schemars(length(min = 1, max = MAX_CAPS))]
     pub caps: Option<Vec<ValueCap>>,
+}
+
+/// Run only BM25 (`lexical`) or only vector search (`vector`). Lexical excludes
+/// vector arguments and `exact`. Vector excludes text ranking options and
+/// requires a supplied vector or a successful embedding. Reranking is separate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Retrieval {
+    Lexical,
+    Vector,
 }
 
 /// The `query_match` member of a JSON `query` request: whether a document
@@ -261,6 +274,9 @@ pub struct ValueCap {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubQuery {
+    /// Choose a single lane for this search. Omit for hybrid text search or a vector alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval: Option<Retrieval>,
     /// Query text, 1-4096 UTF-8 bytes.
     #[schemars(length(min = 1, max = MAX_QUERY_BYTES), extend("x-maxUtf8Bytes" = MAX_QUERY_BYTES))]
     pub query: Option<String>,
@@ -412,6 +428,12 @@ impl ReturnFields {
 }
 
 impl SubQuery {
+    /// Text that participates in BM25 ranking, independent of reranking.
+    pub fn lexical_query(&self) -> Option<&str> {
+        self.query
+            .as_deref()
+            .filter(|_| self.retrieval != Some(Retrieval::Vector))
+    }
     /// Whether the query brings `vector` or `vectors`.
     pub fn has_dense(&self) -> bool {
         self.vector.is_some() || self.vectors.is_some()
@@ -425,7 +447,12 @@ impl SubQuery {
     pub(super) fn check(&self) -> Result<(), Member> {
         fail(self.query.is_some() || self.has_dense(), "query")?;
         fail(self.query.as_deref().is_none_or(valid_query_text), "query")?;
-        check_dense_key(&self.vector, &self.vectors, &self.vector_attribute)?;
+        check_dense_key(
+            &self.vector,
+            &self.vectors,
+            &self.vector_attribute,
+            self.retrieval,
+        )?;
         fail(
             self.vector_attribute
                 .as_ref()
