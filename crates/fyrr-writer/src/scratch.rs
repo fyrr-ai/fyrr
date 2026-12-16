@@ -6,7 +6,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub(crate) const ERROR: WriterError = WriterError::RestoreWorkingSpaceExhausted;
+/// The writer's local scratch space (`TMPDIR`) could not be used.
+pub(crate) const ERROR: WriterError = WriterError::ScratchUnavailable;
 /// [`ERROR`] where a commit retries it as a storage failure: the operator's log
 /// names the scratch space as its cause.
 pub(crate) const UNAVAILABLE: WriterError = WriterError::Storage(crate::StorageCause::Scratch);
@@ -278,7 +279,7 @@ mod tests {
         let base = base(&config).unwrap();
         assert_eq!(
             check_space(&base, u64::MAX),
-            Err(WriterError::RestoreWorkingSpaceExhausted)
+            Err(WriterError::ScratchUnavailable)
         );
         check_space(&base, 0).unwrap();
     }

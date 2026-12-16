@@ -12,6 +12,12 @@ macro_rules! writer_errors {
             Storage(StorageCause),
             /// `directory_pull_failed`, with its cause: logged, never sent.
             DirectoryPull(PullCause),
+            /// `provider_invalid` because the provider host did not start,
+            /// with the closed code of why: logged, never sent.
+            ProviderInvalidStart(&'static str),
+            /// `provider_failure` because the provider host did not start,
+            /// with the closed code of why: logged, never sent.
+            ProviderFailureStart(&'static str),
         }
 
         impl WriterError {
@@ -22,6 +28,8 @@ macro_rules! writer_errors {
                     $(Self::$name => $wire,)*
                     Self::Storage(_) => Self::StorageUnavailable.as_str(),
                     Self::DirectoryPull(_) => Self::DirectoryPullFailed.as_str(),
+                    Self::ProviderInvalidStart(_) => Self::ProviderInvalid.as_str(),
+                    Self::ProviderFailureStart(_) => Self::ProviderFailure.as_str(),
                 }
             }
             pub(crate) const fn provider_allowed(self) -> bool {
@@ -29,6 +37,8 @@ macro_rules! writer_errors {
                     $(Self::$name => $provider,)*
                     Self::Storage(_) => Self::StorageUnavailable.provider_allowed(),
                     Self::DirectoryPull(_) => Self::DirectoryPullFailed.provider_allowed(),
+                    Self::ProviderInvalidStart(_) => Self::ProviderInvalid.provider_allowed(),
+                    Self::ProviderFailureStart(_) => Self::ProviderFailure.provider_allowed(),
                 }
             }
             pub(crate) fn parse(value: &str) -> Option<Self> {
@@ -131,8 +141,8 @@ writer_errors! {
     ReceiptUnpublished => ("receipt_unpublished", false),
     ReceiptExpired => ("receipt_expired", false),
     RestoreHistoryIdentityChanged => ("restore_history_identity_changed", false),
-    RestoreWorkingSpaceExhausted => ("restore_working_space_exhausted", false),
     RetiredSourcesFull => ("retired_sources_full", false),
+    ScratchUnavailable => ("scratch_unavailable", false),
     SecretInputTooLarge => ("secret_input_too_large", false),
     SourceUnknown => ("source_unknown", false),
     StaleCursor => ("stale_cursor", false),
@@ -272,7 +282,17 @@ impl WriterError {
     pub(crate) fn cause_field(self) -> String {
         match self {
             Self::DirectoryPull(cause) => format!(" cause={}", cause.as_str()),
+            Self::ProviderInvalidStart(cause) | Self::ProviderFailureStart(cause) => {
+                format!(" cause={cause}")
+            }
             _ => StorageCause::field(self.cause()),
+        }
+    }
+    /// Why the provider host did not start, where that is this failure.
+    pub(crate) const fn start_cause(self) -> Option<&'static str> {
+        match self {
+            Self::ProviderInvalidStart(cause) | Self::ProviderFailureStart(cause) => Some(cause),
+            _ => None,
         }
     }
 }

@@ -9,6 +9,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- `fyrr writer serve` logs why a sync worker's provider host did not start:
+  its `event=worker_failed` line ends in `cause=python_unavailable`,
+  `sdk_unavailable`, `protocol_mismatch` or `python_failure` after
+  `code=provider_invalid` or `code=provider_failure`. A sync worker that
+  cannot use its scratch space now reports `scratch_unavailable` instead of
+  `restore_working_space_exhausted`.
 - **Breaking:** a provider host no longer inherits the writer's whole
   environment. A variable reaches it when its name is on an allow-list for
   Python and the network (`PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`,

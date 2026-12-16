@@ -71,6 +71,36 @@ pub(crate) struct PreparedReport {
     /// The earliest time a kind of the source is due again (`serve` reads it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_due: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why the provider host did not start, when that is the [`failure`]
+    /// (`serve` logs it): a closed code, never printed by `writer sync`.
+    ///
+    /// [`failure`]: Self::failure
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "start_cause_code",
+        deserialize_with = "start_cause"
+    )]
+    pub cause: Option<crate::python::StartError>,
+}
+
+fn start_cause_code<S: serde::Serializer>(
+    cause: &Option<crate::python::StartError>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    cause
+        .as_ref()
+        .map(crate::python::StartError::code)
+        .serialize(serializer)
+}
+
+/// A start cause as a worker reports it: only its closed code, and any other
+/// text is `python_failure`.
+fn start_cause<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::python::StartError>, D::Error> {
+    let cause = Option::<String>::deserialize(deserializer)?;
+    Ok(cause.map(|cause| crate::python::StartError::parse(&cause, None)))
 }
 
 /// What one kind of a prepared sync did: its error, or its statistics and the
@@ -131,6 +161,22 @@ impl KindOutcome {
 }
 
 impl PreparedReport {
+    /// The failure of the source: the first failed kind's, else the one
+    /// before any kind ran.
+    pub(crate) fn failure(&self) -> Option<WriterError> {
+        (self.kinds.iter().flatten())
+            .find_map(|kind| kind.error)
+            .or(self.error)
+    }
+
+    /// The report with the [`cause`](Self::cause) of its failure, as a
+    /// worker sends it.
+    pub(crate) fn with_cause(mut self) -> Self {
+        self.cause = (self.failure().and_then(WriterError::start_cause))
+            .map(|cause| crate::python::StartError::parse(cause, None));
+        self
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.kinds
             .as_ref()
@@ -887,8 +933,9 @@ mod report_tests {
                 not_due.trim_end_matches('}')
             )
         );
+        // The cause of a host that did not start is `serve`'s, never printed.
         assert_eq!(
-            printed(json!({"error":"provider_invalid","paid_calls":0})),
+            printed(json!({"error":"provider_invalid","cause":"sdk_unavailable","paid_calls":0})),
             r#"{"source_id":"fixture","error":"provider_invalid","failed":true,"paid_calls":0}"#
         );
     }
@@ -923,6 +970,42 @@ mod report_tests {
             assert_eq!(read["kinds"][0]["provider_calls"], 3);
             assert_eq!(read["kinds"][0]["reserved_microusd"], 4);
             assert_eq!(read["kinds"][1]["stats"]["permission_documents"], 17);
+        }
+        // Why a provider host did not start survives the worker's report.
+        for start in [
+            crate::python::StartError::PythonUnavailable,
+            crate::python::StartError::SdkUnavailable,
+            crate::python::StartError::ProtocolMismatch { sdk_version: None },
+        ] {
+            let cause = start.code();
+            for (error, kinds) in [
+                (Some(WriterError::ProviderInvalidStart(cause)), None),
+                (
+                    None,
+                    Some(vec![KindOutcome::failed(
+                        SyncKind::Content,
+                        WriterError::ProviderFailureStart(cause),
+                    )]),
+                ),
+            ] {
+                let sent = PreparedReport {
+                    source_id: "fixture".into(),
+                    kinds,
+                    error,
+                    next_due: None,
+                    cause: None,
+                }
+                .with_cause();
+                let read = prepared_report("fixture", &serde_json::to_vec(&sent).unwrap()).unwrap();
+                assert_eq!(
+                    read.failure().map(WriterError::as_str),
+                    sent.failure().map(WriterError::as_str)
+                );
+                assert_eq!(
+                    read.cause.as_ref().map(crate::python::StartError::code),
+                    Some(cause)
+                );
+            }
         }
         let read = json!({"kind":"content","stats":KindStats::default(),"cache_hits":0,
             "cache_misses":0,"paid_calls":0,"provider_calls":0,"reserved_microusd":0});

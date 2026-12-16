@@ -383,7 +383,7 @@ directory that fails the check is refused with the code of its caller:
 | --- | --- |
 | Local storage root and its staging directory | `storage_unavailable` |
 | Reader mirror, whenever a namespace opens it, and the directory above it, when the reader starts | `storage_unavailable` |
-| Writer scratch `fyrr-writer-<uid>` in `TMPDIR`, else beside the mirror, and its command directories | `restore_working_space_exhausted` |
+| Writer scratch `fyrr-writer-<uid>` in `TMPDIR`, else beside the mirror, and its command directories | `scratch_unavailable` |
 | Writer `embedding.local_cache` and each per-source directory in it | `embedding_local_cache_configuration_invalid` |
 
 ## HTTP boundary
