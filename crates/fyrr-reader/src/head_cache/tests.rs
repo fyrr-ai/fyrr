@@ -796,8 +796,12 @@ async fn an_older_read_after_a_deletion_returns_the_head_published_since() {
     // reads once more and returns the head published since.
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
     assert_eq!(*older.await.unwrap().unwrap(), changed);
+    // The order of starts holds nothing after the deletion, so the next
+    // check reads the head itself. GETs: the slow read, the read after the
+    // publication, the read that finds no head, the slow read's repeat (the
+    // one the order of starts does not make) and this check's.
     assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
-    assert_eq!(heads.reads(), 4);
+    assert_eq!(heads.reads(), 5);
 }
 
 #[tokio::test(start_paused = true)]
