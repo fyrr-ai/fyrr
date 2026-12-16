@@ -180,6 +180,7 @@ fn canonical_field(value: &str) -> Option<&'static str> {
     .find(|v| v.eq_ignore_ascii_case(value))
 }
 fn validate_with(resource: &Value, users: bool, strict_email: bool) -> Result<()> {
+    const LIMIT: usize = 1024 * 1024;
     if !resource.is_object() {
         return Err(ScimError::new(400, "invalidSyntax"));
     }
@@ -236,11 +237,23 @@ fn validate_with(resource: &Value, users: bool, strict_email: bool) -> Result<()
             }
         }
     }
-    if fyrr_core::limits::try_json_len(resource)
-        .map_err(|_| ScimError::new(400, "invalidSyntax"))?
-        > 1024 * 1024
-    {
-        return Err(ScimError::new(413, "tooLarge"));
+    let size = fyrr_core::limits::try_json_len(resource)
+        .map_err(|_| ScimError::new(400, "invalidSyntax"))?;
+    if size > LIMIT {
+        // Normalization checks the resource before we add the revision.
+        // On reload discount only that exact member, including its comma.
+        let meta = &resource["meta"];
+        let overhead = if meta.as_object().is_some_and(|fields| fields.len() == 1)
+            && meta["version"].is_u64()
+        {
+            br#","meta":"#.len()
+                + fyrr_core::limits::json_len(meta, fyrr_core::limits::Json::Compact)
+        } else {
+            0
+        };
+        if size > LIMIT + overhead {
+            return Err(ScimError::new(413, "tooLarge"));
+        }
     }
     Ok(())
 }
@@ -2499,6 +2512,16 @@ mod tests {
         assert_eq!(serde_json::to_vec(&over).unwrap().len(), 1024 * 1024 + 1);
         let err = validate_with(&over, false, false).unwrap_err();
         assert_eq!((err.status, err.kind), (413, "tooLarge"));
+
+        // Only the server's version is outside the bound, even as it grows.
+        for revision in [9, 10, u64::MAX] {
+            group["meta"] = json!({"version": revision});
+            assert!(validate_with(&group, false, false).is_ok());
+            over["meta"] = group["meta"].clone();
+            assert_eq!(validate_with(&over, false, false).unwrap_err().status, 413);
+        }
+        group["meta"]["extra"] = json!(true);
+        assert_eq!(validate_with(&group, false, false).unwrap_err().status, 413);
 
         // 2. `PATCH add` deduplicates in O(M+A) preserving exact order, including
         //    object key-order differences, duplicates within `additions`, and non-ASCII.

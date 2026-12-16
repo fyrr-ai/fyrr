@@ -172,6 +172,55 @@ async fn identity_directory_scim_a_user_s_deletion_leaves_a_group_without_member
         .request(Method::GET, &path(&group, false), Value::Null, None, 200)
         .await;
     assert_eq!(read, group);
+
+    // A group of exactly 1 MiB as stored before the server adds `meta`: what a
+    // POST and a PATCH accept is read again, and a member of it can be revoked.
+    let mut large = json!({"schemas":[GROUP],"displayName":"one","externalId":"","members":[{"value":first["id"]}]});
+    let mut stored = large.clone();
+    stored["id"] = group["id"].clone();
+    let pad = 1024 * 1024 - serde_json::to_vec(&stored).unwrap().len();
+    large["externalId"] = json!("x".repeat(pad));
+    let large = service
+        .request(Method::POST, "/scim/v2/Groups", large, None, 201)
+        .await;
+    let rename = |name: &str| patch(json!([{"op":"replace","path":"displayName","value":name}]));
+    let large = service
+        .request(
+            Method::PATCH,
+            &path(&large, false),
+            rename("two"),
+            Some(version(&large)),
+            200,
+        )
+        .await;
+    let before = state(&commit).await.identity;
+    service
+        .request(
+            Method::PATCH,
+            &path(&large, false),
+            rename("four"),
+            Some(version(&large)),
+            413,
+        )
+        .await;
+    assert_eq!(state(&commit).await.identity, before);
+    let read = service
+        .request(Method::GET, &path(&large, false), Value::Null, None, 200)
+        .await;
+    assert_eq!(read, large);
+    service
+        .request(
+            Method::DELETE,
+            &path(&changed, true),
+            Value::Null,
+            Some(version(&changed)),
+            204,
+        )
+        .await;
+    let read = service
+        .request(Method::GET, &path(&large, false), Value::Null, None, 200)
+        .await;
+    assert_eq!(read["members"], json!([]));
 }
 
 /// A SCIM change whose head write storage takes, but answers only after the
