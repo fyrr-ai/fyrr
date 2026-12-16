@@ -190,7 +190,7 @@
           "reader"
         ],
         "summary": "Search the namespace: the `search` tool as JSON",
-        "description": "Needs an API key with the `read` role, or an OIDC user.",
+        "description": "Needs an API key with the `read` role, or an OIDC user. Diagnostics require an API key with both `admin` and `read`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/namespace"
@@ -509,7 +509,7 @@
       "QueryRequest": {
         "type": "object",
         "additionalProperties": false,
-        "description": "The body of `POST /v1/namespaces/{namespace}/query`: the arguments of the\n`search` tool, `consistency` and ten members that are no tool arguments.",
+        "description": "The body of `POST /v1/namespaces/{namespace}/query`: the arguments of the\n`search` tool and the HTTP-only query options.",
         "properties": {
           "query": {
             "type": [
@@ -805,6 +805,13 @@
               }
             ],
             "description": "Defaults to `cached`."
+          },
+          "diagnostics": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Include the executed path in metadata.telemetry.diagnostics for a single ranked HTTP search with hits. Requires both admin and read."
           },
           "fields": {
             "anyOf": [
@@ -3331,6 +3338,9 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0
+          },
+          "diagnostics": {
+            "$ref": "#/components/schemas/SearchDiagnostics"
           }
         },
         "required": [
@@ -3728,6 +3738,136 @@
           "error"
         ],
         "description": "The body of an error answer of the reader and of the writer's namespace routes."
+      },
+      "SearchDiagnostics": {
+        "type": "object",
+        "properties": {
+          "lexical": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LexicalExecution"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dense": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DenseExecution"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rerank": {
+            "type": "boolean",
+            "description": "The reranking stage ran, including attempts that degraded."
+          }
+        },
+        "required": [
+          "rerank"
+        ],
+        "description": "Executed path of a single HTTP search. Only lanes that ran are present.\nThe publication and degraded lanes are in the enclosing response metadata."
+      },
+      "LexicalExecution": {
+        "type": "object",
+        "properties": {
+          "candidate_limit": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "retained": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0,
+            "description": "Rows handed to ranking, or the final page for a direct BM25 page."
+          },
+          "filter": {
+            "$ref": "#/components/schemas/SearchFilter"
+          },
+          "direct_page": {
+            "type": "boolean",
+            "description": "The lexical lane ranked and returned the requested page directly."
+          },
+          "widened": {
+            "type": "boolean",
+            "description": "Another window was fetched for ties or repeated rows."
+          }
+        },
+        "required": [
+          "candidate_limit",
+          "retained",
+          "filter",
+          "direct_page",
+          "widened"
+        ]
+      },
+      "SearchFilter": {
+        "type": "string",
+        "enum": [
+          "row_mask",
+          "sql",
+          "sql_and_row_mask",
+          "selected_rows",
+          "partition_routing"
+        ],
+        "description": "Selection applied by the reader, including authorization."
+      },
+      "DenseExecution": {
+        "type": "object",
+        "properties": {
+          "candidate_limit": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "retained": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0,
+            "description": "Rows handed to ranking after refinement."
+          },
+          "route": {
+            "$ref": "#/components/schemas/VectorRoute"
+          },
+          "filter": {
+            "$ref": "#/components/schemas/SearchFilter"
+          },
+          "probes_widened": {
+            "type": "boolean",
+            "description": "A partition walk took more than nprobes in at least one segment."
+          },
+          "probes_cut_short": {
+            "type": "boolean",
+            "description": "The configured widening bound stopped a walk early."
+          },
+          "widened": {
+            "type": "boolean",
+            "description": "A larger candidate pool was used for refinement or a tie retry."
+          }
+        },
+        "required": [
+          "candidate_limit",
+          "retained",
+          "route",
+          "filter",
+          "probes_widened",
+          "probes_cut_short",
+          "widened"
+        ]
+      },
+      "VectorRoute": {
+        "type": "string",
+        "enum": [
+          "indexed",
+          "exact_requested",
+          "exact_fallback"
+        ],
+        "description": "How the answering vector search obtained its candidates."
       }
     }
   }

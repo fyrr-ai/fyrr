@@ -3,7 +3,7 @@
 //! and multi-vector attributes.
 use super::mcp::{Mcp, body, error};
 use super::write_service::{
-    READ_KEY, WRITE_KEY, Writer, configure, embed, secret, started, vector,
+    ADMIN_KEY, READ_KEY, RECALL_KEY, WRITE_KEY, Writer, configure, embed, secret, started, vector,
 };
 use super::write_service::{ask, invalid, paired};
 use super::*;
@@ -140,13 +140,36 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
         telemetry.get("dense_tie_bound_hits").is_none(),
         "{telemetry}"
     );
+    let mut hybrid = json!({"query":"row", "vector":vec![0.5;16], "limit":5});
+    let plain = reader
+        .post(secret(RECALL_KEY), "dense-fixture/query", &hybrid)
+        .await;
+    hybrid["diagnostics"] = json!(true);
+    let explained = reader
+        .post(secret(RECALL_KEY), "dense-fixture/query", &hybrid)
+        .await;
+    assert_eq!(roots(&explained), roots(&plain));
+    let path = &explained.1["metadata"]["telemetry"]["diagnostics"];
+    assert_eq!(path["dense"]["route"], "indexed");
+    assert_eq!(path["dense"]["filter"], "partition_routing");
+    assert_eq!(path["rerank"], false);
+    assert_eq!(path["dense"]["retained"], 75);
+    assert_eq!(path["lexical"]["retained"], 200);
+    assert_eq!(path["lexical"]["widened"], true);
+
     // Take all selected rows through the tie bound, then keep the scan
     // above it. The same 75 keys must win the 200-way tie in every case.
     for (end, fetched) in [("r0900", 300), ("r3600", 1200), ("r3601", 76 + 304)] {
         let mut filtered = exact.clone();
         filtered["filter"] = json!({"field": "root_id", "op": "lt", "value": end});
-        let answer = ask(&reader, filtered).await;
+        filtered["diagnostics"] = json!(true);
+        let answer = reader
+            .post(secret(RECALL_KEY), "dense-fixture/query", &filtered)
+            .await;
         assert_eq!(roots(&answer), expected);
+        let dense = &answer.1["metadata"]["telemetry"]["diagnostics"]["dense"];
+        assert_eq!(dense["route"], "exact_requested");
+        assert_eq!(dense["widened"], end == "r3601");
         assert_eq!(
             answer.1["metadata"]["telemetry"]["dense_candidates_fetched"], fetched,
             "{end}"
@@ -655,6 +678,157 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
         ask(&reader, conflict).await,
         (400, invalid(Some("sub_queries[0].vector")))
     );
+    let post =
+        async |key, body: Value| reader.post(secret(key), "dense-fixture/query", &body).await;
+    for key in [READ_KEY, ADMIN_KEY] {
+        assert_eq!(
+            post(key, json!({"query":"alpha","diagnostics":true}))
+                .await
+                .0,
+            403
+        );
+    }
+    for body in [
+        json!({"order":"updated_at","diagnostics":true}),
+        json!({"queries":["a","b"],"diagnostics":true}),
+        json!({"sub_queries":[{"query":"a","limit":1}],"diagnostics":true}),
+    ] {
+        assert_eq!(
+            post(RECALL_KEY, body).await,
+            (400, invalid(Some("diagnostics")))
+        );
+    }
+    reader.warm().await;
+    for (mut request, lexical, route) in [
+        (
+            json!({"query":"bravo","retrieval":"lexical","filter":filter}),
+            true,
+            None,
+        ),
+        (
+            json!({"query":"bravo","vector":query,"filter":filter}),
+            true,
+            Some("exact_fallback"),
+        ),
+        (
+            json!({"retrieval":"vector","vector":query,"exact":true,"filter":filter}),
+            false,
+            Some("exact_requested"),
+        ),
+        (json!({"query":"alpha"}), true, None),
+    ] {
+        let degraded = request["query"] == "alpha";
+        let plain = post(RECALL_KEY, request.clone()).await;
+        request["diagnostics"] = json!(true);
+        let traced = post(RECALL_KEY, request).await;
+        assert!(!roots(&traced).is_empty());
+        assert_eq!(traced.1["hits"], plain.1["hits"]);
+        let metadata = &traced.1["metadata"];
+        assert_eq!(
+            metadata["publication_id"],
+            plain.1["metadata"]["publication_id"]
+        );
+        assert_eq!(metadata["degraded"], plain.1["metadata"]["degraded"]);
+        if degraded {
+            assert_eq!(metadata["degraded"], json!(["dense"]));
+        }
+        let telemetry = &metadata["telemetry"];
+        let base = &plain.1["metadata"]["telemetry"];
+        assert!(base.get("diagnostics").is_none());
+        for key in [
+            "s3_requests",
+            "lexical_candidates_fetched",
+            "dense_candidates_fetched",
+        ] {
+            assert_eq!(telemetry[key], base[key]);
+        }
+        assert!(telemetry.get("stage_us").is_none() && telemetry.get("rerank_us").is_none());
+        assert_eq!(telemetry["queue_wait_ms"], 0);
+        let path = &telemetry["diagnostics"];
+        assert_eq!(path.get("lexical").is_some(), lexical);
+        assert_eq!(path.get("dense").is_some(), route.is_some());
+        if let Some(route) = route {
+            assert_eq!(
+                path["dense"],
+                json!({
+                    "candidate_limit":75,"retained":2,"filter":"selected_rows","route":route,
+                    "widened":false,"probes_widened":false,"probes_cut_short":false
+                })
+            );
+        }
+        if lexical {
+            assert_eq!(path["lexical"]["candidate_limit"], 200);
+            assert_eq!(path["lexical"]["retained"], 1);
+            assert!(matches!(
+                path["lexical"]["filter"].as_str(),
+                Some("row_mask" | "sql_and_row_mask")
+            ));
+            assert_eq!(path["lexical"]["widened"], false);
+        }
+        assert!(!path.to_string().contains("hidden"));
+    }
+    // The read key primed "charlie". A fresh text, its repeat and a supplied
+    // vector must describe the same work, independent of provider calls.
+    root.embedding.insert_both("fresh", query.clone());
+    let calls = root.embedding.calls();
+    let mut paths = Vec::new();
+    for mut body in [
+        json!({"query":"charlie"}),
+        json!({"query":"fresh"}),
+        json!({"query":"fresh"}),
+        json!({"vector":query}),
+    ] {
+        body["retrieval"] = json!("vector");
+        body["diagnostics"] = json!(true);
+        body["filter"] = filter.clone();
+        let response = post(RECALL_KEY, body).await;
+        assert_eq!(roots(&response), ["b", "c"]);
+        paths.push(response.1["metadata"]["telemetry"]["diagnostics"].clone());
+    }
+    assert_eq!(root.embedding.calls(), calls + 1);
+    assert!(paths.windows(2).all(|pair| pair[0] == pair[1]));
+    // Compare the wire bodies for an empty selection, including a primed
+    // text, an unseen one and the same request without diagnostics.
+    let mut baseline = None;
+    for (text, explain) in [("fresh", false), ("fresh", true), ("unseen", true)] {
+        let mut body = json!({"query":text,"authors":["missing"]});
+        if explain {
+            body["diagnostics"] = json!(true);
+        }
+        let bytes = reader
+            .client
+            .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
+            .bearer_auth(secret(RECALL_KEY))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["hits"], json!([]));
+        assert!(
+            response["metadata"]["telemetry"]
+                .get("diagnostics")
+                .is_none()
+        );
+        assert_eq!(&bytes, baseline.get_or_insert_with(|| bytes.clone()));
+    }
+    assert_eq!(root.embedding.calls(), calls + 1);
+    for body in [
+        json!({"query":"golf","retrieval":"lexical"}),
+        json!({"query":"alpha","filter":filter}),
+    ] {
+        let plain = post(RECALL_KEY, body.clone()).await;
+        let mut request = body;
+        request["diagnostics"] = json!(true);
+        let traced = post(RECALL_KEY, request).await;
+        assert!(roots(&traced).is_empty());
+        assert_eq!(plain, traced);
+    }
     reader.stop().await;
 
     // A cached text with no lexical match must still contribute its dense hit
@@ -2271,8 +2445,15 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
 
     // Without the member the namespace's policy applies: the fixture provider
     // puts the last candidate first, and scores the text of the record.
-    let policy = ask(&reader, search(Value::Null)).await;
+    let mut body = search(Value::Null);
+    body["diagnostics"] = json!(true);
+    let policy = reader
+        .post(secret(RECALL_KEY), "dense-fixture/query", &body)
+        .await;
     assert_eq!(roots(&policy), reversed);
+    let telemetry = &policy.1["metadata"]["telemetry"];
+    assert_eq!(telemetry["diagnostics"]["rerank"], true);
+    assert!(telemetry.get("rerank_us").is_none());
     assert_eq!(provider.calls(), 1);
     let request = last_request();
     assert_eq!(request["query"], "alpha");
@@ -2797,6 +2978,30 @@ async fn multi_vector_case(element: &str, background: usize) {
         ["a", "b", "c", "d"],
         "{context}"
     );
+    if background > 0 {
+        // With more than 75 eligible rows this native Lance index can fill
+        // its page, even though rows without tokens are never returned.
+        reader.warm().await;
+        let mut body =
+            json!({"vectors":both, "vector_attribute":"tokens", "limit":10, "output":"metadata"});
+        let query = async |body: &Value| {
+            reader
+                .post(secret(RECALL_KEY), "dense-fixture/query", body)
+                .await
+        };
+        let plain = query(&body).await;
+        body["diagnostics"] = json!(true);
+        let traced = query(&body).await;
+        assert_eq!(roots(&traced)[..4], ["a", "b", "c", "d"]);
+        assert_eq!(traced.1["hits"], plain.1["hits"]);
+        let work = &traced.1["metadata"]["telemetry"];
+        let dense = &work["diagnostics"]["dense"];
+        assert_eq!(dense["route"], "indexed", "{work}");
+        assert_eq!(dense["filter"], "sql");
+        for key in ["s3_requests", "dense_candidates_fetched"] {
+            assert_eq!(work[key], plain.1["metadata"]["telemetry"][key]);
+        }
+    }
     for bad in [
         json!([vec![1.0; 8], vec![1.0; 8]]),
         json!([vec![1.0; 32]]),

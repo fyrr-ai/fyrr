@@ -5,7 +5,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 pub(super) const BATCH_HIT_BYTES: u64 = 1 << 20;
 
-type LexicalRows = (Vec<Candidate>, u64, u64);
+pub(super) type LexicalRows = (Vec<Candidate>, u64, u64, bool);
 type DenseQuery = Result<Vec<Candidate>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,8 +38,16 @@ fn ranks_text(args: &QueryRequest) -> bool {
 
 fn record_lexical(
     telemetry: &mut Telemetry,
-    (rows, fetched, bound_hits): LexicalRows,
+    (rows, fetched, bound_hits, widened): LexicalRows,
 ) -> Vec<Candidate> {
+    if let Some(lane) = telemetry
+        .diagnostics
+        .as_mut()
+        .and_then(|d| d.lexical.as_mut())
+    {
+        lane.retained = rows.len();
+        lane.widened = widened;
+    }
     telemetry.lexical_candidates_fetched += fetched;
     telemetry.lexical_tie_bound_hits += bound_hits;
     rows
@@ -48,6 +56,9 @@ fn record_lexical(
 impl PreparedReader {
     /// Runs one search, as `fyrr reader search` and the MCP `search` tool do.
     pub async fn search(&mut self, args: &QueryRequest) -> Result<SearchOutput> {
+        if args.members.diagnostics == Some(true) {
+            return Err(InvalidArgument);
+        }
         self.search_input(args, None).await
     }
     pub(crate) fn selected_rows(&self) -> &Arc<RowAddrMask> {
@@ -306,6 +317,23 @@ impl PreparedReader {
         } else {
             LexicalTarget::Candidates(LEXICAL_CANDIDATES)
         };
+        if args.members.diagnostics == Some(true) {
+            telemetry.diagnostics = Some(Box::new(SearchDiagnostics {
+                lexical: text.as_ref().map(|_| LexicalExecution {
+                    candidate_limit: LEXICAL_CANDIDATES,
+                    retained: 0,
+                    filter: if lexical_predicates.is_some() {
+                        SearchFilter::SqlAndRowMask
+                    } else {
+                        SearchFilter::RowMask
+                    },
+                    direct_page: matches!(target, LexicalTarget::Page { .. }),
+                    widened: false,
+                }),
+                dense: None,
+                rerank: false,
+            }));
+        }
         let lexical = self.lexical_batch(args, queries, lexical_predicates, text.as_ref(), target);
         let (lexical, dense) = if let Some(mut vectors) = vectors {
             // A request that waits for the provider gives its slot up once its
@@ -672,7 +700,7 @@ impl PreparedReader {
         target: LexicalTarget<'_>,
     ) -> Vec<Result<LexicalRows>> {
         let Some(text) = text else {
-            return vec![Ok((Vec::new(), 0, 0)); queries.len()];
+            return vec![Ok((Vec::new(), 0, 0, false)); queries.len()];
         };
         let lexical_predicate = lexical_predicates.map(|(request, _)| request);
         // What full windows of near words are checked against, over all the

@@ -175,9 +175,10 @@ impl Admission {
         &self,
         subject: &crate::auth::AuthenticatedSubject,
         roles: &[ApiKeyRole],
+        also: &[ApiKeyRole],
         name: &str,
     ) -> Result<(), ReaderError> {
-        self.admit(subject, roles, Some(name)).await.map(drop)
+        self.admit(subject, roles, also, Some(name)).await.map(drop)
     }
     /// The `namespace_prefix` that limits `subject` (none: no limit), when it
     /// holds one of `roles`; otherwise as [`Self::grant`].
@@ -186,17 +187,18 @@ impl Admission {
         subject: &crate::auth::AuthenticatedSubject,
         roles: &[ApiKeyRole],
     ) -> Result<Option<String>, ReaderError> {
-        self.admit(subject, roles, None).await
+        self.admit(subject, roles, &[], None).await
     }
     /// [`Self::grant`] in `namespace`, or [`Self::scope`] without one.
     async fn admit(
         &self,
         subject: &crate::auth::AuthenticatedSubject,
         roles: &[ApiKeyRole],
+        also: &[ApiKeyRole],
         namespace: Option<&str>,
     ) -> Result<Option<String>, ReaderError> {
         let Some(hash) = subject.api_key_hash() else {
-            return if roles.contains(&ApiKeyRole::Read) {
+            return if roles.contains(&ApiKeyRole::Read) && also.is_empty() {
                 Ok(None)
             } else {
                 Err(Forbidden)
@@ -206,9 +208,12 @@ impl Admission {
             .api_keys
             .held(self.store.as_ref(), &self.keys_root)
             .await?;
-        Ok(crate::auth::check_api_key(&keys, hash, roles, namespace)?
-            .namespace_prefix
-            .clone())
+        // Check both roles against the same snapshot, even with a fresh read per check.
+        let grant = crate::auth::check_api_key(&keys, hash, roles, namespace)?;
+        if !also.is_empty() && !grant.allows(also, namespace) {
+            return Err(Forbidden);
+        }
+        Ok(grant.namespace_prefix.clone())
     }
     /// The namespaces `subject` may list: those of the deployment that start
     /// with `prefix` and with the `namespace_prefix` of its key, from one
@@ -253,6 +258,7 @@ impl Admission {
         config: &Config,
         subject: &crate::auth::AuthenticatedSubject,
         roles: &[ApiKeyRole],
+        also: &[ApiKeyRole],
     ) -> Result<
         (
             String,
@@ -268,7 +274,8 @@ impl Admission {
             .read_for(&self.store, &self.root, &mut read)
             .await?;
         let now = fyrr_core::clock::now();
-        self.grant(subject, roles, &config.namespace.name).await?;
+        self.grant(subject, roles, also, &config.namespace.name)
+            .await?;
         let live = head.namespace == config.namespace.name
             && crate::auth::unexpired(subject.expires, now.timestamp());
         // An API-key secret proves nothing until the identity binds it, so its
@@ -422,14 +429,14 @@ mod tests {
             role: ApiKeyRole,
         ) -> Result<(String, Vec<String>, GenerationPointer, bool), ReaderError> {
             self.admission
-                .authorize(&self.config, &self.subject, &[role])
+                .authorize(&self.config, &self.subject, &[role], &[])
                 .await
         }
         async fn authorize(
             &self,
         ) -> Result<(String, Vec<String>, GenerationPointer, bool), ReaderError> {
             self.admission
-                .authorize(&self.config, &self.subject, &[ApiKeyRole::Read])
+                .authorize(&self.config, &self.subject, &[ApiKeyRole::Read], &[])
                 .await
         }
     }
@@ -639,7 +646,7 @@ mod tests {
         let before = test.mirror.totals().requests;
         assert_eq!(
             test.admission
-                .grant(&test.subject, &[ApiKeyRole::Read], "acme")
+                .grant(&test.subject, &[ApiKeyRole::Read], &[], "acme")
                 .await
                 .unwrap_err(),
             StorageUnavailable
@@ -806,7 +813,7 @@ mod tests {
         api_keys.age_wall_clock(chrono::TimeDelta::seconds(65));
         assert_eq!(
             admission
-                .grant(&test.subject, &[ApiKeyRole::Read], "acme")
+                .grant(&test.subject, &[ApiKeyRole::Read], &[], "acme")
                 .await,
             Err(StorageUnavailable)
         );
@@ -819,7 +826,7 @@ mod tests {
         .await
         .expect("wall-clock thaw refreshes api-keys.json immediately");
         admission
-            .grant(&test.subject, &[ApiKeyRole::Read], "acme")
+            .grant(&test.subject, &[ApiKeyRole::Read], &[], "acme")
             .await
             .unwrap();
 
@@ -835,7 +842,7 @@ mod tests {
         for _ in 0..20 {
             assert_eq!(
                 admission
-                    .grant(&test.subject, &[ApiKeyRole::Read], "acme")
+                    .grant(&test.subject, &[ApiKeyRole::Read], &[], "acme")
                     .await,
                 Err(StorageUnavailable)
             );

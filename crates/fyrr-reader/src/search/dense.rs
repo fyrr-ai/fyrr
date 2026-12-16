@@ -263,6 +263,17 @@ pub(super) fn selected_unindexed(unindexed: &RowAddrTreeMap, selected: &RowAddrM
     })
 }
 
+#[derive(Debug, Default)]
+pub(super) struct ProbeWalk {
+    searched: bool,
+    widened: bool,
+    cut: bool,
+}
+
+fn observed_dense(telemetry: &mut Telemetry) -> Option<&mut DenseExecution> {
+    telemetry.diagnostics.as_mut()?.dense.as_mut()
+}
+
 enum DenseRefinement {
     Expand(usize),
     Rows(Vec<(u64, f32)>),
@@ -507,13 +518,33 @@ impl PreparedReader {
         single_source: Option<&str>,
         telemetry: &mut Telemetry,
     ) -> Result<Vec<Candidate>> {
-        match attribute {
-            None => Ok(self
-                .dense_traced(vector, DENSE_CANDIDATES, exact, single_source, telemetry)
-                .await?
-                .0),
-            Some(name) => self.dense_named(name, vector, exact, telemetry).await,
+        if let Some(path) = &mut telemetry.diagnostics {
+            path.dense = Some(DenseExecution {
+                candidate_limit: DENSE_CANDIDATES,
+                retained: 0,
+                route: if exact {
+                    VectorRoute::ExactRequested
+                } else {
+                    VectorRoute::ExactFallback
+                },
+                filter: SearchFilter::SelectedRows,
+                probes_widened: false,
+                probes_cut_short: false,
+                widened: false,
+            });
         }
+        let rows = match attribute {
+            None => {
+                self.dense_traced(vector, DENSE_CANDIDATES, exact, single_source, telemetry)
+                    .await?
+                    .0
+            }
+            Some(name) => self.dense_named(name, vector, exact, telemetry).await?,
+        };
+        if let Some(lane) = observed_dense(telemetry) {
+            lane.retained = rows.len();
+        }
+        Ok(rows)
     }
 
     /// The nearest rows by a named vector attribute, by Lance's own search of
@@ -683,7 +714,18 @@ impl PreparedReader {
             let routed = match &mut probes {
                 Some(plan) if self.generation.reservation.warm() => {
                     match self.candidates(vector, k, plan).await {
-                        Ok((rows, pool, found, cut)) => Some((plan, rows, pool, found, cut)),
+                        Ok((rows, pool, found, walk)) => {
+                            if let Some(lane) = observed_dense(telemetry) {
+                                lane.probes_widened |= walk.widened;
+                                lane.probes_cut_short |= walk.cut;
+                                lane.widened |= pool > plan.shortlist;
+                                if walk.searched {
+                                    lane.route = VectorRoute::Indexed;
+                                    lane.filter = SearchFilter::PartitionRouting;
+                                }
+                            }
+                            Some((plan, rows, pool, found, walk.cut))
+                        }
                         Err(PartitionMapUnavailable) => None,
                         Err(error) => return Err(error),
                     }
@@ -707,6 +749,9 @@ impl PreparedReader {
                     }
                     DenseRefinement::Expand(next) => {
                         Self::stage_time(telemetry, "dense_refinement", refine_start);
+                        if let Some(lane) = observed_dense(telemetry) {
+                            lane.widened = true;
+                        }
                         plan.shortlist = next;
                         continue;
                     }
@@ -1009,6 +1054,13 @@ impl PreparedReader {
             Some(_) => Some(self.namespace.budget.try_claim(holds).ok_or(Busy)?),
             None => None,
         };
+        // A short index result may have brought us here for a flat retry.
+        if let Some(lane) = observed_dense(telemetry) {
+            if lane.route != VectorRoute::ExactRequested {
+                lane.route = VectorRoute::ExactFallback;
+            }
+            lane.filter = SearchFilter::SelectedRows;
+        }
         // A sparse take can fetch extra pages before the mirror is warm.
         if !use_index
             && column == "vector"
@@ -1063,7 +1115,16 @@ impl PreparedReader {
                 }
                 *self.test_hooks.flat_plan.lock().unwrap() = Some(plan);
             }
-            let batch = if !use_index
+            if let Some(lane) = observed_dense(telemetry) {
+                lane.filter = if self.required_mask().is_some() {
+                    SearchFilter::SqlAndRowMask
+                } else {
+                    SearchFilter::Sql
+                };
+            }
+            let batch = if use_index && let Some(lane) = observed_dense(telemetry) {
+                super::filtered_vectors::observed_scan(&scan, batch_rows, lane).await
+            } else if !use_index
                 && column == "vector"
                 && self.generation_state == GenerationState::WarmReady
                 && matches!(self.current.filter, Some(FilterSelection::Sql { .. }))
@@ -1076,6 +1137,9 @@ impl PreparedReader {
             let mut rows = Self::lane_rows(&batch, "_distance", true, self.selected_rows())?;
             telemetry.dense_candidates_fetched += rows.len() as u64;
             if rows.len() < wanted && use_index {
+                if let Some(lane) = observed_dense(telemetry) {
+                    lane.route = VectorRoute::ExactFallback;
+                }
                 use_index = false;
                 requested = (wanted + 1).min(eligible);
                 continue;
@@ -1092,6 +1156,9 @@ impl PreparedReader {
                 rows.truncate(wanted);
                 // The index may have given up on the way: report the scan that answered.
                 return Ok((rows, use_index));
+            }
+            if let Some(lane) = observed_dense(telemetry) {
+                lane.widened = true;
             }
             requested = if use_index && requested < pool {
                 next_divisor(requested, pool)
@@ -1120,7 +1187,7 @@ impl PreparedReader {
         vector: &[f32],
         k: usize,
         plan: &ProbePlan,
-    ) -> Result<(BTreeSet<u64>, usize, bool, bool)> {
+    ) -> Result<(BTreeSet<u64>, usize, bool, ProbeWalk)> {
         let shortlist = plan.shortlist;
         let deepest =
             if self.current.filter.is_some() && self.published().settings().dense_rq_bits == 1 {
@@ -1198,7 +1265,7 @@ impl PreparedReader {
                 )
             });
         let mut ranking = None;
-        let cut = std::sync::atomic::AtomicBool::new(false);
+        let mut walk = ProbeWalk::default();
         let searches = tasks.enumerate().map(|(map_no, scoring_tasks)| {
             let map = &maps[map_no];
             let index = &roots[map_no];
@@ -1246,7 +1313,9 @@ impl PreparedReader {
                 plan.target(map, nprobes),
                 widened,
             );
-            cut.fetch_or(segment_cut, std::sync::atomic::Ordering::Relaxed);
+            walk.searched |= !selected.is_empty();
+            walk.cut |= segment_cut;
+            walk.widened |= selected.len() > nprobes;
             let count = selected.len();
             let index = index.clone();
             let metrics = Arc::clone(&metrics);
@@ -1335,6 +1404,7 @@ impl PreparedReader {
             self.mirror.add_request_counters(delta);
         }
         drain_result?;
+        drop(batches);
         let (ranked, pool) = shortlisted(candidates.into_iter().collect(), k, shortlist, deepest);
         let found = !ranked.is_empty();
         let mut result: BTreeSet<_> = ranked.into_iter().map(|(id, _)| id).collect();
@@ -1346,11 +1416,6 @@ impl PreparedReader {
                 .flatten()
                 .map(u64::from),
         );
-        Ok((
-            result,
-            pool,
-            found,
-            cut.load(std::sync::atomic::Ordering::Relaxed),
-        ))
+        Ok((result, pool, found, walk))
     }
 }

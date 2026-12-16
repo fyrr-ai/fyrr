@@ -14,8 +14,8 @@ use fyrr_core::http_api::{
 };
 use fyrr_core::limits::mcp::MAX_HIGHLIGHTS;
 use fyrr_core::mcp::{
-    AggregateOutput, FetchOutput, MCP_CONTRACT_VERSION, RecallOutput, SearchOutput, ToolError,
-    error_codes, tools_list,
+    AggregateOutput, FetchOutput, MCP_CONTRACT_VERSION, RecallOutput, SearchDiagnostics,
+    SearchOutput, ToolError, error_codes, tools_list,
 };
 use fyrr_core::provider::SDK_SERIES;
 use fyrr_core::publication::{HistoryCut, PolicyArtifact};
@@ -218,7 +218,7 @@ fn openapi() -> Value {
         "/v1/namespaces/{namespace}/query": {"post": operation(
             "reader",
             "Search the namespace: the `search` tool as JSON",
-            "an API key with the `read` role, or an OIDC user",
+            "an API key with the `read` role, or an OIDC user. Diagnostics require an API key with both `admin` and `read`",
             "Error",
             Some(requests.subschema_for::<QueryRequest>()),
             answers.subschema_for::<SearchOutput>(),
@@ -271,7 +271,9 @@ fn openapi() -> Value {
     // The reader counts every bounded string of a request in bytes
     // (`bounded_text`), as `tools/list` states it.
     schemas.values_mut().for_each(length_in_bytes);
+    let diagnostics = answers.subschema_for::<SearchDiagnostics>();
     schemas.extend(answers.take_definitions(false));
+    schemas.get_mut("Telemetry").unwrap()["properties"]["diagnostics"] = json!(diagnostics);
     // The query route also answers what `fields` asks for. The MCP schema of a
     // hit leaves these out (`schemars(skip)`) to keep `tools/list` small.
     let hit = schemas

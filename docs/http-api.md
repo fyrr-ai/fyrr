@@ -67,7 +67,8 @@ spend limits are per process: every namespace charges the same counters.
 alone. `list_filters` has no JSON route.
 
 `query`, `fetch`, `aggregate` and [`prewarm`](#prewarm), like `/mcp`, need the `read` role of an
-[API key](identity.md#identityapi_keys); [`recall`](#recall) needs `admin` and `read`.
+[API key](identity.md#identityapi_keys). [`recall`](#recall) and
+[search diagnostics](#executed-search-path) need `admin` and `read`.
 Users signed in through OIDC hold `read` only. Other namespaces than the configured one are for API keys: an OIDC
 user reads the configured namespace through the path and answers `503
 authorization_unavailable` for any other. An API key opens a namespace where
@@ -376,6 +377,83 @@ before retrying. Empty selections need no embedding.
 Text still guides excerpts and optional [reranking](#fusion-and-reranking).
 Send `"rerank":{"enabled":false}` to disable the configured reranker.
 These choices affect reads only. Stored rows still need vectors.
+
+### Executed search path
+
+Set `"diagnostics":true` on a single ranked HTTP `query` with an API key
+that has both `admin` and `read`. The usual row permissions apply. An OIDC
+user or a key missing either role gets `403 forbidden`. Listings, `queries`
+and `sub_queries` reject the opt-in. MCP has no such argument.
+
+Read `metadata.publication_id` for the publication searched and
+`metadata.degraded` for lanes lost to failures. With hits,
+`metadata.telemetry.diagnostics` describes the executed path of that same
+request. Only the lexical and dense lanes that ran appear. A lexical lane can retain
+zero rows while dense search returns hits. An empty answer suppresses all
+diagnostics. The extra bytes count toward the response budget.
+
+| Field in diagnostics | Meaning |
+| --- | --- |
+| `lexical.candidate_limit`, `dense.candidate_limit` | Maximum rows before boosts and grouping, 200 and 75 respectively. |
+| `retained` | Rows kept by that lane. When `lexical.direct_page` is true the lane returned the ranked page directly, already limited to the requested size. |
+| `filter` | How the reader constrained the lane, including authorization. `row_mask`, `sql` or `sql_and_row_mask` for a scan or native index prefilter, `selected_rows` for scoring selected row IDs and `partition_routing` for the partition walk. |
+| `dense.route` | `indexed` for an index search (which can include a flat tail), `exact_requested` for explicit `exact: true`, or `exact_fallback` for an automatic flat search, including a selective filter or a short index answer. |
+| `widened` | A wider lexical window or dense candidate pool was used. A filtered vector search can choose the larger pool on its first pass. |
+| `rerank` | Whether reranking ran, including attempts that degraded. |
+| `dense.probes_widened`, `dense.probes_cut_short` | A reader partition walk exceeded `nprobes` in a segment, or stopped early at the configured widening bound, respectively. Both are false without such a walk. |
+
+The neighboring `lexical_candidates_fetched` and `dense_candidates_fetched`
+counters include work such as lookahead, refinement and repeated fetches.
+A missing counter means zero. Counts are per lane, so a row may appear in
+both. The response includes no predicate text, provider times or embedding
+cache status.
+
+#### Filter versus boost
+
+From the repository root with `fyrr` on `PATH`, run this in Bash. The
+[guide setup](../examples/guides/start) creates a private local deployment.
+Each short document matches both the word and the supplied unit vector.
+The long guide has a weaker text match and an orthogonal vector.
+
+```sh
+(
+  set -euo pipefail
+  source examples/guides/start
+  trap fyrr_stop EXIT
+
+  write_rows() {
+    curl -fsS "$WRITER/v1/namespaces/restore-demo/documents" \
+      -H "Authorization: Bearer $WRITE_KEY" -H 'Content-Type: application/json' --data-binary @-
+  }
+  jq -n '
+    def unit($i): [range(1024) | if . == $i then 1 else 0 end];
+    {settings:{attributes:{authority:"int"}}, upserts:
+      [{id:"guide", text:("restore" + (" notes" * 60)), vector:unit(1), authority:100}] +
+      [range(199) | {id:("short-" + tostring), text:"restore", vector:unit(0), authority:0}]}
+  ' | write_rows
+
+  search_rows() {
+    jq -n --argjson extra "$1" '
+      {query:"restore", vector:([1] + [range(1023) | 0]), limit:75,
+       output:"metadata", consistency:"strong", diagnostics:true} + $extra' |
+    curl -fsS "$READER/v1/namespaces/restore-demo/query" \
+      -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' --data-binary @- |
+    jq '{first:.hits[0].root_id, guide_rank:([.hits[].root_id] | index("guide") | if . then .+1 else null end),
+         publication:.metadata.publication_id, work:.metadata.telemetry}'
+  }
+  boost='{"boosts":[{"function":"attribute","attribute":"authority","weight":100,"midpoint":1}]}'
+  search_rows "$boost"
+  jq -n '{upserts:[{id:"short-199", text:"restore", vector:([1]+[range(1023)|0]), authority:0}]}' | write_rows
+  search_rows "$boost"
+  search_rows '{"filter":{"field":"authority","op":"eq","value":100}}'
+)
+```
+
+With 199 short documents, the guide survives as lexical candidate 200
+and the boost puts it first. With 200 short documents, the guide misses
+both cutoffs. Even a fetch of 201 rows leaves only 200 lexical and 75 dense
+candidates for ranking. The hard filter selects the guide before either
+cutoff, so it wins without a boost.
 
 ## Sub-queries
 

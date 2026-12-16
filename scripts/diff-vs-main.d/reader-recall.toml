@@ -66,3 +66,7 @@ snapshot = false
 name = "stop the reader"
 stop = "reader"
 snapshot = false
+
+[[expect]]
+match = '^measure the same grant on demand \| (request GET ok|requests by kind GET) api-keys\.json: 4 -> 3$'
+why = "The namespace precheck reads one API key snapshot for both admin and read. The later grant checks still run."

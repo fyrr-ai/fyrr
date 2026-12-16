@@ -432,6 +432,8 @@ count, also when the request waits for one. `s3_requests` counts from the start 
 
 Search responses omit `stage_us` and `rerank_us` and keep `queue_wait_ms`
 at zero to avoid exposing shared query-embedding cache activity.
+Operators can inspect [the executed search path](http-api.md#executed-search-path)
+on a single HTTP query. MCP search omits these diagnostics.
 For fetch and filter-list responses, stage timers are inclusive of their
 children and must not be summed; `total` starts when the complete input frame
 arrives and ends before protocol output. Telemetry contains no user data.

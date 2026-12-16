@@ -46,6 +46,18 @@ async fn identity_http_refusals_keep_the_values_of_the_request_private_on_storag
     let value = sentinels.mark("refused-value");
     let key = sentinels.mark("refused-key");
     let query = format!("/v1/namespaces/{namespace}/query");
+    refusal(
+        post(
+            &reader,
+            &token,
+            &query,
+            &json!({"query":"x","diagnostics":true}),
+        )
+        .await,
+        403,
+        "forbidden",
+    )
+    .await;
     let mut unknown = json!({"query": "x"});
     unknown[&key] = json!(value);
     // A value of another type under a member the schema declares, at the top

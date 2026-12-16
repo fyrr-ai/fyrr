@@ -207,9 +207,71 @@ pub enum Lane {
     Rerank,
 }
 
+/// Executed path of a single HTTP search. Only lanes that ran are present.
+/// The publication and degraded lanes are in the enclosing response metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SearchDiagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lexical: Option<LexicalExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dense: Option<DenseExecution>,
+    /// The reranking stage ran, including attempts that degraded.
+    pub rerank: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LexicalExecution {
+    pub candidate_limit: usize,
+    /// Rows handed to ranking, or the final page for a direct BM25 page.
+    pub retained: usize,
+    pub filter: SearchFilter,
+    /// The lexical lane ranked and returned the requested page directly.
+    pub direct_page: bool,
+    /// Another window was fetched for ties or repeated rows.
+    pub widened: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DenseExecution {
+    pub candidate_limit: usize,
+    /// Rows handed to ranking after refinement.
+    pub retained: usize,
+    pub route: VectorRoute,
+    pub filter: SearchFilter,
+    /// A partition walk took more than nprobes in at least one segment.
+    pub probes_widened: bool,
+    /// The configured widening bound stopped a walk early.
+    pub probes_cut_short: bool,
+    /// A larger candidate pool was used for refinement or a tie retry.
+    pub widened: bool,
+}
+
+/// How the answering vector search obtained its candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorRoute {
+    Indexed,
+    ExactRequested,
+    ExactFallback,
+}
+
+/// Selection applied by the reader, including authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchFilter {
+    RowMask,
+    Sql,
+    SqlAndRowMask,
+    SelectedRows,
+    PartitionRouting,
+}
+
 /// Bounded per-request telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Telemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub diagnostics: Option<Box<SearchDiagnostics>>,
     /// Rerank preparation and concurrent provider wait, separate from retrieval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_us: Option<u64>,

@@ -223,7 +223,7 @@ async fn an_unindexed_tail_is_scored_flat_and_never_returns_a_row_the_caller_may
             &attributes
         ));
         let scored = async |predicate| {
-            let (found, _, _) = PreparedReader::lexical(
+            let (found, ..) = PreparedReader::lexical(
                 &dataset,
                 &eligible,
                 predicate,
@@ -347,7 +347,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         // The first call reads the index; the second has it in memory.
         lexical().await;
         store.io_stats_incremental();
-        let (found, searched, bound) = lexical().await;
+        let (found, searched, bound, _) = lexical().await;
         let read = store.io_stats_incremental();
 
         // One search of the bound with the keys, as a lane without the loop.
@@ -401,7 +401,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
 
         if matches!(query, "beacon" | "gamma") {
             // Tied and untied pages in a batch share the same payload read.
-            let (page, _, _) = PreparedReader::lexical(
+            let (page, ..) = PreparedReader::lexical(
                 &dataset,
                 &eligible,
                 None,
@@ -498,7 +498,7 @@ async fn a_lexical_refill_skips_already_ranked_array_rows() {
             .await
             .unwrap();
         let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1]));
-        let (found, fetched, bound_hits) = PreparedReader::lexical(
+        let (found, fetched, bound_hits, _) = PreparedReader::lexical(
             &dataset,
             &eligible,
             None,
@@ -553,7 +553,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
         &dataset.load_indices().await.unwrap(),
         &TextMatch::default(),
     ));
-    let (masked, _, _) = PreparedReader::lexical(
+    let (masked, ..) = PreparedReader::lexical(
         &dataset,
         &eligible,
         None,
@@ -646,7 +646,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
     let tail_id = dataset.manifest().fragments.last().unwrap().id << 32;
     let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([tail_id]));
     let predicate = "root_id = 'tail-00'";
-    let (masked, _, _) = PreparedReader::lexical(
+    let (masked, ..) = PreparedReader::lexical(
         &dataset,
         &eligible,
         Some(predicate),
@@ -687,7 +687,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
         observed(&sql),
         "tail scores preserve SQL admission"
     );
-    let (unfiltered, _, _) = PreparedReader::lexical(
+    let (unfiltered, ..) = PreparedReader::lexical(
         &dataset,
         &eligible,
         None,
