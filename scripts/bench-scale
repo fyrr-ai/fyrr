@@ -1054,15 +1054,16 @@ def reader_caches(run, corpus, out):
         expected_calls = 0 if name in ("repeat", "supplied") else 1
         if count != len(samples) or count != expected_calls:
             raise SystemExit(
-                f"{name}: expected {expected_calls} provider calls, got {count}"
+                f"{name}: expected calls={expected_calls}, "
+                f"observed calls={count}, timing samples={len(samples)}"
             )
         if samples:
             inputs, vector, _ = samples[0]
             if inputs != [text]:
                 raise SystemExit(f"{name}: unexpected provider input")
-        hits = ids(answer)
+        hits = [(hit["root_id"], hit["score"]) for hit in answer["hits"]]
         if expected_hits is not None and hits != expected_hits:
-            raise SystemExit(f"{name}: different ranked hits")
+            raise SystemExit(f"{name}: different ranked IDs or scores")
         if started is not None:
             sample.setdefault("since_start", []).append(answered - started)
         record(sample, took, {k: v - before[k] for k, v in after.items()})

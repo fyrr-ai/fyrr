@@ -550,10 +550,12 @@ background work such as warming. Query cases also count embedding POSTs
 through writing the reply. Embedding and retrieval can overlap, so subtracting
 provider time from query latency cannot isolate retrieval.
 
-Use only successful runs. The driver exits with a partial report on errors,
-including changed publications, degraded answers, different ranked IDs within
-a triple or unexpected provider calls. It expects one call for each first or
-unseen text and zero for repeats and supplied vectors.
+Use only successful runs. The driver stops at the first error and writes a
+partial report. The `errors` field flags a failed case and cannot estimate
+an error rate. A changed publication, degraded answer, different ranked IDs
+or scores within a triple, or unexpected provider activity stops the run.
+Expect one call for each first or unseen text and zero for repeats and
+supplied vectors.
 
 #### Tune vector search for a namespace
 
