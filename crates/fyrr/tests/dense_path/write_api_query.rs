@@ -604,7 +604,8 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
     .await;
     assert_eq!(roots(&by_text), ["b", "c"]);
     for hit in by_text.1["hits"].as_array().unwrap() {
-        assert!(hit["distance"].is_number() && hit.get("lexical_score").is_none());
+        assert!(hit.get("lexical_score").is_none());
+        assert_eq!(hit["score"], json!(-hit["distance"].as_f64().unwrap()));
     }
     assert!(
         by_text.1["metadata"]["telemetry"]

@@ -362,8 +362,10 @@ and the negative distance for `vector`.
 
 With `vector`, failure to embed any required text fails the whole request,
 including a batch or fusion. Provider refusal returns `424 embedding_provider_refused`.
-An unavailable embedding (including disabled live embedding) returns
-`503 storage_unavailable`. Empty selections need no embedding.
+An unavailable embedding returns `503 storage_unavailable`. If
+`embedding.reader_live` is disabled, retrying the same text on that reader
+cannot help. Supply a vector for a single query or enable live embedding
+before retrying. Empty selections need no embedding.
 Text still guides excerpts and optional [reranking](#fusion-and-reranking).
 Send `"rerank":{"enabled":false}` to disable the configured reranker.
 These choices affect reads only. Stored rows still need vectors.
