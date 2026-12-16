@@ -189,13 +189,15 @@ async fn prepared_timeout_names_flag_and_rerun_preserves_durable_work_on_storage
 }
 
 /// A failed worker as the service logged it: the service's clock at the
-/// failure, when the service retries the source, the source and the closed
-/// code its worker reported.
+/// failure, when the service retries the source, the source, the closed
+/// code its worker reported and why its provider host did not start, if that
+/// was the failure.
 struct Failure {
     at: chrono::DateTime<chrono::Utc>,
     retry_at: chrono::DateTime<chrono::Utc>,
     source: String,
     code: String,
+    cause: Option<String>,
 }
 
 /// The service's failed workers so far, in the order it logged them. A line
@@ -222,6 +224,10 @@ fn failures(log: &Path) -> Vec<Failure> {
             retry_at: time(line, "retry_at="),
             source: field(line, "source="),
             code: field(line, "code="),
+            cause: line
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("cause="))
+                .map(str::to_owned),
         })
         .collect()
 }
@@ -439,5 +445,42 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
             .iter()
             .map(|failure| (&failure.source, &failure.code))
             .collect::<Vec<_>>()
+    );
+}
+
+/// A worker whose provider host cannot start logs why. The service starts with
+/// the connectors' Python, which is gone when the failed source is retried.
+#[test]
+#[ignore = "real service, workers and local storage; scripts/ci"]
+fn a_worker_whose_python_is_gone_logs_why_its_host_did_not_start() {
+    let fixture = Fixture::new("sentinel-failing", "raise");
+    let venv = fixture.sandbox.output().join("venv");
+    std::os::unix::fs::symlink(common::repo().join("connectors/.venv"), &venv).unwrap();
+    let log = fixture.sandbox.output().join("service.log");
+    let _service = Service(
+        fixture
+            .sandbox
+            .configured_command(&fixture.config, ["writer", "serve", "--jobs", "1"])
+            .env("VIRTUAL_ENV", &venv)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let failed = wait_for_failures(&log, 1);
+    assert_eq!(
+        (failed.code.as_str(), failed.cause.as_deref()),
+        ("provider_failure", None)
+    );
+    std::fs::remove_file(&venv).unwrap();
+    hold_until_retry(1, &failed, 60);
+    let failed = wait_for_failures(&log, 2);
+    assert_eq!(
+        (
+            failed.source.as_str(),
+            failed.code.as_str(),
+            failed.cause.as_deref()
+        ),
+        ("fixture", "provider_invalid", Some("python_unavailable"))
     );
 }

@@ -246,6 +246,7 @@ async fn an_interpreter_without_pyarrow_ends_at_start_as_one_without_the_sdk() {
         .unwrap();
     std::fs::remove_dir_all(&shadow).unwrap();
     assert_eq!(error, StartError::SdkUnavailable);
+    assert_eq!(error.code(), "sdk_unavailable");
 }
 
 #[tokio::test]

@@ -46,7 +46,14 @@ Setting a deployment up (topology, images, scheduling) is in
 - `fyrr writer serve` logs a failed sync worker as
   `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE`:
   `code` is the closed code the worker's report names, or `timed_out` or
-  `worker_failure` when it has none it may name.
+  `worker_failure` when it has none it may name. When the worker's provider
+  host did not start (`provider_invalid` before any kind ran,
+  `provider_failure` for a kind), the line ends in `cause=CAUSE`:
+  `python_unavailable` (no Python 3.11 or newer found), `sdk_unavailable` (the
+  connector SDK or pyarrow cannot be imported), `protocol_mismatch` (the
+  installed SDK speaks another host protocol) or `python_failure`. Run
+  `fyrr config check` to diagnose the installation. The `writer sync`
+  report does not include the service log's `cause` field.
 - `fyrr writer serve` logs a failed maintenance turn as
   `writer_service event=maintenance_failed namespace=NAME code=CODE`: the
   namespace and the closed code of the error, never its text.
@@ -385,9 +392,10 @@ after a delete and again when the versions are `purge_window` old.
 
 A sync worker keeps a disposable SQLite index per command. Provide a
 writable `TMPDIR` or writable mirror parent; there is no working-directory
-fallback. Scratch or disk failures report `restore_working_space_exhausted`,
-as does a `fyrr-writer-<uid>` directory there that is not
-[private to the writer's user](security.md#private-local-directories).
+fallback. A sync worker that cannot use it (no space, an I/O, SQLite or
+ownership failure, or a `fyrr-writer-<uid>` directory there that is not
+[private to the writer's user](security.md#private-local-directories))
+reports `scratch_unavailable`.
 Cleanup preserves pending work, the envelope at the watermark of each source and
 kind, and the parts of a listing whose last part is not taken yet, unless the listing
 is refused or replaced or its source is retired. Repeat commands for further cleanup.
