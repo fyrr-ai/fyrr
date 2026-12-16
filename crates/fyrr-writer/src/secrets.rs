@@ -382,10 +382,18 @@ pub(crate) async fn resolve(config: &Config, reference: &SecretRef) -> Result<St
             .map_err(|_| WriterError::CredentialUnavailable)
     }
 }
-/// Resolved credential values, as (environment variable, value).
-pub(crate) type Credentials = Vec<(String, String)>;
+/// What a source's provider host gets of the environment: the names its
+/// `settings` and `scope` reference.
+#[derive(Debug, Default)]
+pub(crate) struct Credentials {
+    /// The referenced stored credentials, as (environment variable, value),
+    /// sent to the host after it starts.
+    pub(crate) stored: Vec<(String, String)>,
+    /// The other referenced names, which the host inherits from the worker.
+    pub(crate) inherited: Vec<String>,
+}
 
-/// The stored credentials that `source` references, for its provider process's
+/// The environment references of `source`, for its provider process's
 /// environment. Invoked only inside the already isolated worker, before any
 /// provider runs.
 pub(crate) fn worker_credentials(
@@ -393,33 +401,27 @@ pub(crate) fn worker_credentials(
     source: &str,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<Credentials> {
-    if config.writer.credentials.is_empty() {
-        return Ok(Vec::new());
-    }
-    let source = config
-        .sources
-        .iter()
-        .find(|s| s.id == source)
-        .ok_or(WriterError::SourceUnavailable)?;
+    let mut credentials = Credentials::default();
+    // A source that is not configured has nothing to pass on: its sync
+    // reports it as invalid before any host starts.
+    let Some(source) = config.sources.iter().find(|s| s.id == source) else {
+        return Ok(credentials);
+    };
     let mut found = Vec::new();
     for table in [&source.settings, &source.scope] {
         fyrr_core::config::env_references("", table, &mut found);
     }
     let referenced: std::collections::BTreeSet<_> =
         found.into_iter().map(|(_, name)| name).collect();
-    let mut values = Vec::new();
-    for env in config
-        .writer
-        .credentials
-        .keys()
-        .filter(|env| referenced.contains(*env))
-    {
-        values.push((
-            env.clone(),
-            runtime.block_on(resolve(config, &SecretRef { env: env.clone() }))?,
-        ));
+    for env in referenced {
+        if config.writer.credentials.contains_key(&env) {
+            let value = runtime.block_on(resolve(config, &SecretRef { env: env.clone() }))?;
+            credentials.stored.push((env, value));
+        } else {
+            credentials.inherited.push(env);
+        }
     }
-    Ok(values)
+    Ok(credentials)
 }
 
 #[cfg(test)]

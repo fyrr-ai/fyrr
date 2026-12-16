@@ -14,9 +14,11 @@ Serving many users over HTTP is in [HTTP login and users](http-users.md).
 ## Trust boundaries
 
 - **Provider code is trusted.** Connector providers are Python packages that
-  run with the writer's user and credentials. fyrr isolates them in worker
-  processes for robustness (below), not as a sandbox. Install only providers
-  you would run as that user.
+  run with the writer's user. fyrr isolates them in worker processes for
+  robustness (below), not as a sandbox, and gives each only the environment
+  variables its source references and an allow-list
+  ([worker isolation](#worker-isolation)), but a provider can still read what
+  that user can read. Install only providers you would run as that user.
 - **Text leaves the deployment for embedding and reranking.** The writer
   sends document text to the configured embeddings endpoint; readers with
   `embedding.reader_live = true` send query text after authorization; an
@@ -324,10 +326,38 @@ and closes every other inherited descriptor, before `.pth` files,
 forks closes the socket too, site code included. Start-up code can see the
 socket as an open descriptor that no child inherits.
 
+The host starts with an environment built from an allow-list, not with the
+worker's. A variable of the worker reaches the host when its name is on the
+list or when the host's own source references it in `settings` or `scope`.
+The list: `PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`, `VIRTUAL_ENV`,
+`LD_LIBRARY_PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `ALL_PROXY` in
+both cases, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`,
+`CURL_CA_BUNDLE`, and every name starting with `LC_` or `PYTHON`. The two
+prefixes match by name alone: a variable such as `PYTHON_SERVICE_KEY` or
+`LC_SERVICE_KEY` reaches every host, discovery hosts included, whatever it
+holds. The one exception is a sync host whose source references a stored
+credential of that name: it starts without the worker's value and receives
+the stored one after the handshake. Give the deployment's secrets names
+outside the list. The worker's own variables (`FYRR_WORKER_RESULT`, `FYRR_WORKER_MEMORY`,
+`FYRR_WRITER_EMBEDDING_CAP`) never reach a host. Everything else stays out,
+among it the deployment's keys (`identity.encryption_key`,
+`identity.hashing_key`), the storage, embedding and rerank credentials,
+`AWS_*` and another source's references, unless the source references them
+itself.
+
+Variables that libraries read on their own no longer reach a provider unless
+its source references them in a field of the provider's schema, among them
+`GOOGLE_APPLICATION_CREDENTIALS`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
+`AWS_ROLE_ARN`, `AWS_REGION`, `KRB5*`, `OPENSSL_CONF`, `NETRC` and
+`XDG_CACHE_HOME`. Installing provider wheels when the container starts
+(`FYRR_PROVIDER_WHEELS`, `docker/fyrr-entrypoint`) runs `pip` before `fyrr`,
+with the container's whole environment, so the start-up files of wheels
+already installed run with it too.
+
 Stored credentials a source references are sent to the host after it starts
-and set in its environment before the SDK imports any provider code; their
-names are removed from the environment the host inherits, so they are not in
-its initial environment. `fyrr-core` owns the name rule (`config check`
+and set in its environment before the SDK imports any provider code; they
+are not in its initial environment, even under a name on the allow-list.
+`fyrr-core` owns the name rule (`config check`
 refuses a referenced stored credential named `PATH`, `VIRTUAL_ENV`,
 `PYTHON*` or `LD_*`, or over 256 bytes, naming the key); the worker checks the
 names and the values, which only it can know, once before it starts the host,

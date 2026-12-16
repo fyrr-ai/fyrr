@@ -707,7 +707,7 @@ mod providers {
         let mut sentinels = Sentinels::new();
         let sandbox = Sandbox::new("cli-isolation");
         let fixture = sandbox.input("docs.json", &provider_fixture(&mut sentinels));
-        let pids = sandbox.output().join("pids");
+        let pids = fixture.with_file_name("pids");
         std::fs::create_dir_all(&pids).unwrap();
         let modes = [
             (
@@ -732,7 +732,6 @@ mod providers {
         let path = sandbox.input("fyrr.toml", &config_with(&config));
         let started = std::time::Instant::now();
         let output = common::fyrr()
-            .env("FYRR_TEST_PID_DIR", &pids)
             .args(["--config", &config_arg(&path)])
             .args([
                 "writer",
@@ -972,6 +971,124 @@ mod providers {
                 assert!(!stderr.contains("pip install fyrr-connectors"), "{stderr}");
                 assert!(!stderr.contains("the worker failed"), "{stderr}");
             }
+        }
+    }
+
+    /// A provider's environment is exactly the allow-listed variables the
+    /// writer has and those its own source references: never the deployment's
+    /// keys, storage credentials, another source's references, the worker's
+    /// own variables or anything else. A discovery or metadata host has no
+    /// source, so it gets the allow-listed ones alone.
+    #[test]
+    fn a_provider_sees_only_the_allow_list_and_its_sources_references() {
+        let sandbox = Sandbox::new("cli-provider-environment");
+        let fixtures = ["a", "b", "c"].map(|id| sandbox.input(&format!("{id}.json"), "{}"));
+        let hosts = sandbox.output().join("hosts");
+        std::fs::create_dir_all(&hosts).unwrap();
+        // Site code that every host runs at start-up, before the SDK: it
+        // records the names in its environment as `<job>-<source>-<pid>`.
+        let module = sandbox.input(
+            "sitecustomize.py",
+            &format!(
+                "import os\nfrom pathlib import Path\n\
+                 a = Path(f'/proc/{{os.getppid()}}/cmdline').read_bytes().split(b'\\0')\n\
+                 if b'__worker' in a:\n    \
+                 job = a[a.index(b'__worker') + 1].decode()\n    \
+                 source = a[a.index(b'--source') + 1].decode() if b'--source' in a else ''\n    \
+                 Path({:?}, f'{{job}}-{{source}}-{{os.getpid()}}')\
+                 .write_text('\\n'.join(sorted(os.environ)))\n",
+                hosts.display().to_string()
+            ),
+        );
+        let mut sources = String::new();
+        // `c` references a variable of the worker's own, which no host gets.
+        for (fixture, reference) in
+            fixtures
+                .iter()
+                .zip(["SOURCE_A_TOKEN", "SOURCE_B_TOKEN", "FYRR_WORKER_MEMORY"])
+        {
+            let id = fixture.file_stem().unwrap().to_str().unwrap();
+            let access = format!("access = {{ env = \"{reference}\" }}");
+            sources.push_str(&source(id, "sentinel-secret", fixture, &access));
+        }
+        let config = sandbox.input("fyrr.toml", &config_with(&sources));
+        let python_path = format!(
+            "{}:{}",
+            common::test_providers().display(),
+            module.parent().unwrap().display()
+        );
+        let venv = common::repo().join("connectors/.venv");
+        let allowed = [
+            ("PATH", std::env::var("PATH").unwrap()),
+            ("HOME", sandbox.output().display().to_string()),
+            ("LANG", "C.UTF-8".to_owned()),
+            ("LC_MESSAGES", "C.UTF-8".to_owned()),
+            ("TZ", "UTC".to_owned()),
+            ("TMPDIR", std::env::temp_dir().display().to_string()),
+            ("VIRTUAL_ENV", venv.display().to_string()),
+            ("PYTHONPATH", python_path),
+            ("PYTHONDONTWRITEBYTECODE", "1".to_owned()),
+            ("LD_LIBRARY_PATH", "/nonexistent".to_owned()),
+            ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+            ("no_proxy", "*".to_owned()),
+            ("SSL_CERT_FILE", "/nonexistent/ca.pem".to_owned()),
+            ("REQUESTS_CA_BUNDLE", "/nonexistent/ca.pem".to_owned()),
+        ];
+        let output = common::fyrr()
+            .env_clear()
+            .envs(allowed.iter().map(|(name, value)| (name, value)))
+            .env("FYRR_IDENTITY_KEY", common::SANDBOX_IDENTITY_KEY)
+            .env("FYRR_ENCRYPTION_KEY", common::SANDBOX_ENCRYPTION_KEY)
+            .env("AWS_SECRET_ACCESS_KEY", "storage")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("UNRELATED_VARIABLE", "unrelated")
+            .env("SOURCE_A_TOKEN", "a")
+            .env("SOURCE_B_TOKEN", "b")
+            .args(["--config", &config_arg(&config)])
+            .args(["writer", "sync", "--dry-run"])
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&output);
+        // `c` fails: its reference does not reach its provider.
+        assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+        let names = |path: &Path| -> std::collections::BTreeSet<String> {
+            let text = std::fs::read_to_string(path).unwrap();
+            text.lines().map(str::to_owned).collect()
+        };
+        let expected = |reference: Option<&str>| -> std::collections::BTreeSet<String> {
+            let mut names: std::collections::BTreeSet<String> =
+                allowed.iter().map(|(name, _)| (*name).to_owned()).collect();
+            names.extend(reference.map(str::to_owned));
+            names
+        };
+        for (fixture, reference) in
+            fixtures
+                .iter()
+                .zip([Some("SOURCE_A_TOKEN"), Some("SOURCE_B_TOKEN"), None])
+        {
+            let content = names(&fixture.with_extension("environ"));
+            assert_eq!(content, expected(reference), "{}", fixture.display());
+        }
+        // Every host as it started: the listing (`discover`) and metadata
+        // workers' with the list alone, each source's with its own reference.
+        let mut records = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&hosts).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let [job, source, _pid] = name.splitn(3, '-').collect::<Vec<_>>()[..] else {
+                panic!("{name}");
+            };
+            let reference = match (job, source) {
+                ("sync", "a") => Some("SOURCE_A_TOKEN"),
+                ("sync", "b") => Some("SOURCE_B_TOKEN"),
+                ("sync", "c") | ("discover" | "metadata", "") => None,
+                _ => panic!("{name}"),
+            };
+            assert_eq!(names(&path), expected(reference), "{name}");
+            records.insert(format!("{job}-{source}"));
+        }
+        for record in ["discover-", "metadata-", "sync-a", "sync-b", "sync-c"] {
+            assert!(records.contains(record), "{record} missing: {records:?}");
         }
     }
 

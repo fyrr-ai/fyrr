@@ -534,6 +534,9 @@ fn reader(config: &Config, error: &mut impl FnMut(&str, String)) {
             error(path, message);
         }
     }
+    if !reader.probe_widening.is_finite() || !(0.0..=1.0).contains(&reader.probe_widening) {
+        error("reader.probe_widening", "must be between 0 and 1".into());
+    }
     for (name, tuning) in &reader.vector_search {
         if !is_namespace_name(name) {
             error(

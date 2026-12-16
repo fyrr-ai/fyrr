@@ -3257,7 +3257,7 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0,
-            "description": "Unresolved dense cutoff ties at the fixed fetch bound (zero or one)."
+            "description": "Unresolved dense cutoff ties, at most one per dense search: at the\nfixed fetch bound, or in the last pass of a search whose partition\nwalk `reader.probe_widening` cut short. A request that runs several\ndense searches, such as one with sub-queries, adds theirs."
           },
           "s3_requests": {
             "type": "integer",

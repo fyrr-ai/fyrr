@@ -733,13 +733,25 @@ mod providers {
     /// The version the `sentinel-versioned` distribution reports instead of one.
     const VERSION_SENTINEL: &str = "SENTINEL-VERSION";
 
+    /// A `PYTHONPATH` with the test providers and a `fyrr_test_metadata`
+    /// module of `source`, which steers their metadata callables.
+    fn metadata_controls(sandbox: &Sandbox, source: &str) -> String {
+        let module = sandbox.input("fyrr_test_metadata.py", source);
+        format!(
+            "{}:{}",
+            common::test_providers().display(),
+            module.parent().unwrap().display()
+        )
+    }
+
     /// Invalid or raising provider metadata with markers in it.
     #[test]
     fn provider_listing_never_prints_metadata_values() {
         let mut sentinels = Sentinels::new();
         let sandbox = Sandbox::new("privacy-metadata");
         let marker = sentinels.mark("metadata");
-        let env = [("FYRR_TEST_METADATA_MARKER", marker.as_str())];
+        let path = metadata_controls(&sandbox, &format!("MARKER = {marker:?}\n"));
+        let env = [("PYTHONPATH", path.as_str())];
         let output = sandbox.run(["writer", "providers"], &env);
         let (stdout, _) = common::text(&output);
         assert_eq!(output.status.code(), Some(1), "{stdout}");
@@ -1070,7 +1082,8 @@ mod providers {
             "fyrr.toml",
             &config_with(&source("healthy", "sentinel-docs", &fixture, "")),
         );
-        let env = [("FYRR_TEST_METADATA_ABORT", "1")];
+        let path = metadata_controls(&sandbox, "ABORT = True\n");
+        let env = [("PYTHONPATH", path.as_str())];
         let output = sandbox.run(["writer", "providers"], &env);
         assert_eq!(output.status.code(), Some(1));
         let (stdout, _) = common::text(&output);
