@@ -53,16 +53,16 @@ enum Cell {
 }
 
 impl Cell {
-    fn json(&self) -> Value {
+    fn into_json(self) -> Value {
         match self {
-            Self::Int(value) => (*value).into(),
-            Self::Uint(value) => (*value).into(),
+            Self::Int(value) => value.into(),
+            Self::Uint(value) => value.into(),
             Self::Float(value) => float_json(value.0),
-            Self::Bool(value) => (*value).into(),
-            Self::Text(value) => value.clone().into(),
-            Self::Time(micros) => chrono::DateTime::from_timestamp_micros(*micros)
+            Self::Bool(value) => value.into(),
+            Self::Text(value) => value.into(),
+            Self::Time(micros) => chrono::DateTime::from_timestamp_micros(micros)
                 .map_or(Value::Null, |time| McpTime(time).to_string().into()),
-            Self::Uuid(bytes) => format_uuid(*bytes).into(),
+            Self::Uuid(bytes) => format_uuid(bytes).into(),
         }
     }
 }
@@ -325,7 +325,7 @@ impl Measure {
     }
 
     #[allow(clippy::cast_precision_loss)] // an average is a float
-    fn finish(&self, acc: &Acc) -> Value {
+    fn finish(&self, acc: Acc) -> Value {
         match self.op {
             AggregateOp::Count => acc.count.into(),
             _ if acc.count == 0 => Value::Null,
@@ -345,9 +345,7 @@ impl Measure {
                 Some((_, AttributeType::Float)) => float_json(acc.float),
                 _ => float_json(acc.int as f64 / acc.count as f64),
             },
-            AggregateOp::Min | AggregateOp::Max => {
-                acc.best.as_ref().map_or(Value::Null, Cell::json)
-            }
+            AggregateOp::Min | AggregateOp::Max => acc.best.map_or(Value::Null, Cell::into_json),
         }
     }
 }
@@ -491,11 +489,11 @@ impl<'m> Groups<'m> {
         self.groups
             .into_iter()
             .map(|(key, accs)| AggregateGroup {
-                key: key.iter().map(Cell::json).collect(),
+                key: key.into_iter().map(Cell::into_json).collect(),
                 values: self
                     .measures
                     .iter()
-                    .zip(&accs)
+                    .zip(accs)
                     .map(|(measure, acc)| measure.finish(acc))
                     .collect(),
             })
@@ -573,7 +571,7 @@ mod tests {
         for row in 0..batch.num_rows() {
             measure.add(&mut acc, &input, row).unwrap();
         }
-        measure.finish(&acc)
+        measure.finish(acc)
     }
 
     #[test]
