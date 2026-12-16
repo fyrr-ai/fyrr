@@ -180,8 +180,7 @@ def _secret_properties(schema, *, where="schema") -> list[tuple[str, Any]]:
         if visits < 0:
             refuse(
                 where,
-                f"secret schema traversal exceeds {SECRET_VISITS_MAX:,} visits, as the writer's"
-                " does, the last at " + place,
+                f"secret schema traversal exceeds {SECRET_VISITS_MAX:,} visits at {place}",
             )
         if depth > 64 or not isinstance(node, Mapping | bool):
             refuse(place, "secret schema traversal is invalid or exceeds 64 levels")
