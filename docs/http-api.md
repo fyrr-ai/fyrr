@@ -134,10 +134,11 @@ read nothing from object storage.
   holds, which makes no object-store request until the head is two
   [`version_check_interval`](reader-writer.md#reader)s old (one minute by default), and
   from a read of the head after that. An identity published meanwhile is read once. A
-  published revocation so binds these requests as it binds a query. Prewarm
-  requests that overlap use the newer snapshot of the same namespace. When
-  two reads see different incarnations, the reader checks again. If it still
-  cannot establish the current version, it returns `503 storage_unavailable`.
+  published revocation so binds these requests as it binds a query. When
+  overlapping prewarm requests share a pending namespace open, the reader
+  uses the newer snapshot. If the reads see different incarnations, the reader
+  checks again. If it still cannot establish the current version, it returns
+  `503 storage_unavailable`.
   While the namespace is open its version checks keep the head young. One for a namespace
   that is warm does nothing, or reads the head if the namespace was idle.
 - **Room.** It opens the namespace as a first query does, with a read of the head and the
