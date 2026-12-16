@@ -1172,16 +1172,18 @@ the request was published whole, or it was not and will not be, except that one
 whose publication was under way can still appear. `503 busy` says that nothing
 was written.
 
-Repeating a request upserts and deletes the same documents again and leaves the
-same documents as sending it once. Requests are applied in the order they are
-published, the last one wins. Requests on the same documents of a namespace, or
-with a filter write or settings, are published in the order the writer took them
-in; others may be published in another order, as each is ready: a repeat can overwrite a later change to the same
-IDs, and evaluates `delete_where` and `patch_where` against newer documents. A
-client that cannot accept that sends [conditions](#conditions), which are tested
-against what is stored when the repeat is applied. The shipped clients never
-repeat such a write by themselves. A
-request that was answered `200` is never refused later. A key revoked after a
+If the writer confirms publication after losing the storage acknowledgment,
+it returns the original filter counts. If the client loses the HTTP response
+and sends the request again, the writer treats it as a new write. It can
+overwrite later changes to the same IDs and evaluates `delete_where` and
+`patch_where` again, including against newly added documents. Use
+[conditions](#conditions) to guard changes by ID. Conditions do not guard
+filter writes. The shipped clients never retry a write with an unknown outcome.
+
+Requests are applied in publication order. The last one wins. The writer
+publishes requests on the same documents of a namespace, or with a filter
+write or settings, in the order it took them in. It may publish others as
+each is ready. A request answered `200` is never refused later. A key revoked after a
 request was accepted does not cancel it.
 
 Every non-SCIM route of the writer listener (`/v1/*`, `/admin/*` and unknown
