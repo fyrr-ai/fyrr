@@ -207,7 +207,7 @@ pub(super) enum DeleteOutcome {
 /// boundary every 64 deletes and ends when the head publishes; what it leaves,
 /// the next turn removes. Before it deletes from a chunk it reads the head in
 /// storage: it deletes nothing more once that names another holder, and never
-/// the manifest it names (#884). Returns `(deleted, outcome)`.
+/// the manifest it names. Returns `(deleted, outcome)`.
 pub(super) async fn superseded_history(
     config: &Config,
     lease: &LeaseGuard,

@@ -237,7 +237,7 @@ impl<'a> ContentWork<'a> {
             return Ok(());
         };
         // A step reads the stored state once for each run of a page of
-        // roots (#1096), and each envelope writes its own rows, as before.
+        // roots, and each envelope writes its own rows, as before.
         let mut roots = BTreeMap::<&str, Vec<String>>::new();
         let mut fragments = Vec::new();
         for run in crate::apply::StepState::runs(step) {

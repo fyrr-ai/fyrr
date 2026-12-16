@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // shortcut: Lance drops a segment once every row it answers for is gone, in the commit that
 // deletes them. A model lives only in its segments, so if the rows of the one segment a model
 // was trained into are all deleted before another step encodes against it (a run that stopped
-// right after training), the model is lost and a later step trains it again (#385).
+// right after training), the model is lost and a later step trains it again.
 pub(super) async fn newest_model(
     dataset: &Dataset,
     segments: &[(lance::table::format::IndexMetadata, Vec<u32>)],
@@ -297,7 +297,7 @@ pub(super) async fn vector_step(
     // half of what a step encodes against the largest model, and a write's one at most
     // 50,000 rows (`write::MAX_ROWS`, within an encode step up to 1,024 dimensions); a wider
     // vector column, or a write of long lists of a multi-vector one, can make one step encode
-    // more than its budget (#385).
+    // more than its budget.
     let (mut encode, mut replaces, mut rows) = (Vec::new(), Vec::new(), 0u64);
     let mut rest = None;
     for (segment, covered) in stale {
@@ -461,7 +461,7 @@ struct TaskConstraint {
     /// Whether the task builds an inverted/full-text index. At most one FTS
     /// build runs at a time so Lance's spawned tokenization workers
     /// (`LANCE_FTS_NUM_SHARDS = threads / 2`) cannot occupy every Tokio worker
-    /// thread and delay lease renewals (#1112).
+    /// thread and delay lease renewals.
     fts: bool,
 }
 

@@ -746,7 +746,7 @@ impl std::fmt::Debug for Mutation {
 /// How long a SCIM change may take to read what is published and write what
 /// it publishes, all but the head write. That write is not under it: once
 /// sent it is awaited, as a directory pull's is, since storage may take it
-/// after the response is lost (#1116).
+/// after the response is lost.
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 /// A change whose head write was sent and failed, while the release of the
 /// lease could not tell whether storage took it: it may be published or not.

@@ -894,7 +894,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Per #840, `order.arrive` is taken on byte-room acquisition so a sibling
+    /// `order.arrive` is taken on byte-room acquisition so a sibling
     /// write waits while an earlier upload is in flight, and proceeds as soon as
     /// the stalled upload fails or disconnects (bounded by `BODY_TIMEOUT`).
     #[tokio::test]

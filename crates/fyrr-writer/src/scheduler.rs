@@ -853,7 +853,7 @@ mod tests {
 
     /// A place skipped during a pull goes before an older place that was not skipped, such as one
     /// whose lease another process held: places go by the release they were skipped at, then by
-    /// arrival (R5.1; Opus on #983: M1).
+    /// arrival.
     #[tokio::test]
     async fn a_place_skipped_during_a_pull_goes_before_an_older_one_that_was_not() {
         let scheduler = Scheduler::new("a");
@@ -879,7 +879,7 @@ mod tests {
     }
 
     /// Two places skipped at the same release: the older one, ready now, is granted before the younger
-    /// one's reservation (Astra on #983).
+    /// one's reservation.
     #[tokio::test]
     async fn an_older_ready_place_goes_before_a_younger_reservation() {
         let scheduler = Scheduler::new("a");
