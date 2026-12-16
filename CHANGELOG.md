@@ -9,6 +9,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- `aggregate` and `list_filters` share a process-wide document deduplication
+  limit set by `reader.dedup_max_bytes` (default `128MiB`) within `reader.memory_max_bytes`.
+  A scan that cannot fit returns `busy` without partial counts.
 - `fyrr writer serve` logs why a sync worker's provider host did not start:
   its `event=worker_failed` line ends in `cause=python_unavailable`,
   `sdk_unavailable`, `protocol_mismatch` or `python_failure` after

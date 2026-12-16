@@ -49,6 +49,7 @@
         "probe_widening": 0.35,
         "mirror_max_bytes": 8589934592,
         "memory_max_bytes": "2304MiB",
+        "dedup_max_bytes": "128MiB",
         "version_check_interval": "30s"
       }
     },
@@ -1165,8 +1166,13 @@
         },
         "memory_max_bytes": {
           "$ref": "#/$defs/ByteSize",
-          "description": "Reader memory envelope used for native caches and generation reservations;\n128 MiB of it stay unused.",
+          "description": "Reader memory envelope for native caches, generation preparation and request headroom.",
           "default": "2304MiB"
+        },
+        "dedup_max_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "description": "Process-wide document deduplication limit for aggregate and list_filters.\nAt least 4 KiB and below memory_max_bytes. Counts whole 4 KiB pages.",
+          "default": "128MiB"
         },
         "version_check_interval": {
           "$ref": "#/$defs/Duration",

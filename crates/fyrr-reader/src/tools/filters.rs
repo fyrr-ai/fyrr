@@ -885,8 +885,6 @@ impl PreparedReader {
                 &["source_id", "root_id"]
             };
             let projection: BTreeSet<&str> = key.iter().chain(columns).copied().collect();
-            #[cfg(test)]
-            self.test_hooks.filter_scan.wait_once().await;
             let mut scan = self.dataset.scan();
             scan.project(&projection.into_iter().collect::<Vec<_>>())
                 .map_err(|_| IncompatibleIndex)?;
@@ -900,7 +898,7 @@ impl PreparedReader {
                 .try_into_stream()
                 .await
                 .map_err(|_| Self::scan_failed(&scan))?;
-            let mut seen = Documents::default();
+            let mut seen = Documents::new(&self.namespace.budget.dedup);
             let mut rows = Vec::new();
             let mut cost = 0;
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
@@ -914,6 +912,8 @@ impl PreparedReader {
                 } else {
                     new_documents(&batch, &mut seen, &mut rows)?;
                 }
+                #[cfg(test)]
+                self.test_hooks.filter_scan.wait_once().await;
                 if !rows.is_empty() {
                     visit(&batch, &rows)?;
                 }
@@ -992,19 +992,65 @@ impl PreparedReader {
 /// The documents a scan has visited, one allocation each: the bytes of their
 /// `source_id`, prefixed by its length so that no two documents share a key,
 /// and of their `root_id`.
-#[derive(Default)]
-struct Documents {
-    seen: std::collections::HashSet<Box<[u8]>>,
+struct Documents<'a> {
+    pool: &'a tokio::sync::Semaphore,
+    seen: HashSet<Box<[u8]>>,
     key: Vec<u8>,
+    retained: usize,
+    // Drop the keys and scratch space before returning their pages.
+    claim: Option<tokio::sync::SemaphorePermit<'a>>,
 }
-impl Documents {
-    /// Adds the document of `source` and `root`; whether it is new.
-    fn insert(&mut self, source: &str, root: &str) -> bool {
+impl<'a> Documents<'a> {
+    fn new(pool: &'a tokio::sync::Semaphore) -> Self {
+        Self {
+            pool,
+            seen: HashSet::new(),
+            key: Vec::new(),
+            // Two table control tails and allocation headers for both
+            // tables and both scratch buffers during growth.
+            retained: 128,
+            claim: None,
+        }
+    }
+
+    /// Reserve before either allocation. Keep the high-water claim through
+    /// the scan, including across batches. Never wait for another scan.
+    fn reserve(&mut self, extra: usize) -> Result<()> {
+        let pages = crate::generation::pages(self.retained + self.key.capacity() + extra);
+        let held = self.claim.as_ref().map_or(0, |p| p.num_permits());
+        if pages as usize > held {
+            let more = self
+                .pool
+                .try_acquire_many(pages - u32::try_from(held).map_err(|_| Busy)?)
+                .map_err(|_| Busy)?;
+            match &mut self.claim {
+                Some(claim) => claim.merge(more),
+                None => self.claim = Some(more),
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep a full key for equality, even when hashes collide.
+    fn insert(&mut self, source: &str, root: &str) -> Result<bool> {
+        // Allow four slots per key for the old and doubled hash tables
+        // during growth, including control bytes, plus allocation overhead.
+        const OVERHEAD: usize = 4 * (size_of::<Box<[u8]>>() + 1) + 32;
         self.key.clear();
+        let size = size_of::<usize>() + source.len() + root.len();
+        if size > self.key.capacity() {
+            self.reserve(size)?;
+            self.key.try_reserve_exact(size).map_err(|_| Busy)?;
+        }
         self.key.extend_from_slice(&source.len().to_le_bytes());
         self.key.extend_from_slice(source.as_bytes());
         self.key.extend_from_slice(root.as_bytes());
-        !self.seen.contains(self.key.as_slice()) && self.seen.insert(self.key.as_slice().into())
+        if self.seen.contains(self.key.as_slice()) {
+            return Ok(false);
+        }
+        self.reserve(size + OVERHEAD)?;
+        self.retained += size + OVERHEAD;
+        Ok(self.seen.insert(self.key.as_slice().into()))
     }
 }
 
@@ -1178,7 +1224,11 @@ impl<'a> FirstDocuments<'a> {
 /// `seen` does not hold yet, and adds them to `seen`. The records of a
 /// document mostly follow one another: a row of the same document as the row
 /// before it is seen, and is skipped without a lookup.
-fn new_documents(batch: &RecordBatch, seen: &mut Documents, rows: &mut Vec<usize>) -> Result<()> {
+fn new_documents(
+    batch: &RecordBatch,
+    seen: &mut Documents<'_>,
+    rows: &mut Vec<usize>,
+) -> Result<()> {
     rows.clear();
     let (sources, roots) = (strings(batch, "source_id")?, strings(batch, "root_id")?);
     for row in 0..batch.num_rows() {
@@ -1186,7 +1236,7 @@ fn new_documents(batch: &RecordBatch, seen: &mut Documents, rows: &mut Vec<usize
         if row > 0 && key == (sources.value(row - 1), roots.value(row - 1)) {
             continue;
         }
-        if seen.insert(key.0, key.1) {
+        if seen.insert(key.0, key.1)? {
             rows.push(row);
         }
     }

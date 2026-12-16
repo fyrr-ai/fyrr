@@ -15,7 +15,8 @@ fn batch(rows: &[(&str, &str, &str)]) -> RecordBatch {
 
 /// The `(root_id, project)` of each row the scan visits, over `batches` in order.
 fn visited(batches: &[RecordBatch]) -> Vec<(String, String)> {
-    let mut seen = Documents::default();
+    let pool = tokio::sync::Semaphore::new(1);
+    let mut seen = Documents::new(&pool);
     let (mut rows, mut visited) = (Vec::new(), Vec::new());
     for batch in batches {
         new_documents(batch, &mut seen, &mut rows).unwrap();
@@ -47,6 +48,21 @@ fn a_document_counts_once_by_its_first_row_wherever_its_rows_are() {
         [("a".into(), "first".into()), ("a".into(), "other".into())]
     );
     assert!(visited(&[batch(&[])]).is_empty());
+
+    // One long key and scratch fit in a page. Seeing it again is free,
+    // but retaining a second equally long key must fail mid-batch.
+    let pool = tokio::sync::Semaphore::new(1);
+    let mut seen = Documents::new(&pool);
+    let root = "é".repeat(800);
+    let mut rows = Vec::new();
+    let first = ("s", root.as_str(), "first");
+    new_documents(&batch(&[first]), &mut seen, &mut rows).unwrap();
+    let next = batch(&[first, b, ("t", &root, "other")]);
+    assert_eq!(new_documents(&next, &mut seen, &mut rows), Err(Busy));
+    assert_eq!(rows, [1]);
+    drop(seen);
+    assert!(pool.try_acquire().is_ok());
+
     // A source that ends where another begins is not the same document: the
     // key holds the length of the source.
     assert_eq!(

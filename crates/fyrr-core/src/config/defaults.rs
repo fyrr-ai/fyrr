@@ -152,6 +152,9 @@ pub(super) fn default_nprobes() -> usize {
 pub(super) fn default_probe_widening() -> f64 {
     0.35
 }
+pub(super) fn default_dedup_bytes() -> ByteSize {
+    READER_MEMORY_HEADROOM
+}
 pub(super) fn default_reader_memory() -> ByteSize {
     ByteSize::mib(2304)
 }
@@ -256,6 +259,7 @@ impl Default for ReaderConfig {
             mirror_path: None,
             mirror_max_bytes: default_mirror_bytes(),
             memory_max_bytes: default_reader_memory(),
+            dedup_max_bytes: default_dedup_bytes(),
             version_check_interval: default_version_check_interval(),
             max_response_bytes: None,
             instructions: None,

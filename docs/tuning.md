@@ -501,7 +501,8 @@ deepen it to sixteen times ([dense search under a request filter](#dense-search-
 | `nprobes` | `256` | 1–65536: the fewest vector-index partitions searched per index segment, counting only partitions that hold rows the caller may read, or all such partitions if fewer exist. A caller who may read only part of the rows searches more partitions, nearest first; see [callers who read few rows](#callers-who-read-few-rows). |
 | `probe_widening` | `0.35` | 0–1: how far a caller who may read only part of a segment's rows searches beyond `nprobes` partitions when the search has no request filter. With share *s* of the segment's indexed rows readable, the walk can stop once it has taken `nprobes` × (1 ÷ *s*)^`probe_widening` partitions, rounded up, and they hold the rows the search asks the index for; see [callers who read few rows](#callers-who-read-few-rows). `1` turns that stop off. |
 | `vector_search` | `{}` | [Tune partition selection and rescoring for individual namespaces](#tune-vector-search-for-a-namespace). |
-| `memory_max_bytes` | `2304MiB` | Memory budget for native caches and for preparing a new publication. 128 MiB of it stay unused for requests and allocator overhead; it must exceed them. |
+| `memory_max_bytes` | `2304MiB` | Memory budget for native caches, publication preparation and requests. Must exceed both 128 MiB and `dedup_max_bytes`. |
+| `dedup_max_bytes` | `128MiB` | Process-wide limit for [document deduplication](http-api.md#aggregate). At least 4 KiB, rounded down to whole 4 KiB pages. |
 
 #### Tune vector search for a namespace
 
@@ -774,8 +775,9 @@ condition with no narrowing filter claims 502 MiB, so one such query runs at a
 time. With HTTP API keys the pool is 128 MiB smaller, and such a query is
 answered `busy` while a publication handover holds the next generation's claim.
 
-The shared authorization cache has a separate 128 MiB allowance, and startup RSS
-and the 128 MiB headroom are subtracted before allocating the preparation pool.
+The shared authorization cache has a separate 128 MiB allowance. Before
+allocating the preparation pool, the reader also subtracts startup RSS and
+the greater of 128 MiB and `dedup_max_bytes`.
 
 This derivation is an accounting allowance, not an RSS measurement. Leave space
 for active scans, embeddings, response buffers and allocator retention; measure
