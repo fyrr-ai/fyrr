@@ -3,10 +3,14 @@
 use crate::maintenance::{Due, age, due};
 use crate::{Result, WriterError};
 use chrono::{DateTime, Utc};
-use fyrr_core::config::{Config, is_namespace_name};
+use futures::TryStreamExt;
+use fyrr_core::config::Config;
+use fyrr_core::limits::listing::MAX_NAMESPACES;
 use fyrr_core::limits::{Json, VERSION_GRACE, json_len};
 use fyrr_core::publication::{ContentManifest, PolicyArtifact, ServingHead};
-use fyrr_storage::{deployment_root, list_namespaces, namespace_store, optional_head};
+use fyrr_storage::{
+    NamespacePage, StorageError, namespace_store, optional_head, sweep_namespace_pages,
+};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -90,9 +94,9 @@ impl ManifestCache {
         );
     }
 
-    fn retain_namespaces(&mut self, live: &HashSet<&str>) {
+    fn remove_missing(&mut self, missing: &HashSet<String>) {
         self.entries.retain(|name, entry| {
-            let keep = live.contains(name.as_str());
+            let keep = !missing.contains(name);
             if !keep {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
             }
@@ -116,6 +120,7 @@ enum Look {
 /// Looks at the namespaces of the deployment at the start and then once per `VERSION_GRACE` of
 /// the wall clock: nothing is due by age sooner. It reads no further ahead than the committer
 /// takes what it finds.
+#[allow(clippy::print_stderr)]
 pub(crate) async fn run(config: Config, found: mpsc::Sender<Found>) {
     let mut timer = tokio::time::interval(CHECK);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -128,50 +133,73 @@ pub(crate) async fn run(config: Config, found: mpsc::Sender<Found>) {
             continue;
         }
         last = Some(fyrr_core::clock::now());
-        pass(&config, &found, &mut cache).await;
-    }
-}
-
-/// What cannot be read is looked at again the next time.
-#[allow(clippy::print_stderr)]
-async fn pass(config: &Config, found: &mpsc::Sender<Found>, cache: &mut ManifestCache) {
-    let names = match list(config).await {
-        Ok(names) => names,
-        Err(error) => {
+        let result = match sweep_namespace_pages(&config) {
+            Ok(pages) => pass(&config, &found, &mut cache, pages).await,
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = result {
             eprintln!(
                 "writer_service event=sweep_failed code={}{}",
                 error.as_str(),
                 error.cause_field()
             );
-            return;
         }
-    };
-    cache.retain_namespaces(&names.iter().map(String::as_str).collect());
-    let (mut unread, mut unreachable) = (0, 0);
-    for name in names {
-        // The timer of the committer judges the configured namespace.
-        if name == config.namespace.name || !is_namespace_name(&name) {
-            continue;
-        }
-        match look(&config.named(&name), cache).await {
-            Ok(Look::NotDue) => {}
-            Ok(Look::Due(of)) => {
-                if found.send(of).await.is_err() {
-                    return;
-                }
-            }
-            Ok(Look::Unreachable) => unreachable += 1,
-            Err(_) => unread += 1,
-        }
-    }
-    if unread > 0 || unreachable > 0 {
-        eprintln!("writer_service event=sweep_incomplete unread={unread} rerank={unreachable}");
     }
 }
 
-async fn list(config: &Config) -> Result<Vec<String>> {
-    let (store, root) = namespace_store(config)?;
-    Ok(list_namespaces(store.as_ref(), &deployment_root(&root), &[]).await?)
+/// Only the bounded cache's own keys need tracking to reclaim vanished
+/// namespaces. Never evict unseen entries after an incomplete listing.
+#[allow(clippy::print_stderr)]
+async fn pass(
+    config: &Config,
+    found: &mpsc::Sender<Found>,
+    cache: &mut ManifestCache,
+    mut pages: impl futures::TryStream<Ok = NamespacePage, Error = StorageError> + Unpin,
+) -> Result<()> {
+    let mut missing: HashSet<_> = cache.entries.keys().cloned().collect();
+    let (mut unread, mut unreachable) = (0_usize, 0_usize);
+    let mut names = Vec::new();
+    let result = loop {
+        let page = match pages.try_next().await {
+            Ok(Some(page)) => page,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error.into()),
+        };
+        // Keep the old name order for every deployment that fit the public
+        // listing. Larger deployments continue in bounded, sorted batches.
+        names.extend(page.names);
+        if !page.last && names.len() < MAX_NAMESPACES {
+            continue;
+        }
+        names.sort_unstable();
+        names.dedup();
+        for name in &names {
+            missing.remove(name);
+        }
+        if page.last {
+            cache.remove_missing(&missing);
+        }
+        for name in names.drain(..) {
+            // The timer of the committer judges the configured namespace.
+            if name == config.namespace.name {
+                continue;
+            }
+            match look(&config.named(&name), cache).await {
+                Ok(Look::NotDue) => {}
+                Ok(Look::Due(of)) => {
+                    if found.send(of).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(Look::Unreachable) => unreachable += 1,
+                Err(_) => unread += 1,
+            }
+        }
+    };
+    if unread > 0 || unreachable > 0 {
+        eprintln!("writer_service event=sweep_incomplete unread={unread} rerank={unreachable}");
+    }
+    result
 }
 
 /// Whether maintenance of the namespace of `config` is due, from its head, its
@@ -481,6 +509,36 @@ mod tests {
             .unwrap();
             assert!(matches!(reply.await, Ok(Ok(_))));
         }
+
+        // A failure on the next page cannot undo the first batch or evict
+        // unseen manifests. A complete retry can reclaim vanished names.
+        let (tx, mut rx) = mpsc::channel(names.len());
+        // Pad the batch with the primary, which is skipped without storage I/O.
+        let mut batch = vec![config.namespace.name.clone(); MAX_NAMESPACES - 1];
+        batch.push(names[0].to_owned());
+        let pages = futures::stream::iter([
+            Ok(NamespacePage {
+                names: batch,
+                last: false,
+            }),
+            Err(StorageError::StorageUnavailable),
+        ]);
+        assert!(pass(&config, &tx, &mut cyclic, pages).await.is_err());
+        assert_eq!(rx.try_recv().unwrap().namespace, names[0]);
+        assert_eq!(cyclic.entries.len(), MANIFEST_CACHE_MAX);
+        pass(
+            &config,
+            &tx,
+            &mut cyclic,
+            sweep_namespace_pages(&config).unwrap(),
+        )
+        .await
+        .unwrap();
+        for name in names {
+            assert_eq!(rx.try_recv().unwrap().namespace, name);
+            assert!(cyclic.entries.contains_key(name));
+        }
+        assert_eq!(cyclic.entries.len(), names.len());
 
         let (tx, mut rx) = mpsc::channel(1);
         let task = tokio::spawn(run(config.clone(), tx));

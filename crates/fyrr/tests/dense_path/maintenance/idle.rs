@@ -299,6 +299,109 @@ async fn maintenance_of_an_idle_namespace_removes_what_was_deleted_on_storage() 
     assert!(!log.contains("sweep_"), "{log}");
     drop(writer);
     assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+
+    // A restart finds the same idle namespace at and beyond the public limit.
+    let directory = storage_of(&config, "shop-b").parent().unwrap().to_owned();
+    success(&deployment.of("shop"), &["writer", "namespace", "create"]);
+    for i in 0..9997 {
+        std::fs::create_dir(directory.join(format!("shop-a{i}"))).unwrap();
+    }
+    let list = ["writer", "namespace", "list"];
+    let names = command(&config, &list);
+    assert_eq!(names["namespaces"].as_array().unwrap().len(), 10_000);
+    sweep_at_limit(&deployment, &directory, "shop-b", 1).await;
+
+    std::fs::create_dir(directory.join("shop-a9997")).unwrap();
+    let refused = host_command(&config).args(list).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("too_many_namespaces"));
+    // Directory order is filesystem-specific. Make the actual last entry
+    // due, even when it happens to be the normally configured namespace.
+    let last = std::fs::read_dir(&directory)
+        .unwrap()
+        .last()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    let last = last.to_str().unwrap();
+    if last != "shop-b" {
+        let seed = deployment
+            .another(
+                "seed",
+                "[writer.commit]",
+                "[writer.serve]\nmaintenance=false\n[writer.commit]",
+            )
+            .await;
+        post(
+            &seed,
+            last,
+            &json!({"upserts": [{"id":"last", "text":"last", "vector": vector(3, 1024)}]}),
+        )
+        .await;
+        drop(seed);
+    }
+    sweep_at_limit(&deployment, &directory, last, 2).await;
+}
+
+/// Count the deployment LISTs and the one GET of each lightweight entry.
+/// A real namespace at the end must complete before the service stops.
+async fn sweep_at_limit(deployment: &Deployment, directory: &Path, last: &str, listings: usize) {
+    let primary = if last == "dense-fixture" {
+        "shop"
+    } else {
+        "dense-fixture"
+    };
+    let config = deployment.of(primary);
+    let mut due = Vec::new();
+    for name in BTreeSet::from(["shop-b", last]) {
+        let before = publication(&deployment.of(name))
+            .await
+            .1
+            .maintenance_completed_at;
+        due.push((name, before));
+    }
+    let log = deployment.root.join(format!("sweep-{listings}.jsonl"));
+    let diagnostics = [("FYRR_OBJECT_STORE_DIAGNOSTICS", log.to_str().unwrap())];
+    advance(DAY);
+    let writer =
+        Writer::start_with(&config, &deployment.root, deployment.address, &diagnostics).await;
+    for (name, before) in due {
+        deployment.completed(name, before).await;
+    }
+    drop(writer);
+    assert!(!deployment.log().contains("sweep_"), "{}", deployment.log());
+
+    let key = |path: &Path| {
+        let path = object_store::path::Path::from_absolute_path(path).unwrap();
+        fyrr_core::limits::digest(path.as_ref().as_bytes())[7..].to_owned()
+    };
+    let prefix = key(directory);
+    let mut heads = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if ![primary, last, "shop-b"]
+            .iter()
+            .any(|name| path.ends_with(name))
+        {
+            heads.insert(key(&path.join("head.json")), 0);
+        }
+    }
+    let mut lists = 0;
+    for line in std::fs::read_to_string(log).unwrap().lines() {
+        let request: Value = serde_json::from_str(line).unwrap();
+        if request["method"] == "LIST_DELIMITER" && request["key_sha256"] == prefix {
+            lists += 1;
+        }
+        if let Some(count) = heads.get_mut(request["key_sha256"].as_str().unwrap()) {
+            assert_eq!(request["method"], "GET", "idle head must only be read");
+            *count += 1;
+        }
+    }
+    assert_eq!(lists, listings);
+    assert!(heads.len() >= 9997);
+    for (key, count) in heads {
+        assert_eq!(count, 1, "GETs of head {key}");
+    }
 }
 
 /// A namespace that is deleted, or deleted and created again, after it was found and before its
@@ -572,9 +675,13 @@ async fn maintenance_of_idle_namespaces_does_not_hold_a_write_on_storage() {
     let served: Arc<Mutex<Vec<(String, u64)>>> = Arc::default();
     let [held, go]: [Arc<AtomicBool>; 2] = Default::default();
     let hook: BoundaryHook = {
+        let fail_listing = AtomicBool::new(true);
         let (served, held, go) = (served.clone(), held.clone(), go.clone());
         Arc::new(move |request, body, after| {
             let line = request.lines().next().unwrap_or_default();
+            if !after && line.starts_with("LISTDIR ") && line.contains("/namespaces ") {
+                return fail_listing.swap(false, Ordering::SeqCst);
+            }
             if !line.starts_with("PUT ") {
                 return false;
             }
@@ -611,6 +718,12 @@ async fn maintenance_of_idle_namespaces_does_not_hold_a_write_on_storage() {
         deployment.address,
     )
     .await;
+    // A transient listing failure costs one pass. Retry on the next timer
+    // in the same process, then hold the first maintenance step.
+    deployment
+        .logged("event=sweep_failed code=storage_unavailable")
+        .await;
+    advance(HOUR);
     reached(&held).await;
     let before = served.lock().unwrap().len();
     let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(4, 1024)}]});

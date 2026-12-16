@@ -388,9 +388,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   cleanup was incomplete no longer records its completion, and goes on. A missing
   attribute index is built first, in a publication of its own. See
   [maintenance and waiting writes](docs/operations.md#maintenance-and-waiting-writes).
-- `fyrr writer serve` with the write API maintains the namespaces of its deployment that nobody
-  writes to: at its start and once an hour it lists them and reads the head and the manifest of
-  each (2 `GET`), and one that is due gets its turns, one namespace at a time. What was deleted
+- `fyrr writer serve` with the write API maintains idle namespaces even in
+  deployments above the 10,000-name HTTP and CLI listing limit. At startup and
+  once an hour it lists names in bounded batches, reads each idle head and
+  reuses cached manifests. Due namespaces take turns one at a time. What was deleted
   by the last request to a namespace so leaves its retained versions without another one, with
   the defaults in about two days. The namespaces of connector sources are left to the process
   that is configured with them. It needs to list `namespaces/`; where it may not, it logs

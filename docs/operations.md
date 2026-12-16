@@ -392,18 +392,19 @@ or whose steps fail, defers it.
 
 ### Namespaces nobody writes to
 
-`writer serve` with the write API, the committer and maintenance on looks at
-the namespaces of its deployment when it starts and then once an hour of the
-wall clock, whatever `writer.commit.coalescing_timer` is. It lists their names (one `LIST` per 1,000)
-and reads the head and the served manifest of each but the configured one
-(2 `GET`), one after the other, beside the writes. It writes nothing where no
-maintenance is due. A namespace that is due gets the turns above, one
-namespace at a time, when no write waits or when it is late. One that has
-been passed over for 10 seconds by writes or schema changes that went first (the
-turns of other namespaces do not count) gives its place up to the next, and is looked at again an hour later. A run belongs to one incarnation of its
-namespace: it ends when the namespace was created again. A run that finds
-nothing to compact, merge or delete makes one publication; with the default
-`purge_window` that is one a day.
+With the write API, committer and maintenance enabled, `writer serve` checks
+idle namespaces at startup and once per hour of wall time, regardless of
+`writer.commit.coalescing_timer`. The configured namespace has its own timer.
+For each other namespace the writer reads a fresh head and reuses the served
+manifest while its pointer and the incarnation match a cached entry. It
+writes nothing where no maintenance is due.
+
+Due namespaces take turns one at a time, when no write waits or when a turn
+is late. If writes or schema changes take precedence for 10 seconds, the
+namespace gives up its place until the next hourly check. Time spent on
+other namespaces' turns does not count. A run ends if the namespace is
+created again. A run that finds nothing to compact, merge or delete makes
+one publication, once a day with the default `purge_window`.
 
 Left to others are namespaces of connector sources, which only the process that
 is configured with them maintains, and those of a newer release. A namespace
@@ -417,12 +418,39 @@ run complete. A run keeps the identity and the policy that the namespace has,
 whatever the configuration of the process; `writer.purge_window` is that of the
 process, so give every one of a deployment the same.
 
-The look needs to list `namespaces/` below the storage root. Where the writer may
-not (a bucket policy that limits `s3:ListBucket` to one namespace), or the
-deployment has more than 10,000 namespaces, it logs
-`writer_service event=sweep_failed` once an hour and maintains, as before, the
-configured namespace and those written through it: run `writer maintain` for
-the others.
+The writer lists only the immediate children of `namespaces/`. Local storage
+keeps an open directory between batches of up to 10,000 names. S3 uses
+`ListObjectsV2` with the delimiter `/` and follows continuation tokens even
+on short pages. Neither backend walks the datasets. The writer sorts up to
+10,000 names at a time plus the remainder of the last S3 page, and waits
+for the committer to take due work before continuing when the queue is full.
+HTTP and CLI listings still allow at most 10,000 matching names.
+
+The table shows one measured pass on local storage and on RustFS. Each
+deployment had one configured namespace. The other entries were empty
+directories or prefixes containing one marker object, so each cost one
+head `GET` and no writes. RustFS returned up to 1,000 prefixes per page.
+
+| Names | Local directory batches | RustFS LIST requests | Head GET requests on either backend |
+| ---: | ---: | ---: | ---: |
+| 2 | 1 | 1 | 1 |
+| 101 | 1 | 1 | 100 |
+| 10,000 | 1 | 10 | 9,999 |
+| 10,001 | 2 | 11 | 10,000 |
+
+Add one `GET` per uncached served manifest and, when attributes or a changed
+policy require it, one per uncached policy. The manifest cache holds at most
+256 entries and 8 MiB. Short pages, loose objects and retries can increase
+S3 request counts. [AWS verification](https://github.com/fyrr-ai/fyrr/issues/108)
+remains separate from these RustFS measurements.
+
+A listing failure logs `writer_service event=sweep_failed`. The next hourly
+pass or a restart starts at the beginning, checking current heads again.
+A persistent directory read error can keep the writer from reaching later
+entries. Check the directory and its permissions if failures repeat.
+Where a bucket policy limits `s3:ListBucket` to one namespace, the service
+still maintains the configured namespace and those written through it.
+Run `writer maintain` for the others.
 
 ### What a delete leaves, and until when
 

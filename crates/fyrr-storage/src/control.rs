@@ -109,11 +109,8 @@ pub const API_KEYS_FILE: &str = "api-keys.json";
 /// is listed while any object exists under it, so a namespace whose deletion
 /// has not finished is listed. More names than
 /// [`MAX_NAMESPACES`](fyrr_core::limits::listing::MAX_NAMESPACES) fail.
-// shortcut: `ObjectStore` has no start-after or page size for a delimited
-// listing and matches a prefix by whole path segment, so the names are all
-// read and filtered here. object_store 0.14's `PaginatedListStore` has both,
-// but only S3, Azure and GCS implement it, not `LocalFileSystem`, and a store
-// held as `dyn ObjectStore` does not reach it. Upgrade when both hold.
+// The public listing takes a wrapped dyn ObjectStore and filters the whole
+// level before applying the response limit. Only the writer sweep pages it.
 pub async fn list_namespaces(
     store: &dyn ObjectStore,
     root: &Path,
@@ -134,6 +131,96 @@ pub async fn list_namespaces(
         return Err(StorageError::TooManyNamespaces);
     }
     Ok(names)
+}
+
+/// One backend listing. Only the last page lets the writer reclaim cache
+/// entries for names it has not seen, even when that page is full.
+#[cfg(feature = "writer-support")]
+#[derive(Debug)]
+pub struct NamespacePage {
+    pub names: Vec<String>,
+    pub last: bool,
+}
+
+/// Immediate namespace candidates for idle maintenance. Each poll for a new
+/// page uses the backend cursor, never a recursive listing or a name offset.
+/// The caller checks the current head even if the directory has disappeared.
+#[cfg(feature = "writer-support")]
+pub fn sweep_namespace_pages(
+    config: &Config,
+) -> Result<futures::stream::BoxStream<'static, Result<NamespacePage, StorageError>>, StorageError>
+{
+    use super::{diagnostics, stores};
+    use futures::{StreamExt, stream};
+    use fyrr_core::config::{StorageBackend, is_namespace_name};
+    use object_store::list::{PaginatedListOptions, PaginatedListStore};
+
+    match config.storage.backend() {
+        Some(StorageBackend::Local { root }) => {
+            let store = stores::open_local(&root)?;
+            Ok(stream::try_unfold(Some((store, None)), |state| async move {
+                let Some((store, cursor)) = state else {
+                    return Ok(None);
+                };
+                let path = store.root().clone().join("namespaces");
+                let listing = store.namespace_page(cursor);
+                #[cfg(feature = "test-store")]
+                let listing = super::test_store::boundary::list_directory(&path, listing);
+                let (names, next) = diagnostics::observe("LIST_DELIMITER", &path, true, listing)
+                    .await
+                    .map_err(|_| StorageError::StorageUnavailable)?;
+                let page = NamespacePage {
+                    names,
+                    last: next.is_none(),
+                };
+                Ok(Some((page, next.map(|cursor| (store, Some(cursor))))))
+            })
+            .boxed())
+        }
+        Some(StorageBackend::S3 { .. }) => {
+            let (store, root, _) = stores::s3_namespace_store(config)?;
+            let path = deployment_root(&root).join("namespaces");
+            // list_paginated takes a literal prefix, including the final slash.
+            let prefix = format!("{path}/");
+            let first = Some((store, path, prefix, None));
+            Ok(stream::try_unfold(first, |state| async move {
+                let Some((store, path, prefix, page_token)) = state else {
+                    return Ok(None);
+                };
+                let options = PaginatedListOptions {
+                    delimiter: Some("/".into()),
+                    max_keys: Some(1000),
+                    page_token,
+                    ..Default::default()
+                };
+                let listing = store.list_paginated(Some(&prefix), options);
+                let page = diagnostics::observe("LIST_DELIMITER", &path, false, listing)
+                    .await
+                    .map_err(|_| StorageError::StorageUnavailable)?;
+                let names = page
+                    .result
+                    .common_prefixes
+                    .iter()
+                    .filter_map(|child| child.as_ref().strip_prefix(prefix.as_str()))
+                    .filter(|name| is_namespace_name(name))
+                    .map(str::to_owned)
+                    .collect();
+                // Even a page containing only loose objects can have a successor.
+                let next = page
+                    .page_token
+                    .map(|token| (store, path, prefix, Some(token)));
+                Ok(Some((
+                    NamespacePage {
+                        names,
+                        last: next.is_none(),
+                    },
+                    next,
+                )))
+            })
+            .boxed())
+        }
+        None => Err(StorageError::StorageConfigurationInvalid),
+    }
 }
 
 /// The storage root above `namespaces/`: what the namespaces of a deployment
