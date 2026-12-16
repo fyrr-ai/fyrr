@@ -307,25 +307,11 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
         namespace: namespace.as_deref(),
     };
     let body = request.uri().path() == "/mcp" || tool.is_some();
-    // A caller whose credential is unknown is refused before its body is read
-    // or parsed: no bearer, a malformed one, an API key that the young copy of
-    // the published keys does not hold, or a token that the fresh signing keys
-    // refuse after the refresh `authenticate` makes for an unknown key id.
-    // Whatever this step cannot tell (no young copy of the keys, stale signing
-    // keys, the namespace's identity, its bound passing) goes on to the checks
-    // after the body: it fetches no stale keys and reads no storage, so a cancellation's
-    // control limit still answers first. Its bound is the latest deadline a call
-    // can ask for, so it never stops waiting for a fetch that the call would
-    // wait for. `admit_call` authenticates every caller again once the body is
-    // read: no caller is admitted that it refuses.
+    // Refuse only what the headers and in-memory keys can settle. Admission
+    // checks again after upload and bounds any refresh by the call's deadline.
     if body {
-        let Some(&arrived) = request.extensions().get::<tokio::time::Instant>() else {
-            unreachable!("the HTTP boundary records arrival before reading the body");
-        };
-        let bound = arrived + Duration::from_millis(fyrr_core::limits::mcp::MAX_DEADLINE_MS.into());
         let token = bearer(request.headers());
-        let early = credential(&state, token, needs.acting_in(&state), true);
-        if let Ok(Err(Unauthorized)) = tokio::time::timeout_at(bound, early).await {
+        if let Err(Unauthorized) = credential(&state, token, needs.acting_in(&state), true).await {
             return authentication_failure(&state, Unauthorized);
         }
     }
@@ -799,7 +785,7 @@ async fn authenticate(
 /// The caller that `token` authenticates in `namespace`, or the code of its
 /// refusal. `early`, before the body is read: an API key that the young copy
 /// of the published keys does not hold is `Unauthorized` as admission finds it
-/// later, and stale signing keys are not fetched.
+/// later, and signing keys are never fetched.
 async fn credential(
     state: &HttpState,
     token: Option<&str>,
@@ -830,7 +816,7 @@ async fn credential(
             }
             Ok(subject)
         }
-        (Some(token), Some(auth)) if early => auth.authenticate_unless_stale(token).await,
+        (Some(token), Some(auth)) if early => auth.authenticate_cached(token).await,
         (Some(token), Some(auth)) => auth.authenticate(token).await,
         _ => Err(Unauthorized),
     }

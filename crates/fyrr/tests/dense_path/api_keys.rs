@@ -639,19 +639,12 @@ async fn oidc_and_keys_coexist() {
         assert_eq!(refused.0, 401);
         assert!(refused.2.unwrap().contains("resource_metadata"));
     }
-    // Bearers of a credential's shape that admission refuses as not
-    // authenticated get 401 before their body has arrived.
+    // Both refusals can be decided entirely from the keys already held.
     let mut forged = token.clone();
     let last = if token.ends_with('A') { 'B' } else { 'A' };
     forged.pop();
     forged.push(last);
-    let bearers = [
-        secret(99),
-        deployment
-            .issuer
-            .token("subject-2", json!({}), json!({"kid":"other"})),
-        forged,
-    ];
+    let bearers = [secret(99), forged];
     assert_eq!(
         unknown_credentials(&reader, &bearers).await,
         Vec::<String>::new()

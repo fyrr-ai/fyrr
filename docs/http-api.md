@@ -92,7 +92,7 @@ twice, such as `{"limit": 1, "limit": 1000}`. A `200` body is the tool's
 the caller drops before the answer is cancelled like a cancelled MCP call.
 
 A request is checked in this order: `Host` and `Origin`, an early check
-that refuses only an unknown credential before the body is read
+of the bearer using in-memory keys before reading the body
 ([which](http-users.md#http-boundary)), the [limits](#limits), then admission
 once the body has arrived: the bearer token, the
 role and `namespace_prefix` of an

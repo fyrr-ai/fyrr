@@ -899,15 +899,13 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         let answer =
             tokio::time::timeout(WATCHDOG, reader.rpc(&good, 901, "tools/list", json!({})));
         assert_eq!(answer.await.expect("blocked by the refresh").status(), 200);
-        assert_eq!(issuer.requests.load(Ordering::SeqCst) - before, 1);
         advance(JWKS_VALIDITY);
         drop(parked);
     };
     let (miss, ()) = tokio::join!(refresh, current);
-    // The early refresh failed. After 300 s the keys have expired and the
-    // refresh interval has elapsed, so admission makes one more attempt.
+    // The initiating request outlives the trust validity.
     assert_eq!(miss.status(), 503);
-    assert_eq!(issuer.requests.load(Ordering::SeqCst) - before, 2);
+    assert_eq!(issuer.requests.load(Ordering::SeqCst) - before, 1);
     *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
     // Rotation uses only the pinned endpoint, and rejects the retired kid.
     let mut rotated = issuer.jwks.clone();
@@ -938,9 +936,8 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
             .status(),
         200
     );
-    // A key id the fresh keys lack starts a refresh before the body is read,
-    // and the call waits for it as long as its own deadline lets it: past the
-    // default deadline here, for a call that asks for 30 s.
+    // A call can wait past the default deadline for a rotated key when its
+    // own deadline allows it.
     let mut later = issuer.jwks.clone();
     later["keys"][0]["kid"] = json!("later");
     *issuer.state.lock().unwrap() = (200, later);
@@ -1377,6 +1374,28 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         200
     );
     assert!(issuer.requests.load(Ordering::SeqCst) > 1);
+    // A rotation while the old keys are still fresh must respect the call's
+    // short deadline even while the issuer's new keys await publication.
+    advance(JWKS_REFRESH_INTERVAL);
+    let mut next = issuer.jwks.clone();
+    next["keys"][0]["kid"] = json!("next");
+    *issuer.state.lock().unwrap() = (200, next);
+    let next = issuer.token("subject-0", json!({}), json!({"kid":"next"}));
+    let parked = crate::common::park("jwks");
+    let short = reader.rpc(
+        &next,
+        13,
+        "tools/call",
+        json!({"name":"search","arguments":{"query":"fixture query","deadline_ms":100}}),
+    );
+    let (answer, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(short, parked.reached())
+    })
+    .await
+    .expect("the deadline must expire while the refresh is parked");
+    assert_eq!(answer.status(), 408);
+    drop(parked);
+    *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
     reader.stop().await;
     let logs = std::fs::read_to_string(&reader.stderr).unwrap();
     assert!(
