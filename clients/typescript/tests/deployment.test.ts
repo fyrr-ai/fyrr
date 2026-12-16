@@ -180,10 +180,13 @@ test("a conditional write applies or skips", async () => {
   const row = (text: string) => ({ id: "a", text, version: 1, vector: vector(1) });
   await client.write(namespace, { upserts: [row("one")] });
   const stale: WriteRequest = {
+    ...await client.issueWriteKey(namespace),
     upserts: [row("two")],
     conditions: { a: { field: "version", op: "lt", value: { row: "version" } } },
   };
-  assert.equal((await client.write(namespace, stale)).skipped, 1);
+  const receipt = await client.write(namespace, stale);
+  assert.equal(receipt.skipped, 1);
+  assert.deepEqual(await client.write(namespace, stale), receipt);
 });
 
 test("deleting a namespace the writer holds nothing of is a no-op", async () => {

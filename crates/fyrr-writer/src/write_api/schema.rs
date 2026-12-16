@@ -128,11 +128,6 @@ pub(super) async fn resolve_namespace(
         None => policy.settings.clone(),
         Some(_) => changed_schema(&policy.settings, requested)?,
     };
-    // Refused before anything is embedded or written. The committer judges it
-    // again, under the namespace lease, as it publishes the write.
-    if policy.read_only {
-        return Err(WriterError::NamespaceReadOnly.into());
-    }
     Ok((Some((head, policy)), settings))
 }
 

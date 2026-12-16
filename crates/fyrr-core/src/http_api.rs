@@ -180,6 +180,14 @@ fn present_readers<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteRequest {
+    /// Opaque token issued by the writer for this caller and namespace.
+    #[serde(
+        default,
+        deserialize_with = "write_key",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub idempotency_key: Option<String>,
     /// Part of the settings of a namespace that does not exist yet, laid over the
     /// process defaults. For a namespace that is published, a request with
     /// `settings` alone and only `attributes` and `attribute_indexes` in them
@@ -218,6 +226,16 @@ pub struct WriteRequest {
     pub patch_where: Option<PatchWhere>,
 }
 
+fn write_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+/// A fresh idempotency key for an existing, published namespace.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WriteKey {
+    pub idempotency_key: String,
+}
+
 fn conditions<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<String, WriteCondition>, D::Error> {
@@ -242,7 +260,7 @@ pub struct PatchWhere {
 }
 
 /// Explicit changes and filter matches for this request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WriteResponse {
     pub upserted: u64,
     pub deleted: u64,

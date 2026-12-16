@@ -9,7 +9,7 @@
 > - Each section says whether the **reader** or the **writer** serves the route.
 >   The reader serves it on `[reader.http]`; the writer serves it on the
 >   administration listener of `fyrr writer serve` (`[writer.serve.admin]`), and
->   the documents route also needs `[namespace.write_api]`.
+>   the documents and write-key routes also need `[namespace.write_api]`.
 > - The behavior of a route is in [HTTP JSON API](http-api.md); this page
 >   lists the routes. The reader routes answer errors as
 >   `{"error":"<code>"}` ([codes](http-api.md#errors)); the write route and the
@@ -126,6 +126,16 @@ Open and warm the namespace in the background, ahead of its first query
 Served by: reader.
 
 Needs: Needs an API key with the `read` role, or an OIDC user.
+
+## `POST /v1/namespaces/{namespace}/write-key`
+
+Issue a single-use key for a retryable document write
+
+Served by: writer.
+
+Needs: Needs an API key with the `write` role.
+
+Answer: `WriteKey`.
 
 ## `POST /v1/namespaces/{namespace}/documents`
 

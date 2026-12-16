@@ -862,9 +862,16 @@ on until the newer one has written; then only the newer one, or a later release,
 writes. This holds after a rollback of the binaries as well: readers of the older
 release go on serving, and to write again you put the newer release back. Until then
 nothing is published, so the rights are frozen too: a revoke, a removed member or a
-user deactivated in the directory keeps its access. A document
-that the newer release writes takes its minor at once, the serving head with the
-first lease. What the older build does with each document of a newer minor:
+user deactivated in the directory keeps its access.
+
+**Upgrade all writers before using [retryable writes](http-api.md#retrying-a-write).**
+A namespace keeps serving head 4.2 until its first successful keyed write,
+including a write that skips every row. That write upgrades the head to 4.3.
+A writer that only supports serving heads up to 4.2 then refuses every
+write to that namespace, including ordinary writes after a rollback.
+Restore and receipt expiry do not revert the upgrade.
+
+The following table lists what an older build refuses for each newer minor.
 
 | Document | Refused |
 | --- | --- |
@@ -874,7 +881,7 @@ first lease. What the older build does with each document of a newer minor:
 | The published API keys | `writer keys`, also for a newer major. Damaged keys are replaced. |
 | A directory snapshot, a snapshot of container grants, a stored credential | A snapshot: `commit`, a directory pull and SCIM, for the next identity is built from it. A credential: `writer credential`. |
 
-SCIM answers all of it with `503` and no code. `history-cut.json` carries the version of the serving head.
+SCIM answers all of it with `503` and no code. `history-cut.json` stays at 4.2 even when the serving head uses 4.3.
 Commands that write nothing, such as `writer status`, go on.
 
 **Not promised**: what one writer keeps for itself in its namespace. Any

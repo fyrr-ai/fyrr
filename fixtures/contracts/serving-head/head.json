@@ -1,5 +1,5 @@
 {
-  "schema_version": "4.2",
+  "schema_version": "4.3",
   "namespace": "acme",
   "content": {
     "publication_id": "pub-000042",
@@ -24,5 +24,9 @@
     "expires_at": "2026-09-30T10:02:30Z"
   },
   "updated_at": "2026-09-30T10:01:31Z",
-  "incarnation": "5f0e3a9c2b7d4e1f8a6c0d3b9e2f7a41"
+  "incarnation": "5f0e3a9c2b7d4e1f8a6c0d3b9e2f7a41",
+  "writes": {
+    "generation": 0,
+    "receipts": []
+  }
 }

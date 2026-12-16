@@ -248,6 +248,14 @@ fn openapi() -> Value {
             answers.subschema_for::<RecallOutput>(),
         )},
         "/v1/namespaces/{namespace}/prewarm": {"post": prewarm},
+        "/v1/namespaces/{namespace}/write-key": {"post": operation(
+            "writer",
+            "Issue a single-use key for a retryable document write",
+            "an API key with the `write` role",
+            "Error",
+            None,
+            answers.subschema_for::<fyrr_core::http_api::WriteKey>(),
+        )},
         "/v1/namespaces/{namespace}/documents": {"post": operation(
             "writer",
             "Upsert, patch and delete documents, all or none; or change the schema",
@@ -320,7 +328,7 @@ fn openapi() -> Value {
             "title": "fyrr HTTP API",
             "version": MCP_CONTRACT_VERSION.to_string(),
             "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of \
-                the writer (documents, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the \
+                the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the \
                 query and fetch bodies follow.",
         },
         "tags": [{"name": "reader"}, {"name": "writer"}],

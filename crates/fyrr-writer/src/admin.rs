@@ -275,6 +275,13 @@ fn bounds_exceeded(request: &Request) -> bool {
 }
 
 fn v1_router() -> Router<Arc<AdminState>> {
+    let write = any(|State(s): State<Arc<AdminState>>, req| async move {
+        // Its own authentication and capacity.
+        match &s.write {
+            Some(api) => crate::write_api::handle(api, &s.config, req).await,
+            None => ApiError::NOT_FOUND.response(),
+        }
+    });
     Router::new()
         .route(
             "/v1/namespaces/{namespace}",
@@ -287,16 +294,8 @@ fn v1_router() -> Router<Arc<AdminState>> {
                 .unwrap_or_else(ApiError::response)
             }),
         )
-        .route(
-            "/v1/namespaces/{namespace}/documents",
-            any(|State(s): State<Arc<AdminState>>, req| async move {
-                // Its own authentication (an API key with the `write` role) and its own capacity.
-                match &s.write {
-                    Some(api) => crate::write_api::handle(api, &s.config, req).await,
-                    None => ApiError::NOT_FOUND.response(),
-                }
-            }),
-        )
+        .route("/v1/namespaces/{namespace}/documents", write.clone())
+        .route("/v1/namespaces/{namespace}/write-key", write)
 }
 
 async fn admin_guard(
