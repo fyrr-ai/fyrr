@@ -3,7 +3,7 @@ use super::*;
 
 /// What the earlier batches of this read staged, by root: the revision a staged write
 /// leaves, none after a delete or a write without one. The pending summary is read
-/// before the provider starts and does not hold them (#915).
+/// before the provider starts and does not hold them.
 ///
 /// Kept only for a provider that declares it states no revision order, so that the
 /// change it sends last of a document wins within one read. Of a provider that may

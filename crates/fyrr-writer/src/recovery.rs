@@ -1,4 +1,4 @@
-//! The operator's ways out of a copy's recovery gate (#312): confirming a SCIM
+//! The operator's ways out of a copy's recovery gate: confirming a SCIM
 //! directory that is re-provisioned whole, and accepting the rights the copy
 //! carried when the reads they came from cannot be made again.
 use crate::lease::LeaseGuard;
@@ -122,7 +122,7 @@ pub(crate) async fn accept_backup_rights(config: &Config) -> Result<serde_json::
 }
 
 /// The inputs of an accepted gate: `inputs`, and each input `gate` carried of
-/// a read that has not followed the copy (r5 R4-4). One that has is the fresh
+/// a read that has not followed the copy. One that has is the fresh
 /// input's, or, when that read found nothing, no one's.
 pub(crate) fn accepted_inputs(
     inputs: &[IdentityInput],
@@ -198,7 +198,7 @@ mod tests {
         }
     }
 
-    /// r5 R4-4: a carried input whose read followed the copy is not taken
+    /// A carried input whose read followed the copy is not taken
     /// back, also when that read confirmed an empty grant set and left no
     /// input; a fresh input wins over a carried one; a read that never
     /// followed the copy keeps what was carried.

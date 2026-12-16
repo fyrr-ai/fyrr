@@ -40,8 +40,8 @@ pub(crate) async fn restore(config: &Config, publication: &str) -> Result<serde_
     .await
 }
 
-/// Publishes the version of the head again when the manifest it names is missing (#884:
-/// a maintenance that missed a lease takeover could delete it, and nothing reads or writes
+/// Publishes the version of the head again when the manifest it names is missing (a
+/// maintenance that missed a lease takeover could delete it, and nothing reads or writes
 /// the namespace then), in a namespace of either kind. No version is written and none goes
 /// back: the new publication holds the version the missing one did, so the writes of the
 /// API it holds stay, and follows the newest manifest still in storage whose chain is whole,
