@@ -1100,7 +1100,10 @@ async fn maps_come_with_the_first_dense_search(
 /// Publishes the namespace's identity again under the next generation, with
 /// the same principals, and points the head at it: an identity publication
 /// alone.
-async fn publish_identity_only(config: &fyrr_core::config::Config, head: &mut ServingHead) {
+pub(crate) async fn publish_identity_only(
+    config: &fyrr_core::config::Config,
+    head: &mut ServingHead,
+) {
     use object_store::ObjectStoreExt;
     let (store, storage_root) = namespace_store(config).unwrap();
     let path = |object: &str| object_store::path::Path::from(format!("{storage_root}/{object}"));
@@ -1869,12 +1872,12 @@ async fn authorization_cache_budget_on_storage() {
         );
         // A lost or aged observation is a storage failure, distinct from a
         // change of grant. The completion check must not read through it.
-        template.check_answer_grant().unwrap();
+        template.check_answer(true).unwrap();
         template
             .namespace
             .head_cache
             .age_wall_clock(chrono::TimeDelta::minutes(2));
-        assert_eq!(template.check_answer_grant(), Err(StorageUnavailable));
+        assert_eq!(template.check_answer(true), Err(StorageUnavailable));
         publish_identity_only(&config, &mut head).await;
         template.fresh_head().await.unwrap();
         let built = builds();

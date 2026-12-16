@@ -9,10 +9,27 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- `writer serve` logs a failed maintenance turn with its namespace and the
+  closed code of the error: `writer_service event=maintenance_failed
+  namespace=NAME code=CODE`, with `cause=CATEGORY` for storage errors as other
+  events have.
+- **Breaking:** the configuration refuses the source IDs `container`, `grp` and
+  `usr` with "is reserved". They are the first part of reader and container
+  tokens that no source scopes, so a source cannot take them.
+- **Breaking:** `identity.stdio_readers` entries must be `usr:<id>` or
+  `grp:<id>`, as a key's `readers` are. A literal `<source>:grp:<id>` or
+  `container:<source>:<id>` is refused; `grp:<id>` already counts under every
+  source with synchronized permissions. A recovery gate serves every literal
+  reader of the stdio subject and the API keys; the rows of a source it
+  withholds admit no reader until that source's permissions and reconcile reads
+  have cleared.
 - Hybrid search with a full dense candidate list now [normalizes the two
   lanes together](docs/tuning.md#namespaceretrieval). Scores and order can
   change in existing namespaces. The stored weights, raw BM25 scores,
   vector distances and lexical fallback stay the same.
+- Requests to `/mcp` and `/v1/` now share one `user_requests_per_minute`
+  allowance per API key. A key that uses both can reach `429 rate_limited`
+  sooner.
 - OpenAPI and the Python and TypeScript clients now distinguish write
   conditions from ordinary filters. Only a condition can use a row reference
   such as `{"row":"price"}` in a comparison. The server already enforced this.
@@ -43,8 +60,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   sealed again with the `identity.encryption_key` of `--to-config`, and opens behind a
   recovery gate (identity contract 3.0 `recovery`, serving head 4.2 `recovering`): it
   serves only the readers that `--to-config` gives its stdio subject and API keys
-  literally, less those scoped to a source it carried, no principal of a source or a
-  directory, and no row of a source it carried or waits for through the row's readers.
+  literally, no principal of a source or a directory, and no row of a source it
+  carried or waits for through the row's readers.
   The gate opens once every read it requires has followed the copy: for each such
   source, a permissions read from the start, whole in one commit, whose container grants
   replace the source's grant set; a complete listing whose deletes all applied; a whole
@@ -1305,6 +1322,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The reader decodes OIDC signing keys when it fetches them. While the trusted
+  key set holds no key that can verify a token, `/readyz` answers 503 instead
+  of 200, and a request whose token passes the header checks gets
+  `503 authorization_unavailable` instead of 401. When keys are fetched and
+  how long they are trusted do not change.
 - Over HTTP, a `fetch` cursor worked for every subject of one principal, so the
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the

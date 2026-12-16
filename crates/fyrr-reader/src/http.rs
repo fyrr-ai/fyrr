@@ -731,7 +731,10 @@ async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<
         let (principal, groups, identity, read) = admit().await?;
         subject.identity = Some(identity);
         subject.read_storage = opened || read;
-        count_principal(state, deadline, principal, groups).await?;
+        // `open_named` counts the key of a route that names a namespace; MCP
+        // names none, and its key shares that allowance.
+        let api_key = subject.api_key_hash().filter(|_| named.is_none());
+        count_principal(state, deadline, api_key, principal, groups).await?;
     }
     if let Some(key) = subject.api_key.as_mut() {
         key.grant = Some(crate::auth::ApiKeyGrantCheck::new(

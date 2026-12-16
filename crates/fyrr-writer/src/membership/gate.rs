@@ -96,17 +96,6 @@ pub(super) fn clearing(
     reads
 }
 
-/// Whether a reader that an operator names literally would hash to a token of
-/// the rows of one of `sources`: a source-scoped reader (`<source>:<token>`)
-/// or a container (`container:<source>:<id>`).
-fn scoped_to(reader: &str, sources: &BTreeSet<&str>) -> bool {
-    let scoped = |rest: &str| {
-        rest.split_once(':')
-            .is_some_and(|(source, _)| sources.contains(source))
-    };
-    scoped(reader) || reader.strip_prefix("container:").is_some_and(scoped)
-}
-
 /// The closed `gate` after a build whose reads cleared the entries of
 /// `cleared`, `running` being [`running`] now: `None` when every required read
 /// followed the copy, so the gate opens.
@@ -129,38 +118,25 @@ pub(super) fn advance(
 
 /// The identity while a recovery gate is closed: the stdio subject and the API
 /// keys with the tokens they name literally, and no principal of a source or a
-/// directory. A reader that is scoped to a source whose rows the copy carried,
-/// or that the gate waits for, is left out: its token could be one of those
-/// rows' readers. The fresh `inputs` are kept for the build that opens the gate.
+/// directory. The rows of a source the gate withholds admit no reader until
+/// that source's permissions and reconcile reads have cleared. The fresh
+/// `inputs` are kept for the build that opens the gate.
 pub(super) fn closed(
     config: &Config,
     mut configured: IdentityArtifact,
     inputs: Vec<IdentityInput>,
     recovery: Recovery,
 ) -> Result<IdentityArtifact> {
-    let scoped: BTreeSet<&str> = recovery
-        .drop
-        .iter()
-        .map(String::as_str)
-        .chain(
-            recovery
-                .required
-                .iter()
-                .filter_map(|entry| entry.split_once(':').map(|(source, _)| source)),
-        )
-        .collect();
     let literal = |readers: &[String]| -> Result<BTreeSet<String>> {
         readers
             .iter()
-            .filter(|reader| !scoped_to(reader, &scoped))
             .map(|reader| hash_principal(config, "tok", reader).map_err(WriterError::from))
             .collect()
     };
     let mut grants: UserTokens = BTreeMap::new();
-    // A subject is a principal only with readers of its own: one left with no
-    // token then had every reader withheld, and reads nothing until the gate
-    // opens, while one that names none is refused as an open identity
-    // refuses it. A read key always names readers.
+    // A subject is a principal only with readers of its own: one that names
+    // none is refused as an open identity refuses it. A read key always names
+    // readers.
     if !config.identity.stdio_readers.is_empty()
         && let Some(key) = fyrr_storage::stdio_principal(config)?
     {
@@ -229,7 +205,7 @@ pub(crate) fn clears_directory(
 
 #[cfg(test)]
 mod tests {
-    use super::{clearing, clears_directory, directory_bound, scoped_to};
+    use super::{clearing, clears_directory, directory_bound};
     use crate::membership::tests::{
         hashed_config, members_envelope, permissions_envelope, policy, stored_members,
     };
@@ -242,28 +218,14 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     /// While a recovery gate is closed, a build keeps its fresh inputs and
-    /// publishes the stdio subject with the readers it names literally, less
-    /// those scoped to a carried or required source, and no principal of a
-    /// source. It requires each read the configuration runs, and it opens only
+    /// publishes the stdio subject with the readers it names literally, and no
+    /// principal of a source. It requires each read the configuration runs, and it opens only
     /// when every required read cleared or its source retired.
     #[tokio::test]
     async fn a_closed_gate_publishes_only_literal_readers_until_every_read_cleared() {
         let (mut config, directory) = hashed_config("closed-gate", "PATH");
         config.identity.stdio_user = Some("op@example.test".into());
-        config.identity.stdio_readers = [
-            "staff",
-            "usr:carol",
-            "chat:usr:alice",
-            "container:chat:f1",
-            "old:usr:bob",
-            "container:old:f2",
-            "chatter:usr:dan",
-            // Scoped to a source named `usr`, which the copy carried: the row
-            // token of its `usr:alice`.
-            "usr:usr:alice",
-        ]
-        .map(String::from)
-        .to_vec();
+        config.identity.stdio_readers = ["grp:staff", "usr:carol"].map(String::from).to_vec();
         let input = stored_members(&config, 2, 1).await;
         let mut policy: PolicyArtifact = policy();
         policy.retired_sources.clear();
@@ -273,7 +235,7 @@ mod tests {
             carried: Some(Vec::new()),
             required: BTreeSet::from(["directory".to_owned()]),
             cleared: BTreeSet::new(),
-            drop: BTreeSet::from(["old".to_owned(), "usr".to_owned()]),
+            drop: BTreeSet::from(["old".to_owned()]),
             accepted_at: None,
         };
         let built = async |recovery: Option<&Recovery>, policy: &PolicyArtifact| {
@@ -315,9 +277,7 @@ mod tests {
             closed.principals[0].key,
             hash_principal(&config, "key", "op@example.test").unwrap()
         );
-        // `usr:carol` is left out too: it could be a row token of the
-        // carried source `usr`.
-        let literal: BTreeSet<String> = ["staff", "chatter:usr:dan"].map(&hash).into();
+        let literal: BTreeSet<String> = ["grp:staff", "usr:carol"].map(&hash).into();
         assert_eq!(
             closed.tokens.iter().cloned().collect::<BTreeSet<_>>(),
             literal
@@ -325,7 +285,9 @@ mod tests {
         assert!(closed.subjects.is_empty() && !closed.directory);
         let open = built(None, &policy).await;
         assert!(open.principals.len() > 1, "the source's users, open");
-        assert!(open.tokens.contains(&hash("chat:usr:alice")));
+        // Open, a literal counts again under the synchronized source `chat`.
+        assert!(open.tokens.contains(&hash("chat:usr:carol")));
+        assert!(!closed.tokens.contains(&hash("chat:usr:carol")));
 
         // The same closed identity again: nothing changes, so a commit
         // publishes no generation for it.
@@ -367,28 +329,6 @@ mod tests {
         assert_eq!(kept.recovery, Some(accepted));
         assert_eq!(kept.principals, open.principals);
         std::fs::remove_dir_all(&directory).ok();
-    }
-
-    /// A reader is scoped to a source by `<source>:` or `container:<source>:`,
-    /// and only to a whole source ID.
-    #[test]
-    fn a_reader_is_scoped_by_a_whole_source_id() {
-        let sources = BTreeSet::from(["usr", "chat"]);
-        for (reader, scoped) in [
-            ("usr:usr:alice", true),
-            ("usr:alice", true),
-            ("chat:grp:eng", true),
-            ("container:chat:f1", true),
-            ("container:usr:x", true),
-            ("chatter:usr:dan", false),
-            ("container:chatter:f", false),
-            ("grp:eng", false),
-            ("staff", false),
-            ("container:", false),
-            ("chat", false),
-        ] {
-            assert_eq!(scoped_to(reader, &sources), scoped, "{reader}");
-        }
     }
 
     /// A permissions read clears the gate's entry of its source when it
@@ -708,8 +648,8 @@ mod tests {
     }
 
     /// While a gate is closed, a subject is a principal only with readers of
-    /// its own: one whose every reader the gate withholds holds no token, and
-    /// one that names none is no principal, as an open identity refuses it.
+    /// its own: one that names some holds their tokens, and one that names none
+    /// is no principal, as an open identity refuses it.
     #[tokio::test]
     async fn a_closed_gate_keeps_a_subject_only_with_readers_of_its_own() {
         let (mut config, directory) = hashed_config("withheld-subject", "PATH");
@@ -722,7 +662,7 @@ mod tests {
             carried: Some(Vec::new()),
             required: BTreeSet::from(["directory".to_owned()]),
             cleared: BTreeSet::new(),
-            drop: BTreeSet::from(["usr".to_owned()]),
+            drop: BTreeSet::from(["old".to_owned()]),
             accepted_at: None,
         };
         let built = async |config: &Config| {
@@ -741,12 +681,19 @@ mod tests {
             .unwrap()
         };
         let key = hash_principal(&config, "key", "op@example.test").unwrap();
-        config.identity.stdio_readers = vec!["usr:usr:alice".into()];
-        let withheld = built(&config).await;
-        assert!(withheld.closed().is_some());
-        assert_eq!(withheld.principals.len(), 1);
-        assert_eq!(withheld.principals[0].key, key);
-        assert!(withheld.principals[0].tokens.is_empty());
+        config.identity.stdio_readers = vec!["usr:alice".into()];
+        let named = built(&config).await;
+        assert!(named.closed().is_some());
+        assert_eq!(named.principals.len(), 1);
+        assert_eq!(named.principals[0].key, key);
+        assert_eq!(
+            named.principals[0]
+                .tokens
+                .iter()
+                .map(|&n| &named.tokens[n as usize])
+                .collect::<Vec<_>>(),
+            [&hash_principal(&config, "tok", "usr:alice").unwrap()]
+        );
         config.identity.stdio_readers.clear();
         let none = built(&config).await;
         assert!(none.closed().is_some());

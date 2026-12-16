@@ -235,6 +235,10 @@ class EmbeddingHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/v1/unusable-jwks":
+            # Encoded length alone cannot establish that a modulus is usable.
+            self.reply({"keys": [{"kty": "RSA", "kid": "fixture", "e": "AQAB", "n": "!" * 342}]})
+            return
         self.reply({"data": [{"id": "BAAI/bge-m3"}]})
 
     def do_POST(self):
@@ -1078,8 +1082,10 @@ fixture = "{self.root / "input.json"}"
             config = extra.get("all", "") + extra.get(host, "") + config
             if host != "snapshot":
                 # The snapshot's reader serves MCP on stdio, whatever the hosts serve.
-                config += self.ported(fixture.get("append", "")).replace(
-                    "{reranker}", f"{self.embeddings.endpoint}/rerank"
+                config += (
+                    self.ported(fixture.get("append", ""))
+                    .replace("{reranker}", f"{self.embeddings.endpoint}/rerank")
+                    .replace("{unusable_jwks}", f"{self.embeddings.endpoint}/unusable-jwks")
                 )
             if self.keycloak:
                 config += (

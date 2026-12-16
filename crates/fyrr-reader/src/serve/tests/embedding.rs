@@ -1064,42 +1064,90 @@ async fn embedding_wait_revocation_refuses_old_authorization_on_storage() {
 /// native slot, refuses the request when it is then cancelled: its check finds
 /// the change before the reader's head records it. A cancellation that arrives
 /// once the answer is encoded refuses it too, and a policy change the reader
-/// has read by then still wins.
+/// has read by then still wins. An error raised before the request reads its
+/// grant is answered as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real S3 publication, fake provider and stdio cancellation"]
 async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() {
     let mut fixture = ParkedEmbedding::open("10s").await;
     let config = fixture.config.clone();
-    for (id, changed, code) in [
-        (3, false, "cancelled"),
-        (4, true, "authorization_unavailable"),
+    // An error before the request reads its grant depends on no row. A
+    // change of identity alone leaves the template's head behind, so the
+    // error stays the caller's to correct, also when it is sent again. A
+    // request that reads its grant then brings the template up to date.
+    let _ = futures::FutureExt::now_or_never(fixture.hooks.request_finished.notified());
+    crate::search::authorization_cache_tests::publish_identity_only(&config, &mut fixture.head)
+        .await;
+    fixture.service.refresh().await.unwrap();
+    let unknown_group = json!({"aggregations": [{"op": "count"}], "group_by": ["missing"]});
+    for (id, tool, args, code) in [
+        (8, "aggregate", unknown_group.clone(), "invalid_argument"),
+        (9, "aggregate", unknown_group, "invalid_argument"),
+        (10, "list_filters", json!({}), "scan_limit_exceeded"),
+    ] {
+        fixture.wire.call(id, tool, args).await;
+        let reply = fixture.wire.reply().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(
+            reply["result"]["structuredContent"]["code"], code,
+            "{reply}"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.hooks.request_finished.notified(),
+        )
+        .await
+        .expect("the request returns its reader to the template");
+    }
+    // Hold both an encoded success and a scan error. The latter reveals
+    // that the caller could read more documents than the configured limit.
+    let list_filters = Some(("list_filters", json!({})));
+    // An order key is checked only once the request has read its grant.
+    let unknown_order = Some((
+        "search",
+        json!({"order_by": [{"field": "missing", "direction": "asc"}]}),
+    ));
+    for (id, call, changed, code) in [
+        (3, None, false, "cancelled"),
+        (4, None, true, "authorization_unavailable"),
+        (5, list_filters.clone(), false, "scan_limit_exceeded"),
+        (6, list_filters, true, "authorization_unavailable"),
+        // Held at the hand-off, the error is replaced only by the change.
+        (11, unknown_order.clone(), false, "invalid_argument"),
+        (7, unknown_order, true, "authorization_unavailable"),
     ] {
         fixture
             .hooks
             .completion
             .enabled
             .store(true, Ordering::SeqCst);
-        fixture.parked(id).await;
-        fixture.provider.release.add_permits(1);
+        if let Some((tool, args)) = &call {
+            fixture.wire.call(id, tool, args.clone()).await;
+        } else {
+            fixture.parked(id).await;
+            fixture.provider.release.add_permits(1);
+        }
         tokio::time::timeout(
             Duration::from_secs(8),
             fixture.hooks.completion.entered.notified(),
         )
         .await
-        .expect("the answer is encoded and held");
+        .expect("the result is held before delivery");
         if changed {
             publish_policy(&config, &mut fixture.head, |_| {}).await;
             fixture.service.refresh().await.unwrap();
         }
-        let key = (
-            "stdio".to_owned(),
-            rmcp::model::NumberOrString::Number(id.into()),
-        );
-        let token = crate::sync::lock(&fixture.service.cancellations)[&key].clone();
-        fixture.wire.cancel(id).await;
-        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
-            .await
-            .expect("the reader takes the cancellation");
+        if call.is_none() {
+            let key = (
+                "stdio".to_owned(),
+                rmcp::model::NumberOrString::Number(id.into()),
+            );
+            let token = crate::sync::lock(&fixture.service.cancellations)[&key].clone();
+            fixture.wire.cancel(id).await;
+            tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+                .await
+                .expect("the reader takes the cancellation");
+        }
         fixture
             .hooks
             .completion
@@ -1112,7 +1160,6 @@ async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() 
             reply["result"]["structuredContent"]["code"], code,
             "{reply}"
         );
-        assert!(reply["result"]["structuredContent"]["hits"].is_null());
     }
     fixture.parked(1).await;
     retire_allowed_source(&config, &mut fixture.head).await;

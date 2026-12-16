@@ -945,8 +945,97 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     sign["key_ops"] = json!(["sign"]);
     let mut short = key.clone();
     short["n"] = json!("AA");
-    // A set without a key that can verify a token is no trust, as an empty
-    // one: 503, and the reader is not ready.
+    let mut bad_id = key.clone();
+    bad_id["kid"] = json!("not a token id");
+    let mut small = key.clone();
+    // Same encoded length as a 2048-bit modulus, one significant bit short.
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    small["n"] = json!(URL_SAFE_NO_PAD.encode([0x7f; 256]));
+    let mut malformed = key.clone();
+    malformed["n"] = json!("!".repeat(342));
+    // The fixture's 2048-bit modulus is odd and uses its top bit: each key
+    // below breaks one rule only, within the encoded length.
+    let modulus = URL_SAFE_NO_PAD.decode(key["n"].as_str().unwrap()).unwrap();
+    let mut padded = key.clone();
+    padded["n"] = json!(URL_SAFE_NO_PAD.encode([&[0][..], &modulus].concat()));
+    let mut even = key.clone();
+    let mut even_modulus = modulus.clone();
+    *even_modulus.last_mut().unwrap() &= 0xfe;
+    even["n"] = json!(URL_SAFE_NO_PAD.encode(even_modulus));
+    // An unknown id refreshes the fresh keys. A set that also holds an
+    // unusable key replaces them: its usable key verifies, and a key it no
+    // longer holds does not. An empty set is a failed fetch: the previous
+    // set stays.
+    let mut mixed = key.clone();
+    mixed["kid"] = json!("mixed");
+    let mixed_token = issuer.token("subject-0", json!({}), json!({"kid":"mixed"}));
+    let fetches = || issuer.requests.load(Ordering::SeqCst);
+    for (keys, refreshing, then) in [
+        (
+            json!([bad_id.clone(), mixed]),
+            (&mixed_token, 200),
+            (&tokens[0], 401),
+        ),
+        (json!([]), (&rotated_token, 401), (&mixed_token, 200)),
+    ] {
+        *issuer.state.lock().unwrap() = (200, json!({"keys":keys}));
+        advance(JWKS_REFRESH_INTERVAL);
+        let before = fetches();
+        for (token, status) in [refreshing, then] {
+            assert_eq!(
+                reader.rpc(token, 2, "tools/list", json!({})).await.status(),
+                status
+            );
+        }
+        assert_eq!(fetches() - before, 1);
+    }
+    // A failed fetch keeps the original expiry, and a probe of fresh keys
+    // fetches nothing. Set A is fetched at 0 s; the issuer answers an empty
+    // set at 290 s, A again at the probe at 296 s, then B. At 302 s A has
+    // expired, and the fetch of B refuses a token for A.
+    *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
+    advance(JWKS_VALIDITY);
+    let a = reader.rpc(&tokens[0], 2, "tools/list", json!({})).await;
+    assert_eq!(a.status(), 200);
+    *issuer.state.lock().unwrap() = (200, json!({"keys":[]}));
+    advance(Duration::from_secs(290));
+    let before = fetches();
+    let unknown = reader.rpc(&rotated_token, 2, "tools/list", json!({}));
+    assert_eq!(unknown.await.status(), 401);
+    assert_eq!(fetches() - before, 1);
+    *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
+    advance(Duration::from_secs(6));
+    let readyz = format!("{}/readyz", reader.base);
+    assert_eq!(
+        reader.client.get(&readyz).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(fetches() - before, 1);
+    let mut b = issuer.jwks.clone();
+    b["keys"][0]["kid"] = json!("rotated");
+    *issuer.state.lock().unwrap() = (200, b);
+    advance(Duration::from_secs(6));
+    let expired = reader.rpc(&tokens[0], 2, "tools/list", json!({}));
+    assert_eq!(expired.await.status(), 401);
+    // A set with only an unusable key replaces fresh keys at once: the
+    // token of the replaced set is refused, not accepted until they expire.
+    *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
+    advance(JWKS_VALIDITY);
+    let a = reader.rpc(&tokens[0], 2, "tools/list", json!({})).await;
+    assert_eq!(a.status(), 200);
+    *issuer.state.lock().unwrap() = (200, json!({"keys":[bad_id.clone()]}));
+    advance(JWKS_REFRESH_INTERVAL);
+    let before = fetches();
+    for token in [&rotated_token, &tokens[0]] {
+        assert_eq!(
+            reader.rpc(token, 2, "tools/list", json!({})).await.status(),
+            503
+        );
+    }
+    assert_eq!(fetches() - before, 1);
+    // A set without a key that can verify a token, whether the fetch refuses
+    // it or it holds only unusable keys, admits nobody: 503, and the reader
+    // is not ready.
     for (jwks, expected) in [
         (json!({"keys":[]}), 503),
         (json!({"keys":[key.clone(), key]}), 503),
@@ -954,10 +1043,17 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         (json!({"keys":[alg]}), 503),
         (json!({"keys":[sign]}), 503),
         (json!({"keys":[short]}), 503),
+        (json!({"keys":[bad_id]}), 503),
+        (json!({"keys":[small]}), 503),
+        (json!({"keys":[malformed]}), 503),
+        (json!({"keys":[padded]}), 503),
+        (json!({"keys":[even]}), 503),
         (json!({"keys":[],"padding":"x".repeat(256*1024)}), 503),
     ] {
         *issuer.state.lock().unwrap() = (200, jwks);
         advance(JWKS_VALIDITY);
+        let probe = reader.client.get(&readyz).send().await.unwrap();
+        assert_eq!(probe.status(), 503);
         assert_eq!(
             reader
                 .rpc(&tokens[0], 2, "tools/list", json!({}))

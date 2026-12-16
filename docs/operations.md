@@ -47,8 +47,12 @@ Setting a deployment up (topology, images, scheduling) is in
   `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE`:
   `code` is the closed code the worker's report names, or `timed_out` or
   `worker_failure` when it has none it may name.
+- `fyrr writer serve` logs a failed maintenance turn as
+  `writer_service event=maintenance_failed namespace=NAME code=CODE`: the
+  namespace and the closed code of the error, never its text.
 - A `storage_unavailable` the writer logs (`event=commit_failed`,
-  `directory_pull_failed`, `sweep_failed` and `scim_failed`) carries
+  `maintenance_failed`, `directory_pull_failed`, `sweep_failed` and
+  `scim_failed`) carries
   `cause=CATEGORY` where the storage or dataset error behind it is known:
   `precondition`, `already_exists`, `not_found`, `permission_denied` or
   `unauthenticated`, the categories of `telemetry head_write=failed` but its
@@ -270,9 +274,30 @@ is late.
 A write that `writer serve` can publish waits behind at most one maintenance
 step of its namespace: the one in progress, or one that starts after a round
 of writes. No further step starts before the write is published. The
-exceptions: a run that is late (due for an hour) works `step_max_duration`
-first, and a namespace maintained by another process or an admin command keeps
-its lease until that ends.
+exceptions: a run that is late (due for an hour) looks at no waiting write for
+half a `step_max_duration` or 30 seconds, whichever is shorter, and gives way
+to a write that waits at the first step boundary after that; and a namespace
+maintained by another
+process or an admin command keeps its lease until that ends.
+
+An acknowledgment, even of one row, can therefore take one step, up to
+`step_max_duration` (5 minutes by default,
+[`[writer.maintenance]`](reader-writer.md#writermaintenance-writerserve)), plus
+its own publication, and longer behind the work listed below as not bounded by
+a step. A request that is ready to publish waits at most 10 minutes for its
+turn: the server then answers `503 busy` and publishes none of its document
+changes, or `503 outcome_unknown` once the publication had begun
+([write errors](http-api.md#write-documents)). What comes before that wait is
+not part of the 10 minutes: reading and checking the request, embedding its
+texts, and publishing a namespace or attributes it adds. Set a client's write
+timeout above 10 minutes with room for that, or treat its own timeout as an
+unknown outcome; the
+[Python](https://github.com/fyrr-ai/fyrr/blob/main/clients/python/README.md#connections-and-timeouts)
+and [TypeScript](https://github.com/fyrr-ai/fyrr/blob/main/clients/typescript/README.md#connections-and-timeouts)
+clients default to 30 seconds. A lower `step_max_duration`, such as `1m`,
+shortens the wait: the same maintenance then takes more steps, each a
+publication of its own, a vector model grows to fewer partitions, and a
+full-text index keeps smaller segments.
 
 Steps of the vector and full-text indexes and of compaction are sized to
 `step_max_duration`, but a fragment is rewritten or encoded whole. The size of a
@@ -568,8 +593,9 @@ The sequence, with the backup's configuration `backup.toml` and the copy's
 | `snapshot_unverified` | The snapshot file cannot be checked without reading it as a pull would; `cause` says why. |
 
 While the gate is closed, only the readers that `restored.toml` names literally
-to its stdio subject and API keys are served, less those scoped to a source the
-copy carried; a subject that only the carried rights knew is no subject of the
+to its stdio subject and API keys are served. The rows of a source the gate
+withholds admit no reader until that source's permissions and reconcile reads
+have cleared; a subject that only the carried rights knew is no subject of the
 copy yet.
 
 When a source's or the directory's reads will not come, as when the upstream
