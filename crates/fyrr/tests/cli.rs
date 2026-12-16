@@ -974,36 +974,63 @@ mod providers {
         }
     }
 
-    /// A provider's environment holds the allow-listed variables and those its
-    /// own source references, never the deployment's keys, the storage
-    /// credentials, another source's references or anything else.
+    /// A provider's environment is exactly the allow-listed variables the
+    /// writer has and those its own source references: never the deployment's
+    /// keys, storage credentials, another source's references, the worker's
+    /// own variables or anything else. A discovery or metadata host has no
+    /// source, so it gets the allow-listed ones alone.
     #[test]
     fn a_provider_sees_only_the_allow_list_and_its_sources_references() {
         let sandbox = Sandbox::new("cli-provider-environment");
-        let (a, b) = (sandbox.input("a.json", "{}"), sandbox.input("b.json", "{}"));
-        let config = sandbox.input(
-            "fyrr.toml",
-            &config_with(&format!(
-                "{}{}",
-                source(
-                    "a",
-                    "sentinel-secret",
-                    &a,
-                    "access = { env = \"SOURCE_A_TOKEN\" }"
-                ),
-                source(
-                    "b",
-                    "sentinel-secret",
-                    &b,
-                    "access = { env = \"SOURCE_B_TOKEN\" }"
-                ),
-            )),
+        let fixtures = ["a", "b", "c"].map(|id| sandbox.input(&format!("{id}.json"), "{}"));
+        let hosts = sandbox.output().join("hosts");
+        std::fs::create_dir_all(&hosts).unwrap();
+        let module = sandbox.input(
+            "fyrr_test_metadata.py",
+            &format!("ENVIRON = {:?}\n", hosts.display().to_string()),
         );
+        let mut sources = String::new();
+        // `c` references a variable of the worker's own, which no host gets.
+        for (fixture, reference) in
+            fixtures
+                .iter()
+                .zip(["SOURCE_A_TOKEN", "SOURCE_B_TOKEN", "FYRR_WORKER_MEMORY"])
+        {
+            let id = fixture.file_stem().unwrap().to_str().unwrap();
+            let access = format!("access = {{ env = \"{reference}\" }}");
+            sources.push_str(&source(id, "sentinel-secret", fixture, &access));
+        }
+        let config = sandbox.input("fyrr.toml", &config_with(&sources));
+        let python_path = format!(
+            "{}:{}",
+            common::test_providers().display(),
+            module.parent().unwrap().display()
+        );
+        let venv = common::repo().join("connectors/.venv");
+        let allowed = [
+            ("PATH", std::env::var("PATH").unwrap()),
+            ("HOME", sandbox.output().display().to_string()),
+            ("LANG", "C.UTF-8".to_owned()),
+            ("LC_MESSAGES", "C.UTF-8".to_owned()),
+            ("TZ", "UTC".to_owned()),
+            ("TMPDIR", std::env::temp_dir().display().to_string()),
+            ("VIRTUAL_ENV", venv.display().to_string()),
+            ("PYTHONPATH", python_path),
+            ("PYTHONDONTWRITEBYTECODE", "1".to_owned()),
+            ("LD_LIBRARY_PATH", "/nonexistent".to_owned()),
+            ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+            ("no_proxy", "*".to_owned()),
+            ("SSL_CERT_FILE", "/nonexistent/ca.pem".to_owned()),
+            ("REQUESTS_CA_BUNDLE", "/nonexistent/ca.pem".to_owned()),
+        ];
         let output = common::fyrr()
+            .env_clear()
+            .envs(allowed.iter().map(|(name, value)| (name, value)))
+            .env("FYRR_IDENTITY_KEY", common::SANDBOX_IDENTITY_KEY)
             .env("FYRR_ENCRYPTION_KEY", common::SANDBOX_ENCRYPTION_KEY)
             .env("AWS_SECRET_ACCESS_KEY", "storage")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
             .env("UNRELATED_VARIABLE", "unrelated")
-            .env("TZ", "UTC")
             .env("SOURCE_A_TOKEN", "a")
             .env("SOURCE_B_TOKEN", "b")
             .args(["--config", &config_arg(&config)])
@@ -1011,25 +1038,50 @@ mod providers {
             .output()
             .unwrap();
         let (stdout, stderr) = text(&output);
-        assert!(output.status.success(), "{stdout}{stderr}");
-        for (fixture, own, other) in [
-            (&a, "SOURCE_A_TOKEN", "SOURCE_B_TOKEN"),
-            (&b, "SOURCE_B_TOKEN", "SOURCE_A_TOKEN"),
-        ] {
-            let seen = std::fs::read_to_string(fixture.with_extension("environ")).unwrap();
-            let seen: Vec<&str> = seen.lines().collect();
-            for present in ["TZ", "PATH", "VIRTUAL_ENV", "PYTHONPATH", own] {
-                assert!(seen.contains(&present), "{present} missing: {seen:?}");
-            }
-            for absent in [
-                "FYRR_ENCRYPTION_KEY",
-                "AWS_SECRET_ACCESS_KEY",
-                "UNRELATED_VARIABLE",
-                other,
-            ] {
-                assert!(!seen.contains(&absent), "{absent} present: {seen:?}");
-            }
+        // `c` fails: its reference does not reach its provider.
+        assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+        let names = |path: &Path| -> std::collections::BTreeSet<String> {
+            let text = std::fs::read_to_string(path).unwrap();
+            text.lines().map(str::to_owned).collect()
+        };
+        let expected = |reference: Option<&str>| -> std::collections::BTreeSet<String> {
+            let mut names: std::collections::BTreeSet<String> =
+                allowed.iter().map(|(name, _)| (*name).to_owned()).collect();
+            names.extend(reference.map(str::to_owned));
+            names
+        };
+        for (fixture, reference) in
+            fixtures
+                .iter()
+                .zip([Some("SOURCE_A_TOKEN"), Some("SOURCE_B_TOKEN"), None])
+        {
+            let content = names(&fixture.with_extension("environ"));
+            assert_eq!(content, expected(reference), "{}", fixture.display());
         }
+        let mut jobs = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&hosts).unwrap() {
+            let path = entry.unwrap().path();
+            let job = path.file_name().unwrap().to_str().unwrap();
+            let job = job.split_once('-').unwrap().0.to_owned();
+            let seen = names(&path);
+            if job == "sync" {
+                // The host that discovers a source's provider runs its first kind.
+                assert!(
+                    [Some("SOURCE_A_TOKEN"), Some("SOURCE_B_TOKEN"), None]
+                        .into_iter()
+                        .any(|reference| seen == expected(reference)),
+                    "{}: {seen:?}",
+                    path.display()
+                );
+            } else {
+                assert_eq!(seen, expected(None), "{}", path.display());
+            }
+            jobs.insert(job);
+        }
+        assert!(
+            jobs.contains("sync") && jobs.contains("metadata"),
+            "{jobs:?}"
+        );
     }
 
     /// A dry run keeps one memory-limited Python process alive at a time per

@@ -151,9 +151,10 @@ const ENV_MAX_VARIABLES: usize = 256;
 const ENV_MAX_VALUE: usize = 1 << 20;
 /// The worker's environment a host inherits whatever its source references:
 /// what running Python and reaching the network need. A trailing `*` matches a
-/// prefix. Every other variable of the worker (the deployment's keys, storage
-/// credentials, another source's references) stays out of the host.
-const INHERITED_ENV: [&str; 20] = [
+/// prefix by name alone. Every other variable of the worker (the deployment's
+/// keys, storage credentials, another source's references) stays out of the
+/// host unless its source references it.
+const INHERITED_ENV: [&str; 21] = [
     "PATH",
     "HOME",
     "LANG",
@@ -162,6 +163,7 @@ const INHERITED_ENV: [&str; 20] = [
     "TMPDIR",
     "VIRTUAL_ENV",
     "PYTHON*",
+    "LD_LIBRARY_PATH",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",
@@ -174,6 +176,14 @@ const INHERITED_ENV: [&str; 20] = [
     "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
+];
+
+/// The worker's own variables, which no host gets, whatever its source
+/// references.
+const WORKER_ONLY_ENV: [&str; 3] = [
+    "FYRR_WORKER_RESULT",
+    "FYRR_WORKER_MEMORY",
+    "FYRR_WRITER_EMBEDDING_CAP",
 ];
 
 /// Whether `name` is on [`INHERITED_ENV`].
@@ -397,6 +407,7 @@ impl Host {
         let keep = |name: &str| {
             (inherited(name) || credentials.inherited.iter().any(|kept| kept == name))
                 && !credentials.stored.iter().any(|(stored, _)| stored == name)
+                && !WORKER_ONLY_ENV.contains(&name)
         };
         let mut host = Self::spawn(python, &entry(MIN_PYTHON), &[], keep).await?;
         host.set_environment(&credentials.stored).await?;

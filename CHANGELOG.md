@@ -10,6 +10,17 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 ### Changed
 
 - **Breaking:** a provider host no longer inherits the writer's whole
+  environment. A variable reaches it when its name is on an allow-list for
+  Python and the network (`PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`,
+  `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, proxy and CA-bundle variables, and every
+  name starting with `LC_` or `PYTHON`, by name alone) or when the host's own
+  source references it in `settings` or `scope`; see
+  [how a provider runs](docs/connectors/authoring.md#how-a-provider-runs).
+  Compatibility: give deployment secrets names outside the list. Python and a
+  provider's imports must work with the list alone, since hosts that list
+  providers or read their metadata have no source; a variable a sync needs,
+  such as `AWS_*`, is passed by a reference in a field the provider's schema
+  has (#1113).
   environment. It gets the variables its source's `settings` and `scope`
   reference and an allow-list for Python and the network (`PATH`, `HOME`,
   locale, `TZ`, `TMPDIR`, `VIRTUAL_ENV`, `PYTHON*`, proxy and CA-bundle

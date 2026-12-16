@@ -428,15 +428,21 @@ what a provider author can observe:
   `RuntimeError("host_callback_failed")`. When the worker refuses a request
   (a storage failure), catching the error and carrying
   on never lets the run count as a complete read.
-- **The environment holds the source's references and an allow-list.**
-  `os.environ` has the variables the source's `settings` and `scope`
-  reference (`{ env = "NAME" }`) and those that running Python and reaching
-  the network need: `PATH`, `HOME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`,
-  `VIRTUAL_ENV`, `PYTHON*`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and
-  `ALL_PROXY` in both cases, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
-  `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`. Nothing else of the writer's
-  environment reaches a provider: read every setting through a field of your
-  `Settings` or `Scope`, not from a variable the source does not name.
+- **The environment holds an allow-list and the source's references.**
+  A variable of the writer reaches `os.environ` when its name is on the list
+  or when the source's `settings` and `scope` reference it
+  (`{ env = "NAME" }`). The list: `PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`,
+  `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`
+  and `ALL_PROXY` in both cases, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and every name starting with `LC_`
+  or `PYTHON` (by name alone, whatever it holds). Hosts that list providers
+  or read their metadata have no source, so they get the list alone: Python
+  and your module's imports must work with it. A variable a sync needs is
+  passed by a reference in a field your `Settings` or `Scope` has; a source
+  cannot reference a key your schema lacks. Libraries that read variables on
+  their own (`GOOGLE_APPLICATION_CREDENTIALS`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
+  `AWS_ROLE_ARN`, `AWS_REGION`, `KRB5*`, `OPENSSL_CONF`, `NETRC`,
+  `XDG_CACHE_HOME`) see them only that way.
 - **Credentials are in `os.environ` before the SDK imports your provider**,
   set by the host from the stored credentials the source references, and
   never in its initial environment (`/proc/<pid>/environ`). Start-up code
