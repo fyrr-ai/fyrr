@@ -39,9 +39,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{RwLock, Semaphore};
 use tokio::task::JoinSet;
 
+mod body;
 mod execute;
 mod order;
 mod parse;
@@ -69,8 +70,6 @@ pub(crate) const ROW_MAX_BYTES: usize = 1 << 20;
 const SETTINGS_MAX_BYTES: usize = 64 << 10;
 /// Requests the write API holds at once, waiting for their turn or their answer.
 const IN_FLIGHT: u32 = 8;
-/// The bytes of a body that one unit of [`WriteApi::bytes`] stands for.
-const UNIT: u64 = 1024;
 
 /// How long a writer that stops waits for the files of refused requests to be
 /// removed.
@@ -81,13 +80,8 @@ pub(crate) struct WriteApi {
     /// To the committer. It holds a write of each request in flight at most.
     queue: UnboundedSender<Write>,
     schema: SchemaAccess,
-    /// The bodies in preparation, from their receipt until their rows are
-    /// written, take the units of their length: together at most one body of the
-    /// largest size is in memory. A body without a length takes them all while
-    /// it is received, then keeps only the units of the bytes read.
-    bytes: Arc<Semaphore>,
-    /// The units of a body of the largest size.
-    units: u32,
+    /// All bodies in preparation together fit within the limit of one body.
+    bytes: Arc<body::Budget>,
     /// The writer's bounded LRU of opened embedding caches and provider
     /// clients. Requests take turns in their cache scope only when
     /// they embed texts.
@@ -144,12 +138,10 @@ impl WriteApi {
                 .min(config.writer.worker_memory_max_bytes.as_u64() / 4)
                 .min(config.writer.commit.group_max_bytes.as_u64() / 2)
         };
-        let units = units(None, max_body.div_ceil(UNIT));
         Self {
             queue,
             schema: SchemaAccess { scheduler, stop },
-            bytes: Arc::new(Semaphore::new(units as usize)),
-            units,
+            bytes: body::Budget::new(max_body),
             embedding: Arc::default(),
             spent: Arc::default(),
             order: Arc::default(),
@@ -498,21 +490,9 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     if length.is_some_and(|length| length > max) {
         return Err(ApiError::BODY_TOO_LARGE);
     }
-    let room = api
-        .bytes
-        .clone()
-        .acquire_many_owned(units(
-            length.map(|length| length.div_ceil(UNIT)),
-            u64::from(api.units),
-        ))
-        .await
-        .map_err(|_| ApiError::UNAVAILABLE)?;
+    let room = api.bytes.reserve(length).await;
     let turn = api.order.arrive(&config.namespace.name);
-    let mut bytes = read_body(request.into_body(), length, max).await?;
-    // Trim excess Vec capacity before releasing surplus byte units so held
-    // permits always cover the buffer's actual heap allocation during parsing.
-    bytes.shrink_to_fit();
-    let room = shrink_room(room, bytes.capacity() as u64, api.units);
+    let (bytes, room) = room.read(request.into_body()).await?;
     // Parsed off the runtime; the body's bytes are gone once its rows exist.
     // The units go with the parse and come back with it: a caller that goes
     // away does not let other bodies in while this one is still in memory.
@@ -587,51 +567,12 @@ fn parsed(bytes: &[u8], admin: bool) -> Result<Payload, ApiError> {
     Ok(body)
 }
 
-/// The body, counted as it is received: past `max` it is refused at once, and
-/// both per-chunk silence ([`BODY_IDLE`]) and total receipt ([`BODY_TIMEOUT`])
-/// are bounded.
-async fn read_body(body: Body, length: Option<u64>, max: u64) -> Result<Vec<u8>, ApiError> {
-    let read = async {
-        let mut bytes = Vec::with_capacity(crate::narrow_usize(length.unwrap_or(0).min(max)));
-        let mut stream = body.into_data_stream();
-        while let Some(chunk) = tokio::time::timeout(BODY_IDLE, stream.next())
-            .await
-            .map_err(|_| ApiError::REQUEST_TIMEOUT)?
-        {
-            let chunk = chunk.map_err(|_| ApiError::BODY_INVALID)?;
-            if bytes.len() as u64 + chunk.len() as u64 > max {
-                return Err(ApiError::BODY_TOO_LARGE);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
-    };
-    tokio::time::timeout(BODY_TIMEOUT, read)
-        .await
-        .map_err(|_| ApiError::REQUEST_TIMEOUT)?
-}
-
-/// Releases excess [`WriteApi::bytes`] permits once the body's actual size is known.
-fn shrink_room(
-    mut room: OwnedSemaphorePermit,
-    actual_bytes: u64,
-    all_units: u32,
-) -> OwnedSemaphorePermit {
-    let keep = units(Some(actual_bytes.div_ceil(UNIT)), u64::from(all_units)) as usize;
-    if let Some(excess) = room.num_permits().checked_sub(keep)
-        && excess > 0
-    {
-        drop(room.split(excess));
-    }
-    room
-}
-
 /// What an admitted request holds, or may take, while it is prepared.
 struct Admitted {
     schema: SchemaAccess,
     batches: Arc<Semaphore>,
     /// The units of its body.
-    room: OwnedSemaphorePermit,
+    room: body::Room,
     gate: Arc<RwLock<()>>,
     /// The turn on the embedding cache and client.
     cache: SharedEmbedding,
@@ -640,47 +581,56 @@ struct Admitted {
     turn: order::Turn,
 }
 
-/// The units of [`WriteApi::bytes`] a body of `units` takes, of `all`: at least
-/// one, and all of them when its length is not known or not below theirs.
-fn units(units: Option<u64>, all: u64) -> u32 {
-    let all = u32::try_from(all.max(1)).unwrap_or(u32::MAX);
-    units.map_or(all, |units| {
-        u32::try_from(units).map_or(all, |units| units.clamp(1, all))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::schema::columns_unchanged;
     use super::*;
     use fyrr_core::http_api::{PatchWhere, WriteRequest, WriteRow};
 
-    /// A body takes the units of its length, at least one; a body without a
-    /// length, or of the largest size, takes them all.
-    #[test]
-    fn a_request_takes_the_units_of_its_length() {
-        let max = 256 << 20;
-        let all = u64::from(units(None, u64::div_ceil(max, UNIT)));
-        assert_eq!(all, 262_144);
-        let of = |length: Option<u64>| u64::from(units(length.map(|l| l.div_ceil(UNIT)), all));
-        assert_eq!(of(Some(0)), 1);
-        assert_eq!(of(Some(1)), 1);
-        assert_eq!(of(Some(UNIT)), 1);
-        assert_eq!(of(Some(UNIT + 1)), 2);
-        assert_eq!(of(Some(max - 1)), all);
-        assert_eq!(of(Some(max)), all);
-        assert_eq!(of(None), all);
-        // A largest size below one unit still lets a body in.
-        assert_eq!(units(Some(1), u64::div_ceil(100, UNIT)), 1);
+    /// A waiting request reserves nothing until it fits. A stream can
+    /// grow to the limit ahead of it, but never into another body's space.
+    #[tokio::test]
+    async fn a_request_takes_the_units_of_its_length() {
+        use futures::FutureExt;
+        let budget = body::Budget::new(4096);
+        for (len, charge) in [
+            (None, 1024),
+            (Some(0), 1024),
+            (Some(1024), 1024),
+            (Some(1025), 2048),
+            (Some(4096), 4096),
+        ] {
+            let _room = budget.reserve(len).await;
+            assert_eq!(budget.available(), 4096 - charge);
+        }
+
+        let first = budget.reserve(None).await;
+        let second = budget.reserve(None).await;
+        let waiting = budget.reserve(Some(4096));
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let error = second.read(Body::from(vec![0; 3073])).await.unwrap_err();
+        assert_eq!(error, ApiError::BUSY);
+        assert_eq!(budget.available(), 3072);
+        let (bytes, room) = first.read(Body::from(vec![0; 4096])).await.unwrap();
+        assert_eq!(bytes.len(), 4096);
+        assert_eq!(budget.available(), 0);
+        drop((bytes, room));
+        let _whole = waiting.await;
+        assert_eq!(budget.available(), 0);
     }
 
     /// A body without a length is counted as it arrives.
     #[tokio::test]
     async fn a_body_over_its_limit_is_refused() {
         for (max, taken) in [(5, true), (4, false)] {
-            let body = read_body(Body::from("12345"), None, max).await;
+            let body = body::Budget::new(max)
+                .reserve(None)
+                .await
+                .read(Body::from("12345"))
+                .await;
             match body {
-                Ok(bytes) => assert!(taken && bytes == b"12345"),
+                Ok((bytes, _)) => assert!(taken && bytes == b"12345"),
                 Err(ApiError(status, code)) => {
                     assert!(!taken && (status, code) == (413, "body_too_large"));
                 }
@@ -700,7 +650,11 @@ mod tests {
             ))
         });
         let started = tokio::time::Instant::now();
-        let error = read_body(Body::from_stream(trickle), None, 1024)
+        let budget = body::Budget::new(2048);
+        let error = budget
+            .reserve(None)
+            .await
+            .read(Body::from_stream(trickle))
             .await
             .expect_err("trickle sender must time out");
         assert_eq!(error, ApiError::REQUEST_TIMEOUT);
@@ -708,11 +662,22 @@ mod tests {
 
         let silent = futures::stream::pending::<std::io::Result<axum::body::Bytes>>();
         let started = tokio::time::Instant::now();
-        let error = read_body(Body::from_stream(silent), None, 1024)
+        let error = budget
+            .reserve(None)
+            .await
+            .read(Body::from_stream(silent))
             .await
             .expect_err("silent sender must time out");
         assert_eq!(error, ApiError::REQUEST_TIMEOUT);
         assert_eq!(started.elapsed(), BODY_IDLE);
+        assert_eq!(budget.available(), 2048);
+        let (bytes, _room) = budget
+            .reserve(Some(2048))
+            .await
+            .read(Body::from(vec![0; 2048]))
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 2048);
     }
 
     /// The writer's check of published API keys: over-bound and malformed
@@ -881,24 +846,20 @@ mod tests {
         builder.body(body).unwrap()
     }
 
-    /// A chunked request without `Content-Length` reserves all `api.bytes`
-    /// while reading, trims excess buffer capacity, and releases only the
-    /// surplus units above the multi-unit body's allocation after `read_body`.
+    /// A chunked request keeps the units of its accumulated length through
+    /// preparation, including chunks that cross a unit boundary.
     #[tokio::test]
-    async fn a_chunked_body_releases_excess_byte_units_after_read() {
+    async fn a_chunked_body_keeps_its_byte_units_through_preparation() {
         let (config, root, api, secret) = write_api_fixture("chunked-shrink").await;
         // Hold the namespace gate exclusively so `execute` pauses before dropping `room`.
         let earlier = api.order.arrive(&config.namespace.name);
         let gate = earlier.gate().write_owned().await;
         earlier.decided();
-        // 3 chunks totaling 2,551 bytes (3 KiB units, > 1) so a bug that always
-        // shrinks down to 1 permit fails.
+        let available = api.bytes.available();
         let chunk_a = axum::body::Bytes::from_static(b"{\"upserts\":[{\"id\":\"a\",\"text\":\"");
         let chunk_b = axum::body::Bytes::from(vec![b'x'; 2500]);
         let chunk_c = axum::body::Bytes::from_static(b"\",\"vector\":[1.0]}]}");
-        let body_len = (chunk_a.len() + chunk_b.len() + chunk_c.len()) as u64;
-        let expected_kept = body_len.div_ceil(UNIT) as usize;
-        assert_eq!(expected_kept, 3);
+
         let chunks =
             futures::stream::iter([Ok::<_, std::io::Error>(chunk_a), Ok(chunk_b), Ok(chunk_c)]);
         let request = write_request("chunked-shrink", &secret, None, Body::from_stream(chunks));
@@ -906,17 +867,15 @@ mod tests {
             let (api, config) = (api.clone(), config.clone());
             async move { accept(&api, &config, request).await }
         });
-        // Wait until `accept` has read the body, shrunk `room`, and entered `execute`
-        // (waiting on the namespace gate), leaving `room` held at `expected_kept` units.
-        let expected_available = api.units as usize - expected_kept;
+        let expected_available = available - 3072;
         tokio::time::timeout(Duration::from_secs(10), async {
-            while api.bytes.available_permits() != expected_available {
+            while api.bytes.available() != expected_available {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("chunked request did not shrink its bytes permit to the body's unit count");
-        assert_eq!(api.bytes.available_permits(), expected_available);
+        .expect("chunked request did not hold the body's unit count");
+        assert_eq!(api.bytes.available(), expected_available);
         task.abort();
         drop(gate);
         drop(earlier);
@@ -930,6 +889,7 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_upload_releases_order_turn_on_disconnect() {
         let (config, root, api, secret) = write_api_fixture("slow-upload").await;
+        let available = api.bytes.available();
         let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
         let (sent_first, first_received) = tokio::sync::oneshot::channel::<()>();
         let slow_stream = futures::stream::unfold(
@@ -955,24 +915,19 @@ mod tests {
                 }
             },
         );
-        let slow = write_request(
-            "slow-upload",
-            &secret,
-            Some(100),
-            Body::from_stream(slow_stream),
-        );
+        let slow = write_request("slow-upload", &secret, None, Body::from_stream(slow_stream));
         let slow_task = tokio::spawn({
             let (api, config) = (api.clone(), config.clone());
             async move { accept(&api, &config, slow).await }
         });
         first_received.await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while api.bytes.available_permits() == api.units as usize {
+            while api.bytes.available() == available {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("slow request did not enter read_body");
+        .expect("slow request did not start reading the body");
 
         // A sibling write to the same namespace waits behind the earlier turn
         // while the upload is open, then completes once the stalled body errors.
@@ -997,6 +952,7 @@ mod tests {
             .expect("sibling write remained stuck after stalled upload disconnected")
             .unwrap();
         assert_eq!(sibling_result.err(), Some(ApiError::EMPTY_REQUEST));
+        assert_eq!(api.bytes.available(), available);
 
         let _ = std::fs::remove_dir_all(root);
     }

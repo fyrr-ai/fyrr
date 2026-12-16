@@ -1147,13 +1147,18 @@ that is less; `413 body_too_large`, the body is counted as it arrives) and at mo
 50,000 rows: upserts, patches and deletes together (`413 too_many_rows`). Its records
 must fit `writer.commit.group_max_bytes`, and the stored readers and metadata of its rows, with 512 bytes for each, 1.5 GiB (`413 request_too_large`).
 
-The writer can receive several bodies at once if they fit within that limit
-together. Send `Content-Length` when you know the size. Without it, the writer
-reserves the whole limit while reading the body, even for a small write.
-During that time, uploads to all namespaces on that writer wait for space.
-Even when there's room for another upload, a slow upload can delay later
-writes to the same namespace. The writer assigns each request its place in
-that namespace's write order as soon as it reserves space.
+The writer shares one body limit across all namespaces. A small write to
+one namespace can finish while another namespace is still uploading.
+Send `Content-Length` when you know the size. The writer reserves that much
+space before reading the body. Without a length it starts with 1 KiB and
+reserves more as chunks arrive. Each reservation rounds up to the next
+KiB and takes at least 1 KiB.
+
+New requests wait in order for their initial reservation. A request takes its
+place in its namespace's write order when it gets that space, so a slow upload
+can delay later writes to the same namespace. If a stream needs more space
+than remains free, the writer releases its reservation and returns `503 busy`
+with `Retry-After: 1`. Nothing was written. Retry the whole request.
 
 Once the writer starts reading the body, it waits up to 30 seconds each
 time it asks for the next chunk or the end of the body. The whole read must

@@ -9,6 +9,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A write without `Content-Length` now reserves space as it arrives. A small
+  write to another namespace can finish during the upload. If the next chunk
+  cannot fit alongside other bodies, the stream gets `503 busy` with
+  `Retry-After: 1` before anything is written.
 - `aggregate` and `list_filters` share a process-wide document deduplication
   limit set by `reader.dedup_max_bytes` (default `128MiB`) within `reader.memory_max_bytes`.
   A scan that cannot fit returns `busy` without partial counts.
