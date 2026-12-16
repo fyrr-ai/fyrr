@@ -1,0 +1,69 @@
+# A condition misses against a served document. Check the reply, storage
+# traffic and the state that remains after the writer exits.
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write", "admin"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "seed"
+http = { method = "POST", want = 200, path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "seed", text = "seed", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "skipped"
+http = { method = "POST", want = 200, path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "seed", text = "old", vector = { "$vector" = 1 } }], conditions = { seed = { field = "root_id", op = "eq", value = "other" } } }, settle = 0.3 }
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+
+[[expect]]
+match = '^(seed|skipped) \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 3 -> 2$'
+why = "The committer already read the same policy generation under this lease."
+
+[[expect]]
+match = '^skipped \| (request GET ok|requests by kind GET) head\.json: 3 -> 4$'
+why = "Confirm the lease holder in storage because the skipped group performs no publication CAS."
+
+[[expect]]
+match = '^skipped \| ((request PUT ok|requests by kind PUT) head\.json: 3 -> 2|(request PUT ok publications/pub-\{hex\}\.json|requests by kind PUT publications): 1 -> 0)$'
+why = "Only lease acquisition and release remain. The writer puts no manifest or publication head."
+
+[[expect]]
+match = '^stop the writer \| (messages\[0\]: "writer_service event=published" -> "writer_service event=idle"|state\.(head\.content\.sequence|status\.content_sequence): 2 -> 1)$'
+why = "The round publishes nothing and leaves the first version served."
+
+[[expect]]
+match = '^stop the writer \| state\.history: \["#1 (v\d+ rows=1 files=\d+ deletions=0 )", "#2 \1"\] -> \["#1 \1"\]$'
+why = "The duplicate publication disappears. The served Lance version, rows and files stay the same."

@@ -203,6 +203,12 @@ send them in [one request](http-api.md#write-documents). A batch shares the
 lease, publication and index updates. Its changes succeed or fail together.
 Avoid adding a wait for more rows when a change must be visible immediately.
 
+For retries of older revisions, use [conditions](http-api.md#write-documents)
+to skip changes that no longer apply. When every change in a group is skipped
+and the served namespace needs no other updates, the writer saves two `PUT`s
+(the manifest and the head that would point to it). It still takes and
+releases the lease and checks the stored rows. Readers keep the same publication.
+
 ## New versions
 
 Every publication costs requests twice: once when the writer writes it, and

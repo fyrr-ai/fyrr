@@ -174,6 +174,30 @@ async fn requests_per_round(rounds: &[&[&str]], conditional: bool) -> Vec<Vec<St
         tokio::time::sleep(Duration::from_secs(3)).await;
         requests.push(seen.all(mark));
     }
+    if conditional {
+        // Both rows are skipped. The lease still takes and releases head.json,
+        // but the writer must not create another publication.
+        let mark = seen.len();
+        let body = json!({
+            "upserts": [{"id": "0", "text": texts[0]}],
+            "deletes": ["missing"],
+            "conditions": {
+                "0": {"field": "root_id", "op": "eq", "value": "other"},
+                "missing": {"field": "root_id", "op": "eq", "value": "other"},
+            },
+        });
+        assert_eq!(
+            writer.post(ADMIN_KEY, "dense-fixture", &body).await,
+            (200, json!({"upserted": 0, "deleted": 0, "skipped": 2}))
+        );
+        let skipped = seen.all(mark);
+        assert!(
+            skipped
+                .iter()
+                .all(|op| !op.starts_with("PUT ") || op == "PUT head.json"),
+            "{skipped:?}"
+        );
+    }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();

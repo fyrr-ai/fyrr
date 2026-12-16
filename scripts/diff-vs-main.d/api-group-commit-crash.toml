@@ -18,7 +18,8 @@ roles = ["write", "admin"]
 [writer]
 threads = 2
 [writer.commit]
-coalescing_timer = "2s"
+# Keep the periodic idle probe out of the deliberate 2.5s pause below.
+coalescing_timer = "10m"
 [writer.serve]
 maintenance = false
 [writer.serve.admin]
@@ -105,3 +106,7 @@ requests = "local"
 # is timing on RustFS, also from main to main.
 ignore_messages = ["^writer_service event=(idle|published)$"]
 snapshot_parts = ["history","settings","rows"]
+
+[[expect]]
+match = '^stop observed writer \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 10 -> 8$'
+why = "The committer already read the same policy generation under this lease."
