@@ -268,7 +268,12 @@ that matches.
 
 With `reader.max_response_bytes` set, a page over the budget loses hits from
 its end and says so in `truncated`. Advance by the hits returned, not by
-`limit`. If not even one hit fits, the answer is `busy`, never an empty page. Pages are not a snapshot: when a publication lands between two
+`limit`. If no hit fits even after dropping text, the reader returns
+`busy`. An empty page would mean the listing ended or the search found
+nothing. Reducing `limit` cannot shrink a single hit. Raise
+`reader.max_response_bytes` if even a metadata-only hit cannot fit.
+
+Pages are not a snapshot: when a publication lands between two
 requests (`metadata.publication_id` changes), `offset` can skip or repeat a
 document.
 
@@ -329,12 +334,16 @@ Returns the `projects`, `source_types` and `authors` the caller may read, at
 most 64 values each, with readable document counts (one per
 `source_id`/`root_id`). More than 64 distinct values gives
 `status: "too_many"` with no values. Nulls are absent and values sort
-bytewise. The scan inspects at most `reader.filter_count_max_rows`
-authorized rows and returns `scan_limit_exceeded` rather than partial counts
-above it. `list_filters` and `aggregate` share `reader.dedup_max_bytes` (default `128MiB`) for
+bytewise. If the caller can read more than `reader.filter_count_max_rows`
+rows before document deduplication, the scan returns `scan_limit_exceeded`
+without partial counts. The only argument is `deadline_ms`, 1–300000 as for
+`search`. There is no filter to narrow, so counting the same rows requires
+a higher row limit.
+
+`list_filters` and `aggregate` share `reader.dedup_max_bytes` (default `128MiB`) for
 [document deduplication](http-api.md#aggregate) across the process.
-Insufficient space returns `busy` without partial counts.
-Its only argument is `deadline_ms`, 1–300000 as for `search`.
+Insufficient space returns `busy` without partial counts. Retry after other
+scans finish. If the scan alone needs more space, raise `reader.dedup_max_bytes`.
 
 ## `aggregate`
 
@@ -352,9 +361,10 @@ or per group of `group_by` values. It takes the arguments of the JSON
 | `deadline_ms` | 1–300000; default 10 s. |
 
 A document counts once, however many records it has, and the count covers
-every matching document, not one page of `search` hits. The scan is the one of
-`list_filters`: above `reader.filter_count_max_rows` authorized rows it
-answers `scan_limit_exceeded`, never a partial count. More than 1000 groups is
+every matching document, not one page of `search` hits. Like `list_filters`, the scan
+returns `scan_limit_exceeded` if more than `reader.filter_count_max_rows`
+authorized rows match before deduplication. Narrow the filter to reduce
+both the row count and deduplication memory. More than 1000 groups is
 `invalid_argument`.
 
 The [256 MiB aggregate result limit](http-api.md#aggregate) includes the
@@ -411,6 +421,11 @@ The table includes the HTTP-only `rate_limited` code.
 | `scan_limit_exceeded` | no | The scan of the request reads more rows than the reader's bound. |
 | `embedding_provider_refused` | no | The embedding provider refused the text of an exact search (400, 401, 403, 404 or 422): the reader's embedding endpoint, model or key needs a change. |
 
+For `busy`, retry after temporary queue, concurrency or memory pressure
+subsides. Even with `retryable: true`, an unchanged call can keep exceeding
+a fixed [response](#paging-and-scanning) or [deduplication](#list_filters)
+budget. Reduce the requested output or counting work, or raise the limit.
+
 HTTP boundary refusals (authentication, rate, size and connection limits)
 are HTTP statuses with a body `{"error":"<code>"}`, not tool results.
 `rate_limited` appears only as HTTP 429 and also applies to API keys and
@@ -437,6 +452,10 @@ admit the caller, makes it `cold`, as does the open of a namespace. A version
 check, which is the reader's own, and a read that another request makes do not
 count, also when the request waits for one. `s3_requests` counts from the start of the search, so it can be 0 when `cache` is
 `cold`. A search without hits reports no work: `hot`, and every counter 0.
+
+`unindexed_rows_scanned` counts selected rows scanned outside the vector
+index during dense search. It measures work for this call, so it can be
+positive even when the namespace reports zero `unindexed` rows.
 
 Search responses omit `stage_us` and `rerank_us` and keep `queue_wait_ms`
 at zero to avoid exposing shared query-embedding cache activity.

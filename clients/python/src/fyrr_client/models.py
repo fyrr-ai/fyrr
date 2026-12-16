@@ -450,7 +450,9 @@ class NamespaceReport(TypedDict):
     first_published_at: str
     """When the namespace's first content publication was committed."""
     unindexed: Unindexed
-    """The data that an index of the version does not cover yet."""
+    """Both counts are zero. Serving requires full coverage by the required
+    scalar and full-text indexes. Vector indexes may omit rows.
+    """
     last_write_at: str
     """When the version was published."""
 
@@ -647,7 +649,9 @@ class StringIndexStatus(TypedDict):
 
 
 class Unindexed(TypedDict):
-    """`rows` and `logical_bytes` of the data that no index covers yet."""
+    """Rows and logical bytes outside required scalar or full-text indexes.
+    Search telemetry reports vector scans separately in `unindexed_rows_scanned`.
+    """
     rows: int
     logical_bytes: int
 

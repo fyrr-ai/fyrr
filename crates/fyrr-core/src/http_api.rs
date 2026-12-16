@@ -126,13 +126,15 @@ pub struct NamespaceReport {
     pub logical_bytes: u64,
     /// When the namespace's first content publication was committed.
     pub first_published_at: DateTime<Utc>,
-    /// The data that an index of the version does not cover yet.
+    /// Both counts are zero. Serving requires full coverage by the required
+    /// scalar and full-text indexes. Vector indexes may omit rows.
     pub unindexed: Unindexed,
     /// When the version was published.
     pub last_write_at: DateTime<Utc>,
 }
 
-/// `rows` and `logical_bytes` of the data that no index covers yet.
+/// Rows and logical bytes outside required scalar or full-text indexes.
+/// Search telemetry reports vector scans separately in `unindexed_rows_scanned`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Unindexed {
     pub rows: u64,
