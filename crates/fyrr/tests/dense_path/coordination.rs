@@ -1117,21 +1117,46 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
             let author = json!({"field":"author","op":"eq","value":null});
             let other = json!({"field":"project","op":"eq","value":"x"});
             let labels = json!({"field":"attributes","op":"in","value":["team=blue"]});
-            for (filter, count) in [
+            let allowed = json!({"field":"source_id","op":"eq","value":"allowed"});
+            let listings = [
                 (author.clone(), 4),
                 (json!({"not":author}), 0),
                 (json!({"not":other}), 0),
                 (json!({"not":labels}), 4),
                 (
-                    json!({"or":[other,{"field":"source_id","op":"eq","value":"allowed"}]}),
+                    json!({"or":[other,allowed]}),
                     if source == "allowed" { 4 } else { 0 },
                 ),
+                (
+                    json!({"not":{"and":[other,allowed]}}),
+                    if source == "allowed" { 0 } else { 4 },
+                ),
                 (json!({"not":{"or":[other,labels]}}), 0),
+                (json!({"not":{"not":other}}), 0),
+                (json!({"field":"author","op":"ne","value":"x"}), 0),
+                (json!({"field":"project","op":"not_in","value":["x"]}), 0),
+                (
+                    json!({"not":{"field":"updated_at","op":"lt","value":"2020-01-01T00:00:00Z"}}),
+                    0,
+                ),
                 (json!({"field":"updated_at","op":"ne","value":null}), 0),
-            ] {
-                let body = json!({"order":"updated_at","filter":filter, "output":"metadata"});
+            ]
+            .map(|(filter, count)| (json!({"order":"updated_at","filter":filter}), count));
+            let ranked = [
+                (json!({"query":"fixture query","filter":{"not":labels}}), 4),
+                (
+                    json!({"sub_queries":[
+                        {"query":"fixture","retrieval":"lexical","limit":4,"filter":{"not":other}},
+                        {"query":"fixture query","retrieval":"vector","limit":2,"filter":author}
+                    ]}),
+                    2,
+                ),
+            ];
+            for (mut body, count) in listings.into_iter().chain(ranked) {
+                body["output"] = "metadata".into();
                 let (status, answer) = reader.post(&key.secret, "dense-fixture/query", &body).await;
                 assert_eq!(status, 200, "{body} {answer}");
+                assert_eq!(answer["metadata"]["degraded"], json!([]));
                 let hits = answer["hits"].as_array().unwrap();
                 assert_eq!(hits.len(), count, "{body} {answer}");
                 assert!(
@@ -1145,6 +1170,21 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
                         .unwrap(),
                 );
             }
+            let aggregate =
+                json!({"aggregations":[{"op":"count"}],"filter":{"or":[other,allowed]}});
+            let (status, answer) = reader
+                .post(&key.secret, "dense-fixture/aggregate", &aggregate)
+                .await;
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(
+                answer["groups"][0]["values"][0],
+                if source == "allowed" { 4 } else { 0 }
+            );
+            requests.push(
+                answer["metadata"]["telemetry"]["s3_requests"]
+                    .as_u64()
+                    .unwrap(),
+            );
             let invalid = json!({"order":"updated_at","filter":{"or":[author,{"field":"updated_at","op":"gt","value":"bad"}]}});
             assert_eq!(
                 reader

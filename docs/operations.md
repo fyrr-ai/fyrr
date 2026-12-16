@@ -896,8 +896,11 @@ must still exist with its expected kind and full coverage. The reader
 validates filters before using the guarantees. A comparison with a null
 scalar matches neither directly nor under `not`, except for explicit null
 checks. An empty list fails membership and matches its negation. The
-guarantees never apply to typed API attributes or access checks. The
-writer builds all four indexes and leaves the guarantees absent.
+guarantees never apply to typed API attributes or access checks.
+
+The 6.0 writer builds all four indexes on the first commit and emits no
+guarantees. A writer that omits an index must publish a newer manifest
+minor so the 6.0 writer refuses to publish a successor without the proof.
 
 **Not promised**: what one writer keeps for itself in its namespace. Any
 release may change it, and nothing else should read it:
