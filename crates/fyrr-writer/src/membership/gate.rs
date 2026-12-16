@@ -118,8 +118,9 @@ pub(super) fn advance(
 
 /// The identity while a recovery gate is closed: the stdio subject and the API
 /// keys with the tokens they name literally, and no principal of a source or a
-/// directory. A literal reader is a `usr:` or `grp:` reference, never a token
-/// of a source's rows. The fresh `inputs` are kept for the build that opens the gate.
+/// directory. The rows of a source the gate withholds admit no reader until
+/// that source's permissions and reconcile reads have cleared. The fresh
+/// `inputs` are kept for the build that opens the gate.
 pub(super) fn closed(
     config: &Config,
     mut configured: IdentityArtifact,
@@ -284,7 +285,9 @@ mod tests {
         assert!(closed.subjects.is_empty() && !closed.directory);
         let open = built(None, &policy).await;
         assert!(open.principals.len() > 1, "the source's users, open");
-        assert!(open.tokens.contains(&hash("usr:carol")));
+        // Open, a literal counts again under the synchronized source `chat`.
+        assert!(open.tokens.contains(&hash("chat:usr:carol")));
+        assert!(!closed.tokens.contains(&hash("chat:usr:carol")));
 
         // The same closed identity again: nothing changes, so a commit
         // publishes no generation for it.

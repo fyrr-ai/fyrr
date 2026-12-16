@@ -440,8 +440,7 @@ fn edited(config: &Path, edits: &[(&str, &str)]) {
 /// A copy of a namespace whose permissions are synchronized carries its
 /// member and grant snapshots, sealed again for the copy, and opens behind a
 /// recovery gate: the reads it requires have not followed it, so no source
-/// principal is served, and an operator's reader that names the source's group
-/// holds only its literal token, which no row of the source carries. A commit and a maintenance run in
+/// principal is served. A commit and a maintenance run in
 /// a new process keep it closed and keep what it carried.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
@@ -460,15 +459,6 @@ async fn a_copy_of_synchronized_rights_opens_closed_on_local_storage() {
     );
 
     let to = elsewhere(&commit, "restored", None);
-    // An operator who names the source's group: open, it holds the token of
-    // the rows of `a`; behind the gate only its literal token.
-    edited(
-        &to,
-        &[(
-            "stdio_readers = [\"grp:allow\"]",
-            "stdio_readers = [\"grp:allow\", \"grp:group\"]",
-        )],
-    );
     // Debris of an earlier run under the copy's new prefixes is cleared.
     let loaded = fyrr_core::config::load(&to).unwrap();
     let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();

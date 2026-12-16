@@ -593,9 +593,10 @@ The sequence, with the backup's configuration `backup.toml` and the copy's
 | `snapshot_unverified` | The snapshot file cannot be checked without reading it as a pull would; `cause` says why. |
 
 While the gate is closed, only the readers that `restored.toml` names literally
-to its stdio subject and API keys are served, as literal tokens: no row of a
-synchronized source carries one; a subject that only the carried rights knew is
-no subject of the copy yet.
+to its stdio subject and API keys are served. The rows of a source the gate
+withholds admit no reader until that source's permissions and reconcile reads
+have cleared; a subject that only the carried rights knew is no subject of the
+copy yet.
 
 When a source's or the directory's reads will not come, as when the upstream
 system is gone, `writer namespace recovery accept-backup-rights` opens the gate
