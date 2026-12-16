@@ -504,8 +504,8 @@ async fn a_prewarm_in_progress_is_authorized_as_any_request() {
     // a later one registered the open: the open keeps the newer head, and the
     // late request is answered by it at once.
     let test = Prewarmed::new("30s").await;
-    let (old, _) = super::hosts::publication(&test.second).await;
-    test.head.set_answers(&old.identity.object);
+    test.head
+        .set_answer_once(&format!("/{}/head.json", Prewarmed::NAME));
     let mut older = Box::pin(test.post_once(6, "prewarm"));
     tokio::select! {
         () = test.head.entered() => {}
@@ -530,7 +530,6 @@ async fn a_prewarm_in_progress_is_authorized_as_any_request() {
     // the new one is admitted without another read.
     for old_registers in [true, false] {
         let test = Prewarmed::new("30s").await;
-        let (old, _) = super::hosts::publication(&test.second).await;
         // The first head read reaches storage after the re-creation.
         test.head
             .set_once(&format!("/{}/head.json", Prewarmed::NAME));
@@ -552,7 +551,8 @@ async fn a_prewarm_in_progress_is_authorized_as_any_request() {
         } else {
             // The second takes the old incarnation's head and gives it after
             // the first registered the open with the new one.
-            test.hold.set_answers(&old.incarnation);
+            test.hold
+                .set_answer_once(&format!("/{}/head.json", Prewarmed::NAME));
             let mut second = Box::pin(test.post_once(6, "prewarm"));
             tokio::select! {
                 () = test.hold.entered() => {}

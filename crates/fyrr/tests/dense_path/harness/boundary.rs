@@ -195,18 +195,15 @@ impl RequestGate {
     }
 }
 
-/// Holds every request that names one text, or every answer of storage that
-/// has it, or only the first of them, until it is released.
+/// Pauses matching operations before dispatch or after storage has answered.
 #[derive(Clone, Default)]
-pub(super) struct Hold(Arc<(Mutex<Option<Held>>, AtomicUsize)>);
+pub(super) struct Hold(Arc<Mutex<Option<Held>>>);
 
-/// What a hold looks for.
 struct Held {
     text: String,
-    /// In answers of storage rather than in requests.
-    answers: bool,
-    /// Only the first one that has it.
+    after: bool,
     once: bool,
+    entered: bool,
 }
 
 impl Hold {
@@ -215,31 +212,24 @@ impl Hold {
         let hold = self.clone();
         Arc::new(move |request: &str, body: &[u8], after: bool| {
             let verdict = next(request, body, after);
-            let named = || {
-                let held = hold.0.0.lock().unwrap();
-                held.as_ref().is_some_and(|held| {
-                    held.answers == after
-                        && if after {
-                            String::from_utf8_lossy(body).contains(held.text.as_str())
-                        } else {
-                            request.contains(held.text.as_str())
-                        }
-                })
-            };
-            let once = || {
-                hold.0
-                    .0
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|held| held.once)
-            };
-            if named() && (hold.0.1.fetch_add(1, Ordering::SeqCst) == 0 || !once()) {
+            let matches = |held: &Held| held.after == after && request.contains(&held.text);
+            let pause = hold.0.lock().unwrap().as_mut().is_some_and(|held| {
+                if !matches(held) || (held.once && held.entered) {
+                    return false;
+                }
+                held.entered = true;
+                true
+            });
+            if pause {
                 wait_until(
                     &format!("the hold on {request} is released"),
                     Duration::from_secs(120),
                     Duration::from_millis(10),
-                    || (!named()).then_some(()).ok_or("held"),
+                    || {
+                        (!hold.0.lock().unwrap().as_ref().is_some_and(matches))
+                            .then_some(())
+                            .ok_or("held")
+                    },
                 );
             }
             verdict
@@ -252,17 +242,16 @@ impl Hold {
     pub(super) fn set_once(&self, text: &str) {
         self.hold(text, false, true);
     }
-    /// Holds the answers that have `text` once storage has given them: the
-    /// snapshot is taken then, and delivered on release.
-    pub(super) fn set_answers(&self, text: &str) {
-        self.hold(text, true, false);
+    /// The first matching read has taken its snapshot but has not delivered it.
+    pub(super) fn set_answer_once(&self, text: &str) {
+        self.hold(text, true, true);
     }
-    fn hold(&self, text: &str, answers: bool, once: bool) {
-        self.0.1.store(0, Ordering::SeqCst);
-        *self.0.0.lock().unwrap() = Some(Held {
+    fn hold(&self, text: &str, after: bool, once: bool) {
+        *self.0.lock().unwrap() = Some(Held {
             text: text.to_owned(),
-            answers,
+            after,
             once,
+            entered: false,
         });
     }
     /// Waits until a request is held.
@@ -272,7 +261,11 @@ impl Hold {
             Duration::from_secs(120),
             Duration::from_millis(10),
             async || {
-                (self.0.1.load(Ordering::SeqCst) > 0)
+                self.0
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|held| held.entered)
                     .then_some(())
                     .ok_or("nothing held")
             },
@@ -280,7 +273,7 @@ impl Hold {
         .await
     }
     pub(super) fn release(&self) {
-        *self.0.0.lock().unwrap() = None;
+        *self.0.lock().unwrap() = None;
     }
 }
 
