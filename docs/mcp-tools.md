@@ -413,8 +413,10 @@ The table includes the HTTP-only `rate_limited` code.
 
 HTTP boundary refusals (authentication, rate, size and connection limits)
 are HTTP statuses with a body `{"error":"<code>"}`, not tool results.
-`rate_limited` appears only as HTTP 429. Error messages never contain document text, identities or
-query text.
+`rate_limited` appears only as HTTP 429 and also applies to API keys and
+cancellation notices.
+If the reader has no room for a new rate counter, it returns `503 busy`.
+Error messages never contain document text, identities or query text.
 
 ## Response metadata
 

@@ -57,6 +57,7 @@ impl<'de, T: Deserialize<'de>> serde::de::DeserializeSeed<'de> for RowsSeed<'_, 
 }
 
 pub(super) struct Payload {
+    pub(super) idempotency_key: Option<String>,
     /// Settings of a new namespace, laid over the process defaults.
     pub(super) settings: Option<Box<RawValue>>,
     pub(super) upserts: Rows<Box<RawValue>>,
@@ -149,6 +150,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
         #[derive(Deserialize)]
         #[serde(field_identifier, rename_all = "snake_case")]
         enum Field {
+            IdempotencyKey,
             Settings,
             Upserts,
             Deletes,
@@ -167,6 +169,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
+                let mut idempotency_key = None;
                 let mut settings = None;
                 let mut upserts = None;
                 let mut deletes = None;
@@ -185,6 +188,11 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
                 }
                 while let Some(key) = map.next_key::<Field>()? {
                     match key {
+                        Field::IdempotencyKey => set!(
+                            idempotency_key,
+                            "idempotency_key",
+                            map.next_value::<String>()?
+                        ),
                         Field::Settings => set!(settings, "settings", map.next_value()?),
                         Field::Upserts => set!(
                             upserts,
@@ -235,6 +243,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
                 // A member that is `null` is none; one without `admin` is not kept.
                 let (delete_where, patch_where) = (delete_where.flatten(), patch_where.flatten());
                 Ok(Payload {
+                    idempotency_key,
                     settings: settings.unwrap_or_default(),
                     upserts: upserts.unwrap_or_default(),
                     deletes: deletes.unwrap_or_default(),

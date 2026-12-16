@@ -480,12 +480,14 @@ async fn a_query_without_its_slot_back_answers_deadline_exceeded_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real publication, native scheduler and a gated provider"]
 async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage() {
-    // Two sub-queries of texts no cache holds.
+    // Two uncached texts with distinct masks. Every exit must return the
+    // extra mask claim as well as the batch claim to the pool.
     fn sub_queries(id: u32) -> ToolCall {
         let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+        let except = |root: &str| json!({"field":"root_id", "op":"ne", "value":root});
         args.members = serde_json::from_value(json!({"sub_queries": [
-            {"query": format!("exactneedle sub{id}a"), "limit": 2},
-            {"query": format!("exactneedle sub{id}b"), "limit": 2},
+            {"query": format!("exactneedle sub{id}a"), "limit": 2, "filter": except("missing-a")},
+            {"query": format!("exactneedle sub{id}b"), "limit": 2, "filter": except("missing-b")},
         ]}))
         .unwrap();
         ToolCall::Search(Box::new(args))
@@ -513,18 +515,31 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
             reply.structured_content.unwrap(),
         )
     }
-    // A text with no selected rows needs no provider, in either position.
+    // Even an empty filter is scanned once. Neither copy needs the provider.
     let fixture = ParkedEmbedding::open("10s").await;
     fixture.provider.release.close();
     let supplied = json!({"vector":vec![1.0; 1024], "limit":2});
     let empty = json!({"query":"never embed this text", "limit":2,
         "filter":{"field":"root_id", "op":"eq", "value":"no-such-root"}});
     let mut previous = None;
-    for (subs, vector_index) in [([&empty, &supplied], 1), ([&supplied, &empty], 0)] {
+    let scan = &fixture.hooks.filter_scan;
+    for (subs, vector_index) in [
+        ([&empty, &supplied, &empty], 1),
+        ([&supplied, &empty, &empty], 0),
+    ] {
         let mut args: QueryRequest = serde_json::from_value(json!({"output":"metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries":subs})).unwrap();
+        scan.enabled.store(true, Ordering::SeqCst);
         let reply = enqueue(&fixture.service, ToolCall::Search(Box::new(args))).await;
-        let (failed, result) = answer(reply).await;
+        tokio::time::timeout(Duration::from_secs(8), scan.entered.notified())
+            .await
+            .unwrap();
+        scan.enabled.store(true, Ordering::SeqCst);
+        scan.release.add_permits(1);
+        let (failed, result) = tokio::select! {
+            result = answer(reply) => result,
+            () = scan.entered.notified() => panic!("repeated filter scan"),
+        };
         assert!(!failed, "{result}");
         assert_eq!(result["metadata"]["degraded"], json!([]));
         let mut hits = result["hits"].as_array().unwrap().clone();

@@ -1,5 +1,5 @@
 use super::*;
-use crate::apply::Applied;
+use crate::commit::direct::Answer;
 use fyrr_core::envelope::PreparedEnvelope;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
@@ -150,17 +150,16 @@ struct CheckedRequest {
     patch_where: bool,
 }
 impl CheckedRequest {
-    /// The answer when that many of the guarded changes were applied.
-    fn answer(&self, applied: Applied) -> WriteResponse {
+    /// The counts before adding the guarded changes that actually apply.
+    fn counts(&self) -> WriteResponse {
         let guarded = self.patches + self.guarded_upserts + self.guarded_deletes;
-        let skipped = guarded - applied.patched - applied.upserted - applied.deleted;
         WriteResponse {
-            upserted: self.upserted - self.guarded_upserts + applied.upserted,
-            deleted: self.deleted - self.guarded_deletes + applied.deleted,
-            patched: (self.patches > 0).then_some(applied.patched),
-            skipped: (guarded > 0).then_some(skipped),
-            delete_where_matched: self.delete_where.then_some(applied.matches.delete),
-            patch_where_matched: self.patch_where.then_some(applied.matches.patch),
+            upserted: self.upserted - self.guarded_upserts,
+            deleted: self.deleted - self.guarded_deletes,
+            patched: (self.patches > 0).then_some(0),
+            skipped: (guarded > 0).then_some(guarded),
+            delete_where_matched: self.delete_where.then_some(0),
+            patch_where_matched: self.patch_where.then_some(0),
         }
     }
 }
@@ -335,6 +334,7 @@ pub(super) async fn execute(
     held: super::Admitted,
 ) -> Result<WriteResponse, ApiError> {
     let super::Admitted {
+        key,
         schema,
         batches,
         room,
@@ -343,6 +343,9 @@ pub(super) async fn execute(
         spent,
         turn,
     } = held;
+    if key.is_some() && body.settings.is_some() {
+        return Err(ApiError::KEY_SCHEMA);
+    }
     let requested = match &body.settings {
         None => None,
         Some(raw) if raw.get().len() > SETTINGS_MAX_BYTES => {
@@ -361,7 +364,25 @@ pub(super) async fn execute(
     // between its read and its turn alone.
     let shared_turn = gate.clone().read_owned().await;
     let (existing, settings) = resolve_namespace(config, requested.as_ref()).await?;
+    let retry = if let Some((subject, key, payload)) = key {
+        let (head, _) = existing
+            .as_ref()
+            .filter(|(h, _)| h.content.is_some())
+            .ok_or(ApiError::KEY_INVALID)?;
+        let retry = Retry::bind(head, &subject, &key, payload)?;
+        if let Some(receipt) = retry.lookup(head)? {
+            drop((turn, shared_turn, room, body));
+            durable(config).await?;
+            return Ok(receipt);
+        }
+        Some(retry)
+    } else {
+        None
+    };
     let (changes_schema, added, settings) = match &existing {
+        // A stored answer is readable while frozen. Refuse all new writes
+        // before embedding, and check again under the lease.
+        Some((_, policy)) if policy.read_only => return Err(WriterError::NamespaceReadOnly.into()),
         None => (true, AttributeSchema::new(), settings),
         Some((_, policy)) if settings != policy.settings => {
             (true, AttributeSchema::new(), settings)
@@ -372,6 +393,9 @@ pub(super) async fn execute(
             (!added.is_empty(), added, settings)
         }
     };
+    if changes_schema && retry.is_some() {
+        return Err(ApiError::KEY_SCHEMA);
+    }
     let (shared, alone) = if changes_schema {
         drop(shared_turn);
         (None, Some(gate.clone().write_owned().await))
@@ -447,7 +471,7 @@ pub(super) async fn execute(
     let skippable = request.patches + request.guarded_deletes + filtered;
     if changes.is_empty() || (skippable == changes.len() as u64 && head.content.is_none()) {
         durable(config).await?;
-        return Ok(request.answer(Applied::default()));
+        return Ok(request.counts());
     }
     let staged = Arc::<Staged>::default();
     let published = async {
@@ -466,12 +490,21 @@ pub(super) async fn execute(
         // that another one needs to prepare.
         embedding.release();
         drop((room, shared, alone));
-        publish(queue, config, head.incarnation, envelope, rows, turn).await
+        publish(
+            queue,
+            config,
+            head.incarnation,
+            envelope,
+            rows,
+            turn,
+            (retry, request.counts()),
+        )
+        .await
     }
     .await;
-    let applied = settle(removals, config, published, staged)?;
+    let answer = settle(removals, config, published, staged)?;
     durable(config).await?;
-    Ok(request.answer(applied))
+    Ok(answer.response)
 }
 
 /// What a request with `changes` touches: their documents, or anything when
@@ -493,7 +526,7 @@ fn touches(anything: bool, changes: &[ContentChange]) -> super::order::Touches {
 }
 
 /// The ID of a write, which no other has.
-fn new_id() -> Result<String> {
+pub(super) fn new_id() -> Result<String> {
     let mut id = [0; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
         .map_err(|_| WriterError::RuntimeUnavailable)?;
@@ -505,10 +538,15 @@ fn new_id() -> Result<String> {
 fn settle(
     removals: &Removals,
     config: &Config,
-    published: Result<Applied, ApiError>,
+    published: Result<Answer, ApiError>,
     staged: Arc<Staged>,
-) -> Result<Applied, ApiError> {
-    if !staged.is_empty() && published.is_err_and(|error| error != ApiError::OUTCOME_UNKNOWN) {
+) -> Result<Answer, ApiError> {
+    if !staged.is_empty()
+        && match &published {
+            Ok(answer) => answer.replayed,
+            Err(error) => *error != ApiError::OUTCOME_UNKNOWN,
+        }
+    {
         removals.spawn(config.clone(), staged);
     }
     published
@@ -524,10 +562,13 @@ async fn publish(
     envelope: PreparedEnvelope,
     rows: Option<crate::prepare::QueuedRows>,
     turn: super::order::Turn,
-) -> Result<Applied, ApiError> {
+    (retry, counts): (Option<Retry>, WriteResponse),
+) -> Result<Answer, ApiError> {
     let taken = Arc::new(AtomicBool::new(false));
     let (reply, answer) = oneshot::channel();
     let write = Write {
+        retry,
+        counts,
         namespace: config.namespace.name.clone(),
         incarnation,
         envelope,
@@ -573,7 +614,16 @@ mod tests {
             let removals = Removals::default();
             let request = async {
                 let turn = Arc::<super::super::order::Order>::default().arrive("deadline");
-                let published = publish(&queue, &config, String::new(), envelope, None, turn).await;
+                let published = publish(
+                    &queue,
+                    &config,
+                    String::new(),
+                    envelope,
+                    None,
+                    turn,
+                    (None, WriteResponse::default()),
+                )
+                .await;
                 settle(&removals, &config, published, staged)
             };
             let committer = async {

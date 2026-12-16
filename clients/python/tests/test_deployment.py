@@ -199,10 +199,13 @@ def test_a_conditional_write_applies_or_skips(deployment: Deployment) -> None:
         }
         client.write(namespace, first)
         stale: WriteRequest = {
+            "idempotency_key": client.issue_write_key(namespace)["idempotency_key"],
             "upserts": [{"id": "a", "text": "two", "version": 1, "vector": [1.0] + [0.0] * 1023}],
             "conditions": {"a": {"field": "version", "op": "lt", "value": {"row": "version"}}},
         }
-        assert client.write(namespace, stale).get("skipped") == 1
+        receipt = client.write(namespace, stale)
+        assert receipt.get("skipped") == 1
+        assert client.write(namespace, stale) == receipt
 
 
 def test_async_client_covers_the_same_routes(deployment: Deployment) -> None:
@@ -255,7 +258,12 @@ def test_async_client_covers_the_same_routes(deployment: Deployment) -> None:
             }
             before = await client.fetch(namespace, lookup)
             assert before["documents"][0]["records"][0]["text"] == "abc📦é"
-            await client.write(namespace, {"patches": [{"id": "doc-04", "readers": ["usr:ann"]}]})
+            patch: WriteRequest = {
+                "idempotency_key": (await client.issue_write_key(namespace))["idempotency_key"],
+                "patches": [{"id": "doc-04", "readers": ["usr:ann"]}],
+            }
+            receipt = await client.write(namespace, patch)
+            assert await client.write(namespace, patch) == receipt
             assert not (await client.fetch(namespace, lookup))["documents"]
             with pytest.raises(FyrrError) as raised:
                 await client.fetch(namespace, more)

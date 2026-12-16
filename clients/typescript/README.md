@@ -79,6 +79,7 @@ text per row. See the [write limits](https://github.com/fyrr-ai/fyrr/blob/main/d
 | `recall(namespace, request)` | `POST /v1/namespaces/{namespace}/recall` | reader |
 | `prewarm(namespace)` | `POST /v1/namespaces/{namespace}/prewarm` | reader |
 | `patchNamespace(namespace, request)` | `PATCH /v1/namespaces/{namespace}` | writer |
+| `issueWriteKey(namespace)` | `POST /v1/namespaces/{namespace}/write-key` | writer |
 | `write(namespace, request)` | `POST /v1/namespaces/{namespace}/documents` | writer |
 | `iterNamespaces(prefix = "")` | `GET /v1/namespaces`, narrowing the prefix | reader |
 | `iterDocuments(namespace, { filter, pageSize = 1000, consistency })` | `query`, by the document key | reader |
@@ -175,6 +176,12 @@ same codes from `read` come after the request was written and do not count): no
 answer, not even a `429` from a proxy, proves that it was not applied. A write that sets a non-empty `conditions` is **never** retried.
 Every other failure, a timeout or `503 outcome_unknown` included, is raised for
 the caller to decide.
+
+For a [retryable write](https://github.com/fyrr-ai/fyrr/blob/main/docs/http-api.md#retrying-a-write),
+call `issueWriteKey(namespace)` once and include the returned `idempotency_key`
+in the request. Repeat the identical request explicitly within the retry
+window. Key issuance retries only an unsent request. A key does not change
+the automatic retry policy for writes.
 
 The last answer is raised as `FyrrError` (`status`, `code`, `retryAfterMs`); a
 connection error or a timeout is raised as the error of `node:http`, as the

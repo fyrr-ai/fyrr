@@ -3,7 +3,7 @@
   "info": {
     "title": "fyrr HTTP API",
     "version": "4.1",
-    "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the query and fetch bodies follow."
+    "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the query and fetch bodies follow."
   },
   "tags": [
     {
@@ -373,6 +373,35 @@
                 "additionalProperties": false
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/write-key": {
+      "post": {
+        "tags": [
+          "writer"
+        ],
+        "summary": "Issue a single-use key for a retryable document write",
+        "description": "Needs an API key with the `write` role.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/namespace"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WriteKey"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
           }
         }
       }
@@ -1910,6 +1939,10 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "description": "Opaque token issued by the writer for this caller and namespace."
+          },
           "settings": {
             "type": [
               "object",
@@ -3607,6 +3640,18 @@
           "recall_at_75"
         ],
         "description": "The `recall` result: how closely the vector index of the rows the caller\nmay read agrees with an exact search. It names no document."
+      },
+      "WriteKey": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "idempotency_key"
+        ],
+        "description": "A fresh idempotency key for an existing, published namespace."
       },
       "WriteResponse": {
         "type": "object",

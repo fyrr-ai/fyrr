@@ -53,6 +53,17 @@
     "recovering": {
       "type": "boolean",
       "description": "Whether the identity it names has a recovery gate that is not\naccepted, so a worker learns it without reading the identity."
+    },
+    "writes": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WriteWindow"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Follows the head through restores, independent of content history."
     }
   },
   "required": [
@@ -153,8 +164,104 @@
         "expires_at"
       ],
       "description": "The namespace committer lease."
+    },
+    "WriteWindow": {
+      "type": "object",
+      "properties": {
+        "generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Number of successful keyed writes since creation, including evicted ones."
+        },
+        "receipts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WriteReceipt"
+          }
+        }
+      },
+      "required": [
+        "generation",
+        "receipts"
+      ]
+    },
+    "WriteReceipt": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "string"
+        },
+        "response": {
+          "$ref": "#/$defs/WriteResponse"
+        }
+      },
+      "required": [
+        "key",
+        "payload",
+        "response"
+      ]
+    },
+    "WriteResponse": {
+      "type": "object",
+      "properties": {
+        "upserted": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "deleted": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "patched": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Present when the request has patches."
+        },
+        "skipped": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The patches and conditional changes that did not apply; present when the request has any."
+        },
+        "delete_where_matched": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Documents matching `delete_where` before explicit changes, present when supplied."
+        },
+        "patch_where_matched": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Documents matching `patch_where` after filter deletes and before explicit changes, present when supplied."
+        }
+      },
+      "required": [
+        "upserted",
+        "deleted"
+      ],
+      "description": "Explicit changes and filter matches for this request."
     }
   },
   "x-fyrr-contract": "serving-head",
-  "x-fyrr-schema-version": "4.2"
+  "x-fyrr-schema-version": "4.3"
 }

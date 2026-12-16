@@ -2,9 +2,9 @@
 //! to the committer of its process and is answered under the writer lease.
 
 use super::*;
-use crate::apply::Applied;
 use crate::lease::Held;
-use crate::write_api::ApiError;
+use crate::write_api::{ApiError, Retry};
+use fyrr_core::http_api::WriteResponse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -21,8 +21,16 @@ pub(crate) const TURN: Duration = Duration::from_secs(10);
 /// meanwhile, after [`RETRY`].
 pub(crate) const GAP: Duration = Duration::from_millis(550);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Answer {
+    pub(crate) response: WriteResponse,
+    pub(crate) replayed: bool,
+}
+
 /// A request retains its prepared rows or the references to its spill files through retries.
 pub(crate) struct Write {
+    pub(crate) retry: Option<Retry>,
+    pub(crate) counts: WriteResponse,
     pub(crate) namespace: String,
     /// The namespace the request was checked against.
     pub(crate) incarnation: String,
@@ -34,12 +42,36 @@ pub(crate) struct Write {
     /// It waited while a turn of maintenance ran.
     pub(crate) passed: bool,
     /// Closed once the request gave up. What is served of it, or why it was refused.
-    pub(crate) reply: oneshot::Sender<std::result::Result<Applied, ApiError>>,
+    pub(crate) reply: oneshot::Sender<std::result::Result<Answer, ApiError>>,
     /// Its place in the order of the publications of `writer serve`, while it waits.
     pub(crate) ticket: Option<crate::scheduler::Ticket>,
 }
 impl Write {
-    fn answer(self, answer: std::result::Result<Applied, ApiError>) {
+    /// The same calculation for the stored receipt and the HTTP answer.
+    pub(super) fn result(&self, outcome: &Outcome) -> Result<WriteResponse, ApiError> {
+        let id = &self.envelope.envelope_id;
+        if outcome.rejected.contains(id) {
+            return Err(ApiError::REJECTED);
+        }
+        if outcome.unread.contains(id) {
+            return Err(ApiError::UNAVAILABLE);
+        }
+        let applied = outcome.applied.get(id).copied().unwrap_or_default();
+        let mut response = self.counts;
+        response.upserted += applied.upserted;
+        response.deleted += applied.deleted;
+        response.patched = response.patched.map(|_| applied.patched);
+        response.skipped = response
+            .skipped
+            .map(|n| n - applied.patched - applied.upserted - applied.deleted);
+        response.delete_where_matched = response
+            .delete_where_matched
+            .map(|_| applied.matches.delete);
+        response.patch_where_matched = response.patch_where_matched.map(|_| applied.matches.patch);
+        Ok(response)
+    }
+
+    fn answer(self, answer: Result<Answer, ApiError>) {
         let _ = self.reply.send(answer);
     }
 }
@@ -409,14 +441,10 @@ impl Queue {
 
 fn answer(begun: &mut Vec<Write>, outcome: &Outcome) {
     for write in begun.drain(..) {
-        let id = &write.envelope.envelope_id;
-        let answer = if outcome.rejected.contains(id) {
-            Err(ApiError::REJECTED)
-        } else if outcome.unread.contains(id) {
-            Err(ApiError::UNAVAILABLE)
-        } else {
-            Ok(outcome.applied.get(id).copied().unwrap_or_default())
-        };
+        let answer = write.result(outcome).map(|response| Answer {
+            response,
+            replayed: false,
+        });
         write.answer(answer);
     }
 }
@@ -558,6 +586,7 @@ struct Groups<'a> {
 /// The inputs of an API group, prepared under one lease. Its policy is
 /// reusable only while the head still names the generation we read.
 pub(crate) struct ApiGroup<'a> {
+    pub(super) writes: &'a [Write],
     pub(super) generation: &'a GenerationPointer,
     pub(super) policy: &'a PolicyArtifact,
     pub(super) queued: BTreeMap<&'a str, &'a crate::prepare::QueuedRows>,
@@ -615,6 +644,7 @@ async fn publish_groups(
                 group,
                 &mut outcome,
                 Some(ApiGroup {
+                    writes: begun,
                     generation: &initial.policy,
                     policy: &policy,
                     queued,
@@ -681,7 +711,21 @@ async fn group(
                 answer(&mut held, &tried.outcome);
             }
             for write in held {
-                write.answer(Err(ApiError::OUTCOME_UNKNOWN));
+                // A history cut can hide this publication while its receipt
+                // remains. Keep any staged files the publication may use.
+                let receipt = write
+                    .retry
+                    .as_ref()
+                    .filter(|_| write.incarnation == head.incarnation)
+                    .and_then(|retry| retry.lookup(head).ok().flatten());
+                write.answer(
+                    receipt
+                        .map(|response| Answer {
+                            response,
+                            replayed: false,
+                        })
+                        .ok_or(ApiError::OUTCOME_UNKNOWN),
+                );
             }
         }
         queue.tried = None;
@@ -721,6 +765,28 @@ async fn group(
             let write = queue.waiting.remove(at);
             write.answer(Err(WriterError::NamespaceChanged.into()));
             continue;
+        }
+        if let Some(retry) = &queue.waiting[at].retry {
+            match retry.lookup(head) {
+                Ok(Some(response)) => {
+                    queue.waiting.remove(at).answer(Ok(Answer {
+                        response,
+                        replayed: true,
+                    }));
+                    continue;
+                }
+                Err(error) => {
+                    queue.waiting.remove(at).answer(Err(error));
+                    continue;
+                }
+                Ok(None) => {}
+            }
+            // Decide a duplicate against the next head, even in one process.
+            // No group may evict a receipt of its own.
+            let mut keys = begun.iter().filter_map(|w| w.retry.as_ref());
+            if keys.clone().count() == WRITE_WINDOW || keys.any(|other| other.key == retry.key) {
+                break;
+            }
         }
         if read_only {
             let write = queue.waiting.remove(at);
@@ -817,11 +883,13 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) type Answer = oneshot::Receiver<std::result::Result<Applied, ApiError>>;
+    pub(crate) type Answer = oneshot::Receiver<std::result::Result<super::Answer, ApiError>>;
 
     pub(crate) fn write(config: &Config, incarnation: &str) -> (Write, Answer) {
         let (reply, answer) = oneshot::channel();
         let write = Write {
+            retry: None,
+            counts: WriteResponse::default(),
             namespace: config.namespace.name.clone(),
             incarnation: incarnation.into(),
             envelope: envelope(config),

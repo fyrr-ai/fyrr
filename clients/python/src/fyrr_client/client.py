@@ -33,6 +33,7 @@ from .models import (
     RecallRequest,
     SearchHit,
     SearchOutput,
+    WriteKey,
     WriteRequest,
     WriteResponse,
 )
@@ -145,6 +146,10 @@ class _Base:
     def _read(self, namespace: str, operation: str, body: object = None) -> _Request:
         path = f"{_namespace_path(namespace)}/{operation}"
         return self._request("reader", "POST", path, body, empty_accepted=operation == "prewarm")
+
+    def _issue_write_key(self, namespace: str) -> _Request:
+        path = _namespace_path(namespace) + "/write-key"
+        return self._request("writer", "POST", path, retry="unsent")
 
     def _write(self, namespace: str, request: WriteRequest) -> _Request:
         # A write that sets `conditions` tests the stored documents when it is applied, so a
@@ -428,6 +433,9 @@ class Client(_Base):
         """Request background warming. Acceptance does not mean the namespace is warm."""
         self._send(self._read(namespace, "prewarm"))
 
+    def issue_write_key(self, namespace: str) -> WriteKey:
+        return cast(WriteKey, self._send(self._issue_write_key(namespace)))
+
     def write(self, namespace: str, request: WriteRequest) -> WriteResponse:
         return cast(WriteResponse, self._send(self._write(namespace, request)))
 
@@ -546,6 +554,9 @@ class AsyncClient(_Base):
     async def prewarm(self, namespace: str) -> None:
         """Request background warming. Acceptance does not mean the namespace is warm."""
         await self._send(self._read(namespace, "prewarm"))
+
+    async def issue_write_key(self, namespace: str) -> WriteKey:
+        return cast(WriteKey, await self._send(self._issue_write_key(namespace)))
 
     async def write(self, namespace: str, request: WriteRequest) -> WriteResponse:
         return cast(WriteResponse, await self._send(self._write(namespace, request)))
