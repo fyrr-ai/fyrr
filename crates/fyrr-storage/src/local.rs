@@ -1689,17 +1689,16 @@ fn verify_existing_private_directory(directory: &std::path::Path) -> std::io::Re
 }
 
 /// The one rule for a directory private to this process: `meta`, read without
-/// following a symlink, is a directory that this process's effective user ID
-/// owns, with no group or other permission bits. The effective user ID owns
-/// every file and directory this process creates, so a directory it made
-/// itself always passes.
+/// following a symlink (so a symlink is not a directory), is a directory that
+/// this process's effective user ID owns, with no group or other permission
+/// bits. The effective user ID is the owner of what the process creates.
 pub fn is_private_directory(meta: &std::fs::Metadata) -> bool {
     private_directory_of(meta, rustix::process::geteuid().as_raw())
 }
 
 fn private_directory_of(meta: &std::fs::Metadata, uid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
-    meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid && meta.mode() & 0o077 == 0
+    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0
 }
 
 #[cfg(not(feature = "writer-support"))]

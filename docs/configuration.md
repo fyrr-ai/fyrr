@@ -122,7 +122,7 @@ a connector section's `vector`).
 | `timeout` | `30s` | Of an embedding call with its retries, at most three; must be greater than zero. |
 | `reader_live` | `false` | Permit readers to embed queries after authorization. Off, the dense lane is degraded for every query. |
 | `spend` | absent | Required for live calls: `limit_microusd` and `max_call_microusd` (1 to `limit_microusd`), in millionths of a US dollar. The scope is one reader process, one `writer sync` invocation (split evenly across its sources), one source run under `writer serve`, or the write API of one `writer serve` process (all its requests together: once used up, a write whose texts need embedding is refused with `embedding_spend_limit_exceeded` until the limit is raised or the process starts again), including retries; it is not an account-wide cap. |
-| `local_cache` | absent (`$XDG_CACHE_HOME/fyrr/writer-embeddings`) | Writer document-vector cache directory. It and its per-source directories must be private to the writer's user (mode 0700 when created); otherwise embedding fails with `embedding_local_cache_configuration_invalid`. |
+| `local_cache` | absent (`$XDG_CACHE_HOME/fyrr/writer-embeddings`) | Writer document-vector cache directory. It and its per-source directories must be private to the writer's user (mode 0700 when created); otherwise embedding fails with `embedding_local_cache_configuration_invalid`. On a mount whose mode the writer cannot change (an `emptyDir` or a volume with `fsGroup`), point it at a subdirectory of the mount, which the writer creates with mode 0700. |
 
 A reader keeps the vectors of recent queries, at most 16 MiB of them for each open
 namespace, within its memory budget.

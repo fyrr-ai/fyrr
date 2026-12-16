@@ -917,21 +917,20 @@ fn private_directory_rule_refuses_every_other_directory() {
         .mode(0o700)
         .create(&root)
         .unwrap();
-    let (open, shared, link, file) = (
+    let (open, shared, other, link, file) = (
         root.join("open"),
         root.join("shared"),
+        root.join("other"),
         root.join("link"),
         root.join("file"),
     );
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&open)
-        .unwrap();
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&shared)
-        .unwrap();
-    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o750)).unwrap();
+    for (directory, mode) in [(&open, 0o700), (&shared, 0o750), (&other, 0o701)] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(directory)
+            .unwrap();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
     std::os::unix::fs::symlink(&open, &link).unwrap();
     std::fs::write(&file, b"").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -940,6 +939,7 @@ fn private_directory_rule_refuses_every_other_directory() {
         (&open, uid, true),
         (&open, uid.wrapping_add(1), false),
         (&shared, uid, false),
+        (&other, uid, false),
         (&link, uid, false),
         (&file, uid, false),
     ] {

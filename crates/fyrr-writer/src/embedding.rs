@@ -411,11 +411,23 @@ fn scope_for(
                 .map(|root| root.join("fyrr/writer-embeddings"))
         })
         .ok_or(WriterError::EmbeddingLocalCacheConfigurationInvalid)?;
+    let private = |directory: &Path| {
+        let metadata = fs::symlink_metadata(directory)
+            .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+        if fyrr_storage::is_private_directory(&metadata) {
+            Ok(())
+        } else {
+            Err(WriterError::EmbeddingLocalCacheConfigurationInvalid)
+        }
+    };
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&base)
         .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+    // The configured base, before anything is created in it: whoever owns it
+    // can replace the scope directory inside it.
+    private(&base)?;
     let base = fs::canonicalize(base).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
     // Separate namespaces and sources never share mutable cache ownership.
     let scope = digest_json(
@@ -428,14 +440,7 @@ fn scope_for(
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(WriterError::EmbeddingLocalCacheUnavailable),
     }
-    // Whoever owns the base can replace the scope directory inside it.
-    for directory in [&base, &local] {
-        let metadata = fs::symlink_metadata(directory)
-            .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
-        if !fyrr_storage::is_private_directory(&metadata) {
-            return Err(WriterError::EmbeddingLocalCacheConfigurationInvalid);
-        }
-    }
+    private(&local)?;
     Ok((local, cap))
 }
 
@@ -1649,27 +1654,37 @@ mod tests {
         .config
     }
 
-    /// A cache directory, or the base above it, that others may read is
-    /// refused: the vectors of the documents stay the writer's.
+    /// A cache directory, or the configured base above it, that others may
+    /// read or that is a symlink is refused, and nothing is created in such a
+    /// base: the vectors of the documents stay the writer's.
     #[tokio::test]
     async fn a_cache_directory_others_may_read_is_refused() {
         let scratch = Scratch::new();
         let config = scratch_config(&scratch, "endpoint=''");
-        let (scope_dir, _) = scope(&config, "source").unwrap();
-        let base = scope_dir.parent().unwrap().to_owned();
-        for (shared, private) in [(&scope_dir, &base), (&base, &scope_dir)] {
-            fs::set_permissions(private, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::set_permissions(shared, fs::Permissions::from_mode(0o750)).unwrap();
+        let refused = async || {
             let mut opened =
                 WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
                     .unwrap();
             assert_eq!(
                 opened.embed(&["text"]).await.unwrap_err(),
-                WriterError::EmbeddingLocalCacheConfigurationInvalid,
-                "{}",
-                shared.display()
+                WriterError::EmbeddingLocalCacheConfigurationInvalid
             );
-        }
+        };
+        let (scope_dir, _) = scope(&config, "source").unwrap();
+        let name = scope_dir.file_name().unwrap().to_owned();
+        let base = scratch.0.join("cache");
+        fs::set_permissions(&scope_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        refused().await;
+        fs::remove_dir(&scope_dir).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o750)).unwrap();
+        refused().await;
+        assert!(!base.join(&name).exists());
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = scratch.0.join("target");
+        fs::rename(&base, &target).unwrap();
+        symlink(&target, &base).unwrap();
+        refused().await;
+        assert!(!target.join(&name).exists());
     }
 
     #[tokio::test]

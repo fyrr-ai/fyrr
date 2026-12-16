@@ -62,8 +62,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   directory, not a symlink, owned by the process's effective user ID, with no
   group or other permission bits. The mirror and local storage compared the
   real user ID; the embedding cache did not check its owner and did not check
-  `embedding.local_cache` itself, and now refuses either with
-  `embedding_local_cache_configuration_invalid`.
+  `embedding.local_cache` itself, and now refuses either, or a configured
+  `embedding.local_cache` that is a symlink, with
+  `embedding_local_cache_configuration_invalid` before it creates anything in
+  it. A writer scratch directory must also give its owner read, write and
+  search. A process whose effective user ID differs from the owner of an
+  existing local storage root or mirror (for example run as root over a
+  user's directory) is now refused: run it as the owner of the data, or change
+  the owner before restarting.
 
 - Hybrid search with a full dense candidate list now [normalizes the two
   lanes together](docs/tuning.md#namespaceretrieval). Scores and order can

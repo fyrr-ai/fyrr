@@ -3,7 +3,7 @@ use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use rusqlite::Connection;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) const ERROR: WriterError = WriterError::RestoreWorkingSpaceExhausted;
@@ -136,16 +136,23 @@ fn base(config: &Config) -> Result<PathBuf> {
             .ok_or(ERROR)?
     }
     .join(format!("fyrr-writer-{uid}"));
+    private_base(&base).map_err(|_| ERROR)?;
+    Ok(base)
+}
+
+/// Creates the scratch base `base` when it is missing and checks it: private
+/// ([`fyrr_storage::is_private_directory`]) and one its owner can read, write
+/// and search, since scratch files are made, listed and removed in it.
+fn private_base(base: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&base)
-        .map_err(|_| ERROR)?;
-    let owner = std::fs::symlink_metadata(&base).map_err(|_| ERROR)?;
-    if !fyrr_storage::is_private_directory(&owner) {
-        return Err(ERROR);
+        .create(base)?;
+    let owner = std::fs::symlink_metadata(base)?;
+    if !fyrr_storage::is_private_directory(&owner) || owner.mode() & 0o700 != 0o700 {
+        return Err(std::io::Error::other("scratch directory ownership invalid"));
     }
-    Ok(base)
+    Ok(())
 }
 
 /// Private, immediately-unlinked scratch file (`0o600`) inside the writer's
@@ -158,14 +165,7 @@ pub(crate) fn unlinked_file(config: &Config) -> std::io::Result<std::fs::File> {
         Err(_) => {
             let uid = rustix::process::geteuid().as_raw();
             let dir = std::env::temp_dir().join(format!("fyrr-writer-{uid}"));
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)?;
-            let owner = std::fs::symlink_metadata(&dir)?;
-            if !fyrr_storage::is_private_directory(&owner) {
-                return Err(std::io::Error::other("scratch directory ownership invalid"));
-            }
+            private_base(&dir)?;
             dir
         }
     };
@@ -281,5 +281,25 @@ mod tests {
             Err(WriterError::RestoreWorkingSpaceExhausted)
         );
         check_space(&base, 0).unwrap();
+    }
+
+    /// A scratch base must be private and one its owner can write and search:
+    /// the shared rule alone accepts `0o500`.
+    #[test]
+    fn a_scratch_base_its_owner_cannot_use_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, root) = crate::lease::tests::local_config("scratch-base");
+        let base = root.join("base");
+        private_base(&base).unwrap();
+        for (mode, usable) in [
+            (0o500, false),
+            (0o300, false),
+            (0o750, false),
+            (0o700, true),
+        ] {
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(private_base(&base).is_ok(), usable, "{mode:o}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
