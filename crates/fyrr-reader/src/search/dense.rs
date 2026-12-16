@@ -683,7 +683,7 @@ impl PreparedReader {
             let routed = match &mut probes {
                 Some(plan) if self.generation.reservation.warm() => {
                     match self.candidates(vector, k, plan).await {
-                        Ok((rows, pool, found)) => Some((plan, rows, pool, found)),
+                        Ok((rows, pool, found, cut)) => Some((plan, rows, pool, found, cut)),
                         Err(PartitionMapUnavailable) => None,
                         Err(error) => return Err(error),
                     }
@@ -692,9 +692,14 @@ impl PreparedReader {
             };
             Self::stage_time(telemetry, "dense_routing_ann", start);
             let refine_start = Instant::now();
-            let (mut rows, mut by_index) = if let Some((plan, candidates, pool, found)) = routed {
+            let (mut rows, mut by_index) = if let Some((plan, candidates, pool, found, cut)) =
+                routed
+            {
+                // A pass in which the earlier stop cut a walk short is the
+                // last: a pool that grows would search and rescore more than
+                // the walk without it.
                 match self
-                    .refine_dense_candidates(vector, candidates, wanted, k, pool, telemetry)
+                    .refine_dense_candidates(vector, candidates, wanted, k, pool, !cut, telemetry)
                     .await?
                 {
                     DenseRefinement::Rows(rows) => {
@@ -743,6 +748,10 @@ impl PreparedReader {
         }
     }
 
+    /// Rescores `candidates`. A tie at the cutoff of a full pool grows the
+    /// pool when `expand` allows, up to `k * RESCORE_MAXIMUM`; a tie it does
+    /// not grow counts as unresolved.
+    #[allow(clippy::too_many_arguments)]
     async fn refine_dense_candidates(
         &self,
         vector: &[f32],
@@ -750,6 +759,7 @@ impl PreparedReader {
         wanted: usize,
         k: usize,
         shortlist: usize,
+        expand: bool,
         telemetry: &mut Telemetry,
     ) -> Result<DenseRefinement> {
         let tie_bound = k * RESCORE_MAXIMUM;
@@ -812,7 +822,7 @@ impl PreparedReader {
                 && fetched >= shortlist
                 && (fetched as u64) < self.selected_rows().max_len().unwrap_or(0)
             {
-                if shortlist < tie_bound {
+                if expand && shortlist < tie_bound {
                     return Ok(DenseRefinement::Expand((shortlist * 2).min(tie_bound)));
                 }
                 telemetry.dense_tie_bound_hits += 1;
@@ -1100,15 +1110,17 @@ impl PreparedReader {
         }
     }
 
-    /// The rows to rescore, how many the index was asked for, and whether it
-    /// found any: the `shortlist` approximately nearest, or the deepest pool
-    /// when the rows that a filter leaves are [`flat`].
+    /// The rows to rescore, how many the index was asked for, whether it
+    /// found any, and whether the earlier stop of [`PartitionMap::widened`]
+    /// cut the probe walk of a segment short: the `shortlist` approximately
+    /// nearest, or the deepest pool when the rows that a filter leaves are
+    /// [`flat`].
     pub(super) async fn candidates(
         &self,
         vector: &[f32],
         k: usize,
         plan: &ProbePlan,
-    ) -> Result<(BTreeSet<u64>, usize, bool)> {
+    ) -> Result<(BTreeSet<u64>, usize, bool, bool)> {
         let shortlist = plan.shortlist;
         let deepest =
             if self.current.filter.is_some() && self.published().settings().dense_rq_bits == 1 {
@@ -1166,6 +1178,7 @@ impl PreparedReader {
             key
         };
         let nprobes = self.namespace.config.vector_nprobes();
+        let widening = self.namespace.config.reader.probe_widening;
         let cosine_routing =
             self.current.filter.is_none() && self.namespace.config.vector_search().cosine_routing;
         let tasks = scoring_tasks(
@@ -1185,6 +1198,7 @@ impl PreparedReader {
                 )
             });
         let mut ranking = None;
+        let cut = std::sync::atomic::AtomicBool::new(false);
         let searches = tasks.enumerate().map(|(map_no, scoring_tasks)| {
             let map = &maps[map_no];
             let index = &roots[map_no];
@@ -1216,7 +1230,12 @@ impl PreparedReader {
             } else {
                 ranking.insert(partition_order(index.as_ref(), &query, cosine_routing)?)
             };
-            let (selected, selected_distances, _) = take_probes(
+            // A request filter keeps its own probe target and cost model.
+            let widened = match self.current.filter {
+                None => map.widened(nprobes, shortlist, widening),
+                Some(_) => None,
+            };
+            let (selected, selected_distances, segment_cut) = take_probes(
                 partitions
                     .values()
                     .iter()
@@ -1225,7 +1244,9 @@ impl PreparedReader {
                 &map.admitted,
                 nprobes,
                 plan.target(map, nprobes),
+                widened,
             );
+            cut.fetch_or(segment_cut, std::sync::atomic::Ordering::Relaxed);
             let count = selected.len();
             let index = index.clone();
             let metrics = Arc::clone(&metrics);
@@ -1278,6 +1299,7 @@ impl PreparedReader {
                     )
                     .await
                     .map_err(|_| StorageUnavailable)?;
+                crate::metrics::add(&crate::metrics::DENSE_PARTITIONS, &[], count as i64);
                 Ok(batches.map_err(|_| StorageUnavailable))
             })
         });
@@ -1324,6 +1346,11 @@ impl PreparedReader {
                 .flatten()
                 .map(u64::from),
         );
-        Ok((result, pool, found))
+        Ok((
+            result,
+            pool,
+            found,
+            cut.load(std::sync::atomic::Ordering::Relaxed),
+        ))
     }
 }

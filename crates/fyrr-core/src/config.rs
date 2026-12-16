@@ -759,6 +759,12 @@ pub struct ReaderConfig {
     #[serde(default = "default_nprobes")]
     #[schemars(range(min = 1, max = NPROBES_MAX))]
     pub nprobes: usize,
+    /// Exponent of the earlier stop for callers who may read part of a segment's rows:
+    /// once `nprobes x (indexed rows / readable rows)^probe_widening` partitions hold
+    /// as many readable rows as the rescore pool. 1 turns the earlier stop off.
+    #[serde(default = "default_probe_widening")]
+    #[schemars(range(min = 0, max = 1))]
+    pub probe_widening: f64,
     /// Vector search settings keyed by exact namespace name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vector_search: BTreeMap<String, VectorSearch>,

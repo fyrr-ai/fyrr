@@ -149,6 +149,9 @@ pub(super) fn default_filter_rows() -> usize {
 pub(super) fn default_nprobes() -> usize {
     256
 }
+pub(super) fn default_probe_widening() -> f64 {
+    0.35
+}
 pub(super) fn default_reader_memory() -> ByteSize {
     ByteSize::mib(2304)
 }
@@ -248,6 +251,7 @@ impl Default for ReaderConfig {
             concurrency: default_concurrency(),
             filter_count_max_rows: default_filter_rows(),
             nprobes: default_nprobes(),
+            probe_widening: default_probe_widening(),
             vector_search: BTreeMap::new(),
             mirror_path: None,
             mirror_max_bytes: default_mirror_bytes(),

@@ -37,6 +37,26 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   reader of the stdio subject and the API keys; the rows of a source it
   withholds admit no reader until that source's permissions and reconcile reads
   have cleared.
+- A caller who may read only part of a segment's indexed rows can search
+  fewer vector-index partitions. Past `nprobes`, the walk of a segment now
+  also stops once it has taken `nprobes` × (indexed rows ÷ readable
+  rows)^`reader.probe_widening` partitions, rounded up (default `0.35`), and
+  they hold as many readable rows as the search asks the index for, or all of
+  the segment's readable rows if it has fewer; the previous rule still stops
+  it where it did. Dense results can change and recall can fall. A pass in
+  which this stop cut a walk short is the search's last: it settles a tie at
+  the cutoff of its pool by document key instead of growing the pool, and
+  counts it in `dense_tie_bound_hits`. Compared with `probe_widening = 1`, a
+  query makes no more passes, searches in each segment and pass a prefix of
+  the same pass's partitions, and rescores no more vectors; the rows it finds
+  can be others, so the pages of the index and documents it reads can differ
+  in either direction. Deleted rows the index still holds, state markers and
+  rows of a retired source count as indexed rows, so the stop can apply to a
+  caller who may read every document. `probe_widening = 1` restores the
+  [previous rule](docs/tuning.md#callers-who-read-few-rows). The stop does not
+  apply to searches with a request filter or in a segment whose indexed rows
+  the caller may all read. The reader counts the partitions it searches in
+  `fyrr_reader_dense_partitions_searched_total`.
 - Hybrid search with a full dense candidate list now [normalizes the two
   lanes together](docs/tuning.md#namespaceretrieval). Scores and order can
   change in existing namespaces. The stored weights, raw BM25 scores,

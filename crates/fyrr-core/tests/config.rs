@@ -1782,6 +1782,16 @@ fn dense_index_settings_have_a_default_and_are_bounded() {
         identity(&tuned.config.namespace),
         identity(&parse(MINIMAL).unwrap().config.namespace)
     );
+    assert_eq!(parse(MINIMAL).unwrap().config.reader.probe_widening, 0.35);
+    let restored = parse(&format!("{MINIMAL}\n[reader]\nprobe_widening=1")).unwrap();
+    assert!(errors(&restored).is_empty());
+    assert_eq!(restored.config.reader.probe_widening, 1.0);
+    for bad in ["1.01", "-0.01", "nan", "inf"] {
+        assert_error(
+            &format!("[reader]\nprobe_widening={bad}"),
+            "reader.probe_widening",
+        );
+    }
     for (name, settings) in [
         ("ACME", "nprobes=1"),
         ("acme", "nprobes=0"),
