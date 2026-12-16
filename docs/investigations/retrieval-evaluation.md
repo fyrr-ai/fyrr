@@ -17,8 +17,9 @@ does no background sampling. The JSON omits timings and random publication IDs.
 
 Ann and Ben each ask the same eight questions in lexical, vector and default
 hybrid mode. Both dense runs supply the same vector alongside the text. Each
-answerable case has one relevant document. For each slice and overall, `n`
-counts answerable reader-question pairs. Recall@10 counts ranks 1–10,
+answerable case has one relevant document. The report gives scores by reader (`readers`),
+by question (`slices`) and overall. The denominator `n` counts answerable
+reader-question pairs, eight for Ann and seven for Ben. Recall@10 counts ranks 1–10,
 nDCG@10 averages `1/log2(rank+1)` with zero for misses, and passage success
 requires the judged text in the returned window. Each hit's excerpt is fetched
 with its record, revision and codepoint offsets. Both responses must agree
@@ -33,9 +34,11 @@ with the fixture text and its independently computed record revision.
 - The default analyzer finds only the 39-byte ASCII token. The 40-character
   SHA-1, 64 digits and twenty `ř` (40 UTF-8 bytes) all miss lexically. Hybrid
   finds all four. Each identifier has its own slice.
-- The train fare paraphrase ranks behind a timetable. Solstice occurs only in
-  the indexed title attribute, scored by the text lane. Orchid finds the
-  right document but its 80-character excerpt misses the shipping date.
+- The train fare paraphrase ranks behind a timetable.
+- Solstice occurs only in the indexed title. For this question alone, lexical
+  and hybrid queries explicitly set `query_attributes` to `[{"attribute":"title"}]`.
+- Orchid finds the right document but its 80-character excerpt misses the
+  shipping date. If the excerpt improves, review this expected miss.
 - Only Ann can read Cobalt. Ben's question has no accessible answer and is
   counted separately. Unrelated hits are allowed. A denied hit in either
   evaluation or a nonempty direct fetch of Cobalt by Ben fails the run.

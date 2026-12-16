@@ -306,6 +306,7 @@ class Evaluation:
         wanted = 0 if denied else ranks[MODES.index(mode)]
         if expected not in self.rows[root]["text"]:
             raise RuntimeError(f"{root}: reference passage missing from corpus")
+        # Orchid currently misses the answer. Review the baseline if excerpts improve.
         want_passage = wanted > 0 and root != "distractor"
         if rank != wanted or correct != want_passage:
             raise RuntimeError(
@@ -391,6 +392,10 @@ def relevance(ev, mode):
     }
     return {
         "overall": scores(judged.values()),
+        "readers": {
+            name: scores([v for key, v in judged.items() if key.startswith(name + "/")])
+            for name in READERS
+        },
         "slices": slices,
         "judgments": judged,
         "no_answer": {"n": len(unanswered), "returned": unanswered},
