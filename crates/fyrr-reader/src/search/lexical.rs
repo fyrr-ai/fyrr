@@ -22,6 +22,7 @@ pub(super) enum LexicalTarget<'a> {
     Page {
         source: &'a str,
         limit: usize,
+        probe: bool,
         // Only a hybrid fallback normalizes and weights the BM25 score.
         weight: Option<f64>,
     },
@@ -749,9 +750,19 @@ impl PreparedReader {
             LexicalTarget::Page { .. } | LexicalTarget::Hybrid(_) => LEXICAL_CANDIDATES,
         };
         let fetch_bound = lexical_fetch_bound(limit);
-        // One lookahead is sufficient when the cutoff is strictly above its lookahead.
-        // Lance's top-k does not resolve equal scores by our logical key.
-        let mut window = limit + 1;
+        // Raw BM25 only needs one score past the page to prove a strict cutoff.
+        // A tie requires another search, so keep the full window when a retry
+        // could read from the object store or repeat a SQL prefilter.
+        let first = match target {
+            LexicalTarget::Page {
+                limit: k,
+                weight: None,
+                probe: true,
+                ..
+            } if predicate.is_none() => k.min(limit) + 1,
+            _ => limit + 1,
+        };
+        let mut window = first;
         let mut fetched = 0;
         let mut rows = Vec::<(u64, f32)>::new();
         loop {
@@ -803,7 +814,7 @@ impl PreparedReader {
                 && (rows.len() as u64) < eligible_count
                 && (rows.len() <= limit
                     || cutoff.is_some_and(|cutoff| rows[limit - 1].1.total_cmp(&cutoff).is_eq()));
-            // The first window already has the scores for normalization. A tie
+            // Weighted pages always have the full normalization window. A tie
             // below the page needs no keys, even if it straddles the lane cutoff.
             // Compare final scores: weighting can turn distinct scores into ties.
             let page = match target {
@@ -838,7 +849,15 @@ impl PreparedReader {
                 if requested == window && rows.len() == window {
                     rows.clear();
                 }
-                window = (window * 4).min(fetch_bound);
+                // A short probe still gets at most four scans. If the second
+                // full window ties, go straight to the original tie bound.
+                window = if window <= limit {
+                    limit + 1
+                } else if first <= limit && window > limit + 1 {
+                    fetch_bound
+                } else {
+                    (window * 4).min(fetch_bound)
+                };
                 continue;
             }
             // Only rows at or above the cutoff need document keys. Include every
@@ -883,7 +902,7 @@ impl PreparedReader {
             }
             // At the bound only the fetched subset is stable-key ordered;
             // telemetry explicitly records incomplete cutoff-tie coverage.
-            return Ok((rows, fetched, u64::from(unresolved), window > limit + 1));
+            return Ok((rows, fetched, u64::from(unresolved), window > first));
         }
     }
     pub(super) fn lane_rows(

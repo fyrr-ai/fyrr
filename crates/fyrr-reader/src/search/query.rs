@@ -309,6 +309,11 @@ impl PreparedReader {
             LexicalTarget::Page {
                 source,
                 limit: k,
+                // Ties repeat the search. Repeating a selective mask can cost
+                // more than starting with the entire ranking window.
+                probe: self.generation_state == GenerationState::WarmReady
+                    && self.current.filter.is_none()
+                    && selected == self.manifest.stats.rows,
                 weight: (vector_source != VectorSource::None)
                     .then(|| 1.0 - self.published().settings().retrieval.dense_weight),
             }

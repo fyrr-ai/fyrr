@@ -401,21 +401,25 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
 
         if matches!(query, "beacon" | "gamma") {
             // Tied and untied pages in a batch share the same payload read.
-            let (page, ..) = PreparedReader::lexical(
-                &dataset,
-                &eligible,
-                None,
-                query,
-                &text,
-                None,
-                LexicalTarget::Page {
-                    source: "source",
-                    limit: LIMIT,
-                    weight: Some(1.0),
-                },
-            )
-            .await
-            .unwrap();
+            let search = async |weight| {
+                PreparedReader::lexical(
+                    &dataset,
+                    &eligible,
+                    None,
+                    query,
+                    &text,
+                    None,
+                    LexicalTarget::Page {
+                        source: "source",
+                        limit: LIMIT,
+                        probe: true,
+                        weight,
+                    },
+                )
+                .await
+                .unwrap()
+            };
+            let (page, ..) = search(Some(1.0)).await;
             let page_reads = store.io_stats_incremental();
             assert_eq!(page.len(), found.len());
             for (hit, expected) in page.iter().zip(&found) {
@@ -427,6 +431,13 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
             // Lance can coalesce all three columns into one read on small files.
             assert!(page_reads.read_iops <= once.read_iops);
             assert!(page_reads.read_bytes <= once.read_bytes);
+            let (raw, fetched, bound, widened) = search(None).await;
+            assert_eq!(observed(&raw), observed(&whole));
+            let tie = query == "beacon";
+            assert_eq!(
+                (fetched, bound, widened),
+                (if tie { 6 + 150 } else { 6 }, 0, tie)
+            );
         }
     }
 }
