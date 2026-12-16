@@ -332,6 +332,7 @@ pub(crate) mod row_masks;
 mod scope;
 
 mod authorization;
+mod authorization_cache;
 mod dense;
 mod filtered_vectors;
 mod hydrate;
@@ -349,9 +350,10 @@ mod rerank;
 mod verification;
 
 pub(crate) use crate::retrieval::{SelectedHit, select_hits};
+use authorization::{Admission, PartitionMap, RowSelection};
 #[cfg(test)]
-use authorization::{Admission, AuthorizationCacheKey, CachedAdmission};
-use authorization::{AuthorizationCache, ContentRows, PartitionMap, RowSelection};
+use authorization_cache::CachedAdmission;
+use authorization_cache::{AuthorizationCache, AuthorizationCacheKey, ContentRows};
 #[cfg(test)]
 use recall::recall_at_k;
 use verification::INDEX_OPEN_CONCURRENCY;

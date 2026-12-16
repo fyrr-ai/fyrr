@@ -191,7 +191,7 @@ fn an_entry_without_maps_does_not_replace_one_with_them() {
 
 #[tokio::test]
 async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
-    use super::authorization::{FlightGuard, FlightKind, RouteResult};
+    use super::authorization_cache::RouteResult;
     use futures::FutureExt;
     use std::sync::atomic::AtomicUsize;
 
@@ -203,22 +203,13 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
     let start_admission = |fail: bool| {
-        let (flight_cache, flight_key, builds, entered, mut gate) = (
-            cache.clone(),
-            k.clone(),
-            builds.clone(),
-            entered.clone(),
-            gate_rx.clone(),
-        );
-        let mut stale = None;
-        let shared = cache.lock().unwrap().admission_flights.join_or_start(
-            &k,
-            Result::is_err,
-            &mut stale,
-            move |id| {
+        let (builds, entered, mut gate) = (builds.clone(), entered.clone(), gate_rx.clone());
+        cache
+            .lock()
+            .unwrap()
+            .admission_flights
+            .join_or_start(k.clone(), &cache, move |guard| {
                 async move {
-                    let guard =
-                        FlightGuard::new(flight_cache, flight_key, id, FlightKind::Admission);
                     builds.fetch_add(1, Ordering::SeqCst);
                     entered.notify_one();
                     let _ = gate.wait_for(|open| *open).await;
@@ -228,11 +219,11 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
                     guard.keep(Arc::new(Admission::nothing()))
                 }
                 .boxed()
-            },
-        );
-        drop(stale);
-        shared
+            })
     };
+
+    drop(start_admission(false));
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
 
     let (f0, f1, f2, f3) = (
         start_admission(false),
@@ -304,21 +295,13 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
     // 4. Route single-flight: coalesces, survives leader cancel, and retries errors.
     let walks = Arc::new(AtomicUsize::new(0));
     let start_route = |fail: bool| {
-        let (flight_cache, flight_key, walks, entered, mut gate) = (
-            cache.clone(),
-            k.clone(),
-            walks.clone(),
-            entered.clone(),
-            gate_rx.clone(),
-        );
-        let mut stale = None;
-        let shared = cache.lock().unwrap().route_flights.join_or_start(
-            &k,
-            |result| result.outcome.is_err(),
-            &mut stale,
-            move |id| {
+        let (walks, entered, mut gate) = (walks.clone(), entered.clone(), gate_rx.clone());
+        cache
+            .lock()
+            .unwrap()
+            .route_flights
+            .join_or_start(k.clone(), &cache, move |guard| {
                 async move {
-                    let guard = FlightGuard::new(flight_cache, flight_key, id, FlightKind::Route);
                     walks.fetch_add(1, Ordering::SeqCst);
                     entered.notify_one();
                     let _ = gate.wait_for(|open| *open).await;
@@ -339,10 +322,7 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
                     }
                 }
                 .boxed()
-            },
-        );
-        drop(stale);
-        shared
+            })
     };
     gate_tx.send_replace(false);
     let mut r_leader = Box::pin(start_route(false));
