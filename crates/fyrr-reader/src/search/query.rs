@@ -425,8 +425,7 @@ impl PreparedReader {
         self.authorization()?;
         // An unknown field or a mistyped value is refused even when nothing
         // matches, before any scan. Each filter is compiled once.
-        let attributes = &self.manifest.settings.namespace.attributes;
-        let compile = |tree: &_| crate::filter::filter_sql(tree, attributes);
+        let compile = |tree: &_| crate::filter::published_filter(tree, &self.manifest);
         let request_filter = args
             .search
             .filter_tree()

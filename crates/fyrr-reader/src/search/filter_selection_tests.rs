@@ -172,6 +172,14 @@ fn rows(range: std::ops::Range<usize>) -> RecordBatch {
 /// Three indexed fragments, then (when `tail`) one fragment the indexes do
 /// not cover, then deletions in indexed and unindexed fragments.
 async fn fixture(name: &str, tail: bool) -> (crate::test_support::TempDir, Dataset) {
+    fixture_with_rows(name, tail, rows(0..INDEXED_ROWS)).await
+}
+
+async fn fixture_with_rows(
+    name: &str,
+    tail: bool,
+    initial: RecordBatch,
+) -> (crate::test_support::TempDir, Dataset) {
     use lance::index::DatasetIndexExt;
     let root = crate::test_support::TempDir::lance_pin(&format!("filter-selection-{name}"));
     let params = |mode| WriteParams {
@@ -186,9 +194,7 @@ async fn fixture(name: &str, tail: bool) -> (crate::test_support::TempDir, Datas
             Some(params(mode)),
         )
     };
-    let mut dataset = write(rows(0..INDEXED_ROWS), WriteMode::Create)
-        .await
-        .unwrap();
+    let mut dataset = write(initial, WriteMode::Create).await.unwrap();
     for (column, name, kind) in [
         ("readers", "readers_idx", IndexType::LabelList),
         ("source_id", "source_id_idx", IndexType::Bitmap),
@@ -522,7 +528,10 @@ async fn a_row_id_admission_scan_selects_the_rows_of_the_source_scan() {
 
 #[tokio::test]
 async fn selection_reads_the_scalar_indexes_and_not_the_admitted_rows() {
-    let (_root, dataset) = fixture("plan", false).await;
+    let (schema, mut columns, _) = rows(0..INDEXED_ROWS).into_parts();
+    columns[schema.index_of("project").unwrap()] = Arc::new(StringArray::new_null(INDEXED_ROWS));
+    let initial = RecordBatch::try_new(schema, columns).unwrap();
+    let (_root, dataset) = fixture_with_rows("plan", false, initial).await;
     let (_, admission_predicate, hidden) = subjects().remove(0);
     let eligible = admission(&dataset, &admission_predicate, &hidden).await;
     assert!(eligible.max_len().unwrap_or(0) > 100, "a broad admission");
@@ -545,6 +554,35 @@ async fn selection_reads_the_scalar_indexes_and_not_the_admitted_rows() {
             "rows_scanned={result}, bytes_read=0, iops=0, requests=0"
         )),
         "the scan emits the matches only and reads no data page: {analysis}"
+    );
+
+    // A proven-null comparison under NOT cannot admit a row. Its OR
+    // sibling must still use the author index without reading project.
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.stats.empty_metadata = Some(EmptyMetadata {
+        project: true,
+        ..Default::default()
+    });
+    let filter = serde_json::from_value(json!({"or":[
+        {"not":{"field":"project","op":"eq","value":"x"}},
+        {"field":"author","op":"in","value":["a1"]}
+    ]}))
+    .unwrap();
+    let sql = crate::filter::published_filter(&filter, &manifest).unwrap();
+    let mut without = dataset.clone();
+    without.drop_index("project_idx").await.unwrap();
+    let scan =
+        PreparedReader::filter_scan(&without, &format!("({admission_predicate}) AND ({sql})"))
+            .unwrap();
+    let analysis = scan.analyze_plan().await.unwrap();
+    assert!(
+        analysis.contains(&format!(
+            "rows_scanned={result}, bytes_read=0, iops=0, requests=0"
+        )),
+        "{analysis}"
     );
 
     // The same broad filter on an indexed publication, an unindexed

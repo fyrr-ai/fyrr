@@ -1,5 +1,5 @@
 use super::*;
-use crate::filter::{filter_sql, scalar_type, selection_filter};
+use crate::filter::{published_filter, scalar_type, selection_filter};
 use crate::search::FilterSelection;
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::SortOptions;
@@ -342,7 +342,7 @@ impl PreparedReader {
         present: Option<&str>,
     ) -> Result<()> {
         let sql = tree
-            .map(|tree| filter_sql(tree, &self.manifest.settings.namespace.attributes))
+            .map(|tree| published_filter(tree, &self.manifest))
             .transpose()?;
         if let Some(predicate) = selection_filter(sql, present) {
             let eligible = self.scan_filter(&predicate).await?;
@@ -775,10 +775,9 @@ impl PreparedReader {
         let Some(filter) = filter else {
             return Ok(predicate);
         };
-        let attributes = &self.manifest.settings.namespace.attributes;
         Ok(format!(
             "({predicate}) AND ({})",
-            filter_sql(filter, attributes)?
+            published_filter(filter, &self.manifest)?
         ))
     }
     pub(crate) async fn listing(

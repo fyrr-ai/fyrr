@@ -884,6 +884,21 @@ The following table lists what an older build refuses for each newer minor.
 SCIM answers all of it with `503` and no code. `history-cut.json` stays at 4.2 even when the serving head uses 4.3.
 Commands that write nothing, such as `writer status`, go on.
 
+**Metadata indexes.** The pinned content manifest can carry independent
+guarantees in `stats.empty_metadata`. A `true` flag for `author`, `project`
+or `updated_at` means the column is null on every live document row in
+that Lance version. For `attributes` it means every connector label list
+is a valid empty list. A null list does not qualify. State markers do not
+count. Missing or false flags leave the column unknown.
+
+Only a column with that guarantee can lack its index. A declared index
+must still exist with its expected kind and full coverage. The reader
+validates filters before using the guarantees. A comparison with a null
+scalar matches neither directly nor under `not`, except for explicit null
+checks. An empty list fails membership and matches its negation. The
+guarantees never apply to typed API attributes or access checks. The
+writer builds all four indexes and leaves the guarantees absent.
+
 **Not promised**: what one writer keeps for itself in its namespace. Any
 release may change it, and nothing else should read it:
 

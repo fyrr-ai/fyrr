@@ -3,6 +3,7 @@ use crate::error::*;
 use fyrr_core::attributes::{AttributeSchema, AttributeType, parse_datetime, parse_uuid};
 use fyrr_core::limits::mcp::{MAX_REGEX_BYTES, MAX_REGEX_PROGRAM_BYTES};
 use fyrr_core::mcp::{Comparison, Filter, Op};
+use fyrr_core::publication::{ContentManifest, EmptyMetadata};
 use fyrr_storage::sql;
 use serde_json::Value;
 
@@ -305,17 +306,54 @@ pub(crate) fn selection_filter(sql: Option<String>, present: Option<&str>) -> Op
 /// is never true, `ne` and `not_in` included, and `not` keeps it that way:
 /// SQL three-valued logic, which Lance's scalar indexes follow.
 pub fn filter_sql(filter: &Filter, attributes: &AttributeSchema) -> Result<String> {
+    compile(filter, attributes, None, false)
+}
+
+pub(crate) fn published_filter(filter: &Filter, manifest: &ContentManifest) -> Result<String> {
+    compile(
+        filter,
+        &manifest.settings.namespace.attributes,
+        manifest.stats.empty_metadata.as_ref(),
+        false,
+    )
+}
+
+fn compile(
+    filter: &Filter,
+    attributes: &AttributeSchema,
+    empty: Option<&EmptyMetadata>,
+    negated: bool,
+) -> Result<String> {
     let joined = |nodes: &[Filter], keyword: &str| -> Result<String> {
         let parts = nodes
             .iter()
-            .map(|node| filter_sql(node, attributes).map(|sql| format!("({sql})")))
+            .map(|node| compile(node, attributes, empty, negated).map(|sql| format!("({sql})")))
             .collect::<Result<Vec<_>>>()?;
         Ok(parts.join(keyword))
     };
     match filter {
         Filter::And { and } => joined(and, " AND "),
         Filter::Or { or } => joined(or, " OR "),
-        Filter::Not { not } => Ok(format!("NOT ({})", filter_sql(not, attributes)?)),
-        Filter::Compare(comparison) => comparison_sql(comparison, attributes),
+        Filter::Not { not } => Ok(format!(
+            "NOT ({})",
+            compile(not, attributes, empty, !negated)?
+        )),
+        Filter::Compare(comparison) => {
+            let sql = comparison_sql(comparison, attributes)?;
+            if !empty.is_some_and(|proof| proof.proves_empty(&comparison.field)) {
+                return Ok(sql);
+            }
+            // Only TRUE selects a row. A null comparison is UNKNOWN even
+            // under NOT, so replace it with FALSE in positive positions and
+            // TRUE under an odd number of NOTs. Empty lists really fail IN.
+            let matches = if comparison.field == "attributes" {
+                false
+            } else if comparison.value.is_null() {
+                comparison.op == Op::Eq
+            } else {
+                negated
+            };
+            Ok(matches.to_string())
+        }
     }
 }

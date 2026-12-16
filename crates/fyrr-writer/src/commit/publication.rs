@@ -264,6 +264,7 @@ pub(crate) async fn write_manifest(
     }
     let stats = PublicationStats {
         documents: layout,
+        empty_metadata: None,
         rows,
         logical_bytes,
         first_published_at: previous_manifest.map_or_else(fyrr_core::clock::now, |previous| {
