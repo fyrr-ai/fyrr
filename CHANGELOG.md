@@ -36,6 +36,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Storage requests](docs/storage-costs.md) drop on vector appends, commit
   receipts and writer status reports. Readers share one verified copy of
   identical small index files within a publication.
+- The [write API](docs/http-api.md#write-documents) keeps the current
+  publication when every change in a group is skipped and there is no
+  other work to publish. Readers can reuse it and the writer saves two
+  storage writes.
 - **Breaking:** the configuration refuses the source IDs `container`, `grp` and
   `usr` with "is reserved". They are the first part of reader and container
   tokens that no source scopes, so a source cannot take them.

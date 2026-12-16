@@ -564,7 +564,9 @@ impl Task {
                     // The tick judged this from the manifest it read anyway. Of writes that
                     // gave up it read none.
                     if shared.config.writer.serve.maintenance
-                        && (tick.published || matches!(round, Round::Timer))
+                        && (tick.published
+                            || tick.maintenance.any()
+                            || matches!(round, Round::Timer))
                     {
                         self.note(&tick.maintenance);
                     }

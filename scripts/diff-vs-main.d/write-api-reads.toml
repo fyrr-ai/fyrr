@@ -150,3 +150,7 @@ why = "Lance checks the format and the metric of each small vector segment with 
 [[expect]]
 match = '^status after a write \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 2 -> 1$'
 why = "The writer checks the live head and reuses the served manifest for the status report."
+
+[[expect]]
+match = '^((seed|plain) \| request GET ok policy/1-\{hex\}\.json: 3 -> 2|(infers|plain again) \| request GET ok policy/2-\{hex\}\.json: 3 -> 2|(seed|plain|plain again) \| requests by kind GET policy: 3 -> 2|infers \| requests by kind GET policy: 5 -> 4|creates a namespace \| (request GET ok namespaces/diff-created/policy/1-\{hex\}\.json: 3 -> 2|requests by kind GET namespaces: 68 -> 67))$'
+why = "The committer already read the same policy generation under this lease."

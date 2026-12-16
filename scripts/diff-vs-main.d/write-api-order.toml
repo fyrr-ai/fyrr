@@ -120,3 +120,7 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 10|seed \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|seed \| requests by kind GET dataset\.lance: 57 -> 52|seed \| requests by kind PUT dataset\.lance: 31 -> 30)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(first \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 3 -> 2|seed \| (request GET ok policy/2-\{hex\}\.json: 3 -> 2|requests by kind GET policy: 5 -> 4))$'
+why = "The committer already read the same policy generation under this lease."

@@ -907,8 +907,9 @@ one hit fits the budget, the answer is `503 busy`, and the script stops.
 >   the writer listener.
 > - `{namespace}` is any namespace name: the first request for a name creates
 >   the namespace, and each namespace has its own lease and its own head.
-> - A request upserts rows, patches rows and deletes ids, all or none. It is answered when
->   the head that readers serve holds it, or has refused it.
+> - A request upserts rows, patches rows and deletes ids. The writer answers
+>   once all applied changes are visible, all changes were skipped, or it
+>   refused the request.
 > - It needs an [API key](identity.md#identityapi_keys) with the `write` role,
 >   published with `fyrr writer keys`.
 
@@ -1070,7 +1071,10 @@ operator or value it does not allow (a `datetime` whose year in UTC is not
 0000–9999 included), a reference to an attribute the namespace does not
 declare, a condition for an `id` that is not in the request or a reference to
 a row in the condition of a delete is `400 condition_invalid`.
-The counts are those of the publication that holds the request, whatever a
+If the writer skips every change in a group of requests and has nothing
+else to publish, it checks that it still holds the lease and returns the
+counts without advancing the publication sequence. If any change applies,
+the counts are those of the publication that holds the request, whatever a
 later one writes. Like the counts of patches, these are best effort: a change that a later
 request of the same publication replaces or deletes counts as skipped.
 
@@ -1129,9 +1133,10 @@ checks each request against the schema left by earlier requests. A request that
 creates a namespace or changes its schema, by its settings or by the attributes
 its rows add, is prepared alone, after the ones before it.
 
-A request is published whole or refused whole, and the data files of one that is
-refused are removed beside its answer. The answer comes after the
-publication that holds it is the served head, and nothing of a request is kept
+A request's applied changes are published together. The writer removes the
+data files of a refused request when it answers. For a request with changes
+to publish, the answer comes after the publication that holds it is the
+served head, and nothing of a request is kept
 for later: one whose writer dies before that publication was never made, and the
 client, which got no answer, repeats it. An answer `503 outcome_unknown` or
 `503 unavailable`, a client timeout or a lost connection says nothing about the outcome:
