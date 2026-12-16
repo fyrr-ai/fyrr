@@ -1266,12 +1266,19 @@ write does not run filters or publish again. Concurrent attempts may both prepar
 rows and pay for embeddings. Only one can apply. Use conditions as well when
 the first application must depend on the current state of a known ID.
 
-The window counts successful keyed requests across all callers in this
-namespace, including zero matches and skips. The writer accepts an unused
-key if at most 16 such requests have committed since issuance. It keeps a
-receipt until 16 more commit. Requests sharing a publication count in their
-order in that publication. Unkeyed writes, maintenance, history cleanup and
-elapsed time do not consume slots.
+Only successful requests get a receipt. A `200` with zero matches or
+skipped changes counts as a success. A `409 rejected` leaves the key unused.
+If that rejection is lost and the data changes, retrying the same request
+can succeed. For example, a filter that matched 10,001 documents can run
+after another writer removes one of them.
+
+All callers in a namespace share one window. When the writer groups
+requests for publication, it checks every unused key against the same
+starting state. A key is valid if at most 16 successful keyed requests
+have committed since the writer issued it. The writer records successes
+in publication order. A receipt expires after 16 more keyed successes,
+including any later in the same group. Unkeyed writes, maintenance,
+history cleanup and elapsed time do not consume slots.
 
 Obtain the key just before sending the request. Under load it can expire in
 the queue or during a restart. If a key expires or the namespace is deleted
