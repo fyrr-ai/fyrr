@@ -1404,9 +1404,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `Retry-After: 1`, as do responses to other transient failures. A read
   that finds no namespace and a change refused by a process with
   `writer.serve.committer = false` omit the header.
-- The stored member and permission reads of a source that the configuration
-  makes `fixed`, or no longer names without a retire, grant nothing from the
-  next commit or directory sync on. The reads stay stored, and `writer status`
+- If the configuration changes a source to `fixed` or removes it without
+  retirement, its stored member and permission reads stop granting access
+  at the next commit that applies the configuration or publication of a
+  changed directory. The reads stay stored, and `writer status`
   warns `unsynced_source_inputs` with the source in `unsynced_sources`. Rows of
   such a source that carry its synchronized readers are read by no one until
   they are published again or the source is retired

@@ -185,13 +185,16 @@ and `scope`.
 
 A source's `permissions` mode is fixed for its life. The rows of a `sync`
 source carry readers scoped by its `id`, and its stored member and permission
-reads grant those readers. Once the file makes such a source `fixed`, or no
-longer names it without [`writer source retire`](operations.md#retiring-and-purging-sources),
-those stored reads grant nothing from the next commit or directory sync on;
-they stay stored. Its rows that still carry the scoped readers are then read
-by no one until they are published again or the source is retired, and
-`writer status` warns `unsynced_source_inputs` and lists the source in
-`unsynced_sources`. To change the mode, purge the source
+reads grant those readers. If you switch the source to `fixed` or remove it
+without [retiring it](operations.md#retiring-and-purging-sources), the writer
+keeps the stored reads. They stop granting access when the next commit applies
+the configuration or the writer publishes a changed directory. A directory
+sync that returns unchanged leaves the published rights in effect.
+
+`writer status` warns `unsynced_source_inputs` and lists the affected sources in
+`unsynced_sources`. Once the writer rebuilds the identity, rows that still
+carry only the source's scoped readers are unreadable until republished or
+the source is retired. To change the mode, purge the source
 (`writer source purge SOURCE --confirm`) and sync it under a new `id`; to
 remove a source, retire or purge it before deleting its block. Making the
 source `sync` again grants its stored reads again until its next members and
