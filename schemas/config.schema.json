@@ -851,7 +851,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Tokens assigned to the configured stdio subject.",
+          "description": "Reader tokens (`usr:<id>`, `grp:<id>`) of the configured stdio subject.",
           "default": []
         },
         "hashing_key": {

@@ -16,6 +16,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The configuration refuses the source IDs `container`, `grp` and `usr` with
   "is reserved". They are the first part of reader and container tokens that
   no source scopes, so a source cannot take them.
+- `identity.stdio_readers` entries must be `usr:<id>` or `grp:<id>`, as a
+  key's `readers` are. A recovery gate now serves every literal reader of the
+  stdio subject and the API keys: none can name a token of a source's rows.
 - Hybrid search with a full dense candidate list now [normalizes the two
   lanes together](docs/tuning.md#namespaceretrieval). Scores and order can
   change in existing namespaces. The stored weights, raw BM25 scores,

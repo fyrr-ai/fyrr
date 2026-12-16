@@ -109,6 +109,9 @@ fn identity_keys(config: &Config, error: &mut impl FnMut(&str, String)) {
             "must be at most 24h".into(),
         );
     }
+    if let Err(message) = check_readers("stdio_readers", &identity.stdio_readers) {
+        error("identity.stdio_readers", message);
+    }
     if identity.encryption_key.is_some() {
         return;
     }

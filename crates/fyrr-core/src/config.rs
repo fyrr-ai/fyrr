@@ -501,7 +501,7 @@ pub struct IdentityConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_key: Option<SecretRef>,
 
-    /// Tokens assigned to the configured stdio subject.
+    /// Reader tokens (`usr:<id>`, `grp:<id>`) of the configured stdio subject.
     #[serde(default)]
     pub stdio_readers: Vec<String>,
     /// Namespace HMAC key, required; only an environment reference is accepted.

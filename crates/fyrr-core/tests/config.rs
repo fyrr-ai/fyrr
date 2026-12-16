@@ -685,26 +685,48 @@ fn cross_field_rules_are_enforced() {
         "[[sources]]\nid = \"a\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"30m\"\n[[sources]]\nid = \"a\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"30m\"",
         "sources[1].id",
     );
-    let synced = with_identity("encryption_key = { env = \"FYRR_ENCRYPTION_KEY\" }");
-    let source = |id: &str| {
-        errors(
-            &parse(&format!(
-                "{synced}\n[[sources]]\nid = \"{id}\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"1h\""
+    let schema = jsonschema::validator_for(&fyrr_core::schemas::config_schema()).unwrap();
+    let file = |readers: &str, id: &str| {
+        format!(
+            "{}\n[[sources]]\nid = \"{id}\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"1h\"",
+            with_identity(&format!(
+                "encryption_key = {{ env = \"FYRR_ENCRYPTION_KEY\" }}\nstdio_readers = [{readers}]"
             ))
-            .unwrap(),
         )
     };
-    assert_eq!(source("a"), Vec::<String>::new());
+    let source = |id: &str| {
+        let text = file("", id);
+        (
+            errors(&parse(&text).unwrap()),
+            schema.is_valid(&toml::from_str(&text).unwrap()),
+        )
+    };
+    assert_eq!(source("a"), (Vec::<String>::new(), true));
     // The first part of a reader or container token cannot be a source id.
     for id in ["container", "usr", "grp"] {
         assert_eq!(
             source(id),
-            [format!("error: sources[0].id: `{id}` is reserved")],
+            (
+                vec![format!("error: sources[0].id: `{id}` is reserved")],
+                false
+            ),
             "{id}"
         );
     }
     for id in ["container-1", "containers", "usr_1", "grp2"] {
-        assert_eq!(source(id), Vec::<String>::new(), "{id}");
+        assert_eq!(source(id), (Vec::<String>::new(), true), "{id}");
+    }
+    // The stdio subject's readers are references, as a key's are.
+    let stdio = |reader: &str| errors(&parse(&file(&format!("{reader:?}"), "a")).unwrap());
+    for reader in ["a:usr:alice", "container:a:f1", "staff"] {
+        assert_eq!(
+            stdio(reader),
+            ["error: identity.stdio_readers: stdio_readers entries must be usr:<id> or grp:<id>"],
+            "{reader}"
+        );
+    }
+    for reader in ["usr:alice", "grp:staff"] {
+        assert_eq!(stdio(reader), Vec::<String>::new(), "{reader}");
     }
 }
 
