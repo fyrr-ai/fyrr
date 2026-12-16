@@ -13,6 +13,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   closed code of the error: `writer_service event=maintenance_failed
   namespace=NAME code=CODE`, with `cause=CATEGORY` for storage errors as other
   events have.
+- **Breaking:** the configuration refuses the source IDs `container`, `grp` and
+  `usr` with "is reserved". They are the first part of reader and container
+  tokens that no source scopes, so a source cannot take them.
+- **Breaking:** `identity.stdio_readers` entries must be `usr:<id>` or
+  `grp:<id>`, as a key's `readers` are. A literal `<source>:grp:<id>` or
+  `container:<source>:<id>` is refused; `grp:<id>` already counts under every
+  source with synchronized permissions. A recovery gate serves every literal
+  reader of the stdio subject and the API keys; the rows of a source it
+  withholds admit no reader until that source's permissions and reconcile reads
+  have cleared.
 - A caller who may read only part of a segment's indexed rows can search
   fewer vector-index partitions. Past `nprobes`, the walk of a segment now
   also stops once it has taken `nprobes` × (indexed rows ÷ readable
@@ -70,8 +80,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   sealed again with the `identity.encryption_key` of `--to-config`, and opens behind a
   recovery gate (identity contract 3.0 `recovery`, serving head 4.2 `recovering`): it
   serves only the readers that `--to-config` gives its stdio subject and API keys
-  literally, less those scoped to a source it carried, no principal of a source or a
-  directory, and no row of a source it carried or waits for through the row's readers.
+  literally, no principal of a source or a directory, and no row of a source it
+  carried or waits for through the row's readers.
   The gate opens once every read it requires has followed the copy: for each such
   source, a permissions read from the start, whole in one commit, whose container grants
   replace the source's grant set; a complete listing whose deletes all applied; a whole

@@ -19,6 +19,11 @@ pub(crate) const STORAGE_URI_PATTERN: &str = concat!(
 pub(crate) const KMS_KEY_ID_PATTERN: &str = r"^[A-Za-z0-9:/_.+=@-]{1,2048}$";
 /// Source IDs: lowercase letters, digits, `_` and `-`, at most 63 bytes.
 pub const SOURCE_ID_PATTERN: &str = r"^[a-z0-9][a-z0-9_-]{0,62}$";
+/// Source IDs the pattern admits but a source may not have: the first part of
+/// every reader and container token that no source scopes (`usr:…`, `grp:…`,
+/// `container:…`). A source with one of these IDs would scope its tokens to
+/// that same first part.
+pub(crate) const RESERVED_SOURCE_IDS: [&str; 3] = ["container", "grp", "usr"];
 /// The longest source ID [`SOURCE_ID_PATTERN`] allows; none of its characters
 /// is escaped in JSON.
 pub(crate) const SOURCE_ID_MAX_BYTES: usize = 63;

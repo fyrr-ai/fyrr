@@ -501,7 +501,7 @@ pub struct IdentityConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_key: Option<SecretRef>,
 
-    /// Tokens assigned to the configured stdio subject.
+    /// Reader tokens (`usr:<id>`, `grp:<id>`) of the configured stdio subject.
     #[serde(default)]
     pub stdio_readers: Vec<String>,
     /// Namespace HMAC key, required; only an environment reference is accepted.
@@ -936,8 +936,12 @@ pub struct WriterAdminConfig {
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
-    /// Source ID, stable for the life of the source.
-    #[schemars(regex(pattern = SOURCE_ID_PATTERN))]
+    /// Source ID, stable for the life of the source. `container`, `grp` and
+    /// `usr` are reserved.
+    #[schemars(
+        regex(pattern = SOURCE_ID_PATTERN),
+        extend("not" = { "enum": RESERVED_SOURCE_IDS })
+    )]
     pub id: String,
     /// Connector provider name, e.g. `local-files`.
     #[serde(rename = "type")]

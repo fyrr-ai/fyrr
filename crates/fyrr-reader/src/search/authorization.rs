@@ -1212,9 +1212,9 @@ impl PreparedReader {
             return Ok(None);
         }
         // A closed recovery gate's identity holds a subject only with readers
-        // of its own: one without a token there had every reader withheld,
-        // and reads nothing until the gate opens. Elsewhere one without a
-        // token is an identity this reader cannot use.
+        // of its own, so it writes none without a token; such a subject reads
+        // nothing until the gate opens. Elsewhere one without a token is an
+        // identity this reader cannot use.
         if principal.tokens.len() > config.identity.max_tokens_per_user as usize
             || (principal.tokens.is_empty() && identity.closed().is_none())
             || principal
