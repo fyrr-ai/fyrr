@@ -1,0 +1,102 @@
+# The `permissions = "sync"` source `incremental` reports one user, the stdio
+# user, in a group `deny`. The configuration then makes `incremental` fixed
+# (`host = "fixed"`), drops it (`host = "unconfigured"`), and makes it `sync`
+# again. Each commit builds the identity from the stored members: while the
+# source is not `sync` they grant nothing, `writer status` warns
+# `unsynced_source_inputs`, and the source's rows are read by no one until it
+# syncs again.
+
+[fixture]
+documents = 2
+unsynced = true
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:deny"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "deny", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "sync the fixed source"
+run = ["writer", "sync", "denied"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "search while it syncs"
+run = ["reader", "search", "fixture document", "--limit", "10"]
+snapshot = false
+
+[[step]]
+name = "commit with the source fixed"
+host = "fixed"
+run = ["writer", "commit"]
+
+[[step]]
+name = "status with the source fixed"
+host = "fixed"
+run = ["writer", "status"]
+snapshot = false
+
+[[step]]
+name = "search with the source fixed"
+host = "fixed"
+run = ["reader", "search", "fixture document", "--limit", "10"]
+snapshot = false
+
+[[step]]
+name = "commit without the source"
+host = "unconfigured"
+run = ["writer", "commit"]
+
+[[step]]
+name = "search without the source"
+host = "unconfigured"
+run = ["reader", "search", "fixture document", "--limit", "10"]
+snapshot = false
+
+[[step]]
+name = "commit with the source synced again"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "search with the source synced again"
+run = ["reader", "search", "fixture document", "--limit", "10"]
+snapshot = false
+
+[[expect]]
+match = '^commit (with the source fixed|without the source) \| state\.rows\.denied/[01]\.txt: \["sha256:[0-9a-f]+ [0-9a-f]+"\] -> -$'
+why = "the stored members of a source that no longer syncs grant the stdio user nothing, so the rows of `denied` are not among its rows"
+required = true
+
+[[expect]]
+match = '^commit (with the source fixed|without the source) \| state\.status\.directory\.tokens: 3 -> 1$'
+why = "only the configured reader remains"
+required = true
+
+[[expect]]
+match = '^commit (with the source fixed|without the source) \| (request GET ok members/incremental-1-\{hex\}\.json|requests by kind GET members): [12] -> 0$'
+why = "the stored members of a source that no longer syncs are not read: they grant nothing"
+
+[[expect]]
+match = '^status with the source fixed \| report\[0\]: .* -> .*"unsynced_sources": \["incremental"\], "warnings": \["unsynced_source_inputs"\]'
+why = "the branch warns unsynced_source_inputs and lists the source in unsynced_sources; three tokens become one"
+required = true
+
+[[expect]]
+match = '^search (with the source fixed|without the source) \| (report\[0\]|messages\[[01]\]): '
+why = "the rows of `denied` are no longer found, so the hits and the admitted row count differ"
+required = true
+
+[[expect]]
+match = '^search (with the source fixed|without the source) \| (request GET ok dataset\.lance/data/\{hex\}\.lance|requests by kind GET dataset\.lance): \d+ -> \d+$'
+why = "one data file fewer is read for the hits"

@@ -503,3 +503,87 @@ async fn stdio_user_is_normalized_to_match_directory_keys() {
     assert_eq!(closed_id.principals[0].key, alice_key);
     std::fs::remove_dir_all(&directory).ok();
 }
+
+/// The stored members and container grants of `chat` give rights only while
+/// the configuration holds `chat` with `permissions = "sync"`. Made `fixed`,
+/// or removed without a retire, `chat` keeps its stored inputs, and they give
+/// no token: neither the unscoped `usr:`/`grp:` tokens of fixed sources, API
+/// keys and the stdio subject, nor a container of `chat`.
+#[tokio::test]
+async fn the_inputs_of_a_source_that_no_longer_syncs_give_no_rights() {
+    let (config, directory) = hashed_config("unsynced-inputs", "PATH");
+    let (store, root) = namespace_store(&config).unwrap();
+    let members = stored_members(&config, 1, 1).await;
+    let hasher = Hasher::new(&config);
+    let scoped = crate::apply::SourceTokens::new(&config, &hasher, "chat");
+    let tok = |token: &str| hash_principal(&config, "tok", token).unwrap();
+    let container = scoped.container("f1").unwrap();
+    let mut envelope = permissions_envelope();
+    envelope.source_id = "chat".into();
+    envelope.previous = None;
+    envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
+        &envelope.namespace,
+        "chat",
+        envelope.kind,
+        envelope.sequence,
+        envelope.rejection_generation,
+        envelope.cursor.start.as_deref(),
+        envelope.lease_generation,
+    );
+    let EnvelopePayload::Permissions(payload) = &mut envelope.payload else {
+        unreachable!()
+    };
+    payload.documents.clear();
+    payload.container_grants = vec![fyrr_core::connector::ContainerGrant {
+        container_id: "f1".into(),
+        container_kind: "folder".into(),
+        permission_revision: "1".into(),
+        readers: vec![scoped.token("grp:g00").unwrap(), tok("grp:g00")],
+    }];
+    let pointer = crate::prepare::put_generation(store.as_ref(), &root, "grants", 1, &envelope)
+        .await
+        .unwrap();
+    let permissions = IdentityInput {
+        kind: IdentityInputKind::Source,
+        id: "permissions:chat".into(),
+        object: pointer.object,
+        digest: pointer.digest,
+        read_at: envelope.created_at,
+    };
+    let inputs = [members, permissions];
+    let identity = async |config: &Config| {
+        let mut configured = fixture_identity();
+        configured.inputs = None;
+        build(config, &inputs, None, &policy(), &[], configured, 1, None)
+            .await
+            .unwrap()
+    };
+    let synced = identity(&config).await;
+    let tokens = |identity: &IdentityArtifact| -> BTreeSet<String> {
+        identity.tokens.iter().cloned().collect()
+    };
+    assert_eq!(
+        tokens(&synced),
+        BTreeSet::from([
+            scoped.token("usr:u00000").unwrap(),
+            scoped.token("grp:g00").unwrap(),
+            container.clone(),
+        ])
+    );
+    let mut fixed = config.clone();
+    fixed.sources[0].permissions = fyrr_core::config::PermissionsMode::Fixed;
+    fixed.sources[0].readers = vec!["grp:g00".into()];
+    let mut removed = config.clone();
+    removed.sources.clear();
+    for config in [fixed, removed] {
+        let built = identity(&config).await;
+        let held = tokens(&built);
+        for token in [tok("usr:u00000"), tok("grp:g00"), container.clone()] {
+            assert!(!held.contains(&token), "{token} is granted: {held:?}");
+        }
+        assert!(built.principals.is_empty(), "{:?}", built.principals);
+        // The stored inputs stay: a switch back to `sync` uses them again.
+        assert_eq!(built.inputs.as_deref(), Some(inputs.as_slice()));
+    }
+    std::fs::remove_dir_all(&directory).ok();
+}

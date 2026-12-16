@@ -314,6 +314,20 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         warnings.push("retired_source_configured");
     }
     let identity = crate::io::identity_in(config, store.as_ref(), &root, &head).await?;
+    // A source whose stored members or permissions give no right: the
+    // configuration makes it `fixed`, or no longer names it, and it is not
+    // retired. Its rows that carry its synchronized readers are read by no one.
+    let unsynced: BTreeSet<&str> = identity
+        .inputs
+        .iter()
+        .flatten()
+        .filter(|input| crate::membership::unsynced(input, config))
+        .map(|input| input.id.strip_prefix("permissions:").unwrap_or(&input.id))
+        .filter(|source| !policy.retired_sources.contains_key(*source))
+        .collect();
+    if !unsynced.is_empty() {
+        warnings.push("unsynced_source_inputs");
+    }
     let directory = serde_json::json!({"provider":config.identity.directory.provider,"identity_generation":head.identity.generation,"principals":identity.principals.len(),"tokens":identity.tokens.len(),"sync_interval_ms":config.identity.directory.sync_interval.as_millis(),"encrypted_inputs":config.identity.encryption_key.is_some()});
     // The shape of the served version: the data files of its rows and the
     // segments of each index, which the cost of a read and of a commit follows.
@@ -326,6 +340,9 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         *index_segments.entry(&index.name).or_default() += 1;
     }
     let mut report = serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?});
+    if !unsynced.is_empty() {
+        report["unsynced_sources"] = serde_json::json!(unsynced);
+    }
     if let Some(manifest) = served {
         let mut indexes = manifest.string_indexes(&policy.settings);
         indexes.retain(|_, status| status.pending || status.requested != Default::default());

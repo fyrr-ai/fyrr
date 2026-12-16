@@ -125,6 +125,8 @@ copy = true                   # a `copy` host: the commit host's configuration o
                               # own, at `$FYRR_DVM_COPY_CONFIG` for `run`; its requests show as `copy:<path>`
 sibling = "diff-second"       # a `sibling` host: the commit host's configuration for another
                               # namespace on the same storage
+unsynced = true               # `fixed` and `unconfigured` hosts: the commit host's configuration
+                              # with the `incremental` source made `fixed`, and without it
 
 [[expect]]                    # a difference this scenario allows
 match = '^writer maintain \| request GET ok envelopes/'

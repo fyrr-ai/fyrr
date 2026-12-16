@@ -641,6 +641,12 @@ Then delete the `[[sources]]` block of the source. While the file has it, every
 `fyrr writer sync` that includes the source reports `source_retired` for it and
 exits 1 (the other sources sync), and `fyrr writer status` warns
 `retired_source_configured` and lists it in `retired_sources_configured`.
+Retire or purge a source before you delete its block, and do not change a
+source's `permissions` mode. If `fyrr writer status` warns
+`unsynced_source_inputs`, check the sources listed in `unsynced_sources`.
+Their stored reads stop granting access at the next commit that applies the
+configuration or publication of a changed directory. A directory sync that
+returns unchanged leaves published rights in effect ([sources](configuration.md#sources)).
 
 ### Blocked sources
 

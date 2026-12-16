@@ -1118,6 +1118,36 @@ fixture = "{self.root / "input.json"}"
             path.write_text(config)
             configs["copy"] = path
             self.environment["FYRR_DVM_COPY_CONFIG"] = str(path)
+        if fixture.get("unsynced"):
+            # The commit host's configuration with the `incremental` source made
+            # `fixed` (`host = "fixed"`) and without it (`host = "unconfigured"`).
+            commit = configs["commit"].read_text()
+            synced = 'permissions = "sync"\n'
+            intervals = '[sources.intervals]\npermissions = "5m"\nmembers = "5m"\n'
+            block = re.search(
+                r'\[\[sources\]\]\nid = "incremental"\n.*?\nfixture = "[^"]*"\n', commit, re.S
+            )
+            assert commit.count(synced) == 1 and commit.count(intervals) == 1 and block, (
+                "the source"
+            )
+            for host, config in (
+                (
+                    "fixed",
+                    commit.replace(
+                        synced, 'permissions = "fixed"\nreaders = ["grp:allow"]\n'
+                    ).replace(intervals, ""),
+                ),
+                ("unconfigured", commit.replace(block[0], "")),
+            ):
+                directory = self.root / f"{host}-host"
+                directory.mkdir()
+                path = directory / "fyrr.toml"
+                path.write_text(
+                    config.replace(
+                        str(self.root / "commit-host" / "mirror"), str(directory / "mirror")
+                    )
+                )
+                configs[host] = path
         if sibling := fixture.get("sibling"):
             # Another namespace on the same storage, for steps on `host = "sibling"`:
             # the commit host's configuration under that name.
@@ -2159,6 +2189,7 @@ SCENARIO = {
                 "incremental_type",
                 "nprobes",
                 *("reader", "reader_live", "mirror_max_bytes", "append", "env", "copy", "sibling"),
+                "unsynced",
             ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
