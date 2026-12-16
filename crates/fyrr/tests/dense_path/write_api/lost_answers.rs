@@ -50,7 +50,7 @@ async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A conditional write is counted as its publication applied it, also when another
+/// Each write keeps its own condition and filter counts, also when another
 /// process overwrites its document before the request is answered, and when the
 /// answer of the head is lost meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -58,6 +58,7 @@ async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_
 async fn identity_write_api_counts_what_its_own_publication_applied_on_storage() {
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
+    let _spill = crate::common::park("api-memory");
     for lost in [false, true] {
         let (config, root) = setup_sized(Backend::Local, 0);
         let address = free_address();
@@ -85,31 +86,70 @@ async fn identity_write_api_counts_what_its_own_publication_applied_on_storage()
             "upserts": [row("a", Value::Null), row("b", Value::Null), row("c", json!("cy"))]});
         assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
         let free = json!({"field": "owner", "op": "eq", "value": null});
+        // The second filter sees d from the first request in the same publication.
+        let lease = held_lease(&config).await;
+        let before = objects(&config, "dataset.lance/data").len();
+        let add = json!({
+            "upserts": [row("d", json!("new"))],
+            "patch_where": {"filter": {"field": "owner", "op": "eq", "value": "cy"},
+                "set": {"owner": "dan"}}});
         let claim = json!({
+            "delete_where": {"field": "owner", "op": "eq", "value": "new"},
+            "patch_where": {"filter": free, "set": {"owner": "eve"}},
             "patches": [{"id": "a", "owner": "ann"}],
             "upserts": [row("b", json!("ann")), row("c", json!("ann"))],
             "deletes": ["gone"],
             "conditions": {"a": free, "b": free, "c": free, "gone": free}});
-        let (answer, ()) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &claim), async {
-            gate.entered_async().await;
-            // The lease of the writer runs out.
-            fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
-            let other = another(&config, &root, address, "other").await;
-            let over = json!({"upserts": [row("a", json!("bob"))], "deletes": ["b"]});
-            assert_eq!(other.post(WRITE_KEY, "dense-fixture", &over).await.0, 200);
-            drop(other);
-            gate.release();
-        });
+        let (added, answer, ()) = tokio::join!(
+            writer.post(ADMIN_KEY, "dense-fixture", &add),
+            async {
+                staged(&config, before, 1).await;
+                writer.post(ADMIN_KEY, "dense-fixture", &claim).await
+            },
+            async {
+                enqueued(&writer, &config, before, 2).await;
+                lease.release().await.unwrap();
+                gate.entered_async().await;
+                // The lease of the writer runs out.
+                fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
+                let other = another(&config, &root, address, "other").await;
+                let over = json!({"upserts": [row("a", json!("bob")), row("d", json!("bob"))], "deletes": ["b"]});
+                assert_eq!(other.post(WRITE_KEY, "dense-fixture", &over).await.0, 200);
+                drop(other);
+                gate.release();
+            }
+        );
+        assert_eq!(
+            added,
+            (
+                200,
+                json!({"upserted": 1, "deleted": 0, "patch_where_matched": 1})
+            )
+        );
         assert_eq!(
             answer,
             (
                 200,
-                json!({"upserted": 1, "deleted": 0, "patched": 1, "skipped": 2})
+                json!({"upserted": 1, "deleted": 0, "patched": 1, "skipped": 2,
+                    "delete_where_matched": 1, "patch_where_matched": 2})
             ),
             "lost: {lost}"
         );
         let (_, manifest) = super::hosts::publication(&config).await;
         assert_eq!(manifest.sequence, 3, "lost: {lost}");
+        assert_eq!(
+            stored(&config, "root_id IN ('a', 'd') AND owner = 'bob'")
+                .await
+                .num_rows(),
+            2
+        );
+        assert_eq!(
+            stored(&config, "root_id = 'c' AND owner = 'dan'")
+                .await
+                .num_rows(),
+            1
+        );
+        assert_eq!(stored(&config, "root_id = 'b'").await.num_rows(), 0);
         drop(writer);
         std::fs::remove_dir_all(root).unwrap();
     }

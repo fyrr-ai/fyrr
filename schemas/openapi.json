@@ -3608,13 +3608,31 @@
             "format": "uint64",
             "minimum": 0,
             "description": "The patches and conditional changes that did not apply; present when the request has any."
+          },
+          "delete_where_matched": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Documents matching `delete_where` before explicit changes, present when supplied."
+          },
+          "patch_where_matched": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Documents matching `patch_where` after filter deletes and before explicit changes, present when supplied."
           }
         },
         "required": [
           "upserted",
           "deleted"
         ],
-        "description": "What a write answers: the changes that applied."
+        "description": "Explicit changes and filter matches for this request."
       },
       "ErrorBody": {
         "type": "object",

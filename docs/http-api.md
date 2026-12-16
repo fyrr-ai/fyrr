@@ -993,10 +993,10 @@ most 16 KiB, and it is not chunked. The same `id` twice in one request is
 more than 512 bytes, or with surrounding whitespace or a control character, a
 reader token of more than 600 bytes or with either, and a text with a NUL
 character are `400 document_invalid`. The answer is
-`{"upserted":n,"deleted":m}`, the rows of the request. A request with `patches`
+`{"upserted":n,"deleted":m}`, for explicit IDs. A request with `patches`
 adds `"patched":p`, the patches of documents that exist, and `"skipped":q`, the
 patches of those that do not (and the changes whose [condition](#conditions) is
-not met), as the committer applied the request in the order of publication. A patch is weighed against `writer.commit.group_max_bytes` by the largest record it can write, capped at what is left of that limit, so no request is refused for the estimate alone; the committer refuses (`409 rejected`) a request only when the stored records its patches load exceed it; rewritten records that grow past it are written in steps within it, in one publication. The counts are best effort: a patch of a document that a later
+not met), as the committer applied the request in the order of publication. A patch is weighed against `writer.commit.group_max_bytes` by the largest record it can write, capped at what is left of that limit, so no request is refused for the estimate alone; the committer refuses (`409 rejected`) a request only when the stored records its patches load exceed it; rewritten records that grow past it are written in steps within it, in one publication. The explicit patch count is best effort: a patch of a document that a later
 request of the same publication replaces or deletes counts as skipped.
 
 ### Changing the schema
@@ -1122,14 +1122,29 @@ The filters match the documents of this namespace
 that the API wrote, whatever their `readers`: the roles are the authorization,
 not the row permissions. The committer evaluates each filter once, against the
 documents the request is applied to, that is, after every request published
-before it, so the last request wins as it does for ids. A filter that matches
-more than 10,000 documents (`MAX_FILTER_WRITE_DOCUMENTS`) refuses the request
-(`409 rejected`) and changes no document; the same bound holds for each of the two. An attribute that the upserts or patches of that request [inferred](tuning.md#inferred-attributes) stays declared.
-A document the request names (`upserts`, `patches`, `deletes`) is written as
-the row says: an upsert or a delete is not changed by a filter, and a patch by
-`id` is applied over the patch by filter, except that the patch by `id` of a
-document `delete_where` deletes finds it deleted. The answer does not count the
-documents a filter matched. The request is `400 filter_invalid` when a filter
+before it, so the last request wins as it does for ids. Each filter must match at most
+10,000 documents (`MAX_FILTER_WRITE_DOCUMENTS`) before resolving overlaps.
+Even if the deletes would leave fewer patch matches, exceeding either limit
+rejects the whole request (`409 rejected`) and changes no document. An attribute
+that the request [inferred](tuning.md#inferred-attributes) stays declared.
+
+For each supplied filter the answer includes a document count, even when
+zero. An omitted or `null` filter has no count. The answer includes no matched IDs.
+
+- `delete_where_matched` counts all documents matching `delete_where`.
+- `patch_where_matched` counts documents matching `patch_where` after excluding
+  every match of `delete_where`.
+
+These counts describe matches before changes by ID. They stay with the
+request even if a later write in the same publication changes the same IDs.
+An explicit upsert or delete wins and still counts separately. For example,
+deleting a group and reinserting one of its IDs counts that document both
+in `delete_where_matched` and in `upserted`. A patch by ID overrides the
+fields it supplies in a filter patch. If the delete filter matched that ID,
+the explicit patch is skipped. A failed condition skips only the change by
+ID, leaving both filters in effect.
+
+The request is `400 filter_invalid` when a filter
 names a field or a value that the namespace's schema does not allow, a
 `datetime` whose year in UTC is not 0000–9999 included. The filters of
 `query` take the same values ([filters](mcp-tools.md#filters)).
@@ -1176,16 +1191,18 @@ the request was published whole, or it was not and will not be, except that one
 whose publication was under way can still appear. `503 busy` says that nothing
 was written.
 
-Repeating a request upserts and deletes the same documents again and leaves the
-same documents as sending it once. Requests are applied in the order they are
-published, the last one wins. Requests on the same documents of a namespace, or
-with a filter write or settings, are published in the order the writer took them
-in; others may be published in another order, as each is ready: a repeat can overwrite a later change to the same
-IDs, and evaluates `delete_where` and `patch_where` against newer documents. A
-client that cannot accept that sends [conditions](#conditions), which are tested
-against what is stored when the repeat is applied. The shipped clients never
-repeat such a write by themselves. A
-request that was answered `200` is never refused later. A key revoked after a
+If the writer confirms publication after losing the storage acknowledgment,
+it returns the original filter counts. If the client loses the HTTP response
+and sends the request again, the writer treats it as a new write. It can
+overwrite later changes to the same IDs and evaluates `delete_where` and
+`patch_where` again, including against newly added documents. Use
+[conditions](#conditions) to guard changes by ID. Conditions do not guard
+filter writes. The shipped clients never retry a write with an unknown outcome.
+
+Requests are applied in publication order. The last one wins. The writer
+publishes requests on the same documents of a namespace, or with a filter
+write or settings, in the order it took them in. It may publish others as
+each is ready. A request answered `200` is never refused later. A key revoked after a
 request was accepted does not cancel it.
 
 Every non-SCIM route of the writer listener (`/v1/*`, `/admin/*` and unknown

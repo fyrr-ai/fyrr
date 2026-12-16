@@ -781,6 +781,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- Document writes report `delete_where_matched` and `patch_where_matched`
+  for supplied filters, including zero. The patch count excludes delete
+  matches. Counts of changes by ID stay separate.
+
 - Readers can override the vector probe floor and initial rescore depth and
   opt into cosine partition ordering for individual namespaces in
   `[reader.vector_search.<name>]`. Omitted settings preserve the existing

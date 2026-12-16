@@ -61,7 +61,7 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
             ],
         }))
         .await,
-        (200, json!({"upserted": 2, "deleted": 0}))
+        (200, json!({"upserted": 2, "deleted": 0, "delete_where_matched": 3}))
     );
     assert_eq!(
         stored(&config, "root_id IN ('a2','a3')").await.num_rows(),
@@ -103,7 +103,7 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
     assert_eq!(
         post(json!({"patch_where": {"filter": team("t2"), "set": {"price": 9.5, "vector": null, "readers": ["usr:nobody"]}}}))
             .await,
-        (200, json!({"upserted": 0, "deleted": 0}))
+        (200, json!({"upserted": 0, "deleted": 0, "patch_where_matched": 1}))
     );
     assert_eq!(root.embedding.calls(), calls);
     let b1 = stored(
@@ -130,13 +130,14 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
     assert_eq!(
         post(json!({
             "delete_where": team("t1"),
-            "patch_where": {"filter": team("t2"), "set": {"price": 7.0}},
+            "patch_where": {"filter": {"field": "price", "op": "gt", "value": 0}, "set": {"price": 7.0}},
             "patches": [{"id": "a1", "price": 5.0}, {"id": "b1", "price": 8.0}],
         }))
         .await,
         (
             200,
-            json!({"upserted": 0, "deleted": 0, "patched": 1, "skipped": 1})
+            json!({"upserted": 0, "deleted": 0, "patched": 1, "skipped": 1,
+                "delete_where_matched": 2, "patch_where_matched": 1})
         )
     );
     assert_eq!(
@@ -176,9 +177,10 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
         .await,
         (
             200,
-            json!({"upserted": 0, "deleted": 0, "patched": 0, "skipped": 2})
+            json!({"upserted": 0, "deleted": 0, "patched": 0, "skipped": 2,
+                "delete_where_matched": 1, "patch_where_matched": 1})
         ),
-        "what a filter wrote is not counted"
+        "filter matches are independent of skipped changes"
     );
     assert!(
         hits(&config, "black scarf").contains(&"b1".to_owned()),
@@ -214,7 +216,13 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
     );
 
     // A filter that matches nothing changes nothing.
-    assert_eq!(post(json!({"delete_where": team("none")})).await.0, 200);
+    assert_eq!(
+        post(json!({"delete_where": team("none"), "patch_where": null})).await,
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0, "delete_where_matched": 0})
+        )
+    );
     assert_eq!(stored(&config, "root_id = 'b1'").await.num_rows(), 1);
 
     // A filter that is not valid for the namespace, a patch of a text, or of
@@ -261,12 +269,20 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
         writer.post(
             ADMIN_KEY,
             "shop-empty",
-            &json!({"settings": {"attributes": {"team": "string"}}, "delete_where": team("t1")}),
+            &json!({"settings": {"attributes": {"team": "string"}}, "delete_where": team("t1"),
+                "patch_where": {"filter": team("t2"), "set": {"team": "moved"}}}),
         ),
     )
     .await
     .expect("answered without waiting for a publication");
-    assert_eq!(empty, (200, json!({"upserted": 0, "deleted": 0})));
+    assert_eq!(
+        empty,
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0,
+                "delete_where_matched": 0, "patch_where_matched": 0})
+        )
+    );
 }
 
 /// A filter that matches more documents than `MAX_FILTER_WRITE_DOCUMENTS`
@@ -303,6 +319,7 @@ async fn identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_
             .await,
         (200, json!({"upserted": MAX + 1, "deleted": 0}))
     );
+    let big = json!({"field": "team", "op": "eq", "value": "big"});
     let both = json!({"field": "team", "op": "in", "value": ["big", "extra"]});
     assert_eq!(
         writer
@@ -315,7 +332,7 @@ async fn identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_
             .post(
                 ADMIN_KEY,
                 namespace,
-                &json!({"patch_where": {"filter": both, "set": {"team": "moved"}}})
+                &json!({"delete_where": big, "patch_where": {"filter": both, "set": {"team": "moved"}}})
             )
             .await,
         (409, json!({"error": "rejected"}))
@@ -325,12 +342,14 @@ async fn identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_
         MAX + 1,
         "nothing changed"
     );
-    let big = json!({"field": "team", "op": "eq", "value": "big"});
     assert_eq!(
         writer
             .post(ADMIN_KEY, namespace, &json!({"delete_where": big}))
             .await,
-        (200, json!({"upserted": 0, "deleted": 0}))
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0, "delete_where_matched": MAX})
+        )
     );
     assert_eq!(
         stored(&config, "team IN ('keep', 'extra')")

@@ -717,12 +717,14 @@ async fn with_filter_writes<'a>(
             }
         }
     }
+    let mut patched = 0;
     if let Some(patch) = &writes.patch {
         let matched = match matching(config, dataset, &patch.filter).await? {
             Ok(roots) => roots,
             Err(reason) => return Ok(Err(reason)),
         };
         for root in matched.difference(&deleted) {
+            patched += 1;
             match named.get(root) {
                 None => documents.push(document(
                     root,
@@ -742,6 +744,13 @@ async fn with_filter_writes<'a>(
             }
         }
     }
+    written.matches.insert(
+        envelope.envelope_id.clone(),
+        FilterMatches {
+            delete: deleted.len() as u64,
+            patch: patched,
+        },
+    );
     Ok(Ok(std::borrow::Cow::Owned(documents)))
 }
 

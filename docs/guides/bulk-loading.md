@@ -137,11 +137,15 @@ curl -fsS "$READER/v1/namespaces/bulk/aggregate" \
 ```
 
 ```text
-{"upserted":1,"deleted":0}
+{"upserted":1,"deleted":0,"delete_where_matched":4}
 [0,4]
 [1,4]
 [2,1]
 ```
+
+The filter matched all four documents in batch 2, including `row-9`.
+The upsert puts `row-9` back. The request names no IDs in `deletes`, so
+`deleted` is zero.
 
 A filter write that matches more than 10,000 documents is refused whole
 (`409 rejected`), so reload a larger group in parts.

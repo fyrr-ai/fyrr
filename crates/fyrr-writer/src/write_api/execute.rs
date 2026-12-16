@@ -146,7 +146,8 @@ struct CheckedRequest {
     patches: u64,
     guarded_upserts: u64,
     guarded_deletes: u64,
-    filtered: u64,
+    delete_where: bool,
+    patch_where: bool,
 }
 impl CheckedRequest {
     /// The answer when that many of the guarded changes were applied.
@@ -158,6 +159,8 @@ impl CheckedRequest {
             deleted: self.deleted - self.guarded_deletes + applied.deleted,
             patched: (self.patches > 0).then_some(applied.patched),
             skipped: (guarded > 0).then_some(skipped),
+            delete_where_matched: self.delete_where.then_some(applied.matches.delete),
+            patch_where_matched: self.patch_where.then_some(applied.matches.patch),
         }
     }
 }
@@ -250,7 +253,8 @@ fn checked_request(
         patches: patches.len() as u64,
         guarded_upserts: rows.iter().map(|row| guarded(&row.id)).sum(),
         guarded_deletes: body.deletes.0.iter().map(guarded).sum(),
-        filtered: u64::from(filter_writes.is_some()),
+        delete_where: filter_writes.as_ref().is_some_and(|w| w.delete.is_some()),
+        patch_where: filter_writes.as_ref().is_some_and(|w| w.patch.is_some()),
         changes: changes(
             &config,
             rows,
@@ -321,9 +325,8 @@ async fn publish_settings(
 }
 
 /// Creates or confirms the namespace, writes the request's rows, hands it to the
-/// committer and waits for the head to serve it. Returns the answer: the rows upserted and
-/// deleted, and with patches the ones patched and the ones skipped because
-/// their document is not there.
+/// committer and waits for the head to serve it. Returns the request's explicit
+/// changes, skips and filter matches.
 pub(super) async fn execute(
     config: &Config,
     queue: &UnboundedSender<Write>,
@@ -401,6 +404,8 @@ pub(super) async fn execute(
             deleted: 0,
             patched: None,
             skipped: None,
+            delete_where_matched: None,
+            patch_where_matched: None,
         });
     }
     let existing = existing.map(|(head, _)| head);
@@ -437,7 +442,9 @@ pub(super) async fn execute(
     let config = &request.config;
     // Patches, filters and deletes with a condition alone, with no document
     // published, change nothing: there is nothing to publish.
-    let skippable = request.patches + request.guarded_deletes + request.filtered;
+    // Both filters share one change.
+    let filtered = u64::from(request.delete_where || request.patch_where);
+    let skippable = request.patches + request.guarded_deletes + filtered;
     if changes.is_empty() || (skippable == changes.len() as u64 && head.content.is_none()) {
         durable(config).await?;
         return Ok(request.answer(Applied::default()));
