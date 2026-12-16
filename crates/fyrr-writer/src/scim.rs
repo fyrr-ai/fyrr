@@ -49,7 +49,7 @@ impl ScimError {
         }
     }
 
-    /// A `503` that a retry meets again.
+    /// A `503` for which another attempt is unsafe or cannot help.
     pub(crate) fn lasting(self) -> Self {
         Self {
             retryable: false,

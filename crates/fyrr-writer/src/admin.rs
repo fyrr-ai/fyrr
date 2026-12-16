@@ -446,7 +446,8 @@ async fn scim_resource(
         crate::scim::mutate(&config, mutation).await
     })
     .await
-    .map_err(|_| ScimError::new(503, "temporarilyUnavailable"))??;
+    // A failed task may already have published. Do not recommend a retry.
+    .map_err(|_| ScimError::new(503, "temporarilyUnavailable").lasting())??;
     Ok(reply(status, body))
 }
 
