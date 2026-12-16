@@ -591,11 +591,12 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
         expected
     );
 
-    let prefix = namespace.join("listing");
+    // The same objects exercise recursive listing and one prefix per namespace.
+    let prefix = namespace.join("listing").join("namespaces");
     futures::stream::iter(0..1005)
         .map(|index| {
             let store = store.clone();
-            let path = prefix.clone().join(format!("item-{index:04}"));
+            let path = prefix.clone().join(format!("item-{index:04}")).join("data");
             async move { store.put(&path, vec![(index % 256) as u8].into()).await }
         })
         .buffer_unordered(16)
@@ -628,7 +629,7 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
             .replace_exactly(&endpoint, &proxy, 1),
     )
     .unwrap();
-    let observed_config = fyrr_core::config::load(&observed_config).unwrap();
+    let mut observed_config = fyrr_core::config::load(&observed_config).unwrap();
     let (observed, _) = fyrr_storage::namespace_store(&observed_config.config).unwrap();
     let objects: Vec<_> = observed.list(Some(&prefix)).try_collect().await.unwrap();
     assert_eq!(
@@ -652,7 +653,7 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
         "actual S3 continuation requests"
     );
     for index in [0, 1004] {
-        let path = prefix.clone().join(format!("item-{index:04}"));
+        let path = prefix.clone().join(format!("item-{index:04}")).join("data");
         assert_eq!(
             store
                 .get(&path)
@@ -665,6 +666,30 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
             &[(index % 256) as u8]
         );
     }
+    pages.lock().unwrap().clear();
+    let config = &mut observed_config.config;
+    config.storage.uri = format!(
+        "{}/namespaces/{}/listing",
+        config.storage.uri.trim_end_matches('/'),
+        config.namespace.name
+    );
+    let mut listing = fyrr_storage::sweep_namespace_pages(config).unwrap();
+    let first = listing.try_next().await.unwrap().unwrap();
+    assert!(!first.last);
+    assert_eq!(*pages.lock().unwrap(), [false], "only the requested page");
+    let second = listing.try_next().await.unwrap().unwrap();
+    assert!(second.last);
+    let mut names = first.names;
+    names.extend(second.names);
+    assert!(listing.try_next().await.unwrap().is_none());
+    assert_eq!(*pages.lock().unwrap(), [false, true]);
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        (0..1005)
+            .map(|i| format!("item-{i:04}"))
+            .collect::<Vec<_>>()
+    );
     drop(guard);
 }
 

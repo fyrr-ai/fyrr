@@ -130,6 +130,10 @@ const REMOTE_FILE_SYSTEMS: [u64; 7] = [
     0x0102_1997,
 ];
 
+/// The open namespace directory and the first name of the next page.
+#[cfg(feature = "writer-support")]
+type NamespaceCursor = (rustix::fs::Dir, String);
+
 /// The object store of a `file://` storage root.
 #[derive(Debug, Clone)]
 pub(super) struct LocalStore {
@@ -1330,6 +1334,68 @@ impl LocalStore {
             }
         }
         Ok(())
+    }
+
+    /// One level only, through the held root. Keep the directory position and
+    /// one name of lookahead so a full last page costs no extra listing.
+    #[cfg(feature = "writer-support")]
+    pub(super) async fn namespace_page(
+        &self,
+        cursor: Option<NamespaceCursor>,
+    ) -> Result<(Vec<String>, Option<NamespaceCursor>)> {
+        use rustix::fs::{Dir, FileType};
+        self.listing(move |store, abandoned| {
+            let path = store.root_path.join("namespaces");
+            let failed = |error| failure(&path, error);
+            let mut names = Vec::new();
+            let mut dir = match cursor {
+                Some((dir, first)) => {
+                    // This descriptor only supplies names. The writer opens
+                    // the current root again for each namespace head.
+                    names.push(first);
+                    dir
+                }
+                None => {
+                    let root = store.root_directory().map_err(failed)?;
+                    let directory = match Self::descend(&root, "namespaces", false) {
+                        Ok(directory) => directory,
+                        Err(error) if error.kind() == ErrorKind::NotFound => {
+                            return Ok((names, None));
+                        }
+                        Err(error) => return Err(failed(error)),
+                    };
+                    Dir::new(directory.file).map_err(|error| failed(error.into()))?
+                }
+            };
+            while let Some(entry) = dir.read() {
+                stop_if(abandoned)?;
+                let entry = entry.map_err(|error| failed(error.into()))?;
+                let Ok(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                if !fyrr_core::config::is_namespace_name(name) {
+                    continue;
+                }
+                match entry.file_type() {
+                    FileType::Directory => {}
+                    FileType::Unknown => {
+                        let fd = dir.fd().map_err(|error| failed(error.into()))?;
+                        match rustix::fs::statat(fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                            Ok(stat) if is_directory(&stat) => {}
+                            Ok(_) | Err(rustix::io::Errno::NOENT) => continue,
+                            Err(error) => return Err(failed(error.into())),
+                        }
+                    }
+                    _ => continue,
+                }
+                if names.len() == fyrr_core::limits::listing::MAX_NAMESPACES {
+                    return Ok((names, Some((dir, name.to_owned()))));
+                }
+                names.push(name.to_owned());
+            }
+            Ok((names, None))
+        })
+        .await
     }
 
     /// `operation` off the runtime, as [`Self::blocking`], with a flag set once its

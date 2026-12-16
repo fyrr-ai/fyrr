@@ -186,6 +186,25 @@ pub(crate) async fn conditional_delete(
     result
 }
 
+/// Delimited listings and the writer's directory pages share one observation.
+pub(crate) async fn list_directory<T>(
+    path: &Path,
+    listing: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(client) = Client::current() else {
+        return listing.await;
+    };
+    let mut operation = client.operation().await?;
+    operation
+        .observe("LISTDIR", path, false, 0, &[], None)
+        .await?;
+    let result = listing.await;
+    operation
+        .observe("LISTDIR", path, true, status(&result), &[], None)
+        .await?;
+    result
+}
+
 fn status<T>(result: &Result<T>) -> u16 {
     match result {
         Ok(_) => 200,
@@ -366,15 +385,7 @@ impl ObjectStore for Store {
     // written for streamed listings keep their meaning.
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         let path = prefix.cloned().unwrap_or_default();
-        let mut operation = self.client.operation().await?;
-        operation
-            .observe("LISTDIR", &path, false, 0, &[], None)
-            .await?;
-        let result = self.inner.list_with_delimiter(prefix).await;
-        operation
-            .observe("LISTDIR", &path, true, status(&result), &[], None)
-            .await?;
-        result
+        list_directory(&path, self.inner.list_with_delimiter(prefix)).await
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {

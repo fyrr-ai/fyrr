@@ -638,7 +638,7 @@ async fn an_idle_writer_service_with_held_back_content_stays_within_its_storage_
 /// it serves. Subsequent passes while the immutable manifest pointer is unchanged read only the head.
 const SWEEP_COLD_NAMESPACE_READS: [&str; 2] = ["head.json", "publications/"];
 const SWEEP_WARM_NAMESPACE_READS: [&str; 1] = ["head.json"];
-/// Listings of the deployment's names by such a look: one per 1,000.
+/// Both local deployments fit in a single directory batch.
 const SWEEP_LISTINGS: usize = 1;
 
 /// Once per `VERSION_GRACE` a writer service lists its deployment and reads the head and the served
