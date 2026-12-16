@@ -86,11 +86,13 @@ pub(super) fn prepare_version(
             let namespace = context.namespace;
             let config = &namespace.config;
             if let Some((manifest, _)) = &current {
+                // A failed open can already have cached the next incarnation.
+                // Keep it for the retry when it uses the same Lance version.
                 let removed = namespace
                     .admission_cache
                     .lock()
                     .map_err(|_| AuthorizationUnavailable)?
-                    .retain_content(manifest.lance_version);
+                    .retain_content(|_, version| version == manifest.lance_version);
                 drop(removed);
             }
             let root = &namespace.control_root;
