@@ -480,8 +480,14 @@ async fn incremental_an_envelope_replaced_before_the_drain_listing_is_read_again
 /// passed it over in every later listing of the turn (929 when each was read again).
 const WAITING_MAINTENANCE_READS: usize = 69;
 
+/// With room for at least five bodies and groups of one, the idle check reads
+/// 20 and the first group reads at most 15. Each later group keeps at least
+/// four waiting bodies, so it reads at most 15 down to 1 more.
+const WAITING_COMMIT_READS: usize = 155;
+
 /// A maintenance run reads no more of a log whose envelopes wait than main did, also
-/// when no body fits the bound of what it keeps.
+/// when no body fits the bound of what it keeps. A commit keeps the body of one that
+/// waits in the room of each one it applied.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_maintenance_run_reads_waiting_envelopes_once_on_storage() {
@@ -502,6 +508,19 @@ async fn incremental_a_maintenance_run_reads_waiting_envelopes_once_on_storage()
     assert!(
         reads <= WAITING_MAINTENANCE_READS,
         "{reads}: {maintained:?}"
+    );
+    let config = fyrr_core::config::load(&commit).unwrap().config;
+    let log = envelope_objects_of(&config).await;
+    // Five bodies fit even when their sequence numbers grow a digit.
+    let room = 5 * log.iter().map(|e| e.size).max().unwrap();
+    let bounds = format!("# fyrr-test-envelope-bytes = {room}\n# fyrr-test-group-rows = 1\n");
+    std::fs::write(&commit, format!("{bounds}{text}")).unwrap();
+    let committed = listings::counted(&commit, listings::commit_at);
+    let reads = listings::of(&committed, "GET envelopes");
+    assert!(reads <= WAITING_COMMIT_READS, "{reads}: {committed:?}");
+    assert_eq!(
+        taken_sequences(&commit).await.concat(),
+        (1..=25).collect::<Vec<_>>()
     );
     std::fs::remove_dir_all(root).unwrap();
 }

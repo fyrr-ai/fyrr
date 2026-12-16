@@ -76,6 +76,17 @@ impl Read {
         }
     }
 
+    fn forget(&mut self, path: &Path) {
+        if let Some(Entry {
+            size,
+            kept: Kept::Body(_),
+            ..
+        }) = self.envelopes.remove(path)
+        {
+            self.bytes -= size;
+        }
+    }
+
     /// Keeps what was read of the object listed as `object`: its body, unless the drain
     /// does not need it (`passed`) or it is past the bound, and the e-tag of the read.
     pub(super) fn hold(
@@ -86,15 +97,7 @@ impl Read {
         passed: bool,
     ) {
         let envelope = &read.value;
-        let replaced = match self.envelopes.remove(&object.location) {
-            Some(Entry {
-                size,
-                kept: Kept::Body(_),
-                ..
-            }) => size,
-            _ => 0,
-        };
-        self.bytes -= replaced;
+        self.forget(&object.location);
         let bytes = self.bytes.saturating_add(object.size);
         let held = if passed || bytes > fyrr_storage::envelope_bytes_held(READ_BYTES_MAX) {
             Kept::Passed {
@@ -132,7 +135,18 @@ pub(super) async fn pending_of(
         .await?;
     let listed: BTreeMap<_, _> = listed
         .into_iter()
-        .filter(|object| !envelope_id_of(&object.location).is_some_and(|id| known.contains(id)))
+        .filter(|object| {
+            let Some(at) = envelope_id_of(&object.location).and_then(chain_position) else {
+                return true;
+            };
+            // Only a watermark is permanent during the drain. An open rejection
+            // can be replaced, so keep bodies hidden by that rejection.
+            if known.applied(at) {
+                read.forget(&object.location);
+                return false;
+            }
+            !known.superseded(at)
+        })
         .map(|object| (object.location.clone(), object))
         .collect();
     let unread: Vec<_> = (listed.values())
