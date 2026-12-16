@@ -16,7 +16,9 @@
 //! - Against main, on the same schedule (main sees each call's first attempt
 //!   and never repeats): the rule never holds a stale snapshot while main
 //!   holds the latest or nothing, and with no change of incarnation and no
-//!   deletion it adds no GET and no refusal.
+//!   deletion it adds no GET and no refusal. The copy the order of starts
+//!   would hold ([`Order::by_start`]) is main's held copy after every read,
+//!   so the rule holds a head only where main holds one.
 //!
 //! The walk advances the clock before any read event, or (with equal instants
 //! allowed, as under tokio's paused clock) not. One read, or two (three in an
@@ -150,6 +152,7 @@ struct Sim {
     r1: bool,
     stale_vs_main: bool,
     main_i1: bool,
+    held_vs_main: bool,
     /// `t` the clock advances, `sN` read N starts, `w>V` version V is
     /// written, `eN=V` read N ends having seen version V (`err`: a failure),
     /// `rN` a repeat starts as read N.
@@ -166,6 +169,7 @@ struct Tally {
     gets_above_main: u64,
     refused_vs_main: u64,
     main_i1: u64,
+    held_vs_main: u64,
     example: Option<String>,
 }
 
@@ -199,6 +203,7 @@ impl Walk<'_> {
             r1: false,
             stale_vs_main: false,
             main_i1: false,
+            held_vs_main: false,
             log: Vec::new(),
         });
     }
@@ -353,6 +358,8 @@ impl Walk<'_> {
         sim.i1 |= stale;
         sim.main_i1 |= main_stale;
         sim.stale_vs_main |= stale && !main_stale;
+        sim.held_vs_main |= sim.order.by_start() != sim.main.held.as_ref()
+            || held.is_some() && sim.main.held.is_none();
     }
 
     fn leaf(&mut self, sim: Sim) {
@@ -364,6 +371,7 @@ impl Walk<'_> {
         t.stale_vs_main += sim.stale_vs_main as u64;
         t.refused_vs_main += sim.refused_vs_main as u64;
         t.main_i1 += sim.main_i1 as u64;
+        t.held_vs_main += sim.held_vs_main as u64;
         let main_holds_latest = sim
             .main
             .held
@@ -371,7 +379,7 @@ impl Walk<'_> {
             && !self.history[sim.main_observed].deleted;
         let above = sim.repeats > 0 || (sim.order.held().is_none() && main_holds_latest);
         t.gets_above_main += above as u64;
-        if (sim.i1 || sim.r1 || sim.stale_vs_main) && t.example.is_none() {
+        if (sim.i1 || sim.r1 || sim.stale_vs_main || sim.held_vs_main) && t.example.is_none() {
             t.example = Some(sim.log.join(" "));
         }
         // L1: one more read, alone, after every read has ended.
@@ -485,6 +493,7 @@ fn check(setup: Setup, histories: &[(&str, bool, &[Version])]) -> u64 {
         let broken = (!deletion_blind && (t.i1 > 0 || t.r1 > 0))
             || t.l1 > 0
             || t.stale_vs_main > 0
+            || t.held_vs_main > 0
             || (*publishes && (t.gets_above_main > 0 || t.refused_vs_main > 0));
         if broken {
             failures.push(format!("{name}: {t:?}"));
@@ -705,5 +714,30 @@ fn of_equal_copies_read_at_one_instant_the_later_by_the_wall_clock_is_kept() {
             });
         }
         assert_eq!(order.candidate(), Some(&Wall(2)), "{order_of_ends:?}");
+    }
+}
+
+/// A read the order of starts would not have made leaves that order's copy
+/// as it was; the held head then ages from that copy's start.
+#[test]
+fn an_extra_read_leaves_the_copy_of_the_order_of_starts() {
+    let (a1, a2) = (head(0, 0, 0), head(1, 0, 1));
+    for extra in [false, true] {
+        let mut order = Order::first(0, a1);
+        let revision = order.revision();
+        let decision = order.end(Ended {
+            started: 1,
+            revision,
+            seen: Seen::Head(a2),
+            first: true,
+            clear_on_err: true,
+            extra,
+        });
+        let by_start = if extra { &a1 } else { &a2 };
+        assert_eq!(
+            (decision, order.held()),
+            (Decision::Hold, Some((&a2, by_start))),
+            "extra: {extra}"
+        );
     }
 }

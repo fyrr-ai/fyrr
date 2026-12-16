@@ -537,6 +537,95 @@ async fn a_newer_head_from_an_earlier_read_is_not_answered_from_memory() {
     assert_eq!(heads.reads() - started, 3);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_head_a_repeat_settled_ages_from_the_first_read_that_saw_it() {
+    // A version check sees the namespace created again while an earlier one
+    // held the old head, and repeats. The head its repeat holds ages from
+    // the start of its first read, as the order of starts holds that copy:
+    // a check after that copy aged out reads the head itself.
+    let heads = Heads::new().await;
+    let (cache, t0) = read_once(&heads).await;
+    let started = heads.reads();
+    let (early, late, store) = (
+        heads.slow(40),
+        heads.scripted(&[(25, 15), (0, 40)]),
+        heads.store(),
+    );
+    let (old, version, created, published, checked) = tokio::join!(
+        at(t0 + secs(20), cache.read_fresh(early.as_ref(), &heads.root)),
+        at(t0 + secs(40), cache.read_fresh(late.as_ref(), &heads.root)),
+        at(t0 + secs(62), heads.recreate(0)),
+        at(t0 + secs(170), heads.recreate(1)),
+        at(t0 + secs(180), cache.read(&store, &heads.root)),
+    );
+    assert_eq!(*old.unwrap(), heads.head);
+    assert_eq!(*version.unwrap(), created);
+    assert_eq!(*checked.unwrap(), published);
+    assert_eq!(heads.reads() - started, 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_joins_a_read_the_order_of_starts_would_not_make_only_while_it_would_not() {
+    // While a version check repeats, a check starts a read where the order
+    // of starts would answer it from memory. A check that arrives after
+    // that copy aged out reads the head itself, as it would there, and sees
+    // the publication made since the first check's read began.
+    let heads = Heads::new().await;
+    let (cache, t0) = read_once(&heads).await;
+    let started = heads.reads();
+    let (early, late, slow, store) = (
+        heads.slow(40),
+        heads.scripted(&[(25, 15), (0, 40)]),
+        heads.slow(80),
+        heads.store(),
+    );
+    let (_, version, created, first, published, second) = tokio::join!(
+        at(t0 + secs(20), cache.read_fresh(early.as_ref(), &heads.root)),
+        at(t0 + secs(40), cache.read_fresh(late.as_ref(), &heads.root)),
+        at(t0 + secs(62), heads.recreate(0)),
+        at(t0 + secs(100), cache.read(&slow, &heads.root)),
+        at(t0 + secs(125), heads.recreate(1)),
+        at(t0 + secs(170), cache.read(&store, &heads.root)),
+    );
+    assert_eq!(*version.unwrap(), created);
+    assert_eq!(*first.unwrap(), published);
+    assert_eq!(*second.unwrap(), published);
+    assert_eq!(heads.reads() - started, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_that_arrives_while_a_shared_read_repeats_reads_the_head_itself() {
+    // A check's read finds the head deleted after a repeat held the head
+    // created since, and repeats. A check that arrives during that repeat
+    // starts its own read, as it would where the first read had ended, and
+    // sees the publication made after the repeat's snapshot.
+    let heads = Heads::new().await;
+    let (cache, t0) = read_once(&heads).await;
+    let started = heads.reads();
+    let path = heads.root.clone().join("head.json");
+    let (early, late, repeating, lagging) = (
+        heads.slow(40),
+        heads.scripted(&[(25, 15)]),
+        heads.scripted(&[(0, 40)]),
+        heads.lagging(65, 15),
+    );
+    let (old, version, deleted, first, created, second, published) = tokio::join!(
+        at(t0 + secs(20), cache.read_fresh(early.as_ref(), &heads.root)),
+        at(t0 + secs(40), cache.read_fresh(late.as_ref(), &heads.root)),
+        at(t0 + secs(62), heads.inner.delete(&path)),
+        at(t0 + secs(100), cache.read(&repeating, &heads.root)),
+        at(t0 + secs(102), heads.recreate(0)),
+        at(t0 + secs(160), cache.read(&lagging, &heads.root)),
+        at(t0 + secs(220), heads.recreate(1)),
+    );
+    deleted.unwrap();
+    assert_eq!(*old.unwrap(), heads.head);
+    assert_eq!(*version.unwrap(), created);
+    assert_eq!(*first.unwrap(), created);
+    assert_eq!(*second.unwrap(), published);
+    assert_eq!(heads.reads() - started, 6);
+}
+
 /// `secs` seconds.
 fn secs(n: u64) -> std::time::Duration {
     std::time::Duration::from_secs(n)

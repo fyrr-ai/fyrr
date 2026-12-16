@@ -92,7 +92,9 @@ pub(super) struct Ended<I, S> {
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Decision<S> {
-    /// The head is held and returned.
+    /// The head is the one observation left and is returned. Checks are
+    /// handed it from memory only while the order of starts would hold a
+    /// copy as well ([`Order::held`]).
     Hold,
     /// The head is returned but not held: another observation that cannot be
     /// told older is still open, or a failure was processed after it started.
