@@ -3,13 +3,13 @@
 # the pull ends, as on main: the envelope that a sync worker wrote during the
 # pull is published by then.
 #
-# The Keycloak realm answers each membership request 6 s late: with one user
+# One membership page and its count each take 9 s. With one user
 # the pull holds the lease about 18 s from the service's start. The commit timer
 # fires every 15 s, so a tick falls into the pull; the next one is at 30 s.
 
 [fixture]
 documents = 8
-keycloak = { users = 1, groups = 1, delay_ms = 6000 }
+keycloak = { users = 1, groups = 1, delay_ms = 9000 }
 append = """
 [writer.commit]
 coalescing_timer = "15s"

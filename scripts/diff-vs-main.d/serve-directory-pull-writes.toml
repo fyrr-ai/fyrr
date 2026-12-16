@@ -5,7 +5,7 @@
 # main's.
 #
 # The Keycloak realm answers each membership request 4 s late: with one user
-# the pull holds the lease about 12 s from the service's start.
+# the page and the count hold the lease for about 8 s.
 
 [fixture]
 sources = false

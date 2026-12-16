@@ -77,7 +77,7 @@ snapshot = false
 
 # Every storage request of the service's life, the pull's included: no read of
 # the head while the write waits, none of a dataset reopened after a busy tick.
-# Well after the pull (about 12 s from the start) on both sides.
+# Well after the pull (about 8 s from the start) on both sides.
 [[step]]
 name = "stop the writer"
 sleep = 14
