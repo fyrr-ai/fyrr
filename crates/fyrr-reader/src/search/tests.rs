@@ -3171,6 +3171,35 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
     reader.current.filter = None;
     reader.apply_contains(Some(&broad), None).await.unwrap();
     assert!(Arc::ptr_eq(&prior, reader.selected_rows()));
+    // A narrow match is shared only while the same grant is scanning it.
+    {
+        let narrow = [cond("title", Some("shoes"))];
+        let mut first = reader.request();
+        let mut second = reader.request();
+        let mut cancelled = reader.request();
+        let gate = &reader.test_hooks.filter_scan;
+        gate.enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut scan = std::pin::pin!(first.apply_contains(Some(&narrow), None));
+            let mut other = std::pin::pin!(second.apply_contains(Some(&narrow), None));
+            {
+                let mut initial = std::pin::pin!(cancelled.apply_contains(Some(&narrow), None));
+                tokio::select! {
+                    () = gate.entered.notified() => {}
+                    result = &mut initial => panic!("scan missed gate: {result:?}"),
+                }
+                assert!(futures::poll!(&mut scan).is_pending());
+                assert!(futures::poll!(&mut other).is_pending());
+            }
+            // Dropping the initializer must let one waiter finish for both.
+            tokio::try_join!(scan, other).unwrap();
+        }
+        assert!(Arc::ptr_eq(first.selected_rows(), second.selected_rows()));
+        second.current.filter = None;
+        second.apply_contains(Some(&narrow), None).await.unwrap();
+        assert!(!Arc::ptr_eq(first.selected_rows(), second.selected_rows()));
+    }
     // Running the rare condition first would claim more than the one page left.
     reader.current.filter = None;
     Arc::get_mut(&mut reader.namespace).unwrap().budget = contains_pool((16 << 20) + 4096);

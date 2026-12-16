@@ -29,6 +29,27 @@ mod plan;
 /// nor lets a different grant reuse its address after eviction.
 struct FilterKey(String);
 
+type PendingScan = tokio::sync::OnceCell<Arc<RowAddrMask>>;
+
+/// Only overlapping workers on one publication can share a scan. They keep
+/// the grant alive, so its address in the key cannot be reused until they
+/// drop the cell. The next join prunes dead entries, including cancellations.
+#[derive(Debug, Default)]
+pub(crate) struct ContainsScans(std::sync::Mutex<HashMap<String, Weak<PendingScan>>>);
+
+impl ContainsScans {
+    fn join(&self, key: &FilterKey) -> Arc<PendingScan> {
+        let mut scans = crate::sync::lock(&self.0);
+        scans.retain(|_, scan| scan.strong_count() != 0);
+        if let Some(scan) = scans.get(&key.0).and_then(Weak::upgrade) {
+            return scan;
+        }
+        let scan = Arc::default();
+        scans.insert(key.0.clone(), Arc::downgrade(&scan));
+        scan
+    }
+}
+
 struct FilterRows {
     input: Weak<RowAddrMask>,
     rows: Arc<RowAddrMask>,
@@ -386,21 +407,25 @@ impl PreparedReader {
         total / 2
     }
 
-    /// Reuse only a completed selection on the same publication and grant.
+    /// Share a pending contains scan or a completed broad selection only
+    /// on the same publication and grant.
     /// The session's bounded, in-memory metadata cache holds only the digest
     /// and row addresses. Narrow, often unique filters would displace indexes.
-    async fn broad_filter(
+    async fn broad_filter<F: Future<Output = Result<RowAddrMask>>>(
         &self,
         input: &Arc<RowAddrMask>,
         kind: &'static str,
         condition: impl Serialize,
-        scan: impl Future<Output = Result<RowAddrMask>>,
+        scan: impl FnOnce() -> F,
     ) -> Result<Arc<RowAddrMask>> {
+        // Keep the large Lance future off the request stack. Cache hits and
+        // waiters never construct it.
+        let scan = || Box::pin(scan());
         // An intermediate selection is private to one request.
         if self.generation_state != crate::generation::GenerationState::WarmReady
             || !Arc::ptr_eq(input, self.rows.eligible())
         {
-            return scan.await.map(Arc::new);
+            return scan().await.map(Arc::new);
         }
         let started = Instant::now();
         let session = self.dataset.session();
@@ -413,22 +438,37 @@ impl PreparedReader {
             Self::mask_measured(kind, started, hit.rows.max_len().unwrap_or(0));
             return Ok(Arc::clone(&hit.rows));
         }
-        let rows = Arc::new(scan.await?);
-        if let (Some(matches), Some(total)) = (rows.max_len(), input.max_len())
-            && matches > 0
-            && matches >= Self::broad_threshold(total)
-        {
-            cache
-                .insert_with_key(
-                    &key,
-                    Arc::new(FilterRows {
-                        input: grant,
-                        rows: Arc::clone(&rows),
-                    }),
-                )
-                .await;
+        let mut scanned = false;
+        let load = async {
+            scanned = true;
+            let rows = Arc::new(scan().await?);
+            if let (Some(matches), Some(total)) = (rows.max_len(), input.max_len())
+                && matches > 0
+                && matches >= Self::broad_threshold(total)
+            {
+                cache
+                    .insert_with_key(
+                        &key,
+                        Arc::new(FilterRows {
+                            input: grant,
+                            rows: Arc::clone(&rows),
+                        }),
+                    )
+                    .await;
+            }
+            Ok::<_, ReaderError>(rows)
+        };
+        if kind != "contains" {
+            return load.await;
         }
-        Ok(rows)
+        // Only the initializer claims scan memory. If it is cancelled, a
+        // waiter can start its own scan under its own deadline and budget.
+        let pending = self.generation.publication.contains_scans.join(&key);
+        let rows = pending.get_or_try_init(|| load).await?;
+        if !scanned {
+            Self::mask_measured(kind, started, rows.max_len().unwrap_or(0));
+        }
+        Ok(Arc::clone(rows))
     }
 
     /// Scans the admitted rows matching the SQL from [`selection_filter`].
@@ -437,7 +477,7 @@ impl PreparedReader {
         #[cfg(test)]
         self.test_hooks.filter_scan.wait_once().await;
         let admitted = self.rows.eligible();
-        self.broad_filter(admitted, "filter", filter, async {
+        self.broad_filter(admitted, "filter", filter, || async {
             Self::filter_rows(&self.dataset, &predicate, admitted)
                 .await
                 .map(RowAddrMask::from_allowed)
@@ -504,16 +544,23 @@ impl PreparedReader {
                         break;
                     }
                     selected = self
-                        .broad_filter(&selected, "contains", (step.attribute, text, all), async {
-                            let scan = self.contains_query(step.attribute, text, all).await?;
-                            Self::contains_rows(
-                                &self.dataset,
-                                scan,
-                                &selected,
-                                &self.namespace.budget,
-                            )
-                            .await
-                        })
+                        .broad_filter(
+                            &selected,
+                            "contains",
+                            (step.attribute, text, all),
+                            || async {
+                                #[cfg(test)]
+                                self.test_hooks.filter_scan.wait_once().await;
+                                let scan = self.contains_query(step.attribute, text, all).await?;
+                                Self::contains_rows(
+                                    &self.dataset,
+                                    scan,
+                                    &selected,
+                                    &self.namespace.budget,
+                                )
+                                .await
+                            },
+                        )
                         .await?;
                 }
             }

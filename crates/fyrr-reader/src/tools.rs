@@ -178,6 +178,7 @@ mod fetch;
 mod filters;
 #[cfg(test)]
 pub(crate) use filters::ContainsScan;
+pub(crate) use filters::ContainsScans;
 mod page;
 
 #[cfg(test)]
