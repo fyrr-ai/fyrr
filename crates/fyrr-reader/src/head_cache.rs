@@ -275,9 +275,9 @@ struct HeadState<T> {
     /// The serving-head observations no read has ordered yet; `held` and
     /// `latest` are copied from it after each read. Unused for keys.
     order: order::Order<tokio::time::Instant, HeldHead<T>>,
-    /// The shared read in flight and when it was started. Its task removes
-    /// it when it ends, so a finished read is never handed to a later check.
-    /// Whether it is `extra` ([`order::Ended::extra`]).
+    /// The shared read in flight, when it was started and whether it is
+    /// extra ([`order::Ended::extra`]). Its task removes it when it ends or
+    /// repeats, so a finished read is never handed to a later check.
     reading: Option<(tokio::time::Instant, bool, SharedHeadRead<T>)>,
     /// Single-flight fresh read in flight for `consistency: "strong"` callers
     /// (preserves `held` on error).
@@ -495,7 +495,9 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                     // Its own task: no waiting check has to poll it, and a
                     // cancelled check does not cancel the read of the others.
                     let task = tokio::spawn(async move {
-                        let outcome = cache.fresh_inner(store.as_ref(), &root, true, extra).await;
+                        let outcome = cache
+                            .fresh_inner(store.as_ref(), &root, true, Some((started, extra)))
+                            .await;
                         let mut state = crate::sync::lock(&cache.state);
                         if state
                             .reading
@@ -595,7 +597,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                         let (cache, store, root) = (self.clone(), store.clone(), root.clone());
                         let task = tokio::spawn(async move {
                             let outcome =
-                                cache.fresh_inner(store.as_ref(), &root, false, false).await;
+                                cache.fresh_inner(store.as_ref(), &root, false, None).await;
                             let mut state = crate::sync::lock(&cache.state);
                             if state
                                 .strong_reading
@@ -649,15 +651,16 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     }
     /// `read_fresh` with the instant its read started.
     async fn fresh(&self, store: &dyn ObjectStore, root: &Path) -> HeadRead<T> {
-        self.fresh_inner(store, root, true, false).await
+        self.fresh_inner(store, root, true, None).await
     }
-    /// `extra`: see [`order::Ended::extra`].
+    /// `shared`: for a check's shared read, when it was started (its key in
+    /// `reading`) and whether it is extra ([`order::Ended::extra`]).
     async fn fresh_inner(
         &self,
         store: &dyn ObjectStore,
         root: &Path,
         clear_on_err: bool,
-        extra: bool,
+        shared: Option<(tokio::time::Instant, bool)>,
     ) -> HeadRead<T> {
         if T::NAME == ApiKeysArtifact::NAME {
             return self.fresh_keys(store, root, clear_on_err).await;
@@ -691,7 +694,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                 seen,
                 first,
                 clear_on_err,
-                extra,
+                extra: shared.is_some_and(|(_, extra)| extra),
             });
             // The held head ages from the earlier start of it and of the copy
             // the order of starts would hold.
@@ -707,6 +710,13 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                 order::Decision::Newer(held) => Ok(held.head),
                 order::Decision::Refuse => Err(StorageError::StorageUnavailable),
                 order::Decision::Repeat => {
+                    // A check that arrives now starts its own read, as it
+                    // would where this one had ended.
+                    if let Some((key, _)) = shared
+                        && state.reading.as_ref().is_some_and(|(at, ..)| *at == key)
+                    {
+                        state.reading = None;
+                    }
                     first = false;
                     continue;
                 }
