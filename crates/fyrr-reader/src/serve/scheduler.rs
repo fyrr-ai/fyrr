@@ -679,6 +679,7 @@ mod accounting_tests {
         async fn create(label: &str) -> Self {
             use arrow_array::{RecordBatch, RecordBatchIterator};
             use arrow_schema::{DataType, Field, Schema};
+            use fyrr_core::attributes::{AttributeType, ElementType};
 
             let dir = crate::test_support::TempDir::lance_pin(label);
             let store_root = dir.join("store");
@@ -686,11 +687,17 @@ mod accounting_tests {
             let ns_root = store_root.join("namespaces/acme");
             std::fs::create_dir_all(&ns_root).unwrap();
             let dataset_path = ns_root.join("dataset.lance");
-            let schema = Arc::new(Schema::new(vec![Field::new(
-                "source_id",
-                DataType::Utf8,
-                false,
-            )]));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("source_id", DataType::Utf8, false),
+                Field::new("project", DataType::Utf8, true),
+                Field::new("author", DataType::Utf8, true),
+                Field::new("updated_at", AttributeType::Datetime.arrow_type(), true),
+                Field::new(
+                    "attributes",
+                    AttributeType::Array(ElementType::String).arrow_type(),
+                    true,
+                ),
+            ]));
             let dataset = lance::Dataset::write(
                 RecordBatchIterator::new(vec![Ok(RecordBatch::new_empty(schema.clone()))], schema),
                 dataset_path.to_str().unwrap(),
@@ -742,6 +749,13 @@ mod accounting_tests {
             manifest.identity.digest = head.identity.digest.clone();
             manifest.settings = policy.settings.clone();
             manifest.indexes.retain(|i| i.name == "readers_idx");
+            // The empty Lance table has no metadata indexes.
+            manifest.stats.empty_metadata = Some(fyrr_core::publication::EmptyMetadata {
+                author: true,
+                project: true,
+                updated_at: true,
+                attributes: true,
+            });
             manifest.files = std::fs::read_dir(dataset_path.join("_versions"))
                 .unwrap()
                 .filter_map(|entry| {
