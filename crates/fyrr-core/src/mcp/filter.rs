@@ -124,10 +124,10 @@ impl WriteCondition {
     /// `{"row": "<attribute>"}` becomes what `value_of` gives for the
     /// attribute. `None` where it gives none, or where the filter that results
     /// is not within the bounds of one.
-    pub fn bind(&self, mut value_of: impl FnMut(&str) -> Option<Value>) -> Option<Filter> {
-        fn bound(
+    pub fn bind<'a>(&self, mut value_of: impl FnMut(&str) -> Option<&'a Value>) -> Option<Filter> {
+        fn bound<'a>(
             node: &Filter,
-            value_of: &mut impl FnMut(&str) -> Option<Value>,
+            value_of: &mut impl FnMut(&str) -> Option<&'a Value>,
         ) -> Option<Filter> {
             Some(match node {
                 Filter::And { and } => Filter::And {
@@ -145,13 +145,20 @@ impl WriteCondition {
                 Filter::Not { not } => Filter::Not {
                     not: Box::new(bound(not, value_of)?),
                 },
-                // Only a reference is an object.
+                // A row's attributes have not yet been checked. Read each
+                // borrowed value within the same bounds as a literal.
                 Filter::Compare(comparison) => Filter::Compare(Comparison {
+                    field: comparison.field.clone(),
+                    op: comparison.op,
                     value: match comparison.value.get("row") {
-                        Some(name) => value_of(name.as_str()?)?,
+                        Some(name) => Operand {
+                            row: false,
+                            list: true,
+                        }
+                        .deserialize(value_of(name.as_str()?)?)
+                        .ok()?,
                         None => comparison.value.clone(),
                     },
-                    ..comparison.clone()
                 }),
             })
         }

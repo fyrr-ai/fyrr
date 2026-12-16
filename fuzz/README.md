@@ -15,7 +15,7 @@ Each target asserts a property, not only that nothing panics:
 | `wire_frame` | Provider-host frames (`python/wire.rs`), delivered in pieces with interrupted reads | The result is exactly what the frame format says of the bytes; a frame read writes back to the bytes it took. |
 | `connector_batch` | Connector batch and cursor documents (`parse_contract`) | An accepted document writes back to a document that parses to the same value; no refusal quotes a string value of the document. |
 | `document_changes_schema` | Edits of the contract's Arrow schema (structured input through `arbitrary`) | `check_document_changes_schema` accepts exactly what its documentation allows. |
-| `write_body` | The body of a write API request (`write_api.rs`, the checks that read no storage) | It is accepted or refused with a 4xx status, never a server error; a body that needs the `admin` role is `403 forbidden` without it. |
+| `write_body` | The body of a write API request (`write_api.rs`, the checks that read no storage) | A refusal is a 4xx. Without `admin`, a body that needs it gets `403 forbidden` unless the whole JSON body fails validation first (`400 body_invalid`). |
 | `reader_call` | Bodies of the reader's JSON routes and MCP tool arguments (`http.rs`, `serve/mcp.rs`) | The parse answers a call or `invalid_argument`, never another error. |
 
 Private parsers are reached through `fuzzing` modules that exist only under

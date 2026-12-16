@@ -296,7 +296,7 @@ impl Conditions {
         let filter = condition
             .bind(|name| {
                 attributes.contains_key(name).then_some(())?;
-                Some(row?.get(name).cloned().unwrap_or(Value::Null))
+                Some(row?.get(name).unwrap_or(&Value::Null))
             })
             .ok_or_else(invalid)?;
         fyrr_reader::filter_sql(&filter, attributes).map_err(|_| invalid())?;

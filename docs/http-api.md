@@ -1048,6 +1048,9 @@ key. An empty object is equivalent to omitting it. A key without `admin` gets
 `403 forbidden` for a non-empty object, whatever its values hold.
 Invalid JSON, repeated members, excessive nesting and numbers outside the
 JSON parser's range return `400 body_invalid` before the role check.
+Without `admin`, nesting is counted from the request root. With `admin`,
+the parser counts nesting separately for each condition before checking
+the filter itself.
 
 The committer tests a condition against the stored document with that `id` when
 it applies the change, in the order of publication, so it sees what every
@@ -1093,6 +1096,8 @@ that the key may not be allowed to read. `null` is equivalent to omitting
 either member. A key without `admin` gets `403 forbidden` for any other value.
 Invalid JSON, repeated members, excessive nesting and numbers outside the
 JSON parser's range return `400 body_invalid` before the role check.
+As with [conditions](#conditions), the parser counts nesting in
+`patch_where.set` separately only for a key with `admin`.
 
 The filters match the documents of this namespace
 that the API wrote, whatever their `readers`: the roles are the authorization,

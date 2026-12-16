@@ -297,6 +297,26 @@ impl From<WriterError> for ApiError {
         Self(status, error.as_str())
     }
 }
+/// Check the same role invariant in the parser cases and the fuzz target.
+#[cfg(any(test, fuzzing))]
+fn parsed_with_role_check(bytes: &[u8]) -> Result<Payload, ApiError> {
+    let unprivileged = parsed(bytes, false).map(|body| body.needs_admin);
+    let body = parsed(bytes, true)?;
+    if body.needs_admin {
+        // Without admin, a condition or patch set shares the enclosing
+        // body's nesting limit. It can fail before the role check.
+        assert!(
+            unprivileged == Err(ApiError::FORBIDDEN)
+                || (unprivileged == Err(ApiError::BODY_INVALID)
+                    && serde_json::from_slice::<fyrr_core::mcp::Distinct>(bytes).is_err()),
+            "{unprivileged:?}"
+        );
+    } else {
+        assert_ne!(unprivileged, Ok(true));
+    }
+    Ok(body)
+}
+
 /// The checks of a write request's body that read no storage, as the handler
 /// and `checked_request` run them, for the fuzz targets in `fuzz/`. A refusal
 /// is its status and code.
@@ -306,16 +326,7 @@ pub(crate) mod fuzz {
 
     pub fn check_body(bytes: &[u8], config: &Config) -> Result<(), (u16, &'static str)> {
         let refused = |ApiError(status, code)| (status, code);
-        // A key without `admin` is refused a body that needs it.
-        let unprivileged = parsed(bytes, false).map(|body| body.needs_admin);
-        let mut body = parsed(bytes, true).map_err(refused)?;
-        match unprivileged {
-            Ok(needs_admin) => assert!(!needs_admin && !body.needs_admin),
-            Err(ApiError(status, code)) => assert!(
-                !body.needs_admin || (status, code) == (403, "forbidden"),
-                "{status} {code}"
-            ),
-        }
+        let mut body = parsed_with_role_check(bytes).map_err(refused)?;
         let text_key = config
             .namespace
             .settings
@@ -1195,9 +1206,13 @@ mod tests {
     fn the_members_that_need_admin_are_kept_only_for_it_and_within_bounds() {
         use fyrr_core::limits::mcp::MAX_FILTER_NODES;
         let code = |body: &str, admin: bool| {
-            parsed(body.as_bytes(), admin)
-                .map(drop)
-                .map_err(|ApiError(status, code)| (status, code))
+            if admin {
+                parsed_with_role_check(body.as_bytes())
+            } else {
+                parsed(body.as_bytes(), false)
+            }
+            .map(drop)
+            .map_err(|ApiError(status, code)| (status, code))
         };
         let (forbidden, invalid) = (Err((403, "forbidden")), Err((400, "body_invalid")));
         let leaf = r#"{"field":"price","op":"eq","value":1}"#;

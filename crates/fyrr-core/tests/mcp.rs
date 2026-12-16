@@ -1816,6 +1816,20 @@ fn a_long_text_in_a_filter_is_refused_before_it_is_copied() {
             "{largest} {condition_largest}"
         );
     }
+    // A reference must obey the same limits before copying the row value.
+    let condition: WriteCondition = serde_json::from_value(json!({
+        "field":"f", "op":"in", "value":{"row":"items"}
+    }))
+    .unwrap();
+    for value in [
+        json!("x".repeat(1 << 20)),
+        json!(vec![0; 1 << 16]),
+        json!(["x".repeat(1 << 20)]),
+    ] {
+        let (bound, largest) = largest_allocation::during(|| condition.bind(|_| Some(&value)));
+        assert!(bound.is_none());
+        assert!(largest < 1 << 16, "{largest}");
+    }
 }
 
 /// The largest single allocation a closure makes on its own thread.
