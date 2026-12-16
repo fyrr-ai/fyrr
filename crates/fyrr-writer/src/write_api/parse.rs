@@ -1,4 +1,5 @@
 use super::*;
+use fyrr_core::mcp::WriteCondition;
 use serde_json::value::RawValue;
 
 /// The rows a body may still hold while it is parsed, and whether it held more.
@@ -64,17 +65,79 @@ pub(super) struct Payload {
     pub(super) patches: Rows<Box<RawValue>>,
     /// A filter by the `id` of an upsert, a patch or a delete of the request,
     /// which the stored document with that id must meet for the change to apply.
-    pub(super) conditions: BTreeMap<String, Value>,
+    /// Kept as text, at most [`MAX_ROWS`] of them, until it is bound to its row.
+    pub(super) conditions: BTreeMap<String, Raw>,
     /// Deletes every document that matches the filter, before the rest of the
     /// request is applied.
     pub(super) delete_where: Option<Filter>,
     /// Writes the attributes of `set` into every document that matches the filter.
     pub(super) patch_where: Option<Object<PatchWhere>>,
+    /// Whether the body sets `conditions`, `delete_where` or `patch_where`,
+    /// which only a key with the `admin` role may: of a body read without
+    /// that role, they are only read through, and none is kept.
+    pub(super) needs_admin: bool,
+    /// Whether `conditions` names more ids than a request can hold.
+    pub(super) too_many_conditions: bool,
+}
+
+/// JSON text that `serde_json::Value` reads, checked without building the tree.
+pub(super) struct Raw(pub(super) Box<RawValue>);
+impl<'de> Deserialize<'de> for Raw {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        serde_json::from_str::<fyrr_core::mcp::Distinct>(raw.get())
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self(raw))
+    }
+}
+
+/// A filter of the body, read as it streams by within the bounds of one.
+struct Streamed(Filter);
+impl<'de> Deserialize<'de> for Streamed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Filter::streamed(deserializer).map(Self)
+    }
+}
+
+/// The `conditions` of a body: their text by id when they are kept, and
+/// whether there was one.
+struct ConditionsSeed {
+    keep: bool,
+}
+impl<'de> serde::de::DeserializeSeed<'de> for ConditionsSeed {
+    type Value = (BTreeMap<String, Raw>, bool, bool);
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for ConditionsSeed {
+    type Value = (BTreeMap<String, Raw>, bool, bool);
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a map")
+    }
+    /// A condition names an id of the request: past [`MAX_ROWS`] of them the
+    /// rest is only read through.
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut given, mut present, mut too_many) = (BTreeMap::new(), false, false);
+        while let Some(id) = map.next_key::<String>()? {
+            present = true;
+            too_many |= self.keep && given.len() as u64 == MAX_ROWS;
+            if self.keep && !too_many {
+                given.insert(id, map.next_value::<Raw>()?);
+            } else {
+                map.next_value::<fyrr_core::mcp::Distinct>()?;
+            }
+        }
+        Ok((given, present, too_many))
+    }
 }
 
 /// Deserializes a [`Payload`], an object, with one row budget for `upserts`,
-/// `deletes` and `patches` together.
-pub(super) struct PayloadSeed<'a>(pub(super) &'a mut RowBudget);
+/// `deletes` and `patches` together, for a key with the `admin` role or not.
+pub(super) struct PayloadSeed<'a>(pub(super) &'a mut RowBudget, pub(super) bool);
 impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
     type Value = Payload;
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -92,7 +155,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
             DeleteWhere,
             PatchWhere,
         }
-        struct Visitor<'a>(&'a mut RowBudget);
+        struct Visitor<'a>(&'a mut RowBudget, bool);
         impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
             type Value = Payload;
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -109,6 +172,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
                 let mut conditions = None;
                 let mut delete_where = None;
                 let mut patch_where = None;
+                let admin = self.1;
                 macro_rules! set {
                     ($slot:ident, $name:literal, $val:expr) => {{
                         if $slot.is_some() {
@@ -135,36 +199,77 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
                             "patches",
                             map.next_value_seed(RowsSeed(self.0, std::marker::PhantomData))?
                         ),
-                        Field::Conditions => set!(conditions, "conditions", map.next_value()?),
-                        Field::DeleteWhere => set!(delete_where, "delete_where", map.next_value()?),
-                        Field::PatchWhere => set!(patch_where, "patch_where", map.next_value()?),
+                        Field::Conditions => set!(
+                            conditions,
+                            "conditions",
+                            map.next_value_seed(ConditionsSeed { keep: admin })?
+                        ),
+                        Field::DeleteWhere if admin => set!(
+                            delete_where,
+                            "delete_where",
+                            map.next_value::<Option<Streamed>>()?
+                                .map(|Streamed(filter)| Some(filter))
+                        ),
+                        Field::PatchWhere if admin => set!(
+                            patch_where,
+                            "patch_where",
+                            map.next_value::<Option<Object<PatchWhere>>>()?.map(Some)
+                        ),
+                        Field::DeleteWhere => set!(
+                            delete_where,
+                            "delete_where",
+                            map.next_value::<Option<fyrr_core::mcp::Distinct>>()?
+                                .map(|_| None)
+                        ),
+                        Field::PatchWhere => set!(
+                            patch_where,
+                            "patch_where",
+                            map.next_value::<Option<fyrr_core::mcp::Distinct>>()?
+                                .map(|_| None)
+                        ),
                     }
                 }
+                let (conditions, given, too_many_conditions) = conditions.unwrap_or_default();
+                // A member that is `null` is none; one without `admin` is not kept.
+                let (delete_where, patch_where) = (delete_where.flatten(), patch_where.flatten());
                 Ok(Payload {
                     settings: settings.unwrap_or_default(),
                     upserts: upserts.unwrap_or_default(),
                     deletes: deletes.unwrap_or_default(),
                     patches: patches.unwrap_or_default(),
-                    conditions: conditions.unwrap_or_default(),
-                    delete_where: delete_where.unwrap_or_default(),
-                    patch_where: patch_where.unwrap_or_default(),
+                    conditions,
+                    needs_admin: given || delete_where.is_some() || patch_where.is_some(),
+                    delete_where: delete_where.flatten(),
+                    patch_where: patch_where.flatten(),
+                    too_many_conditions,
                 })
             }
         }
-        deserializer.deserialize_map(Visitor(self.0))
+        deserializer.deserialize_map(Visitor(self.0, self.1))
     }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PatchWhere {
-    filter: Filter,
-    /// A patch row without its `id`.
-    set: Map<String, Value>,
+    #[serde(deserialize_with = "Filter::streamed")]
+    pub(super) filter: Filter,
+    /// A patch row without its `id`, read as a row is.
+    #[serde(deserialize_with = "object")]
+    set: Raw,
+}
+/// [`Raw`] text of an object.
+fn object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Raw, D::Error> {
+    let raw = Raw::deserialize(deserializer)?;
+    if raw.0.get().starts_with('{') {
+        Ok(raw)
+    } else {
+        Err(serde::de::Error::custom("not an object"))
+    }
 }
 
 /// The conditions of a request: as given, and as bound to the row of their id.
 struct Conditions {
-    given: BTreeMap<String, Value>,
+    given: BTreeMap<String, Raw>,
     bound: BTreeMap<String, Filter>,
 }
 impl Conditions {
@@ -178,48 +283,24 @@ impl Conditions {
         row: Option<&Map<String, Value>>,
         attributes: &fyrr_core::attributes::AttributeSchema,
     ) -> Result<(), ApiError> {
-        let Some(mut condition) = self.given.remove(id) else {
+        let Some(Raw(condition)) = self.given.remove(id) else {
             return Ok(());
         };
         let invalid = || ApiError::CONDITION_INVALID;
-        bind_row(&mut condition, row, attributes).ok_or_else(invalid)?;
-        let filter: Filter = serde_json::from_value(condition).map_err(|_| invalid())?;
+        let condition: WriteCondition =
+            serde_json::from_str(condition.get()).map_err(|_| invalid())?;
+        // A reference names an attribute the namespace declares, of a row
+        // there is: one the row does not set holds `null`.
+        let filter = condition
+            .bind(|name| {
+                attributes.contains_key(name).then_some(())?;
+                Some(row?.get(name).cloned().unwrap_or(Value::Null))
+            })
+            .ok_or_else(invalid)?;
         fyrr_reader::filter_sql(&filter, attributes).map_err(|_| invalid())?;
         self.bound.insert(id.to_owned(), filter);
         Ok(())
     }
-}
-
-/// Puts the value of the incoming row where a comparison names its attribute.
-/// `None` for a node that is no object, or a reference to an attribute the
-/// namespace does not declare, or to a row there is none of.
-fn bind_row(
-    node: &mut Value,
-    row: Option<&Map<String, Value>>,
-    attributes: &fyrr_core::attributes::AttributeSchema,
-) -> Option<()> {
-    let node = node.as_object_mut()?;
-    for key in ["and", "or"] {
-        if let Some(nodes) = node.get_mut(key) {
-            return nodes
-                .as_array_mut()?
-                .iter_mut()
-                .try_for_each(|node| bind_row(node, row, attributes));
-        }
-    }
-    if let Some(inner) = node.get_mut("not") {
-        return bind_row(inner, row, attributes);
-    }
-    if let Some(value) = node.get_mut("value")
-        && let Some(reference) = value.as_object()
-    {
-        let name = reference
-            .get("row")
-            .and_then(Value::as_str)
-            .filter(|name| reference.len() == 1 && attributes.contains_key(*name))?;
-        *value = row?.get(name).cloned().unwrap_or(Value::Null);
-    }
-    Some(())
 }
 
 /// What each patched document is given, by its id.
@@ -794,7 +875,8 @@ pub(super) fn checked_filter_writes(
             compiles(&patch.filter)?;
             let hasher = fyrr_storage::Hasher::new(config);
             let tokens = crate::apply::SourceTokens::new(config, &hasher, API_SOURCE_ID);
-            let values = patch_values(Row::new(patch.set, config, text_key), config, &tokens)?;
+            let Raw(set) = patch.set;
+            let values = patch_values(Row::new(read(&set)?, config, text_key), config, &tokens)?;
             // A text needs the vector of its own for each document.
             if values.text.is_some() {
                 return Err(ApiError::TEXT_NOT_PATCHABLE);
@@ -1185,7 +1267,7 @@ mod tests {
             Some(serde_json::from_value(json!({})).expect("settings"));
         let answer = |kind: &str, rows: &[&str]| {
             let body = format!(r#"{{"{kind}":[{}]}}"#, rows.join(","));
-            let mut body = parsed(body.as_bytes())
+            let mut body = parsed(body.as_bytes(), true)
                 .map_err(|ApiError(status, code)| (status, code))
                 .expect("body");
             checked(&mut body, &config, "text", Vec::new())
@@ -1280,7 +1362,7 @@ mod tests {
         // A table created with `c`, `a` and `img`, then given `b`.
         for order in [["c", "a", "img", "b"], ["a", "b", "c", "img"]] {
             let order: Vec<String> = order.map(String::from).into();
-            let mut body = parsed(row.to_string().as_bytes())
+            let mut body = parsed(row.to_string().as_bytes(), true)
                 .map_err(|ApiError(status, code)| (status, code))
                 .expect("body");
             let (_, columns, _, _) = checked(&mut body, &config, "text", order.clone())
@@ -1298,7 +1380,7 @@ mod tests {
         let parse = |json: &str, max_rows: u64| {
             let mut budget = RowBudget::new(max_rows);
             let mut de = serde_json::Deserializer::from_str(json);
-            let res = PayloadSeed(&mut budget)
+            let res = PayloadSeed(&mut budget, true)
                 .deserialize(&mut de)
                 .and_then(|p| de.end().map(|()| p));
             (res, budget.left, budget.exceeded)
@@ -1374,7 +1456,7 @@ mod tests {
             let mut budget = RowBudget::new(10);
             let body_str = format!(r#"{{"upserts":[{row}]}}"#);
             let mut de = serde_json::Deserializer::from_str(&body_str);
-            let mut body = PayloadSeed(&mut budget)
+            let mut body = PayloadSeed(&mut budget, true)
                 .deserialize(&mut de)
                 .expect("payload");
             checked(&mut body, config, "text", order.clone())
@@ -1488,7 +1570,7 @@ mod tests {
         let mut budget = RowBudget::new(10);
         let patch_body = r#"{"patches":[{"id":"a","img":[1,0]}]}"#;
         let mut de = serde_json::Deserializer::from_str(patch_body);
-        let mut body = PayloadSeed(&mut budget)
+        let mut body = PayloadSeed(&mut budget, true)
             .deserialize(&mut de)
             .expect("payload");
         assert_eq!(

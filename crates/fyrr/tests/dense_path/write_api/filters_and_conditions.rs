@@ -194,10 +194,12 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
     assert_eq!(stored(&config, "root_id = 'c1'").await.num_rows(), 0);
 
     // A key without the `admin` role learns nothing from a filter: it is refused
-    // whatever the filter matches, and nothing changes.
+    // whatever the filter matches, or holds, and nothing changes.
     for body in [
         json!({"delete_where": team("t2")}),
         json!({"patch_where": {"filter": team("t2"), "set": {"price": 1.0}}}),
+        json!({"delete_where": {"and": []}}),
+        json!({"patch_where": {"filter": team("t2"), "set": []}}),
     ] {
         assert_eq!(
             writer.post(WRITE_KEY, "dense-fixture", &body).await,
@@ -238,6 +240,19 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
         assert_eq!(post(body).await, (400, json!({"error": code})));
     }
     assert_eq!(post(json!({"delete_where": {"and": []}})).await.0, 400);
+    // `set` is a patch row, and held to the size of one.
+    assert_eq!(
+        post(json!({"patch_where": {"filter": team("t2"), "set": {"team": "t".repeat(1 << 20)}}}))
+            .await,
+        (413, json!({"error": "row_too_large"}))
+    );
+    // `set` is read as a row on its own: nested 126 levels deep, which the
+    // whole body could not hold, it is refused as a value of its attribute.
+    let nested = (1..126).fold(json!(1.0), |inner, _| json!([inner]));
+    assert_eq!(
+        post(json!({"patch_where": {"filter": team("t2"), "set": {"price": nested}}})).await,
+        (400, json!({"error": "attribute_type_mismatch"}))
+    );
     assert_eq!(stored(&config, "root_id = 'b1'").await.num_rows(), 1);
 
     // A namespace that holds nothing answers at once.
@@ -489,6 +504,12 @@ async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_st
         ),
         (
             json!({"patches": [{"id": "a1", "version": 1}], "conditions": {"a1": {"all": []}}}),
+            "condition_invalid",
+        ),
+        // A condition is read on its own, so one nested deeper than the
+        // whole body could hold is refused as a condition.
+        (
+            json!({"deletes": ["a1"], "conditions": {"a1": (0..126).fold(json!(1), |inner, _| json!([inner]))}}),
             "condition_invalid",
         ),
     ] {

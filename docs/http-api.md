@@ -933,7 +933,7 @@ value of the two is written.
 | `patches` | Rows that change a document without replacing it. A row is an object with an `id`, and the attributes to write: an [attribute](tuning.md#namespaceattributes), declared or [inferred](tuning.md#inferred-attributes) (`null` clears a declared one), `readers` (as for an upsert), or the text under the key `text_attribute` with its `vector`. Everything a patch does not name stays as stored, the vector included, and nothing is embedded. A patch of an `id` that does not exist when the request is published is skipped and never creates a document. |
 | `deletes` | IDs to delete. An ID that does not exist is a delete of nothing. |
 | `delete_where` | A [filter](mcp-tools.md#filters): every document that matches it is deleted. The deletes by filter apply before everything else in the request, so that one request can replace the documents of a group. |
-| `patch_where` | `{"filter": …, "set": {…}}`: every document that matches the filter is patched with `set`, a patch row without its `id` (declared attributes and, as for an upsert, `readers`, never a text; an undeclared attribute is `400 attribute_undeclared`, as it is not [inferred](tuning.md#inferred-attributes) here). The patches by filter apply after `delete_where` and before the rest of the request. |
+| `patch_where` | `{"filter": …, "set": {…}}`: every document that matches the filter is patched with `set`, a patch row of at most 1 MiB without its `id` (declared attributes and, as for an upsert, `readers`, never a text; an undeclared attribute is `400 attribute_undeclared`, as it is not [inferred](tuning.md#inferred-attributes) here). The patches by filter apply after `delete_where` and before the rest of the request. |
 | `conditions` | An object from an `id` of the request, in `upserts`, `patches` or `deletes`, to a [filter](mcp-tools.md#filters) that the stored document with that `id` must meet for the change to apply. A comparison's `value` may be `{"row": "<attribute>"}`, which is what the change's own row holds of that declared attribute (`null` when it holds none); a delete has no row. See [Conditions](#conditions). |
 | `settings` | The [settings](tuning.md#namespace) of a namespace that does not exist yet, laid over the process defaults. For an existing namespace they may add `attributes` and set `attribute_indexes` ([Changing the schema](#changing-the-schema)) and must change no other setting: `409 namespace_settings_fixed`. |
 
@@ -1042,8 +1042,12 @@ published: `409 namespace_not_published`.
 
 Setting conditions needs an [API key](identity.md#identityapi_keys) with the
 `admin` role besides `write`: whether a condition holds tells something about
-a document that the key may not be allowed to read. A request with `conditions`
-from a key without `admin` is `403 forbidden`.
+a document that the key may not be allowed to read. `conditions` must be an
+object. Any other value, including `null`, returns `400 body_invalid` for every
+key. An empty object is equivalent to omitting it. A key without `admin` gets
+`403 forbidden` for a non-empty object, whatever its values hold.
+Invalid JSON, repeated members, excessive nesting and numbers outside the
+JSON parser's range return `400 body_invalid` before the role check.
 
 The committer tests a condition against the stored document with that `id` when
 it applies the change, in the order of publication, so it sees what every
@@ -1085,8 +1089,12 @@ set than a bound rounded to a whole microsecond.
 `delete_where` and `patch_where` need an [API key](identity.md#identityapi_keys)
 with the `admin` role besides `write`: how many documents a filter matches, and
 whether it matches more than the bound below, tells something about documents
-that the key may not be allowed to read. A request with either from a key
-without `admin` is `403 forbidden`. They match the documents of this namespace
+that the key may not be allowed to read. `null` is equivalent to omitting
+either member. A key without `admin` gets `403 forbidden` for any other value.
+Invalid JSON, repeated members, excessive nesting and numbers outside the
+JSON parser's range return `400 body_invalid` before the role check.
+
+The filters match the documents of this namespace
 that the API wrote, whatever their `readers`: the roles are the authorization,
 not the row permissions. The committer evaluates each filter once, against the
 documents the request is applied to, that is, after every request published

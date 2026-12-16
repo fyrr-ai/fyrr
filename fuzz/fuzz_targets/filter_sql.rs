@@ -1,6 +1,7 @@
-//! The `filter` of a search, as the reader reads and compiles it: a parsed
-//! filter writes back to JSON that parses to the same tree, and the SQL of
-//! every filter `filter_sql` accepts plans as Lance plans a scan's filter.
+//! The `filter` of a search, as the reader reads and compiles it: the
+//! streamed reading of a write takes the same tree, a parsed filter writes
+//! back to JSON that parses to the same tree, and the SQL of every filter
+//! `filter_sql` accepts plans as Lance plans a scan's filter.
 //! A comparison of the string attribute `note` with a text is also evaluated
 //! on a row that holds that text, so a quote the SQL does not escape shows.
 #![no_main]
@@ -74,7 +75,18 @@ static SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
 static PLANNER: LazyLock<Planner> = LazyLock::new(|| Planner::new(SCHEMA.clone()));
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(filter) = serde_json::from_slice::<Filter>(data) else {
+    // A write reads its filters as the body streams by. Without a repeated
+    // member, which both entries refuse before a filter is read, that reading
+    // takes the same tree or refuses too.
+    let whole = serde_json::from_slice::<Filter>(data).ok();
+    if !fyrr_core::mcp::repeats_a_member(data) {
+        let mut deserializer = serde_json::Deserializer::from_slice(data);
+        let streamed = Filter::streamed(&mut deserializer)
+            .ok()
+            .filter(|_| deserializer.end().is_ok());
+        assert_eq!(streamed, whole, "the streamed reading differs");
+    }
+    let Some(filter) = whole else {
         return;
     };
     let written = serde_json::to_vec(&filter).expect("a filter serializes");

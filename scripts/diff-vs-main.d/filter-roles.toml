@@ -1,12 +1,13 @@
 # The roles of a filter: a write condition that names the incoming row, a filter
 # that may not, and the tree a search joins from its arguments and `filter`,
-# which may exceed the node bound of `filter` itself.
+# which may exceed the node bound of `filter` itself. A key without `admin`
+# is refused a condition or a filter write, whatever it holds.
 
 storage = ["local"]
 
 [fixture]
 sources = false
-env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_WRITE_ONLY_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000042", FYRR_TEST_OPERATOR = "diff-operator-token" }
 append = """
 [namespace.write_api]
 open = false
@@ -14,6 +15,11 @@ open = false
 name = "writer"
 key = { env = "FYRR_TEST_WRITE_KEY" }
 roles = ["read", "write", "admin"]
+readers = ["grp:allow"]
+[[identity.api_keys]]
+name = "write-only"
+key = { env = "FYRR_TEST_WRITE_ONLY_KEY" }
+roles = ["write"]
 readers = ["grp:allow"]
 [writer]
 threads = 2
@@ -34,6 +40,10 @@ why = "Every dense query here has a narrow filter. The grant keeps its mask with
 [[expect]]
 match = '^stop the reader \| messages\[2\]: "reader_refresh status=ready content_sequence=2" -> -$'
 why = "The same refresh is now the preceding message."
+
+[[expect]]
+match = '^write-only key: empty group \| (answer\.error: "body_invalid" -> "forbidden"|status: 400 -> 403)$'
+why = "A key without `admin` is refused a filter write before the filter is read, whatever it holds: main read it first and refused one that is no filter as body_invalid."
 
 [[step]]
 name = "publish the keys"
@@ -80,6 +90,26 @@ snapshot = false
 [[step]]
 name = "reference in patch_where"
 http = { want = 400, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patch_where = { filter = { field = "price", op = "lt", value = { row = "price" } }, set = { price = 9 } } } }
+snapshot = false
+
+[[step]]
+name = "write-only key: condition"
+http = { want = 403, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_ONLY_KEY" }, body = { deletes = ["a"], conditions = { a = { field = "price", op = "lt", value = 9 } } } }
+snapshot = false
+
+[[step]]
+name = "write-only key: delete_where"
+http = { want = 403, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_ONLY_KEY" }, body = { delete_where = { field = "price", op = "lt", value = 9 } } }
+snapshot = false
+
+[[step]]
+name = "write-only key: patch_where"
+http = { want = 403, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_ONLY_KEY" }, body = { patch_where = { filter = { field = "price", op = "lt", value = 9 }, set = { price = 9 } } } }
+snapshot = false
+
+[[step]]
+name = "write-only key: empty group"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_ONLY_KEY" }, body = { delete_where = { and = [] } } }
 snapshot = false
 
 [[step]]

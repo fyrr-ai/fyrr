@@ -225,7 +225,7 @@ fn conditions<'de, D: serde::Deserializer<'de>>(
     BTreeMap::<String, Value>::deserialize(d)?
         .into_iter()
         .map(|(id, value)| {
-            WriteCondition::try_from(value)
+            WriteCondition::deserialize(value)
                 .map(|condition| (id, condition))
                 .map_err(serde::de::Error::custom)
         })

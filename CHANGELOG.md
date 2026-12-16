@@ -15,6 +15,22 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `code=provider_invalid` or `code=provider_failure`. A sync worker that
   cannot use its scratch space now reports `scratch_unavailable` instead of
   `restore_working_space_exhausted`.
+- On writes, `conditions` must be an object. Any other value, including
+  `null`, returns `400 body_invalid` for every key. An empty object is
+  equivalent to omitting it. For `delete_where` and `patch_where`, `null`
+  is equivalent to omitting the member. A key without `admin` gets
+  `403 forbidden` for any non-empty `conditions` object or either non-null
+  filter member, even for malformed filters that previously returned
+  `400 body_invalid`. Invalid JSON, repeated members, excessive nesting and
+  numbers outside the JSON parser's range still return `400 body_invalid`
+  before the role check. This now includes a repeated member inside a
+  condition before more than 50,000 rows (previously `413 too_many_rows`).
+- The writer checks filter bounds while parsing. More than 50,000 conditions
+  return `400 condition_invalid`. The 1 MiB row limit also applies to
+  `patch_where.set` (`413 row_too_large`). Each condition and `set` gets
+  its own nesting budget. A condition of 126 nested arrays now returns
+  `400 condition_invalid` instead of `400 body_invalid`, and the parser
+  allows two more levels of nesting in `set`.
 - **Breaking:** a provider host no longer inherits the writer's whole
   environment. A variable reaches it when its name is on an allow-list for
   Python and the network (`PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`,

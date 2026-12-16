@@ -1,6 +1,9 @@
 //! The filter grammar of `filter` arguments.
 
 use schemars::JsonSchema;
+use std::fmt;
+
+use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -11,8 +14,7 @@ use crate::limits::mcp::*;
 /// comparison of a field with a value. At most [`MAX_FILTER_NODES`] nodes in
 /// [`MAX_FILTER_DEPTH`] levels. It is read from the request in one pass that
 /// stops at the first bound it exceeds.
-// The doc above is the published schema's description. The pass walks a
-// `Value`: the filter's JSON is read whole before it.
+// The doc above is the published schema's description.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Filter {
@@ -67,15 +69,27 @@ pub enum Op {
     ContainsNone,
 }
 
+// A refusal names the member a request failed at, and a filter's is the
+// filter: it is read whole first, so that an error inside it names no deeper
+// member. A body too large to hold as a tree reads its filters with
+// `Filter::streamed`.
 impl<'de> Deserialize<'de> for Filter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::streamed(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+impl Filter {
+    /// The filter, read as the request streams by: the first bound it
+    /// exceeds stops the reading, so no more of it is held than its bounds
+    /// allow.
+    pub fn streamed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut nodes = MAX_FILTER_NODES;
-        Self::parse::<false>(
-            Value::deserialize(deserializer)?,
-            &mut nodes,
-            MAX_FILTER_DEPTH,
-        )
-        .map_err(serde::de::Error::custom)
+        Node::<false> {
+            nodes: &mut nodes,
+            depth: MAX_FILTER_DEPTH,
+        }
+        .deserialize(deserializer)
     }
 }
 
@@ -93,18 +107,55 @@ impl From<Filter> for WriteCondition {
     }
 }
 
-impl TryFrom<Value> for WriteCondition {
-    type Error = &'static str;
-
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
+impl<'de> Deserialize<'de> for WriteCondition {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut nodes = MAX_FILTER_NODES;
-        Filter::parse::<true>(value, &mut nodes, MAX_FILTER_DEPTH).map(Self)
+        Node::<true> {
+            nodes: &mut nodes,
+            depth: MAX_FILTER_DEPTH,
+        }
+        .deserialize(deserializer)
+        .map(Self)
     }
 }
 
-impl<'de> Deserialize<'de> for WriteCondition {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::try_from(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+impl WriteCondition {
+    /// The filter the condition is for one row: each reference
+    /// `{"row": "<attribute>"}` becomes what `value_of` gives for the
+    /// attribute. `None` where it gives none, or where the filter that results
+    /// is not within the bounds of one.
+    pub fn bind(&self, mut value_of: impl FnMut(&str) -> Option<Value>) -> Option<Filter> {
+        fn bound(
+            node: &Filter,
+            value_of: &mut impl FnMut(&str) -> Option<Value>,
+        ) -> Option<Filter> {
+            Some(match node {
+                Filter::And { and } => Filter::And {
+                    and: and
+                        .iter()
+                        .map(|node| bound(node, value_of))
+                        .collect::<Option<_>>()?,
+                },
+                Filter::Or { or } => Filter::Or {
+                    or: or
+                        .iter()
+                        .map(|node| bound(node, value_of))
+                        .collect::<Option<_>>()?,
+                },
+                Filter::Not { not } => Filter::Not {
+                    not: Box::new(bound(not, value_of)?),
+                },
+                // Only a reference is an object.
+                Filter::Compare(comparison) => Filter::Compare(Comparison {
+                    value: match comparison.value.get("row") {
+                        Some(name) => value_of(name.as_str()?)?,
+                        None => comparison.value.clone(),
+                    },
+                    ..comparison.clone()
+                }),
+            })
+        }
+        Filter::streamed(serde_json::to_value(bound(&self.0, &mut value_of)?).ok()?).ok()
     }
 }
 
@@ -121,77 +172,276 @@ impl ComposedFilter {
     }
 }
 
-impl Filter {
-    fn parse_group<const ROW: bool>(
-        items: Value,
-        nodes: &mut usize,
-        depth: usize,
-    ) -> Result<Vec<Filter>, &'static str> {
-        let Value::Array(items) = items else {
-            return Err("filter group is not an array");
-        };
-        if items.is_empty() {
-            return Err("filter group is empty");
-        }
-        items
-            .into_iter()
-            .map(|item| Self::parse::<ROW>(item, nodes, depth))
-            .collect()
+const SHAPE: &str = "filter node is not a group, a `not` or a field, an op and a value";
+const OUT_OF_BOUNDS: &str = "filter comparison is out of bounds";
+
+/// A node of a filter, read as the request streams by: it spends one of
+/// `nodes` and one level of `depth` before it is read, and the first bound
+/// it exceeds stops the reading, so no more of a filter is held than its
+/// bounds allow: a text is measured before it is copied, and a list of
+/// values ends at its bound before the next value is read. `ROW` lets a
+/// comparison's value be a row reference. Its own errors quote no value;
+/// serde's may.
+struct Node<'a, const ROW: bool> {
+    nodes: &'a mut usize,
+    depth: usize,
+}
+
+impl<'de, const ROW: bool> DeserializeSeed<'de> for Node<'_, ROW> {
+    type Value = Filter;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Filter, D::Error> {
+        *self.nodes = self
+            .nodes
+            .checked_sub(1)
+            .ok_or_else(|| D::Error::custom("filter has too many nodes"))?;
+        let depth = self
+            .depth
+            .checked_sub(1)
+            .ok_or_else(|| D::Error::custom("filter is nested too deeply"))?;
+        deserializer.deserialize_map(Node::<ROW> {
+            nodes: self.nodes,
+            depth,
+        })
+    }
+}
+
+/// The members of a filter node.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum Key {
+    And,
+    Or,
+    Not,
+    Field,
+    Op,
+    Value,
+}
+
+impl<'de, const ROW: bool> Visitor<'de> for Node<'_, ROW> {
+    type Value = Filter;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a filter node")
     }
 
-    /// Takes the request's JSON apart without copying it: every node spends one
-    /// of `nodes` and one level of `depth`. Never reports a value.
-    fn parse<const ROW: bool>(
-        value: Value,
-        nodes: &mut usize,
-        depth: usize,
-    ) -> Result<Self, &'static str> {
-        *nodes = nodes.checked_sub(1).ok_or("filter has too many nodes")?;
-        let depth = depth.checked_sub(1).ok_or("filter is nested too deeply")?;
-        let Value::Object(mut object) = value else {
-            return Err("filter node is not an object");
-        };
-        if object.len() == 1 {
-            if let Some(items) = object.remove("and") {
-                return Ok(Self::And {
-                    and: Self::parse_group::<ROW>(items, nodes, depth)?,
-                });
-            }
-            if let Some(items) = object.remove("or") {
-                return Ok(Self::Or {
-                    or: Self::parse_group::<ROW>(items, nodes, depth)?,
-                });
-            }
-            if let Some(inner) = object.remove("not") {
-                return Ok(Self::Not {
-                    not: Box::new(Self::parse::<ROW>(inner, nodes, depth)?),
-                });
-            }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Filter, A::Error> {
+        let Self { nodes, depth } = self;
+        let (mut field, mut op, mut value) = (None, None, None);
+        let mut first = true;
+        while let Some(key) = map.next_key::<Key>()? {
+            let group = match key {
+                Key::And if first => Filter::And {
+                    and: map.next_value_seed(Group::<ROW> { nodes, depth })?,
+                },
+                Key::Or if first => Filter::Or {
+                    or: map.next_value_seed(Group::<ROW> { nodes, depth })?,
+                },
+                Key::Not if first => Filter::Not {
+                    not: Box::new(map.next_value_seed(Node::<ROW> { nodes, depth })?),
+                },
+                Key::Field if field.is_none() => {
+                    field = Some(map.next_value_seed(Name)?);
+                    first = false;
+                    continue;
+                }
+                Key::Op if op.is_none() => {
+                    op = Some(map.next_value::<Op>()?);
+                    first = false;
+                    continue;
+                }
+                Key::Value if value.is_none() => {
+                    value = Some(map.next_value_seed(Operand {
+                        row: ROW,
+                        list: true,
+                    })?);
+                    first = false;
+                    continue;
+                }
+                _ => return Err(A::Error::custom(SHAPE)),
+            };
+            // A group or a `not` is the only member of its node.
+            return match map.next_key::<Key>()? {
+                None => Ok(group),
+                Some(_) => Err(A::Error::custom(SHAPE)),
+            };
         }
-        let comparison: Comparison = serde_json::from_value(Value::Object(object))
-            .map_err(|_| "filter comparison is not a field, an op and a value")?;
-        let scalar = |value: &Value| match value {
-            Value::String(text) => text.len() <= crate::limits::schema::MAX_VALUE_BYTES,
-            Value::Null | Value::Bool(_) | Value::Number(_) => true,
-            _ => false,
-        };
-        let value_fits = match &comparison.value {
-            Value::Array(values) => {
-                (1..=MAX_FILTER_VALUES).contains(&values.len()) && values.iter().all(scalar)
+        match (field, op, value) {
+            (Some(field), Some(op), Some(value)) => {
+                Ok(Filter::Compare(Comparison { field, op, value }))
             }
-            Value::Object(reference) if ROW => {
-                reference.len() == 1
-                    && reference
-                        .get("row")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| bounded_text(name, MAX_NAME_BYTES))
-            }
-            value => scalar(value),
-        };
-        if bounded_text(&comparison.field, MAX_NAME_BYTES) && value_fits {
-            Ok(Self::Compare(comparison))
+            _ => Err(A::Error::custom(SHAPE)),
+        }
+    }
+}
+
+/// The filters of an `and` or an `or`: one or more.
+struct Group<'a, const ROW: bool> {
+    nodes: &'a mut usize,
+    depth: usize,
+}
+
+impl<'de, const ROW: bool> DeserializeSeed<'de> for Group<'_, ROW> {
+    type Value = Vec<Filter>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Vec<Filter>, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de, const ROW: bool> Visitor<'de> for Group<'_, ROW> {
+    type Value = Vec<Filter>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a list of filters")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Filter>, A::Error> {
+        let mut filters = Vec::new();
+        while let Some(filter) = seq.next_element_seed(Node::<ROW> {
+            nodes: &mut *self.nodes,
+            depth: self.depth,
+        })? {
+            filters.push(filter);
+        }
+        if filters.is_empty() {
+            return Err(A::Error::custom("filter group is empty"));
+        }
+        Ok(filters)
+    }
+}
+
+/// The value of a comparison: a scalar, a text of at most `MAX_VALUE_BYTES`
+/// included; where `list`, 1 to [`MAX_FILTER_VALUES`] scalars; where `row`,
+/// a reference `{"row": "<attribute>"}`. A list is read no further than its
+/// bound.
+#[derive(Clone, Copy)]
+struct Operand {
+    row: bool,
+    list: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Operand {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Operand {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a filter value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    // As `serde_json::Value` reads a float: one it cannot hold is `null`.
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
+        if value.len() <= crate::limits::schema::MAX_VALUE_BYTES {
+            Ok(Value::String(value.to_owned()))
         } else {
-            Err("filter comparison is out of bounds")
+            Err(E::custom(OUT_OF_BOUNDS))
         }
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        if !self.list {
+            return Err(A::Error::custom(OUT_OF_BOUNDS));
+        }
+        let scalar = Operand {
+            row: false,
+            list: false,
+        };
+        let mut values = Vec::new();
+        while values.len() < MAX_FILTER_VALUES {
+            let Some(value) = seq.next_element_seed(scalar)? else {
+                break;
+            };
+            values.push(value);
+        }
+        if values.len() == MAX_FILTER_VALUES {
+            // One more is refused before it is read.
+            seq.next_element_seed(Refused)?;
+        }
+        if values.is_empty() {
+            return Err(A::Error::custom(OUT_OF_BOUNDS));
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Reference {
+            Row,
+        }
+        let name = match map.next_key::<Reference>()? {
+            Some(Reference::Row) if self.row => map.next_value_seed(Name)?,
+            _ => return Err(A::Error::custom(OUT_OF_BOUNDS)),
+        };
+        if map.next_key::<Reference>()?.is_some() {
+            return Err(A::Error::custom(OUT_OF_BOUNDS));
+        }
+        Ok(serde_json::json!({ "row": name }))
+    }
+}
+
+/// A field or attribute name: a text of 1 to [`MAX_NAME_BYTES`] bytes,
+/// measured before it is copied.
+struct Name;
+
+impl<'de> DeserializeSeed<'de> for Name {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Name {
+    type Value = String;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a name")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
+        if bounded_text(value, MAX_NAME_BYTES) {
+            Ok(value.to_owned())
+        } else {
+            Err(E::custom(OUT_OF_BOUNDS))
+        }
+    }
+}
+
+/// A value past a bound: refused before it is read.
+struct Refused;
+
+impl<'de> DeserializeSeed<'de> for Refused {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+        Err(D::Error::custom(OUT_OF_BOUNDS))
     }
 }
