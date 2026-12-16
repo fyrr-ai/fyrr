@@ -18,7 +18,7 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
             .sender
             .send(Job {
                 request,
-                reply: Reply::Mcp(reply),
+                reply: Reply::Mcp(reply, 0),
                 subject: None,
                 response_claims: ResponseClaims::reserved(service),
                 strong: false,

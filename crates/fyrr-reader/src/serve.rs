@@ -103,7 +103,7 @@ type StdioResponseClaims =
 /// The reply channel also determines which representation the budget counts.
 enum Reply {
     Json(oneshot::Sender<Result<Vec<u8>>>),
-    Mcp(oneshot::Sender<Result<Value>>),
+    Mcp(oneshot::Sender<Result<Value>>, usize),
 }
 impl Reply {
     fn refuse(self, error: ReaderError) {
@@ -111,7 +111,7 @@ impl Reply {
             Self::Json(tx) => {
                 let _ = tx.send(Err(error));
             }
-            Self::Mcp(tx) => {
+            Self::Mcp(tx, _) => {
                 let _ = tx.send(Err(error));
             }
         }
@@ -334,7 +334,7 @@ pub(crate) async fn cache_test_enqueue_for(
         .sender
         .send(Job {
             request,
-            reply: Reply::Mcp(reply),
+            reply: Reply::Mcp(reply, 0),
             subject: Some(subject),
             response_claims,
             strong: false,

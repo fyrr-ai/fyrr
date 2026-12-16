@@ -832,6 +832,17 @@ The shared authorization cache has a separate 128 MiB allowance. Before
 allocating the preparation pool, the reader also subtracts startup RSS and
 the greater of 128 MiB and `dedup_max_bytes`.
 
+Allow up to another 256 MiB outside `memory_max_bytes` for concurrent
+[`aggregate` results](http-api.md#aggregate) across all namespaces. This
+space is charged on demand in 4 KiB pages. The reader accounts for group
+keys, accumulators and the strings they retain. HTTP reserves the exact
+JSON length and releases the group space once encoding finishes. MCP
+counts the structured result, its escaped text copy and room for the
+JSON-RPC buffer to grow while encoding both copies. That allowance can
+exceed the final message size. The transport holds its reservation until
+send or disconnect. Neither the preparation pool nor `dedup_max_bytes`
+contributes to this allowance.
+
 This derivation is an accounting allowance, not an RSS measurement. Leave space
 for active scans, embeddings, response buffers and allocator retention; measure
 peak RSS with representative row counts, query concurrency and publication

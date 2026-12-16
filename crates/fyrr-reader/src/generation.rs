@@ -24,6 +24,9 @@ pub(crate) struct MemoryPool {
     /// All namespaces share these pages. A scan can never block preparation
     /// by borrowing permits from it.
     pub(crate) dedup: Arc<tokio::sync::Semaphore>,
+    /// Grouped values and their transport buffers share a limit across
+    /// namespaces. Neither preparation nor document keys fund these pages.
+    pub(crate) aggregate: Arc<tokio::sync::Semaphore>,
     /// What every namespace served from this envelope has spent.
     pub(crate) spent: crate::provider::Spent,
 }
@@ -34,6 +37,9 @@ impl MemoryPool {
             permits,
             dedup: Arc::new(tokio::sync::Semaphore::new(
                 (dedup_bytes / PAGE_BYTES) as usize,
+            )),
+            aggregate: Arc::new(tokio::sync::Semaphore::new(
+                pages(256 * 1024 * 1024) as usize
             )),
             spent: Default::default(),
         }

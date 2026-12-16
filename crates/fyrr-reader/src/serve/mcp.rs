@@ -179,6 +179,11 @@ impl ServerHandler for McpService {
             }
             Err(code) => return tool_response(tool_error(code, None)),
         };
+        let id_bytes = if matches!(call, ToolCall::Aggregate(_)) {
+            fyrr_core::limits::json_len(&context.id, fyrr_core::limits::Json::Compact)
+        } else {
+            0
+        };
         let tool = call.name();
         let timing = call.timing(arrived, admitted.token.clone());
         let answer = self
@@ -188,7 +193,7 @@ impl ServerHandler for McpService {
                 timing,
                 admitted.claims.clone(),
                 false,
-                Reply::Mcp,
+                |tx| Reply::Mcp(tx, id_bytes),
             )
             .await;
         if let Err(code) = answer {

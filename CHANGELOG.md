@@ -9,6 +9,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Concurrent `aggregate` results share a 256 MiB limit outside
+  `reader.memory_max_bytes` through send or disconnect. A result that
+  cannot fit returns `busy` (HTTP 503) without partial groups. Retry
+  after other replies finish or narrow the request if it fails alone.
 - When the HTTP reader has no room for a new rate counter, it returns
   `503 busy` with `Retry-After: 1`, including for MCP cancellations.
   Requests that reach their rate limit still get `429 rate_limited`.
