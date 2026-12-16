@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -412,19 +412,13 @@ fn scope_for(
         })
         .ok_or(WriterError::EmbeddingLocalCacheConfigurationInvalid)?;
     let private = |directory: &Path| {
-        let metadata = fs::symlink_metadata(directory)
-            .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
-        if fyrr_storage::is_private_directory(&metadata) {
-            Ok(())
-        } else {
-            Err(WriterError::EmbeddingLocalCacheConfigurationInvalid)
-        }
+        fyrr_storage::private_directory(directory).map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidInput => {
+                WriterError::EmbeddingLocalCacheConfigurationInvalid
+            }
+            _ => WriterError::EmbeddingLocalCacheUnavailable,
+        })
     };
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&base)
-        .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
     // The configured base, before anything is created in it: whoever owns it
     // can replace the scope directory inside it.
     private(&base)?;
@@ -435,11 +429,6 @@ fn scope_for(
         Json::Compact,
     );
     let local = base.join(&scope[7..]);
-    match fs::DirBuilder::new().mode(0o700).create(&local) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err(WriterError::EmbeddingLocalCacheUnavailable),
-    }
     private(&local)?;
     Ok((local, cap))
 }
@@ -1012,7 +1001,7 @@ mod tests {
     use super::*;
     use fyrr_reader::embedding::digest;
     use std::cell::Cell;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     std::thread_local! {
@@ -1660,10 +1649,10 @@ mod tests {
     #[tokio::test]
     async fn a_cache_directory_others_may_read_is_refused() {
         let scratch = Scratch::new();
-        let config = scratch_config(&scratch, "endpoint=''");
-        let refused = async || {
+        let mut config = scratch_config(&scratch, "endpoint=''");
+        let refused = async |config: &Config| {
             let mut opened =
-                WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
+                WriterEmbedding::open_shared(config, "source", Arc::default(), Arc::default())
                     .unwrap();
             assert_eq!(
                 opened.embed(&["text"]).await.unwrap_err(),
@@ -1674,17 +1663,22 @@ mod tests {
         let name = scope_dir.file_name().unwrap().to_owned();
         let base = scratch.0.join("cache");
         fs::set_permissions(&scope_dir, fs::Permissions::from_mode(0o750)).unwrap();
-        refused().await;
+        refused(&config).await;
         fs::remove_dir(&scope_dir).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o750)).unwrap();
-        refused().await;
+        refused(&config).await;
         assert!(!base.join(&name).exists());
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
         let target = scratch.0.join("target");
         fs::rename(&base, &target).unwrap();
         symlink(&target, &base).unwrap();
-        refused().await;
-        assert!(!target.join(&name).exists());
+        for suffix in ["", "/", "/."] {
+            config.embedding.local_cache = Some(format!("{}{suffix}", base.display()));
+            refused(&config).await;
+            assert!(!target.join(&name).exists());
+        }
+        fs::remove_dir(&target).unwrap();
+        refused(&config).await;
     }
 
     #[tokio::test]

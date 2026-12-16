@@ -932,6 +932,9 @@ fn private_directory_rule_refuses_every_other_directory() {
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
     }
     std::os::unix::fs::symlink(&open, &link).unwrap();
+    for path in [&link, &link.join(""), &link.join(".")] {
+        assert!(private_directory(path).is_err(), "{}", path.display());
+    }
     std::fs::write(&file, b"").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let uid = rustix::process::geteuid().as_raw();

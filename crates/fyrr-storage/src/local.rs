@@ -1663,28 +1663,32 @@ fn unsupported(operation: &str) -> Error {
     }
 }
 
-/// Mirror directories and writable storage roots may be created. A read-only
-/// storage root must already exist and goes straight to the same check.
+/// Create a missing private directory. An existing entry that is not a
+/// private directory returns `InvalidInput`.
 pub fn private_directory(directory: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    loop {
-        match verify_existing_private_directory(directory) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(directory)?;
-            }
-            result => return result,
+    match verify_existing_private_directory(directory) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(directory)?;
+            verify_existing_private_directory(directory)
         }
+        result => result,
     }
 }
 
 fn verify_existing_private_directory(directory: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(directory) {
-        Ok(meta) if is_private_directory(&meta) => Ok(()),
-        Ok(_) => Err(std::io::Error::other("storage_unavailable")),
-        Err(error) => Err(error),
+    // A trailing slash or `/.` makes even symlink_metadata follow the last link.
+    let meta = std::fs::symlink_metadata(directory.components().as_path())?;
+    if is_private_directory(&meta) {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "storage_unavailable",
+        ))
     }
 }
 
