@@ -340,6 +340,34 @@ curl https://fyrr.example.com/v1/namespaces/main/query \
   -d '{"query":"backup","fields":{"include":["price","vector"],"scores":true}}'
 ```
 
+## Retrieval
+
+On the HTTP `query` route, set `retrieval` once for `query` or all texts in
+`queries`, or separately inside each [sub-query](#sub-queries). Omit it or
+send `null` for the default. A text then searches both lanes, with a supplied
+vector replacing the embedding. A vector alone searches by distance.
+
+| `retrieval` | Ranking | Incompatible members |
+| --- | --- | --- |
+| `lexical` | BM25 on the query text. No query embedding, vector search or dense degradation. | `vector`, `vectors`, `vector_attribute`, `exact` (even `false`) |
+| `vector` | Distance to the supplied vector or the embedding of each text. A supplied `vector` or `vectors` skips embedding even with text. Supports `exact` on the request. | `query_match`, `query_attributes`, `query_fuzziness` (even `0`) |
+
+Conflicts, unknown values and a top-level choice on a listing or beside
+`sub_queries` return `400 invalid_argument`. As usual, `queries` cannot take
+supplied vectors. Each search still applies permissions and hard filters,
+including `contains` and `phrase` where supported. Neither choice uses the
+namespace's `dense_weight`. A weight of zero alone still runs both lanes.
+Before boosts, reranking or fusion, `score` is the BM25 score for `lexical`
+and the negative distance for `vector`.
+
+With `vector`, failure to embed any required text fails the whole request,
+including a batch or fusion. Provider refusal returns `424 embedding_provider_refused`.
+An unavailable embedding (including disabled live embedding) returns
+`503 storage_unavailable`. Empty selections need no embedding.
+Text still guides excerpts and optional [reranking](#fusion-and-reranking).
+Send `"rerank":{"enabled":false}` to disable the configured reranker.
+These choices affect reads only. Stored rows still need vectors.
+
 ## Sub-queries
 
 The `query` route takes one more member, `sub_queries`, that searches several
@@ -350,7 +378,8 @@ without it is answered as before.
 
 | Member of a sub-query | Effect |
 | --- | --- |
-| `query` | The text to search, 1 to 4096 bytes: a lexical search and a dense one by its embedding. |
+| `query` | The text to search, 1 to 4096 bytes. |
+| `retrieval` | [Choose one lane](#retrieval) for this search. By default a text searches both. |
 | `vector` | The query vector, of the namespace's dimensions, instead of an embedding of `query`. Alone it searches the dense lane only. A sub-query needs `query`, `vector` or both. |
 | `vector_attribute` | The named [vector attribute](tuning.md#namespacevectors) this sub-query searches, as for [`search`](mcp-tools.md#search); default the built-in `vector`. |
 | `vectors` | The query vectors of a `multi` `vector_attribute`, as for [`search`](mcp-tools.md#search), instead of `vector`. |
@@ -414,11 +443,11 @@ the documents of all sub-queries, at most `limit` hits and at most
 A hit's `score` is its fused score, and its `query_index` names the sub-query
 that gave it most.
 
-When embedding fails for one text in `queries`, the reader can still use the
+By default, when embedding fails for one text in `queries`, the reader can still use the
 other texts' vectors. The response reports `degraded: ["dense"]`. A request
 that gives its execution slot up while it waits for the embedding provider
 answers `408 deadline_exceeded` when it cannot take a slot back before its
-deadline. An `exact` request requires every query vector.
+deadline. Both `exact: true` and `retrieval: "vector"` require every query vector.
 
 `rerank` acts on the reranker the namespace is configured with. The namespace's
 candidate count, deadline and spend limit apply as they do to any request. With
@@ -834,7 +863,7 @@ wrong number of terms names `boosts`. A body that is not JSON names nothing.
 | `busy` | `503` | The limit of cancellation notices, the concurrency cap or the queue is exhausted. |
 | `rate_limited` | `429` | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |
-| `embedding_provider_refused` | `424` | An `exact` query whose text the embedding provider refused (`400`, `401`, `403`, `404` or `422`): its endpoint, model or key in `[embedding]` is wrong, and the same request fails again until it is fixed. Without `exact` the query answers from the lexical lane, with `degraded: ["dense"]`. |
+| `embedding_provider_refused` | `424` | An `exact` or `retrieval: "vector"` query whose text the embedding provider refused (`400`, `401`, `403`, `404` or `422`): its endpoint, model or key in `[embedding]` is wrong, and the same request fails again until it is fixed. A default hybrid query answers from the lexical lane, with `degraded: ["dense"]`. |
 | `forbidden` | `403` | An API key lacks the role the route needs or may not act in this namespace. This code is not a tool error: only the HTTP boundary answers it. |
 | `too_many_namespaces` | `400` | The [namespace list](#listing-namespaces) matches more than 10,000 names. Only the HTTP boundary answers it. |
 

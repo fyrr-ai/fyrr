@@ -196,8 +196,20 @@ impl<'a> Tally<'a> {
 /// What a request's boosts add to the score of a row, by row id; a row it does
 /// not name gets nothing.
 pub(crate) type Bonus = BTreeMap<u64, f64>;
-/// A search without text has one lane, so the documents keep its order by
-/// distance: no fusion weight may reorder or zero them.
+/// A single lane keeps its raw scores unless a boost needs a common scale.
+pub(crate) fn lexical_only(
+    lexical: Vec<Candidate>,
+    limit: usize,
+    bonus: &Bonus,
+    selection: &Selection,
+) -> Result<Vec<Candidate>> {
+    let mut rows = ranked(lexical)?;
+    for row in &mut rows {
+        row.lexical = Some(row.score);
+    }
+    single_lane(rows, limit, bonus, selection)
+}
+
 pub(crate) fn dense_only(
     dense: Vec<Candidate>,
     limit: usize,
@@ -208,9 +220,17 @@ pub(crate) fn dense_only(
     for row in &mut rows {
         row.distance = Some(-row.score);
     }
+    single_lane(rows, limit, bonus, selection)
+}
+
+fn single_lane(
+    mut rows: Vec<Candidate>,
+    limit: usize,
+    bonus: &Bonus,
+    selection: &Selection,
+) -> Result<Vec<Candidate>> {
     if bonus.values().any(|bonus| *bonus != 0.0) {
-        // A distance has no fixed scale: normalize it as a lane is, so that a
-        // bonus counts against a score between 0 and 1.
+        // Count the bonus against a score between 0 and 1.
         normalize(&mut rows);
         for row in &mut rows {
             row.score += bonus.get(&row.row_id).copied().unwrap_or(0.0);

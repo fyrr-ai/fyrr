@@ -7,6 +7,11 @@ pub(super) const BATCH_HIT_BYTES: u64 = 1 << 20;
 type LexicalRows = (Vec<Candidate>, u64, u64);
 type DenseQuery = Result<Vec<Candidate>>;
 
+/// The query text can still guide reranking and excerpts without running BM25.
+fn ranks_text(args: &QueryRequest) -> bool {
+    args.has_text() && args.members.retrieval != Some(Retrieval::Vector)
+}
+
 fn record_lexical(
     telemetry: &mut Telemetry,
     (rows, fetched, bound_hits): LexicalRows,
@@ -169,6 +174,7 @@ impl PreparedReader {
 
         let stage = Instant::now();
         let filter_counters = self.mirror.counters();
+        let lexical_only = args.members.retrieval == Some(Retrieval::Lexical);
         let present =
             self.present_vector(args.search.vector_attribute.as_deref(), args.has_text())?;
         self.apply_filters(
@@ -177,8 +183,10 @@ impl PreparedReader {
         )
         .await?;
         // Keep filter validation ahead of any text error.
-        let text = self.text_match(args, queries);
-        if let Ok(text) = &text
+        let text = ranks_text(args)
+            .then(|| self.text_match(args, queries))
+            .transpose();
+        if let Ok(Some(text)) = &text
             && let Some(eligible) = self.lexical_selection(args, text).await?
         {
             self.restrict_to_matches(Arc::new(eligible));
@@ -194,44 +202,54 @@ impl PreparedReader {
         let filtered = self.with_request_filter(&authorization);
         let predicate = filtered.as_deref().unwrap_or(&authorization);
         // The request's SQL and the grant's, where the text lane needs SQL.
-        let lexical_predicates = (args.has_text() && self.lexical_needs_sql(&text))
+        let lexical_predicates = text
+            .as_ref()
+            .is_some_and(|text| self.lexical_needs_sql(text))
             .then_some((predicate, authorization.as_str()));
         self.stage(&mut telemetry, "predicate", stage, filter_counters);
         // Determine participation before preparing query vectors or consulting
         // the process cache. Refused arms cannot observe shared cache membership.
         self.authorization()?;
-        self.check_vector_attribute(
-            args.search.vector_attribute.as_deref(),
-            args.search.vector.as_deref(),
-            args.search.vectors.as_deref(),
-        )?;
+        if !lexical_only {
+            self.check_vector_attribute(
+                args.search.vector_attribute.as_deref(),
+                args.search.vector.as_deref(),
+                args.search.vectors.as_deref(),
+            )?;
+        }
         if args.search.exact == Some(true) {
             super::dense::exact_scan_bound(self.selected_rows().max_len().unwrap_or(0))?;
         }
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
-            return Ok(self.nothing_admitted());
+            return Ok(self.nothing_admitted(args));
         }
         // Reserve added batch scratch from the same pool as serving generations.
         // Default requests retain their existing claims and executable path.
         self.current.response_claim = if batch.is_some() {
-            let attribute = args.search.vector_attribute.as_deref();
+            let choice = (
+                args.members.retrieval,
+                args.search.vector_attribute.as_deref(),
+            );
             Some(self.batch_claim(
-                queries.len(),
+                std::iter::repeat_n(choice, queries.len()),
                 queries.len() * k,
-                self.decoded_numbers(attribute, RESCORED_ROWS)?,
             )?)
         } else {
             None
         };
-        let mut vectors = match args.search.dense_key() {
-            Some(key) => embedding::QueryWork::supplied(key.as_ref()),
-            None => self.providers().query_embeddings.prepare(queries)?,
+        let vectors = if lexical_only {
+            None
+        } else if let Some(key) = args.search.dense_key() {
+            Some(embedding::QueryWork::supplied(key.as_ref()))
+        } else {
+            Some(self.providers().query_embeddings.prepare(queries)?)
         };
-        // A missing vector fails the dense lane unless it is fetched below.
-        if args.search.vector_attribute.is_none()
+        let dense_requested = vectors.as_ref().is_some_and(|work| {
+            self.published().embedding().reader_live || work.vectors.iter().all(Result::is_ok)
+        });
+        if dense_requested
+            && args.search.vector_attribute.is_none()
             && args.search.exact != Some(true)
-            && (self.published().embedding().reader_live
-                || vectors.vectors.iter().all(Result::is_ok))
         {
             // Routing precedes both lanes here, so its reads belong to admission.
             let (start, before) = (Instant::now(), self.mirror.counters());
@@ -240,12 +258,6 @@ impl PreparedReader {
         }
         let start = Instant::now();
         let counters = self.mirror.counters();
-        // A request that waits for the provider gives its slot up once its
-        // lexical lane has finished, and takes one back before it reads: one
-        // not back by the request's deadline answers `DeadlineExceeded`.
-        let waiting = self.published().embedding().reader_live
-            && self.selected_rows().max_len().unwrap_or(0) != 0
-            && vectors.vectors.iter().any(Result::is_err);
         // A single source and unique roots suffice to order ties. A plain
         // lane can read the remaining identity columns with the winning rows.
         let layout = self.manifest.document_layout();
@@ -257,9 +269,6 @@ impl PreparedReader {
         });
         // On a warm mirror both lanes can match documents by root alone.
         // On a cold one the second take can fetch extra identity pages.
-        let dense_requested = self.published().embedding().reader_live
-            || args.search.vector.is_some()
-            || args.search.vectors.is_some();
         let dense_source = page_source.filter(|_| {
             dense_requested
                 && self.generation_state == GenerationState::WarmReady
@@ -268,33 +277,38 @@ impl PreparedReader {
         });
         // A single string field scores each document once, just as the
         // default text does. A tie below the page needs no document keys.
-        let single_string = self.generation_state == GenerationState::WarmReady
-            && matches!(text.attributes.as_slice(), [(name, 1.0)]
+        let single_string = |text: &TextMatch| {
+            self.generation_state == GenerationState::WarmReady
+                && matches!(text.attributes.as_slice(), [(name, 1.0)]
             if matches!(self.manifest.settings.namespace.attributes.get(name),
-                Some(fyrr_core::attributes::AttributeType::String)));
+                Some(fyrr_core::attributes::AttributeType::String)))
+        };
         let target = if let Some(source) = page_source
+            && let Some(text) = &text
             && !dense_requested
-            && (text.attributes.is_empty() || single_string)
+            && (text.attributes.is_empty() || single_string(text))
         {
             LexicalTarget::Page {
                 source,
                 limit: k,
-                weight: 1.0 - self.published().settings().retrieval.dense_weight,
+                weight: (!lexical_only)
+                    .then(|| 1.0 - self.published().settings().retrieval.dense_weight),
             }
         } else if let Some(source) = dense_source {
             LexicalTarget::Hybrid(source)
         } else {
             LexicalTarget::Candidates(LEXICAL_CANDIDATES)
         };
-        let (lexical, dense) = {
+        let lexical = self.lexical_batch(args, queries, lexical_predicates, text.as_ref(), target);
+        let (lexical, dense) = if let Some(mut vectors) = vectors {
+            // A request that waits for the provider gives its slot up once its
+            // lexical lane has finished, and takes one back before it reads: one
+            // not back by the request's deadline answers `DeadlineExceeded`.
+            let waiting = self.published().embedding().reader_live
+                && self.selected_rows().max_len().unwrap_or(0) != 0
+                && vectors.vectors.iter().any(Result::is_err);
             let slot = self.current.execution_slot.as_deref().filter(|_| waiting);
-            let mut lexical = std::pin::pin!(self.lexical_batch(
-                args,
-                queries,
-                lexical_predicates,
-                &text,
-                target
-            ));
+            let mut lexical = std::pin::pin!(lexical);
             let embed = self.embed_batch(args, queries, embedding_deadline, &mut vectors);
             let (ended, embedded) =
                 crate::sync::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
@@ -307,6 +321,11 @@ impl PreparedReader {
                 Some(lexical) => (lexical, dense.await),
                 None => tokio::join!(lexical, dense),
             }
+        } else {
+            (
+                lexical.await,
+                Ok((vec![Ok(Vec::new()); queries.len()], false)),
+            )
         };
         let (dense, embedding_failed) = dense?;
         self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
@@ -327,9 +346,18 @@ impl PreparedReader {
     }
 
     /// What a request answers when the caller may read nothing it selects.
-    fn nothing_admitted(&self) -> SearchOutput {
+    fn nothing_admitted(&self, args: &QueryRequest) -> SearchOutput {
         let mut metadata = self.metadata(Telemetry::default());
-        metadata.degraded = vec![Lane::Dense];
+        // Preserve the default empty answer. Explicit lanes did not fail.
+        if args.members.retrieval.is_none()
+            && args
+                .members
+                .sub_queries
+                .as_ref()
+                .is_none_or(|subs| subs.iter().any(|sub| sub.retrieval.is_none()))
+        {
+            metadata.degraded = vec![Lane::Dense];
+        }
         SearchOutput {
             hits: Vec::new(),
             truncated: None,
@@ -337,29 +365,36 @@ impl PreparedReader {
         }
     }
 
-    /// The claim for a batch of `queries` retrievals that answer with at most
-    /// `documents` documents. Each keeps the rows it rescores, whose vectors are
-    /// `rescored` numbers ([`Self::decoded_numbers`]). A flat scan claims what
-    /// it holds while it runs ([`Self::flat_scan`]).
-    fn batch_claim(
+    /// Reserve scratch only for participating lanes. Keep the existing
+    /// worst-case vector width across the batch for default requests.
+    fn batch_claim<'a>(
         &self,
-        queries: usize,
+        queries: impl Iterator<Item = (Option<Retrieval>, Option<&'a str>)>,
         documents: usize,
-        rescored: u64,
     ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        let (mut dense, mut lexical, mut rescored) = (0_u64, 0_u64, 0);
+        for (retrieval, attribute) in queries {
+            if retrieval != Some(Retrieval::Lexical) {
+                dense += 1;
+                rescored = rescored.max(self.decoded_numbers(attribute, RESCORED_ROWS)?);
+            }
+            if retrieval != Some(Retrieval::Vector) {
+                lexical += 1;
+            }
+        }
         let max_documents = self.published().settings().retrieval.max_documents;
         let candidate_bytes =
             (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES) as u64;
         // A selection masks rows after Lance decodes them: it does not bound them.
         // Expanded tie sets, decoded vectors and distance-kernel scratch.
-        let bytes = (queries as u64)
+        let bytes = dense
             .saturating_mul(
                 RESCORED_ROWS
                     .saturating_mul(candidate_bytes)
-                    .saturating_add(rescored.saturating_mul(8))
-                    .saturating_add(
-                        LEXICAL_CANDIDATES as u64 * 1024u64.div_ceil(50) * candidate_bytes,
-                    ),
+                    .saturating_add(rescored.saturating_mul(8)),
+            )
+            .saturating_add(
+                lexical * LEXICAL_CANDIDATES as u64 * 1024u64.div_ceil(50) * candidate_bytes,
             )
             // Includes hydrated metadata/text, typed/JSON copies and escaped
             // structured + textual MCP output through transport buffering.
@@ -405,11 +440,13 @@ impl PreparedReader {
                     (Some(shared), None) => Some(shared.clone()),
                     (None, own) => own,
                 };
-                self.check_vector_attribute(
-                    sub.vector_attribute.as_deref(),
-                    sub.vector.as_deref(),
-                    sub.vectors.as_deref(),
-                )?;
+                if sub.retrieval != Some(Retrieval::Lexical) {
+                    self.check_vector_attribute(
+                        sub.vector_attribute.as_deref(),
+                        sub.vector.as_deref(),
+                        sub.vectors.as_deref(),
+                    )?;
+                }
                 let present =
                     self.present_vector(sub.vector_attribute.as_deref(), sub.query.is_some())?;
                 Ok(crate::filter::selection_filter(sql, present))
@@ -421,7 +458,7 @@ impl PreparedReader {
             return Err(InvalidArgument);
         }
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
-            return Ok(self.nothing_admitted());
+            return Ok(self.nothing_admitted(args));
         }
         // Plan each distinct filter once. One mask fits the native request scratch;
         // charge the others while they are retained across the provider wait.
@@ -431,7 +468,6 @@ impl PreparedReader {
         let mut retained_bytes = 0;
         let mut arms = Vec::new();
         let mut documents = 0;
-        let mut rescored = 0;
         for (index, (filter, sub)) in filters.into_iter().zip(subs).enumerate() {
             let selection = if let Some(predicate) = filter {
                 let retained = if let Some(rows) = masks.get(&predicate) {
@@ -461,74 +497,92 @@ impl PreparedReader {
                 None
             };
             documents += sub.limit as usize;
-            rescored =
-                rescored.max(self.decoded_numbers(sub.vector_attribute.as_deref(), RESCORED_ROWS)?);
             arms.push((index, sub, selection));
         }
         self.stage(&mut telemetry, "predicate", start, counters);
         drop(masks);
         if arms.is_empty() {
-            return Ok(self.nothing_admitted());
+            return Ok(self.nothing_admitted(args));
         }
         if args.members.fusion.is_some() {
             documents = documents.min(args.effective_limit() as usize);
         }
-        self.current.response_claim = Some(self.batch_claim(arms.len(), documents, rescored)?);
-        let runtime = &self.providers().query_embeddings;
+        self.current.response_claim = Some(
+            self.batch_claim(
+                arms.iter()
+                    .map(|(_, sub, _)| (sub.retrieval, sub.vector_attribute.as_deref())),
+                documents,
+            )?,
+        );
         let texts: Vec<&str> = arms
             .iter()
-            .filter(|(_, sub, _)| !sub.has_dense())
+            .filter(|(_, sub, _)| sub.retrieval != Some(Retrieval::Lexical) && !sub.has_dense())
             .filter_map(|(_, sub, _)| sub.query.as_deref())
             .collect();
-        let mut work = runtime.prepare(&texts)?;
-        // A request waiting for the provider gives its slot to another and keeps
-        // its publication pin and its claim.
-        let slot = self
-            .current
-            .execution_slot
-            .clone()
-            .filter(|_| self.published().embedding().reader_live)
-            .filter(|_| work.vectors.iter().any(Result::is_err));
-        if let Some(slot) = &slot {
-            slot.release();
-        }
-        runtime
-            .complete(
-                &mut work,
-                &texts,
-                true,
-                embedding_deadline,
-                self.published().settings().dense_element,
-            )
-            .await;
-        if let Some(slot) = &slot {
-            slot.reacquire().await?;
-        }
-        let mut embedded = work.vectors.iter_mut();
+        let mut work = if texts.is_empty() {
+            None
+        } else {
+            let runtime = &self.providers().query_embeddings;
+            let mut work = runtime.prepare(&texts)?;
+            // A request waiting for the provider gives its slot to another and keeps
+            // its publication pin and its claim.
+            let slot = self
+                .current
+                .execution_slot
+                .clone()
+                .filter(|_| self.published().embedding().reader_live)
+                .filter(|_| work.vectors.iter().any(Result::is_err));
+            if let Some(slot) = &slot {
+                slot.release();
+            }
+            runtime
+                .complete(
+                    &mut work,
+                    &texts,
+                    true,
+                    embedding_deadline,
+                    self.published().settings().dense_element,
+                )
+                .await;
+            if let Some(slot) = &slot {
+                slot.reacquire().await?;
+            }
+            Some(work)
+        };
+        let mut embedded = work.iter_mut().flat_map(|work| work.vectors.drain(..));
         let mut ranked = vec![Vec::new(); subs.len()];
         let mut embedding_failed = false;
         // All arms read the same pinned indexes with the same text options.
         // Only their selected rows and any request SQL vary by arm.
         let dataset = self.dataset.clone();
         let text = TextMatch::default();
-        let prefilter =
-            arms.iter().any(|(_, sub, _)| sub.query.is_some()) && self.lexical_needs_sql(&text);
+        let prefilter = arms.iter().any(|(_, sub, _)| sub.lexical_query().is_some())
+            && self.lexical_needs_sql(&text);
         for (index, sub, selection) in arms {
             self.current.filter = selection;
-            let vector = match sub.dense_key() {
-                Some(key) => Ok(Arc::<[f32]>::from(key.as_ref())),
-                None => embedded
+            let vector = if sub.retrieval == Some(Retrieval::Lexical) {
+                None
+            } else if let Some(key) = sub.dense_key() {
+                Some(Arc::<[f32]>::from(key.as_ref()))
+            } else {
+                let result = embedded
                     .next()
-                    .map_or(Err(EmbeddingUnavailable), |vector| {
-                        std::mem::replace(vector, Err(EmbeddingUnavailable))
-                    })
+                    .ok_or(EmbeddingUnavailable)?
                     .and_then(|vector| {
                         self.validate_query(sub.vector_attribute.as_deref(), &vector)?;
                         Ok(vector)
-                    }),
+                    });
+                match result {
+                    Ok(vector) => Some(vector),
+                    Err(code) if sub.retrieval == Some(Retrieval::Vector) => return Err(code),
+                    Err(_) => {
+                        embedding_failed = true;
+                        None
+                    }
+                }
             };
-            embedding_failed |= vector.is_err();
-            let predicate = if prefilter && sub.query.is_some() {
+            let query = sub.lexical_query();
+            let predicate = if prefilter && query.is_some() {
                 Some(self.request_predicate()?)
             } else {
                 self.check_principal()?;
@@ -541,7 +595,7 @@ impl PreparedReader {
                 // the selection, whose rows routing does not change.
                 let selected = Arc::clone(self.selected_rows());
                 let lexical_lane = async {
-                    let Some(query) = &sub.query else {
+                    let Some(query) = query else {
                         return Ok(None);
                     };
                     Self::lexical(
@@ -558,7 +612,7 @@ impl PreparedReader {
                 };
                 let (start, counters) = (Instant::now(), self.mirror.counters());
                 let dense_lane = async {
-                    let Ok(vector) = &vector else {
+                    let Some(vector) = &vector else {
                         return Ok(Vec::new());
                     };
                     if sub.vector_attribute.is_none() {
@@ -586,8 +640,14 @@ impl PreparedReader {
                 (dense_rows?, lexical)
             };
             let (stage, counters) = (Instant::now(), self.mirror.counters());
-            ranked[index] =
-                self.rank_candidates(args, sub.limit as usize, dense, lexical, Default::default())?;
+            ranked[index] = self.rank_candidates(
+                args,
+                sub.limit as usize,
+                sub.retrieval,
+                dense,
+                lexical,
+                Default::default(),
+            )?;
             self.stage(&mut telemetry, "fusion", stage, counters);
         }
         // Every row was admitted by the caller's permissions and its own
@@ -607,16 +667,18 @@ impl PreparedReader {
         args: &QueryRequest,
         queries: &[&str],
         lexical_predicates: Option<(&str, &str)>,
-        text: &TextMatch,
+        text: Option<&TextMatch>,
         target: LexicalTarget<'_>,
     ) -> Vec<Result<LexicalRows>> {
+        let Some(text) = text else {
+            return vec![Ok((Vec::new(), 0, 0)); queries.len()];
+        };
         let lexical_predicate = lexical_predicates.map(|(request, _)| request);
         // What full windows of near words are checked against, over all the
         // queries of the request: the grant's rows, and its SQL where the text
         // lane needs SQL.
-        // A grant of every document has no window of near words to check, and
-        // a request without text has no lexical lane to check them for.
-        let fuzzy = text.fuzzy.is_some() && args.has_text();
+        // A grant of every document has no window of near words to check.
+        let fuzzy = text.fuzzy.is_some();
         let rights = (fuzzy && !self.every_content_row().await).then(|| FuzzyRights {
             rows: self.rows.eligible(),
             predicate: lexical_predicates.map(|(_, grant)| grant),
@@ -624,10 +686,7 @@ impl PreparedReader {
         });
         let mut results = Vec::with_capacity(queries.len());
         for query in queries {
-            // A vector without text has no lexical lane.
-            let result = if !args.has_text() {
-                Ok((Vec::new(), 0, 0))
-            } else if let LexicalTarget::Hybrid(source) = target
+            let result = if let LexicalTarget::Hybrid(source) = target
                 && args.search.vector.is_some()
                 && !fuzzy
                 && lexical_predicate.is_none()
@@ -732,6 +791,9 @@ impl PreparedReader {
     ) -> Result<()> {
         self.authorization()?;
         self.vector_dimensions(args.search.vector_attribute.as_deref())?;
+        if args.search.vector.is_some() || args.search.vectors.is_some() {
+            return Ok(());
+        }
         self.providers()
             .query_embeddings
             .complete(
@@ -762,11 +824,14 @@ impl PreparedReader {
             }
         }
         let failed = vectors.vectors.iter().any(Result::is_err);
-        // An exact search never settles for the lexical lane alone. A provider
+        // Exact and vector-only searches require every vector. A provider
         // that refused the text is named: asking again does not help. Otherwise
         // the first failure is, for the operator's log: a timeout is not a
         // missing credential or a spent limit.
-        if failed && args.search.exact == Some(true) {
+        if failed
+            && (args.search.exact == Some(true)
+                || args.members.retrieval == Some(Retrieval::Vector))
+        {
             let codes = || {
                 vectors
                     .vectors
@@ -794,7 +859,7 @@ impl PreparedReader {
                     .map(|mut rows| {
                         // Named vectors and exact or fallback scans return full keys.
                         // Match the lexical lane's key before combining raw scores.
-                        if single_source.is_some() && args.has_text() {
+                        if single_source.is_some() && ranks_text(args) {
                             for row in &mut rows {
                                 row.record = None;
                             }
@@ -808,12 +873,13 @@ impl PreparedReader {
         Ok::<_, ReaderError>((results, failed))
     }
 
-    /// An empty text lane still participates in hybrid scoring. Only a
-    /// vector-only query keeps the original distance order.
+    /// An empty text lane still participates in hybrid scoring. Explicit
+    /// single-lane requests keep their own scores independent of fusion weights.
     fn rank_candidates(
         &self,
         args: &QueryRequest,
         limit: usize,
+        retrieval: Option<Retrieval>,
         dense: Vec<Candidate>,
         lexical: Option<Vec<Candidate>>,
         (bonus, selection): (Bonus, Selection),
@@ -821,6 +887,9 @@ impl PreparedReader {
         let depth = rerank::configured(self, args.members.rerank.as_ref())
             .map_or(limit, |rerank| limit.max(rerank.settings.candidates));
         match lexical {
+            Some(rows) if retrieval == Some(Retrieval::Lexical) => {
+                crate::retrieval::lexical_only(rows, depth, &bonus, &selection)
+            }
             Some(rows) => compose(
                 dense,
                 rows,
@@ -847,8 +916,14 @@ impl PreparedReader {
             let (stage, counters) = (Instant::now(), self.mirror.counters());
             let lexical = record_lexical(telemetry, lexical?);
             let inputs = ranking::inputs(self, args, [&dense, &lexical]).await?;
-            let selected =
-                self.rank_candidates(args, k, dense, args.has_text().then_some(lexical), inputs)?;
+            let selected = self.rank_candidates(
+                args,
+                k,
+                args.members.retrieval,
+                dense,
+                ranks_text(args).then_some(lexical),
+                inputs,
+            )?;
             self.stage(telemetry, "fusion", stage, counters);
             ranked_queries.push(selected);
         }
