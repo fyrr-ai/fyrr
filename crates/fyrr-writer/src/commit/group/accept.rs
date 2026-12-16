@@ -3,9 +3,13 @@
 
 use super::{Outcome, native};
 use crate::commit::namespace::{configured_policy, next_identity};
-use crate::commit::{blocked_sources, envelope_work, open_rejections, pending, pending_of, taken};
+use crate::commit::{
+    Link, Waiting, blocked_sources, envelope_work, open_rejections, pending, pending_of, taken,
+};
+use crate::envelopes::StatusLink;
 use crate::prepare::chunk_identity;
 use crate::{Result, WriterError};
+use chrono::{DateTime, Utc};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope, chain_position};
@@ -139,11 +143,11 @@ impl RejectionFences {
         }
         Self { by_kind }
     }
-    pub(super) fn refusal(&self, envelope: &PreparedEnvelope) -> Option<&'static str> {
+    pub(super) fn refusal(&self, envelope: &impl Waiting) -> Option<&'static str> {
         let fence = self
             .by_kind
-            .get(&(envelope.source_id.clone(), envelope.kind))?;
-        (envelope.kind.is_authorization() && envelope.rejection_generation <= *fence)
+            .get(&(envelope.source_id().to_owned(), envelope.kind()))?;
+        (envelope.kind().is_authorization() && envelope.rejection_generation() <= *fence)
             .then_some("authorization_rewind_required")
     }
 }
@@ -236,68 +240,157 @@ pub(super) async fn refusal(
     markers: &RejectionFences,
     envelope: &PreparedEnvelope,
 ) -> Result<Option<&'static str>> {
+    if let Some(reason) = header_refusal(current_policy, markers, envelope) {
+        return Ok(Some(reason));
+    }
+    if let Some(reason) = body_refusal(config, head.content.is_some(), envelope)? {
+        return Ok(Some(reason));
+    }
+    let EnvelopePayload::Content(p) = &envelope.payload else {
+        return Ok(None);
+    };
+    Ok(if head.content.is_some() {
+        // Once content is published, `apply::verify_deferred` binds the
+        // staged files by digest right before scanning them; here
+        // only fragment metadata is judged so each file is fetched
+        // and hashed once per commit.
+        crate::apply::check_fragments(p)
+            .err()
+            .map(WriterError::as_str)
+    } else {
+        crate::apply::verify_files(config, envelope, p, false)
+            .await
+            .err()
+            .map(WriterError::as_str)
+    })
+}
+
+/// What [`refusal`] judges first, without the body.
+fn header_refusal(
+    current_policy: &PolicyArtifact,
+    markers: &RejectionFences,
+    envelope: &impl Waiting,
+) -> Option<&'static str> {
+    let write_api = current_policy.settings.namespace.write_api.is_some();
     // A retired source's commits are fenced.
-    Ok(
-        if current_policy
-            .retired_sources
-            .contains_key(&envelope.source_id)
-        {
-            Some(WriterError::SourceRetired.as_str())
-        } else if current_policy.settings.namespace.write_api.is_some()
-            != (envelope.source_id == fyrr_core::connector::API_SOURCE_ID)
-        {
-            // A namespace takes documents from its connectors or from the API,
-            // as it was created; the policy under the lease decides.
-            Some(if current_policy.settings.namespace.write_api.is_some() {
-                "namespace_takes_api"
-            } else {
-                "namespace_takes_connectors"
-            })
-        } else if let Some(reason) = markers.refusal(envelope) {
-            Some(reason)
-        } else if (fyrr_core::clock::now() - envelope.created_at)
+    if current_policy
+        .retired_sources
+        .contains_key(envelope.source_id())
+    {
+        Some(WriterError::SourceRetired.as_str())
+    } else if write_api != (envelope.source_id() == fyrr_core::connector::API_SOURCE_ID) {
+        // A namespace takes documents from its connectors or from the API,
+        // as it was created; the policy under the lease decides.
+        Some(if write_api {
+            "namespace_takes_api"
+        } else {
+            "namespace_takes_connectors"
+        })
+    } else if let Some(reason) = markers.refusal(envelope) {
+        Some(reason)
+    } else {
+        (fyrr_core::clock::now() - envelope.created_at())
             .to_std()
             .is_ok_and(|age| age > MAX_ENVELOPE_AGE)
-        {
-            Some("envelope_expired")
-        } else {
-            // A permission envelope is weighed by its own roots and bytes, which
-            // its worker bounded, from the first publication on.
-            let (work, bytes) = envelope_work(config, envelope)?;
-            let over = (head.content.is_some() || envelope.kind == SyncKind::Permissions)
-                && (work > fyrr_storage::group_max_rows()
-                    || bytes > config.writer.commit.group_max_bytes.as_u64());
-            if over {
-                Some("envelope_bounds_exceeded")
-            } else if let EnvelopePayload::Content(p) = &envelope.payload {
-                if p.embedding != config.embedding.identity() || p.chunk_profile != chunk_identity()
-                {
-                    Some("envelope_profile_mismatch")
-                } else if head.content.is_some() {
-                    // Once content is published, `apply::verify_deferred` binds the
-                    // staged files by digest right before scanning them; here
-                    // only fragment metadata is judged so each file is fetched
-                    // and hashed once per commit.
-                    crate::apply::check_fragments(p)
-                        .err()
-                        .map(WriterError::as_str)
-                } else {
-                    crate::apply::verify_files(config, envelope, p, false)
-                        .await
-                        .err()
-                        .map(WriterError::as_str)
-                }
-            } else if let EnvelopePayload::Permissions(p) = &envelope.payload {
+            .then_some("envelope_expired")
+    }
+}
+
+/// What [`refusal`] judges of the body, before any staged file of content.
+fn body_refusal(
+    config: &Config,
+    published: bool,
+    envelope: &PreparedEnvelope,
+) -> Result<Option<&'static str>> {
+    // A permission envelope is weighed by its own roots and bytes, which
+    // its worker bounded, from the first publication on.
+    let (work, bytes) = envelope_work(config, envelope)?;
+    let over = (published || envelope.kind == SyncKind::Permissions)
+        && (work > fyrr_storage::group_max_rows()
+            || bytes > config.writer.commit.group_max_bytes.as_u64());
+    Ok(if over {
+        Some("envelope_bounds_exceeded")
+    } else {
+        match &envelope.payload {
+            EnvelopePayload::Content(p) => (p.embedding != config.embedding.identity()
+                || p.chunk_profile != chunk_identity())
+            .then_some("envelope_profile_mismatch"),
+            EnvelopePayload::Permissions(p) => {
                 let mut seen = BTreeSet::new();
                 p.documents
                     .iter()
                     .any(|d| !seen.insert(d.root_id.as_str()))
                     .then_some(WriterError::EnvelopeInvalid.as_str())
-            } else {
-                None
             }
-        },
-    )
+            _ => None,
+        }
+    })
+}
+
+/// What [`idle`] keeps of a waiting envelope: what [`waits`] reads, and no body.
+struct IdleLink<const FIRST: bool> {
+    link: StatusLink,
+    sequence: u64,
+    rejection_generation: u32,
+    created_at: DateTime<Utc>,
+    complete_read: bool,
+    publishes: bool,
+    /// The last part of a members snapshot.
+    snapshot: bool,
+    /// [`body_refusal`] before the first content. Content that publishes nothing has
+    /// no staged file to judge beyond it.
+    body: Result<Option<&'static str>>,
+}
+
+impl<const FIRST: bool> Link for IdleLink<FIRST> {
+    fn read(config: &Config, envelope: PreparedEnvelope) -> Self {
+        let publishes = crate::commit::publishes(&envelope);
+        Self {
+            link: StatusLink::from(&envelope),
+            sequence: envelope.sequence,
+            rejection_generation: envelope.rejection_generation,
+            created_at: envelope.created_at,
+            complete_read: crate::apply::complete_read(&envelope),
+            publishes,
+            snapshot: matches!(&envelope.payload, EnvelopePayload::Members(p) if p.last),
+            // One that publishes is never judged by `waits`.
+            body: if !FIRST || publishes {
+                Ok(None)
+            } else {
+                body_refusal(config, false, &envelope)
+            },
+        }
+    }
+    fn id(&self) -> &str {
+        self.link.id()
+    }
+    fn source_id(&self) -> &str {
+        self.link.source_id()
+    }
+    fn kind(&self) -> SyncKind {
+        self.link.kind()
+    }
+    fn previous(&self) -> Option<&String> {
+        self.link.previous()
+    }
+    fn lease_generation(&self) -> u64 {
+        self.link.lease_generation()
+    }
+}
+
+impl<const FIRST: bool> Waiting for IdleLink<FIRST> {
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    fn rejection_generation(&self) -> u32 {
+        self.rejection_generation
+    }
+    fn created_at(&self) -> DateTime<Utc> {
+        self.created_at
+    }
+    fn complete_read(&self) -> bool {
+        self.complete_read
+    }
 }
 
 /// The part before `envelope` of its listing or members snapshot, the link
@@ -446,16 +539,16 @@ pub(crate) async fn idle(
         || !crate::envelopes::purged_envelopes(config, policy)
             .await?
             .is_empty()
-        || !waits(
-            config,
-            head,
-            policy,
-            crate::membership::inputs(&identity)?,
-            &pending_of(config, head, Some(policy), read, false).await?,
-        )
-        .await?
-        || configured_policy(config, policy)?.is_some()
     {
+        return Ok(false);
+    }
+    let inputs = crate::membership::inputs(&identity)?;
+    let waiting = if head.content.is_none() {
+        waits::<true>(config, head, policy, inputs, read).await?
+    } else {
+        waits::<false>(config, head, policy, inputs, read).await?
+    };
+    if !waiting || configured_policy(config, policy)?.is_some() {
         return Ok(false);
     }
     Ok(!native::interrupted_after(config, head, pins)
@@ -463,7 +556,7 @@ pub(crate) async fn idle(
         .unwrap_or(false))
 }
 
-/// Whether `pending` changes nothing a commit would publish: it is only content
+/// Whether the pending log changes nothing a commit would publish: it is only content
 /// that a commit holds back and does not judge, of sources with a rejected
 /// authorization read that no published one replaced; or, before the first
 /// content, also permissions, members and listing envelopes and content that
@@ -471,46 +564,48 @@ pub(crate) async fn idle(
 /// for rows to be checked against; a members snapshot and content that publishes
 /// nothing have no manifest to be recorded as applied in, so they stay pending,
 /// the snapshot once its identity `inputs` are published.
-async fn waits(
+async fn waits<const FIRST: bool>(
     config: &Config,
     head: &ServingHead,
     policy: &PolicyArtifact,
     inputs: &[IdentityInput],
-    pending: &[PreparedEnvelope],
+    read: &mut crate::commit::Read,
 ) -> Result<bool> {
+    let pending = &pending_of::<IdleLink<FIRST>>(config, head, Some(policy), read, false).await?;
     if pending.is_empty() {
         return Ok(true);
     }
-    let published = head.content.is_some();
-    if published && pending.iter().any(|e| e.kind != SyncKind::Content) {
+    if !FIRST && pending.iter().any(|e| e.kind() != SyncKind::Content) {
         return Ok(false);
     }
     let taken = taken(config, head).await?;
     let reads: Vec<_> = pending.iter().collect();
     let blocked = blocked_sources(&open_rejections(&taken.open_rejections, &reads), policy);
-    if published {
-        return Ok(pending.iter().all(|e| blocked.contains(&e.source_id)));
+    if !FIRST {
+        return Ok(pending.iter().all(|e| blocked.contains(e.source_id())));
     }
     if pending
         .iter()
-        .any(|e| crate::commit::publishes(e) && !blocked.contains(&e.source_id))
+        .any(|e| e.publishes && !blocked.contains(e.source_id()))
     {
         return Ok(false);
     }
     // The newest complete snapshot of each source is the one its input holds.
     let mut snapshots = BTreeMap::new();
     for e in pending {
-        if matches!(&e.payload, EnvelopePayload::Members(p) if p.last)
+        if e.snapshot
             && snapshots
-                .get(&e.source_id)
-                .is_none_or(|n: &&PreparedEnvelope| n.sequence < e.sequence)
+                .get(e.source_id())
+                .is_none_or(|n: &&IdleLink<FIRST>| n.sequence < e.sequence)
         {
-            snapshots.insert(&e.source_id, e);
+            snapshots.insert(e.source_id(), e);
         }
     }
     if snapshots.values().any(|e| {
         !inputs.iter().any(|i| {
-            i.kind == IdentityInputKind::Source && i.id == e.source_id && i.read_at == e.created_at
+            i.kind == IdentityInputKind::Source
+                && i.id == e.source_id()
+                && i.read_at == e.created_at
         })
     }) {
         return Ok(false);
@@ -520,12 +615,9 @@ async fn waits(
     // leaves it as it is.
     for envelope in pending
         .iter()
-        .filter(|e| e.kind != SyncKind::Content || !blocked.contains(&e.source_id))
+        .filter(|e| e.kind() != SyncKind::Content || !blocked.contains(e.source_id()))
     {
-        if refusal(config, head, policy, &fences, envelope)
-            .await?
-            .is_some()
-        {
+        if header_refusal(policy, &fences, envelope).is_some() || envelope.body?.is_some() {
             return Ok(false);
         }
     }
@@ -550,6 +642,7 @@ mod tests {
         let (config, root) = crate::lease::tests::created("accept-dup-perms").await;
         let (store, ns) = namespace_store(&config).unwrap();
 
+        let mut initial = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         // Seed a real first publication via `commit_until_stopped` so later
         // permissions envelopes run against a live table (without
         // `accept::refusal`, `apply::permissions` aborts the commit with
@@ -653,6 +746,16 @@ mod tests {
             )
             .await
             .unwrap();
+
+        // Before the first publication, permissions normally wait. A duplicate
+        // root must still wake the committer after the idle check drops the body.
+        initial.rejected_envelope_ids.push(seed.envelope_id.clone());
+        let policy = crate::io::policy(&config, &initial).await.unwrap();
+        assert!(
+            !waits::<true>(&config, &initial, &policy, &[], &mut Default::default())
+                .await
+                .unwrap()
+        );
 
         let (receipt, _) = crate::commit::commit_until_stopped(&config, false, None, None)
             .await

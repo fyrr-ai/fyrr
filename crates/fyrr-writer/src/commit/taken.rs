@@ -1,6 +1,6 @@
 //! What the served head took of each chain: its watermarks.
 
-use super::{Read, pending_of, previous_manifest};
+use super::{Read, Waiting, pending_of, previous_manifest};
 use crate::prepare::chunk_identity;
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
@@ -33,7 +33,7 @@ impl Taken {
         advance(&mut chains, &head.rejected_envelope_ids);
         Self {
             chains,
-            open_rejections: open_rejections(&head.rejected_envelope_ids, &[]),
+            open_rejections: open_rejections::<PreparedEnvelope>(&head.rejected_envelope_ids, &[]),
         }
     }
 
@@ -95,9 +95,9 @@ pub(crate) fn advance<'a>(chains: &mut Chains, ids: impl IntoIterator<Item = &'a
 /// [`ContentManifest::open_rejections`] holds them: a newer generation starts where
 /// the older one was left, so only the newest counts, and of that its oldest, where
 /// the replacement starts, and its newest.
-pub(crate) fn open_rejections<'a>(
+pub(crate) fn open_rejections<'a, W: Waiting>(
     ids: impl IntoIterator<Item = &'a String>,
-    reads: &[&PreparedEnvelope],
+    reads: &[&W],
 ) -> Vec<String> {
     let mut newest = BTreeMap::<_, (u32, BTreeSet<(u64, &String)>)>::new();
     for id in ids {
@@ -122,11 +122,11 @@ pub(crate) fn open_rejections<'a>(
 /// Whether a read among `reads` replaces the rejection at `rejected`: a complete
 /// read of its source and kind, of a newer rejection generation. A published
 /// read replaces one, never a cursor.
-pub(super) fn replaced(rejected: &ChainPosition, reads: &[&PreparedEnvelope]) -> bool {
+pub(super) fn replaced<W: Waiting>(rejected: &ChainPosition, reads: &[&W]) -> bool {
     reads.iter().any(|e| {
-        (e.source_id.as_str(), e.kind) == (rejected.source_id, rejected.kind)
-            && e.rejection_generation > rejected.rejection_generation
-            && crate::apply::complete_read(e)
+        (e.source_id(), e.kind()) == (rejected.source_id, rejected.kind)
+            && e.rejection_generation() > rejected.rejection_generation
+            && e.complete_read()
     })
 }
 
@@ -273,7 +273,8 @@ pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
 
 /// Whether a permission or member envelope waits after what `head`'s manifest took.
 pub(crate) async fn authorization_pending(config: &Config, head: &ServingHead) -> Result<bool> {
-    let pending = pending_of(config, head, None, &mut Read::default(), true).await?;
+    let pending =
+        pending_of::<PreparedEnvelope>(config, head, None, &mut Read::default(), true).await?;
     Ok(pending
         .iter()
         .any(|envelope| envelope.kind.is_authorization()))

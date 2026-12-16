@@ -1,6 +1,6 @@
 //! The envelope log: what the committer reads of it, and how.
 
-use super::{confirmed, taken};
+use super::{Waiting, confirmed, taken};
 use crate::{Result, WriterError};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
@@ -117,13 +117,14 @@ impl Read {
 /// [`pending`], with the policy of `head` when the caller has read it, reading only
 /// what `read` does not tell of the listing; with `authorization`, only the
 /// authorization envelopes, a partial read that leaves the pending gauge as it is.
-pub(super) async fn pending_of(
+/// It keeps of each what `L` does: beyond that, `read` holds the only bodies.
+pub(super) async fn pending_of<L: Waiting>(
     config: &Config,
     head: &ServingHead,
     policy: Option<&PolicyArtifact>,
     read: &mut Read,
     authorization: bool,
-) -> Result<Vec<PreparedEnvelope>> {
+) -> Result<Vec<L>> {
     let (store, root) = namespace_store(config)?;
     let known = taken(config, head).await?;
     let listed: Vec<_> = store
@@ -139,46 +140,47 @@ pub(super) async fn pending_of(
         .filter(|object| !read.has(object, authorization))
         .cloned()
         .collect();
-    let (fresh, unreadable) =
-        read_envelopes_held(config, &unread, |path, held| (path.clone(), held)).await?;
+    let mut foreign = false;
+    let (fresh, unreadable) = read_envelopes_held(config, &unread, |path, held| {
+        let envelope = &held.value;
+        // Nothing is held from the first one of another namespace on.
+        foreign |= envelope.namespace != config.namespace.name;
+        if foreign {
+            return (path.clone(), None);
+        }
+        // One stored under another name is taken by the ID it holds.
+        let taken = known.contains(&envelope.envelope_id);
+        let passed = taken || (authorization && !envelope.kind.is_authorization());
+        read.hold(&listed[path], &held, taken, passed);
+        (path.clone(), (!passed).then(|| L::read(config, held.value)))
+    })
+    .await?;
+    if foreign {
+        return Err(WriterError::EnvelopeNamespaceInvalid);
+    }
     let mut fresh: BTreeMap<_, _> = fresh.into_iter().collect();
     let mut result = Vec::new();
     for (path, object) in &listed {
-        let envelope = match fresh.remove(path) {
-            Some(held) => {
-                let envelope = &held.value;
-                if envelope.namespace != config.namespace.name {
-                    return Err(WriterError::EnvelopeNamespaceInvalid);
-                }
-                // One stored under another name is taken by the ID it holds.
-                let taken = known.contains(&envelope.envelope_id);
-                let passed = taken || (authorization && !envelope.kind.is_authorization());
-                read.hold(object, &held, taken, passed);
-                if passed {
-                    continue;
-                }
-                held.value
-            }
-            None => match read.get(object) {
-                Some(Kept::Body(envelope)) => {
-                    if envelope.namespace != config.namespace.name {
-                        return Err(WriterError::EnvelopeNamespaceInvalid);
-                    }
-                    if known.contains(&envelope.envelope_id)
-                        || (authorization && !envelope.kind.is_authorization())
-                    {
-                        continue;
-                    }
-                    (**envelope).clone()
-                }
-                // Passed over, or it does not parse.
-                _ => continue,
-            },
+        if let Some(envelope) = fresh.remove(path) {
+            result.extend(envelope);
+            continue;
+        }
+        // Passed over, or it does not parse.
+        let Some(Kept::Body(envelope)) = read.get(object) else {
+            continue;
         };
-        result.push(envelope);
+        if envelope.namespace != config.namespace.name {
+            return Err(WriterError::EnvelopeNamespaceInvalid);
+        }
+        if known.contains(&envelope.envelope_id)
+            || (authorization && !envelope.kind.is_authorization())
+        {
+            continue;
+        }
+        result.push(L::read(config, (**envelope).clone()));
     }
     let mut result = confirmed(config, head, policy, result, &unreadable, &known).await?;
-    result.sort_by(|a, b| (&a.source_id, a.sequence).cmp(&(&b.source_id, b.sequence)));
+    result.sort_by(|a: &L, b| (a.source_id(), a.sequence()).cmp(&(b.source_id(), b.sequence())));
     if !authorization {
         crate::telemetry::pending_envelopes(&config.namespace.name, result.len());
     }

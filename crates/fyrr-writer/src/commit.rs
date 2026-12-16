@@ -36,8 +36,8 @@ mod taken;
 #[cfg(test)]
 use chain::walk;
 pub(crate) use chain::{
-    Chain, Facts, Link, State, chains, chains_of, classify, confirmed, delivered_since_read,
-    every_chain, named_by, publishes,
+    Chain, Facts, Link, State, Waiting, chains, chains_of, classify, confirmed,
+    delivered_since_read, every_chain, named_by, publishes,
 };
 pub(crate) use copy::copy;
 pub(crate) use direct::{GAP, Queue, TURN, Write, direct};
@@ -324,11 +324,12 @@ pub(crate) async fn drain_authorization(
     let mut groups = 0;
     loop {
         // As before: the links a walk read by ID may be of any kind.
-        let remaining: Vec<_> = pending_of(config, &lease.head().await?, None, read, true)
-            .await?
-            .into_iter()
-            .filter(|e| e.kind.is_authorization())
-            .collect();
+        let remaining: Vec<_> =
+            pending_of::<PreparedEnvelope>(config, &lease.head().await?, None, read, true)
+                .await?
+                .into_iter()
+                .filter(|e| e.kind.is_authorization())
+                .collect();
         if remaining.is_empty() {
             return Ok(groups);
         }
@@ -803,7 +804,7 @@ mod taken_tests {
         let mut open = Vec::new();
         for (sequence, generation) in [(1, 0), (4, 0), (2, 0), (3, 0)] {
             open.push(at("a", Content, sequence, generation));
-            open = open_rejections(&open, &[]);
+            open = open_rejections::<PreparedEnvelope>(&open, &[]);
         }
         assert_eq!(open, [at("a", Content, 1, 0), at("a", Content, 4, 0)]);
         open.push(at("a", Permissions, 9, 2));
@@ -811,7 +812,7 @@ mod taken_tests {
         open.push(at("a", Content, 7, 1));
         open.push(format!("env-{}", "0".repeat(32)));
         assert_eq!(
-            open_rejections(&open, &[]),
+            open_rejections::<PreparedEnvelope>(&open, &[]),
             [
                 at("a", Content, 7, 1),
                 at("a", Permissions, 9, 2),
