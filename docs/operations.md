@@ -641,6 +641,11 @@ Then delete the `[[sources]]` block of the source. While the file has it, every
 `fyrr writer sync` that includes the source reports `source_retired` for it and
 exits 1 (the other sources sync), and `fyrr writer status` warns
 `retired_source_configured` and lists it in `retired_sources_configured`.
+Retire or purge a source before you delete its block, and do not change a
+source's `permissions` mode: a source the file no longer names, or makes
+`fixed`, keeps its stored member and permission reads, which then grant
+nothing, and `fyrr writer status` warns `unsynced_source_inputs` and lists it
+in `unsynced_sources` ([sources](configuration.md#sources)).
 
 ### Blocked sources
 

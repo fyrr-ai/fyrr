@@ -8,7 +8,7 @@ mod published;
 
 pub(crate) use api_keys::usable_api_keys;
 pub(crate) use gate::{awaited, clears_directory, directory_bound, pending, running};
-pub(crate) use input::{entry, inputs, referenced};
+pub(crate) use input::{entry, inputs, referenced, unsynced};
 pub(crate) use published::{
     container_grants_of, published_container_grants, published_members_equal,
 };
@@ -27,6 +27,9 @@ use std::collections::BTreeMap;
 /// of the objects written here: the epoch grows with every holder, so a delete
 /// that an older one sent cannot hit them, whenever it lands. The identity's own
 /// generation does not: a change of the inputs alone leaves it where it is.
+///
+/// The inputs of a source that the configuration does not hold with
+/// `permissions = "sync"` are kept and give no right ([`unsynced`]).
 ///
 /// `written` is a directory snapshot the caller has just stored, with the digest
 /// of what it stored: the directory input of that digest is taken from it, not
@@ -88,11 +91,17 @@ pub(crate) async fn build(
         configured.recovery = recovery.cloned();
     }
     let written = written.map(|(snapshot, digest, _)| (snapshot, digest));
+    // The inputs of a source that no longer syncs stay, and give no right.
+    let granting: Vec<IdentityInput> = inputs
+        .iter()
+        .filter(|input| !unsynced(input, config))
+        .cloned()
+        .collect();
     grants::derive(
         config,
         store,
         &root,
-        &inputs,
+        &granting,
         verified,
         written,
         &mut configured,

@@ -48,8 +48,27 @@ pub(crate) fn referenced(identity: &IdentityArtifact) -> Result<Vec<&IdentityInp
 /// Whether `input` is a principal or permission snapshot of a retired source,
 /// which is no identity input.
 pub(super) fn retired(input: &IdentityInput, policy: &PolicyArtifact) -> bool {
-    let source = input.id.strip_prefix("permissions:").unwrap_or(&input.id);
-    input.kind == IdentityInputKind::Source && policy.retired_sources.contains_key(source)
+    source_of(input).is_some_and(|source| policy.retired_sources.contains_key(source))
+}
+
+/// Whether `input` is a principal or permission snapshot of a source that the
+/// configuration does not hold with `permissions = "sync"`: one made `fixed`,
+/// or removed without a retire. Its rights were scoped by the source's ID,
+/// which its tokens no longer are, so it gives none; it stays stored, and a
+/// source made `sync` again takes it until its next read.
+pub(crate) fn unsynced(input: &IdentityInput, config: &Config) -> bool {
+    source_of(input).is_some_and(|source| {
+        !config
+            .sources
+            .iter()
+            .any(|s| s.id == source && s.permissions == fyrr_core::config::PermissionsMode::Sync)
+    })
+}
+
+/// The source of a principal or permission snapshot input.
+fn source_of(input: &IdentityInput) -> Option<&str> {
+    (input.kind == IdentityInputKind::Source)
+        .then(|| input.id.strip_prefix("permissions:").unwrap_or(&input.id))
 }
 
 /// Member snapshots read and verified in a build, by the ID, object and digest

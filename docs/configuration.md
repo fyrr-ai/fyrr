@@ -183,6 +183,20 @@ only one mode (Notion and local files are always `fixed`) refuse the other.
 The [connector pages](connectors/README.md) list each provider's `settings`
 and `scope`.
 
+A source's `permissions` mode is fixed for its life. The rows of a `sync`
+source carry readers scoped by its `id`, and its stored member and permission
+reads grant those readers. Once the file makes such a source `fixed`, or no
+longer names it without [`writer source retire`](operations.md#retiring-and-purging-sources),
+those stored reads grant nothing from the next commit or directory sync on;
+they stay stored. Its rows that still carry the scoped readers are then read
+by no one until they are published again or the source is retired, and
+`writer status` warns `unsynced_source_inputs` and lists the source in
+`unsynced_sources`. To change the mode, purge the source
+(`writer source purge SOURCE --confirm`) and sync it under a new `id`; to
+remove a source, retire or purge it before deleting its block. Making the
+source `sync` again grants its stored reads again until its next members and
+permission reads replace them.
+
 ## Example
 
 `config/fyrr.example.toml` is a configuration-validation example: it shows
