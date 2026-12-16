@@ -3,7 +3,7 @@
 [fixture]
 sources = false
 reader_live = false
-env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_OPERATOR = "diff-operator-token" }
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_ALL_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000052", FYRR_TEST_OPERATOR = "diff-operator-token" }
 append = """
 [namespace.write_api]
 open = false
@@ -15,6 +15,10 @@ roles = ["write"]
 name = "reader"
 key = { env = "FYRR_TEST_READ_KEY" }
 readers = ["grp:allow"]
+[[identity.api_keys]]
+name = "all"
+key = { env = "FYRR_TEST_ALL_KEY" }
+readers = ["grp:allow", "grp:deny"]
 [writer]
 threads = 2
 [writer.serve]
@@ -65,6 +69,21 @@ snapshot = false
 [[step]]
 name = "rank one hit"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj", limit = 1, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "rank a strict BM25 page"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { query = "čaj med", retrieval = "lexical", limit = 1, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "rank a tied BM25 page"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { query = "čaj", retrieval = "lexical", limit = 2, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "rank a restricted BM25 page"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj med", retrieval = "lexical", limit = 1, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
 snapshot = false
 
 [[step]]
@@ -123,3 +142,11 @@ why = "The first publication has no record or URI segment."
 [[expect]]
 match = '^stop the writer \| state\.history: \["#1 v14 rows=4 files=23 deletions=0 "\] -> \["#1 v12 rows=4 files=19 deletions=0 "\]$'
 why = "Same rows and deletions with two fewer initial versions and four fewer files per indexed fragment."
+
+[[expect]]
+match = '^rank a strict BM25 page \| answer\.metadata\.telemetry\.lexical_candidates_fetched: 4 -> 2$'
+why = "One extra score proves that the top hit is unique."
+
+[[expect]]
+match = '^rank a tied BM25 page \| answer\.metadata\.telemetry\.lexical_candidates_fetched: 4 -> 7$'
+why = "A tie for second place requires the original four-row search after the three-row probe."
