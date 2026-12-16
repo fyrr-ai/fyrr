@@ -229,7 +229,9 @@ impl Scheduler {
                     self.warm.next = Instant::now();
                     return;
                 }
-                Ok(Err(reason)) => asked = self.warm.failed(reason, self.template.as_ref()),
+                Ok(Err(reason)) if !superseded => {
+                    asked = self.warm.failed(reason, self.template.as_ref());
+                }
                 _ => {}
             }
             if superseded {
