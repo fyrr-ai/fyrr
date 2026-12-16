@@ -191,6 +191,7 @@ pub(crate) struct PublicationResources {
     /// Publication-scoped full-text scan statistics, shared by this
     /// publication's workers and dropped with them.
     pub(crate) fts_indexes: FtsIndexCache,
+    pub(crate) contains_scans: crate::tools::ContainsScans,
     /// The tokenizers of the publication's analyzers, shared by its workers.
     pub(crate) tokenizers: crate::excerpt::Tokenizers,
     pub(crate) mirror_pin: Arc<MirrorLease>,
@@ -223,6 +224,7 @@ impl PublicationResources {
             indexes,
             content_rows: ContentRows::default(),
             fts_indexes: FtsIndexCache::default(),
+            contains_scans: Default::default(),
             tokenizers: crate::excerpt::Tokenizers::default(),
             mirror_pin,
             native_session,

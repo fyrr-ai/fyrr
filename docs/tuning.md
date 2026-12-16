@@ -807,6 +807,12 @@ position a row can hold: half the chunk profile's `max_unit_bytes`, 8,192 at the
 default 16,384. That amount is counted once per index partition the scan
 searches.
 
+On a fully warm reader, overlapping requests can share one scan and its
+memory claim for an identical `contains` condition on the same publication
+and the same cached grant. Budget for separate scans when an earlier filter
+narrows the input or the conditions differ. Each request keeps its own
+deadline and final authorization check.
+
 Measured on the heap of one scan:
 - A match held 157 bytes and about 8 per frequency slot: 650 bytes at 33 to 64
   terms, 1,171 at 65.
