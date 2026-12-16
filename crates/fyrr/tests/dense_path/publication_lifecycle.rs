@@ -725,15 +725,28 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
         .config
         .namespace
         .name;
-    let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let metrics = reserve.local_addr().unwrap();
-    drop(reserve);
+    let status = super::hosts::command(&commit, &["writer", "status"]);
+    let reads = status["source_reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 2);
+    // A restart finds these reads still within their intervals. Neither a
+    // skip nor another source's later success may replace the oldest stamp.
+    fyrr_core::clock::advance(std::time::Duration::from_secs(5)).unwrap();
+    let metrics = free_address();
     let mut text = std::fs::read_to_string(&worker).unwrap();
+    for id in ["other-source", "retired-source"] {
+        text.push_str(&format!(
+            "\n[[sources]]\nid='{id}'\ntype='incremental-test'\npermissions='sync'\n\
+            intervals={{ permissions='5m' }}\nscope={{ fixture='{}' }}\n",
+            root.join("empty.json").display()
+        ));
+    }
+    std::fs::write(root.join("empty.json"), r#"{"epoch":0}"#).unwrap();
     text.push_str(&format!(
         "\n[writer.commit]\ncoalescing_timer='1s'\n[writer.serve]\nmetrics_listen='{metrics}'\n"
     ));
     let service = root.join("service.toml");
     std::fs::write(&service, text).unwrap();
+    super::hosts::command(&service, &["writer", "source", "retire", "retired-source"]);
     input(
         &root,
         json!({"epoch":1,"content":[[doc("healthy","r1","fixture document 1")]]}),
@@ -742,27 +755,25 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
     command.args(["writer", "serve", "--jobs", "1"]);
     let mut process =
         super::hosts::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
-    let client = reqwest::Client::new();
-    let body = wait_until_async(
-        "the metrics show a published round",
-        std::time::Duration::from_secs(60),
-        std::time::Duration::from_millis(100),
-        async || {
-            let request = client
-                .get(format!("http://{metrics}/metrics"))
-                .timeout(std::time::Duration::from_secs(5));
-            let body = match request.send().await {
-                Ok(response) => response.text().await.unwrap_or_default(),
-                Err(error) => return Err(error.to_string()),
-            };
-            if body.contains("fyrr_writer_commit_rounds_total{outcome=\"published\"} ") {
-                Ok(body)
-            } else {
-                Err(body)
-            }
-        },
-    )
+    let body = super::hosts::writer_metrics(metrics, |body| {
+        body.contains("fyrr_writer_commit_rounds_total{outcome=\"published\"} ")
+            && body.contains("fyrr_writer_missing_source_reads{kind=\"permissions\"} 0\n")
+    })
     .await;
+    for read in reads {
+        let kind = read["kind"].as_str().unwrap();
+        let at =
+            chrono::DateTime::parse_from_rfc3339(read["last_read_at"].as_str().unwrap()).unwrap();
+        for line in [
+            format!(
+                "fyrr_writer_oldest_source_read_timestamp_seconds{{kind=\"{kind}\"}} {}\n",
+                at.timestamp()
+            ),
+            format!("fyrr_writer_missing_source_reads{{kind=\"{kind}\"}} 0\n"),
+        ] {
+            assert!(body.contains(&line), "{line}\n{body}");
+        }
+    }
     Command::new("kill")
         .args(["-TERM", &process.child().id().to_string()])
         .status()
@@ -780,6 +791,8 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
         "healthy",
         "fixture document",
         "incremental",
+        "other-source",
+        "retired-source",
     ] {
         assert!(!body.contains(private), "{private}\n{body}");
     }

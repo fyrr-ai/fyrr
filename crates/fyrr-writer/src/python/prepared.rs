@@ -63,8 +63,8 @@ pub(super) async fn prepared_kind(
     let (config, source) = kind_config(loaded, source_id, kind).await?;
     // A kind that is not due takes no lease and lists no envelopes: the head
     // and its cursor, which are read, show it. The lease decides the rest.
-    if due && let Some(next) = state::idle_until(&config, &source, kind, cache).await? {
-        return Ok(not_due(kind, Some(next)));
+    if due && let Some(skipped) = state::idle_until(&config, &source, kind, cache).await? {
+        return Ok(skipped);
     }
     let mut embedding = None;
     let result = crate::sync_lease::CursorLease::with(&config, &source.id, kind, |lease| {
@@ -200,7 +200,7 @@ impl Preparation<'_> {
         let (mut state, skip_not_due, replaces_rejection) =
             preparation.cursor_state(&pending, due).await?;
         if skip_not_due {
-            return Ok(not_due(kind, state::next_due(source, kind, &state)));
+            return Ok(not_due(kind, &state, state::next_due(source, kind, &state)));
         }
         preparation.backpressure(&pending, full)?;
         if full {
@@ -274,6 +274,7 @@ impl Preparation<'_> {
         let next_due = state::next_due(source, kind, &state);
         let Some(cache) = &*embedding else {
             return Ok(KindOutcome {
+                last_read_at: kind.is_authorization().then_some(state.updated_at),
                 next_due,
                 ..KindOutcome::read(kind, stats)
             });
@@ -291,9 +292,14 @@ impl Preparation<'_> {
 }
 
 /// A kind that is not due, and when the schedule makes it due again.
-fn not_due(kind: SyncKind, next_due: Option<chrono::DateTime<chrono::Utc>>) -> KindOutcome {
+fn not_due(
+    kind: SyncKind,
+    state: &CursorState,
+    next_due: Option<chrono::DateTime<chrono::Utc>>,
+) -> KindOutcome {
     KindOutcome {
         skipped: Some(crate::sync::Skipped::IntervalNotDue),
+        last_read_at: kind.is_authorization().then_some(state.updated_at),
         next_due,
         ..KindOutcome::read(kind, KindStats::default())
     }

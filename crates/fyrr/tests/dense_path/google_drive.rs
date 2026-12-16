@@ -647,24 +647,72 @@ async fn google_drive_quarantine_and_permission_read_failure_keeps_rights_on_sto
             json!({"match":{"path":"/files/drive-eng/permissions$"},"status":403,"reason":"insufficientFilePermissions"}),
         )
         .await;
-    drive.refused(&worker, &["--kind", "permissions"]);
+    // Make both reads due. A fresh service cannot claim a timestamp for
+    // the failed kind, even when the very same worker completed members.
+    let metrics = free_address();
+    let text = std::fs::read_to_string(&worker).unwrap();
+    std::fs::write(
+        &worker,
+        format!("{text}\n[writer.serve]\ncommitter=false\nmetrics_listen='{metrics}'\n"),
+    )
+    .unwrap();
+    fyrr_core::clock::advance(Duration::from_secs(301)).unwrap();
+    let mut serve = worker_command(&worker);
+    serve
+        .env("FYRR_TEST_GDRIVE_KEY", &drive.key)
+        .env("NO_PROXY", "127.0.0.1")
+        .args(["writer", "serve", "--jobs", "1"]);
+    let mut process = super::hosts::CommitProcess::from_command(serve, Default::default());
+    let body = super::hosts::writer_metrics(metrics, |body| {
+        body.contains("fyrr_writer_missing_source_reads{kind=\"members\"} 0\n")
+    })
+    .await;
+    assert!(
+        body.contains("fyrr_writer_missing_source_reads{kind=\"permissions\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("fyrr_writer_oldest_source_read_timestamp_seconds{kind=\"permissions\"} 0\n"),
+        "{body}"
+    );
     publish(&commit);
     assert!(readable(&worker, "good"));
 
-    // A later successful read changes nothing visible, and the writer still
-    // reports when each source's permissions were last read.
-    drive.synced(&worker, &["--kind", "permissions"]);
-    publish(&commit);
-    assert!(readable(&worker, "good"));
-    let status = command(&commit, &["writer", "status"]);
-    assert!(
-        status["source_reads"]
+    // The retry reads the same grants. A successful read with no changes
+    // must advance freshness even before any commit.
+    let retry = fyrr_core::clock::now().timestamp() + 61;
+    fyrr_core::clock::advance(Duration::from_secs(61)).unwrap();
+    let body = super::hosts::writer_metrics(metrics, |body| {
+        body.contains("fyrr_writer_missing_source_reads{kind=\"permissions\"} 0\n")
+    })
+    .await;
+    Command::new("kill")
+        .args(["-TERM", &process.child().id().to_string()])
+        .status()
+        .unwrap();
+    let result = process.finish();
+    assert!(result.status.success(), "{}", report(&result));
+    let permission_read = || {
+        let status = command(&commit, &["writer", "status"]);
+        let read = status["source_reads"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|read| read["source_id"] == "drive" && read["kind"] == "permissions"),
-        "{status}"
+            .find(|read| read["source_id"] == "drive" && read["kind"] == "permissions")
+            .unwrap();
+        chrono::DateTime::parse_from_rfc3339(read["last_read_at"].as_str().unwrap()).unwrap()
+    };
+    let success = permission_read();
+    assert!(success.timestamp() >= retry);
+    assert!(
+        body.contains(&format!(
+            "fyrr_writer_oldest_source_read_timestamp_seconds{{kind=\"permissions\"}} {}\n",
+            success.timestamp()
+        )),
+        "{body}"
     );
+    publish(&commit);
+    assert!(readable(&worker, "good"));
 
     // The reader leaves the shared drive and a later page of the same read
     // fails, after the batch that carries the drive's grant was read: the
@@ -683,6 +731,7 @@ async fn google_drive_quarantine_and_permission_read_failure_keeps_rights_on_sto
         )
         .await;
     drive.refused(&worker, &["--kind", "permissions", "--full"]);
+    assert_eq!(permission_read(), success);
     publish(&commit);
     assert!(readable(&worker, "good"), "a failed read publishes nothing");
     drive.synced(&worker, &["--kind", "permissions", "--full"]);

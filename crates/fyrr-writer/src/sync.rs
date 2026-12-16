@@ -121,6 +121,10 @@ pub(crate) struct KindOutcome {
     pub reserved_microusd: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<Skipped>,
+    /// The persisted completion stamp the worker observed, even on an
+    /// interval skip. Only the supervisor consumes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_read_at: Option<chrono::DateTime<chrono::Utc>>,
     /// When the kind is due again; the report carries the earliest.
     #[serde(skip)]
     pub next_due: Option<chrono::DateTime<chrono::Utc>>,
@@ -145,6 +149,7 @@ impl KindOutcome {
             provider_calls: 0,
             reserved_microusd: 0,
             skipped: None,
+            last_read_at: None,
             next_due: None,
         }
     }
@@ -186,11 +191,11 @@ impl PreparedReport {
     /// What `writer sync` prints: the content kind's fields first (zeros
     /// without one), the source, whether a kind or the worker failed and each kind.
     #[cfg(test)]
-    fn printed(&self) -> String {
+    fn printed(self) -> String {
         self.printed_with(false)
     }
 
-    fn printed_with(&self, worker_failed: bool) -> String {
+    fn printed_with(mut self, worker_failed: bool) -> String {
         #[derive(Serialize)]
         #[serde(untagged)]
         enum Head<'a> {
@@ -216,6 +221,9 @@ impl PreparedReport {
             error: Option<WriterError>,
             failed: bool,
             paid_calls: u64,
+        }
+        for kind in self.kinds.iter_mut().flatten() {
+            kind.last_read_at = None;
         }
         let printed = match &self.kinds {
             Some(kinds) => serde_json::to_string(&Printed {

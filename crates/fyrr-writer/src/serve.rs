@@ -63,6 +63,12 @@ pub(crate) async fn run(
     } else {
         None
     };
+    let reads = config
+        .writer
+        .serve
+        .metrics_listen
+        .as_ref()
+        .map(|_| crate::telemetry::SourceReads::new(config));
     let metrics = match &config.writer.serve.metrics_listen {
         Some(address) => Some(
             fyrr_reader::metrics::listen(address)
@@ -83,7 +89,7 @@ pub(crate) async fn run(
         let path = path.to_owned();
         let stopped = stop.clone();
         tokio::task::spawn_blocking(move || {
-            supervisor::run(&config, &path, jobs, timeout, &stopped, &heads);
+            supervisor::run(&config, &path, jobs, timeout, &stopped, &heads, reads);
         })
     });
     let mut timer = tokio::time::interval(period);

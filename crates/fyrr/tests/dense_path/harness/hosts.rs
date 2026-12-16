@@ -71,6 +71,29 @@ impl Drop for CommitProcess {
     }
 }
 
+pub(super) async fn writer_metrics(
+    metrics: std::net::SocketAddr,
+    ready: impl Fn(&str) -> bool,
+) -> String {
+    let client = reqwest::Client::new();
+    wait_until_async(
+        "the writer metrics match",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || {
+            let request = client
+                .get(format!("http://{metrics}/metrics"))
+                .timeout(Duration::from_secs(5));
+            let body = match request.send().await {
+                Ok(response) => response.text().await.unwrap_or_default(),
+                Err(error) => return Err(error.to_string()),
+            };
+            if ready(&body) { Ok(body) } else { Err(body) }
+        },
+    )
+    .await
+}
+
 pub(super) fn host_command(config: &Path) -> Command {
     let mut command = Command::new(crate::common::binary());
     command

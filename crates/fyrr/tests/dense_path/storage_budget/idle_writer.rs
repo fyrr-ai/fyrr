@@ -189,19 +189,26 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
     // idle; it is measured once that is done.
     success(&config, &["writer", "maintain"]);
 
+    // Give the service a real permissions cursor to observe on startup.
+    let metrics = free_address();
+    let input = root.join("input.json");
+    std::fs::write(&input, r#"{"epoch":0}"#).unwrap();
+    let text = format!(
+        "{text}\n[writer.serve]\nmetrics_listen='{metrics}'\n\
+        [[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\n\
+        intervals={{ permissions='5m' }}\nscope={{ fixture='{}' }}\n",
+        input.display()
+    );
+    std::fs::write(&config, &text).unwrap();
+    super::super::hosts::worker_sync(&config, &["incremental"]);
+
     // Only the service runs behind the observer.
     let seen = Seen::default();
     let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let log = root.join("service.log");
     let mut service = Service(
-        Command::new(crate::common::binary())
-            .arg("--config")
-            .arg(&service)
+        super::super::hosts::worker_command(&service)
             .args(["writer", "serve", "--jobs", "1"])
-            .env(
-                "VIRTUAL_ENV",
-                crate::common::repo().join("connectors/.venv"),
-            )
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
@@ -210,6 +217,26 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
     );
     let child = &mut service.0;
     let (settled, mark, requests, ticks, published) = watch_idle(child, &seen, &log);
+    // Scraping repeatedly must stay within the same
+    // budget as the idle ticks alone, including the head watch.
+    let client = reqwest::Client::new();
+    for _ in 0..32 {
+        let body = client
+            .get(format!("http://{metrics}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            body.contains("fyrr_writer_missing_source_reads{kind=\"permissions\"} 0\n"),
+            "{body}"
+        );
+    }
+    let scraped = seen.all(mark);
+    let elapsed = usize::try_from(settled.elapsed().as_secs()).unwrap();
+    assert_idle_window(scraped, elapsed + 1, published, 1);
     // Past the minute after which a sync worker used to be started again
     // whatever its intervals: a source with nothing due starts none, and the
     // service writes nothing. A worker reads its cursors first.
