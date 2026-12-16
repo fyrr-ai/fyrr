@@ -191,8 +191,11 @@ Two byte bounds hold a directory, besides the counts above:
 These sizes are computed from what is stored, not measured on a directory.
 Keycloak stops a pull whose counts cannot fit before it reads the users
 (`directory_pull_limit`), and a pull, a snapshot file or a SCIM change over a
-bound publishes nothing. SCIM answers `413 tooLarge`, which a provider does not
-retry. Every SCIM change seals and writes the whole state again, so a bound far
+bound publishes nothing. SCIM returns HTTP 413 without a `scimType` field.
+For a PATCH, the request body and the resulting resource each have a 1 MiB
+limit. A filtered edit can temporarily exceed that size if a later operation
+in the same PATCH reduces the result. All operations succeed or fail together.
+Every SCIM change seals and writes the whole state again, so a bound far
 above about 50 MiB makes each change slow and is not recommended. A SCIM
 directory needs both bounds: its snapshot grows with it. A bound lowered under
 what is stored refuses further SCIM changes until it is raised again; what is

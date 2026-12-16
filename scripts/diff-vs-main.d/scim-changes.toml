@@ -112,8 +112,26 @@ ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelope
 
 [[step]]
 name = "a group"
-http = { method = "POST", path = "/scim/v2/Groups", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:Group"], displayName = "staff" }, settle = 3 }
+http = { method = "POST", path = "/scim/v2/Groups", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:Group"], displayName = "staff" }, save = { GROUP_PATH = "meta.location", GROUP_VERSION = "meta.version" }, settle = 3 }
 ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "patch a group atomically"
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+[step.http]
+method = "PATCH"
+path = "$GROUP_PATH"
+headers = { Authorization = "Bearer $SCIM_TOKEN", "If-Match" = "$GROUP_VERSION" }
+want = 200
+settle = 3
+[step.http.body]
+schemas = ["urn:ietf:params:scim:api:messages:2.0:PatchOp"]
+Operations = [
+  { op = "add", path = "members", value = [{ value = "a", type = "User" }, { value = "b", type = "User" }] },
+  { op = "replace", path = 'members[type eq "User"].display', value = "Staff" },
+  { op = "remove", path = "members" },
+  { op = "replace", path = "displayName", value = "team" },
+]
 
 [[step]]
 name = "list users"

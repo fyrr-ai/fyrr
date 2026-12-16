@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{Hash, Hasher as StdHasher};
+use std::rc::Rc;
 
 pub(crate) const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 pub(crate) const GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
@@ -322,6 +323,103 @@ pub(crate) fn response(resource: &Value, users: bool) -> Value {
     value["meta"] = json!({"resourceType":if users{"User"}else{"Group"},"version":etag(resource),"location":format!("/scim/v2/{}/{}",if users{"Users"}else{"Groups"},resource["id"].as_str().unwrap_or_default())});
     value
 }
+
+// Plain array additions use ValueKey directly. After a filter, a subsequent
+// add must not re-hash a large shared value for every matching entry.
+#[derive(Clone, PartialEq, Eq)]
+struct PatchValue {
+    value: Value,
+    hash: u64,
+}
+
+impl PatchValue {
+    fn shared(value: Value) -> Rc<Self> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hash_json_value(&value, &mut hasher);
+        Rc::new(Self {
+            value,
+            hash: hasher.finish(),
+        })
+    }
+}
+
+impl Hash for PatchValue {
+    fn hash<H: StdHasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
+// A filter can apply one replacement to every member or email. Keep the four
+// fields filters can edit separate from the rest of the entry, so neither a
+// field edit nor a whole-entry replacement copies the payload per match.
+const EDITABLE: [&str; 4] = ["value", "type", "primary", "display"];
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PatchEntry {
+    rest: Rc<PatchValue>,
+    fields: [Option<Rc<PatchValue>>; EDITABLE.len()],
+}
+
+impl PatchEntry {
+    fn new(mut item: Value) -> Self {
+        let fields = EDITABLE.map(|key| item.as_object_mut()?.remove(key).map(PatchValue::shared));
+        Self {
+            rest: PatchValue::shared(item),
+            fields,
+        }
+    }
+
+    fn finish(self, remaining: &mut usize) -> Result<Value> {
+        // Count before copying any shared payload. Punctuation and keys are
+        // included by the normal size check on the complete resource.
+        for value in std::iter::once(&self.rest).chain(self.fields.iter().flatten()) {
+            let bytes = fyrr_core::limits::try_json_len(&value.value)
+                .map_err(|_| ScimError::new(400, "invalidSyntax"))?;
+            *remaining = remaining
+                .checked_sub(bytes)
+                .ok_or(ScimError::new(413, "tooLarge"))?;
+        }
+        let mut item = Rc::unwrap_or_clone(self.rest).value;
+        for (key, field) in EDITABLE.into_iter().zip(self.fields) {
+            if let Some(value) = field {
+                item[key] = Rc::unwrap_or_clone(value).value;
+            }
+        }
+        Ok(item)
+    }
+}
+
+#[derive(Default)]
+struct PatchArrays(BTreeMap<&'static str, Vec<PatchEntry>>);
+
+impl PatchArrays {
+    // Once filtered, this array is held here until it is replaced or removed.
+    // Other fields and ordinary unfiltered patches keep using the JSON directly.
+    fn apply(
+        &mut self,
+        resource: &mut Value,
+        field: &'static str,
+        op: &str,
+        item: &Value,
+    ) -> Result<()> {
+        if op == "add" {
+            if let Some(entries) = self.0.get_mut(field) {
+                let additions = item.as_array().ok_or(ScimError::new(400, "invalidValue"))?;
+                let mut seen: HashSet<_> = entries.iter().cloned().collect();
+                for entry in additions.iter().cloned().map(PatchEntry::new) {
+                    if seen.insert(entry.clone()) {
+                        entries.push(entry);
+                    }
+                }
+                return Ok(());
+            }
+        } else {
+            self.0.remove(field);
+        }
+        apply(resource, field, op, item)
+    }
+}
+
 fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
     if !body["schemas"]
         .as_array()
@@ -334,6 +432,7 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
         .filter(|v| !v.is_empty() && v.len() <= 100)
         .ok_or(ScimError::new(400, "invalidSyntax"))?;
     let mut value = resource.clone();
+    let mut arrays = PatchArrays::default();
     for operation in ops {
         let op = text(operation, "op")?.to_lowercase();
         if !matches!(op.as_str(), "add" | "replace" | "remove") {
@@ -353,7 +452,7 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
                 .ok_or(ScimError::new(400, "invalidValue"))?;
             for (field, item) in fields {
                 let field = canonical_field(field).ok_or(ScimError::new(400, "invalidPath"))?;
-                apply(&mut value, field, &op, item)?;
+                arrays.apply(&mut value, field, &op, item)?;
             }
             continue;
         };
@@ -361,7 +460,7 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
             return Err(ScimError::new(400, "invalidPath"));
         }
         if let Some(field) = canonical_field(path) {
-            apply(&mut value, field, &op, &operation["value"])?;
+            arrays.apply(&mut value, field, &op, &operation["value"])?;
         } else if path.eq_ignore_ascii_case(IDENTITY_EXTENSION_SUBJECTS) {
             if op == "remove" {
                 apply(&mut value, IDENTITY_EXTENSION, "remove", &Value::Null)?;
@@ -395,38 +494,53 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
                 Some(
                     suffix
                         .strip_prefix('.')
-                        .filter(|f| matches!(*f, "value" | "type" | "primary" | "display"))
+                        .and_then(|name| EDITABLE.iter().position(|key| *key == name))
                         .ok_or(ScimError::new(400, "invalidPath"))?,
                 )
             };
             let array = value[field]
                 .as_array_mut()
                 .ok_or(ScimError::new(400, "noTarget"))?;
-            let selected: Vec<_> = array
+            let entries = arrays.0.entry(field).or_insert_with(|| {
+                std::mem::take(array)
+                    .into_iter()
+                    .map(PatchEntry::new)
+                    .collect()
+            });
+            let filter = EDITABLE
                 .iter()
-                .enumerate()
-                .filter(|(_, v)| {
-                    v[filter_field]
-                        .as_str()
-                        .is_some_and(|v| v.eq_ignore_ascii_case(expected))
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if selected.is_empty() {
+                .position(|key| *key == filter_field)
+                .ok_or(ScimError::new(400, "invalidFilter"))?;
+            let mut matched = false;
+            let mut missing = false;
+            let item = &operation["value"];
+            let remove = op == "remove";
+            let replacement = (!remove && sub.is_none()).then(|| PatchEntry::new(item.clone()));
+            let field_value = (!remove && sub.is_some()).then(|| PatchValue::shared(item.clone()));
+            entries.retain_mut(|entry| {
+                if !entry.fields[filter]
+                    .as_ref()
+                    .and_then(|v| v.value.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+                {
+                    return true;
+                }
+                matched = true;
+                if let Some(i) = sub {
+                    missing |= remove && entry.fields[i].is_none();
+                    entry.fields[i].clone_from(&field_value);
+                } else if let Some(replacement) = &replacement {
+                    *entry = replacement.clone();
+                } else {
+                    return false;
+                }
+                true
+            });
+            if !matched || missing {
                 return Err(ScimError::new(400, "noTarget"));
             }
-            if let Some(sub) = sub {
-                for i in selected {
-                    apply(&mut array[i], sub, &op, &operation["value"])?;
-                }
-            } else if op == "remove" {
-                for i in selected.into_iter().rev() {
-                    array.remove(i);
-                }
-            } else {
-                for i in selected {
-                    array[i] = operation["value"].clone();
-                }
+            if sub.is_some() && !remove && item.is_null() {
+                return Err(ScimError::new(400, "invalidValue"));
             }
         } else if let Some((field, sub)) = path.split_once('.') {
             let field = canonical_field(field)
@@ -453,6 +567,15 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
         } else {
             return Err(ScimError::new(400, "invalidPath"));
         }
+    }
+    let mut remaining = 1024 * 1024;
+    for (field, entries) in arrays.0 {
+        value[field] = Value::Array(
+            entries
+                .into_iter()
+                .map(|entry| entry.finish(&mut remaining))
+                .collect::<Result<_>>()?,
+        );
     }
     // Revalidate the complete result once: a later failure discards every preceding operation.
     // Stored legacy emails stay patchable on unrelated fields; incoming email edits are
@@ -2569,6 +2692,28 @@ mod tests {
             got_members[2_002],
             json!({"type": "User", "value": "new-ž"})
         );
+
+        // Filtered replacements may temporarily describe more than 4 MiB.
+        // Later filters see the changes and can reduce the result before validation.
+        let large = "ž".repeat(1100);
+        let mut ops = json!({"schemas": [PATCH_SCHEMA], "Operations": [
+            {"op": "replace", "path": r#"members[type eq "User"]"#,
+                "value": {"value":"same", "type":"User", "extra":large}},
+            {"op": "add", "path": r#"members[value eq "same"].display"#, "value":large}
+        ]});
+        let err = patch(&group_res, &ops, false).unwrap_err();
+        assert_eq!((err.status, err.kind), (413, "tooLarge"));
+        let changes = ops["Operations"].as_array_mut().unwrap();
+        changes.push(json!({"op":"add", "path":"members", "value":[
+            {"type":"User","value":"same","extra":large,"display":large},
+            {"type":"User","value":"kept"},
+            {"value":"kept","type":"User"}
+        ]}));
+        changes.push(json!({"op":"remove","path":r#"members[value eq "same"]"#}));
+        changes
+            .push(json!({"op":"add","path":"members", "value":[{"value":"kept","type":"User"}]}));
+        let result = patch(&group_res, &ops, false).unwrap();
+        assert_eq!(result["members"], json!([{"value":"kept","type":"User"}]));
 
         // 3. `equals_cleaned` matches `clean_name(a) == clean_name(b)` on ASCII,
         //    Unicode whitespace, multi-char case folding (`İ`), sharp S (`ẞ`/`ß`),

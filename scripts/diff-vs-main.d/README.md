@@ -261,12 +261,16 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents",
 http = { async = "A", ... }   # sent now; a later step `collect = "A"` records the answer
 http = { async = "A", measure = true, ... }  # and the server's storage requests until it is answered
 http = { ..., headers = [["Authorization", "Bearer a"], ["Authorization", "Bearer b"]] }  # pairs, in order
+http = { ..., save = { LOCATION = "meta.location", VERSION = "meta.version" } }
 http = { ..., response_headers = ["WWW-Authenticate", "Retry-After"] }  # recorded with the answer (null: absent)
 http = { raw = "POST ... HTTP/1.1\nContent-Length: 2048\n\n{", hold = 0.5 }  # sent, then dropped
 parallel = [{ ... }, { ... }]  # sent at once; answers in order
 ```
 
-`$VAR` expands from the scenario's environment; `{ "$vector" = n }` (or
+`$VAR` expands from the scenario's environment or a previous HTTP response.
+On a single synchronous request, `save` takes string fields from JSON
+before normalization for use in later paths, headers and bodies on the same side of the comparison.
+`{ "$vector" = n }` (or
 `[n, dimensions]`) is the vector the Rust tests' `vector(n, 1024)` makes; `{host}`
 in a raw request is the server's address. A step with `embeddings = "hold"` holds
 every embedding call until a step with `embeddings = "release"`; `wait_held = N`
