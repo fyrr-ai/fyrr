@@ -28,8 +28,8 @@
 //! - a call never returns a head older than one the cache already processed:
 //!   a GET that saw an older snapshot of the held incarnation returns the
 //!   held one;
-//! - failures are kept as at most one entry of each kind: the latest one
-//!   clears no later than the earlier ones would.
+//! - failures are kept as at most one entry of each kind: the entry kept is
+//!   cleared no earlier than the ones it replaces would have been.
 //!
 //! The order also keeps the copy that the order of starts alone, as
 //! `fresh_inner` used it before, would hold: the head of the first attempt
@@ -37,7 +37,10 @@
 //! that copy; dropped when one that started earlier brings a newer snapshot
 //! of its incarnation, or when such a first attempt fails or finds no head.
 //! It does not see repeats, nor a check's read started while that copy was
-//! young (it would have answered the check from memory). The one
+//! young (it would have answered the check from memory). A `read_strong` of a
+//! serving head is replayed as a read that order makes, also where it would
+//! have answered the call from memory: only deployment keys, which do not use
+//! this order, are read strong in production. The one
 //! observation left is held for checks on arrival only while that copy
 //! exists, and ages from the earlier of the two starts: a check is answered
 //! from memory only where the order of starts would answer it, so a

@@ -18,7 +18,9 @@
 //!   holds the latest or nothing, and with no change of incarnation and no
 //!   deletion it adds no GET and no refusal. The copy the order of starts
 //!   would hold ([`Order::by_start`]) is main's held copy after every read,
-//!   so the rule holds a head only where main holds one.
+//!   so the rule holds a head only where main holds one. No read here is
+//!   `extra`: `an_extra_read_leaves_the_copy_of_the_order_of_starts` and the
+//!   async cases in `tests.rs` cover that flag.
 //!
 //! The walk advances the clock before any read event, or (with equal instants
 //! allowed, as under tokio's paused clock) not. One read, or two (three in an

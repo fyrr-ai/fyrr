@@ -538,6 +538,28 @@ async fn a_newer_head_from_an_earlier_read_is_not_answered_from_memory() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_read_whose_repeat_failed_names_the_incarnation_it_saw_first() {
+    // A version check that started after another one sees the namespace
+    // created again and repeats; its repeat fails. The order of starts holds
+    // the new head from its first attempt, so the latest incarnation is the
+    // new one, as it was before.
+    let heads = Heads::new().await;
+    let (cache, t0) = read_once(&heads).await;
+    let started = heads.reads();
+    let (one, two) = (heads.slow(3), heads.script(&[(3, 0)], 1));
+    let (first, second, replaced) = tokio::join!(
+        at(t0 + secs(1), cache.read_fresh(one.as_ref(), &heads.root)),
+        at(t0 + secs(2), cache.read_fresh(two.as_ref(), &heads.root)),
+        at(t0 + after(45), heads.replace()),
+    );
+    assert_ne!(replaced.incarnation, heads.head.incarnation);
+    assert_eq!(*first.unwrap(), heads.head);
+    assert!(second.is_err(), "{second:?}");
+    assert_eq!(cache.latest_incarnation(), Some(replaced.incarnation));
+    assert_eq!(heads.reads() - started, 3);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_head_a_repeat_settled_ages_from_the_first_read_that_saw_it() {
     // A version check sees the namespace created again while an earlier one
     // held the old head, and repeats. The head its repeat holds ages from

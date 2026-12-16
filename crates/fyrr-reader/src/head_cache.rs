@@ -487,7 +487,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                 // A read that order would not have made is joined only while
                 // it would still answer from memory: otherwise it would read
                 // now, later than that read.
-                Some((_, joins, reading)) if !joins || extra => reading.clone(),
+                Some((_, extra_read, reading)) if !extra_read || extra => reading.clone(),
                 _ => {
                     *read = true;
                     let started = tokio::time::Instant::now();
@@ -704,7 +704,25 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                 head: held.head.clone(),
             });
             state.latest = state.order.latest();
-            let current = matches!(decision, order::Decision::Hold | order::Decision::Newer(_));
+            // The incarnation of the newest head processed, and of a head the
+            // order of starts holds from this read: on main a read that was
+            // the latest set it, also where this one repeats or a failure
+            // keeps it from being held.
+            let advanced = match &decision {
+                order::Decision::Hold => returned.clone(),
+                order::Decision::Newer(held) => Some(held.head.clone()),
+                _ => returned.clone().filter(|read| {
+                    state
+                        .order
+                        .by_start()
+                        .is_some_and(|copy| Arc::ptr_eq(&copy.head, read))
+                }),
+            };
+            if !self.force_read
+                && let Some(serving) = advanced.as_deref().and_then(as_serving_head)
+            {
+                state.latest_incarnation = Some(serving.incarnation.clone());
+            }
             let outcome = match decision {
                 order::Decision::Hold | order::Decision::Return => returned.ok_or(error),
                 order::Decision::Newer(held) => Ok(held.head),
@@ -722,15 +740,6 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                 }
                 order::Decision::Fail => Err(error),
             };
-            // The incarnation of the newest head processed, as on main after a
-            // read that was the latest.
-            if current
-                && !self.force_read
-                && let Ok(head) = &outcome
-                && let Some(serving) = as_serving_head(head.as_ref())
-            {
-                state.latest_incarnation = Some(serving.incarnation.clone());
-            }
             return (started, outcome);
         }
     }
