@@ -352,6 +352,29 @@ impl HeadCache {
         }
         Ok(Some(cache))
     }
+    /// The last observation processed before starting an unopened head read.
+    pub(crate) fn revision(&self) -> u64 {
+        crate::sync::lock(&self.state).order.revision()
+    }
+
+    /// Order a prewarm's first read with the pending open's own reads.
+    /// Keep the original timestamps. Only a conflict needs another GET.
+    pub(crate) async fn adopt(
+        &self,
+        store: &dyn ObjectStore,
+        root: &Path,
+        revision: u64,
+        read: &Self,
+    ) -> Result<(), StorageError> {
+        let held = crate::sync::lock(&read.state)
+            .held
+            .clone()
+            .ok_or(StorageError::StorageUnavailable)?;
+        self.fresh_inner(store, root, true, None, Some((revision, held)))
+            .await
+            .1
+            .map(drop)
+    }
     /// Whether the held head names a later publication than `sequence`.
     pub(crate) fn past(&self, sequence: u64) -> bool {
         if self.force_read {
@@ -496,7 +519,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                     // cancelled check does not cancel the read of the others.
                     let task = tokio::spawn(async move {
                         let outcome = cache
-                            .fresh_inner(store.as_ref(), &root, true, Some((started, extra)))
+                            .fresh_inner(store.as_ref(), &root, true, Some((started, extra)), None)
                             .await;
                         let mut state = crate::sync::lock(&cache.state);
                         if state
@@ -596,8 +619,9 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                         let started = tokio::time::Instant::now();
                         let (cache, store, root) = (self.clone(), store.clone(), root.clone());
                         let task = tokio::spawn(async move {
-                            let outcome =
-                                cache.fresh_inner(store.as_ref(), &root, false, None).await;
+                            let outcome = cache
+                                .fresh_inner(store.as_ref(), &root, false, None, None)
+                                .await;
                             let mut state = crate::sync::lock(&cache.state);
                             if state
                                 .strong_reading
@@ -651,7 +675,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     }
     /// `read_fresh` with the instant its read started.
     async fn fresh(&self, store: &dyn ObjectStore, root: &Path) -> HeadRead<T> {
-        self.fresh_inner(store, root, true, None).await
+        self.fresh_inner(store, root, true, None, None).await
     }
     /// `shared`: for a check's shared read, when it was started (its key in
     /// `reading`) and whether it is extra ([`order::Ended::extra`]).
@@ -661,6 +685,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
         root: &Path,
         clear_on_err: bool,
         shared: Option<(tokio::time::Instant, bool)>,
+        mut adopted: Option<(u64, HeldHead<T>)>,
     ) -> HeadRead<T> {
         if T::NAME == ApiKeysArtifact::NAME {
             return self.fresh_keys(store, root, clear_on_err).await;
@@ -668,20 +693,30 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
         let path = root.clone().join(self.file);
         let mut first = true;
         loop {
-            let revision = crate::sync::lock(&self.state).order.revision();
-            let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
-            let read = read_optional_contract::<T>(store, &path).await;
-            let (seen, error) = match read {
-                Ok(Some(head)) => (
-                    order::Seen::Head(HeldHead {
-                        started,
-                        started_at,
-                        head: Arc::new(head),
-                    }),
+            let (revision, started, seen, error) = if let Some((revision, held)) = adopted.take() {
+                (
+                    revision,
+                    held.started,
+                    order::Seen::Head(held),
                     StorageError::StorageUnavailable,
-                ),
-                Ok(None) => (order::Seen::NotFound, StorageError::StorageUnavailable),
-                Err(error) => (order::Seen::Failed, error),
+                )
+            } else {
+                let revision = crate::sync::lock(&self.state).order.revision();
+                let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
+                let read = read_optional_contract::<T>(store, &path).await;
+                let (seen, error) = match read {
+                    Ok(Some(head)) => (
+                        order::Seen::Head(HeldHead {
+                            started,
+                            started_at,
+                            head: Arc::new(head),
+                        }),
+                        StorageError::StorageUnavailable,
+                    ),
+                    Ok(None) => (order::Seen::NotFound, StorageError::StorageUnavailable),
+                    Err(error) => (order::Seen::Failed, error),
+                };
+                (revision, started, seen, error)
             };
             let returned = match &seen {
                 order::Seen::Head(read) => Some(read.head.clone()),
