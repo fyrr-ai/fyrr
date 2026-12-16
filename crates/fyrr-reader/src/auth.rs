@@ -1,5 +1,6 @@
 //! Operator-pinned RS256 trust. Authentication errors expose only bounded codes.
 use crate::error::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use fyrr_core::config::{ApiKeyRole, Config, OidcConfig, is_api_key_secret};
 use fyrr_core::identity::{ApiKeyGrant, ApiKeysArtifact};
@@ -183,8 +184,11 @@ impl Moment {
         self.0.elapsed() < age && wall.to_std().is_ok_and(|wall| wall < age)
     }
 }
+/// Every key ID of the trusted set, with its decoded key when the key can
+/// verify a token. Unusable IDs stay known, as they were before decoding.
+type SigningKeys = std::collections::BTreeMap<String, Option<DecodingKey>>;
 struct Trust {
-    keys: Option<JwkSet>,
+    keys: SigningKeys,
     fetched: Option<Moment>,
     attempted: Option<Moment>,
 }
@@ -193,6 +197,10 @@ impl Trust {
     fn fresh(&mut self) -> bool {
         self.fetched = self.fetched.filter(|at| at.within(JWKS_VALIDITY));
         self.fetched.is_some()
+    }
+    /// Whether a key of the set can verify a token.
+    fn usable(&self) -> bool {
+        self.keys.values().any(Option::is_some)
     }
 }
 /// Validates an API-key bearer's shape and returns its deployment-wide hash.
@@ -294,13 +302,15 @@ pub(crate) struct Authenticator {
     waiters: Arc<Semaphore>,
 }
 impl Authenticator {
-    /// Readiness needs fresh pinned trust; uptime alone is insufficient.
+    /// Readiness needs fresh pinned trust with a key that can verify a
+    /// token; uptime alone is insufficient.
     pub(crate) async fn ready(&self) -> bool {
         let fresh = self.trust.lock().await.fresh();
         if !fresh {
             self.refresh(true).await;
         }
-        self.trust.lock().await.fresh()
+        let mut trust = self.trust.lock().await;
+        trust.fresh() && trust.usable()
     }
     /// Fetches the keys at most once per `JWKS_REFRESH_INTERVAL`. With `stale`
     /// keys the caller has nothing to verify with, so it waits for a fetch in
@@ -343,7 +353,7 @@ impl Authenticator {
             }
             if let Ok(keys) = fetched {
                 let mut trust = this.trust.lock().await;
-                trust.keys = Some(keys);
+                trust.keys = keys;
                 trust.fetched = Some(Moment::now());
             }
         });
@@ -364,7 +374,7 @@ impl Authenticator {
             oidc,
             client,
             trust: Arc::new(Mutex::new(Trust {
-                keys: None,
+                keys: SigningKeys::new(),
                 fetched: None,
                 attempted: None,
             })),
@@ -382,34 +392,27 @@ impl Authenticator {
         let kid = header
             .kid
             .as_deref()
-            .filter(|k| !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_graphic()))
+            .filter(|id| valid_kid(id))
             .ok_or(Unauthorized)?;
         let mut trust = self.trust.lock().await;
         let fresh = trust.fresh();
-        let known = trust.keys.as_ref().is_some_and(|k| {
-            k.keys
-                .iter()
-                .any(|k| k.common.key_id.as_deref() == Some(kid))
-        });
+        let known = trust.keys.contains_key(kid);
         drop(trust);
         if !fresh || !known {
             self.refresh(!fresh).await;
         }
         let mut trust = self.trust.lock().await;
-        if !trust.fresh() {
+        // Fresh keys none of which can verify a token admit nobody.
+        if !trust.fresh() || !trust.usable() {
             return Err(AuthorizationUnavailable);
         }
-        let keys = trust.keys.clone().ok_or(AuthorizationUnavailable)?;
-        drop(trust);
-        let mut matches = keys
+        let key = trust
             .keys
-            .iter()
-            .filter(|k| k.common.key_id.as_deref() == Some(kid));
-        let key = matches.next().ok_or(Unauthorized)?;
-        if matches.next().is_some() || !verifies_tokens(key) {
-            return Err(Unauthorized);
-        }
-        let key = DecodingKey::from_jwk(key).map_err(|_| Unauthorized)?;
+            .get(kid)
+            .and_then(Option::as_ref)
+            .cloned()
+            .ok_or(Unauthorized)?;
+        drop(trust);
         let claims = decode::<Claims>(token, &key, &validation(&self.oidc))
             .map_err(|_| Unauthorized)?
             .claims;
@@ -449,7 +452,7 @@ impl Authenticator {
             api_key: None,
         })
     }
-    async fn fetch_keys(&self) -> Result<JwkSet> {
+    async fn fetch_keys(&self) -> Result<SigningKeys> {
         let response = self
             .client
             .get(&self.oidc.jwks_url)
@@ -468,18 +471,19 @@ impl Authenticator {
         if keys.keys.len() > 16 || !keys.keys.iter().any(verifies_tokens) {
             return Err(AuthorizationUnavailable);
         }
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = SigningKeys::new();
         for key in &keys.keys {
             let id = key
                 .common
                 .key_id
                 .as_deref()
                 .ok_or(AuthorizationUnavailable)?;
-            if id.is_empty() || id.len() > 128 || !ids.insert(id) {
+            if id.is_empty() || id.len() > 128 || ids.contains_key(id) {
                 return Err(AuthorizationUnavailable);
             }
+            ids.insert(id.to_owned(), signing_key(id, key));
         }
-        Ok(keys)
+        Ok(ids)
     }
 }
 
@@ -504,6 +508,34 @@ fn verifies_tokens(key: &jsonwebtoken::jwk::Jwk) -> bool {
             .is_none_or(|ops| ops.contains(&KeyOperations::Verify))
         && (342..=683).contains(&rsa.n.len())
         && rsa.e == "AQAB"
+}
+
+/// The `kid` rule for a token's header and for a usable key.
+fn valid_kid(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// The key that verifies tokens naming `id`, decoded once when the set is
+/// fetched; none when a token naming it could never verify.
+fn signing_key(id: &str, key: &jsonwebtoken::jwk::Jwk) -> Option<DecodingKey> {
+    let AlgorithmParameters::RSA(rsa) = &key.algorithm else {
+        return None;
+    };
+    if !valid_kid(id) || !verifies_tokens(key) {
+        return None;
+    }
+    let modulus = URL_SAFE_NO_PAD.decode(&rsa.n).ok()?;
+    // JWK integers are unsigned and minimally encoded. A 256-byte modulus
+    // must use its high bit to reach the 2048-bit minimum.
+    if !(256..=512).contains(&modulus.len())
+        || modulus[0] == 0
+        || (modulus.len() == 256 && modulus[0] < 128)
+        || modulus.last()? & 1 == 0
+    {
+        return None;
+    }
+    // `verifies_tokens` admits only the exponent 65537 ("AQAB").
+    Some(DecodingKey::from_rsa_raw_components(&modulus, &[1, 0, 1]))
 }
 
 /// A token is expired when `exp <= now` (RFC 7519): the one rule for the
@@ -549,7 +581,7 @@ mod time_tests {
         let at = |age| super::Moment(std::time::Instant::now(), fyrr_core::clock::now() - age);
         let second = chrono::Duration::seconds;
         let mut trust = super::Trust {
-            keys: None,
+            keys: super::SigningKeys::new(),
             // Short of the validity by more than a loaded host may take
             // between this line and the check below.
             fetched: Some(at(second(290))),

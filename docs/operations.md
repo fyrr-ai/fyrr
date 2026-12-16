@@ -46,9 +46,20 @@ Setting a deployment up (topology, images, scheduling) is in
 - `fyrr writer serve` logs a failed sync worker as
   `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE`:
   `code` is the closed code the worker's report names, or `timed_out` or
-  `worker_failure` when it has none it may name.
+  `worker_failure` when it has none it may name. When the worker's provider
+  host did not start (`provider_invalid` before any kind ran,
+  `provider_failure` for a kind), the line ends in `cause=CAUSE`:
+  `python_unavailable` (no Python 3.11 or newer found), `sdk_unavailable` (the
+  connector SDK or pyarrow cannot be imported), `protocol_mismatch` (the
+  installed SDK speaks another host protocol) or `python_failure`. Run
+  `fyrr config check` to diagnose the installation. The `writer sync`
+  report does not include the service log's `cause` field.
+- `fyrr writer serve` logs a failed maintenance turn as
+  `writer_service event=maintenance_failed namespace=NAME code=CODE`: the
+  namespace and the closed code of the error, never its text.
 - A `storage_unavailable` the writer logs (`event=commit_failed`,
-  `directory_pull_failed`, `sweep_failed` and `scim_failed`) carries
+  `maintenance_failed`, `directory_pull_failed`, `sweep_failed` and
+  `scim_failed`) carries
   `cause=CATEGORY` where the storage or dataset error behind it is known:
   `precondition`, `already_exists`, `not_found`, `permission_denied` or
   `unauthenticated`, the categories of `telemetry head_write=failed` but its
@@ -90,9 +101,10 @@ every label has a few fixed values.
 | reader | `fyrr_reader_query_embedding_calls_total`, `fyrr_reader_query_embedding_retries_total` | Live query embedding HTTP request attempts made by the reader (including retries and attempts that fail during connect), and the retries among them. |
 | reader | `fyrr_reader_admission_build_seconds{retired}`, `fyrr_reader_admission_rows_total{retired}` | Histogram of the row mask builds of a grant (once per subject and version), and the rows they admitted; `retired` is `1` when a source is retired. |
 | reader | `fyrr_reader_partition_walk_seconds{phase}`, `fyrr_reader_partition_walk_partitions_total`, `fyrr_reader_partition_walk_rows_total` | Histogram of the walks of the vector index for a grant's partition maps: `roots` takes the roots the generation opened at its first binding, `table` reads every partition once per generation, `count` counts a grant's rows from that table, and `partitions` reads and counts by row where the table cannot be used. The counters are the partitions and row IDs read. |
+| reader | `fyrr_reader_dense_partitions_searched_total` | Vector-index partitions that dense searches by the caller's partition maps searched. Each pass adds a segment's partitions once that segment's index search returns, so a search whose rescore pool grows counts every pass; a segment whose search fails adds nothing, and segments that returned before it stay counted; see [callers who read few rows](tuning.md#callers-who-read-few-rows). The native search, including the fallback to it, is not counted. |
 | reader | `fyrr_reader_filter_mask_seconds{kind}`, `fyrr_reader_filter_mask_rows_total{kind}` | Histogram of the row masks of a request (`filter`, `contains`, `fetch`), and their rows that the caller's grant admits. |
 | writer | `fyrr_writer_publications_total` | Content publications: each new manifest version, from a commit group or a maintenance run. A change of the head without one, such as a rejection before the first version, is not counted. |
-| writer | `fyrr_writer_commit_rounds_total{outcome}` | Commit rounds: `published` (at least one group), `idle`, `busy` or `failed`. |
+| writer | `fyrr_writer_commit_rounds_total{outcome}` | Commit rounds: `published` (at least one publication), `idle`, `busy` or `failed`. An idle round can include [API writes](http-api.md#write-documents) that skipped every change. Count skipped changes from the responses. |
 | writer | `fyrr_writer_commit_duration_seconds` | Histogram of the duration of the rounds that published; a round may publish several groups. |
 | writer | `fyrr_writer_pending_envelopes` | Envelopes waiting, summed over the namespaces the writer committed, each as of its last read; an idle round does not read them again. |
 | writer | `fyrr_writer_maintenance_steps_total{step}` | Maintenance steps done: `compaction` or `index_merge`. |
@@ -270,9 +282,34 @@ is late.
 A write that `writer serve` can publish waits behind at most one maintenance
 step of its namespace: the one in progress, or one that starts after a round
 of writes. No further step starts before the write is published. The
-exceptions: a run that is late (due for an hour) works `step_max_duration`
-first, and a namespace maintained by another process or an admin command keeps
-its lease until that ends.
+exceptions: a run that is late (due for an hour) looks at no waiting write for
+half a `step_max_duration` or 30 seconds, whichever is shorter, and gives way
+to a write that waits at the first step boundary after that; and a namespace
+maintained by another
+process or an admin command keeps its lease until that ends.
+
+An acknowledgment, even of one row, can therefore take one step, up to
+`step_max_duration` (5 minutes by default,
+[`[writer.maintenance]`](reader-writer.md#writermaintenance-writerserve)), plus
+its own publication, and longer behind the work listed below as not bounded by
+a step. A request that is ready to publish waits at most 10 minutes for its
+turn: the server then answers `503 busy` and publishes none of its document
+changes, or `503 outcome_unknown` once the publication had begun
+([write errors](http-api.md#write-documents)). What comes before that wait is
+not part of the 10 minutes: reading and checking the request, embedding its
+texts, and publishing a namespace or attributes it adds. Set a client's write
+timeout above 10 minutes with room for that, or treat its own timeout as an
+unknown outcome; the
+[Python](https://github.com/fyrr-ai/fyrr/blob/main/clients/python/README.md#connections-and-timeouts)
+and [TypeScript](https://github.com/fyrr-ai/fyrr/blob/main/clients/typescript/README.md#connections-and-timeouts)
+clients default to 30 seconds. A lower `step_max_duration`, such as `1m`,
+shortens the wait: the same maintenance then takes more steps, each a
+publication of its own, a vector model grows to fewer partitions, and a
+full-text index keeps smaller segments.
+
+A [SCIM](identity.md#other-directory-providers) change does not wait: while a
+step, a write turn or another process holds the lease, it answers `503` with
+`Retry-After: 1` and publishes nothing, and the provider sends it again.
 
 Steps of the vector and full-text indexes and of compaction are sized to
 `step_max_duration`, but a fragment is rewritten or encoded whole. The size of a
@@ -355,7 +392,10 @@ after a delete and again when the versions are `purge_window` old.
 
 A sync worker keeps a disposable SQLite index per command. Provide a
 writable `TMPDIR` or writable mirror parent; there is no working-directory
-fallback. Scratch or disk failures report `restore_working_space_exhausted`.
+fallback. A sync worker that cannot use it (no space, an I/O, SQLite or
+ownership failure, or a `fyrr-writer-<uid>` directory there that is not
+[private to the writer's user](security.md#private-local-directories))
+reports `scratch_unavailable`.
 Cleanup preserves pending work, the envelope at the watermark of each source and
 kind, and the parts of a listing whose last part is not taken yet, unless the listing
 is refused or replaced or its source is retired. Repeat commands for further cleanup.
@@ -568,8 +608,9 @@ The sequence, with the backup's configuration `backup.toml` and the copy's
 | `snapshot_unverified` | The snapshot file cannot be checked without reading it as a pull would; `cause` says why. |
 
 While the gate is closed, only the readers that `restored.toml` names literally
-to its stdio subject and API keys are served, less those scoped to a source the
-copy carried; a subject that only the carried rights knew is no subject of the
+to its stdio subject and API keys are served. The rows of a source the gate
+withholds admit no reader until that source's permissions and reconcile reads
+have cleared; a subject that only the carried rights knew is no subject of the
 copy yet.
 
 When a source's or the directory's reads will not come, as when the upstream

@@ -930,7 +930,7 @@ impl LocalStore {
         };
         let file = File::from(file);
         let meta = file.metadata()?;
-        if meta.uid() != rustix::process::getuid().as_raw() || meta.mode() & 0o077 != 0 {
+        if !is_private_directory(&meta) {
             return Err(std::io::Error::other("staging directory is not private"));
         }
         Ok(Some(Directory {
@@ -979,7 +979,7 @@ impl LocalStore {
     fn reap(&self, root: &Directory) -> std::io::Result<()> {
         let private = |entry: &rustix::fs::Stat| {
             is_regular(entry)
-                && entry.st_uid == rustix::process::getuid().as_raw()
+                && entry.st_uid == rustix::process::geteuid().as_raw()
                 && entry.st_mode & 0o077 == 0
         };
         let foreign = || std::io::Error::other("staging object is not a private regular file");
@@ -1663,37 +1663,46 @@ fn unsupported(operation: &str) -> Error {
     }
 }
 
-/// Mirror directories and writable storage roots may be created. A read-only
-/// storage root must already exist and goes straight to the same check.
+/// Create a missing private directory. An existing entry that is not a
+/// private directory returns `InvalidInput`.
 pub fn private_directory(directory: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    loop {
-        match verify_existing_private_directory(directory) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(directory)?;
-            }
-            result => return result,
+    match verify_existing_private_directory(directory) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(directory)?;
+            verify_existing_private_directory(directory)
         }
+        result => result,
     }
 }
 
 fn verify_existing_private_directory(directory: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    match std::fs::symlink_metadata(directory) {
-        Ok(meta)
-            if meta.is_dir()
-                && !meta.file_type().is_symlink()
-                && meta.uid() == rustix::process::getuid().as_raw()
-                && meta.permissions().mode() & 0o077 == 0 =>
-        {
-            Ok(())
-        }
-        Ok(_) => Err(std::io::Error::other("storage_unavailable")),
-        Err(error) => Err(error),
+    // A trailing slash or `/.` makes even symlink_metadata follow the last link.
+    let meta = std::fs::symlink_metadata(directory.components().as_path())?;
+    if is_private_directory(&meta) {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "storage_unavailable",
+        ))
     }
+}
+
+/// The one rule for a directory private to this process: `meta`, read without
+/// following a symlink (so a symlink is not a directory), is a directory that
+/// this process's effective user ID owns, with no group or other permission
+/// bits. The effective user ID is the owner of what the process creates.
+pub fn is_private_directory(meta: &std::fs::Metadata) -> bool {
+    private_directory_of(meta, rustix::process::geteuid().as_raw())
+}
+
+fn private_directory_of(meta: &std::fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0
 }
 
 #[cfg(not(feature = "writer-support"))]

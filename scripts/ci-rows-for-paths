@@ -84,6 +84,12 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/serve/scheduler.rs", STORAGE_READER),
     ("crates/fyrr-reader/src/serve/preparation.rs", STORAGE_READER),
     ("crates/fyrr-reader/src/search/open.rs", STORAGE_READER),
+    # The serving head's cache: the head reads of requests and version checks
+    # in the request budgets (`storage_budget`), a namespace deleted and
+    # created again under a running reader (`mirror_identity`), and the head
+    # reads of the prewarm and API-key cases (`api_keys`).
+    ("crates/fyrr-reader/src/head_cache.rs", STORAGE_READER),
+    ("crates/fyrr-reader/src/head_cache/*", STORAGE_READER),
     ("crates/fyrr-storage/src/dataset.rs", STORAGE_READER),
     # How every request's arguments are decoded (`decode`): the code each
     # refusal answers (`error_codes`).
@@ -126,6 +132,12 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-writer/src/maintenance/*", MAINTENANCE),
     # The step guard that bounds every maintenance step.
     ("crates/fyrr-writer/src/lease/step.rs", MAINTENANCE),
+    # The probe walk and the dense lane of a caller who reads part of the
+    # rows: the restricted-caller and tied-score cases of `local: identity`
+    # (`identity`, `http_json`, `http_mcp`, `write_api_query`) and the
+    # model-growth cases of `local: maintenance`.
+    ("crates/fyrr-reader/src/routing.rs", IDENTITY + MAINTENANCE),
+    ("crates/fyrr-reader/src/search/dense.rs", IDENTITY + MAINTENANCE),
     # Applying content and listing batches.
     ("crates/fyrr-writer/src/apply.rs", INCREMENTAL),
     ("crates/fyrr-writer/src/apply/*", INCREMENTAL),

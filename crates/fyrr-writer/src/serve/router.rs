@@ -419,7 +419,7 @@ mod tests {
     }
 
     /// A stop answers a write that waits for the next generation `503 unavailable`, unbegun, and the
-    /// router still waits for the task that ends (Astra on #983).
+    /// router still waits for the task that ends.
     #[tokio::test]
     async fn a_stop_drops_what_waits_for_a_generation_that_ends() {
         let (config, _) = crate::lease::tests::local_config("stopping");

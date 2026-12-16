@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 /// Vectors per partition that k-means trains on, in the first build and in the maintenance step
 /// that trains a larger model (`vector_index_params`). At 4,096 partitions, Lance's 256 trained
-/// for 229-277 s and 128 for 132-287 s of a 300 s step on a loaded host (#319); 64 trains on
+/// for 229-277 s and 128 for 132-287 s of a 300 s step on a loaded host; 64 trains on
 /// 262,144 vectors.
 pub(crate) const VECTOR_SAMPLE_RATE: usize = 64;
 

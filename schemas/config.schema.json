@@ -46,6 +46,7 @@
         "concurrency": 8,
         "filter_count_max_rows": 1000000,
         "nprobes": 256,
+        "probe_widening": 0.35,
         "mirror_max_bytes": 8589934592,
         "memory_max_bytes": "2304MiB",
         "version_check_interval": "30s"
@@ -851,7 +852,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Tokens assigned to the configured stdio subject.",
+          "description": "Reader tokens (`usr:<id>`, `grp:<id>`) of the configured stdio subject.",
           "default": []
         },
         "hashing_key": {
@@ -1132,6 +1133,14 @@
           "description": "Nearest permission-bearing IVF partitions searched per index segment.",
           "maximum": 65536,
           "default": 256
+        },
+        "probe_widening": {
+          "type": "number",
+          "format": "double",
+          "description": "Exponent of the earlier stop for callers who may read part of a segment's rows:\nonce `nprobes x (indexed rows / readable rows)^probe_widening` partitions hold\nas many readable rows as the rescore pool. 1 turns the earlier stop off.",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.35
         },
         "vector_search": {
           "type": "object",
@@ -1414,8 +1423,15 @@
       "properties": {
         "id": {
           "type": "string",
-          "description": "Source ID, stable for the life of the source.",
-          "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"
+          "description": "Source ID, stable for the life of the source. `container`, `grp` and\n`usr` are reserved.",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+          "not": {
+            "enum": [
+              "container",
+              "grp",
+              "usr"
+            ]
+          }
         },
         "type": {
           "type": "string",

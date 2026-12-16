@@ -10,10 +10,12 @@ append = """
 name = "a"
 key = { env = "FYRR_TEST_KEY_A" }
 readers = ["grp:allow", "grp:group"]
+roles = ["read", "list"]
 [[identity.api_keys]]
 name = "b"
 key = { env = "FYRR_TEST_KEY_B" }
 readers = ["grp:allow", "grp:group"]
+roles = ["read", "list"]
 [reader.http]
 listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
@@ -553,6 +555,132 @@ snapshot = false
 
 [[step]]
 name = "stop the reader"
+stop = "reader"
+snapshot = false
+
+# An API key has one per-minute allowance on MCP and the listing. Each restart
+# empties the windows.
+[[step]]
+name = "restart, listing first"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "A list 1"
+http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "A list 2"
+http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "A tools/list after listings"
+http = { want = 429, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/list" } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "A tools/call after listings"
+http = { want = 429, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "B tools/call, untouched key"
+http = { want = 200, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "B list after one call"
+http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "A cancel when spent"
+http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "stop, listing first"
+stop = "reader"
+snapshot = false
+
+[[step]]
+name = "restart, MCP first"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "A tools/list first"
+http = { want = 200, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/list" } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "A cancel 1 between calls"
+http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "A cancel 2 between calls"
+http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "A tools/call second"
+http = { want = 200, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "A list after MCP"
+http = { want = 429, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "B list, untouched key"
+http = { want = 200, method = "GET", path = "/v1/namespaces", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "A cancel after MCP"
+http = { want = 202, method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = "local"
+ignore_requests = ['head\.json$']
+snapshot = false
+
+[[step]]
+name = "stop, MCP first"
 stop = "reader"
 snapshot = false
 

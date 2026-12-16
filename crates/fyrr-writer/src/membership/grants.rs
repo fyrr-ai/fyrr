@@ -567,7 +567,7 @@ mod tests {
 
     /// The wall time of [`build`] on a source snapshot of 10,000 active users,
     /// each in all of 20 groups, and the digest of what it builds: the
-    /// measurement of #738, run by hand with `source scripts/lib.sh && cargo
+    /// measurement, run by hand with `source scripts/lib.sh && cargo
     /// test --locked -p fyrr-writer --features fyrr-reader/test-store --lib --
     /// --ignored --nocapture membership_build_timing`.
     #[tokio::test]

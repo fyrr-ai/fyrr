@@ -239,7 +239,10 @@ pub struct Telemetry {
     /// Dense candidates read, including repeated fetches for cutoff ties.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dense_candidates_fetched: u64,
-    /// Unresolved dense cutoff ties at the fixed fetch bound (zero or one).
+    /// Unresolved dense cutoff ties, at most one per dense search: at the
+    /// fixed fetch bound, or in the last pass of a search whose partition
+    /// walk `reader.probe_widening` cut short. A request that runs several
+    /// dense searches, such as one with sub-queries, adds theirs.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dense_tie_bound_hits: u64,
     pub s3_requests: u64,

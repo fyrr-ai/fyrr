@@ -134,12 +134,10 @@ read nothing from object storage.
   holds, which makes no object-store request until the head is two
   [`version_check_interval`](reader-writer.md#reader)s old (one minute by default), and
   from a read of the head after that. An identity published meanwhile is read once. A
-  published revocation so binds these requests as it binds a query. A head read
-  that ends after a newer one never takes its place: the prewarm keeps admitting by
-  the newer head. Two head reads that overlap and saw different incarnations of the
-  namespace are followed by one more read, which settles it. A request whose head
-  read started after the one held but saw an older head, or whose reads cannot be
-  ordered even then, answers `503 storage_unavailable`; asking again is safe.
+  published revocation so binds these requests as it binds a query. Prewarm
+  requests that overlap use the newer snapshot of the same namespace. When
+  two reads see different incarnations, the reader checks again. If it still
+  cannot establish the current version, it returns `503 storage_unavailable`.
   While the namespace is open its version checks keep the head young. One for a namespace
   that is warm does nothing, or reads the head if the namespace was idle.
 - **Room.** It opens the namespace as a first query does, with a read of the head and the
@@ -831,7 +829,7 @@ wrong number of terms names `boosts`. A body that is not JSON names nothing.
 | --- | --- | --- |
 | `invalid_argument` | `400` | The body or its arguments are invalid. `404` when `{namespace}` is not a namespace name. |
 | `authorization_unavailable` | `503` | The caller's identity or policy cannot be decided. |
-| `storage_unavailable` | `503` | Storage could not be read, the head check of a [`strong`](#consistency) request failed, the head it read was older than one the reader already held or could not be ordered against a concurrent read, or another internal failure that no code here names, such as an embedding provider or a publication fault. The reader's log names that failure ([Monitoring](operations.md#monitoring)). |
+| `storage_unavailable` | `503` | Storage could not be read, the head check of a [`strong`](#consistency) request failed, the reader could not order overlapping reads, or another internal failure that no code here names, such as an embedding provider or a publication fault. The reader's log names that failure ([Monitoring](operations.md#monitoring)). |
 | `incompatible_index` | `503` | The published index does not match this reader. |
 | `deadline_exceeded` | `408` | The deadline passed, in the queue or while executing. |
 | `cancelled` | `499` | The request was cancelled; the caller has normally gone. |
@@ -912,8 +910,9 @@ one hit fits the budget, the answer is `503 busy`, and the script stops.
 >   the writer listener.
 > - `{namespace}` is any namespace name: the first request for a name creates
 >   the namespace, and each namespace has its own lease and its own head.
-> - A request upserts rows, patches rows and deletes ids, all or none. It is answered when
->   the head that readers serve holds it, or has refused it.
+> - A request upserts rows, patches rows and deletes ids. The writer answers
+>   once all applied changes are visible, all changes were skipped, or it
+>   refused the request.
 > - It needs an [API key](identity.md#identityapi_keys) with the `write` role,
 >   published with `fyrr writer keys`.
 
@@ -1075,7 +1074,10 @@ operator or value it does not allow (a `datetime` whose year in UTC is not
 0000–9999 included), a reference to an attribute the namespace does not
 declare, a condition for an `id` that is not in the request or a reference to
 a row in the condition of a delete is `400 condition_invalid`.
-The counts are those of the publication that holds the request, whatever a
+If the writer skips every change in a group of requests and has nothing
+else to publish, it checks that it still holds the lease and returns the
+counts without advancing the publication sequence. If any change applies,
+the counts are those of the publication that holds the request, whatever a
 later one writes. Like the counts of patches, these are best effort: a change that a later
 request of the same publication replaces or deletes counts as skipped.
 
@@ -1116,19 +1118,31 @@ that is less; `413 body_too_large`, the body is counted as it arrives) and at mo
 50,000 rows: upserts, patches and deletes together (`413 too_many_rows`). Its records
 must fit `writer.commit.group_max_bytes`, and the stored readers and metadata of its rows, with 512 bytes for each, 1.5 GiB (`413 request_too_large`).
 
-Requests are received, checked and written beside each other while their bodies
-together fit that body limit: a small request is not held up by a large one that
-waits for its embeddings. A body without a `Content-Length` takes the whole limit.
-Each is checked against the schema the requests before it left. A request that
+The writer can receive several bodies at once if they fit within that limit
+together. Send `Content-Length` when you know the size. Without it, the writer
+reserves the whole limit while reading the body, even for a small write.
+During that time, uploads to all namespaces on that writer wait for space.
+Even when there's room for another upload, a slow upload can delay later
+writes to the same namespace. The writer assigns each request its place in
+that namespace's write order as soon as it reserves space.
+
+Once the writer starts reading the body, it waits up to 30 seconds each
+time it asks for the next chunk or the end of the body. The whole read must
+finish within 5 minutes. Exceeding either limit returns `408 request_timeout`
+before anything is written.
+
+While a large request waits for embeddings, a small one can proceed. The writer
+checks each request against the schema left by earlier requests. A request that
 creates a namespace or changes its schema, by its settings or by the attributes
 its rows add, is prepared alone, after the ones before it.
 
-A request is published whole or refused whole, and the data files of one that is
-refused are removed beside its answer. The answer comes after the
-publication that holds it is the served head, and nothing of a request is kept
+A request's applied changes are published together. The writer removes the
+data files of a refused request when it answers. For a request with changes
+to publish, the answer comes after the publication that holds it is the
+served head, and nothing of a request is kept
 for later: one whose writer dies before that publication was never made, and the
 client, which got no answer, repeats it. An answer `503 outcome_unknown` or
-`503 unavailable`, a timeout or a lost connection says nothing about the outcome:
+`503 unavailable`, a client timeout or a lost connection says nothing about the outcome:
 the request was published whole, or it was not and will not be, except that one
 whose publication was under way can still appear. `503 busy` says that nothing
 was written.
@@ -1157,7 +1171,7 @@ Only `/scim/v2/*` answers RFC 7644 SCIM error bodies (`application/scim+json`,
 | `forbidden` | `403` | The key lacks the `write` role or its `namespace_prefix` excludes the namespace, or the request sets `conditions`, `delete_where` or `patch_where` and the key lacks the `admin` role. |
 | `not_found` | `404` | `{namespace}` is not a namespace name, the process has no `[namespace.write_api]`, an unknown path on the writer listener (for unknown paths under `/admin/*`, operator authentication and capacity are checked first, answering `401` or `503 busy`), or for a `PATCH` of a namespace, a namespace that does not exist. |
 | `method_not_allowed` | `405` | A method that `/v1/namespaces/{namespace}` (`PATCH` and `DELETE`), `/admin/status` (`GET`, answering `Allow: GET`), or a write route (`POST`) does not serve. |
-| `request_timeout` | `408` | The body of the request stopped arriving: the idle limit of the write route, 5 seconds for the body of `PATCH` and `DELETE` of a namespace. |
+| `request_timeout` | `408` | A write exceeded 30 seconds of inactivity while reading the body or 5 minutes of total body read time. For `PATCH` and `DELETE` of a namespace, the whole body must arrive within 5 seconds. |
 | `unsupported_media_type` | `415` | Not `application/json`, or a `Content-Encoding`. |
 | `body_too_large`, `too_many_rows`, `row_too_large` (1 MiB), `settings_too_large` (64 KiB), `text_too_large`, `document_too_large`, `request_too_large` | `413` | A limit above. |
 | `invalid_argument`, `schema_change_with_rows`, `body_invalid`, `empty_request`, `id_missing`, `duplicate_id`, `text_missing`, `readers_invalid`, `readers_not_enforced`, `vector_invalid`, `vector_not_patchable`, `text_not_patchable`, `embedding_not_configured`, `document_invalid`, `condition_invalid`, `filter_invalid`, `settings_invalid`, `attribute_name_invalid`, `attribute_name_reserved`, `attribute_limit_exceeded` (the name of an [inferred](tuning.md#inferred-attributes) attribute, or one too many), `attribute_undeclared` (a value that infers no type, or a namespace with no publication yet, [inference](tuning.md#inferred-attributes)) and the value codes of [tuning](tuning.md#namespaceattributes) (`attribute_type_mismatch`, `attribute_value_invalid`, `attribute_value_too_large`) | `400` | An `/admin/*` request exceeds its path (4096 bytes) or `If-Match`/`Idempotency-Key` (256 bytes) bound (`invalid_argument`), the body or a row is invalid (an object that names a member twice, at any depth, included: `body_invalid`), or the settings of a namespace to be created are (a schema that is too large or has a bad name, and a `rerank` where the process has no `[namespace.rerank]`, included: `settings_invalid`). `readers_invalid` is a `readers` that is not a list of strings, `null` included; a list with a token that is not a valid `usr:<id>` or `grp:<id>` is `document_invalid`. `readers_not_enforced` is a list of strings in an open namespace, also an empty one: every subject reads every row there, so leave `readers` out or create the namespace with `"write_api": {"open": false}`. |

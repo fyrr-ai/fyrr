@@ -101,3 +101,11 @@ snapshot = false
 [[expect]]
 match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 25 -> 24|commit \| requests by kind GET dataset\.lance: 101 -> 100)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^(setup: commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 1 -> 0|commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 7 -> 4)$'
+why = "The writer keeps the immutable manifest from each successful publication for its receipt."
+
+[[expect]]
+match = '^commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 17 -> 13|requests by kind GET dataset\.lance: 100 -> 96)$'
+why = "Lance checks the format and the metric of each small vector segment with one download per index commit."

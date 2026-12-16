@@ -55,7 +55,7 @@ impl Schedule {
         };
         self.due = Due::At(due);
         if failed {
-            failed_worker(now, due, &source.id, failure_code(&source.id, &result));
+            failed_worker(now, due, &source.id, failure(&source.id, &result));
         }
     }
 }
@@ -133,7 +133,12 @@ pub(super) fn run(
                 Err(_) => {
                     let retry = now + TimeDelta::seconds(1);
                     schedule.due = Due::At(retry);
-                    failed_worker(now, retry, &source.id, Diagnostic::WorkerFailure.code());
+                    failed_worker(
+                        now,
+                        retry,
+                        &source.id,
+                        (Diagnostic::WorkerFailure.code(), None),
+                    );
                 }
             }
             first = (i + 1) % count;
@@ -143,18 +148,34 @@ pub(super) fn run(
     // Dropping running reaps only the supervisor's worker groups.
 }
 
-/// Logs a failed worker with the service's time of the failure and the time
-/// its source is retried, both RFC 3339 in UTC, its source and its closed code.
+/// Logs a failed worker ([`failed_line`]).
 #[allow(clippy::print_stderr)]
-fn failed_worker(at: DateTime<Utc>, retry_at: DateTime<Utc>, source: &str, code: &str) {
+fn failed_worker(
+    at: DateTime<Utc>,
+    retry_at: DateTime<Utc>,
+    source: &str,
+    failure: (&str, Option<&str>),
+) {
+    // One write, so a reader never sees part of the line.
+    eprint!("{}", failed_line(at, retry_at, source, failure));
+}
+
+/// The line of a failed worker: the service's time of the failure and the time
+/// its source is retried, both RFC 3339 in UTC, its source, its closed code
+/// and, when the provider host did not start, the closed code of why.
+fn failed_line(
+    at: DateTime<Utc>,
+    retry_at: DateTime<Utc>,
+    source: &str,
+    (code, cause): (&str, Option<&str>),
+) -> String {
     let format = |time: DateTime<Utc>| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-    let line = format!(
-        "writer_service event=worker_failed at={} retry_at={} source={source} code={code}\n",
+    let cause = cause.map_or(String::new(), |cause| format!(" cause={cause}"));
+    format!(
+        "writer_service event=worker_failed at={} retry_at={} source={source} code={code}{cause}\n",
         format(at),
         format(retry_at)
-    );
-    // One write, so a reader never sees part of the line.
-    eprint!("{line}");
+    )
 }
 
 /// The wait before a source's next worker after `failures` consecutive failed
@@ -166,22 +187,39 @@ fn retry_delay(interval: Duration, failures: u32) -> Duration {
         .min(interval)
 }
 
-/// The closed code a failed worker of `source` reported, or else why it failed.
-fn failure_code(source: &str, result: &std::io::Result<Option<Outcome>>) -> &'static str {
+/// The closed code a failed worker of `source` reported, or else why it failed,
+/// and, for `provider_invalid` and `provider_failure` only, the cause its
+/// report gives for a provider host that did not start.
+fn failure(
+    source: &str,
+    result: &std::io::Result<Option<Outcome>>,
+) -> (&'static str, Option<&'static str>) {
     let Ok(Some(outcome)) = result else {
-        return Diagnostic::WorkerFailure.code();
+        return (Diagnostic::WorkerFailure.code(), None);
     };
-    outcome
+    let report = outcome
         .result_line()
-        .and_then(|line| crate::sync::prepared_report(source, line))
-        .and_then(|report| {
-            (report.kinds.iter().flatten())
-                .find_map(|kind| kind.error)
-                .or(report.error)
-        })
-        .map(WriterError::as_str)
-        .or_else(|| outcome.failure().map(|failure| failure.code()))
-        .unwrap_or(Diagnostic::WorkerFailure.code())
+        .and_then(|line| crate::sync::prepared_report(source, line));
+    match report.as_ref().and_then(|report| report.failure()) {
+        Some(error) => (
+            error.as_str(),
+            report
+                .and_then(|report| report.cause)
+                .filter(|_| {
+                    matches!(
+                        error,
+                        WriterError::ProviderInvalid | WriterError::ProviderFailure
+                    )
+                })
+                .map(|cause| cause.code()),
+        ),
+        None => (
+            outcome
+                .failure()
+                .map_or(Diagnostic::WorkerFailure.code(), |failure| failure.code()),
+            None,
+        ),
+    }
 }
 
 /// When the source's kinds are next due, as its worker reported it.
@@ -197,7 +235,7 @@ fn next_due(outcome: &Outcome) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, failure_code, retry_delay};
+    use super::{Outcome, failed_line, failure, retry_delay};
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
     use std::time::Duration;
@@ -215,22 +253,72 @@ mod tests {
         let read = format!(
             r#"{{"error":"provider_invalid","kinds":[{{"kind":"content","stats":{stats},"cache_hits":0,"cache_misses":0,"paid_calls":0,"provider_calls":0,"reserved_microusd":0}}]}}"#
         );
-        let kinds = r#"{"kinds":[{"kind":"content","error":"provider_failure","paid_calls":0,"provider_calls":0,"reserved_microusd":0}]}"#;
-        for (result, code) in [
-            (exited(top), "provider_invalid"),
-            (exited(kinds), "provider_failure"),
-            (exited(r#"{"error":"private-exception"}"#), "worker_failure"),
+        let kind = |error: &str, cause: &str| {
+            format!(
+                r#"{{"kinds":[{{"kind":"content","error":"{error}","paid_calls":0,"provider_calls":0,"reserved_microusd":0}}]{cause}}}"#
+            )
+        };
+        let at = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        let retry_at = chrono::DateTime::from_timestamp(60, 0).unwrap();
+        for (result, logged) in [
+            (exited(top), "code=provider_invalid"),
+            (
+                exited(r#"{"error":"provider_invalid","cause":"python_unavailable"}"#),
+                "code=provider_invalid cause=python_unavailable",
+            ),
+            (
+                exited(&kind("provider_failure", "")),
+                "code=provider_failure",
+            ),
+            (
+                exited(&kind("provider_failure", r#","cause":"sdk_unavailable""#)),
+                "code=provider_failure cause=sdk_unavailable",
+            ),
+            (
+                exited(&kind("provider_failure", r#","cause":"protocol_mismatch""#)),
+                "code=provider_failure cause=protocol_mismatch",
+            ),
+            // Only a closed start code is logged, never a report's text.
+            (
+                exited(&kind(
+                    "provider_failure",
+                    r#","cause":"/home/user/.venv secret""#,
+                )),
+                "code=provider_failure cause=python_failure",
+            ),
+            (
+                exited(&kind("scratch_unavailable", "")),
+                "code=scratch_unavailable",
+            ),
+            // A start cause names only a provider host that did not start.
+            (
+                exited(&kind(
+                    "storage_unavailable",
+                    r#","cause":"sdk_unavailable""#,
+                )),
+                "code=storage_unavailable",
+            ),
+            (
+                exited(r#"{"error":"private-exception"}"#),
+                "code=worker_failure",
+            ),
             // A top-level code next to kinds that all read is not the source's failure.
-            (exited(&read), "worker_failure"),
-            (exited("not json"), "worker_failure"),
+            (exited(&read), "code=worker_failure"),
+            (exited("not json"), "code=worker_failure"),
             (
                 Ok(Some(Outcome::TimedOut(Duration::from_secs(1)))),
-                "timed_out",
+                "code=timed_out",
             ),
-            (Ok(None), "worker_failure"),
-            (Err(std::io::Error::other("spawn")), "worker_failure"),
+            (Ok(None), "code=worker_failure"),
+            (Err(std::io::Error::other("spawn")), "code=worker_failure"),
         ] {
-            assert_eq!(failure_code("fixture", &result), code);
+            assert_eq!(
+                failed_line(at, retry_at, "fixture", failure("fixture", &result)),
+                format!(
+                    "writer_service event=worker_failed at=1970-01-01T00:00:00.000000Z \
+                     retry_at=1970-01-01T00:01:00.000000Z source=fixture {logged}\n"
+                )
+            );
         }
     }
 

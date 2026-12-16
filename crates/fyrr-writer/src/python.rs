@@ -29,16 +29,19 @@ pub(crate) use prepared::served_identity;
 
 /// Starts a provider host and reads the metadata of the provider of `source`
 /// in it ([`checked_provider`]). The host is the worker's spare one: the first
-/// kind that reads the provider takes it ([`kind_host`]).
+/// kind that reads the provider takes it ([`kind_host`]). Either failure is
+/// `provider_invalid`; a host that did not start says why.
 pub(crate) async fn checked_host(
     credentials: &Credentials,
     index: usize,
     source: &fyrr_core::config::SourceConfig,
-) -> Result<(Host, crate::providers::Discovery), String> {
+) -> Result<(Host, crate::providers::Discovery)> {
     let mut host = Host::start(credentials)
         .await
-        .map_err(|error| error.to_string())?;
-    let discovery = checked_provider(&mut host, index, source).await?;
+        .map_err(|error| WriterError::ProviderInvalidStart(error.code()))?;
+    let discovery = checked_provider(&mut host, index, source)
+        .await
+        .map_err(|_| WriterError::ProviderInvalid)?;
     Ok((host, discovery))
 }
 
@@ -57,7 +60,7 @@ async fn kind_host(
 /// Starts a provider host for a discovery worker, which reports why it could
 /// not as a closed code.
 pub(crate) async fn start_host() -> Result<Host, StartError> {
-    Host::start(&[]).await
+    Host::start(&Credentials::default()).await
 }
 
 /// Runs one sync kind of one source in a host no other kind uses
@@ -177,9 +180,7 @@ pub(crate) fn prepared_sync(
         // Whether the provider delivers permissions through its own stream, and
         // whether it may state a revision order.
         // The checks of a dry run, before any kind runs, serve jobs included.
-        let (host, discovery) = checked_host(credentials, index, source)
-            .await
-            .map_err(|_| WriterError::ProviderInvalid)?;
+        let (host, discovery) = checked_host(credentials, index, source).await?;
         let info = discovery
             .find(&source.provider)
             .and_then(|p| p.info.as_ref())
@@ -213,14 +214,18 @@ pub(crate) fn prepared_sync(
             next_due: reports.iter().filter_map(|kind| kind.next_due).min(),
             kinds: Some(reports),
             error: None,
+            cause: None,
         })
     });
-    let report = result.unwrap_or_else(|error| PreparedReport {
-        source_id: source_id.to_owned(),
-        kinds: None,
-        error: Some(error),
-        next_due: None,
-    });
+    let report = result
+        .unwrap_or_else(|error| PreparedReport {
+            source_id: source_id.to_owned(),
+            kinds: None,
+            error: Some(error),
+            next_due: None,
+            cause: None,
+        })
+        .with_cause();
     let success = !report.failed();
     let sent = serde_json::to_vec(&report)
         .ok()

@@ -3,13 +3,15 @@
 
 use fyrr_core::Contract;
 use fyrr_core::config::Config;
+use fyrr_core::identity::ApiKeysArtifact;
 use fyrr_core::limits::digest;
 use fyrr_core::publication::{GenerationPointer, ServingHead};
 use fyrr_storage::StorageError;
 #[cfg(feature = "test-store")]
 use fyrr_storage::test_store;
 use fyrr_storage::{
-    namespace_location, namespace_location_arc, parse_stored, read_contract, unopened_head,
+    namespace_location, namespace_location_arc, parse_stored, read_contract,
+    read_optional_contract, unopened_head,
 };
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::collections::{HashMap, VecDeque};
@@ -230,17 +232,18 @@ impl<T> ArtifactCache<T> {
 /// across the request, and a failure is given to the checks that waited for
 /// it and then forgotten. A read that is itself older than two intervals when
 /// it ends, because storage answered late, fails the checks that waited for it
-/// the same way: its head is as old as the read is. Reads are ordered by
-/// start time, but a later start can still see an earlier snapshot. Within
-/// one incarnation the held content, identity and policy never move back.
+/// the same way: its head is as old as the read is. A later start can still
+/// see an earlier snapshot, so overlapping reads of the serving head are
+/// ordered by [`order::Order`]: a head is held only when no observation that
+/// cannot be ordered against it is left (another incarnation, or a deletion,
+/// seen by a read that overlapped) and the order of starts alone would hold
+/// one, and a call never returns a head older than one the cache already
+/// processed. Within one incarnation the held content, identity and policy
+/// never move back.
 ///
-/// Snapshots that cannot be ordered are never held: a head of another
-/// incarnation than a read that ended during its GET saw (incarnations have
-/// no generation order), or deployment keys that differ from the held ones,
-/// or meet none, while reads overlap (keys have the same age limit but no
-/// publication sequence). Such a read drops the held head and reads once
-/// more, so that a fresh read establishes which snapshot is current; if
-/// that read cannot be ordered either, it fails.
+/// Deployment keys have the same age limit but no publication sequence.
+/// Conflicting concurrent reads invalidate the held grants until a fresh
+/// read can establish which key set is current.
 #[derive(Debug, Clone)]
 pub(crate) struct HeadCache<T = ServingHead> {
     pub(super) max_age: std::time::Duration,
@@ -262,22 +265,20 @@ struct HeadState<T> {
     /// even if a later failed read clears `held` so stale incarnations cannot
     /// overwrite `ArtifactCache` during transient storage errors.
     latest_incarnation: Option<String>,
-    /// Latest start time of a completed read that orders cache updates, or
-    /// the time a read that could not be ordered ended: no read that started
-    /// before it is held. A regressing snapshot advances this without
-    /// refreshing `held`.
+    /// Latest start time of a completed read that orders cache updates.
+    /// A regressing snapshot advances this without refreshing `held`. For a
+    /// serving head, `order`'s.
     latest: Option<tokio::time::Instant>,
-    /// Counts successful reads, including those overtaken by a later start,
-    /// so a read can tell that another one ended during its GET. A failed GET
-    /// observes no snapshot to compare.
-    reads: u64,
-    /// The incarnation the last successful head read saw, held or not. A read
-    /// that another one overlapped and that sees a different one cannot be
-    /// ordered; it then forgets this, so the same disagreement fails no other.
-    read_incarnation: Option<String>,
-    /// The shared read in flight and when it was started. Its task removes
-    /// it when it ends, so a finished read is never handed to a later check.
-    reading: Option<(tokio::time::Instant, SharedHeadRead<T>)>,
+    /// Counts successful key reads, including those overtaken by a later
+    /// start. A failed GET observes no snapshot to compare.
+    key_reads: u64,
+    /// The serving-head observations no read has ordered yet; `held` and
+    /// `latest` are copied from it after each read. Unused for keys.
+    order: order::Order<tokio::time::Instant, HeldHead<T>>,
+    /// The shared read in flight, when it was started and whether it is
+    /// extra ([`order::Ended::extra`]). Its task removes it when it ends or
+    /// repeats, so a finished read is never handed to a later check.
+    reading: Option<(tokio::time::Instant, bool, SharedHeadRead<T>)>,
     /// Single-flight fresh read in flight for `consistency: "strong"` callers
     /// (preserves `held` on error).
     strong_reading: Option<(tokio::time::Instant, SharedHeadRead<T>)>,
@@ -288,19 +289,29 @@ impl<T> Default for HeadState<T> {
             held: None,
             latest_incarnation: None,
             latest: None,
-            reads: 0,
-            read_incarnation: None,
+            key_reads: 0,
+            order: order::Order::default(),
             reading: None,
             strong_reading: None,
         }
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct HeldHead<T> {
     started: tokio::time::Instant,
     started_at: chrono::DateTime<chrono::Utc>,
     /// Shared with every check that is handed it: a check copies no part of it.
     head: Arc<T>,
+}
+// Not derived: a copy shares the head, so `T` need not be `Clone`.
+impl<T> Clone for HeldHead<T> {
+    fn clone(&self) -> Self {
+        Self {
+            started: self.started,
+            started_at: self.started_at,
+            head: self.head.clone(),
+        }
+    }
 }
 /// A head read and the instant it started.
 type HeadRead<T> = (tokio::time::Instant, Result<Arc<T>, StorageError>);
@@ -331,14 +342,38 @@ impl HeadCache {
             if !cache.force_read {
                 state.latest_incarnation = Some(head.incarnation.clone());
             }
-            state.read_incarnation = Some(head.incarnation.clone());
-            state.held = Some(HeldHead {
+            let held = HeldHead {
                 started,
                 started_at,
                 head: Arc::new(head),
-            });
+            };
+            state.order = order::Order::first(held.started, held.clone());
+            state.held = Some(held);
         }
         Ok(Some(cache))
+    }
+    /// The last observation processed before starting an unopened head read.
+    pub(crate) fn revision(&self) -> u64 {
+        crate::sync::lock(&self.state).order.revision()
+    }
+
+    /// Order a prewarm's first read with the pending open's own reads.
+    /// Keep the original timestamps. Only a conflict needs another GET.
+    pub(crate) async fn adopt(
+        &self,
+        store: &dyn ObjectStore,
+        root: &Path,
+        revision: u64,
+        read: &Self,
+    ) -> Result<(), StorageError> {
+        let held = crate::sync::lock(&read.state)
+            .held
+            .clone()
+            .ok_or(StorageError::StorageUnavailable)?;
+        self.fresh_inner(store, root, true, None, Some((revision, held)))
+            .await
+            .1
+            .map(drop)
     }
     /// Whether the held head names a later publication than `sequence`.
     pub(crate) fn past(&self, sequence: u64) -> bool {
@@ -409,6 +444,9 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
         if let Some(held) = state.held.as_mut() {
             held.started_at -= by;
         }
+        for held in state.order.copies_mut() {
+            held.started_at -= by;
+        }
     }
     /// Whether an in-memory held copy is present and younger than `max_age`,
     /// without notifying `stale_wake` or reading storage.
@@ -466,18 +504,29 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             {
                 return Ok(held.head.clone());
             }
+            // The order of starts alone would answer this check from memory.
+            let extra = state.order.by_start().is_some_and(|copy| self.young(copy));
             match &state.reading {
-                Some((_, reading)) => reading.clone(),
-                None => {
+                // A read that order would not have made is joined only while
+                // it would still answer from memory: otherwise it would read
+                // now, later than that read.
+                Some((_, extra_read, reading)) if !extra_read || extra => reading.clone(),
+                _ => {
                     *read = true;
                     let started = tokio::time::Instant::now();
                     let (cache, store, root) = (self.clone(), store.clone(), root.clone());
                     // Its own task: no waiting check has to poll it, and a
                     // cancelled check does not cancel the read of the others.
                     let task = tokio::spawn(async move {
-                        let outcome = cache.fresh(store.as_ref(), &root).await;
+                        let outcome = cache
+                            .fresh_inner(store.as_ref(), &root, true, Some((started, extra)), None)
+                            .await;
                         let mut state = crate::sync::lock(&cache.state);
-                        if state.reading.as_ref().is_some_and(|(at, _)| *at == started) {
+                        if state
+                            .reading
+                            .as_ref()
+                            .is_some_and(|(at, ..)| *at == started)
+                        {
                             state.reading = None;
                         }
                         outcome
@@ -487,7 +536,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                             task.await
                                 .unwrap_or((started, Err(StorageError::StorageUnavailable)))
                         }));
-                    state.reading = Some((started, reading.clone()));
+                    state.reading = Some((started, extra, reading.clone()));
                     reading
                 }
             }
@@ -498,25 +547,32 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
         if state
             .reading
             .as_ref()
-            .is_some_and(|(_, current)| current.ptr_eq(&reading))
+            .is_some_and(|(.., current)| current.ptr_eq(&reading))
         {
             state.reading = None;
         }
-        // A read that started after this one has finished: its head is the
-        // newer one, and if it failed this outcome is not to be trusted.
-        match state.held.as_ref() {
-            Some(held) if held.started >= read_started && self.young(held) => Ok(held.head.clone()),
-            _ if state.latest.is_some_and(|latest| latest > read_started) => {
-                Err(StorageError::StorageUnavailable)
-            }
-            // A read that outlasted the age limit answers with a head older
-            // than a check may use, whatever its own age on arrival: its age
-            // counts from when it started. The next check reads again.
-            Some(held) if held.started == read_started => {
-                Err(StorageError::AuthorizationUnavailable)
-            }
-            _ => outcome,
+        match order::hand_over(
+            self.held_now(&state),
+            state.latest,
+            read_started,
+            outcome.is_ok(),
+        ) {
+            order::Handover::Held(head) => Ok(head),
+            order::Handover::Unordered => Err(StorageError::StorageUnavailable),
+            order::Handover::Outlasted => Err(StorageError::AuthorizationUnavailable),
+            order::Handover::Error => outcome,
         }
+    }
+    /// The copy for [`order::hand_over`]: when its read started, whether it
+    /// is young, and the head. For a serving head the one observation left,
+    /// held or not ([`order::Order::candidate`]).
+    fn held_now(&self, state: &HeadState<T>) -> Option<(tokio::time::Instant, bool, Arc<T>)> {
+        let held = if T::NAME == ApiKeysArtifact::NAME {
+            state.held.as_ref()
+        } else {
+            state.order.candidate()
+        };
+        held.map(|held| (held.started, self.young(held), held.head.clone()))
     }
     /// The held copy while it is younger than two intervals, and never a read
     /// of storage: the version check's loop is what keeps it, so a request with
@@ -538,7 +594,8 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     /// already succeeded and is still young; otherwise shares an in-flight
     /// strong read or starts one on its own task. Updates `held` on success,
     /// and on storage error preserves a young copy unless concurrent reads
-    /// that could not be ordered have already invalidated it.
+    /// have already invalidated it; a read that finds no head is not an error
+    /// here: the deletion drops the held head.
     pub(crate) async fn read_strong(
         &self,
         store: &Arc<dyn ObjectStore>,
@@ -562,8 +619,9 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                         let started = tokio::time::Instant::now();
                         let (cache, store, root) = (self.clone(), store.clone(), root.clone());
                         let task = tokio::spawn(async move {
-                            let outcome =
-                                cache.fresh_inner(store.as_ref(), &root, false, None).await;
+                            let outcome = cache
+                                .fresh_inner(store.as_ref(), &root, false, None, None)
+                                .await;
                             let mut state = crate::sync::lock(&cache.state);
                             if state
                                 .strong_reading
@@ -599,21 +657,15 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             // A concurrent refresh may have invalidated this result while
             // the caller was waiting for the shared task to hand it back.
             outcome?;
-            return state
-                .held
-                .as_ref()
-                .filter(|held| held.started >= read_started && self.young(held))
-                .map(|held| held.head.clone())
+            return order::hand_over_strong(self.held_now(&state), read_started)
                 .ok_or(StorageError::StorageUnavailable);
         }
     }
     /// Reads the head from storage and holds it for the checks of requests.
     /// A version check, a refresh, SIGHUP and the opening of a generation
     /// read here. A storage error drops a head whose read started earlier.
-    /// A snapshot that would regress the cache is refused without replacing
-    /// or refreshing the held head. One that cannot be ordered against a read
-    /// that overlapped it drops the held head and is read once more; if the
-    /// second read cannot be ordered either, it fails.
+    /// A snapshot older than one the cache processed returns that newer head
+    /// without replacing or refreshing it.
     pub(crate) async fn read_fresh(
         &self,
         store: &dyn ObjectStore,
@@ -623,112 +675,146 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
     }
     /// `read_fresh` with the instant its read started.
     async fn fresh(&self, store: &dyn ObjectStore, root: &Path) -> HeadRead<T> {
-        self.fresh_inner(store, root, true, None).await
+        self.fresh_inner(store, root, true, None, None).await
     }
-    /// The number of successful reads so far, for [`Self::adopt`].
-    pub(crate) fn reads(&self) -> u64 {
-        crate::sync::lock(&self.state).reads
-    }
-    /// Hands the head that `read` holds, which another cache read from the
-    /// same object, to this one, which holds, returns or refuses it as it does
-    /// a read of its own. `revision` is [`Self::reads`] from before that read
-    /// started, `None` when this cache did not exist yet: every read of it
-    /// may then have ended during the other read.
-    pub(crate) async fn adopt(
-        &self,
-        store: &dyn ObjectStore,
-        root: &Path,
-        revision: Option<u64>,
-        read: &Self,
-    ) -> Result<Arc<T>, StorageError> {
-        let read = crate::sync::lock(&read.state)
-            .held
-            .clone()
-            .ok_or(StorageError::StorageUnavailable)?;
-        self.fresh_inner(store, root, true, Some((revision, read)))
-            .await
-            .1
-    }
+    /// `shared`: for a check's shared read, when it was started (its key in
+    /// `reading`) and whether it is extra ([`order::Ended::extra`]).
     async fn fresh_inner(
         &self,
         store: &dyn ObjectStore,
         root: &Path,
         clear_on_err: bool,
-        mut adopted: Option<(Option<u64>, HeldHead<T>)>,
+        shared: Option<(tokio::time::Instant, bool)>,
+        mut adopted: Option<(u64, HeldHead<T>)>,
+    ) -> HeadRead<T> {
+        if T::NAME == ApiKeysArtifact::NAME {
+            return self.fresh_keys(store, root, clear_on_err).await;
+        }
+        let path = root.clone().join(self.file);
+        let mut first = true;
+        loop {
+            let (revision, started, seen, error) = if let Some((revision, held)) = adopted.take() {
+                (
+                    revision,
+                    held.started,
+                    order::Seen::Head(held),
+                    StorageError::StorageUnavailable,
+                )
+            } else {
+                let revision = crate::sync::lock(&self.state).order.revision();
+                let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
+                let read = read_optional_contract::<T>(store, &path).await;
+                let (seen, error) = match read {
+                    Ok(Some(head)) => (
+                        order::Seen::Head(HeldHead {
+                            started,
+                            started_at,
+                            head: Arc::new(head),
+                        }),
+                        StorageError::StorageUnavailable,
+                    ),
+                    Ok(None) => (order::Seen::NotFound, StorageError::StorageUnavailable),
+                    Err(error) => (order::Seen::Failed, error),
+                };
+                (revision, started, seen, error)
+            };
+            let returned = match &seen {
+                order::Seen::Head(read) => Some(read.head.clone()),
+                _ => None,
+            };
+            let mut state = crate::sync::lock(&self.state);
+            let decision = state.order.end(order::Ended {
+                started,
+                revision,
+                seen,
+                first,
+                clear_on_err,
+                extra: shared.is_some_and(|(_, extra)| extra),
+            });
+            // The held head ages from the earlier start of it and of the copy
+            // the order of starts would hold.
+            state.held = state.order.held().map(|(held, by_start)| HeldHead {
+                started: held.started.min(by_start.started),
+                started_at: held.started_at.min(by_start.started_at),
+                head: held.head.clone(),
+            });
+            state.latest = state.order.latest();
+            // The incarnation of the newest head processed, and of a head the
+            // order of starts holds from this read: on main a read that was
+            // the latest set it, also where this one repeats or a failure
+            // keeps it from being held.
+            let advanced = match &decision {
+                order::Decision::Hold => returned.clone(),
+                order::Decision::Newer(held) => Some(held.head.clone()),
+                _ => returned.clone().filter(|read| {
+                    state
+                        .order
+                        .by_start()
+                        .is_some_and(|copy| Arc::ptr_eq(&copy.head, read))
+                }),
+            };
+            if !self.force_read
+                && let Some(serving) = advanced.as_deref().and_then(as_serving_head)
+            {
+                state.latest_incarnation = Some(serving.incarnation.clone());
+            }
+            let outcome = match decision {
+                order::Decision::Hold | order::Decision::Return => returned.ok_or(error),
+                order::Decision::Newer(held) => Ok(held.head),
+                order::Decision::Refuse => Err(StorageError::StorageUnavailable),
+                order::Decision::Repeat => {
+                    // A check that arrives now starts its own read, as it
+                    // would where this one had ended.
+                    if let Some((key, _)) = shared
+                        && state.reading.as_ref().is_some_and(|(at, ..)| *at == key)
+                    {
+                        state.reading = None;
+                    }
+                    first = false;
+                    continue;
+                }
+                order::Decision::Fail => Err(error),
+            };
+            return (started, outcome);
+        }
+    }
+    /// The deployment keys. A key set has no incarnation and no publication
+    /// sequence, so no two of them are ever ordered and [`order::Order`] does
+    /// not apply (its enumeration models serving heads only): reads that
+    /// overlap and disagree drop the held keys and read once more.
+    async fn fresh_keys(
+        &self,
+        store: &dyn ObjectStore,
+        root: &Path,
+        clear_on_err: bool,
     ) -> HeadRead<T> {
         let mut retry = true;
         loop {
-            let (revision, started, started_at, outcome) = match adopted.take() {
-                Some((revision, read)) => (revision, read.started, read.started_at, Ok(read.head)),
-                None => {
-                    let revision = Some(crate::sync::lock(&self.state).reads);
-                    let (started, started_at) =
-                        (tokio::time::Instant::now(), fyrr_core::clock::now());
-                    let outcome = read_contract::<T>(store, &root.clone().join(self.file))
-                        .await
-                        .map(Arc::new);
-                    (revision, started, started_at, outcome)
-                }
-            };
-            let serving = outcome.as_deref().ok().and_then(as_serving_head);
+            let before = crate::sync::lock(&self.state).key_reads;
+            let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
+            let outcome = read_contract::<T>(store, &root.clone().join(self.file))
+                .await
+                .map(Arc::new);
             let mut state = crate::sync::lock(&self.state);
-            // A later GET may have captured the older snapshot. When reads
+            // A later GET may have captured the older key set. When reads
             // overlap, neither their start nor completion order can settle a
-            // disagreement on the key set or on the incarnation. Drop both
-            // snapshots and read once after the conflict.
-            if let Ok(snapshot) = &outcome {
-                let overlap = revision != Some(state.reads);
-                state.reads += 1;
-                let unordered = overlap
-                    && match serving {
-                        Some(incoming) => state
-                            .read_incarnation
-                            .as_ref()
-                            .is_some_and(|seen| *seen != incoming.incarnation),
-                        None => state
-                            .held
-                            .as_ref()
-                            .is_none_or(|held| held.head != *snapshot),
-                    };
-                if unordered {
+            // disagreement. Drop both snapshots and read once after the conflict.
+            if let Ok(keys) = &outcome {
+                let overlap = before != state.key_reads;
+                state.key_reads += 1;
+                if overlap && state.held.as_ref().is_none_or(|held| held.head != *keys) {
                     state.held = None;
-                    state.read_incarnation = None;
                     state.latest = Some(tokio::time::Instant::now());
                     if std::mem::take(&mut retry) {
                         continue;
                     }
                     return (started, Err(StorageError::StorageUnavailable));
                 }
-                if let Some(incoming) = serving {
-                    state.read_incarnation = Some(incoming.incarnation.clone());
-                }
             }
-            let latest = state.latest.is_none_or(|latest| latest <= started);
-            if let Some(incoming) = serving
-                && let Some(held) = &state.held
-                && let Some(current) = as_serving_head(held.head.as_ref())
-                && incoming.incarnation == current.incarnation
-            {
-                if latest && serving_head_newer(current, incoming) {
-                    // This GET saw an older snapshot. Neither return it nor
-                    // borrow its start time to make the held head look fresh.
-                    state.latest = Some(started);
-                    return (started, Err(StorageError::StorageUnavailable));
-                }
-                if !latest && serving_head_newer(incoming, current) {
-                    // An earlier GET observed a newer publication or revocation.
-                    state.held = None;
-                }
-            }
-            if latest {
+            if state.latest.is_none_or(|latest| latest <= started) {
                 match &outcome {
                     Ok(head) => {
                         state.latest = Some(started);
-                        if !self.force_read
-                            && let Some(serving) = serving
-                        {
-                            state.latest_incarnation = Some(serving.incarnation.clone());
-                        }
                         state.held = Some(HeldHead {
                             started,
                             started_at,
@@ -744,6 +830,24 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             }
             return (started, outcome);
         }
+    }
+}
+
+impl<T: 'static> order::Snapshot for HeldHead<T> {
+    fn same_incarnation(&self, other: &Self) -> bool {
+        match (as_serving_head(&*self.head), as_serving_head(&*other.head)) {
+            (Some(head), Some(other)) => head.incarnation == other.incarnation,
+            _ => false,
+        }
+    }
+    fn newer(&self, other: &Self) -> bool {
+        match (as_serving_head(&*self.head), as_serving_head(&*other.head)) {
+            (Some(head), Some(other)) => serving_head_newer(head, other),
+            _ => false,
+        }
+    }
+    fn started_later(&self, other: &Self) -> bool {
+        self.started_at > other.started_at
     }
 }
 
@@ -1290,6 +1394,9 @@ pub(super) fn hold_in(
     held.insert(key, bytes, value);
 }
 
+mod order;
+#[cfg(test)]
+mod ordering_tests;
 #[cfg(test)]
 mod sim_tests;
 #[cfg(test)]

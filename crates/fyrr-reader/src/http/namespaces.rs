@@ -487,7 +487,7 @@ impl Namespaces {
         if let Some(served) = self.opened(name)? {
             return Ok(Some(Named::Served(served)));
         }
-        let revision = known.as_ref().map(|known| known.admission.head_reads());
+        let revision = known.as_ref().map(|known| known.admission.head_revision());
         let config = self.process.named(name);
         let Some(heads) = crate::head_cache::HeadCache::first(&config).await? else {
             return Ok(None);
@@ -499,7 +499,7 @@ impl Namespaces {
             let same = known
                 .as_ref()
                 .is_some_and(|known| Arc::ptr_eq(known, &pending));
-            let revision = revision.filter(|_| same);
+            let revision = revision.filter(|_| same).unwrap_or(0);
             pending.admission.adopt(&heads, revision).await?;
             return Ok(Some(Named::Opening(pending)));
         }

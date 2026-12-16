@@ -25,7 +25,7 @@ pub(crate) struct Outcome {
     pub(crate) applied: BTreeMap<String, crate::apply::Applied>,
 }
 
-/// Publishes `envelopes` in one publication. Returns the Lance version it serves.
+/// Commits `envelopes` together. Returns the Lance version it serves.
 /// `outcome` is also told when it fails to publish it.
 #[allow(clippy::print_stderr)]
 pub(crate) async fn commit_one(
@@ -35,16 +35,7 @@ pub(crate) async fn commit_one(
     envelopes: Vec<PreparedEnvelope>,
     outcome: &mut Outcome,
 ) -> Result<u64> {
-    commit_as(
-        config,
-        true,
-        stage_timings,
-        lease,
-        envelopes,
-        outcome,
-        BTreeMap::new(),
-    )
-    .await
+    commit_as(config, true, stage_timings, lease, envelopes, outcome, None).await
 }
 
 /// [`commit_one`]; unless it `configures`, the identity and the policy stay as they are
@@ -56,7 +47,7 @@ pub(crate) async fn commit_as(
     lease: &LeaseGuard,
     envelopes: Vec<PreparedEnvelope>,
     outcome: &mut Outcome,
-    queued: BTreeMap<&str, &crate::prepare::QueuedRows>,
+    api: Option<direct::ApiGroup<'_>>,
 ) -> Result<u64> {
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;
@@ -68,7 +59,14 @@ pub(crate) async fn commit_as(
     let read_by = head.content.clone();
     let taken = taken(config, &head).await?;
     let markers = RejectionFences::new(&taken.open_rejections);
-    let current_policy = rewritable_policy(config, store.as_ref(), &root, &head).await?;
+    let fresh;
+    let current_policy = match &api {
+        Some(group) if group.generation == &head.policy => group.policy,
+        _ => {
+            fresh = rewritable_policy(config, store.as_ref(), &root, &head).await?;
+            &fresh
+        }
+    };
     // The namespace's settings change only by a schema request: a configuration
     // that does not carry the ones the policy holds now judges no batch, rather
     // than rejecting it for good.
@@ -78,7 +76,7 @@ pub(crate) async fn commit_as(
     let (mut envelopes, judged) = accept::judge(
         config,
         &head,
-        &current_policy,
+        current_policy,
         &markers,
         &taken.open_rejections,
         envelopes,
@@ -101,7 +99,7 @@ pub(crate) async fn commit_as(
             store.as_ref(),
             &root,
             &mut head,
-            &current_policy,
+            current_policy,
             &envelopes,
         )
         .await?;
@@ -112,7 +110,7 @@ pub(crate) async fn commit_as(
                 store.as_ref(),
                 &root,
                 &mut head,
-                &current_policy,
+                current_policy,
                 &envelopes,
             )
             .await?
@@ -152,7 +150,10 @@ pub(crate) async fn commit_as(
         .content
         .is_some()
         .then(crate::apply::DeferredFiles::default);
-    work.queued = queued;
+    let direct = api.is_some();
+    if let Some(group) = api {
+        work.queued = group.queued;
+    }
     work.apply_groups(
         &non_content,
         &content,
@@ -186,7 +187,7 @@ pub(crate) async fn commit_as(
         .collect();
     work.apply_non_content(
         &mut head,
-        &current_policy,
+        current_policy,
         &markers,
         non_content,
         &mut applied,
@@ -247,7 +248,7 @@ pub(crate) async fn commit_as(
             store.as_ref(),
             &root,
             &mut head,
-            &current_policy,
+            current_policy,
             &listed,
         )
         .await?;
@@ -267,8 +268,27 @@ pub(crate) async fn commit_as(
         .await?;
     }
     head.rejected_envelope_ids = on_chains(rejected);
+    // API writes have no cursor or durable receipt to advance. Only after
+    // applying the whole group and verifying the rows do we know that every
+    // change was skipped. Recovery and index work also record transactions.
+    if let Some(current) = &head.content
+        && lineage.transactions.is_empty()
+        && !acl_changed
+        && head == unchanged
+        && rejected.is_empty()
+        && unread.is_empty()
+        && direct
+        && !envelopes.is_empty()
+    {
+        verify_lineage(&dataset, &lineage).await?;
+        // Without a head CAS, confirm storage still names this lease before
+        // answering a condition evaluated against the served version.
+        lease.held_in_storage().await?;
+        return Ok(current.lance_version);
+    }
     let publication_start = std::time::Instant::now();
-    let version = publish(
+    let incarnation = head.incarnation.clone();
+    let (pointer, manifest) = publish(
         config,
         lease,
         &dataset,
@@ -282,11 +302,10 @@ pub(crate) async fn commit_as(
             ..PublishOptions::default()
         },
     )
-    .await?
-    .1
-    .lance_version;
+    .await?;
+    hold_published(config, incarnation, &pointer, manifest)?;
     stage(stage_timings, "publication", publication_start);
-    Ok(version)
+    Ok(pointer.lance_version)
 }
 
 /// Whether a publication must run `build_indexes`: always when fragments

@@ -132,7 +132,7 @@ leased!(ServingHead, fyrr_core::connector::CursorState);
 /// A document held under its lease: as it was last written, the version a write
 /// must replace, and the instant its stored expiry is counted from. That instant
 /// is taken before the write that stored the expiry, not at its answer, so the
-/// local guard never outlives the lease it wrote (#709).
+/// local guard never outlives the lease it wrote.
 #[derive(Debug)]
 pub(crate) struct HeldLease<D> {
     pub(crate) document: D,

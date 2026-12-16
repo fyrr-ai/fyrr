@@ -141,9 +141,10 @@ sync its sources again ([operations](operations.md#upgrades)).
 
 By default a `string`, number, `datetime` or `uuid` attribute gets a B-tree index, a
 `bool` a bitmap index and an array a label-list index. A `bytes` attribute has
-no index: it is stored, and cannot be filtered or sorted by. A reader opens each index: about two storage requests per
-attribute when it opens a namespace (1.8 measured with 64 attributes; the
-storage request budget test holds it).
+no index: it is stored, and cannot be filtered or sorted by. A reader opens
+each index. Identical small files share a download. In the one-document
+fixture, 64 declared but unset attributes added 8 downloads on a cold open
+(CI budget of 16). Populated columns can have distinct index files.
 
 ### `[namespace.vectors]`
 
@@ -172,6 +173,18 @@ namespace and answering its first search. Each index is also built and updated
 with every publication. The name follows the rules of an attribute's, and no
 attribute, no built-in column and no `text_attribute` has it. The declaration is
 fixed for the life of the namespace (`409 namespace_settings_fixed`).
+Maintenance encodes the vectors of a fragment whole, in one step. An encode
+step is budgeted for a fragment of 50,000 rows, the most rows one write request
+lists, up to 1,024 dimensions with the default `step_max_duration`: against
+the largest model it fits about 63,700 vectors of 1,024 dimensions and 22,500
+of 8,192, and fewer with a shorter `step_max_duration`. The step that trains a
+model encodes with half that budget, so it can exceed it already at 1,024
+dimensions. A step over its budget (above 1,024 dimensions, a larger fragment,
+long lists of a `multi` attribute, or one that trains) can run past
+`step_max_duration`. It is then ended, unless its publication is already under
+way, and that writer process skips the index for the rest of the run and until
+the next content publication
+([`[writer.maintenance]`](reader-writer.md#writermaintenance-writerserve)).
 
 `from` names a declared `string` attribute. A row that carries no vector for
 the attribute and has a value for `from` gets the embedding of that value, made
@@ -485,7 +498,8 @@ deepen it to sixteen times ([dense search under a request filter](#dense-search-
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `nprobes` | `256` | 1–65536: the fewest vector-index partitions searched per index segment, counting only partitions that hold rows the caller may read. A caller who may read only part of the rows searches more partitions, nearest first, until they hold as many of its rows as `nprobes` partitions of average size hold; see [callers who read few rows](#callers-who-read-few-rows). |
+| `nprobes` | `256` | 1–65536: the fewest vector-index partitions searched per index segment, counting only partitions that hold rows the caller may read, or all such partitions if fewer exist. A caller who may read only part of the rows searches more partitions, nearest first; see [callers who read few rows](#callers-who-read-few-rows). |
+| `probe_widening` | `0.35` | 0–1: how far a caller who may read only part of a segment's rows searches beyond `nprobes` partitions when the search has no request filter. With share *s* of the segment's indexed rows readable, the walk can stop once it has taken `nprobes` × (1 ÷ *s*)^`probe_widening` partitions, rounded up, and they hold the rows the search asks the index for; see [callers who read few rows](#callers-who-read-few-rows). `1` turns that stop off. |
 | `vector_search` | `{}` | [Tune partition selection and rescoring for individual namespaces](#tune-vector-search-for-a-namespace). |
 | `memory_max_bytes` | `2304MiB` | Memory budget for native caches and for preparing a new publication. 128 MiB of it stay unused for requests and allocator overhead; it must exceed them. |
 
@@ -532,13 +546,64 @@ before rolling out changes. The example values are illustrative.
 A caller's rows are spread over many partitions, so the `nprobes` nearest
 partitions that hold any of them may hold only a few. The dense lane therefore
 keeps searching partitions in order of distance, skipping those without a row
-the caller may read, until the searched partitions hold at least
-`nprobes` × (indexed rows ÷ partitions) of the caller's rows, or until it has
-searched every partition that holds one. A caller who may read every row
-searches `nprobes` partitions, or one or two more when the nearest ones are
-smaller than average. A caller whose few rows are spread over most partitions
-searches most of the index; the cost of a query then grows with the partitions
-that hold the caller's rows, not with `nprobes`.
+the caller may read. In each index segment it first takes `nprobes` such
+partitions, or all of them if fewer exist. After that, before it takes the
+next one, it stops if one of these holds:
+
+1. The partitions taken hold at least indexed rows × `nprobes` ÷
+   partitions, rounded down, of the caller's rows: as many as `nprobes`
+   partitions of average size hold of all rows.
+2. At least *L* = `nprobes` × (1 ÷ *s*)^`reader.probe_widening` partitions,
+   rounded up, are taken, and they hold at least as many of the caller's rows
+   as the search asks the index for (its rescore pool, see
+   [refinement](#refinement)), or all of the caller's rows in the segment if
+   it has fewer. *s* is the share of the segment's indexed rows that the
+   caller may read. This rule applies only when *s* is above 0 and below 1,
+   `probe_widening` is below 1 and the query has no request filter.
+
+It also stops when no partition that holds one of the caller's rows is left.
+
+In a segment whose indexed rows it may all read, the second rule does not
+apply: the caller searches `nprobes` partitions, or more when the nearest ones
+are smaller than average. The indexed rows of a segment also count rows no
+caller reads: rows deleted since the index was built, the state markers the
+writer keeps for deleted documents, and the rows of a retired source until it
+is purged. They lower *s* for every caller, so the second rule can apply to a
+caller who may read every document. With a share *d* of such rows, the first
+rule needs about `nprobes` ÷ (1 − *d*) partitions of average size, and *L* is
+`nprobes` × (1 ÷ (1 − *d*))^`probe_widening`: at the defaults (`nprobes` 256,
+`0.35`), *L* is 257 against about 259 at 1 %, 266 against about 284 at 10 %
+and 291 against about 366 at 30 %.
+
+The second rule cuts a walk short when it stops the walk while the first rule
+would not have, with partitions that hold the caller's rows left. A pass of a
+search in which it cut the walk of any segment short is that search's last
+pass: when the rows at the cutoff of its pool all tie, it does not double the
+pool and search again, as other passes do up to sixteen times the candidates
+the lane takes; it chooses among the tied rows by document key and counts the
+tie in `dense_tie_bound_hits` of its telemetry. The passes before it search
+the same partitions as with `probe_widening = 1`. Compared with
+`probe_widening = 1`, a query therefore makes no more passes, searches in
+each segment and pass a prefix of the same pass's partitions, and rescores no
+more vectors. Which rows it finds and rescores can differ, so the vector, key
+and document pages it reads can differ in either direction: on a reader whose
+local copy is still filling, one query can request a page from storage that
+the other setting would not. A query whose walk was cut short in no segment
+searches and answers as with `probe_widening = 1`.
+
+The first rule alone makes a caller who may read a small share of the rows
+search about `nprobes` ÷ *s* partitions, and one whose few rows are spread over
+most partitions search most of the index: the cost of its query grows with
+the partitions that hold its rows, not with `nprobes`. The second rule can end
+such a walk earlier. *L* is where it can first end it: with the default
+`0.35`, about 2.24 × `nprobes` for a caller who may read a tenth of the rows
+and about 5 × `nprobes` for one who may read a hundredth. Past *L* the walk
+goes on until the partitions taken hold the rows of the rescore pool, so a
+caller with few rows in each partition can search more than *L* partitions; it
+never goes past the point where the first rule ends it. This trades recall for
+latency: the caller's nearest rows in partitions after the stop are not found.
+`0` sets *L* to `nprobes`; `1` turns the second rule off, so only the first one
+applies.
 
 #### Dense search under a request filter
 
@@ -552,7 +617,8 @@ lane takes whichever of two paths reads fewer bytes:
   it probes, plus the stored vectors of the rescored candidates. It probes
   partitions nearest first, as for [callers who read few rows](#callers-who-read-few-rows),
   until they are expected to hold as many selected rows as `nprobes`
-  partitions of average size hold. The estimate assumes the selected rows
+  partitions of average size hold. Only that first rule applies:
+  `reader.probe_widening` does not end the search of a filtered query. The estimate assumes the selected rows
   spread over partitions like the caller's readable rows.
 
 The index rescores the usual pool (see [refinement](#refinement)), or with one-bit

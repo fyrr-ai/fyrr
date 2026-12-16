@@ -526,7 +526,7 @@ pub(crate) mod tests {
 
     /// The lease is live until the expiry a write counted from `written`
     /// stored, and no longer: its local guard runs from that instant, not
-    /// from the late answer (#399, N94).
+    /// from the late answer.
     async fn lost_at_the_expiry_it_wrote(lease: &CursorLease, written: Instant) {
         tokio::time::sleep_until(written + lease.ttl - Duration::from_millis(1)).await;
         assert!(

@@ -3,9 +3,9 @@
 use super::*;
 
 /// The same for switching to a publication that adds one document, warming
-/// of the new generation included: 10 more than without the connector columns
-/// (the full-text index of the title costs one).
-const SWITCH_BUDGET: usize = 35;
+/// of the new generation included. Sharing small index files saves at least
+/// the five requests it saves at open, and more across segments.
+const SWITCH_BUDGET: usize = 30;
 
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
@@ -75,23 +75,36 @@ async fn a_running_reader_stays_within_its_storage_request_budget() {
     std::thread::sleep(Duration::from_secs(3));
     let allowed = head_reads_allowed(started.elapsed(), 0);
     within("warm after the switch", seen.since(mark), 0, allowed);
+
+    // A fresh process must find the same copy even if a newer segment's
+    // path sorts before the one that originally populated the mirror.
+    let mark = seen.len();
+    let mut restarted = super::mcp::Mcp::open(&reader);
+    assert_eq!(served(&mut restarted).unwrap().0, second);
+    seen.settle();
+    let fetched: Vec<_> = seen
+        .all(mark)
+        .into_iter()
+        .filter(|op| op.starts_with("GET dataset.lance/_indices/"))
+        .collect();
+    assert!(fetched.is_empty(), "warm index downloads: {fetched:?}");
     // Mark teardown before the reader is killed mid-observation.
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(restarted);
     drop(client);
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Attributes of the namespace that measures the cost of one more.
+/// Declared but unset attributes in the one-document namespace.
 const ATTRIBUTES: usize = 64;
-/// Storage requests one declared attribute adds to opening a reader on an
-/// empty mirror and warming it: reads of its index files (1.8 measured with
-/// 64 attributes). Raise it only on purpose.
-const ATTRIBUTE_OPEN_BUDGET: usize = 2;
+/// Extra downloads for all 64 attributes together. Their small index files
+/// share bytes across columns of the same type (8 extra downloads measured).
+const ATTRIBUTE_OPEN_BUDGET: usize = 16;
 
 /// The storage requests, other than the version check's, of a reader that
 /// opens a one-document namespace declaring `attributes` attributes, answers
 /// its first search and warms the generation.
-async fn open_requests(attributes: usize, bitmap: bool) -> usize {
+async fn open_requests(attributes: usize, bitmap: bool, budget: usize) -> usize {
     let (config, root) = setup_on(Backend::Local);
     let kinds = ["string", "int", "float", "bool", "datetime"];
     let declared: Vec<_> = (0..attributes)
@@ -116,9 +129,9 @@ async fn open_requests(attributes: usize, bitmap: bool) -> usize {
     let opened = seen.since(0);
     let requests = opened.1.len();
     within(
-        &format!("open with {attributes} attributes"),
+        &format!("open with {attributes} attributes, bitmap status: {bitmap}"),
         opened,
-        usize::MAX,
+        budget,
         allowed,
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -129,25 +142,12 @@ async fn open_requests(attributes: usize, bitmap: bool) -> usize {
 
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
-#[allow(clippy::print_stderr)]
 async fn an_attribute_costs_a_reader_a_bounded_number_of_storage_requests() {
-    let without = open_requests(0, false).await;
-    let bitmap = open_requests(0, true).await;
-    assert!(
-        bitmap <= without,
-        "status: {bitmap} bitmap requests versus {without} B-tree"
-    );
-    let with = open_requests(ATTRIBUTES, false).await;
-    let added = with.saturating_sub(without);
-    eprintln!(
-        "budget attributes: status bitmap {bitmap}, B-tree {without}, {with} with {ATTRIBUTES}: {added} added, {:.2} per attribute",
-        added as f64 / ATTRIBUTES as f64
-    );
-    assert!(
-        added <= ATTRIBUTES * ATTRIBUTE_OPEN_BUDGET,
-        "{ATTRIBUTES} attributes added {added} storage requests, budget {} each",
-        ATTRIBUTE_OPEN_BUDGET
-    );
+    // Independent builds can share different numbers of lookup files.
+    // Hold both index kinds to the same cold-open budget.
+    let without = open_requests(0, false, OPEN_BUDGET).await;
+    open_requests(0, true, OPEN_BUDGET).await;
+    open_requests(ATTRIBUTES, false, without + ATTRIBUTE_OPEN_BUDGET).await;
 }
 
 /// Storage requests one declared vector attribute adds to a reader that opens

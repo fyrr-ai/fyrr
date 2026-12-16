@@ -886,7 +886,15 @@ async fn maintenance_goes_on_after_a_lost_answer_on_storage() {
     watch.go();
     let (_guard, writer) = fixture.serve(&watch).await;
     post(&writer, &row("w0")).await;
-    fixture.logged("event=maintenance_failed", 1).await;
+    // The line names the namespace and the closed code, never the error's text.
+    fixture
+        .logged(
+            &format!(
+                "writer_service event=maintenance_failed namespace={NAMESPACE} code=head_cas_failed"
+            ),
+            1,
+        )
+        .await;
     let step = fixture.publication(first + 1).await;
     let before = fixture.publication(first).await;
     assert_eq!(step.stats.rows, before.stats.rows);

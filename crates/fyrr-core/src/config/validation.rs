@@ -109,6 +109,9 @@ fn identity_keys(config: &Config, error: &mut impl FnMut(&str, String)) {
             "must be at most 24h".into(),
         );
     }
+    if let Err(message) = check_readers("stdio_readers", &identity.stdio_readers) {
+        error("identity.stdio_readers", message);
+    }
     if identity.encryption_key.is_some() {
         return;
     }
@@ -222,6 +225,14 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
 }
 
 fn patterns(config: &Config, namespace_valid: bool, error: &mut impl FnMut(&str, String)) {
+    for (index, source) in config.sources.iter().enumerate() {
+        if RESERVED_SOURCE_IDS.contains(&source.id.as_str()) {
+            error(
+                &format!("sources[{index}].id"),
+                format!("`{}` is reserved", source.id),
+            );
+        }
+    }
     // The schema's patterns and ranges (same constants as the attributes).
     let mut check = |path: &str, pattern: &str| {
         error(path, format!("does not match the pattern {pattern}"));
@@ -522,6 +533,9 @@ fn reader(config: &Config, error: &mut impl FnMut(&str, String)) {
         if let Some(message) = range_issue(value as u64, 1, max) {
             error(path, message);
         }
+    }
+    if !reader.probe_widening.is_finite() || !(0.0..=1.0).contains(&reader.probe_widening) {
+        error("reader.probe_widening", "must be between 0 and 1".into());
     }
     for (name, tuning) in &reader.vector_search {
         if !is_namespace_name(name) {

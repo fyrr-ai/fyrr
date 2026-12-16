@@ -106,7 +106,7 @@ def check_provider_info(info: Mapping[str, Any], entry_point: str | None = None)
         schema = info["config_schema"][part]
         _validator(schema).check_schema(schema)
         _require(schema.get("type") == "object", f"config_schema.{part} must be an object schema")
-        for path, prop in _secret_properties(schema):
+        for path, prop in _secret_properties(schema, where=f"config_schema.{part}"):
             validator = _validator(schema).evolve(schema=prop)
             _require(
                 not list(validator.iter_errors({"env": "FYRR_TESTKIT"})),
@@ -118,69 +118,138 @@ def check_provider_info(info: Mapping[str, Any], entry_point: str | None = None)
             )
 
 
-def _secret_properties(schema, prefix="", *, root=None, depth=0) -> list[tuple[str, Any]]:
-    """Bounded traversal of local references, object properties and array items."""
-    if root is None:
+# The writer's walk of a source's settings or scope makes at least this many visits before it
+# refuses (`MAX_SECRET_VISITS`, more for a larger value); this schema-only walk makes no more.
+SECRET_VISITS_MAX = 4096
+_SECRET_REFUSED = (
+    "allOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "dependentSchemas",
+    "patternProperties",
+    "prefixItems",
+    "contains",
+    "$dynamicRef",
+    "$anchor",
+    "$dynamicAnchor",
+)
 
-        def contains_secret(node):
-            if isinstance(node, Mapping):
-                return node.get(SECRET_MARK) is True or any(
-                    contains_secret(v) for v in node.values()
-                )
-            return isinstance(node, list) and any(contains_secret(v) for v in node)
 
-        if not contains_secret(schema):
-            return []
-        root = schema
-    _require(
-        depth <= 64 and isinstance(schema, Mapping | bool),
-        "secret schema traversal is invalid or exceeds 64 levels",
-    )
-    if isinstance(schema, bool):
+def _secret_properties(schema, *, where="schema") -> list[tuple[str, Any]]:
+    """The secret properties of `schema`, by their path in a value, through local references,
+    nullable `anyOf`, object properties and array items. Refuses, naming the place in the
+    schema, a shape the writer's walk refuses at any place a value can reach, whether or not a
+    given value reaches it."""
+
+    def contains_secret(node):
+        if isinstance(node, Mapping):
+            return node.get(SECRET_MARK) is True or any(contains_secret(v) for v in node.values())
+        return isinstance(node, list) and any(contains_secret(v) for v in node)
+
+    def nested_id(node, place, is_root):
+        if isinstance(node, Mapping):
+            if not is_root and "$id" in node:
+                return f"{place}.$id"
+            items = list(node.items())
+        elif isinstance(node, list):
+            items = [(f"[{i}]", v) for i, v in enumerate(node)]
+        else:
+            return None
+        for key, value in items:
+            child = f"{place}{key}" if key.startswith("[") else f"{place}.{key}"
+            if found := nested_id(value, child, False):
+                return found
+        return None
+
+    def refuse(place, reason):
+        raise AssertionError(f"{place}: {reason}")
+
+    if not contains_secret(schema):
         return []
-    if schema.get(SECRET_MARK) is True:
-        return [(prefix, schema)]
-    found = []
-    if "$ref" in schema:
-        reference = schema["$ref"]
-        _require(
-            isinstance(reference, str) and (reference == "#" or reference.startswith("#/")),
-            "secret schema references must be local JSON pointers",
-        )
-        target = root
-        try:
-            for part in reference.split("/")[1:]:
-                part = part.replace("~1", "/").replace("~0", "~")
-                target = target[int(part)] if isinstance(target, list) else target[part]
-        except (KeyError, IndexError, TypeError, ValueError):
-            raise AssertionError("secret schema reference does not resolve") from None
-        found.extend(_secret_properties(target, prefix, root=root, depth=depth + 1))
-    for keyword in (
-        "allOf",
-        "anyOf",
-        "oneOf",
-        "not",
-        "if",
-        "then",
-        "else",
-        "dependentSchemas",
-        "patternProperties",
-        "prefixItems",
-        "contains",
-        "$dynamicRef",
-    ):
-        _require(keyword not in schema, f"secret schema traversal does not support {keyword}")
-    for keyword in ("additionalProperties", "unevaluatedProperties", "unevaluatedItems"):
-        _require(
-            not isinstance(schema.get(keyword), Mapping),
-            f"secret schema traversal does not support {keyword} schemas",
-        )
-    for name, prop in (schema.get("properties") or {}).items():
-        path = f"{prefix}.{name}" if prefix else name
-        found.extend(_secret_properties(prop, path, root=root, depth=depth + 1))
-    if "items" in schema:
-        found.extend(_secret_properties(schema["items"], f"{prefix}[]", root=root, depth=depth + 1))
-    return found
+    # A nested `$id` changes the base that `$ref` resolves against.
+    if place := nested_id(schema, where, True):
+        refuse(place, "secret schema traversal does not support $id")
+    visits = SECRET_VISITS_MAX
+
+    def walk(node, prefix, place, depth):
+        nonlocal visits
+        visits -= 1
+        if visits < 0:
+            refuse(
+                where,
+                f"secret schema traversal exceeds {SECRET_VISITS_MAX:,} visits at {place}",
+            )
+        if depth > 64 or not isinstance(node, Mapping | bool):
+            refuse(place, "secret schema traversal is invalid or exceeds 64 levels")
+        if isinstance(node, bool):
+            return []
+        if node.get(SECRET_MARK) is True:
+            return [(prefix, node)]
+        found = []
+        if "$ref" in node:
+            reference = node["$ref"]
+            if not (
+                isinstance(reference, str)
+                and (reference == "#" or reference.startswith("#/"))
+                and "%" not in reference
+            ):
+                refuse(
+                    f"{place}.$ref",
+                    "secret schema references must be local JSON pointers without %",
+                )
+            target, parts = schema, []
+            try:
+                for part in reference.split("/")[1:]:
+                    part = part.replace("~1", "/").replace("~0", "~")
+                    target = target[int(part)] if isinstance(target, list) else target[part]
+                    parts.append(part)
+            except (KeyError, IndexError, TypeError, ValueError):
+                refuse(f"{place}.$ref", "secret schema reference does not resolve")
+            found.extend(walk(target, prefix, ".".join([where, *parts]), depth + 1))
+        for keyword in _SECRET_REFUSED:
+            if keyword in node:
+                refuse(f"{place}.{keyword}", f"secret schema traversal does not support {keyword}")
+        for keyword in ("additionalProperties", "unevaluatedProperties", "unevaluatedItems"):
+            if isinstance(node.get(keyword), Mapping):
+                refuse(
+                    f"{place}.{keyword}",
+                    f"secret schema traversal does not support {keyword} schemas",
+                )
+        if "anyOf" in node:
+            branch = _nullable_branch(node["anyOf"])
+            if branch is None:
+                refuse(
+                    f"{place}.anyOf",
+                    "secret schema traversal does not support anyOf other than [T, null]",
+                )
+            index = node["anyOf"].index(branch)
+            found.extend(walk(branch, prefix, f"{place}.anyOf[{index}]", depth + 1))
+        for name, prop in (node.get("properties") or {}).items():
+            path = f"{prefix}.{name}" if prefix else name
+            found.extend(walk(prop, path, f"{place}.properties.{name}", depth + 1))
+        if "items" in node:
+            found.extend(walk(node["items"], f"{prefix}[]", f"{place}.items", depth + 1))
+        return found
+
+    return walk(schema, "", where, 0)
+
+
+def _nullable_branch(any_of):
+    """The other branch of a nullable `anyOf` (`[T, {"type": "null"}]` in either
+    order), as the writer unwraps it; None for any other `anyOf`."""
+
+    def is_null(node):
+        return isinstance(node, Mapping) and dict(node) == {"type": "null"}
+
+    if not isinstance(any_of, list) or len(any_of) != 2:
+        return None
+    first, second = any_of
+    if is_null(first) != is_null(second):
+        return second if is_null(first) else first
+    return None
 
 
 def check_config(

@@ -316,7 +316,7 @@ impl MirrorStore {
             self.record(&counters, Io::Hit, 1);
             return Ok(bytes);
         }
-        if let Some((opened, metadata)) = self.current_blob(&file, None).await? {
+        if let Some((opened, metadata)) = self.current_blob(&self.whole_blob(&name), None).await? {
             let resolved: Vec<std::ops::Range<u64>> = ranges
                 .iter()
                 .map(|r| {
@@ -687,8 +687,9 @@ impl MirrorStore {
             return Ok((result, true));
         }
         let expected = fill.as_ref().map(|f| &f.expected);
-        if let Some((opened, metadata)) = self.current_blob(&file, expected).await? {
-            let result = Self::blob_result(location, file, options, opened, metadata)?;
+        let whole = self.whole_blob(name);
+        if let Some((opened, metadata)) = self.current_blob(&whole, expected).await? {
+            let result = Self::blob_result(location, whole, options, opened, metadata)?;
             self.record(&counters, Io::Hit, 1);
             return Ok((result, true));
         }
@@ -714,6 +715,7 @@ impl MirrorStore {
                 ColdRead::Whole => {}
             }
         }
+        let file = whole;
         let object = self
             .download_lock(&file)
             .await

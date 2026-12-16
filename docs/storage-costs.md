@@ -17,20 +17,24 @@
 ## Reader
 
 A reader serves searches from its mirror, a local copy of the files of the
-publication it serves (`reader.mirror_path`). Results change only with a new
-publication, so a running reader asks storage nothing else.
+publication it serves (`reader.mirror_path`). A warm search can use this
+copy until the next version check.
 
 | State | Requests |
 | --- | --- |
 | Searching, mirror warm | none (0 measured) |
 | Idle or busy, nothing published | one `GET` of the serving head per `reader.version_check_interval` (30 s by default) |
-| Start on an empty mirror | at most 37 for a one-document connector namespace (CI bound, head reads not counted): the control artifacts, then each index and data file once |
-| Switch to a new publication | at most 35 for a one-document connector change (CI bound, head reads not counted): the new manifest and each file the publication adds or rewrites, plus three more reads of the head |
+| Start on an empty mirror | at most 32 for a one-document connector namespace (CI bound, head reads not counted): the control artifacts, then each index and data file once |
+| Switch to a new publication | at most 30 for a one-document connector change (CI bound, head reads not counted): the new manifest and each file the publication adds or rewrites, plus three more reads of the head |
 | First dense query of a subject on a vector index merged by `writer maintain`, empty mirror | the two index files, one `GET` each, however many partitions the index has, when the mirror has free room for them (otherwise pages, as before); the query adds the data-file pages it reads (94 in all for a 6,000-row namespace, CI bound) |
-| Restart on a warm mirror | the control artifacts; files in the mirror are verified locally (from the code, not measured) |
+| Restart on a warm mirror | the control artifacts and local verification of cached files (0 index downloads in the CI fixture) |
 | HTTP reader that declares API keys | one more `GET`, of `api-keys.json` in the storage root, at start, per `reader.version_check_interval`, on `SIGHUP`, and on a coalesced wakeup when the held copy goes stale (e.g. after a host freeze); none per default request while it is readable (CI bound) |
 | HTTP JSON request with `consistency: "strong"` | one `GET` of the serving head when it has not moved (CI bound), plus one coalesced `GET` of `api-keys.json` for an admitted API-key caller; the requests of a switch when the head has moved |
 | HTTP readiness probe | none: `/readyz` answers from the head the version check holds (0 per probe, CI bound); one `GET` of the identity artifact when the reader opens and when a version check finds it changed, which requests then use |
+
+Within a publication, index files up to 4 KiB with the same size and digest
+share one verified local copy. In the one-document fixture this saves at least five
+downloads on a cold open. A warm mirror still checks the copy locally.
 
 A data file of up to 2 MiB is downloaded whole on its first read when it
 fits the mirror, so it is read once. A larger file, or one that does not fit,
@@ -38,8 +42,8 @@ is read in pages first and copied whole while the mirror warms. Open and
 switch counts grow with the files of a publication.
 
 The version check is what a reader costs while it runs: 86,400 `GET` a month
-at the default interval, about $0.03 per reader process, however many
-searches it answers. A longer interval does not cost less, because the
+at the default interval, about $0.03 per reader process. A reader with
+published API keys makes twice as many checks of storage ($0.07). A longer interval does not cost less, because the
 reader checks at least every 30 s:
 
 | `version_check_interval` | `GET` per month | Cost per month |
@@ -51,6 +55,18 @@ reader checks at least every 30 s:
 A mirror smaller than the publication (`reader.mirror_max_bytes`) cannot keep
 every file, and searches that reach a file it does not hold read it from
 storage. Size the mirror to the namespace when searches are frequent.
+
+## Probes and monitoring
+
+Use `GET /readyz` for reader readiness. Neither it nor a scrape of the
+reader's or writer's `/metrics` adds a storage request. Periodic version
+checks still run. A separate `fyrr reader check` process opens storage.
+
+`GET /admin/status` runs the writer's diagnostic report. It reads the live
+head and lists envelopes on every call, even on an idle namespace. It can
+also read envelope bodies, cursors, data and up to 64 older manifests for
+purge warnings. A running writer can reuse the current manifest when the
+head still names it. Keep this report out of frequent health checks.
 
 ## Writer service
 
@@ -69,12 +85,12 @@ nothing:
 | `GET` identity, and the inputs it names | 0 (once per identity generation) |
 | `GET` publication manifest | 0 (once per publication) |
 | `HEAD` of the manifest of the version after the served one | 1 |
-| `LIST` envelopes | 2 with sources (1 without) |
+| `LIST` envelopes | 1 |
 | `PUT` | 0 |
 
-That is 3 `GET` or `HEAD` and 2 `LIST` per tick with sources (2 and 1
-without), on local storage and on S3 alike (measured: 40 `LIST` per 20 idle
-ticks with sources, as on `main`). The `HEAD` asks whether a commit
+That is 3 `GET` or `HEAD` and 1 `LIST` per tick with sources (2 and 1
+without; measured on local storage over 20 idle ticks: 40 head `GET`, 20
+`HEAD` and 20 `LIST` with sources, 20, 20 and 20 without). The `HEAD` asks whether a commit
 was interrupted after it wrote a version the head never published. A
 service keeps the dataset it opened for the served version, so a tick under
 an unchanged head opens none and lists no versions. A process keeps the policy, identity and manifest it
@@ -86,12 +102,13 @@ timer:
 
 | `coalescing_timer` | Ticks per month | Cost per month, with sources |
 | --- | --- | --- |
-| `10s` | 259,200 | $2.90 |
-| `60s` (default) | 43,200 | $0.48 |
-| `5m` | 8,640 | $0.10 |
+| `10s` | 259,200 | $1.61 |
+| `60s` (default) | 43,200 | $0.27 |
+| `5m` | 8,640 | $0.05 |
 
-At the default timer the 129,600 `GET` or `HEAD` cost $0.05 and the 86,400
-`LIST` $0.43. With `writer.serve.committer = false` only the watch
+At the default timer the 129,600 `GET` or `HEAD` cost $0.05 and the 43,200
+`LIST` $0.22; without sources, 86,400 `GET` or `HEAD` and 43,200 `LIST` cost
+$0.25. With `writer.serve.committer = false` only the watch
 task remains: one head `GET` per timer, 43,200 a month, $0.017. A service
 without sources starts no watch task, so it then reads nothing.
 
@@ -111,7 +128,7 @@ envelope listing.
 | --- | --- |
 | Each kind not due | 3 `GET` outside the history: the cursor, and the head before and after it; the policy once per worker (measured: 4 kinds, 14 `GET` with the manifest) |
 | Each kind due, nothing changed | at least 3 `PUT` (lease take, cursor write, lease release), 1 `LIST`, about 9 `GET`; a members read and a listing (`reconcile`) make no `LIST`, read no retained envelope, and read the content cursor and the content that waits |
-| History, once per worker | 1 `GET` per publication of the namespace, plus the rejection records they carry |
+| Publication manifests | the served one only, never an older one (measured: at most 4 manifest `GET`s per `writer sync` run at 4 and at 12 publications, CI bound) |
 | Envelopes of the source that wait | also 1 `GET` each, once by the content and permissions kinds of a pass; none of another source |
 | Each kind with changes | the above, plus the envelopes it writes |
 
@@ -130,18 +147,27 @@ objects, so the "no writes" rule holds while no kind is due:
 | `5m` | 8,640 | $0.20 |
 | `1m` | 43,200 | $1.02 |
 
-The history part grows with the namespace: a worker reads each publication
-once, and a new process reads them all again. A worker costs $0.0004 per
-1,000 publications; a source with a change every 15 minutes adds 2,880
-publications a month and runs up to two workers per publication (its own
-due pass and the wake for the head change it caused).
+A worker reads no older publication: the served manifest names the newest
+envelope taken of each source and kind, so its requests do not grow with the
+history. A process keeps the manifest it read, within the limits of its
+cache, until a publication replaces it. A changed head wakes the worker of
+every source that is not backing off; publications that the head watch sees in
+one read share a wake. A wake whose kinds are not due costs the rows above,
+about 8 `GET` for two kinds (3 per kind, the policy and the manifest),
+$0.0000032.
 
-A sync or a commit that has work writes what it publishes: envelopes, Lance
-data and index files, a manifest and the head. Those requests grow with the
-changed documents, not with time, but for one kind: a commit that adds a segment to a
-vector index reads every kept segment of that index twice, the segments concurrently (a
-write of one row makes about 55 `GET`s without them, and 65, 95 and 137 with 5, 20 and 40
-segments; maintenance merges them).
+A sync or commit with work writes envelopes, Lance data and index files, a
+manifest and the head. A commit that appends a vector segment checks the
+format, metric and type of every live segment. The two opens share a single
+`GET` when Lance reads the whole immutable `index.idx` up to 64 KiB. Larger
+files and ranges keep their original reads. The writer reuses the
+manifest it just published for the receipt when the manifest fits its cache.
+
+When a vector index exceeds 64 live segments, `writer serve` schedules a
+[merge](operations.md#maintenance-and-waiting-writes) if two neighbors fit
+one step. The count can temporarily exceed 64 or stay higher if no pair
+fits. A merge itself costs requests. Check `index_segments` in
+`fyrr writer status` when diagnosing rising write costs.
 
 **Sidecars** (from the code, not measured): each file above 1 MiB that a
 publication adds gets one `PUT` of its [sidecar](operations.md#sidecars),
@@ -164,11 +190,24 @@ kept publications from the manifests the run reads anyway (CI bound, with an
 old sidecar and an orphan in the namespace). A scan of a publication without a
 file above 1 MiB lists nothing.
 
-**Document writes of the HTTP API** read `api-keys.json` in the storage root,
-with a published key or without, and never without a request. A process has at
-most one such read in flight and one waiting (CI bound), however many requests
-it holds: those that arrive during a read share the next one. Requests sent one
-after the other cost one `GET` each.
+**Document writes of the HTTP API**, and `PATCH` and `DELETE` of a
+namespace, read `api-keys.json` in the storage root, with a published key or
+without, and never without a request; a bearer that is not shaped like an API
+key reads nothing ([API keys](security.md#api-keys)). A process has at most one
+such read in flight and one waiting (CI bound), however many requests it holds:
+those that arrive during a read share the next one. Requests that reach that
+read one after the other cost one `GET` each, $0.0004 per 1,000 requests.
+
+When a caller already has several changes that can be published together,
+send them in [one request](http-api.md#write-documents). A batch shares the
+lease, publication and index updates. Its changes succeed or fail together.
+Avoid adding a wait for more rows when a change must be visible immediately.
+
+For retries of older revisions, use [conditions](http-api.md#write-documents)
+to skip changes that no longer apply. When every change in a group is skipped
+and the served namespace needs no other updates, the writer saves two `PUT`s
+(the manifest and the head that would point to it). It still takes and
+releases the lease and checks the stored rows. Readers keep the same publication.
 
 ## New versions
 
@@ -177,8 +216,8 @@ once in every reader that switches to it.
 
 | Side | Requests per publication |
 | --- | --- |
-| Writer | the envelopes the syncs wrote, the Lance data and index files of the change, the manifest and the head: growing with the changed documents, and two `GET`s for each kept segment of a vector index that gets another; one `PUT` and two `GET`s per new file above 1 MiB, for its sidecar |
-| Each reader | the new head, manifest and policy, then each file the publication adds or rewrites, once (at most 35 non-head requests for a one-document connector change, the CI bound, plus reads of the head) |
+| Writer | the envelopes the syncs wrote, the Lance data and index files of the change, the manifest and the head: growing with the changed documents, and one validation `GET` per small vector segment on append; one `PUT` and two `GET`s per new file above 1 MiB, for its sidecar |
+| Each reader | the new head, manifest and policy, then each file the publication adds or rewrites, once (at most 30 non-head requests for a one-document connector change, the CI bound, plus reads of the head) |
 
 Changes that rewrite more index files cost more. The estimates below assume
 100 requests per publication on each side; that is an assumption, not a
@@ -199,26 +238,28 @@ changes writes no envelope, and an idle commit publishes nothing.
 A month of a deployment adds up from four parts:
 
 1. **Readers:** `R` × $0.03 for the version check at 30 s.
-2. **Writer service:** about $0.32 for the idle committer at 60 s.
+2. **Writer service:** about $0.27 for the idle committer at 60 s with
+   sources, $0.25 without.
 3. **New versions:** the table above, for the writer and for each reader.
 4. **Sync workers:** the due passes of each kind of each source, plus the
-   history walk: $0.0004 per 1,000 publications per worker. The examples
-   assume that maintenance removes applied envelopes.
+   wake of every source by each publication. Neither grows with the history.
+   The examples assume that maintenance removes applied envelopes.
 
-Examples for the first month of a new namespace, whose history grows from
-nothing over the month (on average half the month's publications); all
-sources have `permissions = "fixed"`, so two kinds each, content every
-15 min and reconcile daily. The sync figures are estimates:
+Examples for a month; all sources have `permissions = "fixed"`, so two kinds
+each, content every 15 min and reconcile daily. The sync figures are
+estimates:
 
-| Deployment | Readers | Writer idle | New versions | Sync workers | First month |
+| Deployment | Readers | Writer idle | New versions | Sync workers | Per month |
 | --- | --- | --- | --- | --- | --- |
-| Quiet: 1 reader, 1 source, one change a day | $0.03 | $0.32 | $0.02 | about $0.10 | about $0.47 |
-| Team: 2 readers, 3 sources, changes every 15 min | $0.07 | $0.32 | $1.67 | about $10 | about $12 |
+| Quiet: 1 reader, 1 source, one change a day | $0.03 | $0.27 | $0.02 | about $0.07 | about $0.39 |
+| Team: 2 readers, 3 sources, changes every 15 min | $0.07 | $0.27 | $1.67 | about $0.23 | about $2.24 |
 
-In the team example most of the cost is the history walk of the sync
-workers. At the end of the first month it runs at about $20 a month, and it
-rises by about $20 a month for every further month of publishing at this
-rate.
+In the team example most of the cost is the new versions, at the assumed
+100 requests per publication. Of the sync workers, the 8,640 due content
+passes cost $0.20 and the 8,640 wakes by the 2,880 publications about $0.03,
+counting one wake of every source for each publication. At the same rate of
+changes a later month costs the same as the first: no part grows with the
+number of publications kept.
 
 Other costs to add when they apply:
 

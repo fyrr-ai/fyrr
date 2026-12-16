@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 /// `tier` is a step with another one after it. `merge` is the last one, which takes in what is
 /// written meanwhile. The statistics are then those of one merge of the whole index.
 // shortcut: the bytes of a row are the mean of the index. Segments of single writes hold up to
-// 2.4 times the bytes of a merged one for a row (#381), so a run of them reads that much more
+// 2.4 times the bytes of a merged one for a row, so a run of them reads that much more
 // than the budget; pack by the bytes of each segment when a step comes near its limit.
 pub(super) async fn text_step(
     config: &Config,

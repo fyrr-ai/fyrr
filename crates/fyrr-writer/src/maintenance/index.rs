@@ -242,7 +242,7 @@ pub(super) async fn merge_step(
             .await?
         }
         // shortcut: an index of any other kind merges all its segments in one step, which took at
-        // most 28 s at 3,000,000 rows (#377); `merge_tier` bounds it, too, when one needs that.
+        // most 28 s at 3,000,000 rows; `merge_tier` bounds it, too, when one needs that.
         _ => {
             commit::native_step(
                 lease,

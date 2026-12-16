@@ -121,7 +121,7 @@ pub(super) fn section_readers(metadata: &serde_json::Value) -> Result<Option<Vec
 }
 
 /// The readers of a row: its document's, or its own section readers within
-/// them. The only derivation: content and permissions both use it.
+/// them. The only derivation: prepare, content and permissions all use it.
 pub(crate) fn effective_readers(own: Option<&[String]>, document: &[String]) -> Vec<String> {
     match own {
         None => document.to_vec(),

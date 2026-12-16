@@ -458,9 +458,17 @@ async fn tools_embedding_wait_revocation_on_storage() {
 #[tokio::test]
 #[ignore = "real S3, native reader and SDK; policy change before a cancellation"]
 async fn tools_policy_change_before_a_cancellation_on_storage() {
-    parked_reader_test(
+    let (config, root, text) = mcp::fixture();
+    std::fs::write(
+        &config,
+        text.replace_exactly("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1", 1),
+    )
+    .unwrap();
+    reader_test_on(
+        &config,
         "serve::tests::embedding::a_policy_change_before_a_cancellation_refuses_the_request_on_storage",
     );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -238,10 +238,13 @@ class FailingConnector(Connector):
         data = _fixture(self)
         marker = data["documents"][0]["text"]
         mode = self.context.settings.mode
-        pid_dir = os.environ.get("FYRR_TEST_PID_DIR")
-        if pid_dir:
-            # Lets a test prove that no provider process outlives the command.
+        # A `pids` directory the test placed next to the fixture lets it prove
+        # that no provider process outlives the command.
+        pid_dir = Path(self.context.scope.fixture).with_name("pids")
+        if pid_dir.is_dir():
             Path(pid_dir, f"{mode}.pid").write_text(str(os.getpid()))
+        else:
+            pid_dir = None
         if mode == "heal-once":
             # Raises, except in the one run that removes the `heal` file the
             # test placed next to the fixture.
@@ -285,6 +288,10 @@ class SecretConnector(Connector):
     Scope = FixtureScope
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        # The names in the provider's environment, never the values, next to
+        # the fixture, so a test can see what the host passed on.
+        names = "\n".join(sorted(os.environ))
+        Path(self.context.scope.fixture).with_suffix(".environ").write_text(names)
         self.context.settings.access.reveal()
         yield ContentBatch(changes=document_changes([]), cursor="done")
 
@@ -315,8 +322,19 @@ def future_sdk_info() -> dict:
     )
 
 
+def _metadata_control(name: str, default: object) -> object:
+    """What a test asks of the metadata callables, from a `fyrr_test_metadata`
+    module it puts on `PYTHONPATH`; a provider's environment has no test
+    variables."""
+    try:
+        import fyrr_test_metadata
+    except ImportError:
+        return default
+    return getattr(fyrr_test_metadata, name, default)
+
+
 def bad_metadata_info() -> dict:
-    marker = os.environ.get("FYRR_TEST_METADATA_MARKER", "marker")
+    marker = _metadata_control("MARKER", "marker")
     info = provider_info(
         name="sentinel-bad-metadata", connector=DocsConnector, min_sdk_version="0.1.0"
     )
@@ -328,7 +346,7 @@ def bad_metadata_info() -> dict:
 def bad_required_info() -> dict:
     """A provider whose config schema names a required property with a marker,
     which fyrr must not print when the source leaves it out."""
-    marker = os.environ.get("FYRR_TEST_METADATA_MARKER", "marker")
+    marker = _metadata_control("MARKER", "marker")
     info = provider_info(
         name="sentinel-bad-required", connector=DocsConnector, min_sdk_version="0.1.0"
     )
@@ -345,9 +363,9 @@ def versioned_info() -> dict:
 
 
 def raising_metadata_info() -> dict:
-    if os.environ.get("FYRR_TEST_METADATA_ABORT"):
+    if _metadata_control("ABORT", False):
         os.abort()
-    raise RuntimeError(os.environ.get("FYRR_TEST_METADATA_MARKER", "marker"))
+    raise RuntimeError(_metadata_control("MARKER", "marker"))
 
 
 def replaced_info() -> dict:

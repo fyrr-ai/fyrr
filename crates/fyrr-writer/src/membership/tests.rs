@@ -426,7 +426,7 @@ async fn a_members_part_of_a_newer_minor_connector_is_read_where_any_is_read() {
 async fn stdio_user_is_normalized_to_match_directory_keys() {
     let (mut config, directory) = hashed_config("stdio-norm", "PATH");
     config.identity.stdio_user = Some("  Alice@Example.TEST ".into());
-    config.identity.stdio_readers = vec!["staff".into()];
+    config.identity.stdio_readers = vec!["grp:staff".into()];
     let policy: PolicyArtifact = policy();
     let mut snapshot = crate::directory_pull::base(&config, "snapshot");
     let alice_key = hash_principal(&config, "key", "alice@example.test").unwrap();
@@ -464,7 +464,7 @@ async fn stdio_user_is_normalized_to_match_directory_keys() {
     )
     .await
     .unwrap();
-    let staff = hash_principal(&config, "tok", "staff").unwrap();
+    let staff = hash_principal(&config, "tok", "grp:staff").unwrap();
     let principal = open
         .principals
         .iter()

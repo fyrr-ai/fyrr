@@ -1,5 +1,7 @@
 //! The vector index step: models, copies and encoding.
 
+mod reads;
+
 use crate::{Result, WriterError};
 
 use super::{
@@ -15,8 +17,7 @@ use lance::Dataset;
 use lance::index::DatasetIndexExt;
 use lance::index::DatasetIndexInternalExt;
 use lance::index::optimize::{
-    IndexSegmentResult, OptimizeIndexMerge, OptimizeIndexTask, commit_optimize_indices,
-    plan_optimize_indices,
+    IndexSegmentResult, OptimizeIndexMerge, OptimizeIndexTask, plan_optimize_indices,
 };
 use lance::index::vector::{StageParams, ivf::build_ivf_model};
 use lance::table::format::IndexMetadata;
@@ -32,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // shortcut: Lance drops a segment once every row it answers for is gone, in the commit that
 // deletes them. A model lives only in its segments, so if the rows of the one segment a model
 // was trained into are all deleted before another step encodes against it (a run that stopped
-// right after training), the model is lost and a later step trains it again (#385).
+// right after training), the model is lost and a later step trains it again.
 pub(super) async fn newest_model(
     dataset: &Dataset,
     segments: &[(lance::table::format::IndexMetadata, Vec<u32>)],
@@ -278,7 +279,7 @@ pub(super) async fn vector_step(
         let rows = (members.iter().flat_map(|&at| &order[at].1))
             .map(|id| fragments[id])
             .sum();
-        commit_optimize_indices(dataset, vec![result], &options).await?;
+        reads::commit(dataset, vec![result], &options).await?;
         return Ok(("copy", rows));
     }
     // The step that trained takes the smallest segment, the newest of them, which a later step
@@ -297,7 +298,7 @@ pub(super) async fn vector_step(
     // half of what a step encodes against the largest model, and a write's one at most
     // 50,000 rows (`write::MAX_ROWS`, within an encode step up to 1,024 dimensions); a wider
     // vector column, or a write of long lists of a multi-vector one, can make one step encode
-    // more than its budget (#385).
+    // more than its budget.
     let (mut encode, mut replaces, mut rows) = (Vec::new(), Vec::new(), 0u64);
     let mut rest = None;
     for (segment, covered) in stale {
@@ -383,7 +384,7 @@ pub(super) async fn vector_step(
         });
     }
     results.push(result);
-    commit_optimize_indices(dataset, results, &options).await?;
+    reads::commit(dataset, results, &options).await?;
     Ok((kind, rows))
 }
 
@@ -461,7 +462,7 @@ struct TaskConstraint {
     /// Whether the task builds an inverted/full-text index. At most one FTS
     /// build runs at a time so Lance's spawned tokenization workers
     /// (`LANCE_FTS_NUM_SHARDS = threads / 2`) cannot occupy every Tokio worker
-    /// thread and delay lease renewals (#1112).
+    /// thread and delay lease renewals.
     fts: bool,
 }
 
@@ -673,7 +674,7 @@ async fn append<'a>(
     for merge in &plan.merges {
         merged.extend(Box::pin(merge.execute(read, &built)).await?);
     }
-    commit_optimize_indices(dataset, merged, &options).await
+    reads::commit(dataset, merged, &options).await
 }
 
 /// A vector index's task with no segment to open but its reference, the newest segment that
@@ -760,7 +761,7 @@ async fn encode_uncovered(
                 return Ok(());
             };
             result.replaces = replaces;
-            commit_optimize_indices(dataset, vec![result], &OptimizeOptions::append()).await
+            reads::commit(dataset, vec![result], &OptimizeOptions::append()).await
         };
         commit::native_step(lease, encode, WriterError::IndexBuildFailed).await?;
         commit::record_transaction(dataset, work, before).await?;
@@ -1584,7 +1585,7 @@ mod tests {
         let newest_uuid = newest_seg.uuid;
         let read_version = dataset.version().version;
         let replaces = vec![segments[2].0.uuid];
-        commit_optimize_indices(
+        lance::index::optimize::commit_optimize_indices(
             &mut dataset,
             vec![IndexSegmentResult {
                 plan_id: newest_uuid,

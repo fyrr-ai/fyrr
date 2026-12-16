@@ -1,0 +1,157 @@
+# A document readable by `grp:allow` has a section that also names `grp:other`
+# and one that names only `grp:other`, which leaves it to nobody.
+# The section must stay within its document's readers on the first
+# publication, as it does when the same input arrives as a later change.
+# Only content is synchronized: a permissions envelope in the same commit
+# rewrites the rows' readers and would hide the first publication's.
+[[expect]]
+match = '^other count 1 \| answer\.groups: \[\{"key": \[\], "values": \[1\]\}\] -> \[\{"key": \[\], "values": \[0\]\}\]$'
+why = "the intended difference: on main the first publication stores the sections with grp:other, so that key counts the document; the branch stores no section for it, as main does after commit 2"
+required = true
+
+[[expect]]
+match = '^other search 1 \| answer\.hits: \[\{.*"root_id": "a".*\}\] -> \[\]$'
+why = "the intended difference: on main grp:other finds the restricted section after the first publication; on the branch it finds nothing"
+required = true
+
+[[expect]]
+match = '^other (count|search) 1 \| answer\.metadata\.'
+why = "the telemetry of those two answers: main scans and reads the row it returns"
+
+[[expect]]
+match = '^stop reader 1 \| messages\[\d+\]: "authorization_cache '
+why = "the reader cached the hit main returned to grp:other"
+
+[[expect]]
+match = '^commit 1 \| (request GET ok dataset\.lance/data/\{hex\}\.lance|requests by kind GET dataset\.lance): \d+ -> \d+$'
+why = "data-file GETs of the first publication: the restricted rows hold fewer reader tokens, so the files differ in size"
+
+[[expect]]
+match = '^commit 2 \| (state\.objects: |request GET ok policy/1-\{hex\}\.json: 4 -> 3$|request PUT ok policy/2-\{hex\}\.json: 1 -> 0$|requests by kind (GET|PUT) policy: (4 -> 3|1 -> 0)$)'
+why = "main's commit 2 takes grp:other off the sections and publishes a new policy for that revocation; the branch never granted it, so commit 2 drops no reader"
+
+[fixture]
+documents = 0
+publish = false
+reader_live = false
+incremental_type = "sentinel-docs"
+env = { FYRR_TEST_ALLOW_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000081", FYRR_TEST_OTHER_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000082" }
+append = """
+[[identity.api_keys]]
+name = "allow"
+key = { env = "FYRR_TEST_ALLOW_KEY" }
+readers = ["grp:allow"]
+[[identity.api_keys]]
+name = "other"
+key = { env = "FYRR_TEST_OTHER_KEY" }
+readers = ["grp:other"]
+[writer]
+threads = 1
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "sync 1"
+input = { cursor = "1", users = [{id = "u", email = "fixture@example.test"}], documents = [
+    { id = "a", revision = "r1", uri = "a", readers = ["grp:allow"], title = "A", author = "Ann", text = "open part", sections = [
+        { text = "open part", readers = ["grp:allow"], location = { kind = "heading", label = "open" } },
+        { text = "restricted part", readers = ["grp:allow", "grp:other"], location = { kind = "heading", label = "restricted" } },
+        { text = "secret part", readers = ["grp:other"], location = { kind = "heading", label = "secret" } }
+    ] }
+] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit 1"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start reader 1"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "allow count 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALLOW_KEY" }, body = { aggregations = [{ op = "count" }] } }
+snapshot = false
+
+[[step]]
+name = "allow fetch 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALLOW_KEY" }, body = { uri = "a" } }
+snapshot = false
+
+[[step]]
+name = "other count 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { aggregations = [{ op = "count" }] } }
+snapshot = false
+
+[[step]]
+name = "other search 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { query = "restricted", limit = 2, output = "metadata" } }
+snapshot = false
+
+[[step]]
+name = "stop reader 1"
+stop = "reader"
+snapshot = false
+
+[[step]]
+name = "sync 2"
+input = { cursor = "2", users = [{id = "u", email = "fixture@example.test"}], documents = [
+    { id = "a", revision = "r2", uri = "a", readers = ["grp:allow"], title = "A", author = "Ann", text = "open part", sections = [
+        { text = "open part", readers = ["grp:allow"], location = { kind = "heading", label = "open" } },
+        { text = "restricted part", readers = ["grp:allow", "grp:other"], location = { kind = "heading", label = "restricted" } },
+        { text = "secret part", readers = ["grp:other"], location = { kind = "heading", label = "secret" } }
+    ] }
+] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit 2"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "start reader 2"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "allow count 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALLOW_KEY" }, body = { aggregations = [{ op = "count" }] } }
+snapshot = false
+
+[[step]]
+name = "allow fetch 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALLOW_KEY" }, body = { uri = "a" } }
+snapshot = false
+
+[[step]]
+name = "other count 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { aggregations = [{ op = "count" }] } }
+snapshot = false
+
+[[step]]
+name = "stop reader 2"
+stop = "reader"
+snapshot = false

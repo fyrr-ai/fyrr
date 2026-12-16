@@ -427,3 +427,7 @@ why = "a warm commit fetches and hashes each staged file once instead of twice (
 [[expect]]
 match = '^(stop the restarted writer \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5|stop the restarted writer \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|stop the restarted writer \| requests by kind PUT dataset\.lance: 31 -> 30)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(eight: answer 0 \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 10 -> 9|stop the restarted writer \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 6 -> 5|mixed: answer 0 \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 11 -> 10)$'
+why = "The committer already read the same policy generation under this lease."

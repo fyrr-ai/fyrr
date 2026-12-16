@@ -351,6 +351,10 @@ pub(crate) static PARTITION_WALK_ROWS: Metric = Metric::counter(
     "fyrr_reader_partition_walk_rows_total",
     "Row IDs of partition files the walks for the partition maps checked.",
 );
+pub(crate) static DENSE_PARTITIONS: Metric = Metric::counter(
+    "fyrr_reader_dense_partitions_searched_total",
+    "Vector index partitions that searches by partition map searched, over every segment.",
+);
 pub(crate) static FILTER_MASK: Metric = Metric::histogram(
     "fyrr_reader_filter_mask_seconds",
     "Row masks of a request, by kind: `filter` (the filter of a search), `contains` (its \

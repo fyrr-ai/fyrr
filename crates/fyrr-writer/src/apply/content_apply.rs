@@ -17,7 +17,7 @@ pub(crate) struct StepState(BTreeMap<String, (BTreeMap<String, DocumentState>, R
 impl StepState {
     /// The runs of `step` whose state one read holds: no more roots than one
     /// page of a scan reads ([`PAGE_ROOTS`]) and no more stored rows than
-    /// [`PAGE_ROWS`] (#1096), or one envelope that is over them alone, which
+    /// [`PAGE_ROWS`], or one envelope that is over them alone, which
     /// reads as it would without the run. A run ends only between envelopes.
     /// The rows are those the envelopes declare; what the stored rows hold is
     /// bounded as they are read ([`StepState::read`]).
@@ -1216,8 +1216,8 @@ mod tests {
     /// A condition on a stored document whose time has a year in UTC outside
     /// 0000-9999 has no answer, as one that is not of the schema, so the
     /// committer refuses its envelope (`document_invalid`): Lance cannot plan
-    /// such a time, and main's scan of it failed the commit at every retry
-    /// (#399 N129). A time inside the range is answered.
+    /// such a time, and a scan of it would fail the commit at every retry.
+    /// A time inside the range is answered.
     #[tokio::test]
     async fn a_condition_of_a_year_lance_cannot_plan_has_no_answer() {
         let (mut config, storage) = crate::lease::tests::local_config("condition-years");
@@ -1337,7 +1337,7 @@ mod tests {
     /// A page is charged what it holds: the rows split by root, whose offsets
     /// and validity the scan's batch did not have. With 128 columns and two
     /// fragments of 16 rows, the split rows of a page take more than the scan
-    /// read; at a bound one byte under them each root is read alone (#399, N84).
+    /// read; at a bound one byte under them each root is read alone.
     #[tokio::test]
     async fn a_page_of_patched_roots_is_charged_the_rows_it_holds() {
         let (mut config, storage) = crate::lease::tests::local_config("patch-page-bytes");
@@ -1419,8 +1419,7 @@ mod tests {
     /// nulls in another, in 128 nullable columns, the joined rows take about
     /// 4 KB more than the pieces. A root without stored rows, a patch of a
     /// missing document, is charged nothing. At a bound of exactly the joined
-    /// rows the page is read; one byte under them its roots are read alone
-    /// (#399, N88).
+    /// rows the page is read; one byte under them its roots are read alone.
     #[tokio::test]
     async fn a_page_of_patched_roots_is_charged_its_joined_rows() {
         let (mut config, storage) = crate::lease::tests::local_config("patch-page-validity");

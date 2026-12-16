@@ -979,6 +979,25 @@ mod tests {
             "a refused provider is not a valid type"
         );
     }
+    /// The cases shared with the connector SDK's testkit (`test_sdk_contracts.py`): each states
+    /// what this walk answers for its value, and what the testkit's schema-only walk answers.
+    #[test]
+    fn secret_traversal_answers_the_cases_shared_with_the_testkit() {
+        let cases: Value = serde_json::from_str(include_str!("secret_schema_cases.json")).unwrap();
+        for case in cases["cases"].as_array().unwrap() {
+            let (name, schema) = (&case["name"], &case["schema"]);
+            let mut found = Vec::new();
+            let walked = secret_values(schema, schema, &case["value"], "settings", 0, &mut found);
+            match case["writer"].as_str().unwrap() {
+                "accept" => {
+                    assert!(walked.is_ok(), "{name}");
+                    assert_eq!(Some(found.len() as u64), case["found"].as_u64(), "{name}");
+                }
+                _ => assert!(walked.is_err(), "{name}"),
+            }
+        }
+    }
+
     #[test]
     fn secret_traversal_resolves_array_references_and_fails_closed() {
         let root = json!({"type": "object", "$defs": {"account": {"type": "object", "properties": {"access": {"x-fyrr-secret": true}}}},
