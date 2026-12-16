@@ -121,6 +121,18 @@ def test_namespace_routes(deployment: Deployment) -> None:
                 "read_only": frozen,
                 "changed": changed,
             }
+        client.write(namespace, {"patches": [{"id": hit["root_id"], "readers": ["usr:ann"]}]})
+        revoked = client.fetch(namespace, lookup)
+        assert not revoked["documents"] and not revoked["document_changed"]
+        current: FetchRequest = {
+            "source_id": hit["source_id"],
+            "root_id": hit["root_id"],
+            "consistency": "strong",
+        }
+        assert not client.fetch(namespace, current)["documents"]
+        assert reader.fetch(namespace, current)["documents"][0]["records"][0]["text"].startswith(
+            "📦 backup"
+        )
         client.write(
             namespace,
             {"upserts": [{"id": hit["root_id"], "text": "edited", "readers": ["usr:admin"]}]},
@@ -205,6 +217,9 @@ def test_async_client_covers_the_same_routes(deployment: Deployment) -> None:
         ) as client:
             # Leave four bytes of the 64 KiB page for the last row, splitting before the emoji.
             batch = rows(5)
+            batch["settings"] = {"write_api": {"open": False}}
+            for row in batch["upserts"]:
+                row["readers"] = ["usr:admin"]
             for row in batch["upserts"][:4]:
                 row["text"] = "a" * 16383
             batch["upserts"][4]["text"] = "abc📦é"
@@ -233,7 +248,15 @@ def test_async_client_covers_the_same_routes(deployment: Deployment) -> None:
             recall = await client.recall(namespace, {"count": 1, "consistency": "strong"})
             assert recall["rows"] == 5
             assert not (await client.patch_namespace(namespace, {"read_only": False}))["changed"]
-            await client.write(namespace, rows(1))
+            lookup: FetchRequest = {
+                "source_id": "_api",
+                "root_id": "doc-04",
+                "consistency": "strong",
+            }
+            before = await client.fetch(namespace, lookup)
+            assert before["documents"][0]["records"][0]["text"] == "abc📦é"
+            await client.write(namespace, {"patches": [{"id": "doc-04", "readers": ["usr:ann"]}]})
+            assert not (await client.fetch(namespace, lookup))["documents"]
             with pytest.raises(FyrrError) as raised:
                 await client.fetch(namespace, more)
             assert (raised.value.status, raised.value.code) == (409, "stale_cursor")
@@ -242,7 +265,7 @@ def test_async_client_covers_the_same_routes(deployment: Deployment) -> None:
                 hit["root_id"]
                 async for hit in client.iter_documents(namespace, page_size=2, consistency="strong")
             ]
-            assert ids == [f"doc-{n:02}" for n in range(5)]
+            assert ids == [f"doc-{n:02}" for n in range(4)]
             changed = client.iter_documents(namespace, page_size=2, consistency="strong")
             assert await edited_async(changed) == ids
             assert (await client.describe_namespace(namespace))["namespace"] == namespace

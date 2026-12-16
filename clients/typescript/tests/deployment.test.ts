@@ -103,6 +103,13 @@ test("query and fetch the matching revision, count, measure recall and freeze th
   for (const [read_only, changed] of [[true, true], [true, false], [false, true]] as const) {
     assert.deepEqual(await client.patchNamespace(namespace, { read_only }), { namespace, read_only, changed });
   }
+  await client.write(namespace, { patches: [{ id: root_id, readers: ["usr:ann"] }] });
+  const revoked = await client.fetch(namespace, lookup);
+  assert.deepEqual(revoked.documents, []);
+  assert.equal(revoked.document_changed, false);
+  const current: FetchRequest = { source_id, root_id, consistency: "strong" };
+  assert.deepEqual((await client.fetch(namespace, current)).documents, []);
+  assert.ok((await reader.fetch(namespace, current)).documents[0]?.records[0]?.text.startsWith("📦 backup"));
   await client.write(namespace, { upserts: [{ id: root_id, text: "edited", readers: ["usr:admin"] }] });
   const edited = await client.fetch(namespace, lookup);
   assert.equal(edited.document_changed, true);
