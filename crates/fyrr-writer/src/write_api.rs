@@ -389,6 +389,12 @@ mod api_error_tests {
         assert!(!ApiError::NEWER_RELEASE_REQUIRED.retryable());
         assert!(!ApiError::EMBEDDING_SPEND_LIMIT_EXCEEDED.retryable());
         assert!(!ApiError::from(WriterError::NamespaceChanged).retryable());
+        // SCIM answers each with `503` and `Retry-After` by the same rule.
+        let scim = |code| crate::scim::ScimError::from(code);
+        assert!(scim(WriterError::CommitterBusy).retryable);
+        assert!(scim(WriterError::HeadCasFailed).retryable);
+        assert!(!scim(WriterError::NewerReleaseRequired).retryable);
+        assert!(!scim(WriterError::NamespaceReadOnly).retryable);
     }
 }
 

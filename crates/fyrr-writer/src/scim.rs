@@ -35,6 +35,8 @@ pub(crate) struct ScimError {
     pub code: Option<&'static str>,
     /// The cause of a storage failure it answers, if known: logged, never sent.
     pub cause: Option<crate::StorageCause>,
+    /// Whether a later try may pass: what `Retry-After` asks for.
+    pub retryable: bool,
 }
 impl ScimError {
     pub(crate) fn new(status: u16, kind: &'static str) -> Self {
@@ -43,6 +45,15 @@ impl ScimError {
             kind,
             code: None,
             cause: None,
+            retryable: status == 503,
+        }
+    }
+
+    /// A `503` for which another attempt is unsafe or cannot help.
+    pub(crate) fn lasting(self) -> Self {
+        Self {
+            retryable: false,
+            ..self
         }
     }
 }
@@ -53,7 +64,8 @@ impl From<fyrr_storage::StorageError> for ScimError {
     }
 }
 /// A writer error answers `503`, which a provider retries, except permanent
-/// expansion limits, which answer `413` so a provider does not retry them.
+/// expansion limits, which answer `413` so a provider does not retry them. It
+/// carries `Retry-After` when the write API's answer to it would.
 impl From<WriterError> for ScimError {
     fn from(error: WriterError) -> Self {
         let base = match error {
@@ -63,6 +75,7 @@ impl From<WriterError> for ScimError {
         Self {
             code: Some(error.as_str()),
             cause: error.cause(),
+            retryable: base.retryable && crate::write_api::ApiError::from(error).retryable(),
             ..base
         }
     }
@@ -755,6 +768,7 @@ const OUTCOME_UNKNOWN: ScimError = ScimError {
     kind: "outcomeUnknown",
     code: Some("outcome_unknown"),
     cause: None,
+    retryable: false,
 };
 /// What a mutation publishes, read and written within [`DEADLINE`].
 enum Built {
@@ -932,7 +946,8 @@ pub(crate) async fn resource(config: &Config, users: bool, id: &str) -> Result<O
 async fn published(config: &Config) -> Result<ScimState> {
     let head = fyrr_storage::optional_head(config)
         .await?
-        .ok_or(ScimError::new(503, "temporarilyUnavailable"))?;
+        // Deleted: a retry finds none either.
+        .ok_or(ScimError::new(503, "temporarilyUnavailable").lasting())?;
     let snapshot = crate::directory_pull::current(config, &head).await?;
     ScimState::load(config, snapshot.as_ref()).await
 }

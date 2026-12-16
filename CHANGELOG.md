@@ -1356,6 +1356,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A [SCIM](docs/identity.md#other-directory-providers) change that finds the
+  namespace lease busy still returns `503` immediately. It now includes
+  `Retry-After: 1`, as do responses to other transient failures. A read
+  that finds no namespace and a change refused by a process with
+  `writer.serve.committer = false` omit the header.
 - The reader decodes OIDC signing keys when it fetches them. While the trusted
   key set holds no key that can verify a token, `/readyz` answers 503 instead
   of 200, and a request whose token passes the header checks gets

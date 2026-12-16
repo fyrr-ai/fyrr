@@ -110,6 +110,11 @@ fn error(error: ScimError) -> Response {
             header::HeaderValue::from_static("Bearer"),
         );
     }
+    if error.retryable {
+        reply
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    }
     reply
 }
 fn reply(status: u16, value: Value) -> Response {
@@ -380,7 +385,8 @@ async fn scim_resource(
         return read_resources(&state.config, users, id, request.uri().clone()).await;
     }
     if !state.config.writer.serve.committer {
-        return Err(ScimError::new(503, "temporarilyUnavailable"));
+        // A retry meets the same process.
+        return Err(ScimError::new(503, "temporarilyUnavailable").lasting());
     }
     let method = request.method().as_str().to_owned();
     if method == "POST" && id.is_some() || method != "POST" && id.is_none() {
@@ -440,7 +446,8 @@ async fn scim_resource(
         crate::scim::mutate(&config, mutation).await
     })
     .await
-    .map_err(|_| ScimError::new(503, "temporarilyUnavailable"))??;
+    // A failed task may already have published. Do not recommend a retry.
+    .map_err(|_| ScimError::new(503, "temporarilyUnavailable").lasting())??;
     Ok(reply(status, body))
 }
 
@@ -1062,6 +1069,7 @@ mod tests {
                 Some(scim),
                 scim_err(404, None, None),
             ),
+            // No namespace: a retry finds none either, so no `Retry-After`.
             (
                 "GET",
                 "/scim/v2/Users/a%2Fb",
@@ -1186,8 +1194,43 @@ mod tests {
             scim_err(400, Some("invalidSyntax"), None)
         );
 
-        // Exhausted capacity: `/admin/*` answers `503 busy` with `Retry-After: 1`,
-        // while `/scim/v2/*` answers a SCIM 503 error.
+        // A process that is not the committer refuses a change without
+        // `Retry-After`: a retry meets it again.
+        let mut config = state.config.clone();
+        config.writer.serve.committer = false;
+        let other = Arc::new(AdminState {
+            config,
+            operator: token_tag(op).unwrap(),
+            scim: Some(token_tag(scim).unwrap()),
+            capacity: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
+            write: None,
+            keys: PublishedKeys::default(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = listener.local_addr().unwrap();
+        let other_stop = stop.clone();
+        let other_server = tokio::spawn(async move {
+            axum::serve(listener, router(other))
+                .with_graceful_shutdown(other_stop.cancelled_owned())
+                .await
+        });
+        let refused = client
+            .delete(format!("http://{other_addr}/scim/v2/Users/u1"))
+            .bearer_auth(scim)
+            .header(header::IF_MATCH, "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                refused.status().as_u16(),
+                refused.headers().get(header::RETRY_AFTER)
+            ),
+            (503, None)
+        );
+
+        // Exhausted capacity: `/admin/*` answers `503 busy` and `/scim/v2/*` a
+        // SCIM 503 error, both with `Retry-After: 1`.
         let _full = state
             .capacity
             .clone()
@@ -1198,12 +1241,12 @@ mod tests {
             send("GET", "/admin/status", Some(op), None).await,
             api(503, "busy", None, Some("1"), None)
         );
-        assert_eq!(
-            send("GET", "/scim/v2/Users", Some(scim), None).await,
-            scim_err(503, None, None)
-        );
+        let mut busy = scim_err(503, None, None);
+        busy.3 = Some("1".into());
+        assert_eq!(send("GET", "/scim/v2/Users", Some(scim), None).await, busy);
 
         stop.cancel();
         server.await.unwrap().unwrap();
+        other_server.await.unwrap().unwrap();
     }
 }
