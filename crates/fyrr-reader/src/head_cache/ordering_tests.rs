@@ -33,6 +33,8 @@
 //! `a_newer_head_that_aged_out_is_not_served_to_a_check` and
 //! `a_head_no_read_holds_is_not_served_to_a_check`.
 
+use std::fmt::Write;
+
 use super::order::{Decision, Ended, Handover, Order, Seen, Snapshot, hand_over, hand_over_strong};
 
 type Time = u32;
@@ -158,7 +160,7 @@ struct Sim {
     /// `t` the clock advances, `sN` read N starts, `w>V` version V is
     /// written, `eN=V` read N ends having seen version V (`err`: a failure),
     /// `rN` a repeat starts as read N.
-    log: Vec<String>,
+    log: String,
 }
 
 #[derive(Default, Debug)]
@@ -206,7 +208,7 @@ impl Walk<'_> {
             stale_vs_main: false,
             main_i1: false,
             held_vs_main: false,
-            log: Vec::new(),
+            log: String::new(),
         });
     }
 
@@ -219,7 +221,7 @@ impl Walk<'_> {
             let mut ticked = sim.clone();
             if tick {
                 ticked.time += 1;
-                ticked.log.push("t".into());
+                ticked.log.push_str(" t");
             }
             // Reads of one kind are alike: only the first idle one starts.
             let mut kinds = [false; 2];
@@ -239,7 +241,7 @@ impl Walk<'_> {
                     clear_on_err: !strong,
                     main: None,
                 };
-                next.log.push(format!("s{i}"));
+                write!(next.log, " s{i}").unwrap();
                 self.step(next);
                 moved = true;
             }
@@ -247,11 +249,8 @@ impl Walk<'_> {
                 let Slot::Running { from, .. } = ticked.slots[i] else {
                     continue;
                 };
-                let mut seen: Vec<Option<usize>> = (from..=ticked.current).map(Some).collect();
-                if ticked.failures < self.setup.failures {
-                    seen.push(None);
-                }
-                for seen in seen {
+                let failure = (ticked.failures < self.setup.failures).then_some(None);
+                for seen in (from..=ticked.current).map(Some).chain(failure) {
                     let mut next = ticked.clone();
                     self.end(&mut next, i, seen);
                     self.step(next);
@@ -262,7 +261,7 @@ impl Walk<'_> {
         if sim.current + 1 < self.history.len() {
             let mut next = sim.clone();
             next.current += 1;
-            next.log.push(format!("w>{}", next.current));
+            write!(next.log, " w>{}", next.current).unwrap();
             self.step(next);
             moved = true;
         }
@@ -305,10 +304,11 @@ impl Walk<'_> {
             extra: false,
         });
         sim.slots[i] = Slot::Done;
-        sim.log.push(match seen {
-            Some(v) => format!("e{i}={v}"),
-            None => format!("e{i}=err"),
-        });
+        match seen {
+            Some(v) => write!(sim.log, " e{i}={v}"),
+            None => write!(sim.log, " e{i}=err"),
+        }
+        .unwrap();
         if seen.is_none() {
             sim.failures += 1;
         }
@@ -352,7 +352,7 @@ impl Walk<'_> {
                 clear_on_err,
                 main: Some(main_decision),
             };
-            sim.log.push(format!("r{j}"));
+            write!(sim.log, " r{j}").unwrap();
         }
         let held = sim.order.held().map(|(held, _)| *held);
         let stale = self.stale(held, sim.observed);
@@ -382,10 +382,10 @@ impl Walk<'_> {
         let above = sim.repeats > 0 || (sim.order.held().is_none() && main_holds_latest);
         t.gets_above_main += above as u64;
         if (sim.i1 || sim.r1 || sim.stale_vs_main || sim.held_vs_main) && t.example.is_none() {
-            t.example = Some(sim.log.join(" "));
+            t.example = Some(sim.log.trim_start().to_owned());
         }
         // L1: one more read, alone, after every read has ended.
-        let mut last = sim.order.clone();
+        let mut last = sim.order;
         let version = self.history[sim.current];
         let revision = last.revision();
         let decision = last.end(Ended {
@@ -404,7 +404,7 @@ impl Walk<'_> {
         if !settled {
             t.l1 += 1;
             t.example
-                .get_or_insert_with(|| format!("L1: {}", sim.log.join(" ")));
+                .get_or_insert_with(|| format!("L1: {}", sim.log.trim_start()));
         }
     }
 }
