@@ -21,7 +21,7 @@ class DeleteNamespaceRequest(TypedDict):
 
 class QueryRequest(TypedDict):
     """The body of `POST /v1/namespaces/{namespace}/query`: the arguments of the
-    `search` tool, `consistency` and ten members that are no tool arguments.
+    `search` tool and the HTTP-only query options.
     """
     query: NotRequired[str | None]
     """Query text, 1-4096 UTF-8 bytes. Omit only for a filter-only listing with order=updated_at or order_by."""
@@ -75,6 +75,8 @@ class QueryRequest(TypedDict):
     """Deadline in milliseconds; default 10000."""
     consistency: NotRequired[Consistency | None]
     """Defaults to `cached`."""
+    diagnostics: NotRequired[bool | None]
+    """Include the executed path in metadata.telemetry.diagnostics for a single ranked HTTP search with hits. Requires both admin and read."""
     fields: NotRequired[ReturnFields | None]
     """What a hit returns besides its document fields."""
     fusion: NotRequired[Fusion | None]
@@ -766,6 +768,7 @@ class Telemetry(TypedDict):
     """
     s3_requests: int
     s3_bytes: int
+    diagnostics: NotRequired[SearchDiagnostics]
 
 
 class FetchOutput(TypedDict):
@@ -870,6 +873,41 @@ class ErrorBody(TypedDict):
     """A code that [`docs/http-api.md`](../docs/http-api.md) lists."""
     member: NotRequired[str | None]
     """With `invalid_argument`, when it can be named: the member of the body that failed, as a path in the route's request schema such as `caps[1].max`. Never a value of the body."""
+
+
+class SearchDiagnostics(TypedDict):
+    """Executed path of a single HTTP search. Only lanes that ran are present.
+    The publication and degraded lanes are in the enclosing response metadata.
+    """
+    lexical: NotRequired[LexicalExecution | None]
+    dense: NotRequired[DenseExecution | None]
+    rerank: bool
+    """The reranking stage ran, including attempts that degraded."""
+
+
+class LexicalExecution(TypedDict):
+    candidate_limit: int
+    retained: int
+    """Rows handed to ranking, or the final page for a direct BM25 page."""
+    filter: SearchFilter
+    direct_page: bool
+    """The lexical lane ranked and returned the requested page directly."""
+    widened: bool
+    """Another window was fetched for ties or repeated rows."""
+
+
+class DenseExecution(TypedDict):
+    candidate_limit: int
+    retained: int
+    """Rows handed to ranking after refinement."""
+    route: VectorRoute
+    filter: SearchFilter
+    probes_widened: bool
+    """A partition walk took more than nprobes in at least one segment."""
+    probes_cut_short: bool
+    """The configured widening bound stopped a walk early."""
+    widened: bool
+    """A larger candidate pool was used for refinement or a tie retry."""
 
 
 # How much text a hit carries.
@@ -987,3 +1025,11 @@ Lane: TypeAlias = Literal["dense", "lexical", "rerank"]
 
 # Cache state of the request.
 CacheState: TypeAlias = Literal["hot", "warm", "cold"]
+
+
+# Selection applied by the reader, including authorization.
+SearchFilter: TypeAlias = Literal["row_mask", "sql", "sql_and_row_mask", "selected_rows", "partition_routing"]
+
+
+# How the answering vector search obtained its candidates.
+VectorRoute: TypeAlias = Literal["indexed", "exact_requested", "exact_fallback"]

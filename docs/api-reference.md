@@ -85,7 +85,7 @@ Search the namespace: the `search` tool as JSON
 
 Served by: reader.
 
-Needs: Needs an API key with the `read` role, or an OIDC user.
+Needs: Needs an API key with the `read` role, or an OIDC user. Diagnostics require an API key with both `admin` and `read`.
 
 Body: `QueryRequest`. Answer: `SearchOutput`.
 

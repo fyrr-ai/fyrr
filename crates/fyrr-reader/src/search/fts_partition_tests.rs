@@ -376,7 +376,7 @@ async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
             .collect();
         let mut best: Vec<f32> = native.values().copied().collect();
         best.sort_by(|a, b| b.total_cmp(a));
-        let (rows, _, _) =
+        let (rows, ..) =
             PreparedReader::lexical(&dataset, &everyone, None, query, &text, None, LANE)
                 .await
                 .unwrap();
@@ -569,7 +569,7 @@ async fn fuzzy_roots(
         predicate: None,
         checks: std::sync::atomic::AtomicUsize::new(checks),
     });
-    let (rows, _, _) =
+    let (rows, ..) =
         PreparedReader::lexical(dataset, eligible, None, term, &text, rights.as_ref(), LANE)
             .await
             .unwrap();
@@ -759,7 +759,7 @@ async fn fuzzy_hits(
         checks: std::sync::atomic::AtomicUsize::new(FUZZY_CHECKS),
     });
     FUZZY_HOLDS.with(|count| count.set(0));
-    let (rows, _, _) =
+    let (rows, ..) =
         PreparedReader::lexical(dataset, eligible, None, term, &text, rights.as_ref(), LANE)
             .await
             .unwrap();

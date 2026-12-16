@@ -30,6 +30,7 @@ struct Body {
     updated_before: Option<McpTime>,
     output: Option<OutputMode>,
     exact: Option<bool>,
+    diagnostics: Option<bool>,
     retrieval: Option<Retrieval>,
     query_match: Option<TermMatch>,
     query_fuzziness: Option<Fuzziness>,
@@ -136,6 +137,7 @@ pub(crate) fn query(bytes: &[u8]) -> Option<QueryRequest> {
         ..SearchInput::default()
     });
     request.consistency = body.consistency;
+    request.members.diagnostics = body.diagnostics;
     request.members.retrieval = body.retrieval;
     request.members.query_match = body.query_match;
     request.members.query_fuzziness = body.query_fuzziness;

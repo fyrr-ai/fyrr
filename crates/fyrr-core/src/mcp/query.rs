@@ -13,6 +13,9 @@ use crate::units::ConfigDuration;
 /// declared once: `QueryRequest` flattens them next to `SearchInput`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct QueryMembers {
+    /// Include the executed path in metadata.telemetry.diagnostics for a single ranked HTTP search with hits. Requires both admin and read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<bool>,
     /// What a hit returns besides its document fields.
     pub fields: Option<ReturnFields>,
     /// With `queries`: one ranking of all sub-queries instead of their round-robin merge.

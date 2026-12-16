@@ -7,12 +7,12 @@ use lance::deps::datafusion::{
     arrow::compute::concat_batches,
     common::tree_node::{Transformed, TreeNode},
     physical_plan::{
-        ExecutionPlanProperties, SendableRecordBatchStream,
+        ExecutionPlan, ExecutionPlanProperties, SendableRecordBatchStream,
         execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions},
         stream::RecordBatchStreamAdapter,
     },
 };
-use lance::io::exec::KNNVectorDistanceExec;
+use lance::io::exec::{ANNIvfBatchExec, ANNIvfSubIndexExec, KNNVectorDistanceExec};
 use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
 use std::sync::Weak;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
@@ -203,9 +203,46 @@ impl PreparedReader {
                 )?))
             })?
             .data;
-        let stream = execute_plan(plan, options())?;
-        let schema = stream.schema();
-        let batches = stream.try_collect::<Vec<_>>().await?;
-        Ok(concat_batches(&schema, &batches)?)
+        collect_plan(plan, options()).await
     }
+}
+
+/// Lance may choose flat KNN even with use_index(true). Inspect the physical
+/// plan we execute, with the same batch size as Scanner::try_into_batch.
+pub(super) async fn observed_scan(
+    scan: &Scanner,
+    batch_rows: usize,
+    lane: &mut DenseExecution,
+) -> lance_core::Result<RecordBatch> {
+    let plan = scan.create_plan().await?;
+    let indexed = plan.exists(|node| {
+        // Lance 15 uses WARP for supported multi-vector indexes. Its plan
+        // node lives in a private module, so only its name is public.
+        Ok(node.is::<ANNIvfSubIndexExec>()
+            || node.is::<ANNIvfBatchExec>()
+            || node.name() == "WarpExec")
+    })?;
+    lane.route = if indexed {
+        VectorRoute::Indexed
+    } else {
+        VectorRoute::ExactFallback
+    };
+    collect_plan(
+        plan,
+        LanceExecutionOptions {
+            batch_size: Some(batch_rows),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn collect_plan(
+    plan: Arc<dyn ExecutionPlan>,
+    options: LanceExecutionOptions,
+) -> lance_core::Result<RecordBatch> {
+    let stream = execute_plan(plan, options)?;
+    let schema = stream.schema();
+    let batches = stream.try_collect::<Vec<_>>().await?;
+    Ok(concat_batches(&schema, &batches)?)
 }

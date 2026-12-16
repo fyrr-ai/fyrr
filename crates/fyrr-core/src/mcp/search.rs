@@ -600,6 +600,9 @@ impl QueryRequest {
                 .into());
             }
         };
+        if members.diagnostics == Some(true) && !matches!(mode, Single(_)) {
+            return Err(Member::named("diagnostics").into());
+        }
         search.check_input(mode, members)?;
         search.check_ranking(mode, members)?;
         search.check_output(mode, members)?;

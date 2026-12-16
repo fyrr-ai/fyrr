@@ -50,7 +50,7 @@ pub enum Consistency {
 }
 
 /// The body of `POST /v1/namespaces/{namespace}/query`: the arguments of the
-/// `search` tool, `consistency` and ten members that are no tool arguments.
+/// `search` tool and the HTTP-only query options.
 // The reader searches with it: the `search` tool's arguments are one with no
 // other member. Not a doc comment, which the OpenAPI description would carry.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]

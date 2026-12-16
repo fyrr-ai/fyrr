@@ -299,7 +299,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
     };
     let (tool, namespace) = JsonRoute::of(&request).unzip();
     let namespace = namespace.flatten();
-    let needs = Needs {
+    let mut needs = Needs {
         roles: tool.map_or(&[ApiKeyRole::Read][..], JsonRoute::roles),
         also: tool.map_or(&[][..], JsonRoute::also),
         principal: tool.is_none_or(JsonRoute::principal),
@@ -329,6 +329,15 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
             Ok(call) => call,
             Err(response) => return response,
         };
+        let parsed = call
+            .parts
+            .extensions
+            .get::<Result<crate::serve::ToolCall, Refused>>();
+        if let Some(Ok(crate::serve::ToolCall::Search(args))) = parsed
+            && args.members.diagnostics == Some(true)
+        {
+            needs.also = &[ApiKeyRole::Admin];
+        }
         request = match admit_call(&state, call, &needs).await {
             Ok(request) => request,
             Err(response) => return response,
@@ -726,10 +735,12 @@ async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<
             // only as the namespace was opened.
             if !needs.also.is_empty() {
                 admission
-                    .grant(&subject, needs.also, &config.namespace.name)
+                    .grant(&subject, needs.roles, needs.also, &config.namespace.name)
                     .await?;
             }
-            admission.authorize(config, &subject, needs.roles).await
+            admission
+                .authorize(config, &subject, needs.roles, needs.also)
+                .await
         })
         .await?
         .map_err(refuse)
@@ -874,10 +885,10 @@ async fn open_named(
         return Ok((None, false));
     };
     let (named, opened) = timeout_at(deadline, async {
-        state.admission.grant(subject, needs.roles, name).await?;
-        if !needs.also.is_empty() {
-            state.admission.grant(subject, needs.also, name).await?;
-        }
+        state
+            .admission
+            .grant(subject, needs.roles, needs.also, name)
+            .await?;
         spend(state, subject.api_key_hash().unwrap_or(&subject.key)).await?;
         if strong && subject.api_key.is_some() {
             state

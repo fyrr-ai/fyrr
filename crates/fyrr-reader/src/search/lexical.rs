@@ -738,10 +738,10 @@ impl PreparedReader {
         text: &TextMatch,
         rights: Option<&FuzzyRights<'_>>,
         target: LexicalTarget<'_>,
-    ) -> Result<(Vec<Candidate>, u64, u64)> {
+    ) -> Result<super::query::LexicalRows> {
         let eligible_count = eligible.max_len().unwrap_or(0);
         if eligible_count == 0 {
-            return Ok((Vec::new(), 0, 0));
+            return Ok((Vec::new(), 0, 0, false));
         }
         let text_query = text.query(dataset, rights, query).await?;
         let limit = match target {
@@ -883,7 +883,7 @@ impl PreparedReader {
             }
             // At the bound only the fetched subset is stable-key ordered;
             // telemetry explicitly records incomplete cutoff-tie coverage.
-            return Ok((rows, fetched, u64::from(unresolved)));
+            return Ok((rows, fetched, u64::from(unresolved), window > limit + 1));
         }
     }
     pub(super) fn lane_rows(

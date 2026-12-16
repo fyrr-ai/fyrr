@@ -15,7 +15,7 @@ export interface DeleteNamespaceRequest {
 
 /**
  * The body of `POST /v1/namespaces/{namespace}/query`: the arguments of the
- * `search` tool, `consistency` and ten members that are no tool arguments.
+ * `search` tool and the HTTP-only query options.
  */
 export interface QueryRequest {
   /** Query text, 1-4096 UTF-8 bytes. Omit only for a filter-only listing with order=updated_at or order_by. */
@@ -71,6 +71,8 @@ export interface QueryRequest {
   deadline_ms?: number | null;
   /** Defaults to `cached`. */
   consistency?: Consistency | null;
+  /** Include the executed path in metadata.telemetry.diagnostics for a single ranked HTTP search with hits. Requires both admin and read. */
+  diagnostics?: boolean | null;
   /** What a hit returns besides its document fields. */
   fields?: ReturnFields | null;
   /** With `queries`: one ranking of all sub-queries instead of their round-robin merge. */
@@ -967,6 +969,7 @@ export interface Telemetry {
   dense_tie_bound_hits?: number | bigint;
   s3_requests: number | bigint;
   s3_bytes: number | bigint;
+  diagnostics?: SearchDiagnostics;
 }
 
 /** Cache state of the request. */
@@ -1077,3 +1080,45 @@ export interface ErrorBody {
   /** With `invalid_argument`, when it can be named: the member of the body that failed, as a path in the route's request schema such as `caps[1].max`. Never a value of the body. */
   member?: string | null;
 }
+
+/**
+ * Executed path of a single HTTP search. Only lanes that ran are present.
+ * The publication and degraded lanes are in the enclosing response metadata.
+ */
+export interface SearchDiagnostics {
+  lexical?: LexicalExecution | null;
+  dense?: DenseExecution | null;
+  /** The reranking stage ran, including attempts that degraded. */
+  rerank: boolean;
+}
+
+export interface LexicalExecution {
+  candidate_limit: number | bigint;
+  /** Rows handed to ranking, or the final page for a direct BM25 page. */
+  retained: number | bigint;
+  filter: SearchFilter;
+  /** The lexical lane ranked and returned the requested page directly. */
+  direct_page: boolean;
+  /** Another window was fetched for ties or repeated rows. */
+  widened: boolean;
+}
+
+/** Selection applied by the reader, including authorization. */
+export type SearchFilter = "row_mask" | "sql" | "sql_and_row_mask" | "selected_rows" | "partition_routing";
+
+export interface DenseExecution {
+  candidate_limit: number | bigint;
+  /** Rows handed to ranking after refinement. */
+  retained: number | bigint;
+  route: VectorRoute;
+  filter: SearchFilter;
+  /** A partition walk took more than nprobes in at least one segment. */
+  probes_widened: boolean;
+  /** The configured widening bound stopped a walk early. */
+  probes_cut_short: boolean;
+  /** A larger candidate pool was used for refinement or a tie retry. */
+  widened: boolean;
+}
+
+/** How the answering vector search obtained its candidates. */
+export type VectorRoute = "indexed" | "exact_requested" | "exact_fallback";

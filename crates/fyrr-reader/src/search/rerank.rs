@@ -265,6 +265,9 @@ pub(super) async fn apply(
         return Ok(false);
     };
     let column = scored_column(reader, choice)?;
+    if let Some(path) = &mut telemetry.diagnostics {
+        path.rerank = true;
+    }
     let override_queries = choice
         .and_then(|r| r.query.as_deref())
         .map(|text| vec![text; queries.len()]);

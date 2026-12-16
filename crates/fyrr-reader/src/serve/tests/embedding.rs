@@ -1844,6 +1844,20 @@ async fn empty_selection_metadata_does_not_reveal_query_cache_on_storage() {
         assert_eq!(telemetry["queue_wait_ms"], 0);
     }
 
+    // Even a primed text cannot opt in through MCP.
+    fixture
+        .wire
+        .call(
+            5,
+            "search",
+            json!({"query":cached_query,"diagnostics":true}),
+        )
+        .await;
+    assert_eq!(
+        fixture.wire.reply().await["result"]["structuredContent"]["code"],
+        "invalid_argument"
+    );
+
     // The process cache can serve readers of either dense element type.
     let mut reader = PreparedReader::open(&fixture.config).await.unwrap();
     assert_eq!(
