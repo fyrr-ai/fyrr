@@ -929,9 +929,9 @@ async fn incremental_a_listing_adds_no_read_to_commit_and_status_on_storage() {
     read_ok(&worker);
     let partial = counted(&commit, commit_at);
     assert!(of(&partial, "PUT publications") > 0, "{partial:?}");
-    // 9 before #658 reused the predecessor manifest the commit had already checked; 8 before
-    // the served manifest was kept once read (its receipt read it again).
-    assert_eq!(chains(&partial), 7, "{partial:?}");
+    // The receipt reuses the manifest just published. Four cursor reads and
+    // two publication reads remain.
+    assert_eq!(chains(&partial), 6, "{partial:?}");
     let after = counted(&commit, status_at);
     assert!(of(&before, "GET cursors") > 0, "{before:?}");
     assert_eq!(of(&before, "GET cursors"), of(&after, "GET cursors"));
