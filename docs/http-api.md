@@ -180,7 +180,11 @@ namespace's published version, with no storage request of its own:
 | `logical_bytes` | Approximate bytes of the data files of those rows, without indexes. |
 | `first_published_at` | When the namespace's first content publication was committed. |
 | `last_write_at` | When the version was published. |
-| `unindexed` | `rows` and `logical_bytes` of the data that an index of the version does not cover yet. A reader serves a version only when every index covers all its data, so both are `0` for now. |
+| `unindexed` | Both `rows` and `logical_bytes` are `0` because all required scalar and full-text indexes cover every row of the served version. |
+
+A vector index can still leave rows uncovered. Search telemetry counts the
+selected rows scanned outside the vector index in `unindexed_rows_scanned`.
+A zero for one search says nothing about coverage of other rows.
 
 The reader holds all of it for the namespace it has open, so the report reads
 nothing from storage; a request for a namespace that is not open yet pays its
@@ -784,18 +788,21 @@ approximate float beyond; an `avg` is a float, and so is the `sum` of floats
 (`null` when not finite). `-0.0` is `0.0`.
 `datetime` and `uuid` values are written as in a hit's attributes.
 
-Only documents the caller may read are counted. More than
-`reader.filter_count_max_rows` readable rows is `400 scan_limit_exceeded`: narrow
-the filter. [`list_filters`](mcp-tools.md#list_filters) runs the same scan and answers
-the same code. More than 1000 groups is `400 invalid_argument`: narrow the filter or
-group by fewer fields.
+Only documents the caller may read are counted. The scan counts readable
+rows matching the filter against `reader.filter_count_max_rows` before
+deduplicating documents. Exceeding it returns `400 scan_limit_exceeded`.
+Narrow the filter or raise the row limit. [`list_filters`](mcp-tools.md#list_filters)
+has no filter, so the same limit applies to all readable rows. More than
+1000 groups returns `400 invalid_argument`. Narrow the filter or group by
+fewer fields.
 
 For publications that can hold several records per document, `aggregate`
 and `list_filters` share `reader.dedup_max_bytes` (default `128MiB`) across
 all namespaces in the reader process. A scan that runs out of space returns
 `503 busy` and no partial counts. Scans reserve space as they go, so two
 concurrent scans can both return `busy` even when each fits on its own.
-Retry them one at a time or narrow the filter. Publications known to have
+Retry them one at a time. If a scan alone still exceeds the budget, narrow
+the `aggregate` filter or raise `reader.dedup_max_bytes`. Publications known to have
 one record per document use no deduplication space.
 
 The reader sets aside the greater of 128 MiB and `dedup_max_bytes` from
@@ -884,7 +891,7 @@ wrong number of terms names `boosts`. A body that is not JSON names nothing.
 | `deadline_exceeded` | `408` | The deadline passed, in the queue or while executing. |
 | `cancelled` | `499` | The request was cancelled; the caller has normally gone. |
 | `stale_cursor` | `409` | The `fetch` cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader. |
-| `busy` | `503` | The limit of cancellation notices, the concurrency cap or the queue is exhausted. |
+| `busy` | `503` | Retry after temporary pressure on cancellation slots, concurrency, queues or memory subsides. For a fixed limit, reduce [query output](#export-a-namespace) or [counting work](#aggregate), or raise the corresponding budget. |
 | `rate_limited` | `429` | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |
 | `embedding_provider_refused` | `424` | An `exact` or `retrieval: "vector"` query whose text the embedding provider refused (`400`, `401`, `403`, `404` or `422`): its endpoint, model or key in `[embedding]` is wrong, and the same request fails again until it is fixed. A default hybrid query answers from the lexical lane, with `degraded: ["dense"]`. |
@@ -949,7 +956,11 @@ mv -f "$output" export.jsonl
 
 With `reader.max_response_bytes` set, a page can hold fewer hits than `limit`;
 the script goes on from the last hit it got, so nothing is skipped. If not even
-one hit fits the budget, the answer is `503 busy`, and the script stops.
+one hit fits after trimming text, the answer is `503 busy` and the script
+stops. An empty page would signal the end of the export or, for a search,
+no matches. Retrying unchanged or lowering `limit` cannot make a single
+oversized hit fit. Request fewer [fields](#returned-fields) or raise
+`reader.max_response_bytes`. The script already requests metadata only.
 
 ## Write documents
 
