@@ -1108,7 +1108,41 @@ mod accounting_tests {
         let source = Arc::downgrade(&reader.generation);
         let (mut scheduler, _tx) = scheduler_for(reader);
         let total = scheduler.copies_total;
+        let until = Instant::now() + Duration::from_secs(30);
+        scheduler.on_prewarm(until);
         scheduler.start_warming(Instant::now());
+        let mut newer = fixture.head.clone();
+        let pointer = newer.content.as_mut().unwrap();
+        pointer.sequence += 1;
+        pointer.publication_id = "pub-000043".into();
+        pointer.manifest = "publications/pub-000043.json".into();
+        fixture.put_head(&newer).await;
+        let warmed = (&mut scheduler.warm.active.as_mut().unwrap().task).await;
+        assert!(
+            matches!(warmed, Ok(Err(PreparationSuperseded))),
+            "{warmed:?}"
+        );
+        scheduler.on_warmed(warmed).await;
+        assert_eq!(scheduler.warm.requested_until, Some(until));
+        assert!(scheduler.checks.advance_if_due(Instant::now()));
+
+        // Only a real failure makes a new prewarm wait out the retry delay.
+        scheduler.end_prewarm(until);
+        let next = until + Duration::from_secs(30);
+        scheduler.on_prewarm(next);
+        let immediate = scheduler.warm_due(Instant::now());
+        write_control_object(&fixture.ns_root, "head.json", b"invalid");
+        scheduler.start_warming(scheduler.warm.next);
+        let warmed = (&mut scheduler.warm.active.as_mut().unwrap().task).await;
+        assert!(matches!(warmed, Ok(Err(PublicationInvalid))), "{warmed:?}");
+        scheduler.on_warmed(warmed).await;
+        assert_eq!(scheduler.warm.requested_until, None);
+        scheduler.on_prewarm(next);
+        assert!(!scheduler.warm_due(Instant::now()));
+        assert!(immediate, "supersession recorded a warming failure");
+
+        fixture.put_head(&fixture.head).await;
+        scheduler.start_warming(scheduler.warm.next);
         let warmed = (&mut scheduler.warm.active.as_mut().unwrap().task).await;
         assert!(
             matches!(warmed, Ok(Ok(Some(_)))),
