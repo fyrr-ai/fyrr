@@ -815,7 +815,7 @@ fn oracle(body: &J, shape: Shape) -> BTreeSet<&'static str> {
 
 /// The route's reading and checking of `body`: what it would write, as counts.
 fn answer(body: &[u8], env: &Env) -> Result<(u64, u64, u64), ApiError> {
-    let payload = crate::write_api::parsed(body)?;
+    let payload = crate::write_api::parsed(body, true)?;
     let request = checked_request(
         env.config.clone(),
         env.settings.clone(),

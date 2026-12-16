@@ -297,6 +297,26 @@ impl From<WriterError> for ApiError {
         Self(status, error.as_str())
     }
 }
+/// Check the same role invariant in the parser cases and the fuzz target.
+#[cfg(any(test, fuzzing))]
+fn parsed_with_role_check(bytes: &[u8]) -> Result<Payload, ApiError> {
+    let unprivileged = parsed(bytes, false).map(|body| body.needs_admin);
+    let body = parsed(bytes, true)?;
+    if body.needs_admin {
+        // Without admin, a condition or patch set shares the enclosing
+        // body's nesting limit. It can fail before the role check.
+        assert!(
+            unprivileged == Err(ApiError::FORBIDDEN)
+                || (unprivileged == Err(ApiError::BODY_INVALID)
+                    && serde_json::from_slice::<fyrr_core::mcp::Distinct>(bytes).is_err()),
+            "{unprivileged:?}"
+        );
+    } else {
+        assert_ne!(unprivileged, Ok(true));
+    }
+    Ok(body)
+}
+
 /// The checks of a write request's body that read no storage, as the handler
 /// and `checked_request` run them, for the fuzz targets in `fuzz/`. A refusal
 /// is its status and code.
@@ -306,7 +326,7 @@ pub(crate) mod fuzz {
 
     pub fn check_body(bytes: &[u8], config: &Config) -> Result<(), (u16, &'static str)> {
         let refused = |ApiError(status, code)| (status, code);
-        let mut body = parsed(bytes).map_err(refused)?;
+        let mut body = parsed_with_role_check(bytes).map_err(refused)?;
         let text_key = config
             .namespace
             .settings
@@ -496,19 +516,10 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     // Parsed off the runtime; the body's bytes are gone once its rows exist.
     // The units go with the parse and come back with it: a caller that goes
     // away does not let other bodies in while this one is still in memory.
-    let (body, room) = tokio::task::spawn_blocking(move || (parsed(&bytes), room))
+    let (body, room) = tokio::task::spawn_blocking(move || (parsed(&bytes, admin), room))
         .await
         .map_err(|_| ApiError::UNAVAILABLE)?;
     let body = body?;
-    // Whether a condition holds, and how many documents a filter matches,
-    // tells about documents the key may not read.
-    if !admin
-        && (!body.conditions.is_empty()
-            || body.delete_where.is_some()
-            || body.patch_where.is_some())
-    {
-        return Err(ApiError::FORBIDDEN);
-    }
     // The work outlives a caller that goes away: a write that was begun is
     // finished, and the capacity is held until then.
     let (config, queue) = (config.clone(), api.queue.clone());
@@ -544,10 +555,16 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
 /// That check stops at the first part it cannot read and sees no repeat after
 /// it, which the reading of that part refuses later: whatever stops the check
 /// refuses the body.
-fn parsed(bytes: &[u8]) -> Result<Payload, ApiError> {
+///
+/// Whether a condition holds, and how many documents a filter matches, tells
+/// about documents the key may not read: `conditions`, `delete_where` and
+/// `patch_where` need `admin`. Without it they are only read through, and the
+/// body is refused once it is read; with it, each filter is read within its
+/// bounds and stops being read at the first it exceeds.
+fn parsed(bytes: &[u8], admin: bool) -> Result<Payload, ApiError> {
     let mut budget = RowBudget::new(MAX_ROWS);
     let mut json = serde_json::Deserializer::from_slice(bytes);
-    let body = PayloadSeed(&mut budget)
+    let body = PayloadSeed(&mut budget, admin)
         .deserialize(&mut json)
         .and_then(|body| json.end().map(|()| body))
         .map_err(|_| {
@@ -559,6 +576,13 @@ fn parsed(bytes: &[u8]) -> Result<Payload, ApiError> {
         })?;
     if fyrr_core::mcp::repeats_a_member(bytes) {
         return Err(ApiError::BODY_INVALID);
+    }
+    if body.needs_admin && !admin {
+        return Err(ApiError::FORBIDDEN);
+    }
+    // Conditions for more ids than a request holds name one it does not.
+    if body.too_many_conditions {
+        return Err(ApiError::CONDITION_INVALID);
     }
     Ok(body)
 }
@@ -1024,7 +1048,7 @@ mod tests {
     #[test]
     fn a_body_that_is_a_list_of_its_fields_is_refused() {
         let code = |body: &str| {
-            parsed(body.as_bytes())
+            parsed(body.as_bytes(), true)
                 .map(drop)
                 .map_err(|ApiError(status, code)| (status, code))
         };
@@ -1053,7 +1077,7 @@ mod tests {
     #[test]
     fn a_body_that_names_a_member_twice_is_refused() {
         let code = |body: &str| {
-            parsed(body.as_bytes())
+            parsed(body.as_bytes(), true)
                 .map(drop)
                 .map_err(|ApiError(status, code)| (status, code))
         };
@@ -1092,6 +1116,16 @@ mod tests {
                 format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter}}}}}"#),
                 format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter},"a":{filter}}}}}"#),
             ),
+            // The first value fits its own depth budget but stops the
+            // whole-body duplicate check before it reaches the second id.
+            (
+                format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter}}}}}"#),
+                format!(
+                    r#"{{"deletes":["a"],"conditions":{{"a":{}1{},"a":{filter}}}}}"#,
+                    "[".repeat(126),
+                    "]".repeat(126)
+                ),
+            ),
             (
                 format!(r#"{{"delete_where":{filter}}}"#),
                 r#"{"delete_where":{"field":"price","field":"stock","op":"eq","value":1}}"#
@@ -1101,6 +1135,31 @@ mod tests {
                 format!(r#"{{"patch_where":{{"filter":{filter},"set":{{"price":2}}}}}}"#),
                 format!(r#"{{"patch_where":{{"filter":{filter},"set":{{"price":2,"price":3}}}}}}"#),
             ),
+            // A filter read as the body streams by does not read these two
+            // itself, so the whole body is refused before it is read.
+            (
+                format!(r#"{{"patch_where":{{"filter":{filter},"set":{{}}}}}}"#),
+                r#"{"patch_where":{"filter":{"field":"price","field":"stock","op":"eq","value":1},"set":{}}}"#
+                    .to_owned(),
+            ),
+            (
+                format!(r#"{{"delete_where":{filter}}}"#),
+                format!(r#"{{"delete_where":{{"{raw}":{}}}}}"#, Value::from(filter)),
+            ),
+            (
+                format!(r#"{{"patch_where":{{"filter":{filter},"set":{{}}}}}}"#),
+                format!(
+                    r#"{{"patch_where":{{"filter":{{"{raw}":{}}},"set":{{}}}}}}"#,
+                    Value::from(filter)
+                ),
+            ),
+            (
+                format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter}}}}}"#),
+                format!(
+                    r#"{{"deletes":["a"],"conditions":{{"a":{{"{raw}":{}}}}}}}"#,
+                    Value::from(filter)
+                ),
+            ),
             (
                 r#"{"deletes":["a"]}"#.to_owned(),
                 r#"{"deletes":["a"],"deletes":["b"]}"#.to_owned(),
@@ -1108,6 +1167,24 @@ mod tests {
         ] {
             assert_eq!(code(&once), Ok(()), "{once}");
             assert_eq!(code(&twice), Err((400, "body_invalid")), "{twice}");
+        }
+        // A condition is read as the body streams by: a repeat in it stops the
+        // reading before the rows that follow are counted, and in rows that
+        // come first it does not.
+        let deletes = vec![r#""a""#; usize::try_from(MAX_ROWS).unwrap() + 1].join(",");
+        let condition =
+            r#""conditions":{"a":{"field":"price","field":"stock","op":"eq","value":1}}"#;
+        for (body, refused) in [
+            (
+                format!(r#"{{{condition},"deletes":[{deletes}]}}"#),
+                (400, "body_invalid"),
+            ),
+            (
+                format!(r#"{{"deletes":[{deletes}],{condition}}}"#),
+                (413, "too_many_rows"),
+            ),
+        ] {
+            assert_eq!(code(&body), Err(refused));
         }
         // A body with no repeat is left to the reading of its parts, even when
         // the walk for repeats cannot read through it: these settings are
@@ -1118,6 +1195,169 @@ mod tests {
             format!(r#"{{"settings":{{"attributes":{deep}}}}}"#),
         ] {
             assert_eq!(code(&body), Ok(()), "{body}");
+        }
+    }
+
+    /// `conditions`, `delete_where` and `patch_where` need the `admin` role.
+    /// Without it the body is refused once it is read, whatever they hold,
+    /// and none of them is kept; with it each filter is read within its
+    /// bounds, and the conditions for at most as many ids as a request holds.
+    #[test]
+    fn the_members_that_need_admin_are_kept_only_for_it_and_within_bounds() {
+        use fyrr_core::limits::mcp::MAX_FILTER_NODES;
+        let code = |body: &str, admin: bool| {
+            if admin {
+                parsed_with_role_check(body.as_bytes())
+            } else {
+                parsed(body.as_bytes(), false)
+            }
+            .map(drop)
+            .map_err(|ApiError(status, code)| (status, code))
+        };
+        let (forbidden, invalid) = (Err((403, "forbidden")), Err((400, "body_invalid")));
+        let leaf = r#"{"field":"price","op":"eq","value":1}"#;
+        let wide = format!(r#"{{"and":[{}]}}"#, vec![leaf; MAX_FILTER_NODES].join(","));
+        let deep = format!(
+            "{}{leaf}{}",
+            r#"{"not":"#.repeat(100_000),
+            "}".repeat(100_000)
+        );
+        let conditions = (0..=MAX_ROWS)
+            .map(|id| format!(r#""{id}":{leaf}"#))
+            .collect::<Vec<_>>();
+        let conditions =
+            |count: usize| format!(r#"{{"conditions":{{{}}}}}"#, conditions[..count].join(","));
+        let max = usize::try_from(MAX_ROWS).unwrap();
+        // The body, and its answer without and with `admin`.
+        for (body, without, with) in [
+            (conditions(1), forbidden, Ok(())),
+            (format!(r#"{{"delete_where":{leaf}}}"#), forbidden, Ok(())),
+            (
+                format!(r#"{{"patch_where":{{"filter":{leaf},"set":{{"price":2}}}}}}"#),
+                forbidden,
+                Ok(()),
+            ),
+            (
+                r#"{"conditions":{},"delete_where":null,"patch_where":null}"#.to_owned(),
+                Ok(()),
+                Ok(()),
+            ),
+            // `conditions` is an object, whoever sends it.
+            (r#"{"conditions":[]}"#.to_owned(), invalid, invalid),
+            (r#"{"conditions":5}"#.to_owned(), invalid, invalid),
+            (r#"{"conditions":null}"#.to_owned(), invalid, invalid),
+            // Past a bound, or not a filter or an object.
+            (format!(r#"{{"delete_where":{wide}}}"#), forbidden, invalid),
+            (
+                format!(r#"{{"patch_where":{{"filter":{wide},"set":{{}}}}}}"#),
+                forbidden,
+                invalid,
+            ),
+            (
+                r#"{"delete_where":{"and":[]}}"#.to_owned(),
+                forbidden,
+                invalid,
+            ),
+            (
+                format!(r#"{{"patch_where":{{"filter":{leaf},"set":[]}}}}"#),
+                forbidden,
+                invalid,
+            ),
+            (r#"{"patch_where":5}"#.to_owned(), forbidden, invalid),
+            (conditions(max), forbidden, Ok(())),
+            (
+                conditions(max + 1),
+                forbidden,
+                Err((400, "condition_invalid")),
+            ),
+            // JSON that `serde_json::Value` does not read, nesting deeper than
+            // it reads included, is refused either way, and overflows no stack.
+            (format!(r#"{{"delete_where":{deep}}}"#), invalid, invalid),
+            (
+                format!(r#"{{"conditions":{{"a":{deep}}}}}"#),
+                invalid,
+                invalid,
+            ),
+            (r#"{"conditions":{"a":1e400}}"#.to_owned(), invalid, invalid),
+            // A condition and `set` get a nesting budget of their own: 126
+            // levels in a condition are within it, and refused as a condition
+            // once it is bound; without `admin` they are read in the body's.
+            (
+                format!(
+                    r#"{{"deletes":["a"],"conditions":{{"a":{}1{}}}}}"#,
+                    "[".repeat(126),
+                    "]".repeat(126)
+                ),
+                invalid,
+                Ok(()),
+            ),
+            (
+                format!(r#"{{"patch_where":{{"filter":{leaf},"set":{{"price":1e400}}}}}}"#),
+                invalid,
+                invalid,
+            ),
+        ] {
+            let shown = &body[..body.len().min(80)];
+            assert_eq!(code(&body, false), without, "{shown}");
+            assert_eq!(code(&body, true), with, "{shown}");
+        }
+        // What is kept: nothing without `admin`, and no more conditions than a
+        // request holds ids with it.
+        let kept = |body: &str, admin: bool| {
+            let mut budget = RowBudget::new(MAX_ROWS);
+            let mut json = serde_json::Deserializer::from_str(body);
+            let body = PayloadSeed(&mut budget, admin)
+                .deserialize(&mut json)
+                .unwrap();
+            (
+                body.conditions.len(),
+                body.delete_where.is_some(),
+                body.patch_where.is_some(),
+                body.needs_admin,
+            )
+        };
+        let all = format!(
+            r#"{{"conditions":{{"a":{leaf}}},"delete_where":{leaf},"patch_where":{{"filter":{leaf},"set":{{}}}}}}"#
+        );
+        assert_eq!(kept(&all, false), (0, false, false, true));
+        assert_eq!(kept(&all, true), (1, true, true, true));
+        assert_eq!(kept(&conditions(max + 1), true), (max, false, false, true));
+        // A filter is read no further than its bounds: the reading stops
+        // inside the first nodes, not after the whole member.
+        let many = format!(r#"{{"and":[{}]}}"#, vec![leaf; 100_000].join(","));
+        for body in [
+            format!(r#"{{"delete_where":{many}}}"#),
+            format!(r#"{{"patch_where":{{"filter":{many},"set":{{}}}}}}"#),
+        ] {
+            let mut budget = RowBudget::new(MAX_ROWS);
+            let mut json = serde_json::Deserializer::from_str(&body);
+            let Err(error) = PayloadSeed(&mut budget, true).deserialize(&mut json) else {
+                panic!("a filter past its node bound was read");
+            };
+            assert!(
+                (1..40 + (MAX_FILTER_NODES + 1) * (leaf.len() + 1)).contains(&error.column()),
+                "{error}"
+            );
+        }
+        // A member that needs `admin` is read as the body is, not as a tree
+        // that keeps the last of a repeated member, with the role or without.
+        let repeated = r#"{"field":"price","field":"stock","op":"eq","value":1}"#;
+        for body in [
+            format!(r#"{{"conditions":{{"a":{repeated}}}}}"#),
+            format!(r#"{{"delete_where":{repeated}}}"#),
+            format!(r#"{{"patch_where":{{"filter":{repeated},"set":{{}}}}}}"#),
+            format!(r#"{{"patch_where":{{"filter":{leaf},"set":{{"a":1,"a":2}}}}}}"#),
+        ] {
+            for admin in [false, true] {
+                let mut budget = RowBudget::new(MAX_ROWS);
+                let mut json = serde_json::Deserializer::from_str(&body);
+                assert!(
+                    PayloadSeed(&mut budget, admin)
+                        .deserialize(&mut json)
+                        .is_err(),
+                    "{body} {admin}"
+                );
+            }
         }
     }
 
@@ -1153,10 +1393,28 @@ mod tests {
         ]}});
         body["conditions"]["a"] = condition.clone();
         let bytes = serde_json::to_vec(&body).unwrap();
-        let payload = parsed(&bytes).unwrap();
+        let payload = parsed(&bytes, true).unwrap();
         let documented: WriteRequest = serde_json::from_slice(&bytes).unwrap();
+        let documented_filters = (
+            documented.delete_where.clone(),
+            documented
+                .patch_where
+                .as_ref()
+                .map(|patch| patch.filter.clone()),
+        );
         assert_eq!(serde_json::to_value(documented).unwrap(), body);
-        assert_eq!(payload.conditions["a"], condition);
+        assert_eq!(
+            serde_json::from_str::<Value>(payload.conditions["a"].0.get()).unwrap(),
+            condition
+        );
+        assert_eq!(payload.delete_where, documented_filters.0);
+        assert_eq!(
+            payload
+                .patch_where
+                .as_ref()
+                .map(|Object(patch)| &patch.filter),
+            documented_filters.1.as_ref()
+        );
         assert_eq!(
             (
                 payload.upserts.0.len(),

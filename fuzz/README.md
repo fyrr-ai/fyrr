@@ -10,12 +10,12 @@ Each target asserts a property, not only that nothing panics:
 | Target | Input | Property |
 | --- | --- | --- |
 | `config_parse` | Configuration text (`fyrr_core::config::parse`, `validate`, `missing_secrets`, `effective_values`) | A parsed configuration writes back to TOML that parses to the same configuration; no issue quotes a string value of the file. |
-| `filter_sql` | The JSON `filter` of a search (`Filter`, `fyrr_reader::filter_sql`) | A parsed filter writes back to JSON that parses to the same tree; the SQL of every accepted filter parses, optimizes and plans with Lance's planner; a comparison of a string attribute with a text answers as documented on a row that holds that text. |
+| `filter_sql` | The JSON `filter` of a search (`Filter`, `fyrr_reader::filter_sql`) | `Filter::streamed`, the reading of a write, takes the same tree or refuses too (bodies without a repeated member); a parsed filter writes back to JSON that parses to the same tree; the SQL of every accepted filter parses, optimizes and plans with Lance's planner; a comparison of a string attribute with a text answers as documented on a row that holds that text. |
 | `ipc_decode` | Arrow IPC stream bytes from a provider host (`python/ipc.rs`) | An accepted stream is one batch of the contract's schema within the row bound, with valid arrays; the decode allocates at most a fixed 8 MiB beyond the frame's size. |
 | `wire_frame` | Provider-host frames (`python/wire.rs`), delivered in pieces with interrupted reads | The result is exactly what the frame format says of the bytes; a frame read writes back to the bytes it took. |
 | `connector_batch` | Connector batch and cursor documents (`parse_contract`) | An accepted document writes back to a document that parses to the same value; no refusal quotes a string value of the document. |
 | `document_changes_schema` | Edits of the contract's Arrow schema (structured input through `arbitrary`) | `check_document_changes_schema` accepts exactly what its documentation allows. |
-| `write_body` | The body of a write API request (`write_api.rs`, the checks that read no storage) | It is accepted or refused with a 4xx status, never a server error. |
+| `write_body` | The body of a write API request (`write_api.rs`, the checks that read no storage) | A refusal is a 4xx. Without `admin`, a body that needs it gets `403 forbidden` unless the whole JSON body fails validation first (`400 body_invalid`). |
 | `reader_call` | Bodies of the reader's JSON routes and MCP tool arguments (`http.rs`, `serve/mcp.rs`) | The parse answers a call or `invalid_argument`, never another error. |
 
 Private parsers are reached through `fuzzing` modules that exist only under

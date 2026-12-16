@@ -121,6 +121,14 @@ fn a_repeated_member_is_refused_at_any_depth() {
             &format!(r#"{{"query":"a","filter":{repeated_filter}}}"#),
         ),
         (
+            &format!(r#"{{"query":"a","filter":{filter}}}"#),
+            &format!(
+                r#"{{"query":"a","filter":{{"{}":{}}}}}"#,
+                fyrr_core::mcp::RAW_VALUE,
+                Value::from(filter)
+            ),
+        ),
+        (
             r#"{"sub_queries":[{"query":"a","limit":1}]}"#,
             r#"{"sub_queries":[{"query":"a","limit":1,"limit":2}]}"#,
         ),
@@ -649,8 +657,13 @@ fn validation_enforces_bytes_relations_and_bounds() {
         assert!(search(value).is_ok());
     }
     // A filter is read within its bounds or the request does not parse.
+    // Both readers of a filter take it or refuse it alike.
     let filter = |value: Value| {
-        serde_json::from_value::<SearchInput>(json!({"query":"a","filter":value})).is_ok()
+        let read = serde_json::from_value::<SearchInput>(json!({"query":"a","filter":value}));
+        let streamed =
+            Filter::streamed(&mut serde_json::Deserializer::from_str(&value.to_string()));
+        assert_eq!(read.is_ok(), streamed.is_ok(), "{value}");
+        read.is_ok()
     };
     let leaf = json!({"field":"project","op":"eq","value":"p"});
     // The node bound: every `and`, `or`, `not` and comparison counts.
@@ -721,6 +734,55 @@ fn validation_enforces_bytes_relations_and_bounds() {
     ] {
         assert!(write(condition(invalid)).is_err());
     }
+    // A filter of a write is read as the body streams by: the reading stops at
+    // the first bound it exceeds, so the rest of the filter is never held. The
+    // column is where it stopped (0: after the whole value was read).
+    let stops_at = |json: &str| {
+        let filter = Filter::streamed(&mut serde_json::Deserializer::from_str(json))
+            .unwrap_err()
+            .column();
+        let condition = serde_json::from_str::<WriteCondition>(json)
+            .unwrap_err()
+            .column();
+        assert_eq!(filter, condition);
+        filter
+    };
+    let leaf_text = leaf.to_string();
+    let many = format!(
+        r#"{{"and":[{}]}}"#,
+        vec![leaf_text.as_str(); 100_000].join(",")
+    );
+    assert!((1..(MAX_FILTER_NODES + 1) * (leaf_text.len() + 1)).contains(&stops_at(&many)));
+    let values = vec!["1"; 1_000_000].join(",");
+    let values = format!(r#"{{"field":"f","op":"in","value":[{values}]}}"#);
+    assert!((1..40 + 2 * MAX_FILTER_VALUES).contains(&stops_at(&values)));
+    // The value past the bound is not read: a long one stops the reading
+    // where it starts.
+    let long = format!(r#""{}""#, "a".repeat(1 << 20));
+    let past = format!(
+        r#"{{"field":"f","op":"in","value":[{},{long}]}}"#,
+        vec!["1"; MAX_FILTER_VALUES].join(",")
+    );
+    assert!((1..40 + 2 * MAX_FILTER_VALUES).contains(&stops_at(&past)));
+    // A long text stops the reading at its end, whatever follows.
+    let first = format!(
+        r#"{{"field":"f","op":"in","value":[{long},{}]}}"#,
+        "1,".repeat(1000)
+    );
+    assert!((long.len()..long.len() + 40).contains(&stops_at(&first)));
+    let field = format!(r#"{{"field":{long},"op":"eq","value":1}}"#);
+    assert!((long.len()..long.len() + 20).contains(&stops_at(&field)));
+    let row = format!(r#"{{"field":"f","op":"eq","value":{{"row":{long},"x":{long}}}}}"#);
+    let column = serde_json::from_str::<WriteCondition>(&row)
+        .unwrap_err()
+        .column();
+    assert!((long.len()..long.len() + 50).contains(&column));
+    let deep = format!(
+        "{}{leaf_text}{}",
+        r#"{"not":"#.repeat(100_000),
+        "}".repeat(100_000)
+    );
+    assert!((1..=7 * (MAX_FILTER_DEPTH + 1)).contains(&stops_at(&deep)));
     let fetch = |value: Value| {
         serde_json::from_value::<FetchInput>(value)
             .unwrap()
@@ -1576,4 +1638,242 @@ fn mutated_tool_inputs_are_refused_or_valid_against_their_schema() {
         found.len(),
         found.join("\n")
     );
+}
+
+/// A filter read whole (`Filter`'s `Deserialize`, which names the member a
+/// refusal is at) and a filter read as the body streams by
+/// (`Filter::streamed`, for a write) take the same bytes to the same tree, or
+/// both refuse them. Only a repeated member and a member named
+/// [`fyrr_core::mcp::RAW_VALUE`] tell them apart, and both entries that read
+/// raw bytes refuse such a body before any filter is read
+/// (`a_repeated_member_is_refused_at_any_depth` and the writer's
+/// `a_body_that_names_a_member_twice_is_refused`).
+#[test]
+fn both_readers_of_a_filter_take_the_same_trees() {
+    use fyrr_core::mcp::RAW_VALUE;
+    let read = |text: &str| {
+        let whole = serde_json::from_str::<Filter>(text).ok();
+        let mut deserializer = serde_json::Deserializer::from_str(text);
+        let streamed = Filter::streamed(&mut deserializer)
+            .ok()
+            .filter(|_| deserializer.end().is_ok());
+        (whole, streamed)
+    };
+    let leaf = |op: &str, value: &str| format!(r#"{{"field":"f","op":"{op}","value":{value}}}"#);
+    let l = leaf("eq", "1");
+    let mut taken = Vec::new();
+    let mut refused = Vec::new();
+    let ops = [
+        "eq",
+        "ne",
+        "in",
+        "not_in",
+        "lt",
+        "lte",
+        "gt",
+        "gte",
+        "contains",
+        "not_contains",
+        "starts_with",
+        "not_starts_with",
+        "matches",
+        "not_matches",
+        "contains_any",
+        "contains_all",
+        "contains_none",
+    ];
+    for op in ops {
+        for value in ["1", r#""t""#, "true", "null", "[1,2]", r#"["t"]"#] {
+            taken.push(leaf(op, value));
+        }
+        for value in ["[]", "[[1]]", "[{}]", "{}", r#"{"row":"p"}"#] {
+            refused.push(leaf(op, value));
+        }
+    }
+    taken.extend([
+        format!(r#"{{"and":[{l}]}}"#),
+        format!(r#"{{"or":[{l},{l}]}}"#),
+        format!(r#"{{"not":{l}}}"#),
+        format!(r#"{{"not":{{"and":[{l},{{"or":[{l}]}}]}}}}"#),
+        // Key order and escapes.
+        r#"{"value":1,"op":"eq","field":"f"}"#.to_owned(),
+        r#"{"op":"eq","value":1,"field":"f"}"#.to_owned(),
+        r#"{"field":"f","op":"eq","value":"é\n\"\\"}"#.to_owned(),
+        r#"{"field":"f","op":"eq","value":"😀"}"#.to_owned(),
+        // Numbers: past i64 and u64, floats, a negative zero, one too small.
+        leaf("eq", "18446744073709551616"),
+        leaf("eq", "-9223372036854775809"),
+        leaf("eq", "-9223372036854775808"),
+        leaf("eq", "18446744073709551615"),
+        leaf("eq", "1.5"),
+        leaf("eq", "-0"),
+        leaf("eq", "-0.0"),
+        leaf("eq", "1e-400"),
+        leaf("in", "[1,1.5,\"t\",null,false]"),
+    ]);
+    refused.extend([
+        "null".to_owned(),
+        "1".to_owned(),
+        r#""f""#.to_owned(),
+        "[]".to_owned(),
+        format!("[{l}]"),
+        "{}".to_owned(),
+        r#"{"x":1}"#.to_owned(),
+        r#"{"and":[]}"#.to_owned(),
+        r#"{"or":[]}"#.to_owned(),
+        r#"{"not":[]}"#.to_owned(),
+        r#"{"not":null}"#.to_owned(),
+        format!(r#"{{"and":{l}}}"#),
+        format!(r#"{{"and":[{l}],"or":[{l}]}}"#),
+        format!(r#"{{"and":[{l}],"field":"f"}}"#),
+        format!(r#"{{"field":"f","and":[{l}]}}"#),
+        format!(r#"{{"not":{l},"x":1}}"#),
+        r#"{"field":"f","op":"eq","value":1,"x":1}"#.to_owned(),
+        r#"{"field":"f","op":"eq"}"#.to_owned(),
+        r#"{"field":"f","value":1}"#.to_owned(),
+        r#"{"op":"eq","value":1}"#.to_owned(),
+        r#"{"field":1,"op":"eq","value":1}"#.to_owned(),
+        r#"{"field":"f","op":"EQ","value":1}"#.to_owned(),
+        r#"{"field":"f","op":1,"value":1}"#.to_owned(),
+        r#"{"field":"f","op":"eq","value":1} "#.to_owned() + "x",
+        leaf("eq", "1e400"),
+        leaf("in", "[1e400]"),
+        leaf("eq", "[[[[1]]]]"),
+    ]);
+    // Each bound at its limit and one past it.
+    let values = |count: usize| leaf("in", &format!("[{}]", vec!["1"; count].join(",")));
+    let text = |bytes: usize| leaf("eq", &format!(r#""{}""#, "é".repeat(bytes / 2)));
+    let field =
+        |bytes: usize| format!(r#"{{"field":"{}","op":"eq","value":1}}"#, "f".repeat(bytes));
+    let nodes = |count: usize| format!(r#"{{"and":[{}]}}"#, vec![l.as_str(); count - 1].join(","));
+    let depth = |levels: usize| {
+        format!(
+            "{}{l}{}",
+            r#"{"not":"#.repeat(levels - 1),
+            "}".repeat(levels - 1)
+        )
+    };
+    let limit = fyrr_core::limits::schema::MAX_VALUE_BYTES;
+    let name = 128;
+    taken.extend([
+        values(MAX_FILTER_VALUES),
+        text(limit),
+        field(1),
+        field(name),
+        nodes(MAX_FILTER_NODES),
+        depth(MAX_FILTER_DEPTH),
+    ]);
+    refused.extend([
+        values(MAX_FILTER_VALUES + 1),
+        text(limit + 2),
+        field(0),
+        field(name + 1),
+        nodes(MAX_FILTER_NODES + 1),
+        depth(MAX_FILTER_DEPTH + 1),
+    ]);
+    for text in &taken {
+        let (whole, streamed) = read(text);
+        assert!(whole.is_some(), "{text}");
+        assert_eq!(whole, streamed, "{text}");
+    }
+    for text in &refused {
+        assert_eq!(read(text), (None, None), "{text}");
+    }
+    // The two differences: the whole read keeps the last of a repeated
+    // member and reads the text of a `RAW_VALUE` member as JSON.
+    let repeated = r#"{"field":"g","field":"f","op":"eq","value":1}"#;
+    let raw = format!(r#"{{"{RAW_VALUE}":{}}}"#, Value::from(l.as_str()));
+    for text in [repeated, &raw] {
+        let (whole, streamed) = read(text);
+        assert_eq!(whole, read(&l).0, "{text}");
+        assert_eq!(streamed, None, "{text}");
+    }
+}
+
+/// A text of a filter is measured before it is copied, and a list of values
+/// ends at its bound before the next value is read: reading a filter with a
+/// long text allocates nothing near its length.
+#[test]
+fn a_long_text_in_a_filter_is_refused_before_it_is_copied() {
+    let long = format!(r#""{}""#, "a".repeat(1 << 20));
+    let values = vec!["1"; MAX_FILTER_VALUES].join(",");
+    for text in [
+        format!(r#"{{"field":"f","op":"eq","value":{long}}}"#),
+        format!(r#"{{"field":"f","op":"in","value":[{long}]}}"#),
+        format!(r#"{{"field":"f","op":"in","value":[{values},{long}]}}"#),
+        format!(r#"{{"field":{long},"op":"eq","value":1}}"#),
+        format!(r#"{{"field":"f","op":"eq","value":{{"row":{long}}}}}"#),
+    ] {
+        let (filter, largest) = largest_allocation::during(|| {
+            Filter::streamed(&mut serde_json::Deserializer::from_str(&text)).is_ok()
+        });
+        assert!(!filter);
+        let (condition, condition_largest) =
+            largest_allocation::during(|| serde_json::from_str::<WriteCondition>(&text).is_ok());
+        assert!(!condition);
+        assert!(
+            largest.max(condition_largest) < 1 << 16,
+            "{largest} {condition_largest}"
+        );
+    }
+    // A reference must obey the same limits before copying the row value.
+    let condition: WriteCondition = serde_json::from_value(json!({
+        "field":"f", "op":"in", "value":{"row":"items"}
+    }))
+    .unwrap();
+    for value in [
+        json!("x".repeat(1 << 20)),
+        json!(vec![0; 1 << 16]),
+        json!(["x".repeat(1 << 20)]),
+    ] {
+        let (bound, largest) = largest_allocation::during(|| condition.bind(|_| Some(&value)));
+        assert!(bound.is_none());
+        assert!(largest < 1 << 16, "{largest}");
+    }
+}
+
+/// The largest single allocation a closure makes on its own thread.
+mod largest_allocation {
+    #![allow(unsafe_code)]
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local!(static LARGEST: Cell<Option<usize>> = const { Cell::new(None) });
+
+    struct Tracking;
+
+    fn record(size: usize) {
+        let _ = LARGEST.try_with(|largest| {
+            if let Some(seen) = largest.get() {
+                largest.set(Some(seen.max(size)));
+            }
+        });
+    }
+
+    // SAFETY: every call is passed on to `System` unchanged.
+    unsafe impl GlobalAlloc for Tracking {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record(layout.size());
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            record(new_size);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static TRACKING: Tracking = Tracking;
+
+    pub fn during<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        LARGEST.with(|largest| largest.set(Some(0)));
+        let value = run();
+        let largest = LARGEST.with(|largest| largest.replace(None)).unwrap_or(0);
+        (value, largest)
+    }
 }

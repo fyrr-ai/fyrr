@@ -396,8 +396,10 @@ pub fn repeats_a_member(bytes: &[u8]) -> bool {
 }
 
 /// A JSON value read only to see that its objects repeat no member and name
-/// no [`RAW_VALUE`].
-struct Distinct;
+/// no [`RAW_VALUE`], and that `serde_json::Value` reads it: what
+/// [`repeats_a_member`] walks, for a part of a body that is kept as text.
+#[derive(Debug)]
+pub struct Distinct;
 impl<'de> Deserialize<'de> for Distinct {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visitor;
