@@ -11,10 +11,11 @@
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 cd "$ROOT"
 
-declare -A ROW_TITLES=() ROW_KINDS=()
-while IFS=$'\t' read -r row kind title; do
+declare -A ROW_TITLES=() ROW_KINDS=() LOCAL_ROWS=()
+while IFS=$'\t' read -r row kind title local_only; do
   ROW_TITLES["$row"]="$title"
   ROW_KINDS["$row"]="$kind"
+  LOCAL_ROWS["$title"]="$local_only"
 done < <("$ROOT/scripts/ci-cases" metadata)
 row_name() { printf '%s\n' "${ROW_TITLES[$1]:-$1}"; }
 
@@ -489,7 +490,15 @@ if [[ -n "$CASE_ROW" ]]; then
   exit
 fi
 doctor_args=()
-if [[ "$TIER" == quick ]]; then doctor_args+=(--local); fi
+if [[ "$TIER" == quick ]]; then
+  doctor_args+=(--local)
+elif [[ "${FYRR_CI_PREBUILT:-}" == 1 && ${#REQUESTED_STEPS[@]} -gt 1 ]]; then
+  # A local row without external services needs Python but no Docker images.
+  doctor_args+=(--no-docker)
+  for name in "${!REQUESTED_STEPS[@]}"; do
+    [[ "$name" == doctor || ${LOCAL_ROWS["$name"]:-0} == 1 ]] || doctor_args=()
+  done
+fi
 if ((PREBUILT)) || [[ "${FYRR_CI_PREBUILT:-}" == 1 ]]; then doctor_args+=(--prebuilt); fi
 step "doctor" none "$ROOT/scripts/doctor" "${doctor_args[@]}"
 if ((!ONLY_STEPS && !PREBUILT)); then step "build test executables" none ensure_build; fi
