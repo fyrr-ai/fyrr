@@ -884,8 +884,8 @@ wrong number of terms names `boosts`. A body that is not JSON names nothing.
 | `deadline_exceeded` | `408` | The deadline passed, in the queue or while executing. |
 | `cancelled` | `499` | The request was cancelled; the caller has normally gone. |
 | `stale_cursor` | `409` | The `fetch` cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader. |
-| `busy` | `503` | The limit of cancellation notices, the concurrency cap or the queue is exhausted. |
-| `rate_limited` | `429` | A per-user or per-group request limit was reached. |
+| `busy` | `503` | The concurrency cap, queue or limit on cancellations in flight is reached, or the reader has no room for a new rate counter. |
+| `rate_limited` | `429` | A user, group or API key reached its request limit, or the rate limit for cancellation notices was reached. |
 | `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |
 | `embedding_provider_refused` | `424` | An `exact` or `retrieval: "vector"` query whose text the embedding provider refused (`400`, `401`, `403`, `404` or `422`): its endpoint, model or key in `[embedding]` is wrong, and the same request fails again until it is fixed. A default hybrid query answers from the lexical lane, with `degraded: ["dense"]`. |
 | `forbidden` | `403` | An API key lacks the role the route needs or may not act in this namespace. This code is not a tool error: only the HTTP boundary answers it. |
@@ -911,6 +911,10 @@ The listener bounds every route, `/mcp` included:
 | Header read, and each write of the response | 5 s without progress | The connection is closed; a client that stops reading its response loses it. |
 | Requests per user and per group | `user_requests_per_minute`, `group_requests_per_minute` (default 120) | `429 rate_limited`. |
 | Deadline | `deadline_ms`, default 10 s, at most 300 s | `408 deadline_exceeded`. |
+
+When a rate counter table is full, requests that use only existing counters
+can still proceed within their limits. An exhausted quota takes precedence
+over the need for a new counter in the same table.
 
 When the HTTP parser rejects a request for exceeding a header limit, it
 returns `431` with an empty body. If the API detects oversized headers

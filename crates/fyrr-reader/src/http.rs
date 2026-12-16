@@ -917,8 +917,8 @@ async fn open_named(
     })?;
     Ok((Some(named), opened))
 }
-/// Answers an authenticated cancellation from `key`: 429 past its control
-/// limits, else 202 once the request it names is cancelled.
+/// An authenticated cancellation gets 429 at its rate limit, 503 if the
+/// reader cannot track another subject, or 202 once handled.
 async fn control(
     state: &HttpState,
     cancel: &rmcp::model::CancelledNotification,
@@ -930,8 +930,8 @@ async fn control(
         Ok(limits) => limits,
         Err(response) => return response,
     };
-    if !limits.authenticated(fingerprint, key) {
-        return error(StatusCode::TOO_MANY_REQUESTS, RateLimited);
+    if let Err(code) = limits.authenticated(fingerprint, key) {
+        return refusal(state, false, code);
     }
     if let Some(id) = &cancel.params.request_id {
         state.service.cancel(key, id);
