@@ -1341,10 +1341,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   of 200, and a request whose token passes the header checks gets
   `503 authorization_unavailable` instead of 401. When keys are fetched and
   how long they are trusted do not change.
-- The connector SDK's testkit checks a secret's settings schema as the writer
-  does: it accepts a nullable `anyOf` (`[T, {"type": "null"}]`, as pydantic
-  writes an optional field) and refuses any other `anyOf`, `$anchor`,
-  `$dynamicAnchor`, a nested `$id` and a `%` in a `$ref`.
+- The connector SDK's testkit checks the secrets of a provider's settings and
+  scope schemas as the writer does. It accepts a nullable `anyOf`
+  (`[T, {"type": "null"}]`, as pydantic writes an optional field). It refuses
+  any other `anyOf`, `$anchor`, `$dynamicAnchor`, a nested `$id`, a `%` in a
+  `$ref`, and a schema whose walk needs more than 4,096 visits, at any place a
+  configuration can reach, whether or not a given configuration reaches it.
+  Each refusal names the place in the schema.
 - Over HTTP, a `fetch` cursor worked for every subject of one principal, so the
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the

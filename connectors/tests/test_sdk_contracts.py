@@ -1,9 +1,11 @@
 """SDK validation follows the published contract and worker boundaries."""
 
+import json
 import math
 import re
 import subprocess
 import sys
+import time
 from importlib.metadata import EntryPoint
 from pathlib import Path
 
@@ -172,34 +174,20 @@ def test_secret_checks_unwrap_a_nullable_any_of_as_the_writer_does(null_first):
     testkit.check_provider_info(info)
 
 
-def test_secret_checks_walk_a_nested_nullable_any_of_beside_its_properties():
-    schema = {
-        "type": "object",
-        "properties": {
-            "nested": {
-                "anyOf": [{"type": "null"}, _nullable({"type": "string"})],
-                "properties": {"extra": {SECRET_MARK: True}},
-            }
-        },
-    }
-    assert [path for path, _ in testkit._secret_properties(schema)] == ["nested.extra"]
+SHARED_CASES = json.loads(
+    (Path(__file__).parents[2] / "crates/fyrr-writer/src/secret_schema_cases.json").read_text()
+)["cases"]
 
 
-@pytest.mark.parametrize(
-    "any_of",
-    [
-        [{"type": "string"}, {"type": "integer"}],
-        [{"type": "null"}, {"type": "null"}],
-        [{"type": "null", "description": "none"}, {"type": "string"}],
-        [{"type": "string"}],
-        [{"type": "string"}, {"type": "null"}, {"type": "integer"}],
-    ],
-)
-def test_secret_checks_refuse_any_other_any_of(any_of):
-    schema = _secret_schema()
-    schema["properties"]["token"] = {"anyOf": any_of}
-    with pytest.raises(AssertionError, match="secret schema traversal does not support anyOf"):
-        testkit._secret_properties(schema)
+@pytest.mark.parametrize("case", SHARED_CASES, ids=[case["name"] for case in SHARED_CASES])
+def test_secret_checks_answer_the_cases_shared_with_the_writer(case):
+    # The writer's walk reads the same file (`providers.rs`); `writer` and `testkit` differ
+    # only where a case says why.
+    if case["testkit"] == "accept":
+        assert len(testkit._secret_properties(case["schema"])) == case["found"]
+    else:
+        with pytest.raises(AssertionError, match="secret schema"):
+            testkit._secret_properties(case["schema"])
 
 
 def test_secret_checks_bound_a_deep_nullable_any_of():
@@ -210,25 +198,47 @@ def test_secret_checks_bound_a_deep_nullable_any_of():
         testkit._secret_properties({"type": "object", "properties": {"token": deep}})
 
 
+def _links(count):
+    defs = {f"N{count}": {"type": "string", SECRET_MARK: True}}
+    for i in range(count):
+        following = f"#/$defs/N{i + 1}"
+        defs[f"N{i}"] = {"$ref": following, "anyOf": [{"$ref": following}, {"type": "null"}]}
+    return {"type": "object", "$defs": defs, "properties": {"x": {"$ref": "#/$defs/N0"}}}
+
+
+@pytest.mark.parametrize("count", [13, 30])
+def test_secret_checks_refuse_a_schema_past_the_writers_least_visit_budget(count):
+    # Each link reaches the next twice, so the walk doubles per link; the writer refuses
+    # the 13-link one too. 30 links would make the walk collect over a billion positions.
+    started = time.monotonic()
+    with pytest.raises(AssertionError, match=r"config_schema\.settings: .*4,096 visits"):
+        testkit._secret_properties(_links(count), where="config_schema.settings")
+    assert time.monotonic() - started < 5
+
+
 @pytest.mark.parametrize(
-    "change",
+    ("change", "place"),
     [
-        {"$anchor": "a"},
-        {"$dynamicAnchor": "a"},
-        {"$id": "urn:example:account"},
+        ({"$anchor": "a"}, r"\$defs\.account\.\$anchor"),
+        ({"$dynamicAnchor": "a"}, r"\$defs\.account\.\$dynamicAnchor"),
+        ({"$id": "urn:example:account"}, r"\$defs\.account\.\$id"),
+        ({"anyOf": [{"type": "string"}, {"type": "integer"}]}, r"\$defs\.account\.anyOf"),
     ],
 )
-def test_secret_checks_refuse_what_the_writer_refuses(change):
+def test_secret_check_refusals_name_the_place(change, place):
     schema = _secret_schema()
     schema["$defs"]["account"].update(change)
-    with pytest.raises(AssertionError, match="secret schema"):
-        testkit._secret_properties(schema)
+    info = sample_provider.info()
+    info["config_schema"]["scope"] = schema
+    with pytest.raises(AssertionError, match=rf"config_schema\.scope\.{place}: "):
+        testkit.check_provider_info(info)
 
 
-def test_secret_references_with_percent_escapes_fail_closed():
+def test_secret_reference_refusals_name_the_place_and_the_percent():
     # The writer refuses any `%` in a reference, even one that would resolve.
     schema = _secret_schema()
     schema["$defs"]["secret%key"] = schema["$defs"].pop("secret/key~")
     schema["$defs"]["account"]["properties"]["token"]["$ref"] = "#/$defs/secret%key"
-    with pytest.raises(AssertionError, match="secret schema references"):
+    pattern = r"schema\.\$defs\.account\.properties\.token\.\$ref: .*%"
+    with pytest.raises(AssertionError, match=pattern):
         testkit._secret_properties(schema)
