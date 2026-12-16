@@ -175,12 +175,15 @@ fn an_entry_without_maps_does_not_replace_one_with_them() {
     k3.incarnation = "previous".into();
     cache.keep(k3, rows);
     let previous = cache.content_rows("previous", 2);
-    cache.retain_content(Some(("incarnation", 2)));
+    cache.retain_content(|_, version| version == 2);
+    assert_eq!(cache.subjects(), vec!["three", "three"]);
+    assert_eq!(Arc::strong_count(&previous), 2);
+    cache.retain_content(|of, _| of == "incarnation");
     assert_eq!(cache.subjects(), vec!["three"]);
     assert_eq!(cache.iter()[0].0.incarnation, "incarnation");
     assert_eq!(Arc::strong_count(&previous), 1);
     assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
-    cache.retain_content(None);
+    cache.retain_content(|_, _| false);
     assert!(cache.is_empty());
     assert_eq!(cache.total_estimated_bytes(), 0);
     assert_eq!(cache.backing_capacity(), 0);

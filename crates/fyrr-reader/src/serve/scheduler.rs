@@ -122,6 +122,8 @@ struct Scheduler {
     preparation: Option<VersionPreparation>,
     warm: Warming,
     handover: bool,
+    /// A replaced namespace still had workers at the switch.
+    prune_replaced: bool,
     reported_reserved: Option<u64>,
     /// When the last accounting line was written.
     reported_at: Option<Instant>,
@@ -201,6 +203,7 @@ impl Scheduler {
             warm: Warming::new(&template, started, room),
             preparation: None,
             handover: false,
+            prune_replaced: false,
             reported_reserved: None,
             reported_at: None,
             unreported: false,
@@ -383,8 +386,9 @@ impl Scheduler {
                 return;
             }
             if self.template.take().is_some() {
-                let removed =
-                    crate::sync::lock(&self.context.namespace.admission_cache).retain_content(None);
+                self.prune_replaced = false;
+                let removed = crate::sync::lock(&self.context.namespace.admission_cache)
+                    .retain_content(|_, _| false);
                 drop(removed);
                 self.checks.check_by(now);
             }
@@ -500,17 +504,27 @@ impl Scheduler {
             self.served.write().await.check_failed = failed;
         }
         self.checks.finish(matches!(prepared, Ok(Ok(_))));
+        let drained = self.running.is_empty() && self.warm.active.is_none();
         match prepared {
             Ok(Ok(Some(new))) => {
                 // Serving readiness retains the last active state
                 // across a drain; abandoned preparations never log it.
                 new.report_cache_degradation(self.served.read().await.cache_degraded);
                 self.warm.cancel();
+                // Old jobs and warming may still use or refill same-version
+                // admissions. Finish pruning only after a successful check.
+                let replaced = self
+                    .template
+                    .as_ref()
+                    .is_some_and(|old| old.manifest.incarnation != new.manifest.incarnation);
+                self.prune_replaced = !drained && (replaced || self.prune_replaced);
                 let reader = self.template.insert(new);
-                let removed =
-                    crate::sync::lock(&self.context.namespace.admission_cache).retain_content(
-                        Some((&reader.manifest.incarnation, reader.manifest.lance_version)),
-                    );
+                let live = &reader.manifest;
+                let removed = crate::sync::lock(&self.context.namespace.admission_cache)
+                    .retain_content(|of, version| {
+                        version == live.lance_version
+                            && (self.prune_replaced || of == live.incarnation)
+                    });
                 drop(removed);
                 self.context.providers = reader.providers().clone();
                 // A newer publication that this preparation met may have revoked its rows.
@@ -523,7 +537,17 @@ impl Scheduler {
                 log_refresh("ready", reader.manifest.sequence);
                 self.warm.replaced(reader);
             }
-            Ok(Ok(None)) => {}
+            Ok(Ok(None)) => {
+                if drained
+                    && self.prune_replaced
+                    && let Some(reader) = &self.template
+                {
+                    let removed = crate::sync::lock(&self.context.namespace.admission_cache)
+                        .retain_content(|of, _| of == reader.manifest.incarnation);
+                    drop(removed);
+                    self.prune_replaced = false;
+                }
+            }
             Ok(Err(PreparationBudgetExhausted)) if self.template.is_some() => {
                 // Pause before draining, including mandatory ACL/restore switches.
                 // Running requests own their old pins and claims independently.

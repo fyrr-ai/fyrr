@@ -1869,14 +1869,12 @@ impl AuthorizationCache {
         removed
     }
 
-    /// A recreated namespace can reuse a Lance version. Retain its own
-    /// admissions and count together, or neither when draining for handover.
-    /// The caller drops displaced admissions outside the lock.
+    /// Apply the same retention rule to admissions and the count. The caller
+    /// drops displaced admissions outside the lock.
     pub(crate) fn retain_content(
         &mut self,
-        live: Option<(&str, u64)>,
+        keep: impl Fn(&str, u64) -> bool,
     ) -> Vec<Arc<CachedAdmission>> {
-        let keep = |incarnation: &str, version: u64| live == Some((incarnation, version));
         if self
             .content_rows
             .as_ref()
