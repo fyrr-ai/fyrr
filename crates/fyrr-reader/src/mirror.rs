@@ -510,7 +510,7 @@ impl MirrorStore {
         meta.is_file()
             && !meta.file_type().is_symlink()
             && meta.nlink() == 1
-            && meta.uid() == rustix::process::getuid().as_raw()
+            && meta.uid() == rustix::process::geteuid().as_raw()
             && meta.permissions().mode() & 0o077 == 0
     }
     fn cache_name(name: &str, suffix: &str) -> bool {
