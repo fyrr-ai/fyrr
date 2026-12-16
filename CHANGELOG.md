@@ -1334,8 +1334,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   document's content gets a new revision or a permission envelope with another
   revision arrives: a redelivered content revision and an unchanged permission
   revision are skipped, and `writer namespace copy` and `writer restore` carry
-  rows as stored. To store every row again at once, delete the namespace
-  (`writer namespace delete`), create it again and run `writer sync --full`.
+  rows as stored. To apply the rule to every row, [publish a fresh
+  namespace alongside the old one](docs/operations.md#upgrades). Sync the
+  sources, commit and verify the new namespace before switching readers.
 - Over HTTP, a `fetch` cursor worked for every subject of one principal, so the
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the
