@@ -17,6 +17,7 @@ examine_globs = [
   "crates/fyrr-core/src/config/api_key.rs",
   "crates/fyrr-reader/src/search/row_masks.rs",
   "crates/fyrr-reader/src/search/authorization.rs",
+  "crates/fyrr-reader/src/search/authorization_cache.rs",
   "crates/fyrr-reader/src/search/scope.rs",
   "crates/fyrr-reader/src/auth.rs",
   "crates/fyrr-reader/src/http/admission.rs",
