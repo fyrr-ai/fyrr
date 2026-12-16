@@ -1009,12 +1009,10 @@ def main():
         return
     manifest = sharded(rows_manifest, shards)
     if mode == "metadata":
-        for row, spec in manifest.items():
-            print(f"{row}\t{spec['kind']}\t{spec['title']}")
         # A sharded row's own title stays a `--step` name: it selects every shard.
-        for row in shards:
-            spec = rows_manifest[row]
-            print(f"{row}\t{spec['kind']}\t{spec['title']}")
+        for row, spec in (manifest | {r: rows_manifest[r] for r in shards}).items():
+            local = spec.get("backend") == "local" and not spec.get("services")
+            print(f"{row}\t{spec['kind']}\t{spec['title']}\t{int(local)}")
     elif mode == "steps":
         # The step names of the rows titled on stdin: a sharded row's shards.
         steps = collections.defaultdict(list)

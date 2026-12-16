@@ -520,22 +520,29 @@ async fn file_inventory(
                 new_paths.push(fyrr_storage::relative_path(&object.location, &dataset_root));
             }
         }
-    } else {
-        let mut paths = fyrr_storage::data_paths(dataset);
-        paths.insert(manifest_path.to_owned());
-        if let Some(transaction) = &dataset.manifest().transaction_file {
-            paths.insert(format!("_transactions/{transaction}"));
-        }
+    }
+    // Use the same paths to discard obsolete files and find the new ones.
+    let mut referenced = fyrr_storage::data_paths(dataset);
+    referenced.insert(manifest_path.to_owned());
+    if let Some(transaction) = &dataset.manifest().transaction_file {
+        referenced.insert(format!("_transactions/{transaction}"));
+    }
+    let published = |path: &str| {
+        referenced.contains(path)
+            || path
+                .strip_prefix("_indices/")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(uuid, _)| index_uuids.contains(uuid))
+    };
+    inventory.retain(|path, _| published(path));
+    new_paths.retain(|path| published(path));
+    if let Some(previous) = previous_manifest {
         new_paths.extend(
-            paths
+            referenced
                 .into_iter()
                 .filter(|path| !inventory.contains_key(path)),
         );
-        let old_uuids: BTreeSet<_> = previous_manifest
-            .iter()
-            .flat_map(|m| &m.indexes)
-            .map(|i| i.uuid.as_str())
-            .collect();
+        let old_uuids: BTreeSet<_> = previous.indexes.iter().map(|i| i.uuid.as_str()).collect();
         for index in segments {
             let uuid = index.uuid.to_string();
             if index_uuids.contains(uuid.as_str()) && !old_uuids.contains(uuid.as_str()) {
@@ -551,22 +558,6 @@ async fn file_inventory(
             }
         }
     }
-    let referenced = fyrr_storage::data_paths(dataset);
-    let published = |path: &str| {
-        referenced.contains(path)
-            || path == manifest_path
-            || dataset
-                .manifest()
-                .transaction_file
-                .as_ref()
-                .is_some_and(|tx| path == format!("_transactions/{tx}"))
-            || path
-                .strip_prefix("_indices/")
-                .and_then(|path| path.split_once('/'))
-                .is_some_and(|(uuid, _)| index_uuids.contains(uuid))
-    };
-    inventory.retain(|path, _| published(path));
-    new_paths.retain(|path| published(path));
     let prepared: HashMap<&str, &FileRef> = applied
         .iter()
         .filter_map(|envelope| match &envelope.payload {
