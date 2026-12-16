@@ -294,7 +294,8 @@ authorization_unavailable`; a token with a malformed header gets `401` before
 the keys are consulted. While a fresh set holds no usable key, `/readyz`
 fetches nothing until the set is 5 minutes old, so behind a load balancer that
 follows the probe a corrected set is picked up within 5 minutes; a request
-with an unknown `kid` still fetches at once, at most every 5 seconds.
+with an unknown `kid` triggers a fetch at admission after the body arrives,
+at most every 5 seconds.
 
 ### HTTP boundary
 
@@ -305,6 +306,16 @@ with an unknown `kid` still fetches at once, at most every 5 seconds.
   and a request to 301 seconds. Each canonical user and each group has
   `user_requests_per_minute` and `group_requests_per_minute` (120); over
   them, `429 rate_limited`.
+- On `/mcp` and the `/v1/` routes the reader checks the bearer before
+  reading the body. It returns `401` for a missing or malformed bearer,
+  an API key absent from a current local copy, or an OIDC token that fails
+  verification with a known, fresh signing key. This check uses only
+  in-memory data. A key published during upload can get one `401`.
+  If the reader lacks a current copy or the signing key ID is unknown,
+  the decision waits for admission. Once the body arrives, admission
+  checks the credentials again, including expiry and removal, and applies
+  the role, namespace, identity and rate checks. Any signing key refresh
+  uses the call's remaining deadline, measured from arrival.
 - `GET /readyz` is 200 when the reader can serve, else 503. It reads no
   storage: it answers from the head the last version check read, and is 503
   once a check fails or that head is two check intervals old. When API keys

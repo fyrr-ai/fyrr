@@ -936,6 +936,32 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
             .status(),
         200
     );
+    // A call can wait past the default deadline for a rotated key when its
+    // own deadline allows it.
+    let mut later = issuer.jwks.clone();
+    later["keys"][0]["kid"] = json!("later");
+    *issuer.state.lock().unwrap() = (200, later);
+    advance(JWKS_REFRESH_INTERVAL);
+    let late = issuer.token("subject-0", json!({}), json!({"kid":"later"}));
+    let parked = crate::common::park("jwks");
+    let search = json!({"query":"x","limit":1,"deadline_ms":30000});
+    let call = reader.call(&late, 3, "search", search);
+    let hold = async {
+        parked.reached().await;
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        drop(parked);
+    };
+    let (result, ()) = tokio::join!(call, hold);
+    assert_eq!(result["isError"], false, "{result}");
+    *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
+    advance(JWKS_REFRESH_INTERVAL);
+    assert_eq!(
+        reader
+            .rpc(&tokens[0], 2, "tools/list", json!({}))
+            .await
+            .status(),
+        200
+    );
     let key = issuer.jwks["keys"][0].clone();
     let mut enc = key.clone();
     enc["use"] = json!("enc");
@@ -1348,6 +1374,28 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         200
     );
     assert!(issuer.requests.load(Ordering::SeqCst) > 1);
+    // A rotation while the old keys are still fresh must respect the call's
+    // short deadline even while the issuer's new keys await publication.
+    advance(JWKS_REFRESH_INTERVAL);
+    let mut next = issuer.jwks.clone();
+    next["keys"][0]["kid"] = json!("next");
+    *issuer.state.lock().unwrap() = (200, next);
+    let next = issuer.token("subject-0", json!({}), json!({"kid":"next"}));
+    let parked = crate::common::park("jwks");
+    let short = reader.rpc(
+        &next,
+        13,
+        "tools/call",
+        json!({"name":"search","arguments":{"query":"fixture query","deadline_ms":100}}),
+    );
+    let (answer, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(short, parked.reached())
+    })
+    .await
+    .expect("the deadline must expire while the refresh is parked");
+    assert_eq!(answer.status(), 408);
+    drop(parked);
+    *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
     reader.stop().await;
     let logs = std::fs::read_to_string(&reader.stderr).unwrap();
     assert!(

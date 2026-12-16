@@ -121,6 +121,17 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   against the connector's ID and count limits before applying deletes.
   OpenAPI and the TypeScript client now describe `readers` on a write row
   as optional but never null, matching the writer.
+- The HTTP reader can now return `401` before reading the body on `/mcp`
+  and the `/v1/` routes. This covers missing or malformed bearers, API keys
+  absent from a current local copy and OIDC tokens rejected by a known,
+  fresh signing key. For these requests the reader previously returned
+  `413` for an oversized body, `408` for a slow or late body, or `429` or
+  `503 busy` for a cancellation. On `/mcp` an unknown key could also get
+  `503 storage_unavailable` when storage was unreadable.
+  With stale or missing keys, an unknown signing key ID, or a
+  published key that the namespace's identity does not bind, the bearer is
+  judged after the body as before. A key whose publication reaches the
+  reader while its request's body arrives can be refused once with `401`.
 
 - Non-SCIM routes on the writer listener (`/admin/*` and unknown paths) now answer
   `application/json` with `{"error":"<code>"}` (`ErrorBody`) on errors (including

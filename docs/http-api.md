@@ -91,8 +91,11 @@ twice, such as `{"limit": 1, "limit": 1000}`. A `200` body is the tool's
 `structuredContent`, with the same `metadata` as over MCP. A request that
 the caller drops before the answer is cancelled like a cancelled MCP call.
 
-A request is checked in this order: `Host` and `Origin`, the
-[limits](#limits), the bearer token, the role and `namespace_prefix` of an
+A request is checked in this order: `Host` and `Origin`, an early check
+of the bearer using in-memory keys before reading the body
+([which](http-users.md#http-boundary)), the [limits](#limits), then admission
+once the body has arrived: the bearer token, the
+role and `namespace_prefix` of an
 API key, the caller's rate (counted by the key's or the user's own ID, not per
 namespace), the shape of the namespace name, the namespace, the arguments, then the scheduler and the permission checks that every
 tool call passes ([how](architecture.md#authorization)). Nothing of the

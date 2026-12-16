@@ -8,10 +8,11 @@
 # the writer: a scheme in any case is a bearer, and a second Authorization
 # header is none. Every route takes a token of at most 16 KiB (#1114), and the
 # administration checks it before it takes capacity or reads the keys: a
-# published key of 17,009 bytes is refused everywhere, and one of 9,000 bytes is
-# taken. Published keys of 8,192, 8,193, 16,384 and 16,385 bytes probe the
-# bound. The operator token is checked by the same line on the SCIM routes,
-# which this fixture does not serve. The reader's steps record no storage
+# key of 9,000 bytes is accepted. Publish keys of 8,192, 8,193 and 16,384
+# bytes. The 16,385 and 17,009 byte inputs exceed the configuration limit
+# and appear only in requests. The operator token is checked by the same
+# line on the SCIM routes, which this fixture does not serve.
+# The reader's steps record no storage
 # requests, which its version checks interleave by time.
 
 [fixture]
@@ -54,10 +55,6 @@ roles = ["read", "list", "write", "admin"]
 readers = ["grp:all"]
 namespace_prefix = "other-"
 [[identity.api_keys]]
-name = "write-long"
-key = { env = "FYRR_TEST_WRITE_LONG_KEY" }
-roles = ["write"]
-[[identity.api_keys]]
 name = "admin-long"
 key = { env = "FYRR_TEST_ADMIN_LONG_KEY" }
 roles = ["admin", "write"]
@@ -74,11 +71,6 @@ readers = ["grp:all"]
 [[identity.api_keys]]
 name = "b16384"
 key = { env = "FYRR_TEST_B16384_KEY" }
-roles = ["read", "list", "write", "admin"]
-readers = ["grp:all"]
-[[identity.api_keys]]
-name = "b16385"
-key = { env = "FYRR_TEST_B16385_KEY" }
 roles = ["read", "list", "write", "admin"]
 readers = ["grp:all"]
 [writer]

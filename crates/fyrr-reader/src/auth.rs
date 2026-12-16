@@ -381,6 +381,14 @@ impl Authenticator {
         })
     }
     pub(crate) async fn authenticate(&self, token: &str) -> Result<AuthenticatedSubject> {
+        self.verify(token, true).await
+    }
+    /// Before reading the call we have no deadline for a network refresh.
+    /// Leave expired keys and possible rotations to admission.
+    pub(crate) async fn authenticate_cached(&self, token: &str) -> Result<AuthenticatedSubject> {
+        self.verify(token, false).await
+    }
+    async fn verify(&self, token: &str, refresh: bool) -> Result<AuthenticatedSubject> {
         if token.is_empty() || token.len() > MAX_BEARER_BYTES {
             return Err(Unauthorized);
         }
@@ -399,6 +407,9 @@ impl Authenticator {
         let known = trust.keys.contains_key(kid);
         drop(trust);
         if !fresh || !known {
+            if !refresh {
+                return Err(AuthorizationUnavailable);
+            }
             self.refresh(!fresh).await;
         }
         let mut trust = self.trust.lock().await;
