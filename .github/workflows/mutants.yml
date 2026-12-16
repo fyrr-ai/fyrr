@@ -87,7 +87,7 @@ jobs:
       # suites use local stores and never start the RustFS fixture.
       - name: Prepare the test environment
         if: steps.diff.outputs.packages != ''
-        run: scripts/doctor --local
+        run: scripts/doctor --no-docker
 
       - name: Mutants in the changed lines
         if: steps.diff.outputs.packages != ''
