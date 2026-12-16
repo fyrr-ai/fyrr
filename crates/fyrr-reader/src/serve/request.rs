@@ -71,7 +71,7 @@ impl McpService {
         timing: RequestTiming,
         response_claims: Arc<ResponseClaims>,
         strong: bool,
-        channel: fn(oneshot::Sender<Result<T>>) -> Reply,
+        channel: impl FnOnce(oneshot::Sender<Result<T>>) -> Reply,
     ) -> Result<T> {
         let (reply, mut response) = oneshot::channel();
         let deadline = timing.deadline;
@@ -157,12 +157,14 @@ impl Job {
 fn value(answer: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(answer).map_err(|_| StorageUnavailable)
 }
-/// What a call answers before its telemetry and the response budget: a search
-/// stays typed until the budget has trimmed it.
-#[derive(serde::Serialize)]
-#[serde(untagged)]
+/// Keep search hits typed for trimming and aggregates typed so HTTP can
+/// encode the groups directly without duplicating their strings in a Value.
 enum Answer {
     Search(Box<fyrr_core::mcp::SearchOutput>),
+    Aggregate(
+        Box<fyrr_core::mcp::AggregateOutput>,
+        crate::response_budget::AggregateBytes,
+    ),
     Other(Value),
 }
 
@@ -199,11 +201,10 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
                     .await
                     .and_then(value)
                     .map(Answer::Other),
-                ToolCall::Aggregate(args) => reader
-                    .aggregate(args)
-                    .await
-                    .and_then(value)
-                    .map(Answer::Other),
+                ToolCall::Aggregate(args) => {
+                    let (output, bytes) = reader.aggregate_reserved(args).await?;
+                    Ok(Answer::Aggregate(Box::new(output), bytes))
+                }
                 ToolCall::Recall(args) => reader
                     .recall(args, expires)
                     .await
@@ -228,9 +229,21 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
                 reader.namespace.config.reader.max_response_bytes,
                 match job.reply {
                     Reply::Json(_) => crate::response_budget::Sent::Json,
-                    Reply::Mcp(_) => crate::response_budget::Sent::Mcp,
+                    Reply::Mcp(_, _) => crate::response_budget::Sent::Mcp,
                 },
             )?,
+            Answer::Aggregate(output, _) => {
+                let telemetry = &mut output.metadata.telemetry;
+                if reader.current.grant.is_some() {
+                    telemetry
+                        .stage_us
+                        .insert("authorization_cache_build".into(), authorization_build_us);
+                }
+                telemetry.queue_wait_ms = wait;
+                telemetry
+                    .stage_us
+                    .insert("total".into(), micros(timing.arrived.elapsed()));
+            }
             Answer::Other(value) => {
                 let with_telemetry = !matches!(request, ToolCall::Recall(_) | ToolCall::Report);
                 if with_telemetry && reader.current.grant.is_some() {
@@ -246,18 +259,34 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
         }
         Ok(answer)
     });
+    let claims = &job.response_claims;
+    let mut aggregate = None;
     match job.reply {
         Reply::Json(tx) => {
-            let bytes = result
-                .and_then(|answer| serde_json::to_vec(&answer).map_err(|_| StorageUnavailable));
-            deliver(&reader, timing, request, tx, bytes).await;
+            let bytes = result.and_then(|answer| match answer {
+                Answer::Aggregate(output, mut bytes) => {
+                    let json = bytes.encode_json(output)?;
+                    aggregate = Some(bytes);
+                    Ok(json)
+                }
+                Answer::Search(output) => {
+                    serde_json::to_vec(&output).map_err(|_| StorageUnavailable)
+                }
+                Answer::Other(value) => serde_json::to_vec(&value).map_err(|_| StorageUnavailable),
+            });
+            deliver(&reader, timing, request, tx, bytes, claims, aggregate).await;
         }
-        Reply::Mcp(tx) => {
+        Reply::Mcp(tx, id_bytes) => {
             let structured = result.and_then(|answer| match answer {
                 Answer::Search(output) => value(output),
+                Answer::Aggregate(output, mut bytes) => {
+                    bytes.reserve_mcp(&output, id_bytes)?;
+                    aggregate = Some(bytes);
+                    value(output)
+                }
                 Answer::Other(value) => Ok(value),
             });
-            deliver(&reader, timing, request, tx, structured).await;
+            deliver(&reader, timing, request, tx, structured, claims, aggregate).await;
         }
     }
     reader.current.grant = None;
@@ -275,10 +304,13 @@ async fn deliver<T>(
     request: &ToolCall,
     reply: oneshot::Sender<Result<T>>,
     result: Result<T>,
+    claims: &ResponseClaims,
+    aggregate: Option<crate::response_budget::AggregateBytes>,
 ) {
     // Sizing and encoding are synchronous. Count that work against the
     // deadline, but keep an answer completed in time even if delivery waits.
-    let late = result.is_ok() && Instant::now() >= timing.deadline;
+    let busy = matches!(request, ToolCall::Aggregate(_)) && matches!(result, Err(Busy));
+    let late = (result.is_ok() || busy) && Instant::now() >= timing.deadline;
     #[cfg(test)]
     reader.test_hooks.completion.wait().await;
     let result = if reader
@@ -290,6 +322,8 @@ async fn deliver<T>(
         Err(AuthorizationUnavailable)
     } else if late {
         Err(DeadlineExceeded)
+    } else if busy && timing.cancelled.is_cancelled() {
+        reader.check_answer(true).and(Err(Cancelled))
     } else if matches!(
         result,
         Err(DeadlineExceeded | Cancelled | AuthorizationUnavailable)
@@ -312,6 +346,11 @@ async fn deliver<T>(
     };
     #[cfg(test)]
     reader.test_hooks.observe_admission(reader, false);
+    if let Some(bytes) = aggregate
+        && result.is_ok()
+    {
+        *crate::sync::lock(&claims.scratch) = Some(Arc::new(bytes.claim));
+    }
     let _ = reply.send(result);
 }
 

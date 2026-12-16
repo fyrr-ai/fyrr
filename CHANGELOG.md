@@ -9,6 +9,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Concurrent `aggregate` results share a 256 MiB limit outside
+  `reader.memory_max_bytes` through send or disconnect. A result that
+  cannot fit returns `busy` (HTTP 503) without partial groups. Retry
+  after other replies finish or narrow the request if it fails alone.
 - A write without `Content-Length` now reserves space as it arrives. A small
   write to another namespace can finish during the upload. If the next chunk
   cannot fit alongside other bodies, the stream gets `503 busy` with

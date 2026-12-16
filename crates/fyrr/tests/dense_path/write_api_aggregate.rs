@@ -587,6 +587,64 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
         refused.json::<Value>().await.unwrap(),
         json!({"error": "scan_limit_exceeded"})
     );
+    drop(narrow);
+    drop(reader);
+
+    // Each answer fits alone. Leave MCP's text and structured copies
+    // blocked on a slow client while the JSON route needs the same pages.
+    let tag = |i: usize| format!("{i:04}ž{}", "x".repeat(4090));
+    let rows: Vec<_> = (0..336)
+        .map(|i| {
+            json!({"id": format!("long-{i}"), "text": "alpha", "readers": ["usr:x"],
+                        "tag": tag(i), "stock": 42})
+        })
+        .collect();
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &json!({"upserts": rows}))
+            .await
+            .0,
+        200
+    );
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
+    let large = json!({
+        "group_by": ["tag", "tag", "tag", "tag"],
+        "aggregations": vec![op("max", "tag"); 16],
+        "filter": {"field":"stock", "op":"eq", "value":42},
+        "deadline_ms": 120000
+    });
+    let slow = reader
+        .rpc(
+            &secret(READ_KEY),
+            1,
+            "tools/call",
+            json!({"name":"aggregate","arguments":large}),
+        )
+        .await;
+    assert!(slow.content_length().unwrap() > 2 * 336 * 20 * 4096);
+    let (status, refusal) = ask(&reader, large.clone()).await;
+    assert_eq!(status, 503);
+    assert_eq!(refusal, json!({"error":"busy"}));
+    let small = json!({"aggregations":[{"op":"count"}]});
+    assert_eq!(groups(ask(&reader, small).await)[0]["values"], json!([340]));
+    drop(slow);
+
+    let answer = wait_until_async(
+        "the disconnected MCP response releases its pages",
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(20),
+        async || match ask(&reader, large.clone()).await {
+            (503, error) => Err(error),
+            answer => Ok(groups(answer)),
+        },
+    )
+    .await;
+    let groups = answer.as_array().unwrap();
+    assert_eq!(groups.len(), 336);
+    for (i, group) in groups.iter().enumerate() {
+        assert_eq!(group["key"], json!(vec![tag(i); 4]));
+        assert_eq!(group["values"], json!(vec![tag(i); 16]));
+    }
 }
 
 /// The JSON `recall` route measures the vector index on stored vectors of the

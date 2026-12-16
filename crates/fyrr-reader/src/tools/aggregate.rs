@@ -1,5 +1,6 @@
 use super::*;
 use crate::filter::{field_type, scalar_type};
+use crate::response_budget::AggregateBytes;
 use crate::search::column;
 use arrow_array::{
     BooleanArray, FixedSizeBinaryArray, Float64Array, Int64Array, StringArray,
@@ -231,7 +232,13 @@ impl Measure {
     }
 
     /// Adds the document of `row`, read through `input`; a null value is skipped.
-    fn add(&self, acc: &mut Acc, input: &Input<'_>, row: usize) -> Result<()> {
+    fn add(
+        &self,
+        acc: &mut Acc,
+        input: &Input<'_>,
+        row: usize,
+        bytes: &mut AggregateBytes,
+    ) -> Result<()> {
         let value = match input {
             Input::Documents => {
                 acc.count += 1;
@@ -286,12 +293,12 @@ impl Measure {
             (AggregateOp::Min, value)
                 if acc.best.as_ref().is_none_or(|best| value.cmp(best).is_lt()) =>
             {
-                acc.best = Some(value.owned());
+                acc.replace(value, bytes)?;
             }
             (AggregateOp::Max, value)
                 if acc.best.as_ref().is_none_or(|best| value.cmp(best).is_gt()) =>
             {
-                acc.best = Some(value.owned());
+                acc.replace(value, bytes)?;
             }
             _ => {}
         }
@@ -305,6 +312,7 @@ impl Measure {
         input: &Input<'_>,
         rows: &[usize],
         whole: bool,
+        bytes: &mut AggregateBytes,
     ) -> Result<()> {
         match input {
             Input::Documents => acc.count += rows.len() as u64,
@@ -313,7 +321,7 @@ impl Measure {
             }
             _ => {
                 for row in rows {
-                    self.add(acc, input, *row)?;
+                    self.add(acc, input, *row, bytes)?;
                 }
             }
         }
@@ -368,6 +376,18 @@ impl Acc {
     /// is exact, and leaves the small values at their original scale.
     const UNIT: f64 = f64::from_bits(0x7fe0_0000_0000_0000);
 
+    fn replace(&mut self, value: Scalar<'_>, bytes: &mut AggregateBytes) -> Result<()> {
+        if let Scalar::Text(text) = value {
+            // Reserve before allocating while the previous extremum is still live.
+            bytes.reserve(text.len())?;
+            if let Some(Cell::Text(old)) = &self.best {
+                bytes.release(old.len());
+            }
+        }
+        self.best = Some(value.owned());
+        Ok(())
+    }
+
     fn take_carry(&mut self, value: f64) -> f64 {
         if value.abs() < Self::UNIT {
             return value;
@@ -384,6 +404,7 @@ const SLOTS: usize = (2 * MAX_AGGREGATE_GROUPS).next_power_of_two();
 struct Groups<'m> {
     by: &'m [(String, AttributeType)],
     measures: &'m [Measure],
+    bytes: &'m mut AggregateBytes,
     /// Keys and their accumulators, in the order the groups were first seen.
     groups: Vec<(Vec<Cell>, Vec<Acc>)>,
     /// The hash of each group's key.
@@ -396,7 +417,11 @@ struct Groups<'m> {
 }
 
 impl<'m> Groups<'m> {
-    fn new(by: &'m [(String, AttributeType)], measures: &'m [Measure]) -> Self {
+    fn new(
+        by: &'m [(String, AttributeType)],
+        measures: &'m [Measure],
+        bytes: &'m mut AggregateBytes,
+    ) -> Self {
         let mut groups = Vec::new();
         let mut slots = Vec::new();
         if by.is_empty() {
@@ -408,6 +433,7 @@ impl<'m> Groups<'m> {
         Self {
             by,
             measures,
+            bytes,
             groups,
             hashes: Vec::new(),
             slots,
@@ -433,7 +459,7 @@ impl<'m> Groups<'m> {
             for ((measure, acc), input) in
                 self.measures.iter().zip(&mut self.groups[0].1).zip(&inputs)
             {
-                measure.add_rows(acc, input, rows, whole)?;
+                measure.add_rows(acc, input, rows, whole, self.bytes)?;
             }
             return Ok(());
         }
@@ -453,7 +479,7 @@ impl<'m> Groups<'m> {
                 .zip(&mut self.groups[group].1)
                 .zip(&inputs)
             {
-                measure.add(acc, input, *row)?;
+                measure.add(acc, input, *row, self.bytes)?;
             }
         }
         Ok(())
@@ -474,6 +500,18 @@ impl<'m> Groups<'m> {
         if group >= MAX_AGGREGATE_GROUPS {
             return Err(InvalidArgument);
         }
+        // Vector growth, group headers and the MCP object, plus space per
+        // scalar for the accumulator, output Value and formatted UUID/time.
+        let text = key
+            .iter()
+            .map(|value| match value {
+                Scalar::Text(text) => text.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        let scalar = size_of::<Acc>() + size_of::<Value>() + 64;
+        self.bytes
+            .reserve(1024 + (key.len() + self.measures.len()) * scalar + text)?;
         self.slots[slot] = u16::try_from(group + 1).map_err(|_| InvalidArgument)?;
         self.hashes.push(hash);
         self.groups.push((
@@ -507,6 +545,15 @@ impl PreparedReader {
     /// no value in a `group_by` field is in no group. More than
     /// `MAX_AGGREGATE_GROUPS` groups is `invalid_argument`.
     pub async fn aggregate(&mut self, args: &AggregateInput) -> Result<AggregateOutput> {
+        self.aggregate_reserved(args)
+            .await
+            .map(|(answer, _)| answer)
+    }
+
+    pub(crate) async fn aggregate_reserved(
+        &mut self,
+        args: &AggregateInput,
+    ) -> Result<(AggregateOutput, AggregateBytes)> {
         args.validate().map_err(|_| InvalidArgument)?;
         let attributes = &self.manifest.settings.namespace.attributes;
         let group_by = args
@@ -530,16 +577,25 @@ impl PreparedReader {
                     .map(|(name, _)| name.as_str()),
             )
             .collect();
-        let mut groups = Groups::new(&group_by, &measures);
+        let Ok(mut bytes) = AggregateBytes::new(&self.namespace.budget.aggregate) else {
+            // Even when the first page is unavailable, check the grant
+            // that scan_documents would have read before visiting any row.
+            self.request_prologue(false).await?;
+            return Err(Busy);
+        };
+        let mut groups = Groups::new(&group_by, &measures, &mut bytes);
         let metadata = self
             .scan_documents(args.filter.as_ref(), &columns, |batch, rows| {
                 groups.add(batch, rows)
             })
             .await?;
-        Ok(AggregateOutput {
-            groups: groups.finish(),
-            metadata,
-        })
+        Ok((
+            AggregateOutput {
+                groups: groups.finish(),
+                metadata,
+            },
+            bytes,
+        ))
     }
 }
 
@@ -549,6 +605,10 @@ mod tests {
     use arrow_array::ArrayRef;
     use serde_json::json;
     use std::sync::Arc;
+
+    fn budget() -> AggregateBytes {
+        AggregateBytes::new(&Arc::new(tokio::sync::Semaphore::new(4096))).unwrap()
+    }
 
     fn batch(floats: &[f64], ints: &[i64]) -> RecordBatch {
         RecordBatch::try_from_iter([
@@ -566,10 +626,11 @@ mod tests {
             op,
             column: Some((field.into(), kind)),
         };
+        let mut bytes = budget();
         let mut acc = Acc::default();
         let input = measure.input(batch).unwrap();
         for row in 0..batch.num_rows() {
-            measure.add(&mut acc, &input, row).unwrap();
+            measure.add(&mut acc, &input, row, &mut bytes).unwrap();
         }
         measure.finish(acc)
     }
@@ -757,7 +818,8 @@ mod tests {
         let by = [("i".to_owned(), AttributeType::Int)];
         let rows: Vec<usize> = (0..batch.num_rows()).collect();
         // Every row its own group, twice over, in descending key order.
-        let mut groups = Groups::new(&by, &measures);
+        let mut bytes = budget();
+        let mut groups = Groups::new(&by, &measures, &mut bytes);
         groups.add(&batch, &rows).unwrap();
         groups.add(&batch, &rows).unwrap();
         let output = groups.finish();
@@ -765,13 +827,15 @@ mod tests {
         assert_eq!(keys, (0..MAX_AGGREGATE_GROUPS as i64).collect::<Vec<_>>());
         assert!(output.iter().all(|g| g.values[0] == json!(2)));
         // One group more is refused.
-        let mut groups = Groups::new(&by, &measures);
+        let mut bytes = budget();
+        let mut groups = Groups::new(&by, &measures, &mut bytes);
         groups.add(&batch, &rows).unwrap();
         let extra = self::batch(&[1.0], &[-1]);
         assert!(matches!(groups.add(&extra, &[0]), Err(InvalidArgument)));
         // Without `group_by`: all rows, and some of them.
         for rows in [rows.clone(), vec![1, 3, 6]] {
-            let mut groups = Groups::new(&[], &measures);
+            let mut bytes = budget();
+            let mut groups = Groups::new(&[], &measures, &mut bytes);
             groups.add(&batch, &rows).unwrap();
             let present = rows.iter().filter(|row| *row % 3 != 0).count();
             assert_eq!(

@@ -357,6 +357,12 @@ every matching document, not one page of `search` hits. The scan is the one of
 answers `scan_limit_exceeded`, never a partial count. More than 1000 groups is
 `invalid_argument`.
 
+The [256 MiB aggregate result limit](http-api.md#aggregate) includes the
+structured result, its text copy and the encoded reply. A slow receiver
+holds space until send or disconnect. On `busy`, retry after other replies
+finish. If the result alone exceeds the limit, narrow the filter or ask
+for fewer fields or measures. The tool never returns a subset of the groups.
+
 ```json
 {"filter": {"and": [{"field": "project", "op": "eq", "value": "web"},
                     {"field": "status", "op": "eq", "value": "open"}]},

@@ -30,7 +30,7 @@ async fn submit(
         .sender
         .send(Job {
             request,
-            reply: Reply::Mcp(reply),
+            reply: Reply::Mcp(reply, 0),
             subject: None,
             response_claims,
             strong: false,

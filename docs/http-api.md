@@ -805,6 +805,17 @@ room for two publications during a switch. For example, when increasing
 `dedup_max_bytes` from `128MiB` to `256MiB`, increase `memory_max_bytes` by
 128 MiB to keep the same preparation capacity.
 
+All namespaces in a reader share a separate 256 MiB limit for in-flight
+`aggregate` results. It covers group keys, measures and encoding buffers
+through send or disconnect. A result that cannot fit returns `503 busy`
+with no partial groups. Retry after other responses finish. If one request
+exceeds the limit on its own, narrow the filter or request fewer fields or
+measures. Long strings and JSON escaping can make two requests with the
+same number of groups differ greatly in size.
+
+This limit caps [response memory](tuning.md) outside `reader.memory_max_bytes`.
+It takes no space from publication preparation or document deduplication.
+
 ## Recall
 
 `POST /v1/namespaces/{namespace}/recall` measures how closely the vector index
@@ -884,7 +895,7 @@ wrong number of terms names `boosts`. A body that is not JSON names nothing.
 | `deadline_exceeded` | `408` | The deadline passed, in the queue or while executing. |
 | `cancelled` | `499` | The request was cancelled; the caller has normally gone. |
 | `stale_cursor` | `409` | The `fetch` cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader. |
-| `busy` | `503` | The limit of cancellation notices, the concurrency cap or the queue is exhausted. |
+| `busy` | `503` | The reader reached a cancellation, concurrency, queue or memory limit. A single [aggregate](#aggregate) that exceeds its allowance needs a narrower request. |
 | `rate_limited` | `429` | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |
 | `embedding_provider_refused` | `424` | An `exact` or `retrieval: "vector"` query whose text the embedding provider refused (`400`, `401`, `403`, `404` or `422`): its endpoint, model or key in `[embedding]` is wrong, and the same request fails again until it is fixed. A default hybrid query answers from the lexical lane, with `degraded: ["dense"]`. |
