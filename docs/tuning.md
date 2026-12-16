@@ -775,8 +775,9 @@ condition with no narrowing filter claims 502 MiB, so one such query runs at a
 time. With HTTP API keys the pool is 128 MiB smaller, and such a query is
 answered `busy` while a publication handover holds the next generation's claim.
 
-The shared authorization cache has a separate 128 MiB allowance, and startup RSS
-and the 128 MiB headroom are subtracted before allocating the preparation pool.
+The shared authorization cache has a separate 128 MiB allowance. Before
+allocating the preparation pool, the reader also subtracts startup RSS and
+the greater of 128 MiB and `dedup_max_bytes`.
 
 This derivation is an accounting allowance, not an RSS measurement. Leave space
 for active scans, embeddings, response buffers and allocator retention; measure
