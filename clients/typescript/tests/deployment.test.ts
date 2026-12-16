@@ -4,7 +4,15 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 
-import { Client, FyrrError, type Filter, type SearchHit, type WriteRequest } from "../src/index.ts";
+import {
+  Client,
+  FyrrError,
+  type AggregateRequest,
+  type FetchRequest,
+  type Filter,
+  type SearchHit,
+  type WriteRequest,
+} from "../src/index.ts";
 import { Deployment } from "./deployment.ts";
 
 let deployment: Deployment;
@@ -53,14 +61,72 @@ async function edited(hits: AsyncIterable<SearchHit>): Promise<string[]> {
   return roots;
 }
 
-test("write, query, describe and list", async () => {
+test("query and fetch the matching revision, count, measure recall and freeze the namespace", async () => {
   const client = admin();
+  const reader = new Client({ readerUrl: deployment.readerUrl, apiKey: deployment.readKey });
   const namespace = freshNamespace();
-  assert.equal((await client.write(namespace, rows(3))).upserted, 3);
-  const found = await client.query(namespace, { query: "document", consistency: "strong" });
-  assert.deepEqual(new Set(found.hits.map((hit) => hit.root_id)), new Set(["doc-00", "doc-01", "doc-02"]));
+  const upserts = [
+    { id: "a", text: "📦 backup guide", readers: ["usr:admin"] },
+    { id: "b", text: "📦 backup plan", readers: ["usr:admin"] },
+  ];
+  const counts = await client.write(namespace, { settings: { write_api: { open: false } }, upserts });
+  assert.equal(counts.upserted, 2);
+  assert.equal(counts.deleted, 0);
+  assert.equal(await reader.prewarm(namespace), undefined);
+  const found = await client.query(namespace, { query: "backup", fields: { highlights: true }, consistency: "strong" });
+  assert.deepEqual(found.hits.map((hit) => hit.root_id).sort(), ["a", "b"]);
+  for (const row of upserts) {
+    const page = await client.fetch(namespace, { source_id: "_api", root_id: row.id, consistency: "strong" });
+    assert.equal(page.documents[0]?.records[0]?.text, row.text);
+  }
+
+  const hit = found.hits[0]!;
+  const range = hit.excerpt?.highlights?.[0];
+  assert.deepEqual(range, [2, 8]);
+  const { source_id, root_id, record_id, revision } = hit;
+  const lookup: FetchRequest = {
+    source_id,
+    root_id,
+    window: { record_id, revision, start: range[0]!, end: range[1]! },
+    consistency: "strong",
+  };
+  const passage = await client.fetch(namespace, lookup);
+  assert.deepEqual(passage.documents[0]?.records, [{ record_id, revision, text: "backup" }]);
+  assert.deepEqual((await reader.fetch(namespace, lookup)).documents, []);
+  await assert.rejects(client.fetch(namespace, { ...lookup, deadline_ms: 0 }), { status: 400, code: "invalid_argument" });
+  const count: AggregateRequest = { aggregations: [{ op: "count" }], consistency: "strong" };
+  assert.deepEqual((await client.aggregate(namespace, count)).groups[0]?.values, [2]);
+  assert.deepEqual((await reader.aggregate(namespace, count)).groups[0]?.values, [0]);
+  assert.equal((await client.recall(namespace, { count: 1, consistency: "strong" })).samples, 1);
+  await assert.rejects(reader.recall(namespace, { count: 1 }), { status: 403, code: "forbidden" });
+
+  for (const [read_only, changed] of [[true, true], [true, false], [false, true]] as const) {
+    assert.deepEqual(await client.patchNamespace(namespace, { read_only }), { namespace, read_only, changed });
+  }
+  await client.write(namespace, { upserts: [{ id: root_id, text: "edited", readers: ["usr:admin"] }] });
+  const edited = await client.fetch(namespace, lookup);
+  assert.equal(edited.document_changed, true);
+  assert.deepEqual(edited.documents, []);
   assert.equal((await client.describeNamespace(namespace)).namespace, namespace);
   assert.ok((await client.listNamespaces(namespace)).namespaces.includes(namespace));
+});
+
+test("fetch continues at a codepoint boundary until an edit invalidates the cursor", async () => {
+  const client = admin();
+  const namespace = freshNamespace();
+  // Leave four bytes of the 64 KiB page for the last row, splitting before the emoji.
+  const upserts = rows(5).upserts!;
+  for (const row of upserts.slice(0, 4)) row.text = "a".repeat(16383);
+  upserts[4]!.text = "abc📦é";
+  await client.write(namespace, { upserts });
+  const documents = upserts.map((row) => ({ source_id: "_api", root_id: row.id }));
+  const page = await client.fetch(namespace, { documents, consistency: "strong" });
+  assert.equal(page.documents.at(-1)?.records[0]?.text, "abc");
+  assert.ok(page.next_cursor);
+  const more: FetchRequest = { cursor: page.next_cursor, consistency: "strong" };
+  assert.equal((await client.fetch(namespace, more)).documents[0]?.records[0]?.text, "📦é");
+  await client.write(namespace, rows(1));
+  await assert.rejects(client.fetch(namespace, more), { status: 409, code: "stale_cursor" });
 });
 
 test("iterDocuments pages through every document", async () => {

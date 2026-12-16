@@ -93,6 +93,10 @@ def write(client: Client) -> object:
     return client.write("ns", WRITE)
 
 
+def patch(client: Client) -> object:
+    return client.patch_namespace("ns", {"read_only": True})
+
+
 def delete(client: Client) -> object:
     return client.delete_namespace("ns")
 
@@ -110,7 +114,7 @@ def test_a_read_is_retried_after_a_connection_error_and_a_timeout(slept: list[fl
     assert len(slept) == 2
 
 
-@pytest.mark.parametrize("send", [write, delete])
+@pytest.mark.parametrize("send", [write, patch, delete])
 def test_a_change_is_retried_only_when_it_was_not_sent(
     send: Callable[[Client], object], slept: list[float]
 ) -> None:
@@ -119,7 +123,7 @@ def test_a_change_is_retried_only_when_it_was_not_sent(
     assert len(script.requests) == 3 and len(slept) == 2
 
 
-@pytest.mark.parametrize("send", [write, delete])
+@pytest.mark.parametrize("send", [write, patch, delete])
 @pytest.mark.parametrize(
     "answer",
     [
@@ -150,10 +154,11 @@ def test_a_wrong_request_is_not_retried(slept: list[float]) -> None:
 
 
 def test_an_answer_that_is_not_json_is_a_fyrr_error() -> None:
-    script = Script(httpx.Response(200, text="<html>"))
-    with pytest.raises(FyrrError) as raised:
-        client(script).query("ns", {})
-    assert (raised.value.status, raised.value.code) == (200, "invalid_json")
+    for status, body in [(200, "<html>"), (202, "")]:
+        script = Script(httpx.Response(status, text=body))
+        with pytest.raises(FyrrError) as raised:
+            client(script).query("ns", {})
+        assert (raised.value.status, raised.value.code) == (status, "invalid_json")
 
 
 @pytest.mark.parametrize(
@@ -281,6 +286,8 @@ def test_a_key_is_stripped_checked_and_never_shown() -> None:
 def test_a_missing_writer_url_is_refused() -> None:
     with pytest.raises(ValueError, match="writer_url"):
         Client(READER, api_key="k").write("ns", WRITE)
+    with pytest.raises(ValueError, match="writer_url"):
+        Client(READER, api_key="k").patch_namespace("ns", {"read_only": True})
 
 
 def listing_server(existing: list[str], limit: int) -> Callable[[httpx.Request], httpx.Response]:
