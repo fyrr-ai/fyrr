@@ -76,6 +76,7 @@ const WRITE: WriteRequest = { upserts: [{ id: "a", text: "t" }] };
 
 const changes: [string, (client: Client) => Promise<unknown>][] = [
   ["write", (c) => c.write("ns", WRITE)],
+  ["patchNamespace", (c) => c.patchNamespace("ns", { read_only: true })],
   ["deleteNamespace", (c) => c.deleteNamespace("ns")],
 ];
 
@@ -213,11 +214,13 @@ test("a write is retried as the shared cases say", async (t) => {
 });
 
 test("an answer that is not JSON is a FyrrError", async () => {
-  const fake = script({ status: 200, retryAfter: undefined, text: "<html>" });
-  await assert.rejects(
-    client(fake).query("ns", {}),
-    (error: unknown) => error instanceof FyrrError && error.status === 200 && error.code === "invalid_json",
-  );
+  for (const [status, text] of [[200, "<html>"], [202, ""]] as const) {
+    const fake = script({ status, retryAfter: undefined, text });
+    await assert.rejects(
+      client(fake).query("ns", {}),
+      (error: unknown) => error instanceof FyrrError && error.status === status && error.code === "invalid_json",
+    );
+  }
 });
 
 test("other errors are final", async (t) => {
@@ -333,6 +336,7 @@ test("a key is not in the error of a failed request", async () => {
 test("a missing writer URL refuses the writer routes", async () => {
   const c = new Client({ readerUrl: READER, apiKey: "k", transport: script().transport });
   await assert.rejects(c.write("ns", WRITE), /writerUrl/);
+  await assert.rejects(c.patchNamespace("ns", { read_only: true }), /writerUrl/);
   await assert.rejects(c.deleteNamespace("ns"), /writerUrl/);
 });
 

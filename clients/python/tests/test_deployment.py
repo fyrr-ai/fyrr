@@ -9,7 +9,14 @@ from collections.abc import AsyncIterator, Iterable
 import pytest
 
 from fyrr_client import AsyncClient, Client, FyrrError
-from fyrr_client.models import Filter, SearchHit, WriteRequest
+from fyrr_client.models import (
+    AggregateRequest,
+    FetchRequest,
+    Filter,
+    SearchHit,
+    WriteRequest,
+    WriteRow,
+)
 
 from .conftest import WRITE_TIMEOUT, Deployment
 
@@ -47,19 +54,94 @@ async def edited_async(hits: AsyncIterator[SearchHit]) -> list[str]:
     return [edit(hit) async for hit in hits]
 
 
-def test_write_query_describe_list(deployment: Deployment) -> None:
+def test_namespace_routes(deployment: Deployment) -> None:
     namespace = fresh_namespace()
-    with Client(
-        deployment.reader_url,
-        deployment.writer_url,
-        api_key=deployment.admin_key,
-        timeout=WRITE_TIMEOUT,
-    ) as client:
-        assert client.write(namespace, rows(3))["upserted"] == 3
-        found = client.query(namespace, {"query": "document", "consistency": "strong"})
-        assert {hit["root_id"] for hit in found["hits"]} == {"doc-00", "doc-01", "doc-02"}
+    with (
+        Client(
+            deployment.reader_url,
+            deployment.writer_url,
+            api_key=deployment.admin_key,
+            timeout=WRITE_TIMEOUT,
+        ) as client,
+        Client(deployment.reader_url, api_key=deployment.read_key) as reader,
+    ):
+        upserts: list[WriteRow] = [
+            {"id": "a", "text": "📦 backup guide", "readers": ["usr:admin"]},
+            {"id": "b", "text": "📦 backup plan", "readers": ["usr:admin"]},
+        ]
+        counts = client.write(
+            namespace, {"settings": {"write_api": {"open": False}}, "upserts": upserts}
+        )
+        assert (counts["upserted"], counts["deleted"]) == (2, 0)
+        reader.prewarm(namespace)
+        found = client.query(
+            namespace, {"query": "backup", "fields": {"highlights": True}, "consistency": "strong"}
+        )
+        assert sorted(hit["root_id"] for hit in found["hits"]) == ["a", "b"]
+        for row in upserts:
+            page = client.fetch(
+                namespace, {"source_id": "_api", "root_id": row["id"], "consistency": "strong"}
+            )
+            assert page["documents"][0]["records"][0]["text"] == row["text"]
+
+        hit = found["hits"][0]
+        excerpt = hit["excerpt"]
+        assert excerpt and excerpt["highlights"] == [[2, 8]]
+        start, end = excerpt["highlights"][0]
+        lookup: FetchRequest = {
+            "source_id": hit["source_id"],
+            "root_id": hit["root_id"],
+            "window": {
+                "record_id": hit["record_id"],
+                "revision": hit["revision"],
+                "start": start,
+                "end": end,
+            },
+            "consistency": "strong",
+        }
+        passage = client.fetch(namespace, lookup)
+        assert passage["documents"][0]["records"] == [
+            {"record_id": hit["record_id"], "revision": hit["revision"], "text": "backup"}
+        ]
+        assert reader.fetch(namespace, lookup)["documents"] == []
+        with pytest.raises(FyrrError) as raised:
+            client.fetch(namespace, {**lookup, "deadline_ms": 0})
+        assert (raised.value.status, raised.value.code) == (400, "invalid_argument")
+        count: AggregateRequest = {"aggregations": [{"op": "count"}], "consistency": "strong"}
+        assert client.aggregate(namespace, count)["groups"][0]["values"] == [2]
+        assert reader.aggregate(namespace, count)["groups"][0]["values"] == [0]
+        assert client.recall(namespace, {"count": 1, "consistency": "strong"})["samples"] == 1
+        with pytest.raises(FyrrError) as raised:
+            reader.recall(namespace, {"count": 1})
+        assert (raised.value.status, raised.value.code) == (403, "forbidden")
+
+        for frozen, changed in [(True, True), (True, False), (False, True)]:
+            assert client.patch_namespace(namespace, {"read_only": frozen}) == {
+                "namespace": namespace,
+                "read_only": frozen,
+                "changed": changed,
+            }
+        client.write(namespace, {"patches": [{"id": hit["root_id"], "readers": ["usr:ann"]}]})
+        revoked = client.fetch(namespace, lookup)
+        assert not revoked["documents"] and not revoked["document_changed"]
+        current: FetchRequest = {
+            "source_id": hit["source_id"],
+            "root_id": hit["root_id"],
+            "consistency": "strong",
+        }
+        assert not client.fetch(namespace, current)["documents"]
+        assert reader.fetch(namespace, current)["documents"][0]["records"][0]["text"].startswith(
+            "📦 backup"
+        )
+        client.write(
+            namespace,
+            {"upserts": [{"id": hit["root_id"], "text": "edited", "readers": ["usr:admin"]}]},
+        )
+        edited_page = client.fetch(namespace, lookup)
+        assert edited_page["document_changed"] and not edited_page["documents"]
         assert client.describe_namespace(namespace)["namespace"] == namespace
         assert namespace in client.list_namespaces(namespace)["namespaces"]
+        assert client.delete_namespace(fresh_namespace())["deleted"]
 
 
 def test_iter_documents_pages_through_every_document(deployment: Deployment) -> None:
@@ -133,14 +215,57 @@ def test_async_client_covers_the_same_routes(deployment: Deployment) -> None:
             api_key=deployment.admin_key,
             timeout=WRITE_TIMEOUT,
         ) as client:
-            assert (await client.write(namespace, rows(5)))["upserted"] == 5
-            found = await client.query(namespace, {"query": "document", "consistency": "strong"})
+            # Leave four bytes of the 64 KiB page for the last row, splitting before the emoji.
+            batch = rows(5)
+            batch["settings"] = {"write_api": {"open": False}}
+            for row in batch["upserts"]:
+                row["readers"] = ["usr:admin"]
+            for row in batch["upserts"][:4]:
+                row["text"] = "a" * 16383
+            batch["upserts"][4]["text"] = "abc📦é"
+            assert (await client.write(namespace, batch))["upserted"] == 5
+            await client.prewarm(namespace)
+            found = await client.query(namespace, {"order": "updated_at", "consistency": "strong"})
             assert len(found["hits"]) == 5
+            page = await client.fetch(
+                namespace,
+                {
+                    "documents": [
+                        {"source_id": "_api", "root_id": row["id"]} for row in batch["upserts"]
+                    ],
+                    "consistency": "strong",
+                },
+            )
+            cursor = page["next_cursor"]
+            assert cursor and page["documents"][-1]["records"][0]["text"] == "abc"
+            more: FetchRequest = {"cursor": cursor, "consistency": "strong"}
+            rest = await client.fetch(namespace, more)
+            assert rest["documents"][0]["records"][0]["text"] == "📦é"
+            total = await client.aggregate(
+                namespace, {"aggregations": [{"op": "count"}], "consistency": "strong"}
+            )
+            assert total["groups"][0]["values"] == [5]
+            recall = await client.recall(namespace, {"count": 1, "consistency": "strong"})
+            assert recall["rows"] == 5
+            assert not (await client.patch_namespace(namespace, {"read_only": False}))["changed"]
+            lookup: FetchRequest = {
+                "source_id": "_api",
+                "root_id": "doc-04",
+                "consistency": "strong",
+            }
+            before = await client.fetch(namespace, lookup)
+            assert before["documents"][0]["records"][0]["text"] == "abc📦é"
+            await client.write(namespace, {"patches": [{"id": "doc-04", "readers": ["usr:ann"]}]})
+            assert not (await client.fetch(namespace, lookup))["documents"]
+            with pytest.raises(FyrrError) as raised:
+                await client.fetch(namespace, more)
+            assert (raised.value.status, raised.value.code) == (409, "stale_cursor")
+            assert (await client.delete_namespace(fresh_namespace()))["deleted"]
             ids = [
                 hit["root_id"]
                 async for hit in client.iter_documents(namespace, page_size=2, consistency="strong")
             ]
-            assert ids == [f"doc-{n:02}" for n in range(5)]
+            assert ids == [f"doc-{n:02}" for n in range(4)]
             changed = client.iter_documents(namespace, page_size=2, consistency="strong")
             assert await edited_async(changed) == ids
             assert (await client.describe_namespace(namespace))["namespace"] == namespace

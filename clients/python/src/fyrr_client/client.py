@@ -16,13 +16,21 @@ from urllib.parse import quote
 import httpx
 
 from .models import (
+    AggregateOutput,
+    AggregateRequest,
     Consistency,
     DeleteNamespaceResponse,
     DocumentKey,
+    FetchOutput,
+    FetchRequest,
     Filter,
     NamespaceList,
     NamespaceReport,
+    PatchNamespaceRequest,
+    PatchNamespaceResponse,
     QueryRequest,
+    RecallOutput,
+    RecallRequest,
     SearchHit,
     SearchOutput,
     WriteRequest,
@@ -70,6 +78,7 @@ class _Request(NamedTuple):
     retry: str
     # When the route needs another timeout than the client's.
     timeout: httpx.Timeout | None = None
+    empty_accepted: bool = False
 
 
 class _Base:
@@ -104,11 +113,12 @@ class _Base:
         params: dict[str, str] | None = None,
         retry: str = "all",
         timeout: httpx.Timeout | None = None,
+        empty_accepted: bool = False,
     ) -> _Request:
         base = self._urls[service]
         if base is None:
             raise ValueError(f"this client has no {service}_url")
-        return _Request(method, base + path, body, params, retry, timeout)
+        return _Request(method, base + path, body, params, retry, timeout, empty_accepted)
 
     def _list(self, prefix: str | None) -> _Request:
         params = {"prefix": prefix} if prefix else None
@@ -129,8 +139,12 @@ class _Base:
         body = {"namespace": namespace}
         return self._request("writer", "DELETE", path, body, retry="unsent", timeout=timeout)
 
-    def _query(self, namespace: str, request: QueryRequest) -> _Request:
-        return self._request("reader", "POST", _namespace_path(namespace) + "/query", request)
+    def _patch(self, namespace: str, request: PatchNamespaceRequest) -> _Request:
+        return self._request("writer", "PATCH", _namespace_path(namespace), request, retry="unsent")
+
+    def _read(self, namespace: str, operation: str, body: object = None) -> _Request:
+        path = f"{_namespace_path(namespace)}/{operation}"
+        return self._request("reader", "POST", path, body, empty_accepted=operation == "prewarm")
 
     def _write(self, namespace: str, request: WriteRequest) -> _Request:
         # A write that sets `conditions` tests the stored documents when it is applied, so a
@@ -170,7 +184,9 @@ class _Base:
         return self._timeout if request.timeout is None else request.timeout
 
     @staticmethod
-    def _decode(response: httpx.Response) -> Any:
+    def _decode(request: _Request, response: httpx.Response) -> Any:
+        if request.empty_accepted and response.status_code == 202 and not response.content:
+            return None
         try:
             body = response.json()
         except ValueError:
@@ -302,12 +318,12 @@ class Client(_Base):
     """A synchronous client. Reuses its connections; close it, or use it in a `with` block.
 
     `reader_url` serves the read routes. `writer_url`, the administration listener of
-    `fyrr writer serve`, serves writes and namespace deletion; leave it out for a reader-only
+    `fyrr writer serve`, serves writes, freezes, thaws and deletion; leave it out for a reader-only
     deployment. `api_key` is an API key or an OIDC access token.
 
     A read is retried on a connection error and on 408, 429 and 5xx, up to `max_retries` times,
     after `backoff` seconds doubling each time (jittered), or after the server's `Retry-After`.
-    A write and a namespace deletion may have applied whatever the answer says, so they are
+    Writer requests may have applied whatever the answer says, so they are
     retried only when the connection, TLS included, could not be made (nothing was sent); a
     write with `conditions` is never retried. Raise or repeat those yourself. A certificate
     that does not verify is never retried. A namespace deletion waits at least 150 s for its
@@ -358,7 +374,7 @@ class Client(_Base):
                 if error:
                     raise error
                 assert response is not None
-                return self._decode(response)
+                return self._decode(request, response)
             time.sleep(delay)
             attempt += 1
 
@@ -391,8 +407,26 @@ class Client(_Base):
     def delete_namespace(self, namespace: str) -> DeleteNamespaceResponse:
         return cast(DeleteNamespaceResponse, self._send(self._delete(namespace)))
 
+    def patch_namespace(
+        self, namespace: str, request: PatchNamespaceRequest
+    ) -> PatchNamespaceResponse:
+        return cast(PatchNamespaceResponse, self._send(self._patch(namespace, request)))
+
     def query(self, namespace: str, request: QueryRequest) -> SearchOutput:
-        return cast(SearchOutput, self._send(self._query(namespace, request)))
+        return cast(SearchOutput, self._send(self._read(namespace, "query", request)))
+
+    def fetch(self, namespace: str, request: FetchRequest) -> FetchOutput:
+        return cast(FetchOutput, self._send(self._read(namespace, "fetch", request)))
+
+    def aggregate(self, namespace: str, request: AggregateRequest) -> AggregateOutput:
+        return cast(AggregateOutput, self._send(self._read(namespace, "aggregate", request)))
+
+    def recall(self, namespace: str, request: RecallRequest) -> RecallOutput:
+        return cast(RecallOutput, self._send(self._read(namespace, "recall", request)))
+
+    def prewarm(self, namespace: str) -> None:
+        """Request background warming. Acceptance does not mean the namespace is warm."""
+        self._send(self._read(namespace, "prewarm"))
 
     def write(self, namespace: str, request: WriteRequest) -> WriteResponse:
         return cast(WriteResponse, self._send(self._write(namespace, request)))
@@ -465,7 +499,7 @@ class AsyncClient(_Base):
                 if error:
                     raise error
                 assert response is not None
-                return self._decode(response)
+                return self._decode(request, response)
             await asyncio.sleep(delay)
             attempt += 1
 
@@ -492,8 +526,26 @@ class AsyncClient(_Base):
     async def delete_namespace(self, namespace: str) -> DeleteNamespaceResponse:
         return cast(DeleteNamespaceResponse, await self._send(self._delete(namespace)))
 
+    async def patch_namespace(
+        self, namespace: str, request: PatchNamespaceRequest
+    ) -> PatchNamespaceResponse:
+        return cast(PatchNamespaceResponse, await self._send(self._patch(namespace, request)))
+
     async def query(self, namespace: str, request: QueryRequest) -> SearchOutput:
-        return cast(SearchOutput, await self._send(self._query(namespace, request)))
+        return cast(SearchOutput, await self._send(self._read(namespace, "query", request)))
+
+    async def fetch(self, namespace: str, request: FetchRequest) -> FetchOutput:
+        return cast(FetchOutput, await self._send(self._read(namespace, "fetch", request)))
+
+    async def aggregate(self, namespace: str, request: AggregateRequest) -> AggregateOutput:
+        return cast(AggregateOutput, await self._send(self._read(namespace, "aggregate", request)))
+
+    async def recall(self, namespace: str, request: RecallRequest) -> RecallOutput:
+        return cast(RecallOutput, await self._send(self._read(namespace, "recall", request)))
+
+    async def prewarm(self, namespace: str) -> None:
+        """Request background warming. Acceptance does not mean the namespace is warm."""
+        await self._send(self._read(namespace, "prewarm"))
 
     async def write(self, namespace: str, request: WriteRequest) -> WriteResponse:
         return cast(WriteResponse, await self._send(self._write(namespace, request)))

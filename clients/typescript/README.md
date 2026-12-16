@@ -1,30 +1,72 @@
 # fyrr-client
 
-A TypeScript client of the [fyrr](https://github.com/fyrr-ai/fyrr) HTTP API:
-namespaces (list, describe, delete), writes, queries, and helpers that page
-through every namespace and every document. It has no runtime dependency: it
-uses `node:http` and `node:https`, needs Node.js 22 or newer, and is tested on
-24.21.0. It is a separate package: the `fyrr` binary contains no JavaScript.
+A TypeScript client of the [fyrr](https://github.com/fyrr-ai/fyrr) HTTP API.
+It uses `node:http` and `node:https`, needs Node.js 22 or newer and has no
+runtime dependencies.
 
-**Server runtimes only.** The reader refuses a request that carries an `Origin`
-header, and a browser adds one to a request to another origin, so this client
-does not work in a browser. Node.js sends no `Origin`.
+**Server runtimes only.** The reader refuses requests with an `Origin`
+header, which browsers add to cross-origin requests.
+
+## Fetch a match at its original revision
+
+Use a key with `read` and access to the documents. In the batch below,
+`backup` in `📦 backup guide` spans Unicode codepoints `[2, 8)`. Pass the
+highlight offsets straight back to the reader. JavaScript string indexes
+count UTF-16 code units and would be off by one after the emoji.
 
 ```ts
 import { Client } from "fyrr-client";
 
-const client = new Client({
-  readerUrl: "http://127.0.0.1:8090", // queries, namespace list and report
-  writerUrl: "http://127.0.0.1:8091", // writes and namespace deletion
-  apiKey: "fyrr_key_...",
+const client = new Client({ readerUrl: process.env.READER!, apiKey: process.env.FYRR_READ_KEY! });
+const found = await client.query("notes", {
+  query: "backup", fields: { highlights: true }, consistency: "strong",
 });
-
-await client.write("notes", { upserts: [{ id: "a1", text: "Restore a backup" }] });
-const found = await client.query("notes", { query: "backup", consistency: "strong" });
-for await (const hit of client.iterDocuments("notes")) {
-  console.log(hit.root_id);
+for (const hit of found.hits) {
+  const [start, end] = hit.excerpt?.highlights?.[0] ?? [];
+  if (start === undefined || end === undefined) continue;
+  const { source_id, root_id, record_id, revision } = hit;
+  const page = await client.fetch("notes", {
+    source_id, root_id, window: { record_id, revision, start, end }, consistency: "strong",
+  });
+  if (!page.document_changed) {
+    const passage = page.documents[0]?.records[0]?.text;
+  }
 }
 ```
+
+An edit sets `document_changed` and returns no passage. Query again to get a
+new revision. A missing or denied document gives an empty `documents` array.
+To continue a longer fetch, pass its non-null `next_cursor` as
+`await client.fetch("notes", { cursor, consistency: "strong" })`.
+On `FyrrError` with code `stale_cursor` (409), restart without the cursor.
+
+## Write several ready rows
+
+This first write creates a private namespace. Set `readers` to the intended
+reader tokens (`usr:admin` in the guides) and use a key with `write`.
+
+```ts
+import { Client } from "fyrr-client";
+
+const writer = new Client({
+  readerUrl: process.env.READER!, writerUrl: process.env.WRITER!,
+  apiKey: process.env.WRITE_KEY!, timeoutMs: 630_000,
+});
+const upserts = [
+  { id: "a", text: "📦 backup guide", readers: ["usr:admin"] },
+  { id: "b", text: "📦 backup plan", readers: ["usr:admin"] },
+];
+const counts = await writer.write("notes", { settings: { write_api: { open: false } }, upserts });
+// counts.upserted === 2 and counts.deleted === 0
+```
+
+One request is atomic. If the response is lost, check what was applied
+before deciding whether to retry. A blind retry can overwrite a later edit.
+Stay within 50,000 rows and 256 MiB per body (less if
+`writer.commit.group_max_bytes` is lower), 1 MiB per row and 16 KiB of
+text per row. See the [write limits](https://github.com/fyrr-ai/fyrr/blob/main/docs/http-api.md#write-documents).
+
+## Methods
 
 | Method | Route | Served by |
 | --- | --- | --- |
@@ -32,6 +74,11 @@ for await (const hit of client.iterDocuments("notes")) {
 | `describeNamespace(namespace)` | `GET /v1/namespaces/{namespace}` | reader |
 | `deleteNamespace(namespace)` | `DELETE /v1/namespaces/{namespace}` | writer |
 | `query(namespace, request)` | `POST /v1/namespaces/{namespace}/query` | reader |
+| `fetch(namespace, request)` | `POST /v1/namespaces/{namespace}/fetch` | reader |
+| `aggregate(namespace, request)` | `POST /v1/namespaces/{namespace}/aggregate` | reader |
+| `recall(namespace, request)` | `POST /v1/namespaces/{namespace}/recall` | reader |
+| `prewarm(namespace)` | `POST /v1/namespaces/{namespace}/prewarm` | reader |
+| `patchNamespace(namespace, request)` | `PATCH /v1/namespaces/{namespace}` | writer |
 | `write(namespace, request)` | `POST /v1/namespaces/{namespace}/documents` | writer |
 | `iterNamespaces(prefix = "")` | `GET /v1/namespaces`, narrowing the prefix | reader |
 | `iterDocuments(namespace, { filter, pageSize = 1000, consistency })` | `query`, by the document key | reader |
@@ -47,8 +94,13 @@ is not a number in range, are refused when the client is made.
 `writerUrl` is optional: a client without it rejects the writer routes. The API
 key (or OIDC access token) needs the role of each route
 ([API reference](https://github.com/fyrr-ai/fyrr/blob/main/docs/api-reference.md)).
-The other routes (`fetch`, `aggregate`, `recall`, `prewarm`, freezing a namespace) are not
-wrapped yet; their request and response types are exported.
+
+`fetch`, `aggregate` and `prewarm` need `read`. The empty `202` from `prewarm`
+returns `undefined` and means the reader accepted background work. Warming
+can still fail. `recall` needs both `admin` and `read`. With `admin`, pass
+`{"read_only": true}` to `patchNamespace` to freeze writes or
+`{"read_only": false}` to thaw them. The response includes `read_only` and
+`changed`, which is false if the state was already as requested.
 
 ## Types
 
@@ -102,7 +154,8 @@ any other timeout of a write is raised (below).
 
 ## Retries
 
-A **read** (`query`, `listNamespaces`, `describeNamespace` and the paging
+A **read** (`query`, `fetch`, `aggregate`, `recall`, `prewarm`,
+`listNamespaces`, `describeNamespace` and the paging
 helpers) is retried up to `maxRetries` times (default 3) on a connection error,
 a timeout, and the statuses 408, 429 and 5xx. The wait is `backoffMs`
 milliseconds (default 500) doubling with each attempt, at most 30 seconds, with
@@ -111,8 +164,8 @@ jitter. When the answer has `Retry-After`, the client waits that long instead
 not waited for). A request that is wrong, such as a header with an invalid character, and
 a TLS certificate error are not retried.
 
-A **write** and `deleteNamespace` change data, and a lost answer does not say
-whether they applied. A repeat could overwrite a later change to the same ids,
+For `write`, `patchNamespace` and `deleteNamespace`, a lost answer does
+not say whether the change applied. A repeat could overwrite a later change to the same ids,
 evaluate `delete_where` against newer documents, or delete a namespace that was
 created again ([guarantees](https://github.com/fyrr-ai/fyrr/blob/main/docs/guarantees.md)).
 They are retried only when the request provably did not reach the server (the

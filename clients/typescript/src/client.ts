@@ -4,13 +4,21 @@ import http from "node:http";
 import https from "node:https";
 
 import type {
+  AggregateOutput,
+  AggregateRequest,
   Consistency,
   DeleteNamespaceResponse,
   DocumentKey,
+  FetchOutput,
+  FetchRequest,
   Filter,
   NamespaceList,
   NamespaceReport,
+  PatchNamespaceRequest,
+  PatchNamespaceResponse,
   QueryRequest,
+  RecallOutput,
+  RecallRequest,
   SearchHit,
   SearchOutput,
   WriteRequest,
@@ -69,11 +77,11 @@ export class FyrrError extends Error {
 }
 
 export interface ClientOptions {
-  /** Base URL of the reader: queries, the namespace list and the report. */
+  /** Base URL of the reader: namespace reads and prewarming. */
   readerUrl: string;
   /**
-   * Base URL of the administration listener of `fyrr writer serve`: writes and namespace
-   * deletion. Leave it out for a reader-only deployment.
+   * Base URL of the administration listener of `fyrr writer serve`: writes, freezes, thaws
+   * and deletion. Leave it out for a reader-only deployment.
    */
   writerUrl?: string;
   /** An API key or an OIDC access token. */
@@ -130,10 +138,11 @@ type Retry = "all" | "unsent" | "none";
 
 interface Route {
   service: "reader" | "writer";
-  method: "GET" | "POST" | "DELETE";
+  method: "GET" | "POST" | "PATCH" | "DELETE";
   path: string;
   body?: unknown;
   retry: Retry;
+  emptyAccepted?: boolean;
   /** When the route needs another timeout than the client's. */
   timeoutMs?: number;
 }
@@ -144,7 +153,7 @@ interface Route {
  *
  * A read is retried on a connection error, a timeout and 408, 429 and 5xx, up to `maxRetries`
  * times, after `backoffMs` doubling each time (jittered), or after the server's `Retry-After`.
- * A write and a namespace deletion may have applied whatever the answer says, so they are
+ * Writer requests may have applied whatever the answer says, so they are
  * retried only when the connection, TLS included, could not be made (nothing was sent); a
  * write with `conditions` is never retried. Repeat those yourself when you know that it is safe.
  * A namespace deletion waits at least 150,000 ms.
@@ -215,13 +224,45 @@ export class Client {
     });
   }
 
+  patchNamespace(namespace: string, request: PatchNamespaceRequest): Promise<PatchNamespaceResponse> {
+    return this.#send({
+      service: "writer",
+      method: "PATCH",
+      path: namespacePath(namespace),
+      body: request,
+      retry: "unsent",
+    });
+  }
+
   query(namespace: string, request: QueryRequest): Promise<SearchOutput> {
+    return this.#read(namespace, "query", request);
+  }
+
+  fetch(namespace: string, request: FetchRequest): Promise<FetchOutput> {
+    return this.#read(namespace, "fetch", request);
+  }
+
+  aggregate(namespace: string, request: AggregateRequest): Promise<AggregateOutput> {
+    return this.#read(namespace, "aggregate", request);
+  }
+
+  recall(namespace: string, request: RecallRequest): Promise<RecallOutput> {
+    return this.#read(namespace, "recall", request);
+  }
+
+  /** Request background warming. Acceptance does not mean the namespace is warm. */
+  prewarm(namespace: string): Promise<void> {
+    return this.#read(namespace, "prewarm");
+  }
+
+  #read<T>(namespace: string, operation: string, body?: unknown): Promise<T> {
     return this.#send({
       service: "reader",
       method: "POST",
-      path: `${namespacePath(namespace)}/query`,
-      body: request,
+      path: `${namespacePath(namespace)}/${operation}`,
+      body,
       retry: "all",
+      emptyAccepted: operation === "prewarm",
     });
   }
 
@@ -283,6 +324,7 @@ export class Client {
       const delay = this.#retryDelay(route.retry, attempt, response, failure);
       if (delay === undefined) {
         if (response === undefined) throw failure;
+        if (route.emptyAccepted && response.status === 202 && response.text === "") return undefined as T;
         return decode(response) as T;
       }
       await new Promise((resolve) => setTimeout(resolve, delay));
