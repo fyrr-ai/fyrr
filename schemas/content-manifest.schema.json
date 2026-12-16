@@ -911,6 +911,17 @@
           ],
           "description": "What the writer established while verifying the published rows."
         },
+        "empty_metadata": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmptyMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Only a proven empty column may omit its metadata index."
+        },
         "rows": {
           "type": "integer",
           "format": "uint64",
@@ -957,6 +968,32 @@
         "uri_is_root"
       ],
       "description": "Guarantees about live document rows. A false flag or an absent source\nmeans unknown. A later write can invalidate a guarantee but cannot prove\nit again for unchanged documents."
+    },
+    "EmptyMetadata": {
+      "type": "object",
+      "properties": {
+        "author": {
+          "type": "boolean",
+          "description": "Every author is null.",
+          "default": false
+        },
+        "project": {
+          "type": "boolean",
+          "description": "Every project is null.",
+          "default": false
+        },
+        "updated_at": {
+          "type": "boolean",
+          "description": "Every update time is null.",
+          "default": false
+        },
+        "attributes": {
+          "type": "boolean",
+          "description": "Every connector label list is a valid empty list, never null.",
+          "default": false
+        }
+      },
+      "description": "Independent guarantees about live document rows in this Lance version.\nMissing or false flags give no guarantee. State markers do not count."
     },
     "LastEnvelope": {
       "type": "object",

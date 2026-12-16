@@ -47,13 +47,20 @@ pub fn attribute_indexes(
 
 /// The indexes a namespace carries, as column, name and kind, in the order
 /// they are verified: the built-in ones, then those of the attributes.
-pub(crate) fn expected_indexes(
-    root_locator: bool,
-    attributes: &AttributeSchema,
-    options: &AttributeIndexes,
-) -> Vec<(String, String, IndexType)> {
+pub(super) fn expected_indexes(manifest: &ContentManifest) -> Vec<(String, String, IndexType)> {
+    let built = &manifest.settings.namespace;
+    let declared = |name| manifest.indexes.iter().any(|i| i.name == name);
+    let root_locator = manifest.document_layout().uri_is_root && !declared("source_uri_idx");
     INDEX_KINDS
         .iter()
+        .filter(|&&(column, name, _)| {
+            !manifest
+                .stats
+                .empty_metadata
+                .as_ref()
+                .is_some_and(|p| p.proves_empty(column))
+                || declared(name)
+        })
         .map(|&(column, name, kind)| {
             if root_locator && column == "source_uri" {
                 ("root_id".to_owned(), "root_id_idx".to_owned(), kind)
@@ -61,7 +68,10 @@ pub(crate) fn expected_indexes(
                 (column.to_owned(), name.to_owned(), kind)
             }
         })
-        .chain(attribute_indexes(attributes, options))
+        .chain(attribute_indexes(
+            &built.attributes,
+            &built.attribute_indexes,
+        ))
         .collect()
 }
 
@@ -84,31 +94,22 @@ pub async fn verify_indices(
         .iter()
         .map(|f| coverage_fragment(f.id))
         .collect();
-    if !attribute_columns_match(
-        dataset.schema(),
-        &manifest.settings.namespace.attributes,
-        &indexes,
-    ) || !vector_columns_match(
-        dataset.schema(),
-        &manifest.settings.namespace.vectors,
-        manifest.settings.namespace.dense_element,
-        &indexes,
-    ) {
+    if !metadata_columns_match(dataset.schema(), manifest, &indexes)
+        || !attribute_columns_match(dataset.schema(), &built.attributes, &indexes)
+        || !vector_columns_match(
+            dataset.schema(),
+            &built.vectors,
+            built.dense_element,
+            &indexes,
+        )
+    {
         return Err(IndexVerificationError::IncompatibleIndex);
     }
-    // A declared URI index must still cover every fragment. Only a proven
-    // URI alias can rely on the root index alone.
-    let root_locator = manifest.document_layout().uri_is_root
-        && !manifest.indexes.iter().any(|i| i.name == "source_uri_idx");
     verify_loaded_indices(
         &indexes,
         &fragments,
         fts_compatible,
-        &expected_indexes(
-            root_locator,
-            &manifest.settings.namespace.attributes,
-            &manifest.settings.namespace.attribute_indexes,
-        ),
+        &expected_indexes(manifest),
         |column, index| async move {
             dataset
                 .open_generic_index(&column, &index.uuid, &NoOpMetricsCollector)
@@ -119,6 +120,48 @@ pub async fn verify_indices(
     )
     .await?;
     Ok(indexes)
+}
+
+/// A proof replaces only an absent index. The column still has its original
+/// type, and the manifest and Lance must agree on every metadata segment.
+fn metadata_columns_match(
+    schema: &lance::datatypes::Schema,
+    manifest: &ContentManifest,
+    indexes: &[lance_table::format::IndexMetadata],
+) -> bool {
+    use fyrr_core::attributes::{AttributeType, ElementType};
+    [
+        ("author", AttributeType::String),
+        ("project", AttributeType::String),
+        ("updated_at", AttributeType::Datetime),
+        ("attributes", AttributeType::Array(ElementType::String)),
+    ]
+    .into_iter()
+    .all(|(column, kind)| {
+        let Some(field) = schema.field(column) else {
+            return false;
+        };
+        let name = format!("{column}_idx");
+        let mut declared = std::collections::HashSet::new();
+        field.nullable
+            && field.data_type() == kind.arrow_type()
+            && manifest
+                .indexes
+                .iter()
+                .filter(|i| i.name == name)
+                .all(|i| i.partitions.is_none() && declared.insert(i.uuid.as_str()))
+            && (!declared.is_empty()
+                || manifest
+                    .stats
+                    .empty_metadata
+                    .as_ref()
+                    .is_some_and(|p| p.proves_empty(column)))
+            && indexes
+                .iter()
+                .filter(|i| i.name == name)
+                .all(|i| i.fields == [field.id] && declared.remove(i.uuid.to_string().as_str()))
+            && declared.is_empty()
+    })
 }
 
 /// Every attribute is a nullable column of its type, and its indexes are built

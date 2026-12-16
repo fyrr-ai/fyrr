@@ -398,12 +398,42 @@ impl ContentManifest {
     }
 }
 
+/// Independent guarantees about live document rows in this Lance version.
+/// Missing or false flags give no guarantee. State markers do not count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct EmptyMetadata {
+    /// Every author is null.
+    pub author: bool,
+    /// Every project is null.
+    pub project: bool,
+    /// Every update time is null.
+    pub updated_at: bool,
+    /// Every connector label list is a valid empty list, never null.
+    pub attributes: bool,
+}
+
+impl EmptyMetadata {
+    pub fn proves_empty(&self, column: &str) -> bool {
+        match column {
+            "author" => self.author,
+            "project" => self.project,
+            "updated_at" => self.updated_at,
+            "attributes" => self.attributes,
+            _ => false,
+        }
+    }
+}
+
 /// The size of a published version and when its namespace was first published.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PublicationStats {
     /// What the writer established while verifying the published rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documents: Option<DocumentLayout>,
+    /// Only a proven empty column may omit its metadata index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_metadata: Option<EmptyMetadata>,
     /// Live rows, deleted ones not counted.
     pub rows: u64,
     /// Bytes of the data files of those rows, indexes and deletion files not counted.

@@ -1096,9 +1096,232 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
 
     // Nothing of it stands in the way of this build's own documents.
     worker_sync(&config, &["allowed"]);
-    success(&config, &["writer", "commit"]);
+    use super::api_key::{Key, key_http, writer};
+    use lance::index::DatasetIndexExt;
+    let allow = Key::new("one", "FYRR_TEST_API_KEY_ONE", 1, "grp:allow");
+    let deny = Key::new("two", "FYRR_TEST_API_KEY_TWO", 2, "grp:deny");
+    let keys = [&allow, &deny];
+    let base = format!(
+        "{}{}{}",
+        std::fs::read_to_string(&config).unwrap(),
+        allow.table(),
+        deny.table()
+    );
+    std::fs::write(&config, &base).unwrap();
+    for action in ["commit", "keys"] {
+        let output = writer(&config, &keys)
+            .args(["writer", action])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", report(&output));
+    }
     assert_eq!(success(&config, &frozen)["changed"], true);
     let (_, published) = publication(&config).await;
     assert!(published.sequence > 1);
-    drop(root);
+
+    // Publish the same live rows without the four native metadata indexes.
+    // The local-files source supplies null scalars and valid empty label lists.
+    let compare = async |name: &str| {
+        let path = root.join(format!("{name}.toml"));
+        std::fs::write(
+            &path,
+            base.replace_exactly("/mirror\"", &format!("/{name}\""), 1),
+        )
+        .unwrap();
+        let mut cold = fyrr_core::config::load(&path).unwrap().config;
+        cold.reader.mirror_path = Some(format!("{}-cold", cold.reader.mirror_path.unwrap()));
+        let opened = fyrr_reader::search::PreparedReader::open(&cold)
+            .await
+            .unwrap();
+        let mut requests = vec![opened.readiness()["s3_requests"].as_u64().unwrap()];
+        drop(opened);
+        let mut reader = super::http_reader::Reader::start_appended(&path, &root, key_http).await;
+        reader.warm().await;
+        let mut answers = Vec::new();
+        for (key, source) in keys.into_iter().zip(["allowed", "denied"]) {
+            let author = json!({"field":"author","op":"eq","value":null});
+            let other = json!({"field":"project","op":"eq","value":"x"});
+            let labels = json!({"field":"attributes","op":"in","value":["team=blue"]});
+            let allowed = json!({"field":"source_id","op":"eq","value":"allowed"});
+            let listings = [
+                (author.clone(), 4),
+                (json!({"not":author}), 0),
+                (json!({"not":other}), 0),
+                (json!({"not":labels}), 4),
+                (
+                    json!({"or":[other,allowed]}),
+                    if source == "allowed" { 4 } else { 0 },
+                ),
+                (
+                    json!({"not":{"and":[other,allowed]}}),
+                    if source == "allowed" { 0 } else { 4 },
+                ),
+                (json!({"not":{"or":[other,labels]}}), 0),
+                (json!({"not":{"not":other}}), 0),
+                (json!({"field":"author","op":"ne","value":"x"}), 0),
+                (json!({"field":"project","op":"not_in","value":["x"]}), 0),
+                (
+                    json!({"not":{"field":"updated_at","op":"lt","value":"2020-01-01T00:00:00Z"}}),
+                    0,
+                ),
+                (json!({"field":"updated_at","op":"ne","value":null}), 0),
+            ]
+            .map(|(filter, count)| (json!({"order":"updated_at","filter":filter}), count));
+            let ranked = [
+                (json!({"query":"fixture query","filter":{"not":labels}}), 4),
+                (
+                    json!({"sub_queries":[
+                        {"query":"fixture","retrieval":"lexical","limit":4,"filter":{"not":other}},
+                        {"query":"fixture query","retrieval":"vector","limit":2,"filter":author}
+                    ]}),
+                    2,
+                ),
+            ];
+            for (mut body, count) in listings.into_iter().chain(ranked) {
+                body["output"] = "metadata".into();
+                let (status, answer) = reader.post(&key.secret, "dense-fixture/query", &body).await;
+                assert_eq!(status, 200, "{body} {answer}");
+                assert_eq!(answer["metadata"]["degraded"], json!([]));
+                let hits = answer["hits"].as_array().unwrap();
+                assert_eq!(hits.len(), count, "{body} {answer}");
+                assert!(
+                    hits.iter().all(|hit| hit["source_id"] == source),
+                    "{answer}"
+                );
+                answers.push(hits.clone());
+                requests.push(
+                    answer["metadata"]["telemetry"]["s3_requests"]
+                        .as_u64()
+                        .unwrap(),
+                );
+            }
+            let aggregate =
+                json!({"aggregations":[{"op":"count"}],"filter":{"or":[other,allowed]}});
+            let (status, answer) = reader
+                .post(&key.secret, "dense-fixture/aggregate", &aggregate)
+                .await;
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(
+                answer["groups"][0]["values"][0],
+                if source == "allowed" { 4 } else { 0 }
+            );
+            requests.push(
+                answer["metadata"]["telemetry"]["s3_requests"]
+                    .as_u64()
+                    .unwrap(),
+            );
+            let invalid = json!({"order":"updated_at","filter":{"or":[author,{"field":"updated_at","op":"gt","value":"bad"}]}});
+            assert_eq!(
+                reader
+                    .post(&key.secret, "dense-fixture/query", &invalid)
+                    .await
+                    .0,
+                400
+            );
+        }
+        reader.stop().await;
+        (answers, requests)
+    };
+    let indexed = compare("indexed").await;
+    let mut head = read(&head_path).unwrap();
+    let path = namespace.join(head["content"]["manifest"].as_str().unwrap());
+    let mut next = read(&path).unwrap();
+    assert!(next["stats"].get("empty_metadata").is_none());
+    let refused = |manifest: &Value| {
+        newer(&path, manifest);
+        let output = run(&config, &["reader", "search", "fixture query"]);
+        assert!(
+            !output.status.success() && report(&output).contains("incompatible_index"),
+            "{}",
+            report(&output)
+        );
+    };
+    // Even a proven empty column must have the exact segment it declares.
+    let mut malformed = next.clone();
+    malformed["stats"]["empty_metadata"]["author"] = true.into();
+    let author = malformed["indexes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|i| i["name"] == "author_idx")
+        .unwrap();
+    author["uuid"] = "00000000-0000-0000-0000-000000000000".into();
+    refused(&malformed);
+    let loaded = fyrr_core::config::load(&config).unwrap().config;
+    let mut table = fyrr_storage::open_version(
+        &fyrr_storage::dataset_uri(&loaded),
+        loaded
+            .storage
+            .object_store_options(&fyrr_core::config::ProcessEnvironment)
+            .unwrap(),
+        published.lance_version,
+        None,
+    )
+    .await
+    .unwrap();
+    let original = next["indexes"].clone();
+    for column in ["author", "project", "updated_at", "attributes"] {
+        let index = format!("{column}_idx");
+        table.drop_index(&index).await.unwrap();
+        let version = table.version().version;
+        next["lineage"]["transactions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "version": version, "transaction_id": format!("drop-{column}")
+            }));
+        next["indexes"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|i| i["name"] != index);
+        next["stats"]["empty_metadata"][column] = true.into();
+    }
+    // The mirror must see the selected version's own files and digests.
+    let kept = next["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["uuid"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let files = next["files"].as_array_mut().unwrap();
+    files.retain(|file| {
+        let path = file["path"].as_str().unwrap();
+        !path.starts_with("_versions/")
+            && !path.starts_with("_transactions/")
+            && path
+                .strip_prefix("_indices/")
+                .is_none_or(|rest| kept.iter().any(|id| rest.starts_with(id)))
+    });
+    let mut add = |path: String| {
+        let bytes = std::fs::read(namespace.join("dataset.lance").join(&path)).unwrap();
+        files.push(json!({"path": path, "size_bytes": bytes.len(), "digest": fyrr_core::pages::digest(&bytes)}));
+    };
+    add(format!(
+        "_versions/{}",
+        table.manifest_location().path.filename().unwrap()
+    ));
+    if let Some(tx) = &table.manifest().transaction_file {
+        add(format!("_transactions/{tx}"));
+    }
+    next["lance_version"] = table.version().version.into();
+    head["content"]["lance_version"] = next["lance_version"].clone();
+    std::fs::write(&head_path, serde_json::to_vec_pretty(&head).unwrap()).unwrap();
+    newer(&path, &next);
+    let omitted = compare("omitted").await;
+    assert_eq!(omitted.0, indexed.0);
+    boundary::keep(&format!(
+        "metadata index requests (open, then queries): indexed {:?}, omitted {:?}\n",
+        indexed.1, omitted.1
+    ));
+    assert!(omitted.1.iter().zip(&indexed.1).all(|(a, b)| a <= b));
+
+    let mut unknown = next.clone();
+    unknown["stats"]["empty_metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("author");
+    refused(&unknown);
+    let mut declared = next;
+    declared["indexes"] = original;
+    refused(&declared);
 }

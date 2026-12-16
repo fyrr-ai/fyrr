@@ -196,6 +196,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `accepted_at`, which `writer status` shows and a later copy keeps. Both fail with the
   new code `recovery_not_pending` when there is nothing to confirm or accept
   ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
+- A reader can open a newer minor publication without the index on
+  `author`, `project`, `updated_at` or the connector label list when the
+  [content manifest](docs/operations.md#compatibility) proves the column
+  has no values. The writer continues to build all four indexes.
 - The reader uses document properties verified at publication to choose
   how to look up documents, count them and run lexical searches. A connector
   with one record per document can now use the same shortcuts as API writes.

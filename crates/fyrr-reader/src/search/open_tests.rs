@@ -12,11 +12,12 @@ struct Publication {
     head: ServingHead,
     manifest: ContentManifest,
 }
+const MANIFEST: &str =
+    include_str!("../../../../fixtures/contracts/content-manifest/manifest.json");
+
 async fn publication() -> Publication {
     static INCARNATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let store = Arc::new(object_store::memory::InMemory::new());
-    let manifest_text =
-        include_str!("../../../../fixtures/contracts/content-manifest/manifest.json");
     let policy = include_str!("../../../../fixtures/contracts/policy-artifact/valid.json");
     let identity = include_str!("../../../../fixtures/contracts/identity-artifact/artifact.json");
     let mut head: ServingHead = serde_json::from_str(include_str!(
@@ -32,7 +33,7 @@ async fn publication() -> Publication {
     head.identity.digest = digest(identity.as_bytes());
     let pointer = head.content.clone().unwrap();
     for (object, text) in [
-        (pointer.manifest.as_str(), manifest_text),
+        (pointer.manifest.as_str(), MANIFEST),
         (head.policy.object.as_str(), policy),
         (head.identity.object.as_str(), identity),
     ] {
@@ -44,7 +45,7 @@ async fn publication() -> Publication {
     Publication {
         store,
         head,
-        manifest: serde_json::from_str(manifest_text).unwrap(),
+        manifest: serde_json::from_str(MANIFEST).unwrap(),
     }
 }
 
@@ -169,6 +170,23 @@ fn complete_indexes(segments: usize) -> Vec<lance_table::format::IndexMetadata> 
         .collect()
 }
 
+fn project_empty() -> ContentManifest {
+    let mut manifest: ContentManifest = serde_json::from_str(MANIFEST).unwrap();
+    manifest.settings.namespace.attributes.clear();
+    manifest.stats.documents = Some(DocumentLayout::default());
+    // A proof never excuses a declared project index from the checks below.
+    manifest.stats.empty_metadata = Some(EmptyMetadata {
+        project: true,
+        ..Default::default()
+    });
+    manifest.indexes.push(IndexIdentity {
+        name: "project_idx".into(),
+        uuid: "project".into(),
+        partitions: None,
+    });
+    manifest
+}
+
 /// Opens the index with one round of latency; `fail` names the kinds whose open fails
 /// and `wrong` the kinds that open as another index type.
 async fn verify(
@@ -185,7 +203,8 @@ async fn verify(
         .map(|(column, name, kind)| (*column, (*name, *kind)))
         .collect();
     let start = tokio::time::Instant::now();
-    let expected = expected_indexes(false, &Default::default(), &Default::default());
+    let manifest = project_empty();
+    let expected = expected_indexes(&manifest);
     let result = verify_loaded_indices(indexes, &[0, 1], fts_compatible, &expected, |column, _| {
         let store = store.clone();
         let (name, kind) = by_column[column.as_str()];
@@ -267,6 +286,15 @@ async fn index_verification_reports_the_error_a_sequential_pass_reports() {
     assert_eq!(
         verify(&gap, true, &[uri], &[]).await.0,
         Err(ReadersIndexMissing)
+    );
+    let mut manifest = project_empty();
+    manifest.indexes.retain(|i| i.name != "project_idx");
+    let expected = expected_indexes(&manifest);
+    assert_eq!(expected.len(), INDEX_KINDS.len() - 1);
+    assert!(!expected.iter().any(|(_, name, _)| name == "project_idx"));
+    assert_eq!(
+        verify(&indexes, true, &[], &["project_idx"]).await.0,
+        Err(IncompatibleIndex)
     );
     let mut partial = complete_indexes(1);
     partial.retain(|i| i.name != "project_idx");
