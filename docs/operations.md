@@ -47,8 +47,12 @@ Setting a deployment up (topology, images, scheduling) is in
   `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE`:
   `code` is the closed code the worker's report names, or `timed_out` or
   `worker_failure` when it has none it may name.
+- `fyrr writer serve` logs a failed maintenance turn as
+  `writer_service event=maintenance_failed namespace=NAME code=CODE`: the
+  namespace and the closed code of the error, never its text.
 - A `storage_unavailable` the writer logs (`event=commit_failed`,
-  `directory_pull_failed`, `sweep_failed` and `scim_failed`) carries
+  `maintenance_failed`, `directory_pull_failed`, `sweep_failed` and
+  `scim_failed`) carries
   `cause=CATEGORY` where the storage or dataset error behind it is known:
   `precondition`, `already_exists`, `not_found`, `permission_denied` or
   `unauthenticated`, the categories of `telemetry head_write=failed` but its

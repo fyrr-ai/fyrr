@@ -9,6 +9,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- `writer serve` logs a failed maintenance turn with its namespace and the
+  closed code of the error: `writer_service event=maintenance_failed
+  namespace=NAME code=CODE`, with `cause=CATEGORY` for storage errors as other
+  events have.
 - Hybrid search with a full dense candidate list now [normalizes the two
   lanes together](docs/tuning.md#namespaceretrieval). Scores and order can
   change in existing namespaces. The stored weights, raw BM25 scores,
