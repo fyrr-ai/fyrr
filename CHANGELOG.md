@@ -14,22 +14,15 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   Python and the network (`PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`,
   `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, proxy and CA-bundle variables, and every
   name starting with `LC_` or `PYTHON`, by name alone) or when the host's own
-  source references it in `settings` or `scope`; see
+  source references it in `settings` or `scope`. The writer's own
+  `FYRR_WORKER_RESULT`, `FYRR_WORKER_MEMORY` and `FYRR_WRITER_EMBEDDING_CAP`
+  never pass; see
   [how a provider runs](docs/connectors/authoring.md#how-a-provider-runs).
   Compatibility: give deployment secrets names outside the list. Python and a
-  provider's imports must work with the list alone, since hosts that list
-  providers or read their metadata have no source; a variable a sync needs,
-  such as `AWS_*`, is passed by a reference in a `Secret` field the provider
-  declares (#1113).
-  such as `AWS_*`, is passed by a reference in a field the provider's schema
-  has (#1113).
-  environment. It gets the variables its source's `settings` and `scope`
-  reference and an allow-list for Python and the network (`PATH`, `HOME`,
-  locale, `TZ`, `TMPDIR`, `VIRTUAL_ENV`, `PYTHON*`, proxy and CA-bundle
-  variables); see [how a provider runs](docs/connectors/authoring.md#how-a-provider-runs).
-  Compatibility: a provider that reads a variable its source does not
-  reference, such as `AWS_*` or a deployment key, no longer sees it; reference
-  it from the source's configuration instead (#1113).
+  provider's imports must work with the list alone, since the standalone
+  workers that list providers or read their metadata have no source; the
+  supported way to pass a variable a sync needs, such as `AWS_*`, is a
+  reference in a `Secret` field the provider declares (#1113).
 - `writer serve` logs a failed maintenance turn with its namespace and the
   closed code of the error: `writer_service event=maintenance_failed
   namespace=NAME code=CODE`, with `cause=CATEGORY` for storage errors as other

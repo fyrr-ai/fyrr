@@ -985,9 +985,20 @@ mod providers {
         let fixtures = ["a", "b", "c"].map(|id| sandbox.input(&format!("{id}.json"), "{}"));
         let hosts = sandbox.output().join("hosts");
         std::fs::create_dir_all(&hosts).unwrap();
+        // Site code that every host runs at start-up, before the SDK: it
+        // records the names in its environment as `<job>-<source>-<pid>`.
         let module = sandbox.input(
-            "fyrr_test_metadata.py",
-            &format!("ENVIRON = {:?}\n", hosts.display().to_string()),
+            "sitecustomize.py",
+            &format!(
+                "import os\nfrom pathlib import Path\n\
+                 a = Path(f'/proc/{{os.getppid()}}/cmdline').read_bytes().split(b'\\0')\n\
+                 if b'__worker' in a:\n    \
+                 job = a[a.index(b'__worker') + 1].decode()\n    \
+                 source = a[a.index(b'--source') + 1].decode() if b'--source' in a else ''\n    \
+                 Path({:?}, f'{{job}}-{{source}}-{{os.getpid()}}')\
+                 .write_text('\\n'.join(sorted(os.environ)))\n",
+                hosts.display().to_string()
+            ),
         );
         let mut sources = String::new();
         // `c` references a variable of the worker's own, which no host gets.
@@ -1058,30 +1069,27 @@ mod providers {
             let content = names(&fixture.with_extension("environ"));
             assert_eq!(content, expected(reference), "{}", fixture.display());
         }
-        let mut jobs = std::collections::BTreeSet::new();
+        // Every host as it started: the listing (`discover`) and metadata
+        // workers' with the list alone, each source's with its own reference.
+        let mut records = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(&hosts).unwrap() {
             let path = entry.unwrap().path();
-            let job = path.file_name().unwrap().to_str().unwrap();
-            let job = job.split_once('-').unwrap().0.to_owned();
-            let seen = names(&path);
-            if job == "sync" {
-                // The host that discovers a source's provider runs its first kind.
-                assert!(
-                    [Some("SOURCE_A_TOKEN"), Some("SOURCE_B_TOKEN"), None]
-                        .into_iter()
-                        .any(|reference| seen == expected(reference)),
-                    "{}: {seen:?}",
-                    path.display()
-                );
-            } else {
-                assert_eq!(seen, expected(None), "{}", path.display());
-            }
-            jobs.insert(job);
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let [job, source, _pid] = name.splitn(3, '-').collect::<Vec<_>>()[..] else {
+                panic!("{name}");
+            };
+            let reference = match (job, source) {
+                ("sync", "a") => Some("SOURCE_A_TOKEN"),
+                ("sync", "b") => Some("SOURCE_B_TOKEN"),
+                ("sync", "c") | ("discover" | "metadata", "") => None,
+                _ => panic!("{name}"),
+            };
+            assert_eq!(names(&path), expected(reference), "{name}");
+            records.insert(format!("{job}-{source}"));
         }
-        assert!(
-            jobs.contains("sync") && jobs.contains("metadata"),
-            "{jobs:?}"
-        );
+        for record in ["discover-", "metadata-", "sync-a", "sync-b", "sync-c"] {
+            assert!(records.contains(record), "{record} missing: {records:?}");
+        }
     }
 
     /// A dry run keeps one memory-limited Python process alive at a time per

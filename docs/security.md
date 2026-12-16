@@ -333,10 +333,12 @@ The list: `PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`, `VIRTUAL_ENV`,
 `LD_LIBRARY_PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `ALL_PROXY` in
 both cases, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`,
 `CURL_CA_BUNDLE`, and every name starting with `LC_` or `PYTHON`. The two
-prefixes match by name alone, so every host, discovery hosts included,
-inherits a variable such as `PYTHON_SERVICE_KEY` or `LC_SERVICE_KEY`
-whatever it holds: give the deployment's secrets names outside the list. The
-worker's own variables (`FYRR_WORKER_RESULT`, `FYRR_WORKER_MEMORY`,
+prefixes match by name alone: a variable such as `PYTHON_SERVICE_KEY` or
+`LC_SERVICE_KEY` reaches every host, discovery hosts included, whatever it
+holds. The one exception is a sync host whose source references a stored
+credential of that name: it starts without the worker's value and receives
+the stored one after the handshake. Give the deployment's secrets names
+outside the list. The worker's own variables (`FYRR_WORKER_RESULT`, `FYRR_WORKER_MEMORY`,
 `FYRR_WRITER_EMBEDDING_CAP`) never reach a host. Everything else stays out,
 among it the deployment's keys (`identity.encryption_key`,
 `identity.hashing_key`), the storage, embedding and rerank credentials,

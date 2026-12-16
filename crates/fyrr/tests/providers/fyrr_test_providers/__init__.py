@@ -313,13 +313,6 @@ def failing_info() -> dict:
 
 
 def secret_info() -> dict:
-    environ = _metadata_control("ENVIRON", None)
-    if environ:
-        # The names in this host's environment, as `<worker job>-<pid>`, so a
-        # test sees what discovery, metadata and sync hosts were given.
-        arguments = Path(f"/proc/{os.getppid()}/cmdline").read_bytes().split(b"\0")
-        job = arguments[arguments.index(b"__worker") + 1].decode()
-        Path(environ, f"{job}-{os.getpid()}").write_text("\n".join(sorted(os.environ)))
     return provider_info(name="sentinel-secret", connector=SecretConnector, min_sdk_version="0.1.0")
 
 

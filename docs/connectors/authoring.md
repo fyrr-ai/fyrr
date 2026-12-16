@@ -435,15 +435,19 @@ what a provider author can observe:
   `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`
   and `ALL_PROXY` in both cases, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
   `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and every name starting with `LC_`
-  or `PYTHON` (by name alone, whatever it holds). Hosts that list providers
-  or read their metadata have no source, so they get the list alone: Python
-  and your module's imports must work with it. Nothing else of the writer's
-  environment is in a provider's `os.environ`; the host still runs as the
-  writer's user and can read what that user can read. A source refuses keys
-  your schema lacks, and only a `Secret` field takes `{ env = "NAME" }`, so
-  declare a `Secret` field in your `Settings` or `Scope` for each variable a
-  sync needs; a referenced variable is inherited even if your provider never
-  calls `reveal()`. Libraries that read variables on their own
+  or `PYTHON` (by name alone, whatever it holds). The writer's own
+  variables never pass, whatever a source references (the list is in
+  [worker isolation](../security.md#worker-isolation)). The standalone
+  workers that list providers or read their metadata have no source, so their
+  hosts get the list alone: Python and your module's imports must work with
+  it. A sync host calls your metadata function too, after its source's
+  references are in place. Nothing else of the writer's environment is in a
+  provider's `os.environ`; the host still runs as the writer's user and can
+  read what that user can read. The supported way to receive a variable
+  during a sync is a `Secret` field in your `Settings` or `Scope`, which the
+  operator sets to `{ env = "NAME" }`; a source refuses keys your schema
+  lacks. A referenced variable is inherited even if your provider never calls
+  `reveal()`. Libraries that read variables on their own
   (`GOOGLE_APPLICATION_CREDENTIALS`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
   `AWS_ROLE_ARN`, `AWS_REGION`, `KRB5*`, `OPENSSL_CONF`, `NETRC`,
   `XDG_CACHE_HOME`) see them only that way.
