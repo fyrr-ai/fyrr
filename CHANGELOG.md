@@ -1322,6 +1322,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A SCIM `503` now carries `Retry-After: 1` when a retry can pass, as the
+  write API's do: for example a change that finds the namespace lease held by
+  a commit, a maintenance step or another change, which still answers `503`
+  at once.
+  It carries none when the namespace does not exist, a newer release or a
+  read-only flag holds it, or the process is not the committer
+  ([identity](docs/identity.md#other-directory-providers)).
 - The reader decodes OIDC signing keys when it fetches them. While the trusted
   key set holds no key that can verify a token, `/readyz` answers 503 instead
   of 200, and a request whose token passes the header checks gets

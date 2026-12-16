@@ -144,6 +144,13 @@ pulls publish no directory snapshot.
   (`issuer`, `subject`) in the custom user extension
   `urn:fyrr:params:scim:schemas:extension:identity:2.0:User` and support
   conditional writes.
+  While another holds the namespace lease (a commit, a write turn, a
+  maintenance step or another change), a change answers `503` at once and
+  publishes nothing; the provider retries it, and changes apply in the order
+  its retries arrive. A SCIM `503` carries `Retry-After: 1` when a retry can
+  pass: not when the namespace does not exist, a newer release or a
+  read-only flag holds it, or the process is not the committer
+  (`writer.serve.committer = false`).
   A change has 30 seconds to read what is published and write its state,
   snapshot and identity; past them it answers `503` and publishes nothing,
   which a provider retries. The head write that publishes a change is not

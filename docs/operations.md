@@ -299,6 +299,10 @@ shortens the wait: the same maintenance then takes more steps, each a
 publication of its own, a vector model grows to fewer partitions, and a
 full-text index keeps smaller segments.
 
+A [SCIM](identity.md#other-directory-providers) change does not wait: while a
+step, a write turn or another process holds the lease, it answers `503` with
+`Retry-After: 1` and publishes nothing, and the provider sends it again.
+
 Steps of the vector and full-text indexes and of compaction are sized to
 `step_max_duration`, but a fragment is rewritten or encoded whole. The size of a
 full-text step is an estimate from the bytes of the index files
