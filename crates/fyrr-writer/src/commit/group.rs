@@ -370,7 +370,7 @@ async fn publish_rejections(
     } else {
         head
     };
-    head.rejected_envelope_ids = open_rejections(&*rejected, &[]);
+    head.rejected_envelope_ids = open_rejections::<PreparedEnvelope>(&*rejected, &[]);
     head.updated_at = fyrr_core::clock::now();
     lease.publish(head).await?;
     Ok(())

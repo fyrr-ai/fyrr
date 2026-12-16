@@ -74,7 +74,7 @@ async fn source_reads(
 ///
 /// [`classify`]: crate::commit::classify
 #[derive(Clone)]
-struct StatusLink {
+pub(crate) struct StatusLink {
     id: String,
     source_id: String,
     kind: SyncKind,
@@ -94,13 +94,10 @@ impl From<&PreparedEnvelope> for StatusLink {
     }
 }
 
-impl From<PreparedEnvelope> for StatusLink {
-    fn from(envelope: PreparedEnvelope) -> Self {
+impl crate::commit::Link for StatusLink {
+    fn read(_: &Config, envelope: PreparedEnvelope) -> Self {
         Self::from(&envelope)
     }
-}
-
-impl crate::commit::Link for StatusLink {
     fn id(&self) -> &str {
         &self.id
     }
@@ -859,7 +856,7 @@ impl Held {
             open_part,
             part_before,
             members,
-            link: StatusLink::from(envelope),
+            link: StatusLink::from(&envelope),
         }
     }
 }

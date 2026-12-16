@@ -1,0 +1,32 @@
+# The first commit publishes the identity. The next one must only read while
+# permissions wait for the first document, which then takes them.
+[fixture]
+documents = 0
+publish = false
+
+[[step]]
+name = "read permissions"
+input = { epoch = 1, permissions = [[{ id = "a", revision = "p1", readers = ["grp:allow"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "hold permissions for first content"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "still waiting"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "first document"
+input = { epoch = 2, content = [[{ id = "a", revision = "r1", texts = ["first document"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish with permissions"
+host = "commit"
+run = ["writer", "commit"]

@@ -166,17 +166,17 @@ pub(crate) fn every_chain(config: &Config) -> Vec<(String, SyncKind)> {
 /// that the source whose chain names one is blocked, and only that one. One
 /// that no chain names and no broken chain can hold could hide a revoke: the
 /// commit fails as `publication_invalid`.
-pub(crate) async fn confirmed(
+pub(crate) async fn confirmed<L: Link>(
     config: &Config,
     head: &ServingHead,
     policy: Option<&PolicyArtifact>,
-    pending: Vec<PreparedEnvelope>,
+    pending: Vec<L>,
     unreadable: &BTreeSet<String>,
     taken: &Taken,
-) -> Result<Vec<PreparedEnvelope>> {
+) -> Result<Vec<L>> {
     let mut keys: BTreeSet<_> = pending
         .iter()
-        .flat_map(|e| chains_of(e.kind, &e.source_id, head))
+        .flat_map(|e| chains_of(e.kind(), e.source_id(), head))
         .collect();
     if keys.is_empty() && unreadable.is_empty() {
         return Ok(pending);
@@ -194,7 +194,7 @@ pub(crate) async fn confirmed(
     }
     let listed: BTreeMap<_, _> = pending
         .into_iter()
-        .map(|e| (e.envelope_id.clone(), e))
+        .map(|e| (e.id().to_owned(), e))
         .collect();
     let (chains, mut kept) =
         chains(config, &taken.chains, policy, &keys, unreadable, &listed).await?;
@@ -324,8 +324,10 @@ pub(super) struct Walk<L> {
 }
 
 /// What a walk and [`classify`] read of an envelope: the whole envelope for the
-/// committer, less for a count.
-pub(crate) trait Link: From<PreparedEnvelope> {
+/// committer, less for a count and the idle check.
+pub(crate) trait Link {
+    /// Of an envelope read under `config`; the rest of it is dropped.
+    fn read(config: &Config, envelope: PreparedEnvelope) -> Self;
     fn id(&self) -> &str;
     fn source_id(&self) -> &str;
     fn kind(&self) -> SyncKind;
@@ -334,6 +336,9 @@ pub(crate) trait Link: From<PreparedEnvelope> {
 }
 
 impl Link for PreparedEnvelope {
+    fn read(_: &Config, envelope: PreparedEnvelope) -> Self {
+        envelope
+    }
     fn id(&self) -> &str {
         &self.envelope_id
     }
@@ -348,6 +353,30 @@ impl Link for PreparedEnvelope {
     }
     fn lease_generation(&self) -> u64 {
         self.lease_generation
+    }
+}
+
+/// What the committer and the idle check read of a waiting envelope, beyond its chain.
+pub(crate) trait Waiting: Link {
+    fn sequence(&self) -> u64;
+    fn rejection_generation(&self) -> u32;
+    fn created_at(&self) -> chrono::DateTime<chrono::Utc>;
+    /// [`crate::apply::complete_read`].
+    fn complete_read(&self) -> bool;
+}
+
+impl Waiting for PreparedEnvelope {
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    fn rejection_generation(&self) -> u32 {
+        self.rejection_generation
+    }
+    fn created_at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.created_at
+    }
+    fn complete_read(&self) -> bool {
+        crate::apply::complete_read(self)
     }
 }
 
@@ -392,7 +421,7 @@ pub(super) async fn walk<L: Link>(
                 Ok(Some(envelope))
                     if envelope.namespace == config.namespace.name && envelope.kind == kind =>
                 {
-                    read.insert(L::from(envelope))
+                    read.insert(L::read(config, envelope))
                 }
                 Ok(_) | Err(WriterError::PublicationInvalid) => return Ok((None, found.ids)),
                 Err(error) => return Err(error),
