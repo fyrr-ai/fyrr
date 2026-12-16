@@ -123,6 +123,11 @@ export const navigation = [
         "Release measurements of query latency, provider calls and document reads."
       ],
       [
+        "investigations/retrieval-evaluation.md",
+        "Retrieval evaluation",
+        "Measure document and passage relevance for two readers and check vector recall against exact results."
+      ],
+      [
         "investigations/write-latency.md",
         "Write latency investigation",
         "How long a write takes to be answered and to be found by a strong read."
