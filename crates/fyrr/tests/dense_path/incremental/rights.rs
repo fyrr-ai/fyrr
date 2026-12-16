@@ -350,9 +350,37 @@ async fn incremental_section_readers_survive_a_later_permission_state_on_storage
         publish(&commit);
     };
 
-    // Content first in an empty namespace, with no permission state.
-    apply(1, "content", content("s", "r1", None));
+    // Content first in an empty namespace, with no permission state, in the
+    // first publication; there `f` states its readers in content, and its
+    // restricted section names only a reader the document does not grant.
+    let mut stated = content("f", "r1", None);
+    stated["readers"] = json!(["grp:group"]);
+    input(
+        &root,
+        json!({"epoch":1,"content":[[content("s", "r1", None), stated]],
+            "members":[{"users":[{"id":"u","email":"fixture@example.test",
+                "email_verification":"verified_corporate","active":true}],
+                "groups":[{"id":"group","members":["usr:u"]}]}]}),
+    );
+    worker_sync(
+        &worker,
+        &["incremental", "--kind", "content", "--kind", "members"],
+    );
+    publish(&commit);
     let batch = rows(&worker).await;
+    assert_eq!(
+        section_readers(&batch, "f"),
+        [set(&[&group]), set(&[])],
+        "a first publication keeps a section within its document's readers"
+    );
+    // The document's reader gets the open section and not the restricted one.
+    let fetched = super::mcp::body(
+        super::mcp::Mcp::open(&worker)
+            .call("fetch", json!({"source_id":"incremental","root_id":"f"})),
+    )
+    .to_string();
+    assert!(fetched.contains("fixture document 5"), "{fetched}");
+    assert!(!fetched.contains("fixture document 6"), "{fetched}");
     let metadata = batch
         .column_by_name("metadata_json")
         .unwrap()

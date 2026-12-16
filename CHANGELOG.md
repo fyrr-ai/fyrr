@@ -1329,8 +1329,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   how long they are trusted do not change.
 - A section with readers of its own keeps only those its document's readers
   name in the first publication of a connector namespace too, as in every
-  later one.
-  The first publication stored the section's readers as stated.
+  later one. The first publication stored the section's readers as stated.
+  Rows an earlier build stored that way keep those readers until the
+  document's content gets a new revision or a permission envelope with another
+  revision arrives: a redelivered content revision and an unchanged permission
+  revision are skipped, and `writer namespace copy` and `writer restore` carry
+  rows as stored. To store every row again at once, delete the namespace
+  (`writer namespace delete`), create it again and run `writer sync --full`.
 - Over HTTP, a `fetch` cursor worked for every subject of one principal, so the
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the

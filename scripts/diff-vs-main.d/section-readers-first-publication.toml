@@ -1,23 +1,34 @@
-# A document readable by `grp:allow` has a section that also names `grp:other`.
+# A document readable by `grp:allow` has a section that also names `grp:other`
+# and one that names only `grp:other`, which leaves it to nobody.
 # The section must stay within its document's readers on the first
 # publication, as it does when the same input arrives as a later change.
 # Only content is synchronized: a permissions envelope in the same commit
 # rewrites the rows' readers and would hide the first publication's.
 [[expect]]
-match = '^other (count|search) 1 \| '
-why = "the intended difference: on main the first publication stores the section with grp:other, so that key counts and finds it; the branch stores only grp:allow, as main does after commit 2"
+match = '^other count 1 \| answer\.groups: \[\{"key": \[\], "values": \[1\]\}\] -> \[\{"key": \[\], "values": \[0\]\}\]$'
+why = "the intended difference: on main the first publication stores the sections with grp:other, so that key counts the document; the branch stores no section for it, as main does after commit 2"
+required = true
 
 [[expect]]
-match = '^stop reader 1 \| messages\[0\]: "authorization_cache '
+match = '^other search 1 \| answer\.hits: \[\{.*"root_id": "a".*\}\] -> \[\]$'
+why = "the intended difference: on main grp:other finds the restricted section after the first publication; on the branch it finds nothing"
+required = true
+
+[[expect]]
+match = '^other (count|search) 1 \| answer\.metadata\.'
+why = "the telemetry of those two answers: main scans and reads the row it returns"
+
+[[expect]]
+match = '^stop reader 1 \| messages\[\d+\]: "authorization_cache '
 why = "the reader cached the hit main returned to grp:other"
 
 [[expect]]
-match = '^commit 1 \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 22 -> 21|requests by kind GET dataset\.lance: 102 -> 101)$'
-why = "one data-file GET fewer: the restricted row's readers hold one token instead of two"
+match = '^commit 1 \| (request GET ok dataset\.lance/data/\{hex\}\.lance|requests by kind GET dataset\.lance): \d+ -> \d+$'
+why = "data-file GETs of the first publication: the restricted rows hold fewer reader tokens, so the files differ in size"
 
 [[expect]]
 match = '^commit 2 \| (state\.objects: |request GET ok policy/1-\{hex\}\.json: 4 -> 3$|request PUT ok policy/2-\{hex\}\.json: 1 -> 0$|requests by kind (GET|PUT) policy: (4 -> 3|1 -> 0)$)'
-why = "main's commit 2 takes grp:other off the section and publishes a new policy for that revocation; the branch never granted it, so commit 2 drops no reader"
+why = "main's commit 2 takes grp:other off the sections and publishes a new policy for that revocation; the branch never granted it, so commit 2 drops no reader"
 
 [fixture]
 documents = 0
@@ -46,7 +57,8 @@ name = "sync 1"
 input = { cursor = "1", users = [{id = "u", email = "fixture@example.test"}], documents = [
     { id = "a", revision = "r1", uri = "a", readers = ["grp:allow"], title = "A", author = "Ann", text = "open part", sections = [
         { text = "open part", readers = ["grp:allow"], location = { kind = "heading", label = "open" } },
-        { text = "restricted part", readers = ["grp:allow", "grp:other"], location = { kind = "heading", label = "restricted" } }
+        { text = "restricted part", readers = ["grp:allow", "grp:other"], location = { kind = "heading", label = "restricted" } },
+        { text = "secret part", readers = ["grp:other"], location = { kind = "heading", label = "secret" } }
     ] }
 ] }
 run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "members"]
@@ -78,6 +90,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want =
 snapshot = false
 
 [[step]]
+name = "allow fetch 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALLOW_KEY" }, body = { uri = "a" } }
+snapshot = false
+
+[[step]]
 name = "other count 1"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { aggregations = [{ op = "count" }] } }
 snapshot = false
@@ -97,7 +114,8 @@ name = "sync 2"
 input = { cursor = "2", users = [{id = "u", email = "fixture@example.test"}], documents = [
     { id = "a", revision = "r2", uri = "a", readers = ["grp:allow"], title = "A", author = "Ann", text = "open part", sections = [
         { text = "open part", readers = ["grp:allow"], location = { kind = "heading", label = "open" } },
-        { text = "restricted part", readers = ["grp:allow", "grp:other"], location = { kind = "heading", label = "restricted" } }
+        { text = "restricted part", readers = ["grp:allow", "grp:other"], location = { kind = "heading", label = "restricted" } },
+        { text = "secret part", readers = ["grp:other"], location = { kind = "heading", label = "secret" } }
     ] }
 ] }
 run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "members"]
@@ -121,6 +139,11 @@ snapshot = false
 [[step]]
 name = "allow count 2"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALLOW_KEY" }, body = { aggregations = [{ op = "count" }] } }
+snapshot = false
+
+[[step]]
+name = "allow fetch 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALLOW_KEY" }, body = { uri = "a" } }
 snapshot = false
 
 [[step]]

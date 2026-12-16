@@ -787,6 +787,8 @@ mod tests {
                 {"text": "b".repeat(crate::chunk::MAX_BYTES + 1),
                  "location": {"kind": "heading", "label": "b"},
                  "readers": ["usr:other", "usr:outside"]},
+                {"text": "c", "location": {"kind": "heading", "label": "c"},
+                 "readers": ["usr:outside"]},
             ],
         }))
         .unwrap();
@@ -801,8 +803,8 @@ mod tests {
         };
         let rows = DocumentRows::new(&page, &change).unwrap();
         let mut columns = RowColumns::default();
-        let mut embedded = std::iter::repeat_n(vec![0.0; 4], 4);
-        assert_eq!(columns.append(&page, &rows, &mut embedded).unwrap(), 4);
+        let mut embedded = std::iter::repeat_n(vec![0.0; 4], 5);
+        assert_eq!(columns.append(&page, &rows, &mut embedded).unwrap(), 5);
         // A row of a document without its revision is not staged.
         let mut unrevised = change.clone();
         unrevised.source_revision = None;
@@ -819,15 +821,20 @@ mod tests {
         let container = page.tokens.container("space-1").unwrap();
         assert_eq!(columns.readers[0][..], [reader.clone(), container]);
         assert_eq!(columns.readers[2][..], *std::slice::from_ref(&reader));
+        // A section none of whose readers its document names is read by nobody.
+        assert!(columns.readers[4].is_empty());
         // The chunks of a section hold its tokens once.
         assert!(Arc::ptr_eq(&columns.readers[0], &columns.readers[1]));
         assert!(Arc::ptr_eq(&columns.readers[2], &columns.readers[3]));
         let permission = (page.tokens)
             .readers(&change.readers, &change.containers)
             .unwrap();
-        let own = Some(vec![reader, page.tokens.token("usr:outside").unwrap()]);
+        let outside = page.tokens.token("usr:outside").unwrap();
+        let own = Some(vec![reader, outside.clone()]);
         let rows = columns.readers.iter().zip(&columns.metadata);
-        for ((readers, row), own) in rows.zip([None, None, own.clone(), own]) {
+        let owns = [None, None, own.clone(), own, Some(vec![outside])];
+        assert_eq!(columns.metadata.len(), owns.len());
+        for ((readers, row), own) in rows.zip(owns) {
             let metadata: serde_json::Value = serde_json::from_str(row).unwrap();
             assert_eq!(
                 metadata["_fyrr"]["permission"]["readers"],
