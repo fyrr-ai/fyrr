@@ -57,7 +57,7 @@ async fn kind_host(
 /// Starts a provider host for a discovery worker, which reports why it could
 /// not as a closed code.
 pub(crate) async fn start_host() -> Result<Host, StartError> {
-    Host::start(&[]).await
+    Host::start(&Credentials::default()).await
 }
 
 /// Runs one sync kind of one source in a host no other kind uses

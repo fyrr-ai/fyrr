@@ -9,6 +9,20 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- **Breaking:** a provider host no longer inherits the writer's whole
+  environment. A variable reaches it when its name is on an allow-list for
+  Python and the network (`PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`,
+  `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, proxy and CA-bundle variables, and every
+  name starting with `LC_` or `PYTHON`, by name alone) or when the host's own
+  source references it in `settings` or `scope`. The writer's own
+  `FYRR_WORKER_RESULT`, `FYRR_WORKER_MEMORY` and `FYRR_WRITER_EMBEDDING_CAP`
+  never pass; see
+  [how a provider runs](docs/connectors/authoring.md#how-a-provider-runs).
+  Compatibility: give deployment secrets names outside the list. Python and a
+  provider's imports must work with the list alone, since the standalone
+  workers that list providers or read their metadata have no source; the
+  supported way to pass a variable a sync needs, such as `AWS_*`, is a
+  reference in a `Secret` field the provider declares (#1113).
 - `writer serve` logs a failed maintenance turn with its namespace and the
   closed code of the error: `writer_service event=maintenance_failed
   namespace=NAME code=CODE`, with `cause=CATEGORY` for storage errors as other

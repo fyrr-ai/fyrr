@@ -22,6 +22,7 @@
 use super::interpreter;
 use super::ipc;
 use super::wire::{Kind, PROTOCOL_VERSION, WireError, read_frame, write_frame};
+use crate::secrets::Credentials;
 use crate::worker::RESULT_MAX_BYTES;
 use arrow_array::RecordBatch;
 use fyrr_core::connector::SyncKind;
@@ -148,12 +149,52 @@ const CONTROL_MAX: u64 = RESULT_MAX_BYTES as u64;
 /// the names the host refuses ([`fyrr_core::config::host_env_refusal`]).
 const ENV_MAX_VARIABLES: usize = 256;
 const ENV_MAX_VALUE: usize = 1 << 20;
-/// Environment of the worker itself that the provider process never needs.
+/// The worker's environment a host inherits whatever its source references:
+/// what running Python and reaching the network need. A trailing `*` matches a
+/// prefix by name alone. Every other variable of the worker (the deployment's
+/// keys, storage credentials, another source's references) stays out of the
+/// host unless its source references it.
+const INHERITED_ENV: [&str; 21] = [
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_*",
+    "TZ",
+    "TMPDIR",
+    "VIRTUAL_ENV",
+    "PYTHON*",
+    "LD_LIBRARY_PATH",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+];
+
+/// The worker's own variables, which no host gets, whatever its source
+/// references.
 const WORKER_ONLY_ENV: [&str; 3] = [
     "FYRR_WORKER_RESULT",
     "FYRR_WORKER_MEMORY",
     "FYRR_WRITER_EMBEDDING_CAP",
 ];
+
+/// Whether `name` is on [`INHERITED_ENV`].
+fn inherited(name: &str) -> bool {
+    INHERITED_ENV
+        .iter()
+        .any(|entry| match entry.strip_suffix('*') {
+            Some(prefix) => name.starts_with(prefix),
+            None => name == *entry,
+        })
+}
 
 /// Whether the host would take these credentials: names within the rules of
 /// `fyrr-core`, which `config check` applies to the references of a
@@ -343,13 +384,14 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    /// Starts a host and waits for its handshake. `credentials` reach the
-    /// provider's environment only after the host is running, in a message
-    /// that is bounded and never echoed. Their names are removed from the
-    /// environment the host inherits, so neither a value this process also
-    /// exports under such a name nor the credential is in the host's initial
+    /// Starts a host and waits for its handshake. It inherits the variables
+    /// on [`INHERITED_ENV`] and those `credentials` names as inherited, and
+    /// nothing else of this process's environment. The stored credentials
+    /// reach the provider's environment only after the host is running, in a
+    /// message that is bounded and never echoed: neither they nor a value this
+    /// process exports under one of their names are in the host's initial
     /// environment (`/proc/<pid>/environ`).
-    pub(super) async fn start(credentials: &[(String, String)]) -> Result<Self, StartError> {
+    pub(super) async fn start(credentials: &Credentials) -> Result<Self, StartError> {
         let python = interpreter::resolve().map_err(|_| StartError::PythonUnavailable)?;
         Self::start_with(python, credentials).await
     }
@@ -357,14 +399,18 @@ impl Host {
     /// [`Host::start`] with the interpreter chosen by the caller, which tests use.
     pub(super) async fn start_with(
         python: std::path::PathBuf,
-        credentials: &[(String, String)],
+        credentials: &Credentials,
     ) -> Result<Self, StartError> {
-        if !acceptable(credentials) {
+        if !acceptable(&credentials.stored) {
             return Err(StartError::Failed);
         }
-        let names: Vec<&str> = credentials.iter().map(|(name, _)| name.as_str()).collect();
-        let mut host = Self::spawn(python, &entry(MIN_PYTHON), &[], &names).await?;
-        host.set_environment(credentials).await?;
+        let keep = |name: &str| {
+            (inherited(name) || credentials.inherited.iter().any(|kept| kept == name))
+                && !credentials.stored.iter().any(|(stored, _)| stored == name)
+                && !WORKER_ONLY_ENV.contains(&name)
+        };
+        let mut host = Self::spawn(python, &entry(MIN_PYTHON), &[], keep).await?;
+        host.set_environment(&credentials.stored).await?;
         Ok(host)
     }
 
@@ -375,19 +421,18 @@ impl Host {
         python: std::path::PathBuf,
         entry: &[S],
         environment: &[(String, String)],
-        unset: &[&str],
     ) -> Result<Self, StartError> {
-        Self::spawn(python, entry, environment, unset).await
+        Self::spawn(python, entry, environment, inherited).await
     }
 
     /// Starts `python` with the arguments `entry`, whose stdin is the socket
-    /// and whose environment is this process's, without the worker's own
-    /// variables and without `unset`, plus `environment`.
+    /// and whose environment is the variables of this process's that `keep`
+    /// names, plus `environment`.
     async fn spawn<S: AsRef<std::ffi::OsStr>>(
         python: std::path::PathBuf,
         entry: &[S],
         environment: &[(String, String)],
-        unset: &[&str],
+        keep: impl Fn(&str) -> bool,
     ) -> Result<Self, StartError> {
         // Only this end is non-blocking, for Tokio: the host's stays blocking.
         let (stream, theirs) = StdUnixStream::pair().map_err(|_| StartError::Failed)?;
@@ -401,8 +446,11 @@ impl Host {
             .stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs)))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for name in WORKER_ONLY_ENV.iter().chain(unset) {
-            command.env_remove(name);
+        command.env_clear();
+        for (name, value) in std::env::vars_os() {
+            if name.to_str().is_some_and(&keep) {
+                command.env(name, value);
+            }
         }
         for (name, value) in environment {
             command.env(name, value);
@@ -768,7 +816,7 @@ os._exit(0)
         ));
         let _ = std::fs::remove_file(&pid_file);
         let env = vec![("PID_FILE".to_owned(), pid_file.display().to_string())];
-        let host = Host::launch(python, &["-P", "-c", script], &env, &[])
+        let host = Host::launch(python, &["-P", "-c", script], &env)
             .await
             .unwrap();
         let desc_pid: u32 = std::fs::read_to_string(&pid_file)

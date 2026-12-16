@@ -428,6 +428,29 @@ what a provider author can observe:
   `RuntimeError("host_callback_failed")`. When the worker refuses a request
   (a storage failure), catching the error and carrying
   on never lets the run count as a complete read.
+- **The environment holds an allow-list and the source's references.**
+  A variable of the writer reaches `os.environ` when its name is on the list
+  or when the source's `settings` and `scope` reference it
+  (`{ env = "NAME" }`). The list: `PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`,
+  `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`
+  and `ALL_PROXY` in both cases, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and every name starting with `LC_`
+  or `PYTHON` (by name alone, whatever it holds). The writer's own
+  variables never pass, whatever a source references (the list is in
+  [worker isolation](../security.md#worker-isolation)). The standalone
+  workers that list providers or read their metadata have no source, so their
+  hosts get the list alone: Python and your module's imports must work with
+  it. A sync host calls your metadata function too, after its source's
+  references are in place. Nothing else of the writer's environment is in a
+  provider's `os.environ`; the host still runs as the writer's user and can
+  read what that user can read. The supported way to receive a variable
+  during a sync is a `Secret` field in your `Settings` or `Scope`, which the
+  operator sets to `{ env = "NAME" }`; a source refuses keys your schema
+  lacks. A referenced variable is inherited even if your provider never calls
+  `reveal()`. Libraries that read variables on their own
+  (`GOOGLE_APPLICATION_CREDENTIALS`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
+  `AWS_ROLE_ARN`, `AWS_REGION`, `KRB5*`, `OPENSSL_CONF`, `NETRC`,
+  `XDG_CACHE_HOME`) see them only that way.
 - **Credentials are in `os.environ` before the SDK imports your provider**,
   set by the host from the stored credentials the source references, and
   never in its initial environment (`/proc/<pid>/environ`). Start-up code
