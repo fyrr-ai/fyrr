@@ -8,11 +8,13 @@ cd "$ROOT"
 
 LOCAL=0
 PREBUILT=0
+NO_DOCKER=0
 for arg in "$@"; do
   case "$arg" in
     --local) LOCAL=1 ;;
     --prebuilt) PREBUILT=1 ;;
-    *) die "usage: scripts/doctor [--local] [--prebuilt]" ;;
+    --no-docker) NO_DOCKER=1 ;;
+    *) die "usage: scripts/doctor [--local] [--prebuilt] [--no-docker]" ;;
   esac
 done
 
@@ -73,7 +75,8 @@ fi
 for tool in readelf; do
   if command -v "$tool" >/dev/null; then ok "$tool: $(command -v "$tool")"; else bad "$tool is not installed (binutils)"; fi
 done
-if ((!LOCAL)); then
+# Unlike --local, --no-docker keeps the tool version checks mandatory.
+if ((!LOCAL && !NO_DOCKER)); then
   if command -v docker >/dev/null; then ok "docker: $(command -v docker)"; else bad "docker is not installed"; fi
   if docker compose version >/dev/null 2>&1; then ok "docker compose (scripts/images)"; else warn "docker compose missing; scripts/images needs it"; fi
 
