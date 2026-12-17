@@ -166,7 +166,9 @@ fyrr writer serve                 # keeps running: sources and the directory on 
 
 `writer serve` pulls the directory every `identity.directory.sync_interval`
 (15 minutes) and publishes changes by the next successful pull and commit;
-a membership change made during a pull may wait for the following pull. A stop
+a membership change made during a pull may wait for the following pull.
+Document writes can finish during a Keycloak read. The directory then
+publishes after any write group in progress. A stop
 of `writer serve` ends a Keycloak pull's reads and releases the namespace lease;
 a snapshot file being read is read to its end first, and a publication under
 way is finished, before the service exits.

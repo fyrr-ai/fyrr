@@ -1,11 +1,6 @@
-# `writer serve` pulls its directory in the configured namespace's task; a stop
-# ends the pull's read. While the pull holds the lease, a write to the configured
-# namespace waits for it, as on main; one to another namespace no longer has to
-# (#892). Their answers and every storage request of the service's life equal
-# main's.
-#
-# The Keycloak realm answers each membership request 4 s late: with one user
-# the page and the count hold the lease for about 8 s.
+# Both writes can finish during the scheduled Keycloak read. Keep the
+# service running until the directory has also published on both builds.
+# One user takes about 8 s for the membership page and the count.
 
 [fixture]
 sources = false
@@ -59,12 +54,18 @@ http = { async = "other", method = "POST", path = "/v1/namespaces/diff-other/doc
 snapshot = false
 
 [[step]]
+name = "history during the membership read"
+sleep = 3
+snapshot_parts = ["history","identity"]
+
+[[step]]
 name = "the other namespace's answer"
 collect = "other"
 snapshot = false
 
 [[step]]
 name = "the configured namespace's answer"
+sleep = 7
 collect = "held"
 
 # Every storage request of the service's life, the pull's included.
@@ -84,3 +85,19 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(stop the writer \| requests by kind GET dataset\.lance: 73 -> 68|stop the writer \| requests by kind GET namespaces: 83 -> 78|stop the writer \| requests by kind PUT dataset\.lance: 64 -> 63|stop the writer \| requests by kind PUT namespaces: 71 -> 70)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^history during the membership read \| (state\.head\.content\.(lance_version: null -> 12|sequence: null -> 1)|state\.history: \[\] -> \["#1 v12 rows=1 files=19 deletions=0 "\])$'
+why = "The first write publishes while the provider still holds the membership read."
+
+[[expect]]
+match = '^stop the writer \| (request GET ok|requests by kind GET) head\.json: 5 -> 3$'
+why = "The local committer shares the pull's lease and current head."
+
+[[expect]]
+match = '^stop the writer \| (request PUT ok|requests by kind PUT) head\.json: 6 -> 4$'
+why = "The local committer skips a second acquisition and release."
+
+[[expect]]
+match = '^stop the writer \| (request GET ok (directory/1|identity/2)-\{hex\}\.json: 1 -> 0|requests by kind GET (directory: 1 -> 0|identity: 2 -> 1))$'
+why = "The write finishes before the pull publishes the new directory and identity."

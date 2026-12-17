@@ -523,7 +523,6 @@ impl Task {
 
     /// One round, as the one loop before ran it for each namespace, and the decision on a turn
     /// after it. Returns whether it stops.
-    #[allow(clippy::print_stderr)]
     async fn round(
         &mut self,
         round: Round,
@@ -556,43 +555,7 @@ impl Task {
                 let contended = || scheduler.contended(name);
                 crate::commit::direct(&config, &mut self.queue, one_group, stop, &contended).await
             };
-            let failed = tick.is_err();
-            let outcome = match tick {
-                Ok(tick) => {
-                    let outcome = if tick.published { "published" } else { "idle" };
-                    eprintln!("writer_service event={outcome}");
-                    // The tick judged this from the manifest it read anyway. Of writes that
-                    // gave up it read none.
-                    if shared.config.writer.serve.maintenance
-                        && (tick.published
-                            || tick.maintenance.any()
-                            || matches!(round, Round::Timer))
-                    {
-                        self.note(&tick.maintenance);
-                    }
-                    if tick.published {
-                        fyrr_reader::metrics::observe(
-                            &crate::telemetry::COMMIT_DURATION,
-                            &[],
-                            began.elapsed(),
-                        );
-                    }
-                    outcome
-                }
-                Err(WriterError::CommitterBusy) => {
-                    eprintln!("writer_service event=committer_busy");
-                    "busy"
-                }
-                Err(error) => {
-                    eprintln!(
-                        "writer_service event=commit_failed code={}{}",
-                        error.as_str(),
-                        error.cause_field()
-                    );
-                    "failed"
-                }
-            };
-            fyrr_reader::metrics::add(&crate::telemetry::COMMIT_ROUNDS, &[("outcome", outcome)], 1);
+            let failed = self.record(tick, began, &round);
             if stop.load(Ordering::Acquire) {
                 return true;
             }
@@ -620,6 +583,52 @@ impl Task {
             self.queue.end_after(false, maintain_elapsed);
         }
         false
+    }
+
+    /// Record the round, remember its maintenance and return whether the commit failed.
+    #[allow(clippy::print_stderr)]
+    fn record(
+        &mut self,
+        tick: crate::Result<crate::commit::Tick>,
+        began: std::time::Instant,
+        round: &Round,
+    ) -> bool {
+        let failed = tick.is_err();
+        let outcome = match tick {
+            Ok(tick) => {
+                let outcome = if tick.published { "published" } else { "idle" };
+                eprintln!("writer_service event={outcome}");
+                // The tick judged this from the manifest it read anyway. Of writes that
+                // gave up it read none.
+                if self.shared.config.writer.serve.maintenance
+                    && (tick.published || tick.maintenance.any() || matches!(round, Round::Timer))
+                {
+                    self.note(&tick.maintenance);
+                }
+                if tick.published {
+                    fyrr_reader::metrics::observe(
+                        &crate::telemetry::COMMIT_DURATION,
+                        &[],
+                        began.elapsed(),
+                    );
+                }
+                outcome
+            }
+            Err(WriterError::CommitterBusy) => {
+                eprintln!("writer_service event=committer_busy");
+                "busy"
+            }
+            Err(error) => {
+                eprintln!(
+                    "writer_service event=commit_failed code={}{}",
+                    error.as_str(),
+                    error.cause_field()
+                );
+                "failed"
+            }
+        };
+        fyrr_reader::metrics::add(&crate::telemetry::COMMIT_ROUNDS, &[("outcome", outcome)], 1);
+        failed
     }
 
     /// A round of its writes that only gives back a lease asked for, no write to its namespace
@@ -657,11 +666,12 @@ impl Task {
         let shared = self.shared.clone();
         // A stop ends the pull's read and releases the lease; an error of its publication is
         // logged as without a stop.
-        let pulled = async {
-            let pulled = crate::directory_pull::pull_until(
+        self.pulling(async |task| {
+            let pulled = crate::directory_pull::pull_during(
                 &shared.config,
                 shared.timeout,
                 Some(&shared.stop_admin),
+                |lease, done| task.write_during_pull(lease, done),
             );
             if let Err(error) = pulled.await {
                 eprintln!(
@@ -670,19 +680,58 @@ impl Task {
                     error.cause_field()
                 );
             }
-        };
-        self.pulling(pulled).await;
+        })
+        .await;
+    }
+
+    /// Only the configured namespace runs pulls. As in a normal write round, it
+    /// needs no publication permit. Maintenance resumes after the pull releases.
+    async fn write_during_pull(
+        &mut self,
+        lease: Arc<crate::lease::LeaseGuard>,
+        done: CancellationToken,
+    ) {
+        let shared = self.shared.clone();
+        if !shared.config.writer.serve.committer || self.queue.asks() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                () = done.cancelled() => return,
+                () = self.queue.ready() => {}
+            }
+            if !self.queue.due_now() {
+                continue;
+            }
+            let began = std::time::Instant::now();
+            let contended = || done.is_cancelled() || shared.scheduler.contended(&self.name);
+            let result = crate::commit::direct::direct_with(
+                &shared.config,
+                &mut self.queue,
+                self.run.as_ref().is_some_and(Run::next_step),
+                &shared.stop,
+                &contended,
+                Some(lease.clone()),
+            )
+            .await;
+            let failed = self.record(result, began, &Round::Writes);
+            self.queue.end(failed);
+            if failed || shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+        }
     }
 
     /// Runs `pull` between two rounds, with its place, if it has one, skipped meanwhile.
-    async fn pulling(&mut self, pull: impl std::future::Future<Output = ()>) {
+    async fn pulling(&mut self, pull: impl AsyncFnOnce(&mut Self)) {
         let shared = self.shared.clone();
         if self.place.is_some() {
             shared.scheduler.ready(&self.name, Readiness::Pulling);
         }
         {
             let _pull = shared.between_rounds().await;
-            pull.await;
+            pull(self).await;
         }
         if self.place.is_some() {
             self.update(false);
@@ -850,7 +899,7 @@ pub(super) mod tests {
         task.maintain(false).await;
         assert!(task.place.is_some(), "it waits for the permit");
         assert!(scheduler.maintain("other").is_none());
-        task.pulling(async { drop(holder) }).await;
+        task.pulling(async |_| drop(holder)).await;
         let other = scheduler.maintain("other");
         assert!(
             other.is_some(),

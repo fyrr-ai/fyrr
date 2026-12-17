@@ -90,7 +90,11 @@ of a source's cursor expires one minute after its last renewal.
 
 ### `[writer.maintenance]`, `[writer.serve]`
 
-Each namespace runs its writes, directory pull and maintenance in sequence.
+Each namespace publishes changes in sequence. While `writer serve` reads
+Keycloak, its own document queue can publish using the same namespace
+lease. When the read finishes, the directory goes next, after any group
+already in progress. Other processes, writes that need a schema change,
+and maintenance still wait for the lease.
 Across namespaces, the write API can publish in two other namespaces alongside
 the configured namespace. Up to two namespaces can run maintenance at once.
 With one runtime worker, each limit falls to one. The oldest eligible writes

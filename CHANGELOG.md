@@ -14,6 +14,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- `fyrr writer serve` can publish document writes to the configured namespace
+  during a scheduled Keycloak read. A revocation can wait for the write
+  group in progress when the read finishes.
 - Concurrent `aggregate` results share a 256 MiB limit outside
   `reader.memory_max_bytes` through send or disconnect. A result that
   cannot fit returns `busy` (HTTP 503) without partial groups. Retry

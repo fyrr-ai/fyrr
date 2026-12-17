@@ -1,9 +1,5 @@
-# From the review of #865 (Astra): a publication of another namespace is under
-# way, held 18 s, when the pull ends. On main the loop stood during the pull and
-# served the configured namespace's waiting write first. With one task per
-# namespace (#892) the configured task takes no publication permit: its write is
-# published as the pull ends, while the other namespace's publication is still
-# blocked, as on main.
+# A publication in another namespace stalls for 18 s. The configured
+# namespace must publish its own write and directory without waiting for it.
 
 [fixture]
 sources = false
@@ -81,3 +77,15 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(stop the writer \| requests by kind GET dataset\.lance: 73 -> 68|stop the writer \| requests by kind GET namespaces: 83 -> 78|stop the writer \| requests by kind PUT dataset\.lance: 64 -> 63|stop the writer \| requests by kind PUT namespaces: 71 -> 70)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^stop the writer \| (request GET ok|requests by kind GET) head\.json: 5 -> 3$'
+why = "The local committer shares the pull's lease and current head."
+
+[[expect]]
+match = '^stop the writer \| (request PUT ok|requests by kind PUT) head\.json: 6 -> 4$'
+why = "The local committer skips a second acquisition and release."
+
+[[expect]]
+match = '^stop the writer \| (request GET ok (directory/1|identity/2)-\{hex\}\.json: 1 -> 0|requests by kind GET (directory: 1 -> 0|identity: 2 -> 1))$'
+why = "The write finishes before the pull publishes the new directory and identity."

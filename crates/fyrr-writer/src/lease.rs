@@ -218,8 +218,8 @@ enum HeadStatus {
 struct HeldHead {
     held: HeldLease<ServingHead>,
     status: HeadStatus,
-    /// Whether `LeaseGuard::publish` has already committed a head under this lease.
-    published: bool,
+    /// Successful publications by this holder, excluding renewals.
+    publications: u64,
 }
 
 /// The head with no live lease on it, as this build writes it, and the version a
@@ -285,7 +285,7 @@ impl Held {
         Ok(held)
     }
 
-    /// The lease of a caller that publishes no content.
+    /// Acquire without starting a scan of the served content.
     pub(crate) async fn acquire_unscanned(config: &Config) -> Result<Self> {
         let lease = LeaseGuard::acquire(config).await?;
         let keepalive = lease.keepalive();
@@ -369,9 +369,9 @@ impl LeaseGuard {
         held.with(body).await
     }
 
-    /// `body` under the lease, for a caller that publishes no content: rights,
-    /// secrets, sources, the switches of a namespace, its deletion. It scans
-    /// no sidecar. A restore takes it too: it scans what it publishes.
+    /// Run `body` without starting a sidecar scan for a change to rights,
+    /// secrets, sources, namespace switches or deletion. A restore scans
+    /// what it publishes. A pull starts a scan only if it serves a write.
     pub(crate) async fn with_unscanned<T, E, F, Fut>(config: &Config, body: F) -> Result<T, E>
     where
         E: From<WriterError>,
@@ -425,7 +425,7 @@ impl LeaseGuard {
             state: Mutex::new(HeldHead {
                 held,
                 status: HeadStatus::Live,
-                published: false,
+                publications: 0,
             }),
         }))
     }
@@ -521,7 +521,7 @@ impl LeaseGuard {
         let _publishing = step::enter_critical()?;
         self.write(&mut state, head, HeadWriteStage::Publish)
             .await?;
-        state.published = true;
+        state.publications += 1;
         Ok(())
     }
 
@@ -533,7 +533,11 @@ impl LeaseGuard {
 
     /// Whether this lease has already committed a publication to `head.json`.
     pub(crate) async fn published(&self) -> bool {
-        self.state.lock().await.published
+        self.publications().await != 0
+    }
+
+    pub(crate) async fn publications(&self) -> u64 {
+        self.state.lock().await.publications
     }
 
     async fn write(

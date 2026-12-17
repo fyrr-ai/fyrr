@@ -1,10 +1,23 @@
 # Directory pulls and write latency
 
-Keep the namespace lease from the start of the directory read through
-publication. The lease orders pulls across processes, even when the most
-recent pull makes no change to the directory. A separate lock for pulls
-alone would let a write start during the read and delay a revocation when
-the read finishes.
+The scheduled Keycloak pull keeps the namespace lease from the start of
+its read through publication. While the provider answers, the same service
+can publish queued document writes under that lease. The lease still orders
+pulls across processes, even when the most recent pull changes nothing.
+
+The service polls the read first. Once the read ends, no new group starts.
+A group in progress finishes before the pull uses the latest head to
+publish rights. If a write loses the lease, the pull cannot publish over
+the new holder. A stop cancels the read and lets a publication finish.
+Manual commands, schema changes and maintenance still need their own lease.
+
+With the same 4 s membership delay on both builds, the configured
+namespace's HTTP write took 7.01–7.03 s on `4bb6d0c4a` and 0.19–0.21 s
+with the shared lease. The other namespace's write took 0.19–0.25 s
+across both builds. These were three trials per build on local storage
+with the two writes in `serve-directory-pull-writes`. The service made
+377 storage requests instead of 383, including four head writes instead
+of six. Both builds published the same directory and documents.
 
 ## What makes a write wait
 
@@ -66,8 +79,9 @@ a crash a successor could replace an expired reservation. A process
 resuming with an old head could no longer publish over that change.
 
 This would require a compatible rollout to all writers. It would also
-leave a completed pull waiting behind an in-flight write. Until that
-delay can be ruled out, retain the current lease.
+leave a completed pull waiting behind an in-flight write. Sharing the
+current lease within one process allows that overlap without a format
+change.
 
 Any replacement must test two processes with both changed and unchanged
 newer reads, a pause past expiry, and a stop during read and publication.

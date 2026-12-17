@@ -200,16 +200,35 @@ async fn identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_
     // The first tick of the directory timer starts a pull, which waits for Keycloak.
     let mut writer = Writer::start_with(&config, &root, address, &token).await;
     keycloak.arrived(1);
+    let blocked = std::time::Instant::now();
+    // The local queue publishes under the pull's lease while another process stays fenced.
+    let update = json!({"upserts":[{"id":"during", "text":"during", "vector":vector(0, 1024)}]});
+    let answer = tokio::time::timeout(
+        Duration::from_secs(10),
+        writer.post(WRITE_KEY, "dense-fixture", &update),
+    )
+    .await
+    .expect("a document write waited for the blocked Keycloak read");
+    assert_eq!(answer, (200, json!({"upserted": 1, "deleted": 0})));
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    assert!(matches!(
+        fyrr_writer::lease::LeaseGuard::acquire(&loaded.config).await,
+        Err(fyrr_writer::WriterError::CommitterBusy)
+    ));
     Command::new("kill")
         .args(["-TERM", &writer.child.id().to_string()])
         .status()
         .unwrap();
-    // It stops at the read's own timeout.
-    exits(&mut writer, Duration::from_secs(14)).await;
-    let loaded = fyrr_core::config::load(&config).unwrap();
+    // Include the write in the original deadline, before Keycloak's request timeout.
+    exits(
+        &mut writer,
+        Duration::from_secs(14).saturating_sub(blocked.elapsed()),
+    )
+    .await;
     let lease = fyrr_writer::lease::LeaseGuard::acquire(&loaded.config)
         .await
         .expect("the stopped pull released the lease");
+    assert!(lease.head().await.unwrap().content.is_some());
     lease.release().await.unwrap();
     keycloak.open(true);
     drop(writer);
