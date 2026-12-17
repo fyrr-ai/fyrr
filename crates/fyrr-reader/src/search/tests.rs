@@ -3252,6 +3252,19 @@ async fn vector_filter_reuses_the_mask_unless_every_physical_row_is_selected() {
         assert!(Arc::ptr_eq(&loaded, &selected));
         assert_eq!(Arc::strong_count(&selected), 2);
     }
+    // A residual scan can restrict reads to two runs of two rows.
+    // The same number of scattered rows must keep the original scan.
+    assert!(filtered_vectors::clustered(&full, 4));
+    assert!(!filtered_vectors::clustered(
+        &mask(&[0, 2, second, second + 2]),
+        2
+    ));
+    let mut unknown = RowAddrTreeMap::new();
+    unknown.insert_fragment(7);
+    assert!(!filtered_vectors::clustered(
+        &RowAddrMask::from_allowed(unknown),
+        2
+    ));
     // A flat masked scan needs only the second fragment. Stable row IDs
     // do not identify their physical fragment.
     let sparse = mask(&[second + 1]);
