@@ -485,6 +485,16 @@ square root of the rows the probes inspect (at most the selected rows),
 bounded between four and sixteen times the 75 candidates. A request filter can
 deepen it to sixteen times ([dense search under a request filter](#dense-search-under-a-request-filter)).
 
+For an unfiltered one-bit cosine search with access to every indexed row
+and no unindexed tail, the reader can fetch fewer stored vectors from that
+pool. It keeps at least 300 candidates, all estimated distances within
+`4 / sqrt(dimensions)` of the 75th distance in relative terms, and ties at
+the new boundary. For example, at 1,024 dimensions the margin is 12.5%.
+This heuristic can miss neighbors when the index underestimates their rank.
+If all rescored rows qualify at the exact cutoff, the reader retries with
+the original pool. Setting `rescore_candidates` disables the reduction.
+Partition routing and explicit exact searches are unchanged.
+
 ### `[namespace]` vector index
 
 | Key | Default | Meaning |
