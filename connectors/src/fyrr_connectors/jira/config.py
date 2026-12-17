@@ -107,8 +107,18 @@ class Scope(ConfigModel):
 
     def matches(self, issue):
         fields = issue["fields"]
+        if self.labels:
+            raw = fields.get("labels")
+            if raw is None:
+                labels: tuple[str, ...] | list[str] = ()
+            elif isinstance(raw, list):
+                labels = [v for v in raw if isinstance(v, str)]
+            else:
+                raise ValueError("jira_issue_labels_invalid")
+        else:
+            labels = ()
         return (
             (not self.projects or int(fields["project"]["id"]) in self.projects)
             and (not self.issue_types or int(fields["issuetype"]["id"]) in self.issue_types)
-            and (not self.labels or bool(set(fields["labels"]) & set(self.labels)))
+            and (not self.labels or bool(set(labels) & set(self.labels)))
         )
