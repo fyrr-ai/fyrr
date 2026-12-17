@@ -13,13 +13,15 @@ pub(super) struct ProbePlan {
     /// Probe targets are multiplied by `scale.0 / scale.1` (at least 1).
     pub(super) scale: (u128, u128),
     shortlist: usize,
+    adaptive: bool,
 }
 
 impl ProbePlan {
-    pub(super) fn unfiltered(shortlist: usize) -> Self {
+    pub(super) fn unfiltered(shortlist: usize, adaptive: bool) -> Self {
         Self {
             scale: (1, 1),
             shortlist,
+            adaptive,
         }
     }
 
@@ -54,7 +56,11 @@ impl ProbePlan {
             .sum();
         let index = probed_rows * code_bytes + shortlist as u128 * vector_bytes;
         let exact = selected * vector_bytes;
-        (index < exact).then_some(Self { scale, shortlist })
+        (index < exact).then_some(Self {
+            scale,
+            shortlist,
+            adaptive: false,
+        })
     }
 
     pub(super) fn target(&self, map: &PartitionMap, nprobes: usize) -> u64 {
@@ -239,6 +245,26 @@ pub(super) fn shortlisted(
     let pool = if flat(&rows, k) { deepest } else { shortlist };
     rows.truncate(pool);
     (rows, pool)
+}
+
+/// One-bit distance estimates are noisier in fewer dimensions. Keep a relative
+/// margin on the whole fusion window, plus at least the usual four windows.
+/// This is a recall heuristic, not a bound on the quantization error.
+pub(super) fn rescore_prefix(ranked: &[(u64, f32)], k: usize, dimensions: u32) -> usize {
+    let minimum = k * RESCORE_INITIAL;
+    if ranked.len() <= minimum
+        || !ranked[0].1.is_sign_positive()
+        || !ranked[ranked.len() - 1].1.is_finite()
+    {
+        return ranked.len();
+    }
+    let cutoff = f64::from(ranked[k - 1].1);
+    if cutoff <= 0.0 {
+        return ranked.len();
+    }
+    let limit = cutoff * (1.0 + 4.0 / f64::from(dimensions).sqrt());
+    let threshold = limit.max(f64::from(ranked[minimum - 1].1));
+    ranked.partition_point(|&(_, distance)| f64::from(distance) <= threshold)
 }
 
 /// The rows of the unindexed tail that `selected` admits, as many as a count
@@ -642,14 +668,16 @@ impl PreparedReader {
         }
         let maps = maps?;
         let nprobes = self.namespace.config.vector_nprobes();
-        let mut shortlist = k * RESCORE_INITIAL;
         // Filter cost and flat-distance expansion keep their own pool. A tie
         // at the cutoff can still widen an explicitly chosen initial depth.
         if self.current.filter.is_none()
             && let Some(depth) = self.namespace.config.vector_search().rescore_candidates
         {
-            shortlist = depth;
-        } else if self.published().settings().dense_rq_bits == 1 {
+            return Some(ProbePlan::unfiltered(depth, false));
+        }
+        let published = self.published();
+        let mut shortlist = k * RESCORE_INITIAL;
+        if published.settings().dense_rq_bits == 1 {
             // One-bit distances rank a growing pool less precisely. Grow the exact
             // rescore pool sublinearly with the rows the probes inspect, up to the
             // depth that the tie expansion could already reach. An index whose partitions follow its
@@ -660,9 +688,15 @@ impl PreparedReader {
             shortlist = inspected.isqrt().clamp(shortlist, k * RESCORE_MAXIMUM);
         }
         if self.current.filter.is_none() {
-            return Some(ProbePlan::unfiltered(shortlist));
+            // Keep the full pool for partial grants. An earlier probe stop
+            // must never rescore more rows than probe_widening = 1.
+            let adaptive = shortlist > DENSE_CANDIDATES * RESCORE_INITIAL
+                && maps
+                    .iter()
+                    .all(|map| map.admitted_rows() == map.indexed_rows)
+                && published.settings().dense_metric == fyrr_core::config::DenseMetric::Cosine;
+            return Some(ProbePlan::unfiltered(shortlist, adaptive));
         }
-        let published = self.published();
         ProbePlan::filtered(
             maps,
             eligible as u64,
@@ -752,7 +786,11 @@ impl PreparedReader {
                         if let Some(lane) = observed_dense(telemetry) {
                             lane.widened = true;
                         }
-                        plan.shortlist = next;
+                        // On a tie restore the original pool before widening it.
+                        plan.adaptive = false;
+                        if pool >= plan.shortlist {
+                            plan.shortlist = next;
+                        }
                         continue;
                     }
                 }
@@ -1413,7 +1451,12 @@ impl PreparedReader {
         }
         drain_result?;
         drop(batches);
-        let (ranked, pool) = shortlisted(candidates.into_iter().collect(), k, shortlist, deepest);
+        let (mut ranked, mut pool) =
+            shortlisted(candidates.into_iter().collect(), k, shortlist, deepest);
+        if plan.adaptive && ranked.len() == pool && admission.unindexed.iter().next().is_none() {
+            pool = rescore_prefix(&ranked, k, self.published().embedding().dimensions);
+            ranked.truncate(pool);
+        }
         let found = !ranked.is_empty();
         let mut result: BTreeSet<_> = ranked.into_iter().map(|(id, _)| id).collect();
         result.extend(

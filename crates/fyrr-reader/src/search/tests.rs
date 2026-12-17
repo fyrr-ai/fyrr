@@ -1531,6 +1531,26 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
         }
     }
     assert_eq!(cases, 3 * 10 * 4 * 2);
+
+    // At 1024 dimensions keep the whole relative margin, including ties,
+    // and never split the tie at the minimum four windows.
+    let prefix = |distances: &[f32], dimensions| {
+        let rows: Vec<_> = distances
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, d)| (i as u64, d))
+            .collect();
+        super::dense::rescore_prefix(&rows, 1, dimensions)
+    };
+    let spread = [2.0, 2.0, 2.1, 2.2, 2.25, 2.25, 2.4];
+    assert_eq!(prefix(&spread, 1024), 6);
+    assert_eq!(prefix(&spread, 256), 7);
+    let pairs = [0.1, 1., 1., 1., 1., 1., 1., 1.02, 1.04, 1.05].map(|distance| (0, distance));
+    assert_eq!(super::dense::rescore_prefix(&pairs, 2, 8192), 9);
+    assert_eq!(prefix(&[1., 2., 3., 4., 4., 5.], 1024), 5);
+    assert_eq!(prefix(&[0., 1., 2., 3., 4.], 1024), 5);
+    assert_eq!(prefix(&[1., 2., 3., 4., f32::NAN], 1024), 5);
 }
 
 /// The unindexed rows a request selects, counted from the bitmaps, are those a
@@ -2735,7 +2755,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     };
     reader.rows = selection(Some(Vec::new()), false);
     Arc::get_mut(&mut reader.generation).unwrap().roots = empty_roots();
-    let plan = super::dense::ProbePlan::unfiltered(40);
+    let plan = super::dense::ProbePlan::unfiltered(40, false);
 
     // Maps and matching roots are present, but `maps_enabled` is false.
     assert_eq!(
