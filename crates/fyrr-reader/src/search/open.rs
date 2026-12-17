@@ -434,6 +434,8 @@ impl PreparedReader {
             .reservation
             .upgrade(self.namespace.budget.permits.clone())?;
         self.generation = Arc::new(Generation {
+            public_rows: Default::default(),
+            public_route: Default::default(),
             roots: if old.reservation.warm() {
                 old.roots.clone()
             } else {

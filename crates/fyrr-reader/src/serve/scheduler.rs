@@ -498,10 +498,10 @@ impl Scheduler {
             self.running.push(tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let _pin = pin;
-                    let admitted = job.subject.as_ref();
+                    let read_storage = matches!(&job.access, RequestAccess::Authenticated(subject) if subject.read_storage);
                     reader
                         .mirror
-                        .start_request(admitted.is_some_and(|subject| subject.read_storage));
+                        .start_request(read_storage);
                     if let Err(code) = job.bind(&mut reader).await {
                         // Answer a timed-out binding before cleanup (#399 N126).
                         job.reply.refuse(code);
@@ -1071,7 +1071,7 @@ mod accounting_tests {
                 deadline: now + Duration::from_secs(10),
                 cancelled: CancellationToken::new(),
             },
-            subject: None,
+            access: RequestAccess::Stdio,
             response_claims: Arc::default(),
             strong: true,
             queued: Arc::new(std::sync::atomic::AtomicBool::new(queued)),
@@ -1345,7 +1345,7 @@ mod accounting_tests {
             caller
                 .call_json(
                     ToolCall::Report,
-                    Some(subject),
+                    crate::serve::RequestAccess::Authenticated(subject),
                     Instant::now(),
                     Arc::default(),
                     false,

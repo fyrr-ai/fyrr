@@ -148,12 +148,15 @@ pub(super) fn validate(config: &Config, error: &mut impl FnMut(&str, String)) {
 }
 
 impl Config {
-    /// `reader.http` is configured and nothing can authenticate its callers:
+    /// A private HTTP reader has no way to authenticate callers:
     /// neither `identity.oidc` nor an API key. The HTTP reader refuses to
     /// start then; the writer, which publishes identity for the same file, has
     /// no such need, so removing the last key stays a valid configuration.
     pub fn http_authentication_missing(&self) -> bool {
-        self.reader.http.is_some()
+        self.reader
+            .http
+            .as_ref()
+            .is_some_and(|http| !http.public_read)
             && self.identity.oidc.is_none()
             && self.identity.api_keys.is_empty()
     }

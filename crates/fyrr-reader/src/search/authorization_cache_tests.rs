@@ -953,6 +953,8 @@ async fn maps_come_with_the_first_dense_search(
     // and cancelling the leader does not cancel the sibling's walk or credit the
     // leader's next request with the remaining partition reads.
     let route = Arc::new(Generation {
+        public_rows: Default::default(),
+        public_route: Default::default(),
         roots: cold_reader.generation.roots.clone(),
         publication: cold_reader.generation.publication.clone(),
         reservation: cold_reader.generation.reservation.settled_for_test(true),

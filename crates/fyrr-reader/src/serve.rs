@@ -122,7 +122,7 @@ struct Job {
     request: ToolCall,
     reply: Reply,
     timing: RequestTiming,
-    subject: Option<crate::auth::AuthenticatedSubject>,
+    access: RequestAccess,
     response_claims: Arc<ResponseClaims>,
     /// Whether the call waits for a version check that started after it
     /// arrived (`consistency: "strong"`).
@@ -335,7 +335,7 @@ pub(crate) async fn cache_test_enqueue_for(
         .send(Job {
             request,
             reply: Reply::Mcp(reply, 0),
-            subject: Some(subject),
+            access: RequestAccess::Authenticated(subject),
             response_claims,
             strong: false,
             queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -373,7 +373,7 @@ mod stdio;
 use mcp::tool_error;
 use preparation::*;
 use request::execute;
-pub(crate) use request::{ToolCall, fit_search};
+pub(crate) use request::{RequestAccess, ToolCall, fit_search};
 pub(crate) use scheduler::{start, start_guarded};
 
 /// How the reader answers a namespace that asked for room in the mirror.

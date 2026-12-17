@@ -94,7 +94,9 @@ impl PreparedReader {
         self.refresh_authorization().await?;
         self.current.granted = true;
         // An HTTP request has no rights before its subject is bound.
-        if self.namespace.config.reader.http.is_some() && self.scope.principal().is_none() {
+        if self.current.public {
+            self.public_admission().await?;
+        } else if self.namespace.config.reader.http.is_some() && self.scope.principal().is_none() {
             return Err(AuthorizationUnavailable);
         }
         if rows && self.rows.complete().is_none() {
@@ -105,6 +107,78 @@ impl PreparedReader {
         let pin = pin?;
         self.stage(&mut telemetry, "admission", stage, before);
         Ok((start, before, telemetry, pin))
+    }
+
+    /// Public requests never resolve a principal. Both the writer's policy and
+    /// the pinned data must describe the one open API source.
+    fn check_public(&self, head: &ServingHead) -> Result<()> {
+        let config = &self.namespace.config;
+        self.check_publication(head)?;
+        self.check_pin(head)?;
+        if !config
+            .reader
+            .http
+            .as_ref()
+            .is_some_and(|http| http.public_read)
+            || config.namespace.name != head.namespace
+            || head.policy != self.head.policy
+            || head
+                .content
+                .as_ref()
+                .is_none_or(|p| p.publication_id != self.manifest.publication_id)
+            || self.policy.namespace != head.namespace
+            || self.policy.generation != head.policy.generation
+            || !self
+                .policy
+                .settings
+                .namespace
+                .write_api
+                .as_ref()
+                .is_some_and(|api| api.open)
+            || !self
+                .manifest
+                .settings
+                .namespace
+                .write_api
+                .as_ref()
+                .is_some_and(|api| api.open)
+            || !self.policy.fixed_grants.is_empty()
+            || !self.policy.retired_sources.is_empty()
+            || self
+                .policy
+                .row_acl_sequence
+                .is_some_and(|seq| self.manifest.sequence < seq)
+            || self
+                .manifest
+                .chains
+                .keys()
+                .any(|id| id != fyrr_core::connector::API_SOURCE_ID)
+        {
+            return Err(AuthorizationUnavailable);
+        }
+        Ok(())
+    }
+
+    async fn public_admission(&mut self) -> Result<()> {
+        let admission = self
+            .generation
+            .public_rows
+            .get_or_try_init(|| async {
+                let admission = self
+                    .flight(None, self.mirror.for_current_request())
+                    .admit(self.policy.clone(), Self::api_predicate())
+                    .await?;
+                // Chains alone cannot prove the contents of a copied dataset.
+                if content_rows(&self.dataset).await != Some(admission.admitted) {
+                    return Err(AuthorizationUnavailable);
+                }
+                Ok(admission)
+            })
+            .await?
+            .clone();
+        self.bind(admission);
+        self.settle_once().await;
+        Ok(())
     }
 
     /// Certifies the caller's grant without reading a row. Until
@@ -170,7 +244,7 @@ impl PreparedReader {
             cache
                 .admission_flights
                 .join_or_start(key, &self.namespace.admission_cache, |guard| {
-                    self.flight(guard, flight_mirror)
+                    self.flight(Some(guard), flight_mirror)
                         .admit(self.policy.clone(), predicate)
                         .boxed()
                 });
@@ -222,6 +296,36 @@ impl PreparedReader {
         {
             return Ok(());
         }
+        if self.current.public {
+            let started = Instant::now();
+            if !matches!(self.settle_roots().await, Ok(true)) {
+                return Ok(());
+            }
+            let generation = self.generation.clone();
+            let routed = generation
+                .public_route
+                .get_or_try_init(|| async {
+                    let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
+                    let result = self
+                        .flight(None, self.mirror.for_current_request())
+                        .route(
+                            admission.clone(),
+                            generation.roots.clone(),
+                            generation.reservation.clone(),
+                            started.elapsed(),
+                        )
+                        .await;
+                    self.fallback_probes = self.fallback_probes.max(result.fallback_probes);
+                    result.outcome?.ok_or(PartitionMapUnavailable)
+                })
+                .await;
+            match routed {
+                Ok(admission) => self.bind(admission.clone()),
+                Err(AuthorizationUnavailable) => return Err(AuthorizationUnavailable),
+                Err(_) => {}
+            }
+            return Ok(());
+        }
         let key = self.cache_key()?;
         // Another worker may have walked for this grant meanwhile.
         if let Some(admission) = self.cached(&key)?
@@ -247,7 +351,7 @@ impl PreparedReader {
                     key,
                     &self.namespace.admission_cache,
                     |guard| {
-                        self.flight(guard, self.mirror.for_current_request())
+                        self.flight(Some(guard), self.mirror.for_current_request())
                             .route(
                                 admission.clone(),
                                 self.generation.roots.clone(),
@@ -515,7 +619,11 @@ impl PreparedReader {
         })
     }
 
-    fn flight(&self, guard: FlightGuard, mirror: crate::mirror::MirrorStore) -> AdmissionFlight {
+    fn flight(
+        &self,
+        guard: Option<FlightGuard>,
+        mirror: crate::mirror::MirrorStore,
+    ) -> AdmissionFlight {
         let publication = &self.generation.publication;
         AdmissionFlight {
             guard,
@@ -534,7 +642,7 @@ impl PreparedReader {
 /// Retain the scan inputs and mirror pin without keeping the request, its
 /// execution slot or the publication's native-session reservation alive.
 struct AdmissionFlight {
-    guard: FlightGuard,
+    guard: Option<FlightGuard>,
     unmirrored: Arc<Dataset>,
     mirror: crate::mirror::MirrorStore,
     indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
@@ -583,7 +691,10 @@ impl AdmissionFlight {
             maps: None,
             fallback_probes: self.fallback_probes,
         });
-        let kept = self.guard.keep(admission)?;
+        let kept = match self.guard {
+            Some(guard) => guard.keep(admission)?,
+            None => admission,
+        };
         let labels = [("retired", retired)];
         crate::metrics::observe(&crate::metrics::ADMISSION_BUILD, &labels, started.elapsed());
         crate::metrics::add(
@@ -614,16 +725,18 @@ impl AdmissionFlight {
             if maps.is_empty() {
                 return Ok(None);
             }
-            self.guard
-                .keep(Arc::new(Admission {
-                    all_physical_rows_admitted: admission.all_physical_rows_admitted,
-                    eligible: Arc::clone(&admission.eligible),
-                    admitted: admission.admitted,
-                    unindexed: admission.unindexed.clone(),
-                    maps: Some(maps.into_boxed_slice()),
-                    fallback_probes,
-                }))
-                .map(Some)
+            let routed = Arc::new(Admission {
+                all_physical_rows_admitted: admission.all_physical_rows_admitted,
+                eligible: Arc::clone(&admission.eligible),
+                admitted: admission.admitted,
+                unindexed: admission.unindexed.clone(),
+                maps: Some(maps.into_boxed_slice()),
+                fallback_probes,
+            });
+            match self.guard {
+                Some(guard) => guard.keep(routed).map(Some),
+                None => Ok(Some(routed)),
+            }
         });
         RouteResult {
             outcome,
@@ -1078,6 +1191,9 @@ impl PreparedReader {
             .head_cache
             .held_in_memory()
             .ok_or(StorageUnavailable)?;
+        if self.current.public {
+            return self.check_public(&head);
+        }
         self.check_publication(&head)?;
         if require_row_grant
             && (head.policy != self.head.policy || head.identity != self.head.identity)
@@ -1147,6 +1263,9 @@ impl PreparedReader {
     }
 
     pub(super) fn check_principal(&self) -> Result<()> {
+        if self.current.public {
+            return self.check_public(&self.head);
+        }
         Self::principal_tokens(
             &self.namespace.config,
             &self.identity,
@@ -1156,7 +1275,15 @@ impl PreparedReader {
         .map(|_| ())
     }
 
+    fn api_predicate() -> String {
+        format!("source_id = {}", sql(fyrr_core::connector::API_SOURCE_ID))
+    }
+
     pub(crate) fn admission_predicate(&self) -> Result<String> {
+        if self.current.public {
+            self.check_public(&self.head)?;
+            return Ok(Self::api_predicate());
+        }
         let predicate = Self::predicate(
             &self.namespace.config,
             &self.identity,
@@ -1225,10 +1352,7 @@ impl PreparedReader {
         principal_key: Option<&str>,
     ) -> Result<String> {
         let Some(ids) = Self::principal_tokens(config, identity, policy, principal_key)? else {
-            return Ok(format!(
-                "source_id = {}",
-                sql(fyrr_core::connector::API_SOURCE_ID)
-            ));
+            return Ok(Self::api_predicate());
         };
         let tokens = ids.iter().map(|&id| identity.tokens[id as usize].as_str());
         let row_acl = if ids.is_empty() {
@@ -1301,23 +1425,67 @@ impl PreparedReader {
     ) -> Result<bool> {
         let root = &self.namespace.control_root;
         let store = self.control_store.clone();
-        let current = self
-            .namespace
-            .head_cache
-            .read(&store, root)
-            .await
-            .map_err(|code| {
-                if code == fyrr_storage::StorageError::StorageUnavailable {
-                    StorageUnavailable
-                } else {
-                    AuthorizationUnavailable
-                }
-            })?;
+        let current = if self.current.public {
+            // Cached content must never extend the lifetime of public access.
+            self.namespace
+                .head_cache
+                .read_fresh(store.as_ref(), root)
+                .await
+        } else {
+            self.namespace.head_cache.read(&store, root).await
+        }
+        .map_err(|code| {
+            if code == fyrr_storage::StorageError::StorageUnavailable {
+                StorageUnavailable
+            } else {
+                AuthorizationUnavailable
+            }
+        })?;
         *read = Some(current.clone());
         if current.namespace != self.published().name() {
             return Err(AuthorizationUnavailable);
         }
         let policy_changed = current.policy != self.head.policy;
+        // Cached content must never extend the lifetime of public access, while
+        // policy-only updates (such as freezing a namespace) still advance on admission.
+        if self.current.public {
+            if policy_changed {
+                if !rebuild {
+                    return Err(AuthorizationUnavailable);
+                }
+                self.policy = self
+                    .namespace
+                    .policy_cache
+                    .get_or_load(
+                        &self.namespace.config,
+                        store.as_ref(),
+                        root,
+                        &current.incarnation,
+                        &current.policy,
+                    )
+                    .await
+                    .map_err(|_| AuthorizationUnavailable)?;
+                if current.identity != self.head.identity {
+                    self.identity = self
+                        .namespace
+                        .identity_cache
+                        .get_or_load(
+                            &self.namespace.config,
+                            store.as_ref(),
+                            root,
+                            &current.incarnation,
+                            &current.identity,
+                        )
+                        .await
+                        .map_err(|_| AuthorizationUnavailable)?;
+                }
+                self.head = current;
+                self.check_public(&self.head)?;
+                return Ok(true);
+            }
+            self.check_public(&current)?;
+            return Ok(false);
+        }
         let changed =
             self.scope.identity_for_refresh() != Some(&current.identity) || policy_changed;
         if changed && !rebuild {

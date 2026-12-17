@@ -141,6 +141,8 @@ pub struct PreparedReader {
 /// may teach the template, even when warming reuses the same publication.
 #[derive(Debug)]
 pub(crate) struct Generation {
+    public_rows: tokio::sync::OnceCell<Arc<Admission>>,
+    public_route: tokio::sync::OnceCell<Arc<Admission>>,
     // Drop the roots before the session and the reservation paying for them.
     // Some(None) records a failed settlement for every worker.
     roots: Arc<tokio::sync::OnceCell<Option<VectorRoots>>>,
@@ -154,6 +156,8 @@ impl Generation {
         reservation: Arc<PreparationReservation>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            public_rows: Default::default(),
+            public_route: Default::default(),
             roots: Arc::default(),
             publication,
             reservation,
@@ -236,6 +240,7 @@ impl PublicationResources {
 /// a filter or permits for an in-flight request.
 #[derive(Debug, Default)]
 pub(crate) struct RequestState {
+    pub(crate) public: bool,
     pub(crate) admission_build_us: u64,
     pub(crate) filter: Option<FilterSelection>,
     pub(crate) response_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,

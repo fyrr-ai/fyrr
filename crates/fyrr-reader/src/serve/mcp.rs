@@ -189,7 +189,7 @@ impl ServerHandler for McpService {
         let answer = self
             .run(
                 call,
-                subject,
+                subject.map_or(RequestAccess::Stdio, RequestAccess::Authenticated),
                 timing,
                 admitted.claims.clone(),
                 false,

@@ -1204,6 +1204,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "public_read": {
+          "type": "boolean",
+          "description": "Allow anonymous queries only on the configured open API namespace."
+        },
         "listen": {
           "type": "string"
         },
@@ -1546,5 +1550,5 @@
       "description": "When each of a source's syncs is due."
     }
   },
-  "x-fyrr-schema-version": "6.0"
+  "x-fyrr-schema-version": "6.1"
 }

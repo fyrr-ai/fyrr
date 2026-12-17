@@ -52,7 +52,7 @@ use crate::units::{ByteSize, ConfigDuration};
 
 /// Configuration schema revision: adding a storage backend changes the URI
 /// contract beyond an optional field, so it starts a new major revision.
-pub(crate) const CONFIG_SCHEMA_VERSION: crate::SchemaVersion = crate::SchemaVersion::new(6, 0);
+pub(crate) const CONFIG_SCHEMA_VERSION: crate::SchemaVersion = crate::SchemaVersion::new(6, 1);
 
 /// The whole configuration file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -655,6 +655,9 @@ impl fmt::Debug for OidcConfig {
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
+    /// Allow anonymous queries only on the configured open API namespace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_read: bool,
     pub listen: String,
     #[schemars(length(min = 1, max = URL_MAX_BYTES))]
     pub public_url: String,
@@ -679,6 +682,7 @@ impl fmt::Debug for HttpConfig {
         let Self {
             listen,
             public_url,
+            public_read,
             operator_credential,
             user_requests_per_minute,
             group_requests_per_minute,
@@ -687,6 +691,7 @@ impl fmt::Debug for HttpConfig {
         f.debug_struct("HttpConfig")
             .field("listen", listen)
             .field("public_url", &redacted_url(public_url))
+            .field("public_read", public_read)
             .field("operator_credential", operator_credential)
             .field("user_requests_per_minute", user_requests_per_minute)
             .field("group_requests_per_minute", group_requests_per_minute)
