@@ -68,6 +68,10 @@ def test_shared_drive_members_stay_off_the_rows() -> None:
         ["grp:ops@example.com", f"usr:{CAROL}"],
         True,
     )
+    newcomer = _p("user", BOB, permissionDetails=inherited)
+    assert mapped(member, team, newcomer) == ([], True)
+    both = _p("user", BOB, permissionDetails=[*inherited, *direct])
+    assert mapped(member, team, both) == ([f"usr:{BOB}"], True)
     # Under a limited-access folder a member is missing: no container, and the
     # members still listed are dropped rather than frozen onto the rows.
     assert mapped(member, guest) == ([f"usr:{CAROL}"], False)
@@ -145,8 +149,14 @@ def test_shared_drive_membership_changes_without_any_file_change(
     drive: FakeDrive, index: Index
 ) -> None:
     _world(drive)
-    index.permissions()
-    drive.join("drive-eng", type="user", emailAddress=BOB)
+    drive.put("doc-open", b"Open.", drive="drive-eng")
+    drive.after(
+        lambda path, _: path.endswith("/files/drive-eng/permissions"),
+        lambda: drive.join("drive-eng", type="user", emailAddress=BOB),
+    )
+    documents, grants = index.permissions()
+    assert f"usr:{BOB}" not in grants["drive-eng"].readers
+    assert _state(documents)["doc-open"] == ([], ["drive-eng"])
     documents, grants = index.permissions()
     assert documents == {}
     assert list(grants["drive-eng"].readers) == [
@@ -163,7 +173,8 @@ def test_shared_drive_membership_changes_without_any_file_change(
     index.permission_cursor = None
     documents, grants = index.permissions()
     assert (
-        sorted(documents) == ["deck-roadmap", "doc-plan", "doc-private"] and "drive-eng" in grants
+        sorted(documents) == ["deck-roadmap", "doc-open", "doc-plan", "doc-private"]
+        and "drive-eng" in grants
     )
 
 
