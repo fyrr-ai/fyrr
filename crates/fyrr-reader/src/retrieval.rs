@@ -14,12 +14,13 @@ pub(crate) const RESCORE_INITIAL: usize = 4;
 /// Rows rescored at most, per dense candidate.
 pub(crate) const RESCORE_MAXIMUM: usize = fyrr_core::config::MAX_RESCORE_FACTOR;
 
-/// An authorized lane row; text is loaded only after document selection.
+/// An authorized lane row. A hybrid scan can defer its logical keys (`K = ()`)
+/// until the weighted scores have determined which rows can reach the page.
 #[derive(Debug, Clone)]
-pub(crate) struct Candidate {
+pub(crate) struct Candidate<K = String> {
     pub row_id: u64,
-    pub source: String,
-    pub root: String,
+    pub source: K,
+    pub root: K,
     /// A one-record document page may defer the record ID until hydration.
     pub record: Option<String>,
     pub score: f64,
@@ -89,7 +90,7 @@ impl Normalization {
         }
     }
 }
-fn normalize(rows: &mut [Candidate]) {
+fn normalize<K>(rows: &mut [Candidate<K>]) {
     let normalization = Normalization::fit(rows.iter().map(|r| r.score));
     for row in rows {
         row.score = normalization.apply(row.score);
@@ -97,7 +98,7 @@ fn normalize(rows: &mut [Candidate]) {
 }
 
 /// Give each nonempty ranked lane unit L2 norm before weighting.
-fn unit_length(rows: &mut [Candidate], floor: f64) {
+fn unit_length<K>(rows: &mut [Candidate<K>], floor: f64) {
     // Equal scores contribute 1/sqrt(n), independent of the common BM25
     // value. Summing their squares would introduce rounding drift on refresh.
     if rows[0].score == rows[rows.len() - 1].score {
@@ -117,7 +118,7 @@ fn unit_length(rows: &mut [Candidate], floor: f64) {
     }
 }
 
-fn normalize_lanes(dense: &mut [Candidate], lexical: &mut [Candidate], weight: f64) {
+fn normalize_lanes<K>(dense: &mut [Candidate], lexical: &mut [Candidate<K>], weight: f64) {
     // Only a full dense shortlist has a cutoff for omitted neighbors.
     // Keep single-lane scoring, including lexical fallback, unchanged.
     if dense.len() != DENSE_CANDIDATES || lexical.is_empty() || weight == 0.0 || weight == 1.0 {
@@ -132,9 +133,82 @@ fn normalize_lanes(dense: &mut [Candidate], lexical: &mut [Candidate], weight: f
     unit_length(lexical, 0.0);
     // One scale for both lanes keeps their ratio and the unit range for boosts.
     let peak = dense[0].score.max(lexical[0].score);
-    for row in dense.iter_mut().chain(lexical) {
+    for row in dense {
         row.score /= peak;
     }
+    for row in lexical {
+        row.score /= peak;
+    }
+}
+
+/// Keep the raw scores for the hit before normalizing both complete lanes.
+fn prepare_lanes<K>(dense: &mut [Candidate], lexical: &mut [Candidate<K>], weight: f64) {
+    for row in &mut *dense {
+        row.distance = Some(-row.score);
+    }
+    for row in &mut *lexical {
+        row.lexical = Some(row.score);
+    }
+    normalize_lanes(dense, lexical, weight);
+}
+
+/// A pinned row ID identifies a whole document here. The text scan has
+/// already deduplicated and sorted its rows. Keep both complete windows
+/// through normalization, including lexical scores below the page.
+pub(crate) fn hybrid_page(
+    dense: Vec<Candidate>,
+    lexical: Vec<(u64, f32)>,
+    weight: f64,
+    limit: usize,
+) -> Result<(Vec<Candidate>, Vec<Candidate<()>>)> {
+    let mut dense = ranked(dense)?;
+    let mut lexical: Vec<_> = lexical
+        .into_iter()
+        .map(|(row_id, score)| Candidate {
+            row_id,
+            source: (),
+            root: (),
+            record: None,
+            score: f64::from(score),
+            lexical: None,
+            distance: None,
+        })
+        .collect();
+    prepare_lanes(&mut dense, &mut lexical, weight);
+    // As in compose, start each sum at positive zero even for a zero weight.
+    for row in &mut dense {
+        row.score = 0.0 + row.score * weight;
+    }
+    // Keep the dense key for every overlap. A single source cannot
+    // change the ordering through the soft source cap.
+    let mut by_id: BTreeMap<_, _> = dense.iter_mut().map(|row| (row.row_id, row)).collect();
+    lexical.retain_mut(|row| {
+        row.score = 0.0 + row.score * (1.0 - weight);
+        if let Some(hit) = by_id.get_mut(&row.row_id) {
+            hit.score += row.score;
+            hit.lexical = row.lexical;
+            return false;
+        }
+        true
+    });
+    let mut scores: Vec<_> = dense
+        .iter()
+        .map(|row| row.score)
+        .chain(lexical.iter().map(|row| row.score))
+        .collect();
+    if scores.iter().any(|score| !score.is_finite()) {
+        return Err(StorageUnavailable);
+    }
+    // Only lexical-only rows that could reach the page still need a
+    // root. Include every final-score tie for the stable key ordering.
+    if scores.len() > limit {
+        let cutoff = *scores
+            .select_nth_unstable_by(limit - 1, |a, b| b.total_cmp(a))
+            .1;
+        dense.retain(|row| row.score.total_cmp(&cutoff).is_ge());
+        lexical.retain(|row| row.score.total_cmp(&cutoff).is_ge());
+    }
+    Ok((dense, lexical))
 }
 
 /// What a request changes in the selection of hits. The default is today's:
@@ -261,14 +335,7 @@ pub(crate) fn compose(
 ) -> Result<Vec<Candidate>> {
     let mut dense = ranked(dense)?;
     let mut lexical = ranked(lexical)?;
-    // The lane scores are normalized below; the hit reports the raw ones.
-    for row in &mut dense {
-        row.distance = Some(-row.score);
-    }
-    for row in &mut lexical {
-        row.lexical = Some(row.score);
-    }
-    normalize_lanes(&mut dense, &mut lexical, retrieval.dense_weight);
+    prepare_lanes(&mut dense, &mut lexical, retrieval.dense_weight);
     // Each record once: the lane and place of its first row, its fused score
     // and the raw scores of its lanes. The keys borrow the lanes, and the rows
     // move out of them after.
