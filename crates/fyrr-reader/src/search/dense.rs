@@ -265,7 +265,7 @@ pub(super) fn shortlisted(
         rows.select_nth_unstable_by(reached, order);
         rows.truncate(reached);
     }
-    // Refinement consumes a set of IDs. Only the flatness check needs rank order.
+    // Fixed pools need only the IDs. Adaptive refinement orders its own pool.
     if shortlist == deepest {
         return (rows, shortlist);
     }
@@ -279,12 +279,14 @@ pub(super) fn shortlisted(
 /// One-bit distance estimates are noisier in fewer dimensions. Keep a relative
 /// margin on the whole fusion window, plus at least the usual four windows.
 /// This is a recall heuristic, not a bound on the quantization error.
-pub(super) fn rescore_prefix(ranked: &[(u64, f32)], k: usize, dimensions: u32) -> usize {
+pub(super) fn rescore_prefix(ranked: &mut [(u64, f32)], k: usize, dimensions: u32) -> usize {
     let minimum = k * RESCORE_INITIAL;
-    if ranked.len() <= minimum
-        || !ranked[0].1.is_sign_positive()
-        || !ranked[ranked.len() - 1].1.is_finite()
-    {
+    if ranked.len() <= minimum {
+        return ranked.len();
+    }
+    // The pool can arrive in any order. Keep all ties at the boundary.
+    ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    if !ranked[0].1.is_sign_positive() || !ranked[ranked.len() - 1].1.is_finite() {
         return ranked.len();
     }
     let cutoff = f64::from(ranked[k - 1].1);
@@ -1530,7 +1532,7 @@ impl PreparedReader {
         let (mut ranked, mut pool) =
             shortlisted(candidates.into_iter().collect(), k, shortlist, deepest);
         if plan.adaptive && ranked.len() == pool && admission.unindexed.iter().next().is_none() {
-            pool = rescore_prefix(&ranked, k, self.published().embedding().dimensions);
+            pool = rescore_prefix(&mut ranked, k, self.published().embedding().dimensions);
             ranked.truncate(pool);
         }
         let found = !ranked.is_empty();
