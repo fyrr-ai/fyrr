@@ -180,7 +180,12 @@ top-level groups `g000`…, each with `children` child groups `g000c0`… (defau
 0) that have none of their own, user N in groups N % groups and 7N % groups;
 each membership request is answered `delay_ms` late (default 0), each read of a
 group's children `group_delay_ms` late (default 0), and the service pulls every
-`sync_interval` (default `"15m"`). A step's
+`sync_interval` (default `"15m"`). Set `token_seconds` to a positive integer
+to use a service account. The fixture advertises that lifetime in seconds,
+accepts only the most recently issued token and counts exchanges under
+`keycloak.POST token`. Without it the writer uses a fixed bearer token.
+
+A step's
 `keycloak_events = [{ path = "/users/u00012/groups$", nth = 1, do = "remove",
 user = "u00012", group = "g002" }]` changes the realm (`remove`; with
 `after = true` once the request is answered), answers 500 (`fail`), lists a

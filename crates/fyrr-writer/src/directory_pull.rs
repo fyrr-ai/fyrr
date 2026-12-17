@@ -10,6 +10,7 @@ use fyrr_core::{
 use fyrr_storage::{Hasher, hash_principal, namespace_store};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 pub(crate) async fn current(
     config: &Config,
@@ -132,10 +133,25 @@ fn transient(error: &reqwest::Error) -> bool {
 const RETRIES: u32 = 3;
 const RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// The JSON that `request` answers, tried again on a transient failure.
-async fn answer(request: impl Fn() -> reqwest::RequestBuilder) -> Result<Value> {
+async fn answer<F>(request: impl Fn() -> F) -> Result<Value>
+where
+    F: std::future::Future<Output = Result<(reqwest::RequestBuilder, Option<Instant>)>> + Send,
+{
     let (mut tries, mut wait) = (0, RETRY_WAIT);
+    let mut renewed = false;
     loop {
-        let answer = match request().send().await {
+        let (request, expires) = request().await?;
+        let answer = match request.send().await {
+            // The token may have expired while this request was in flight. A 401
+            // alone is insufficient. A second refusal ends this read.
+            Ok(response)
+                if !renewed
+                    && response.status() == reqwest::StatusCode::UNAUTHORIZED
+                    && expires.is_some_and(|at| Instant::now() >= at) =>
+            {
+                renewed = true;
+                continue;
+            }
             Ok(response) => response_json(response).await,
             Err(error) if transient(&error) => Answer::Again(None),
             Err(_) => Answer::Done(Err(failed(PullCause::RequestFailed))),
@@ -157,7 +173,45 @@ const PAGE: usize = 100;
 struct KeycloakRead {
     client: reqwest::Client,
     base: reqwest::Url,
-    token: String,
+    credentials: Credentials,
+}
+enum Credentials {
+    Bearer(String),
+    Service(Box<ServiceAccount>),
+}
+struct ServiceAccount {
+    endpoint: reqwest::Url,
+    id: String,
+    secret: String,
+    // A pull shares one exchange, including a failed one, across concurrent pages.
+    token: tokio::sync::Mutex<Option<Result<Token>>>,
+}
+struct Token {
+    value: String,
+    expires: Option<Instant>,
+}
+impl ServiceAccount {
+    async fn exchange(&self, client: &reqwest::Client) -> Result<Token> {
+        let response = answer(|| async {
+            let post = client.post(self.endpoint.clone()).form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", self.id.as_str()),
+                ("client_secret", self.secret.as_str()),
+            ]);
+            Ok((post, None))
+        })
+        .await?;
+        // Count only a positive lifetime supplied by the token endpoint, from
+        // receipt. Never infer expiry from a refusal, a JWT or the wall clock.
+        let expires = response["expires_in"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .and_then(|n| Instant::now().checked_add(Duration::from_secs(n)));
+        Ok(Token {
+            value: text(&response, "access_token")?.to_owned(),
+            expires,
+        })
+    }
 }
 impl std::fmt::Debug for KeycloakRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -165,15 +219,30 @@ impl std::fmt::Debug for KeycloakRead {
     }
 }
 impl KeycloakRead {
+    async fn get(&self, url: &reqwest::Url, query: &[(&str, &str)]) -> Result<Value> {
+        answer(|| async {
+            let get = self.client.get(url.clone()).query(query);
+            let account = match &self.credentials {
+                Credentials::Bearer(token) => return Ok((get.bearer_auth(token), None)),
+                Credentials::Service(account) => account,
+            };
+            // Release the lock before the GET, including its body and retry delays.
+            let mut slot = account.token.lock().await;
+            let token = match slot.as_ref() {
+                Some(Ok(token)) if token.expires.is_none_or(|at| Instant::now() < at) => token,
+                Some(Err(error)) => return Err(*error),
+                _ => slot
+                    .insert(account.exchange(&self.client).await)
+                    .as_ref()
+                    .map_err(|e| *e)?,
+            };
+            Ok((get.bearer_auth(&token.value), token.expires))
+        })
+        .await
+    }
     async fn count(&self, parts: &[&str]) -> Result<usize> {
         let url = append(&self.base, parts)?;
-        let value = answer(|| {
-            self.client
-                .get(url.clone())
-                .bearer_auth(&self.token)
-                .query(&[("top", "false")])
-        })
-        .await?;
+        let value = self.get(&url, &[("top", "false")]).await?;
         value
             .as_u64()
             .or_else(|| value["count"].as_u64())
@@ -187,17 +256,16 @@ impl KeycloakRead {
     async fn page(&self, url: &reqwest::Url, first: usize, keep: &[&str]) -> Result<Vec<Value>> {
         let first = first.to_string();
         let max = PAGE.to_string();
-        let value = answer(|| {
-            self.client
-                .get(url.clone())
-                .bearer_auth(&self.token)
-                .query(&[
+        let value = self
+            .get(
+                url,
+                &[
                     ("first", first.as_str()),
                     ("max", max.as_str()),
                     ("briefRepresentation", "true"),
-                ])
-        })
-        .await?;
+                ],
+            )
+            .await?;
         let Value::Array(mut page) = value else {
             return Err(failed(PullCause::ShapeInvalid));
         };
@@ -378,27 +446,23 @@ async fn keycloak(
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|_| failed(PullCause::ClientUnavailable))?;
-    let token = if let Some(id) = &settings.client_id {
-        let url = append(
-            &base_url,
-            &["realms", realm, "protocol", "openid-connect", "token"],
-        )?;
-        let response = answer(|| {
-            client.post(url.clone()).form(&[
-                ("grant_type", "client_credentials"),
-                ("client_id", id.as_str()),
-                ("client_secret", credential.as_str()),
-            ])
-        })
-        .await?;
-        text(&response, "access_token")?.to_owned()
+    let credentials = if let Some(id) = &settings.client_id {
+        Credentials::Service(Box::new(ServiceAccount {
+            endpoint: append(
+                &base_url,
+                &["realms", realm, "protocol", "openid-connect", "token"],
+            )?,
+            id: id.clone(),
+            secret: credential,
+            token: tokio::sync::Mutex::default(),
+        }))
     } else {
-        credential
+        Credentials::Bearer(credential)
     };
     let api = KeycloakRead {
         client,
         base: append(&base_url, &["admin", "realms", realm])?,
-        token,
+        credentials,
     };
     let user_count = api.count(&["users", "count"]).await?;
     let group_count = api.count(&["groups", "count"]).await?;
@@ -952,7 +1016,7 @@ mod tests {
                     .build()
                     .unwrap(),
                 base: format!("http://{address}").parse().unwrap(),
-                token: "fixture-token".into(),
+                credentials: Credentials::Bearer("fixture-token".into()),
             };
             let result = api.pages(&[], &[]).await;
             server.abort();
@@ -999,7 +1063,7 @@ mod tests {
                     .build()
                     .unwrap(),
                 base: format!("http://{address}").parse().unwrap(),
-                token: "fixture-token".into(),
+                credentials: Credentials::Bearer("fixture-token".into()),
             };
             let result = api.pages(&[], &["id"]).await;
             server.abort();
@@ -1046,7 +1110,7 @@ mod tests {
                 .build()
                 .unwrap(),
             base: format!("http://{address}").parse().unwrap(),
-            token: "fixture-token".into(),
+            credentials: Credentials::Bearer("fixture-token".into()),
         };
         (api, server)
     }
@@ -1173,6 +1237,7 @@ mod tests {
             (500, 4, Err(failed(PullCause::RetriesExhausted)), 4),
             (404, 1, Err(failed(PullCause::Status)), 1),
             (401, 1, Err(failed(PullCause::Unauthorized)), 1),
+            (401, 2, Err(failed(PullCause::Unauthorized)), 1),
             (403, 1, Err(failed(PullCause::Unauthorized)), 1),
         ] {
             let seen = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1188,13 +1253,66 @@ mod tests {
             })
             .await;
             let count = api.count(&["users", "count"]).await;
-            server.abort();
             assert_eq!(count, expected, "{status} x{failures}");
             assert_eq!(
                 seen.load(Ordering::SeqCst),
                 requests,
                 "{status} x{failures}"
             );
+            if status == 401 {
+                // In contrast to a plain refusal, expiry during this request
+                // allows a single retry. Supply the deadline without a sleep.
+                seen.store(0, Ordering::SeqCst);
+                let response = answer(|| async {
+                    Ok((api.client.get(api.base.clone()), Some(Instant::now())))
+                })
+                .await;
+                assert_eq!(seen.load(Ordering::SeqCst), 2);
+                if failures == 1 {
+                    assert_eq!(response, Ok(serde_json::json!(7)));
+                } else {
+                    assert_eq!(response, Err(failed(PullCause::Unauthorized)));
+                }
+            }
+            server.abort();
+        }
+        // A whole wave of pages shares the exchange, even when it fails.
+        // A refusal before the new token expires must not trigger another.
+        for issued in [true, false] {
+            let exchanges = std::sync::Arc::new(AtomicUsize::new(0));
+            let (mut api, server) = api_of({
+                let exchanges = exchanges.clone();
+                move |path, _| {
+                    if path == "/token" {
+                        exchanges.fetch_add(1, Ordering::SeqCst);
+                        if !issued {
+                            return (401, Value::Null);
+                        }
+                        (
+                            200,
+                            serde_json::json!({"access_token":"new","expires_in":60}),
+                        )
+                    } else {
+                        (401, Value::Null)
+                    }
+                }
+            })
+            .await;
+            api.credentials = Credentials::Service(Box::new(ServiceAccount {
+                endpoint: api.base.join("/token").unwrap(),
+                id: "fixture".into(),
+                secret: "fixture".into(),
+                token: tokio::sync::Mutex::new(Some(Ok(Token {
+                    value: "old".into(),
+                    expires: Some(Instant::now()),
+                }))),
+            }));
+            let calls = (0..MEMBERSHIP_READS).map(|_| api.count(&["users", "count"]));
+            for result in futures::future::join_all(calls).await {
+                assert_eq!(result, Err(failed(PullCause::Unauthorized)));
+            }
+            assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+            server.abort();
         }
         // Broken body stream after 200 headers is retried and succeeds on the next try.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1229,7 +1347,7 @@ mod tests {
                 .build()
                 .unwrap(),
             base: format!("http://{address}").parse().unwrap(),
-            token: "fixture-token".into(),
+            credentials: Credentials::Bearer("fixture-token".into()),
         };
         assert_eq!(api.count(&["users", "count"]).await, Ok(7));
         assert_eq!(seen.load(Ordering::SeqCst), 2);

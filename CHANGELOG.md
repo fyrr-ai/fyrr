@@ -14,6 +14,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Keycloak pulls with `client_id` can renew an expired service account
+  token within the original timeout. A token supplied directly must
+  still last for the whole read.
 - `fyrr writer serve` can publish document writes to the configured namespace
   during a scheduled Keycloak read. A revocation can wait for the write
   group in progress when the read finishes.
