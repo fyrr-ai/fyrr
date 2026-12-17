@@ -87,11 +87,12 @@ impl MirrorStore {
     pub(super) async fn proved_ranges(
         &self,
         blob: &std::path::Path,
+        expected: Option<&Expected>,
         ranges: &[Range<u64>],
     ) -> Option<(std::fs::Metadata, Vec<Bytes>)> {
-        let expected = self.manifest_expected(blob)?;
+        let expected = expected?;
         if expected.size <= pages::SIDECAR_MIN_BYTES
-            || crate::sync::lock(&self.shared.verified).contains_key(blob)
+            || self.shared.verified.read().expect("verified lock").contains_key(blob)
             // Count entire pages, even for one-byte ranges and before merging.
             || ranges.iter().try_fold(0_u64, |sum, r| {
                 sum.checked_add(r.end.div_ceil(range::PAGE) - r.start / range::PAGE)

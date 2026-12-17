@@ -1049,6 +1049,52 @@ async fn verified_descriptor_never_serves_a_swapped_or_rewritten_blob() {
 }
 
 #[tokio::test]
+async fn warm_index_alias_rechecks_the_shared_blob() {
+    let directory = temporary_directory("warm-alias");
+    let mirror = bound_mirror(&directory, 4096);
+    let files = ["_indices/a/index.idx", "_indices/b/index.idx"].map(|p| file_ref(p, b"index"));
+    let (mirror, lease) = pinned(&mirror, &files).await;
+    let [first, second] = files
+        .each_ref()
+        .map(|f| Path::from(format!("dataset.lance/{}", f.path)));
+    let source = Arc::new(object_store::memory::InMemory::new());
+    source.put(&first, "index".into()).await.unwrap();
+    let store = mirror.wrapped("s3$bucket", source);
+    let alias = store.resolve_blob(&store.prefix, second.as_ref()).unwrap();
+    assert!(matches!(alias, std::borrow::Cow::Borrowed(_)));
+    assert_ne!(alias.path, *alias.whole());
+    assert_eq!(
+        store.get(&first).await.unwrap().bytes().await.unwrap(),
+        "index"
+    );
+    let blob = alias.whole();
+    let digest = store.open_verified_blob(blob).await.unwrap().unwrap().2;
+    assert_eq!(store.get_range(&second, 1..4).await.unwrap(), "nde");
+    assert_eq!(
+        store.get_ranges(&second, &[0..2, 3..5]).await.unwrap(),
+        ["in", "ex"]
+    );
+    let warm = store.open_verified_blob(blob).await.unwrap().unwrap().2;
+    assert!(Arc::ptr_eq(&digest, &warm));
+    assert_eq!(mirror.totals().requests, 1);
+
+    let replacement = directory.join("replacement");
+    std::fs::write(&replacement, b"wrong").unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(replacement, blob).unwrap();
+    assert!(store.open_verified_blob(blob).await.unwrap().is_none());
+    assert_eq!(
+        store.get(&first).await.unwrap().bytes().await.unwrap(),
+        "index"
+    );
+    std::fs::set_permissions(blob, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(store.get(&second).await.is_err());
+    assert_eq!(mirror.totals().requests, 2);
+    drop(lease);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn prewarm_rejects_manifest_size_mismatch() {
     let directory = std::env::temp_dir().join(format!(
         "fyrr-mirror-size-{}-{}",
@@ -3681,7 +3727,14 @@ async fn two_live_publications_read_one_file_against_their_own_digest() {
         for (r, bytes) in ranges.iter().zip(got) {
             assert_eq!(bytes, vec![0; usize::try_from(r.end - r.start).unwrap()]);
         }
-        assert!(!crate::sync::lock(&mirror.shared.verified).contains_key(&blob));
+        assert!(
+            !mirror
+                .shared
+                .verified
+                .read()
+                .expect("verified lock")
+                .contains_key(&blob)
+        );
     }
     assert_eq!(mirror.manifest_size(&blob), None);
     drop(first_lease);

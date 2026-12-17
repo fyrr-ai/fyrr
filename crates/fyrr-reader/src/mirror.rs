@@ -9,13 +9,13 @@ use object_store::Result;
 use object_store::list::PaginatedListStore;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path, *};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{
-    Arc,
+    Arc, RwLock,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -32,11 +32,34 @@ pub(crate) struct MirrorStore {
     publication: Option<String>,
     /// The version manifests of that publication, relative to the dataset root.
     version_manifests: Option<Arc<std::collections::BTreeSet<String>>>,
-    /// The files of that publication, by blob name: what each must be.
-    files: Option<Arc<BTreeMap<String, Expected>>>,
-    /// Small, identical index files in this publication share a verified
-    /// whole blob. Pins and sparse reads still use each file's own name.
-    identical: Arc<BTreeMap<String, String>>,
+    files: Option<Arc<ManifestFiles>>,
+}
+
+#[derive(Debug)]
+struct ManifestFiles {
+    by_path: HashMap<String, Arc<Blob>>,
+    // Leases and sparse files address the same entries by native blob name.
+    by_name: BTreeMap<String, Arc<Blob>>,
+}
+
+#[derive(Debug, Clone)]
+struct Blob {
+    path: PathBuf,
+    // Only whole reads share identical small index files.
+    alias: Option<Arc<PathBuf>>,
+    expected: Option<Expected>,
+}
+
+impl Blob {
+    fn whole(&self) -> &PathBuf {
+        self.alias.as_deref().unwrap_or(&self.path)
+    }
+    fn name(&self) -> &str {
+        self.path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("generated ASCII blob name")
+    }
 }
 
 /// What a pinned file must be: the size and the digest its manifest states.
@@ -104,14 +127,14 @@ struct Shared {
     max_bytes: u64,
     /// A data file up to this size is downloaded whole on its first read.
     whole_bytes: u64,
-    oversized: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+    oversized: RwLock<std::collections::BTreeSet<PathBuf>>,
     /// The in-process lock of the directory, shared by every mirror kept
     /// there and taken before the host lock: tasks of one process queue here,
     /// and only processes poll the `flock`.
     lock: Arc<tokio::sync::Mutex<()>>,
     totals: IoCounters,
     reported: Arc<ReportedBytes>,
-    verified: std::sync::Mutex<BTreeMap<PathBuf, (CachedFile, String)>>,
+    verified: RwLock<HashMap<PathBuf, (CachedFile, Arc<str>)>>,
     /// The counted files of the directory, shared by every mirror kept there.
     usage: Arc<std::sync::Mutex<watch::Usage>>,
     /// The native cache prefix and root of the dataset, bound once.
@@ -306,7 +329,7 @@ impl CachedFile {
 /// absent or corrupt, or `Err` on a transient I/O error. Returning the file's
 /// own verified digest prevents handles with different expected digests from
 /// cross-contaminating one another through the process-wide memo.
-type VerificationResult = std::result::Result<Option<String>, Arc<std::io::Error>>;
+type VerificationResult = std::result::Result<Option<Arc<str>>, Arc<std::io::Error>>;
 
 // Process-wide work ownership survives cancellation of every waiting caller.
 struct Verification {
@@ -659,11 +682,11 @@ impl MirrorStore {
                 directory,
                 max_bytes,
                 whole_bytes: range::WHOLE_FILE_BYTES,
-                oversized: std::sync::Mutex::default(),
+                oversized: RwLock::default(),
                 lock,
                 totals: IoCounters::default(),
                 reported,
-                verified: std::sync::Mutex::default(),
+                verified: RwLock::default(),
                 usage,
                 dataset_cache_key: std::sync::OnceLock::new(),
                 claims,
@@ -678,7 +701,6 @@ impl MirrorStore {
             publication: None,
             version_manifests: None,
             files: None,
-            identical: Arc::default(),
         })
     }
     /// The same mirror with its version manifest entries bound to `manifest`.
@@ -696,58 +718,85 @@ impl MirrorStore {
     /// before it is bound or for a file without a name.
     fn expecting(&self, files: &[fyrr_core::envelope::FileRef]) -> Self {
         let mut bound = self.clone();
-        bound.identical = Arc::default();
-        let key = self.shared.dataset_cache_key.get().cloned();
-        let Some((prefix, root)) = key else {
-            bound.files = None;
-            return bound;
-        };
-        let mut groups = BTreeMap::new();
-        let expected = files
-            .iter()
-            .map(|file| {
-                let name = self.blob_name(&prefix, &format!("{root}/{}", file.path))?;
-                let expected = Expected {
-                    size: file.size_bytes,
-                    digest: file.digest.clone(),
-                };
-                if file.path.starts_with("_indices/")
-                    && file.size_bytes <= fyrr_core::pages::PAGE_BYTES as u64
-                {
-                    groups
-                        .entry((file.size_bytes, &file.digest))
-                        .or_insert_with(Vec::new)
-                        .push(name.clone());
-                }
-                Some((name, expected))
-            })
-            .collect::<Option<BTreeMap<_, _>>>();
-        // Conflicting records for a single path cannot establish equivalence.
-        if expected
-            .as_ref()
-            .is_some_and(|map| map.len() == files.len())
-        {
-            let mut identical = BTreeMap::new();
-            for mut names in groups.into_values().filter(|names| names.len() > 1) {
-                // A new segment can sort before a warm copy. Look on disk
-                // so a restart chooses the same copy. This is only a hint,
-                // as current_blob still verifies the file against the manifest.
-                let at = names
-                    .iter()
-                    .position(|name| self.shared.directory.join(name).symlink_metadata().is_ok());
-                let original = names.swap_remove(at.unwrap_or(0));
-                for name in names {
-                    identical.insert(name, original.clone());
-                }
-            }
-            bound.identical = Arc::new(identical);
-        }
-        bound.files = expected.map(Arc::new);
+        bound.files = self.manifest_files(files).map(Arc::new);
         bound
     }
-    fn whole_blob(&self, name: &str) -> PathBuf {
-        let name = self.identical.get(name).map_or(name, String::as_str);
-        self.shared.directory.join(name)
+
+    fn manifest_files(&self, files: &[fyrr_core::envelope::FileRef]) -> Option<ManifestFiles> {
+        let (prefix, root) = self.shared.dataset_cache_key.get()?;
+        let mut by_path = HashMap::with_capacity(files.len());
+        let mut groups = BTreeMap::new();
+        for file in files {
+            let path = format!("{root}/{}", file.path);
+            let name = self.blob_name(prefix, &path)?;
+            if file.path.starts_with("_indices/")
+                && file.size_bytes <= fyrr_core::pages::PAGE_BYTES as u64
+            {
+                groups
+                    .entry((file.size_bytes, &file.digest))
+                    .or_insert_with(Vec::new)
+                    .push(path.clone());
+            }
+            by_path.insert(
+                path,
+                Arc::new(Blob {
+                    path: self.shared.directory.join(name),
+                    alias: None,
+                    expected: Some(Expected {
+                        size: file.size_bytes,
+                        digest: file.digest.clone(),
+                    }),
+                }),
+            );
+        }
+        // Conflicting records for a single path cannot establish equivalence.
+        if by_path.len() == files.len() {
+            for mut paths in groups.into_values().filter(|paths| paths.len() > 1) {
+                // Prefer a warm copy on restart. This is only a hint, as
+                // current_blob still verifies it against the manifest.
+                let at = paths
+                    .iter()
+                    .position(|path| by_path[path].path.symlink_metadata().is_ok());
+                let original = paths.swap_remove(at.unwrap_or(0));
+                let alias = Arc::new(by_path[&original].path.clone());
+                for path in paths {
+                    Arc::make_mut(by_path.get_mut(&path).expect("grouped manifest path")).alias =
+                        Some(alias.clone());
+                }
+            }
+        }
+        let by_name = by_path
+            .values()
+            .map(|blob| (blob.name().to_owned(), blob.clone()))
+            .collect();
+        Some(ManifestFiles { by_path, by_name })
+    }
+
+    fn resolve_blob(&self, prefix: &str, path: &str) -> Option<std::borrow::Cow<'_, Blob>> {
+        use std::borrow::Cow;
+        if let Some(files) = &self.files
+            && self
+                .shared
+                .dataset_cache_key
+                .get()
+                .is_some_and(|(bound, _)| bound == prefix)
+            && let Some(blob) = files.by_path.get(path)
+        {
+            return Some(Cow::Borrowed(blob));
+        }
+        let name = self.blob_name(prefix, path)?;
+        if let Some(blob) = self
+            .files
+            .as_ref()
+            .and_then(|files| files.by_name.get(&name))
+        {
+            return Some(Cow::Borrowed(blob));
+        }
+        Some(Cow::Owned(Blob {
+            path: self.shared.directory.join(name),
+            alias: None,
+            expected: None,
+        }))
     }
     /// The version manifests among a publication's files.
     fn version_manifests(
@@ -1012,7 +1061,7 @@ impl MirrorStore {
             .files
             .clone()
             .ok_or_else(|| std::io::Error::other("storage_unavailable"))?;
-        let blobs: Vec<_> = files.keys().cloned().collect();
+        let blobs: Vec<_> = files.by_name.keys().cloned().collect();
         // Serialize before taking the global locks so the lease file is written
         // in one buffered call off the async runtime.
         let encoded = serde_json::to_vec(&blobs)?;
@@ -1049,8 +1098,13 @@ impl MirrorStore {
                 // for one name contradict each other: the second is refused.
                 let mut claims = crate::sync::lock(&mirror.shared.claims);
                 if let Some(name) = files
+                    .by_name
                     .iter()
-                    .find(|(name, expected)| claims.get(*name).is_some_and(|c| c != *expected))
+                    .find(|(name, blob)| {
+                        claims
+                            .get(*name)
+                            .is_some_and(|c| Some(c) != blob.expected.as_ref())
+                    })
                     .map(|(name, _)| name)
                 {
                     Self::pin_conflict(name);
@@ -1070,11 +1124,9 @@ impl MirrorStore {
                 // Read only while this process holds its lock; after a crash the lock
                 // is gone and the lease with it, so it needs no sync.
                 holder.write_all(&encoded)?;
-                claims.extend(
-                    files
-                        .iter()
-                        .map(|(name, expected)| (name.clone(), expected.clone())),
-                );
+                claims.extend(files.by_name.iter().map(|(name, blob)| {
+                    (name.clone(), blob.expected.clone().expect("manifest entry"))
+                }));
                 pinned.store(true, Ordering::SeqCst);
                 if cancelled.load(Ordering::SeqCst) {
                     drop(claims);
@@ -1191,7 +1243,11 @@ impl MirrorStore {
             }
             Self::remove_partial(&file.with_extension("checksum"))?;
             Self::remove_partial(&file.with_extension("proof"))?;
-            crate::sync::lock(&self.shared.verified).remove(&file);
+            self.shared
+                .verified
+                .write()
+                .expect("verified lock")
+                .remove(&file);
         }
         for blob in expired_pages {
             self.remove_pages(&blob)?;
@@ -1294,12 +1350,17 @@ impl MirrorStore {
             source: "storage_unavailable".into(),
         }
     }
+    fn cached_digest(&self, path: &std::path::Path, fingerprint: &CachedFile) -> Option<Arc<str>> {
+        let verified = self.shared.verified.read().expect("verified lock");
+        let (cached, digest) = verified.get(path)?;
+        (cached == fingerprint).then(|| digest.clone())
+    }
     /// The descriptor returned here is the descriptor whose fingerprint and
     /// page-tree digest were checked against `<stem>.checksum`.
     async fn open_verified_blob(
         &self,
         path: &std::path::Path,
-    ) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata, String)>> {
+    ) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata, Arc<str>)>> {
         let file = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(
@@ -1316,11 +1377,7 @@ impl MirrorStore {
             return Err(std::io::Error::other("storage_unavailable"));
         }
         let fingerprint = CachedFile::of(&metadata);
-        let known = match crate::sync::lock(&self.shared.verified).get(path) {
-            Some((cached, digest)) if *cached == fingerprint => Some(digest.clone()),
-            _ => None,
-        };
-        let digest = match known {
+        let digest = match self.cached_digest(path, &fingerprint) {
             Some(digest) => digest,
             None => {
                 let Some(digest) = self.verify_blob_digest(path).await? else {
@@ -1335,12 +1392,7 @@ impl MirrorStore {
                 if CachedFile::of(&after) != fingerprint {
                     return Ok(None);
                 }
-                let matched = matches!(
-                    crate::sync::lock(&self.shared.verified).get(path),
-                    Some((cached, cached_digest))
-                        if *cached == fingerprint && *cached_digest == digest
-                );
-                if !matched {
+                if self.cached_digest(path, &fingerprint).as_deref() != Some(&digest) {
                     return Ok(None);
                 }
                 digest
@@ -1398,7 +1450,7 @@ impl MirrorStore {
         path: &std::path::Path,
         fingerprint: &CachedFile,
         checksum: Option<&CachedFile>,
-    ) -> std::io::Result<Option<String>> {
+    ) -> std::io::Result<Option<Arc<str>>> {
         let file = Self::private_file(path, false)?;
         if CachedFile::of(&file.metadata()?) != *fingerprint {
             return Ok(None);
@@ -1457,7 +1509,11 @@ impl MirrorStore {
         {
             return Ok(None);
         }
-        crate::sync::lock(&self.shared.verified)
+        let digest: Arc<str> = digest.into();
+        self.shared
+            .verified
+            .write()
+            .expect("verified lock")
             .insert(path.to_owned(), (fingerprint.clone(), digest.clone()));
         if let Some(parts) = parts {
             self.save_proof(path, parts, None, fingerprint);
@@ -1466,16 +1522,17 @@ impl MirrorStore {
     }
     /// Verifies that `path` matches its `<stem>.checksum` page-tree digest and
     /// returns that digest (`Ok(None)` when absent or corrupt).
-    async fn verify_blob_digest(&self, path: &std::path::Path) -> std::io::Result<Option<String>> {
+    async fn verify_blob_digest(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<Option<Arc<str>>> {
         loop {
             let Some(fingerprint) = Self::file_fingerprint(path)? else {
                 return Ok(None);
             };
             // The common immutable-file hit never enters the blocking pool.
-            if let Some((cached, digest)) = crate::sync::lock(&self.shared.verified).get(path)
-                && *cached == fingerprint
-            {
-                return Ok(Some(digest.clone()));
+            if let Some(digest) = self.cached_digest(path, &fingerprint) {
+                return Ok(Some(digest));
             }
             let checksum = Self::file_fingerprint(&path.with_extension("checksum"))?;
             let key = std::path::absolute(path)?;
@@ -1555,7 +1612,10 @@ impl MirrorStore {
                 unreachable!("the verification task has completed");
             };
             if let Ok(Some(digest)) = &result {
-                crate::sync::lock(&self.shared.verified)
+                self.shared
+                    .verified
+                    .write()
+                    .expect("verified lock")
                     .insert(path.to_owned(), (fingerprint, digest.clone()));
             }
             return result.map_err(std::io::Error::other);
@@ -1573,7 +1633,7 @@ impl MirrorStore {
         Ok(self
             .verify_blob_digest(path)
             .await?
-            .is_some_and(|digest| expected.is_none_or(|expected| digest == expected)))
+            .is_some_and(|digest| expected.is_none_or(|expected| digest.as_ref() == expected)))
     }
     /// Files filled at once by `prewarm`. A download streams its body to disk in
     /// chunks, so one in-flight fill holds a few buffers and a sparse file of its
@@ -1656,8 +1716,8 @@ impl MirrorStore {
     /// copy and downloads nothing.
     fn holds(&self, prefix: &str, root: &str, file: &fyrr_core::envelope::FileRef) -> bool {
         let path = Path::from(format!("{root}/{}", file.path));
-        self.blob_name(prefix, path.as_ref())
-            .is_some_and(|name| self.whole_blob(&name).symlink_metadata().is_ok())
+        self.resolve_blob(prefix, path.as_ref())
+            .is_some_and(|blob| blob.whole().symlink_metadata().is_ok())
     }
     /// `prewarm` that reserves each missing file's room before any request,
     /// without evicting: a file the mirror has no room for costs no request and
@@ -1701,13 +1761,11 @@ impl MirrorStore {
         if result.meta.size != file.size_bytes {
             return Err(StorageUnavailable);
         }
-        let blob = self.whole_blob(
-            &self
-                .blob_name(prefix, path.as_ref())
-                .ok_or(StorageUnavailable)?,
-        );
+        let blob = self
+            .resolve_blob(prefix, path.as_ref())
+            .ok_or(StorageUnavailable)?;
         if !self
-            .verified_file(&blob, Some(&file.digest))
+            .verified_file(blob.whole(), Some(&file.digest))
             .await
             .map_err(|_| StorageUnavailable)?
         {
