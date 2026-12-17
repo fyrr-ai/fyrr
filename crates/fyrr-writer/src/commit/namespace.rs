@@ -146,10 +146,11 @@ async fn create_new(
     .map(|object| Path::from(format!("{root}/{object}")))
     .collect();
     let mut passes = 0;
-    loop {
+    let started = loop {
+        let attempt_started = tokio::time::Instant::now();
         match clear_to_create(store, root, &own).await? {
             ClearToCreate::HeadExists => return Err(WriterError::ImmutableObjectConflict),
-            ClearToCreate::Sidecars(debris) if debris.is_empty() => break,
+            ClearToCreate::Sidecars(debris) if debris.is_empty() => break attempt_started,
             ClearToCreate::Sidecars(debris) => {
                 if passes >= MAX_DEBRIS_PASSES {
                     return Err(WriterError::NamespaceDeleting);
@@ -158,9 +159,25 @@ async fn create_new(
                 crate::io::bounded(&debris, |path| crate::io::remove(store, path)).await?;
             }
         }
+    };
+    // `purge` waits one `lease_ttl` after writing a debris fence before
+    // removing objects. Bound creation from the final clear listing to half a
+    // lease TTL so a stalled creation aborts without starting `PUT head.json`
+    // late, leaving the remaining half of `lease_ttl` for any already-started
+    // `head.json` PUT to settle before `purge` wakes.
+    let deadline = started + fyrr_storage::lease_ttl() / 2;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(WriterError::StorageUnavailable);
     }
-    let head = new_head(config, store, root, &identity, &policy).await?;
-    put_immutable(store, &root.clone().join("head.json"), &head).await
+    tokio::time::timeout_at(deadline, async {
+        let head = new_head(config, store, root, &identity, &policy).await?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(WriterError::StorageUnavailable);
+        }
+        put_immutable(store, &root.clone().join("head.json"), &head).await
+    })
+    .await
+    .map_err(|_| WriterError::StorageUnavailable)?
 }
 
 /// Whether `location` is a sidecar of the namespace at `root`.
@@ -1583,6 +1600,43 @@ pub(crate) mod tests {
         );
         assert!(store.head(&live_data).await.is_ok());
         std::fs::remove_dir_all(root).unwrap();
+
+        // 4. A stalled `create_new` must abort instead of publishing `head.json`
+        // once half a `lease_ttl` has elapsed since its final clear listing
+        // (both when a write stalls past the deadline and when `new_head`
+        // completes right at/past the deadline before `put_immutable`).
+        for advance_in_place in [false, true] {
+            let (mut config, root) = crate::lease::tests::local_config("create-deadline");
+            config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+            let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let ns = Path::from(format!("namespaces/{}", config.namespace.name));
+            let stalled = fyrr_storage::hooked::Hooked::new(mem.clone()).on_put(
+                move |inner, location, payload, options| async move {
+                    if location.as_ref().contains("/policy/") {
+                        let half = fyrr_storage::lease_ttl() / 2;
+                        if advance_in_place {
+                            let res = inner.put_opts(&location, payload, options).await?;
+                            tokio::time::advance(half).await;
+                            return Ok(res);
+                        }
+                        tokio::time::sleep(half + std::time::Duration::from_secs(1)).await;
+                    }
+                    inner.put_opts(&location, payload, options).await
+                },
+            );
+            assert_eq!(
+                create_in(&config, &stalled, &ns, config.namespace_settings())
+                    .await
+                    .unwrap_err(),
+                WriterError::StorageUnavailable,
+                "advance_in_place={advance_in_place}"
+            );
+            assert!(
+                mem.head(&ns.clone().join("head.json")).await.is_err(),
+                "stalled create_new must not publish head.json (advance_in_place={advance_in_place})"
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     /// A stuck sidecar-named object (whose delete succeeds without removing it)
