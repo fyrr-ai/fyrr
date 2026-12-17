@@ -21,8 +21,9 @@ class Project:
         if (
             not all(
                 isinstance(body.get(key), str) and body[key] and len(body[key].encode()) <= 256
-                for key in ("key", "name", "projectTypeKey")
+                for key in ("key", "projectTypeKey")
             )
+            or not isinstance(body.get("name"), str)
             or not isinstance(body.get("archived", False), bool)
             or not isinstance(body.get("simplified", False), bool)
         ):
