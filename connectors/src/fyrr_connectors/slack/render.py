@@ -72,21 +72,23 @@ class Rendered:
 def document(identity, channel, kind, anchor, messages, users, channels, limit, as_is=False):
     """The document of `messages`. With `as_is`, their bodies are taken as
     `mentions` rendered them already (a window's); otherwise each is rendered."""
-    eligible = [item for item in messages if item.eligible]
-    if not eligible:
-        return None
+    kept = []
     uri = f"{identity.url}/archives/{channel.id}/p{anchor}"
     sections: list[Section] = []
     authors: set[str] = set()
     total = 0
-    for item in sorted(eligible, key=lambda item: item.ts):
+    for item in sorted(messages, key=lambda item: item.ts):
+        if not item.eligible:
+            continue
+        body = item.body if as_is else mentions(item.body, users, channels)
+        rendered = text(body, UNIT)
+        if rendered == "":
+            continue
+        kept.append(item)
         author = display(item.bot_name) if item.bot else users(item.user)
         if author:
             authors.add(author)
-        body = item.body if as_is else mentions(item.body, users, channels)
         stamp = date(item.ts)
-        rendered = body
-        text(rendered, UNIT)
         total += len(rendered.encode())
         if total > limit or (kind == "window" and total > UNIT):
             raise InvalidDocument
@@ -103,6 +105,8 @@ def document(identity, channel, kind, anchor, messages, users, channels, limit, 
                 ),
             )
         )
+    if not sections:
+        return None
     metadata = Metadata(
         source_uri=uri,
         source_type="slack-" + kind,
@@ -111,8 +115,8 @@ def document(identity, channel, kind, anchor, messages, users, channels, limit, 
         project=channel.name,
         team=identity.workspace,
         status="archived" if channel.archived else "active",
-        created_at=date(min(m.ts for m in eligible)),
-        updated_at=date(max(m.edited or m.ts for m in eligible)),
+        created_at=date(min(m.ts for m in kept)),
+        updated_at=date(max(m.edited or m.ts for m in kept)),
         connector_map={"channel_id": channel.id, "conversation_ts": str(anchor)},
     )
     # The revision covers what a section was before it could carry a vector.
@@ -123,7 +127,7 @@ def document(identity, channel, kind, anchor, messages, users, channels, limit, 
                 FORMAT,
                 asdict(metadata),
                 parts,
-                [[m.ts, m.edited] for m in eligible],
+                [[m.ts, m.edited] for m in kept],
             ],
             sort_keys=True,
             default=str,

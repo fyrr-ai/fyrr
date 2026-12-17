@@ -36,21 +36,37 @@ def test_slack_old_thread_growth_and_reply_deletion_without_new_parent_time(slac
     assert "Late reply." not in bodies(slack_index.published)
 
 
-@pytest.mark.parametrize("subtype", ["me_message", "file_share"])
-def test_slack_user_text_is_kept_without_dereferencing_files(slack, slack_index, subtype):
-    slack.post(
+@pytest.mark.parametrize("subtype", [None, "me_message", "file_share"])
+@pytest.mark.parametrize("kind", ["window", "thread"])
+def test_slack_user_text_is_kept_without_dereferencing_files(slack, slack_index, subtype, kind):
+    slack.user("U002", profile={"display_name": "Uploader"})
+    parent = slack.post(
         text="User prose.",
         subtype=subtype,
         files=[{"url_private": "https://files.invalid/private"}],
     )
-    assert bodies(slack_index.sync()) == "User prose."
+    thread = parent["ts"] if kind == "thread" else None
+    slack.post(text="", subtype="file_share", user="U002", thread=thread)
+    slack.post(text=None, thread=thread)
+    slack.post(thread=thread).pop("text")
+    (change,) = slack_index.sync().values()
+    assert f":{kind}:" in change["root_id"]
+    assert [section["text"] for section in change["sections"]] == ["User prose."]
+    metadata = change["metadata"]
+    assert metadata["author"] == "Fixture author"
+    assert metadata["updated_at"] == metadata["created_at"]
+
+    slack.edit("C001", parent["ts"], "")
+    assert slack_index.sync()[change["root_id"]]["op"] == "delete"
+    assert not slack_index.published
 
 
-def test_slack_quarantine_keeps_last_good_and_recovers(slack, slack_index):
+@pytest.mark.parametrize("invalid", ["\0", 123, {}, []])
+def test_slack_quarantine_keeps_last_good_and_recovers(slack, slack_index, invalid):
     message = slack.post(text="Good.")
     slack_index.sync()
     old = dict(slack_index.published)
-    slack.edit("C001", message["ts"], "\0")
+    slack.edit("C001", message["ts"], invalid)
     assert "\0" in bodies(slack_index.sync())
     assert slack_index.published == old
     slack.edit("C001", message["ts"], "Recovered.")
