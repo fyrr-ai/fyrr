@@ -356,11 +356,21 @@ class GoogleDrive(Connector[Settings, Scope]):
     def permissions(self, cursor: str | None) -> Iterator[PermissionBatch]:
         feeds = self._open(sync_only=True)
         state = Cursor.decode(cursor)
+        active_drives = {feed.drive_id for feed in feeds if feed.drive_id is not None}
+        gone_drives = sorted(drive_id for drive_id in state.grants if drive_id not in active_drives)
         state.retain(feeds)
         # Shared-drive membership first. The writer publishes the whole read at
         # once, so a revoke waits for the read to complete.
         drives: dict[str, frozenset[str]] = {}
-        grants = []
+        grants = [
+            ContainerGrant(
+                container_id=drive_id,
+                container_kind="drive",
+                permission_revision=revision(()),
+                readers=(),
+            )
+            for drive_id in gone_drives
+        ]
         for feed in feeds:
             if feed.drive_id is not None:
                 members = acl.drive_permissions(self, feed.drive_id)
