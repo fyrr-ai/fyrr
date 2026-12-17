@@ -133,6 +133,16 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
     envelope
         .validate()
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
+    Ok(open_validated(config, path, envelope)?.to_vec())
+}
+
+/// Both parse_contract on stored bytes and open on caller-supplied values
+/// have checked the envelope, including every ciphertext digit.
+fn open_validated(
+    config: &Config,
+    path: &Path,
+    envelope: &EncryptedSecret,
+) -> Result<SecretBytes<Vec<u8>>> {
     let (key, id) = key(config)?;
     if envelope.key_id != id {
         return Err(WriterError::EncryptionKeyRotated);
@@ -141,8 +151,16 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
         .map_err(|_| WriterError::EncryptedInputInvalid)?
         .try_into()
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
+    // A validated ciphertext has an even number of lowercase hex digits.
+    // Decode without checking the alphabet again for each pair.
+    let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
     let mut bytes = SecretBytes(
-        hex::decode(&envelope.ciphertext).map_err(|_| WriterError::EncryptedInputInvalid)?,
+        envelope
+            .ciphertext
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| digit(pair[0]) << 4 | digit(pair[1]))
+            .collect::<Vec<_>>(),
     );
     let plaintext = key
         .open_in_place(
@@ -151,10 +169,9 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
             &mut bytes.0,
         )
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
-    Ok(plaintext.to_vec())
-}
-async fn sealed(store: &dyn ObjectStore, path: &Path, max: u64) -> Result<EncryptedSecret> {
-    parse_sealed(store.get(path).await?, max).await
+    let len = plaintext.len();
+    bytes.0.truncate(len);
+    Ok(bytes)
 }
 /// The envelope of a sealed object of at most `max` plaintext bytes: a larger
 /// one is refused by its metadata size before streaming, and again on each
@@ -176,7 +193,7 @@ pub(crate) async fn parse_sealed(
         if bytes.len() as u64 > limit {
             return Err(WriterError::EncryptedInputInvalid);
         }
-        bytes.to_vec()
+        bytes
     } else {
         let mut raw = Vec::new();
         let mut stream = object.into_stream();
@@ -186,7 +203,7 @@ pub(crate) async fn parse_sealed(
             }
             raw.extend_from_slice(&chunk);
         }
-        raw
+        raw.into()
     };
     parse_contract(&raw).map_err(|_| WriterError::EncryptedInputInvalid)
 }
@@ -197,7 +214,18 @@ pub async fn read_bytes(
     path: &Path,
     max: u64,
 ) -> Result<Vec<u8>> {
-    open(config, path, &sealed(store, path, max).await?)
+    Ok(read_plaintext(config, store, path, max).await?.to_vec())
+}
+
+/// Parse directly from the decryption buffer and wipe it on drop.
+async fn read_plaintext(
+    config: &Config,
+    store: &dyn ObjectStore,
+    path: &Path,
+    max: u64,
+) -> Result<SecretBytes<Vec<u8>>> {
+    let envelope = parse_sealed(store.get(path).await?, max).await?;
+    open_validated(config, path, &envelope)
 }
 /// Decryption does not replace the existing version and semantic contract checks.
 pub async fn read<T: Contract>(
@@ -206,7 +234,7 @@ pub async fn read<T: Contract>(
     path: &Path,
     max: u64,
 ) -> Result<T> {
-    parse_contract(&read_bytes(config, store, path, max).await?)
+    parse_contract(&read_plaintext(config, store, path, max).await?)
         .map_err(|_| WriterError::EncryptedInputInvalid)
 }
 /// Private SCIM resource state is JSON; published inputs use the contract reader.
@@ -216,7 +244,7 @@ pub(crate) async fn read_json<T: DeserializeOwned>(
     path: &Path,
     max: u64,
 ) -> Result<T> {
-    serde_json::from_slice(&read_bytes(config, store, path, max).await?)
+    serde_json::from_slice(&read_plaintext(config, store, path, max).await?)
         .map_err(|_| WriterError::EncryptedInputInvalid)
 }
 /// Seals `value`, at most `max` bytes as JSON, and writes it once.
@@ -284,7 +312,7 @@ async fn held(
             let version = crate::lease::version_of(&object.meta);
             let held = parse_sealed(object, SEAL_MAX).await?;
             crate::lease::rewritten::<EncryptedSecret>(held.schema_version)?;
-            let plaintext = SecretBytes(open(config, path, &held)?);
+            let plaintext = open_validated(config, path, &held)?;
             Ok(match &*plaintext == secret.expose().as_bytes() {
                 true => Held::Same,
                 false => Held::Other(version),
@@ -564,6 +592,16 @@ pub(crate) mod tests {
             open(&second, &path, &envelope).unwrap_err(),
             WriterError::EncryptionKeyRotated
         );
+        // A trailing half-byte cannot be discarded, even when the complete
+        // pairs still authenticate. Validation also precedes key selection.
+        let mut malformed = envelope;
+        malformed.ciphertext.push('0');
+        for config in [&first, &second] {
+            assert_eq!(
+                open(config, &path, &malformed).unwrap_err(),
+                WriterError::EncryptedInputInvalid
+            );
+        }
     }
 
     /// A credential is named by its reference and its source, and what the
