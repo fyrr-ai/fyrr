@@ -37,9 +37,10 @@ class Message:
         if not isinstance(edited, dict):
             raise ValueError("slack_edit_invalid")
         profile = body.get("bot_profile", {})
+        content = body.get("text")
         return cls(
             stamp,
-            body.get("text"),
+            "" if content is None else content,
             body.get("user"),
             thread,
             timestamp(edited["ts"]) if "ts" in edited else None,
