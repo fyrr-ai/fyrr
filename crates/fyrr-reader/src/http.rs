@@ -1114,17 +1114,15 @@ async fn tool_json(State(state): State<Arc<HttpState>>, request: Request) -> Res
     ) else {
         unreachable!("the HTTP boundary parses, admits and accounts a JSON call before routing it");
     };
-    let (service, access) =
+    let (_served, service, access) =
         if let Some(RequestAccess::Public) = extensions.remove::<RequestAccess>() {
-            (state.service.clone(), RequestAccess::Public)
+            (None, state.service.clone(), RequestAccess::Public)
         } else if let (Some(Named::Served(served)), Some(subject)) = (
             extensions.remove::<Named>(),
             extensions.remove::<crate::auth::AuthenticatedSubject>(),
         ) {
-            (
-                served.service.clone(),
-                RequestAccess::Authenticated(subject),
-            )
+            let service = served.service.clone();
+            (Some(served), service, RequestAccess::Authenticated(subject))
         } else {
             return authentication_failure(&state, Unauthorized);
         };
