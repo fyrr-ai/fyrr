@@ -2,6 +2,7 @@
 use crate::auth::bearer;
 use crate::error::*;
 use crate::listener::{IO_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS};
+use crate::serve::RequestAccess;
 use axum::{
     Router,
     extract::{Request, State},
@@ -299,6 +300,17 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
     };
     let (tool, namespace) = JsonRoute::of(&request).unzip();
     let namespace = namespace.flatten();
+    let public = state.http().public_read
+        && tool == Some(JsonRoute::Search)
+        && !request.headers().contains_key(header::AUTHORIZATION);
+    if state.http().public_read
+        && (tool == Some(JsonRoute::List)
+            || namespace
+                .as_ref()
+                .is_some_and(|name| name != &state.config.namespace.name))
+    {
+        return error(StatusCode::FORBIDDEN, Forbidden);
+    }
     let mut needs = Needs {
         roles: tool.map_or(&[ApiKeyRole::Read][..], JsonRoute::roles),
         also: tool.map_or(&[][..], JsonRoute::also),
@@ -309,7 +321,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
     let body = request.uri().path() == "/mcp" || tool.is_some();
     // Refuse only what the headers and in-memory keys can settle. Admission
     // checks again after upload and bounds any refresh by the call's deadline.
-    if body {
+    if body && !public {
         let token = bearer(request.headers());
         if let Err(Unauthorized) = credential(&state, token, needs.acting_in(&state), true).await {
             return authentication_failure(&state, Unauthorized);
@@ -338,7 +350,11 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
         {
             needs.also = &[ApiKeyRole::Admin];
         }
-        request = match admit_call(&state, call, &needs).await {
+        request = match if public && needs.also.is_empty() {
+            admit_public(&state, call).await
+        } else {
+            admit_call(&state, call, &needs).await
+        } {
             Ok(request) => request,
             Err(response) => return response,
         };
@@ -687,6 +703,16 @@ async fn accounted(mut request: Request, next: Next) -> Response {
         }),
     )
 }
+/// Only the configured query route can install this access marker.
+async fn admit_public(state: &HttpState, call: Call) -> Result<Request, Response> {
+    timeout_at(call.deadline, spend(state, "public"))
+        .await?
+        .map_err(|code| refusal(state, false, code))?;
+    let mut request = Request::from_parts(call.parts, axum::body::Body::empty());
+    request.extensions_mut().insert(RequestAccess::Public);
+    Ok(request)
+}
+
 /// Return the request to forward, or `Err` with a refusal or cancellation
 /// response. A cancellation takes a control slot before authentication.
 /// Refuse invalid envelopes after admitting the caller and before acting
@@ -1079,26 +1105,37 @@ async fn readiness(State(state): State<Arc<HttpState>>) -> Response {
 }
 /// Runs the parsed call the boundary authenticated through the scheduler that
 /// serves MCP and answers its output as plain JSON.
-async fn tool_json(request: Request) -> Response {
+async fn tool_json(State(state): State<Arc<HttpState>>, request: Request) -> Response {
     let mut extensions = request.into_parts().0.extensions;
-    let (Some(arrived), Some(parsed), Some(claims), Some(Named::Served(served))) = (
+    let (Some(arrived), Some(parsed), Some(claims)) = (
         extensions.remove::<tokio::time::Instant>(),
         extensions.remove::<Result<crate::serve::ToolCall, Refused>>(),
         extensions.remove::<Arc<crate::serve::ResponseClaims>>(),
-        extensions.remove::<Named>(),
     ) else {
         unreachable!("the HTTP boundary parses, admits and accounts a JSON call before routing it");
     };
-    let subject = extensions.remove::<crate::auth::AuthenticatedSubject>();
+    let (service, access) =
+        if let Some(RequestAccess::Public) = extensions.remove::<RequestAccess>() {
+            (state.service.clone(), RequestAccess::Public)
+        } else if let (Some(Named::Served(served)), Some(subject)) = (
+            extensions.remove::<Named>(),
+            extensions.remove::<crate::auth::AuthenticatedSubject>(),
+        ) {
+            (
+                served.service.clone(),
+                RequestAccess::Authenticated(subject),
+            )
+        } else {
+            return authentication_failure(&state, Unauthorized);
+        };
     let call = match parsed {
         Ok(call) => call,
         Err(refusal) => return refused(&refusal),
     };
     let strong = extensions.get::<StrongRead>().is_some();
     let tool = call.name();
-    let code = match served
-        .service
-        .call_json(call, subject, arrived, claims, strong)
+    let code = match service
+        .call_json(call, access, arrived, claims, strong)
         .await
     {
         Ok(bytes) => return ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),

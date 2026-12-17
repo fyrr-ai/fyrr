@@ -207,7 +207,7 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
             service
                 .call_json(
                     call,
-                    Some(subject),
+                    crate::serve::RequestAccess::Authenticated(subject),
                     tokio::time::Instant::now(),
                     Arc::default(),
                     false,
@@ -237,7 +237,7 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
     );
     let next = service.call_json(
         search(None),
-        Some(subject),
+        crate::serve::RequestAccess::Authenticated(subject),
         tokio::time::Instant::now(),
         Arc::default(),
         false,
@@ -304,7 +304,13 @@ async fn a_taken_request_is_answered_by_the_scheduler_after_its_deadline_on_stor
         ));
         async move {
             service
-                .call_json(call, Some(subject), arrived, Arc::default(), false)
+                .call_json(
+                    call,
+                    crate::serve::RequestAccess::Authenticated(subject),
+                    arrived,
+                    Arc::default(),
+                    false,
+                )
                 .await
         }
     });

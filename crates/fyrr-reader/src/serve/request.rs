@@ -61,13 +61,24 @@ impl ToolCall {
     }
 }
 
+#[derive(Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the subject inline in the bounded job queue to avoid allocating on every authenticated request"
+)]
+pub(crate) enum RequestAccess {
+    Stdio,
+    Authenticated(crate::auth::AuthenticatedSubject),
+    Public,
+}
+
 impl McpService {
     /// Queues one parsed call on the scheduler and waits for its result. MCP
     /// tools and the JSON routes share this path.
     pub(super) async fn run<T>(
         &self,
         call: ToolCall,
-        subject: Option<crate::auth::AuthenticatedSubject>,
+        access: RequestAccess,
         timing: RequestTiming,
         response_claims: Arc<ResponseClaims>,
         strong: bool,
@@ -81,7 +92,7 @@ impl McpService {
             request: call,
             reply: channel(reply),
             timing,
-            subject,
+            access,
             response_claims,
             strong,
             queued: queued.clone(),
@@ -113,24 +124,24 @@ impl McpService {
         }
         response.await.unwrap_or(Err(StorageUnavailable))
     }
-    /// An authenticated HTTP call without an MCP request ID: the caller's
+    /// An admitted HTTP call without an MCP request ID: the caller's
     /// disconnect, which drops `cancelled`'s guard, cancels it.
     pub(crate) async fn call_json(
         &self,
         call: ToolCall,
-        subject: Option<crate::auth::AuthenticatedSubject>,
+        access: RequestAccess,
         arrived: Instant,
         response_claims: Arc<ResponseClaims>,
         strong: bool,
     ) -> Result<Vec<u8>> {
-        if subject.is_none() {
+        if matches!(access, RequestAccess::Stdio) {
             return Err(AuthorizationUnavailable);
         }
         response_claims.admit(&self.slots)?;
         let cancelled = CancellationToken::new();
         let _cancel_on_drop = cancelled.clone().drop_guard();
         let timing = call.timing(arrived, cancelled);
-        self.run(call, subject, timing, response_claims, strong, Reply::Json)
+        self.run(call, access, timing, response_claims, strong, Reply::Json)
             .await
     }
 }
@@ -138,8 +149,17 @@ impl McpService {
 impl Job {
     /// Stdio already has a principal. An HTTP report reads no subject rows.
     pub(super) async fn bind(&self, reader: &mut PreparedReader) -> Result<()> {
-        let Some(subject) = &self.subject else {
-            return Ok(());
+        let subject = match &self.access {
+            RequestAccess::Stdio => return Ok(()),
+            RequestAccess::Public => {
+                if !matches!(&self.request, ToolCall::Search(args) if args.members.diagnostics != Some(true))
+                {
+                    return Err(AuthorizationUnavailable);
+                }
+                reader.current.public = true;
+                return Ok(());
+            }
+            RequestAccess::Authenticated(subject) => subject,
         };
         let needs_mask = match &self.request {
             ToolCall::Report => return Ok(()),
@@ -174,9 +194,10 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
     let authorization_build_us = reader.current.admission_build_us;
     let wait = u64::try_from(timing.arrived.elapsed().as_millis()).unwrap_or(u64::MAX);
     crate::metrics::observe(&crate::metrics::QUEUE_WAIT, &[], timing.arrived.elapsed());
-    reader.current.grant = job
-        .subject
-        .map(crate::auth::AuthenticatedSubject::into_grant);
+    reader.current.grant = match job.access {
+        RequestAccess::Authenticated(subject) => Some(subject.into_grant()),
+        RequestAccess::Public | RequestAccess::Stdio => None,
+    };
     let expires = reader.current.grant.as_ref().map(|grant| grant.expires);
     let mut stopped = false;
     let outcome = if timing.cancelled.is_cancelled() {
@@ -293,6 +314,7 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
     if stopped {
         clean_up(&mut reader).await;
     }
+    reader.current.public = false;
     reader.current.execution_slot.take();
     reader
 }
@@ -499,7 +521,7 @@ mod completion_grant_tests {
                 request: ToolCall::Report,
                 reply: Reply::Json(reply),
                 timing,
-                subject: Some(subject),
+                access: RequestAccess::Authenticated(subject),
                 response_claims: Arc::default(),
                 strong: false,
                 queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),

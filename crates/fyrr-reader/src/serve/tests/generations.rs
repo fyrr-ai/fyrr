@@ -19,7 +19,7 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
             .send(Job {
                 request,
                 reply: Reply::Mcp(reply, 0),
-                subject: None,
+                access: RequestAccess::Stdio,
                 response_claims: ResponseClaims::reserved(service),
                 strong: false,
                 queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),

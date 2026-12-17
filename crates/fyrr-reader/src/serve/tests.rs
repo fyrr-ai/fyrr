@@ -31,7 +31,7 @@ async fn submit(
         .send(Job {
             request,
             reply: Reply::Mcp(reply, 0),
-            subject: None,
+            access: RequestAccess::Stdio,
             response_claims,
             strong: false,
             queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -425,7 +425,7 @@ fn job_of(
     let job = Job {
         request,
         reply: Reply::Json(reply),
-        subject: Some(subject.clone()),
+        access: RequestAccess::Authenticated(subject.clone()),
         response_claims: Arc::default(),
         strong: false,
         queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -464,7 +464,7 @@ async fn a_queued_request_is_answered_at_its_deadline_on_storage() {
     let arrived = tokio::time::Instant::now();
     let c = service.call_json(
         search(500),
-        Some(subject.clone()),
+        crate::serve::RequestAccess::Authenticated(subject.clone()),
         arrived,
         Arc::default(),
         false,

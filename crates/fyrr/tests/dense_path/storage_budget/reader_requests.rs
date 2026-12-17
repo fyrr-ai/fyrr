@@ -475,3 +475,134 @@ async fn listing_namespaces_is_one_delimited_listing() {
     reader.stop().await;
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "real writer and HTTP reader on local storage; scripts/ci"]
+async fn public_queries_require_open_api_data_and_read_no_keys() {
+    use super::http_reader::Reader;
+    use super::write_service::{ADMIN_KEY, WRITE_KEY, started};
+
+    for open in [true, false] {
+        let (config, root, writer) = started(&format!("open = {open}")).await;
+        let vector = vec![0.5; 16];
+        let mut row = json!({"id":"ledger","text":"ledger","vector":vector});
+        if !open {
+            row["readers"] = json!(["usr:private"]);
+        }
+        let answer = writer
+            .post(
+                WRITE_KEY,
+                "dense-fixture",
+                &json!({
+                    "settings":{"embedding":{"dimensions":16}}, "upserts":[row]
+                }),
+            )
+            .await;
+        assert_eq!(answer.0, 200, "{answer:?}");
+        let text = checked_every(&config, "1m").replace_exactly(
+            "[embedding]\n",
+            "[embedding]\ndimensions = 16\n",
+            1,
+        );
+        let path = "/v1/namespaces/dense-fixture/query";
+        let query = json!({"vector":vector, "output":"metadata"});
+        if open {
+            std::fs::write(&config, &text).unwrap();
+            let mut reader = Reader::start_http(&config, &root).await;
+            let response = reader
+                .client
+                .post(format!("{}{path}?public_read=true", reader.base))
+                .header("public_read", "true")
+                .json(&query)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401);
+            reader.stop().await;
+        }
+
+        let seen = Seen::default();
+        let (observed, stop, _observer) = behind(
+            root.join("public.toml"),
+            text.split_once("[[identity.api_keys]]").unwrap().0,
+            seen.hook(),
+        );
+        let mut reader = Reader::start_appended(&observed, &root, |address, base| {
+            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\npublic_read=true\nuser_requests_per_minute=3\noperator_credential={{env='FYRR_HTTP_OPERATOR'}}\n")
+        }).await;
+        let post = |path: &str| reader.client.post(format!("{}{path}", reader.base));
+        for route in [
+            "/mcp",
+            "/admin/refresh",
+            "/v1/namespaces/other/query",
+            "/v1/namespaces/dense-fixture/recall",
+            "/v1/namespaces/dense-fixture/fetch",
+        ] {
+            let response = post(route).json(&query).send().await.unwrap();
+            assert!(
+                matches!(response.status().as_u16(), 401 | 403),
+                "{route}: {response:?}"
+            );
+        }
+        let listing = reader
+            .client
+            .get(format!("{}/v1/namespaces", reader.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(listing.status(), 403);
+        let diagnostics = post(path)
+            .json(&json!({"vector":vector,"diagnostics":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(diagnostics.status(), 401);
+        // Any Authorization header must authenticate instead of downgrading to anonymous.
+        assert_eq!(
+            post(path)
+                .bearer_auth("unused")
+                .json(&query)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let mark = seen.len();
+        for consistency in ["cached", "strong"] {
+            let mut body = query.clone();
+            body["consistency"] = json!(consistency);
+            let response = post(path).json(&body).send().await.unwrap();
+            let status = response.status();
+            let answer: Value = response.json().await.unwrap();
+            if open {
+                assert_eq!(status, 200, "{answer}");
+                assert_eq!(answer["hits"][0]["root_id"], "ledger", "{answer}");
+            } else {
+                assert_eq!(status, 503, "{answer}");
+                assert_eq!(answer["error"], "authorization_unavailable");
+            }
+        }
+        if open {
+            // A policy-only change (freezing the namespace) must not brick public reads.
+            assert_eq!(writer.freeze(ADMIN_KEY, "dense-fixture", true).await.0, 200);
+            let response = post(path).json(&query).send().await.unwrap();
+            let status = response.status();
+            let answer: Value = response.json().await.unwrap();
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(answer["hits"][0]["root_id"], "ledger", "{answer}");
+        } else {
+            let response = post(path).json(&query).send().await.unwrap();
+            assert_eq!(response.status(), 503);
+        }
+        assert_eq!(post(path).json(&query).send().await.unwrap().status(), 429);
+        let (heads, reads) = seen.since(mark);
+        assert!(
+            heads >= 4 && !reads.iter().any(|r| r.contains("api-keys.json")),
+            "heads={heads} reads={reads:?}"
+        );
+        drop(writer);
+        stop.store(true, Ordering::SeqCst);
+        reader.stop().await;
+    }
+}

@@ -1204,6 +1204,10 @@ fn http_without_a_login_method_stays_valid_for_the_writer_and_the_check_warns() 
         "the writer publishes without one"
     );
     assert!(loaded.config.http_authentication_missing());
+    assert!(!loaded.config.reader.http.as_ref().unwrap().public_read);
+    let public = parse(&format!("{MINIMAL}{http}public_read=true\n")).unwrap();
+    assert!(errors(&public).is_empty());
+    assert!(!public.config.http_authentication_missing());
     let keyed = parse(&format!(
         "{MINIMAL}{http}{}",
         api_key("agents", "KEY_ONE", "['grp:engineering']")

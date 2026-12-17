@@ -100,7 +100,7 @@ Use local storage for one host and user:
   can still show the name of a namespace that was deleted completely.
 
 See [local storage mechanics](architecture.md#local-storage) for coordination,
-cleanup and mirror behavior. The configuration schema is revision `6.0`.
+cleanup and mirror behavior. The configuration schema is revision `6.1`.
 
 ## `[embedding]`
 
