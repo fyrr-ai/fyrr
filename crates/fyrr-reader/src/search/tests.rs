@@ -1464,8 +1464,8 @@ fn filtered_index_search_reads_fewer_bytes_than_the_exact_scan() {
     assert_eq!(plan(&full, 100_100).unwrap().target(&full[0], 16), 8_800);
 }
 
-/// The shortlist of the merged rows is that of a full sort in `(distance, id)`
-/// order, its order included, whatever the order the rows come in: also with
+/// The shortlist contains the same rows as a prefix of a full sort in
+/// `(distance, id)` order, whatever the order the rows come in: also with
 /// tied distances, a negative zero, a NaN, fewer rows than either pool, and
 /// exactly one row more than [`super::dense::flat`] reads (#919).
 #[test]
@@ -1557,15 +1557,19 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
             .iter()
             .copied()
             .enumerate()
+            .rev()
             .map(|(i, d)| (i as u64, d))
             .collect();
-        super::dense::rescore_prefix(&rows, 1, dimensions)
+        // An unfiltered search can receive an unordered pool from the segment merge.
+        let n = rows.len();
+        let (mut rows, _) = super::dense::shortlisted(rows, 1, n, n);
+        super::dense::rescore_prefix(&mut rows, 1, dimensions)
     };
     let spread = [2.0, 2.0, 2.1, 2.2, 2.25, 2.25, 2.4];
     assert_eq!(prefix(&spread, 1024), 6);
     assert_eq!(prefix(&spread, 256), 7);
-    let pairs = [0.1, 1., 1., 1., 1., 1., 1., 1.02, 1.04, 1.05].map(|distance| (0, distance));
-    assert_eq!(super::dense::rescore_prefix(&pairs, 2, 8192), 9);
+    let mut pairs = [0.1, 1., 1., 1., 1., 1., 1., 1.02, 1.04, 1.05].map(|distance| (0, distance));
+    assert_eq!(super::dense::rescore_prefix(&mut pairs, 2, 8192), 9);
     assert_eq!(prefix(&[1., 2., 3., 4., 4., 5.], 1024), 5);
     assert_eq!(prefix(&[0., 1., 2., 3., 4.], 1024), 5);
     assert_eq!(prefix(&[1., 2., 3., 4., f32::NAN], 1024), 5);
