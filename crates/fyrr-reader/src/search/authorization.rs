@@ -1256,7 +1256,10 @@ impl PreparedReader {
             return Err(AuthorizationUnavailable);
         }
         pin?;
-        if self.namespace.config.reader.http.is_none() || self.scope.principal().is_some() {
+        if self.current.public
+            || self.namespace.config.reader.http.is_none()
+            || self.scope.principal().is_some()
+        {
             self.check_principal()?;
         }
         Ok(())
@@ -1484,6 +1487,21 @@ impl PreparedReader {
                 return Ok(true);
             }
             self.check_public(&current)?;
+            if current.identity != self.head.identity {
+                self.identity = self
+                    .namespace
+                    .identity_cache
+                    .get_or_load(
+                        &self.namespace.config,
+                        store.as_ref(),
+                        root,
+                        &current.incarnation,
+                        &current.identity,
+                    )
+                    .await
+                    .map_err(|_| AuthorizationUnavailable)?;
+                self.head = current;
+            }
             return Ok(false);
         }
         let changed =
