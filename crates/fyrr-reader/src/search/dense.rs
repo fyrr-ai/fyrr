@@ -67,11 +67,12 @@ fn partition_order(
     index: &dyn VectorIndex,
     query: &Query,
     cosine_routing: bool,
+    cache: Option<crate::routing::CentroidCache<'_>>,
 ) -> Result<(UInt32Array, Float32Array)> {
     if index.metric_type() == lance_linalg::distance::DistanceType::Cosine
         && let Some(centers) = index.ivf_model().centroids_array()
         && let Some(order) =
-            crate::routing::centroid_order(centers, query.key.as_ref(), cosine_routing)
+            crate::routing::centroid_order(centers, query.key.as_ref(), cosine_routing, cache)
     {
         return Ok(order);
     }
@@ -80,16 +81,11 @@ fn partition_order(
         .map_err(|_| PartitionMapUnavailable)
 }
 
-/// Lance can score one-bit codes without building a selection vector when
-/// the request admits every physical row. Prove coverage from the request
-/// mask itself, never from partition counts or the total number of rows.
-/// Lance still applies its deletion mask and we check each returned ID.
-pub(super) fn vector_filter(
+pub(super) fn all_physical_rows_admitted(
     manifest: &lance_table::format::Manifest,
-    selected: &Arc<RowAddrMask>,
-    all_codes_admitted: bool,
-) -> Option<Box<dyn lance_index::prefilter::FilterLoader>> {
-    if all_codes_admitted
+    selected: &RowAddrMask,
+) -> bool {
+    if !manifest.fragments.is_empty()
         && !manifest.uses_stable_row_ids()
         && let Some(allowed) = selected.allow_list()
         && manifest.fragments.iter().all(|fragment| {
@@ -107,9 +103,34 @@ pub(super) fn vector_filter(
             })
         })
     {
-        return None;
+        return allowed.iter().count() == manifest.fragments.len();
     }
-    Some(Box::new(RowAdmission(Arc::clone(selected))))
+    false
+}
+
+/// Index only low fragment IDs. Whole fragments and block lists keep Lance's semantics.
+pub(super) fn membership(selected: &RowAddrMask) -> impl Fn(u64) -> bool + '_ {
+    let mut fragments = Vec::new();
+    if let Some(allowed) = selected.allow_list() {
+        for (&id, _) in allowed.iter() {
+            if id >= 4096 {
+                break;
+            }
+            fragments.resize(id as usize + 1, None);
+            fragments[id as usize] = allowed.get_fragment_bitmap(id);
+        }
+    }
+    move |id| {
+        let address = lance_core::utils::address::RowAddress::from(id);
+        fragments
+            .get(address.fragment_id() as usize)
+            .copied()
+            .flatten()
+            .map_or_else(
+                || selected.selected(id),
+                |rows| rows.contains(address.row_offset()),
+            )
+    }
 }
 
 /// Flat KNN applies an external mask after reading vectors. With physical
@@ -229,10 +250,18 @@ pub(super) fn shortlisted(
 ) -> (Vec<(u64, f32)>, usize) {
     let order = |a: &(u64, f32), b: &(u64, f32)| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0));
     // [`flat`] reads the first `k * RESCORE_INITIAL` rows and whether there are more.
-    let reached = shortlist.max(deepest).max(k * RESCORE_INITIAL + 1);
+    let reached = if shortlist == deepest {
+        shortlist
+    } else {
+        shortlist.max(deepest).max(k * RESCORE_INITIAL + 1)
+    };
     if reached < rows.len() {
         rows.select_nth_unstable_by(reached, order);
         rows.truncate(reached);
+    }
+    // Refinement consumes a set of IDs. Only the flatness check needs rank order.
+    if shortlist == deepest {
+        return (rows, shortlist);
     }
     // The ids are distinct, so the order is total and the sort stable.
     rows.sort_unstable_by(order);
@@ -320,62 +349,61 @@ pub(super) async fn score_fragments(
     if groups.len() < FRAGMENT_READS || groups.iter().any(|g| g.len() > BATCH) {
         return Ok(None);
     }
-    let projection = Arc::new(
-        dataset
-            .schema()
-            .project_preserve_system_columns(&["vector", "_rowaddr"])
-            .map_err(|_| PublicationInvalid)?,
-    );
-    let mut groups = groups.into_iter();
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut scores = SparseScores::default();
-    loop {
-        while tasks.len() < FRAGMENT_READS {
-            let Some(group) = groups.next() else { break };
+    let projection = dataset
+        .schema()
+        .project_preserve_system_columns(&["vector", "_rowaddr"])
+        .map_err(|_| PublicationInvalid)?;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker = || async {
+        let mut offsets = Vec::new();
+        let mut scores = SparseScores::default();
+        while let Some(&requested) =
+            groups.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        {
             let file = dataset
-                .get_fragment(fragment(group[0]) as usize)
+                .get_fragment(fragment(requested[0]) as usize)
                 .ok_or(PublicationInvalid)?;
-            let requested = group.to_vec();
-            let projection = projection.clone();
-            let key = key.clone();
-            tasks.spawn(async move {
-                let offsets: Vec<_> = requested
+            offsets.clear();
+            offsets.extend(
+                requested
                     .iter()
-                    .map(|&id| RowAddress::from(id).row_offset())
-                    .collect();
-                let batch = file
-                    .take(&offsets, &projection)
-                    .await
-                    .map_err(|_| StorageUnavailable)?;
-                let read = micros(start.elapsed());
-                let ids = column::<UInt64Array>(&batch, "_rowaddr", SearchResultInvalid)?;
-                let vectors = column::<arrow_array::FixedSizeListArray>(
-                    &batch,
-                    "vector",
-                    SearchResultInvalid,
-                )?;
-                if ids.null_count() != 0
-                    || ids.values().as_ref() != requested
-                    || vectors.null_count() != 0
-                {
-                    return Err(SearchResultInvalid);
-                }
-                let scoring = Instant::now();
-                let distances = metric
-                    .batch(key.as_ref(), vectors)
-                    .map_err(|_| StorageUnavailable)?;
-                Ok((requested, distances, read, micros(scoring.elapsed())))
-            });
+                    .map(|&id| RowAddress::from(id).row_offset()),
+            );
+            let batch = file
+                .take(&offsets, &projection)
+                .await
+                .map_err(|_| StorageUnavailable)?;
+            let read = micros(start.elapsed());
+            let ids = column::<UInt64Array>(&batch, "_rowaddr", SearchResultInvalid)?;
+            let vectors =
+                column::<arrow_array::FixedSizeListArray>(&batch, "vector", SearchResultInvalid)?;
+            if ids.null_count() != 0
+                || ids.values().as_ref() != requested
+                || vectors.null_count() != 0
+            {
+                return Err(SearchResultInvalid);
+            }
+            let scoring = Instant::now();
+            let distances = metric
+                .batch(key.as_ref(), vectors)
+                .map_err(|_| StorageUnavailable)?;
+            scores.read_us = scores.read_us.max(read);
+            scores.score_us += micros(scoring.elapsed());
+            scores.rows.extend(
+                requested
+                    .iter()
+                    .copied()
+                    .zip(distances.values().iter().copied()),
+            );
         }
-        let Some(next) = tasks.join_next().await else {
-            break;
-        };
-        let (rows, distances, read, score) = next.map_err(|_| StorageUnavailable)??;
-        scores.read_us = scores.read_us.max(read);
-        scores.score_us += score;
-        scores
-            .rows
-            .extend(rows.into_iter().zip(distances.values().iter().copied()));
+        Ok::<_, ReaderError>(scores)
+    };
+    let mut scores = SparseScores::default();
+    scores.rows.reserve_exact(admitted.len());
+    for part in futures::future::try_join_all((0..FRAGMENT_READS).map(|_| worker())).await? {
+        scores.read_us = scores.read_us.max(part.read_us);
+        scores.score_us += part.score_us;
+        scores.rows.extend(part.rows);
     }
     Ok(Some(scores))
 }
@@ -800,7 +828,7 @@ impl PreparedReader {
     async fn refine_dense_candidates(
         &self,
         vector: &[f32],
-        candidates: BTreeSet<u64>,
+        candidates: Vec<u64>,
         wanted: usize,
         k: usize,
         shortlist: usize,
@@ -813,28 +841,42 @@ impl PreparedReader {
         // Admit the unindexed tail as well as indexed candidates before
         // the sparse read of vectors or metadata. This finite mask
         // is authoritative; an equivalent SQL refine would reread ACLs.
-        let admitted: Vec<_> = candidates
+        let mut admitted = candidates;
+        let mut tail = self
+            .rows
+            .complete()
+            .ok_or(AuthorizationUnavailable)?
+            .unindexed
+            .row_addrs()
             .into_iter()
+            .flatten()
+            .map(u64::from)
             .filter(|id| self.selected_rows().selected(*id))
-            .collect();
+            .peekable();
+        // A large tail goes directly into the bulk scan bitmap after this prefix.
+        admitted.extend(tail.by_ref().take(tie_bound + 1));
+        admitted.sort_unstable();
+        admitted.dedup();
         self.authorization()?;
         let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus();
         let key = embedding::query_array(vector, self.published().settings().dense_element);
         let metric = embedding::distance_type(self.published().settings().dense_metric);
-        let fragments =
-            if admitted.len() <= tie_bound && self.generation_state == GenerationState::WarmReady {
-                score_fragments(
-                    &self.dataset,
-                    &admitted,
-                    threads,
-                    &key,
-                    metric,
-                    sparse_start,
-                )
-                .await?
-            } else {
-                None
-            };
+        let fragments = if tail.peek().is_none()
+            && admitted.len() <= tie_bound
+            && self.generation_state == GenerationState::WarmReady
+        {
+            score_fragments(
+                &self.dataset,
+                &admitted,
+                threads,
+                &key,
+                metric,
+                sparse_start,
+            )
+            .await?
+        } else {
+            None
+        };
         let SparseScores {
             rows: mut ranked,
             read_us,
@@ -842,8 +884,15 @@ impl PreparedReader {
         } = match fragments {
             Some(scores) => scores,
             None => {
-                self.scan_candidates(admitted, tie_bound, threads, key, metric, sparse_start)
-                    .await?
+                self.scan_candidates(
+                    admitted.into_iter().chain(tail),
+                    tie_bound,
+                    threads,
+                    key,
+                    metric,
+                    sparse_start,
+                )
+                .await?
             }
         };
         // Read time through the last batch and time spent scoring overlap.
@@ -878,7 +927,7 @@ impl PreparedReader {
 
     async fn scan_candidates(
         &self,
-        admitted: Vec<u64>,
+        admitted: impl Iterator<Item = u64>,
         tie_bound: usize,
         threads: usize,
         key: arrow_array::ArrayRef,
@@ -889,10 +938,11 @@ impl PreparedReader {
         // let other fragments progress while one stream waits for its next
         // batch. Keep each fragment in one scan and share the decode budget.
         let manifest = self.dataset.manifest();
-        let width = if manifest.uses_stable_row_ids() || admitted.len() > tie_bound {
+        let count = admitted.size_hint().0;
+        let width = if manifest.uses_stable_row_ids() || count > tie_bound {
             1
         } else {
-            (admitted.len().min(manifest.fragments.len()) / BATCH).clamp(1, threads.min(4))
+            (count.min(manifest.fragments.len()) / BATCH).clamp(1, threads.min(4))
         };
         let mut masks = vec![RowAddrTreeMap::new(); width];
         for id in admitted {
@@ -1187,7 +1237,7 @@ impl PreparedReader {
         vector: &[f32],
         k: usize,
         plan: &ProbePlan,
-    ) -> Result<(BTreeSet<u64>, usize, bool, ProbeWalk)> {
+    ) -> Result<(Vec<u64>, usize, bool, ProbeWalk)> {
         let shortlist = plan.shortlist;
         let deepest =
             if self.current.filter.is_some() && self.published().settings().dense_rq_bits == 1 {
@@ -1196,7 +1246,6 @@ impl PreparedReader {
                 shortlist
             };
         let indexes = &self.generation.publication.indexes;
-        let mut candidates = std::collections::HashMap::<u64, f32>::new();
         let metric = self.published().settings().dense_metric;
         let RowSelection::Complete {
             admission,
@@ -1221,28 +1270,40 @@ impl PreparedReader {
         }
         // A segment can still hold codes for a fragment it no longer covers.
         // Keep the mask unless every stored code belongs to an admitted row.
-        let all_codes_admitted = self.published().settings().dense_rq_bits == 1
+        let mut candidates = std::collections::HashMap::<u64, f32>::with_capacity(
+            deepest.saturating_mul(maps.len().min(8)).min(9_600),
+        );
+        let unrestricted = self.unrestricted()
+            && self.published().settings().dense_rq_bits == 1
             && maps
                 .iter()
                 .zip(roots.iter())
-                .all(|(map, root)| map.admitted_rows() == root.num_rows());
-        let filter = vector_filter(
-            self.dataset.manifest(),
-            self.selected_rows(),
-            all_codes_admitted,
-        );
+                .all(|(map, root)| map.all_codes_admitted(root.num_rows()))
+            && segments.clone().all(|segment| {
+                segment.fragment_bitmap.as_ref().is_some_and(|coverage| {
+                    coverage.iter().all(|id| {
+                        self.selected_rows()
+                            .allow_list()
+                            .is_some_and(|allowed| allowed.get_fragment_bitmap(id).is_some())
+                    })
+                })
+            });
         let width = segment_width(
             lance_core::utils::tokio::get_num_compute_intensive_cpus(),
             maps.len(),
-            filter.is_none() && self.generation_state == GenerationState::WarmReady,
+            unrestricted && self.generation_state == GenerationState::WarmReady,
             self.current.copy_claim.as_deref(),
             PreparationReservation::worker_count(&self.namespace.config),
         );
-        let prefilter = Arc::new(DatasetPreFilter::new(
-            self.dataset.clone(),
-            indexes.as_ref(),
-            filter,
-        ));
+        let prefilter: Arc<dyn lance_index::prefilter::PreFilter> = if unrestricted {
+            Arc::new(lance_index::prefilter::NoFilter)
+        } else {
+            Arc::new(DatasetPreFilter::new(
+                self.dataset.clone(),
+                indexes.as_ref(),
+                Some(Box::new(RowAdmission(self.selected_rows().clone()))),
+            ))
+        };
         let key = embedding::query_array(vector, self.published().settings().dense_element);
         // Cosine partitions are those of the normalized query; the other
         // metrics keep the length that they measure.
@@ -1313,7 +1374,16 @@ impl PreparedReader {
             let (partitions, distances) = if share && let Some(order) = &ranking {
                 order
             } else {
-                ranking.insert(partition_order(index.as_ref(), &query, cosine_routing)?)
+                let cache = (share || roots.len() == 1).then(|| crate::routing::CentroidCache {
+                    budget: roots.centroid_budget.get().copied().unwrap_or_default(),
+                    values: &roots.centroids,
+                });
+                ranking.insert(partition_order(
+                    index.as_ref(),
+                    &query,
+                    cosine_routing,
+                    cache,
+                )?)
             };
             // A request filter keeps its own probe target and cost model.
             let widened = match self.current.filter {
@@ -1385,13 +1455,14 @@ impl PreparedReader {
         let mut batches = futures::stream::iter(searches)
             .try_buffer_unordered(width)
             .try_flatten();
+        let selected = membership(self.selected_rows());
         let drain_result: Result<()> = async {
             while let Some(batch) = batches.try_next().await? {
                 let row_ids = ids(&batch)?;
                 let distance = column::<Float32Array>(&batch, "_distance", IndexRowsInvalid)?;
                 for row in 0..batch.num_rows() {
                     let id = row_ids.value(row);
-                    if !self.selected_rows().selected(id) {
+                    if !selected(id) {
                         return Err(AuthorizationUnavailable);
                     }
                     candidates
@@ -1415,15 +1486,7 @@ impl PreparedReader {
         drop(batches);
         let (ranked, pool) = shortlisted(candidates.into_iter().collect(), k, shortlist, deepest);
         let found = !ranked.is_empty();
-        let mut result: BTreeSet<_> = ranked.into_iter().map(|(id, _)| id).collect();
-        result.extend(
-            admission
-                .unindexed
-                .row_addrs()
-                .into_iter()
-                .flatten()
-                .map(u64::from),
-        );
+        let result = ranked.into_iter().map(|(id, _)| id).collect();
         Ok((result, pool, found, walk))
     }
 }

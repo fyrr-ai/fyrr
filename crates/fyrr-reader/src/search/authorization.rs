@@ -66,6 +66,14 @@ impl RowSelection {
 }
 
 impl PreparedReader {
+    pub(super) fn unrestricted(&self) -> bool {
+        self.current.filter.is_none()
+            && self
+                .rows
+                .complete()
+                .is_some_and(|a| a.all_physical_rows_admitted)
+    }
+
     #[cfg(test)]
     pub(crate) fn admission(&self) -> &Arc<Admission> {
         self.rows.complete().expect("expected a complete row mask")
@@ -366,6 +374,8 @@ impl PreparedReader {
                         .native_session
                         .fits(PreparationReservation::cache_bytes(&self.manifest)),
                     same_routing: Default::default(),
+                    centroid_budget: Default::default(),
+                    centroids: Default::default(),
                     mirror: roots_mirror,
                     table: tokio::sync::OnceCell::new(),
                 }))
@@ -498,7 +508,7 @@ impl PreparedReader {
                         .zip(maps)
                         .all(|((meta, root), map)| {
                             &*meta.uuid.hyphenated().encode_lower(&mut uuid_buf)
-                                == map.segment.as_str()
+                                == map.segment.as_ref()
                                 && map.admitted.len() == root.total_partitions()
                         })
             })
@@ -563,6 +573,10 @@ impl AdmissionFlight {
         })?;
         let eligible = Arc::new(RowAddrMask::from_allowed(eligible));
         let admission = Arc::new(Admission {
+            all_physical_rows_admitted: dense::all_physical_rows_admitted(
+                dataset.manifest(),
+                &eligible,
+            ),
             eligible,
             admitted,
             unindexed,
@@ -602,10 +616,11 @@ impl AdmissionFlight {
             }
             self.guard
                 .keep(Arc::new(Admission {
+                    all_physical_rows_admitted: admission.all_physical_rows_admitted,
                     eligible: Arc::clone(&admission.eligible),
                     admitted: admission.admitted,
                     unindexed: admission.unindexed.clone(),
-                    maps: Some(maps),
+                    maps: Some(maps.into_boxed_slice()),
                     fallback_probes,
                 }))
                 .map(Some)
@@ -660,8 +675,9 @@ impl AdmissionFlight {
                 .map(|(metadata, table)| {
                     let (admitted, foreign) = table.count(eligible)?;
                     Some(PartitionMap {
-                        segment: metadata.uuid.to_string(),
-                        admitted,
+                        total: Default::default(),
+                        segment: metadata.uuid.to_string().into_boxed_str(),
+                        admitted: admitted.into_boxed_slice(),
                         indexed_rows: table.indexed_rows(),
                         foreign,
                     })
@@ -804,6 +820,13 @@ impl AdmissionFlight {
             &[],
             i64::try_from(read).unwrap_or(i64::MAX),
         );
+        // An incomplete table is discarded in full. No further walk builds one.
+        let spare = if complete {
+            budget
+        } else {
+            partition_table_bytes(&self.unmirrored, &self.indexes)
+        };
+        let _ = roots.centroid_budget.set(spare);
         Ok(complete.then(|| Arc::new(tables)))
     }
 
@@ -878,7 +901,8 @@ impl AdmissionFlight {
             let admitted = counts.iter().map(|count| count.0.admitted).collect();
             let indexed_rows = counts.iter().map(|count| count.0.indexed).sum();
             maps.push(PartitionMap {
-                segment: metadata.uuid.to_string(),
+                total: Default::default(),
+                segment: metadata.uuid.to_string().into_boxed_str(),
                 admitted,
                 indexed_rows,
                 foreign: counts.iter().any(|count| count.0.foreign),
@@ -1391,10 +1415,11 @@ pub(super) async fn content_rows(dataset: &lance::Dataset) -> Option<u64> {
 /// generation's native index (and the memory its reservation pays for) alive.
 #[derive(Debug)]
 pub(crate) struct PartitionMap {
-    pub(super) segment: String,
+    pub(super) total: std::sync::OnceLock<u64>,
+    pub(super) segment: Box<str>,
     /// Rows the subject may read in each partition; zero means the partition
     /// is never probed for this subject.
-    pub(super) admitted: Vec<u32>,
+    pub(super) admitted: Box<[u32]>,
     /// Rows of the segment's partitions that belong to covered fragments.
     pub(super) indexed_rows: u64,
     /// Whether the segment's files hold admitted rows of fragments it no longer answers for: a
@@ -1404,8 +1429,14 @@ pub(crate) struct PartitionMap {
 }
 
 impl PartitionMap {
+    pub(super) fn all_codes_admitted(&self, codes: u64) -> bool {
+        !self.foreign && self.admitted_rows() == codes
+    }
+
     pub(crate) fn admitted_rows(&self) -> u64 {
-        self.admitted.iter().map(|rows| u64::from(*rows)).sum()
+        *self
+            .total
+            .get_or_init(|| self.admitted.iter().map(|rows| u64::from(*rows)).sum())
     }
 
     /// Indexed rows of the partitions that hold an admitted row, estimated
@@ -1458,12 +1489,13 @@ impl PartitionMap {
 /// can neither alter what another request sees nor pay for a private copy.
 #[derive(Debug)]
 pub(crate) struct Admission {
+    pub(super) all_physical_rows_admitted: bool,
     pub(crate) eligible: Arc<RowAddrMask>,
     /// Number of live document rows the certified grant admits.
     pub(super) admitted: u64,
     /// Eligible rows of fragments outside the vector index coverage.
     pub(super) unindexed: RowAddrTreeMap,
-    pub(super) maps: Option<Vec<PartitionMap>>,
+    pub(super) maps: Option<Box<[PartitionMap]>>,
     pub(super) fallback_probes: usize,
 }
 impl Admission {
@@ -1473,6 +1505,7 @@ impl Admission {
     #[cfg(test)]
     pub(super) fn nothing() -> Self {
         Self {
+            all_physical_rows_admitted: false,
             eligible: Arc::new(RowAddrMask::allow_nothing()),
             admitted: 0,
             unindexed: RowAddrTreeMap::new(),
@@ -1486,9 +1519,9 @@ impl Admission {
     }
     pub(super) fn partition_bytes(&self) -> usize {
         self.maps.as_ref().map_or(0, |m| {
-            std::mem::size_of_val(m.as_slice())
+            std::mem::size_of_val(m.as_ref())
                 + m.iter()
-                    .map(|p| p.admitted.capacity() * 4 + p.segment.capacity())
+                    .map(|p| std::mem::size_of_val(p.admitted.as_ref()) + p.segment.len())
                     .sum::<usize>()
         })
     }

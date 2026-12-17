@@ -273,9 +273,12 @@ pub(crate) struct VectorRoots {
     pub(crate) segments: Vec<Arc<dyn VectorIndex>>,
     /// The native session has the full cache budget for this publication.
     pub(crate) cache_fits: bool,
-    /// Only model equality survives a query. Compare on first use, off the
+    /// Only immutable model data survives a query. Compare on first use, off the
     /// publication path, and never carry a ranking or a mask across queries.
     pub(crate) same_routing: std::sync::OnceLock<bool>,
+    /// Only spend unused table bytes. Never claim pages from the next generation.
+    pub(crate) centroid_budget: std::sync::OnceLock<u64>,
+    pub(crate) centroids: std::sync::OnceLock<Vec<f32>>,
     /// Dedicated mirror handle shared by all operations on `segments` so no
     /// worker's live request counters are ever pinned to shared roots.
     pub(crate) mirror: MirrorStore,
