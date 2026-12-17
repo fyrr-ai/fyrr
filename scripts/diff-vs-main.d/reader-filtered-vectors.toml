@@ -64,6 +64,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "residual regex over the narrower selection"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "matches", value = "^[0-7]" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
 name = "return to the narrower filter"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "8" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
 snapshot = false
@@ -90,6 +95,11 @@ snapshot = false
 [[step]]
 name = "the first strong response excludes the deleted match"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "9" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "residual regex after deletion under the other grant"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "matches", value = "^[0-8]" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
 snapshot = false
 
 [[step]]

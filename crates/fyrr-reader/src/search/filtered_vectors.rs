@@ -1,4 +1,4 @@
-//! Reuse complete inputs to filtered flat searches. Lance still computes
+//! Limit vector reads for filtered flat searches. Lance still computes
 //! distances, breaks ties and loads the winning keys for each query.
 use super::*;
 use futures::stream;
@@ -86,14 +86,6 @@ enum Input {
 
 impl PreparedReader {
     fn vector_input(&self, eligible: usize) -> Option<Input> {
-        if self.dataset.manifest().uses_stable_row_ids()
-            || self
-                .dataset
-                .iter_fragments()
-                .any(|f| f.deletion_file.is_some())
-        {
-            return None;
-        }
         let rows = self.selected_rows();
         let publication = Arc::downgrade(&self.manifest);
         let grant = Arc::downgrade(self.rows.eligible());
@@ -169,7 +161,16 @@ impl PreparedReader {
             ..Default::default()
         };
         let plan = scan.create_plan().await?;
-        let plan = plan
+        if self.dataset.manifest().uses_stable_row_ids()
+            || self
+                .dataset
+                .iter_fragments()
+                .any(|f| f.deletion_file.is_some())
+        {
+            return collect_plan(plan, options()).await;
+        }
+        let mut residual = None;
+        let mut plan = plan
             .transform_up(|node| {
                 let Some(knn) = node.downcast_ref::<KNNVectorDistanceExec>() else {
                     return Ok(Transformed::no(node));
@@ -178,10 +179,15 @@ impl PreparedReader {
                 if knn.is_batch
                     || knn.column != "vector"
                     || knn.input.output_partitioning().partition_count() != 1
-                    || schema.fields().len() != 2
                     || schema.index_of("_rowid").is_err()
                     || schema.index_of("vector").is_err()
                 {
+                    return Ok(Transformed::no(node));
+                }
+                if schema.fields().len() != 2 {
+                    if schema.fields().len() == 3 && schema.index_of("root_id").is_ok() {
+                        residual = Some(knn.input.clone());
+                    }
                     return Ok(Transformed::no(node));
                 }
                 // Single-vector, unindexed KNN has one distance operator.
@@ -203,8 +209,55 @@ impl PreparedReader {
                 )?))
             })?
             .data;
+        // Flat KNN masks rows after reading the vectors. A plain scan uses
+        // the mask as its row source and still checks the full predicate.
+        // Charge its private mask copy without touching either cache slot.
+        if let Some(original) = residual
+            && clustered(self.selected_rows(), batch_rows)
+            && let Some(predicate) = scan.get_expr_filter()?
+            && let Some(_mask) = self
+                .namespace
+                .budget
+                .try_claim(row_masks::memory_bound(self.selected_rows()) as u64)
+        {
+            let mut selected = self.dataset.scan();
+            selected
+                .project(&["root_id", "vector"])?
+                .with_row_id()
+                .with_row_id_prefilter(self.selected_rows().as_ref().clone())
+                .filter_expr(predicate)
+                .batch_size(batch_rows)
+                .batch_readahead(dense::FLAT_READAHEAD);
+            let input = selected.create_plan().await?;
+            if input.schema() == original.schema()
+                && input.output_partitioning().partition_count() == 1
+            {
+                plan = plan
+                    .transform_up(|node| {
+                        if Arc::ptr_eq(&node, &original) {
+                            Ok(Transformed::yes(input.clone()))
+                        } else {
+                            Ok(Transformed::no(node))
+                        }
+                    })?
+                    .data;
+                return collect_plan(plan, options()).await;
+            }
+        }
         collect_plan(plan, options()).await
     }
+}
+
+/// Allow one run per full flat batch on average, or a single run in each
+/// touched fragment. Reads cannot span fragment boundaries. Lance cannot
+/// enumerate runs of a whole-fragment marker, so require a known length.
+pub(super) fn clustered(rows: &RowAddrMask, batch_rows: usize) -> bool {
+    let count = rows.max_len().and_then(|n| usize::try_from(n).ok());
+    let (Some(count), Some(allowed)) = (count, rows.allow_list()) else {
+        return false;
+    };
+    let limit = (count / batch_rows).max(allowed.iter().count());
+    count > 0 && allowed.iter_runs().nth(limit).is_none()
 }
 
 /// Lance may choose flat KNN even with use_index(true). Inspect the physical

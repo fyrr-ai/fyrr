@@ -148,6 +148,24 @@ async fn filtered_ann_on_storage() {
                         cold.insert(source, (ranked, reads.hits));
                     }
                 }
+                if source == "denied" {
+                    // A residual regex between ordinary queries must leave both
+                    // slots alone. Each touched fragment has one contiguous run.
+                    let query: QueryRequest = serde_json::from_value(serde_json::json!({
+                        "vector": (0..1024).map(|d| ((11 * (d + 7)) as f32).sin()).collect::<Vec<_>>(),
+                        "exact": true, "limit": 10, "output": "metadata", "fields": {"scores": true},
+                        "filter": {"field":"root_id", "op":"matches", "value":"^1[0-8]"}
+                    })).unwrap();
+                    let store = reader.dataset.object_store(None).await.unwrap();
+                    let before = store.io_stats_snapshot();
+                    let first = reader.search(&query).await.unwrap();
+                    let bytes = store.io_stats_snapshot().read_bytes - before.read_bytes;
+                    assert_eq!(first.hits.len(), 10);
+                    assert_eq!(first.hits, reader.search(&query).await.unwrap().hits);
+                    // Equal distances in the two sources force a second scan.
+                    // Reading 2,097 vectors twice costs 8 MiB, all 4,401 over 17.
+                    assert!(bytes > 0 && bytes < 12 << 20, "{bytes} bytes");
+                }
             }
             // Even while a query holds the active selection, a new subject
             // can reclaim the idle selection before any admission is evicted.

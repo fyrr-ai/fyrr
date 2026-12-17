@@ -149,7 +149,7 @@ pub(super) const RESCORED_ROWS: u64 = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u6
 /// faster; smaller ones, slower.
 const FLAT_BATCH_BYTES: u64 = 1 << 20;
 const FLAT_BATCH_VECTORS: (u64, u64) = (64, 1024);
-const FLAT_READAHEAD: usize = 1;
+pub(super) const FLAT_READAHEAD: usize = 1;
 
 /// An exact search reads every selected row, so it takes at most
 /// `MAX_EXACT_ROWS` of them; a larger selection needs a narrower filter.
