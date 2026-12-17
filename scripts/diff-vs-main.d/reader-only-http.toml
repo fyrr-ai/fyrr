@@ -130,7 +130,7 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 401
 requests = "local"
 snapshot = false
 
-# Pause a strong read once it has its bytes. Rotate back and make the
+# Pause a strong read once it has its response. Rotate back and make the
 # operator refresh observe the change before the old response arrives.
 [[step]]
 name = "overlap a strong key read with a refresh"
@@ -158,9 +158,17 @@ match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 26 -> 25
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
 
 [[expect]]
-match = '^start the reader > refresh the deployment keys \| answer\.(minimum_memory_bytes|rss_bytes|s3_bytes): '
-why = "The refresh reports the memory and cumulative bytes read by each reader process."
+match = '^start the reader > refresh the deployment keys \| answer\.(minimum_memory_bytes|rss_bytes|s3_bytes|mirror_hits|s3_requests): '
+why = "Refresh reports process-wide memory and cumulative I/O, including background warming after revocation. Per-step request counts are checked separately."
 
 [[expect]]
 match = '^overlap a strong key read with a refresh \| (request GET ok|requests by kind GET) api-keys\.json: 2 -> 3$'
 why = "A fresh GET resolves disagreement between the two overlapping reads of the key set."
+
+[[expect]]
+match = '^(query|start the reader > refresh the deployment keys|overlap a strong key read with a refresh) \| request GET (not_modified head\.json: 0 -> 1|ok head\.json: 1 -> 0)$'
+why = "Each check revalidates the unchanged serving head with one conditional GET."
+
+[[expect]]
+match = '^(query|overlap a strong key read with a refresh) \| request GET (not_modified api-keys\.json: 0 -> 1|ok api-keys\.json: (1 -> 0|3 -> 2))$'
+why = "One key read returns 304. The overlap still reads the changed keys and retries after the conflict."

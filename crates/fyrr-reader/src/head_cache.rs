@@ -10,8 +10,8 @@ use fyrr_storage::StorageError;
 #[cfg(feature = "test-store")]
 use fyrr_storage::test_store;
 use fyrr_storage::{
-    namespace_location, namespace_location_arc, parse_stored, read_contract,
-    read_optional_contract, unopened_head,
+    ContractRead, namespace_location, namespace_location_arc, parse_stored,
+    read_conditional_contract, unopened_store,
 };
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::collections::{HashMap, VecDeque};
@@ -302,6 +302,7 @@ struct HeldHead<T> {
     started_at: chrono::DateTime<chrono::Utc>,
     /// Shared with every check that is handed it: a check copies no part of it.
     head: Arc<T>,
+    e_tag: Option<String>,
 }
 // Not derived: a copy shares the head, so `T` need not be `Clone`.
 impl<T> Clone for HeldHead<T> {
@@ -310,9 +311,39 @@ impl<T> Clone for HeldHead<T> {
             started: self.started,
             started_at: self.started_at,
             head: self.head.clone(),
+            e_tag: self.e_tag.clone(),
         }
     }
 }
+
+impl<T: Contract> HeldHead<T> {
+    async fn read(
+        store: &dyn ObjectStore,
+        path: &Path,
+        previous: Option<Self>,
+        started: tokio::time::Instant,
+        started_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<Self>, StorageError> {
+        // A concurrent read may replace or clear the cache during the GET.
+        // A 304 validates only the snapshot that supplied its condition.
+        let tag = previous.as_ref().and_then(|held| held.e_tag.as_deref());
+        let (head, e_tag) = match read_conditional_contract(store, path, tag).await? {
+            ContractRead::Found(next) => (Arc::new(next.value), next.e_tag),
+            ContractRead::NotModified => {
+                let held = previous.ok_or(StorageError::StorageUnavailable)?;
+                (held.head, held.e_tag)
+            }
+            ContractRead::NotFound => return Ok(None),
+        };
+        Ok(Some(Self {
+            started,
+            started_at,
+            head,
+            e_tag,
+        }))
+    }
+}
+
 /// A head read and the instant it started.
 type HeadRead<T> = (tokio::time::Instant, Result<Arc<T>, StorageError>);
 type SharedHeadRead<T> = futures::future::Shared<futures::future::BoxFuture<'static, HeadRead<T>>>;
@@ -330,23 +361,24 @@ impl HeadCache {
     /// `None` when there is no head or no content.
     pub(crate) async fn first(config: &Config) -> Result<Option<Self>, StorageError> {
         let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
-        let Some(head) = unopened_head(config)
-            .await?
-            .filter(|head| head.content.is_some())
-        else {
+        let (store, root) = unopened_store(config)?;
+        let Some(held) = HeldHead::<ServingHead>::read(
+            store.as_ref(),
+            &root.join("head.json"),
+            None,
+            started,
+            started_at,
+        )
+        .await?
+        .filter(|held| held.head.content.is_some()) else {
             return Ok(None);
         };
         let cache = Self::new(config);
         {
             let mut state = crate::sync::lock(&cache.state);
             if !cache.force_read {
-                state.latest_incarnation = Some(head.incarnation.clone());
+                state.latest_incarnation = Some(held.head.incarnation.clone());
             }
-            let held = HeldHead {
-                started,
-                started_at,
-                head: Arc::new(head),
-            };
             state.order = order::Order::first(held.started, held.clone());
             state.held = Some(held);
         }
@@ -701,18 +733,14 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                     StorageError::StorageUnavailable,
                 )
             } else {
-                let revision = crate::sync::lock(&self.state).order.revision();
+                let (revision, previous) = {
+                    let state = crate::sync::lock(&self.state);
+                    (state.order.revision(), state.held.clone())
+                };
                 let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
-                let read = read_optional_contract::<T>(store, &path).await;
+                let read = HeldHead::read(store, &path, previous, started, started_at).await;
                 let (seen, error) = match read {
-                    Ok(Some(head)) => (
-                        order::Seen::Head(HeldHead {
-                            started,
-                            started_at,
-                            head: Arc::new(head),
-                        }),
-                        StorageError::StorageUnavailable,
-                    ),
+                    Ok(Some(held)) => (order::Seen::Head(held), StorageError::StorageUnavailable),
                     Ok(None) => (order::Seen::NotFound, StorageError::StorageUnavailable),
                     Err(error) => (order::Seen::Failed, error),
                 };
@@ -736,7 +764,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             state.held = state.order.held().map(|(held, by_start)| HeldHead {
                 started: held.started.min(by_start.started),
                 started_at: held.started_at.min(by_start.started_at),
-                head: held.head.clone(),
+                ..held.clone()
             });
             state.latest = state.order.latest();
             // The incarnation of the newest head processed, and of a head the
@@ -747,10 +775,9 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                 order::Decision::Hold => returned.clone(),
                 order::Decision::Newer(held) => Some(held.head.clone()),
                 _ => returned.clone().filter(|read| {
-                    state
-                        .order
-                        .by_start()
-                        .is_some_and(|copy| Arc::ptr_eq(&copy.head, read))
+                    state.order.by_start().is_some_and(|copy| {
+                        copy.started == started && Arc::ptr_eq(&copy.head, read)
+                    })
                 }),
             };
             if !self.force_read
@@ -788,13 +815,17 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
         root: &Path,
         clear_on_err: bool,
     ) -> HeadRead<T> {
+        let path = root.clone().join(self.file);
         let mut retry = true;
         loop {
-            let before = crate::sync::lock(&self.state).key_reads;
+            let (before, previous) = {
+                let state = crate::sync::lock(&self.state);
+                (state.key_reads, state.held.clone())
+            };
             let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
-            let outcome = read_contract::<T>(store, &root.clone().join(self.file))
+            let outcome = HeldHead::read(store, &path, previous, started, started_at)
                 .await
-                .map(Arc::new);
+                .and_then(|held| held.ok_or(StorageError::StorageUnavailable));
             let mut state = crate::sync::lock(&self.state);
             // A later GET may have captured the older key set. When reads
             // overlap, neither their start nor completion order can settle a
@@ -802,7 +833,12 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
             if let Ok(keys) = &outcome {
                 let overlap = before != state.key_reads;
                 state.key_reads += 1;
-                if overlap && state.held.as_ref().is_none_or(|held| held.head != *keys) {
+                if overlap
+                    && state
+                        .held
+                        .as_ref()
+                        .is_none_or(|held| held.head != keys.head)
+                {
                     state.held = None;
                     state.latest = Some(tokio::time::Instant::now());
                     if std::mem::take(&mut retry) {
@@ -815,11 +851,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                 match &outcome {
                     Ok(head) => {
                         state.latest = Some(started);
-                        state.held = Some(HeldHead {
-                            started,
-                            started_at,
-                            head: head.clone(),
-                        });
+                        state.held = Some(head.clone());
                     }
                     Err(_) if clear_on_err => {
                         state.latest = Some(started);
@@ -828,7 +860,7 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                     Err(_) => {}
                 }
             }
-            return (started, outcome);
+            return (started, outcome.map(|held| held.head));
         }
     }
 }

@@ -70,9 +70,9 @@ use object_store::{
 };
 use rustix::fs::{Mode, OFlags};
 use std::fs::{File, Metadata};
-use std::io::ErrorKind;
 #[cfg(feature = "writer-support")]
 use std::io::Write;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1098,8 +1098,24 @@ impl LocalStore {
             })?,
             None => 0..meta.size,
         };
+        // Finish small whole GETs on this blocking thread. Returning a file
+        // would schedule another blocking task just to collect its bytes.
+        let payload = if !options.head && meta.size <= 64 * 1024 && range == (0..meta.size) {
+            let mut bytes = Vec::with_capacity(
+                usize::try_from(meta.size + 1).expect("at most 64 KiB plus one byte"),
+            );
+            file.take(meta.size + 1)
+                .read_to_end(&mut bytes)
+                .map_err(io)?;
+            if bytes.len() as u64 != meta.size {
+                return Err(io(std::io::Error::other("object size changed")));
+            }
+            GetResultPayload::Stream(stream::once(async move { Ok(bytes.into()) }).boxed())
+        } else {
+            GetResultPayload::File(file, path)
+        };
         Ok(GetResult {
-            payload: GetResultPayload::File(file, path),
+            payload,
             meta,
             range,
             attributes: Default::default(),
@@ -1152,7 +1168,11 @@ impl LocalStore {
                 }
                 continue;
             }
-            match self.read(parent, &name, path, object.location, GetOptions::default()) {
+            let options = GetOptions {
+                head: true,
+                ..Default::default()
+            };
+            match self.read(parent, &name, path, object.location, options) {
                 Ok(read) => objects.push(read.meta),
                 Err(Error::NotFound { .. }) => {}
                 Err(error) => return Err(error),
@@ -1573,7 +1593,7 @@ fn read_version(file: &File) -> std::io::Result<u128> {
     Ok(u128::from_be_bytes(bytes))
 }
 
-#[cfg(feature = "writer-support")]
+#[cfg(any(test, feature = "writer-support"))]
 fn set_version(file: &File, version: u128) -> std::io::Result<()> {
     rustix::fs::fsetxattr(
         file,
@@ -1928,6 +1948,65 @@ impl ObjectStore for LocalStore {
     async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> Result<()> {
         Err(unsupported("copy"))
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn small_whole_reads_return_inline_bytes_and_honor_the_version() {
+    use object_store::ObjectStoreExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let root = std::env::temp_dir().join(format!("fyrr-get-{:x}", new_tag().unwrap()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let store = LocalStore::open(&root).unwrap();
+    let path = store.root().clone().join("head.json");
+    let size = 64 * 1024;
+    let bytes = vec![42; usize::try_from(size).unwrap()];
+    let mut file = File::create(root.join("head.json")).unwrap();
+    std::io::Write::write_all(&mut file, &bytes).unwrap();
+    set_version(&file, 42).unwrap();
+    for range in [None, Some((0..size).into())] {
+        let options = GetOptions {
+            range,
+            ..Default::default()
+        };
+        let result = store.get_opts(&path, options).await.unwrap();
+        assert!(matches!(result.payload, GetResultPayload::Stream(_)));
+        assert_eq!(result.meta.e_tag, Some(version_tag(42)));
+        assert_eq!(result.bytes().await.unwrap(), bytes);
+    }
+    let options = GetOptions {
+        if_none_match: Some(version_tag(42)),
+        ..Default::default()
+    };
+    assert!(matches!(
+        store.get_opts(&path, options).await,
+        Err(Error::NotModified { .. })
+    ));
+    for options in [
+        GetOptions {
+            head: true,
+            ..Default::default()
+        },
+        GetOptions {
+            range: Some((0..1).into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            store.get_opts(&path, options).await.unwrap().payload,
+            GetResultPayload::File(..)
+        ));
+    }
+    file.set_len(size + 1).unwrap();
+    assert!(matches!(
+        store.get(&path).await.unwrap().payload,
+        GetResultPayload::File(..)
+    ));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(all(test, feature = "writer-support"))]

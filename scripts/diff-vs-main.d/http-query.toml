@@ -131,3 +131,11 @@ snapshot = false
 [[expect]]
 match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 26 -> 25|commit \| requests by kind GET dataset\.lance: 102 -> 101)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^.+ \| request GET (not_modified api-keys\.json: 0 -> 2|ok api-keys\.json: 2 -> 0|not_modified head\.json: 0 -> [145]|ok head\.json: [145] -> 0)$'
+why = "Strong checks still GET both objects. Unchanged versions return 304, with totals checked separately by request kind."
+
+[[expect]]
+match = '^.+ \| answer\.metadata\.telemetry\.(s3_bytes: 2002|stage_s3_bytes\.(admission|output_authorization): 1001) -> 0$'
+why = "Unchanged keys and heads transfer no body during admission or output authorization."

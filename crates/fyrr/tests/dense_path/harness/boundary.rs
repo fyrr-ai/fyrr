@@ -675,6 +675,7 @@ fn serve(mut stream: UnixStream, state: &BoundaryState) {
             };
             let status = match event.status {
                 200 => "200 OK",
+                304 => "304 Not Modified",
                 404 => "404 Not Found",
                 412 => "412 Precondition Failed",
                 403 => "403 Forbidden",
