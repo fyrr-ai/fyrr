@@ -5,11 +5,13 @@ use crate::lease::rewritten;
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::connector::{BatchBody, ConnectorBatch, PrincipalSnapshotPart};
+use fyrr_core::directory::DirectorySnapshot;
 use fyrr_core::envelope::{EnvelopePayload, MembersPayload, PermissionsPayload, PreparedEnvelope};
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind};
 use fyrr_core::limits::{Json, digest_json};
 use fyrr_core::publication::PolicyArtifact;
 use object_store::{ObjectStore, path::Path};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The inputs of an identity that the next one is built from: without all of them
@@ -400,14 +402,14 @@ async fn grant_input(
     })
 }
 
-pub(super) async fn read_directory(
+pub(super) async fn read_directory<'a>(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
     inputs: &[IdentityInput],
     hashing: &fyrr_core::identity::HashingScheme,
-    written: Option<(&fyrr_core::directory::DirectorySnapshot, &str)>,
-) -> Result<Option<fyrr_core::directory::DirectorySnapshot>> {
+    written: Option<(&'a DirectorySnapshot, &str)>,
+) -> Result<Option<Cow<'a, DirectorySnapshot>>> {
     let mut directories = inputs
         .iter()
         .filter(|i| i.kind == IdentityInputKind::Directory);
@@ -419,10 +421,10 @@ pub(super) async fn read_directory(
     }
     let snapshot = match written {
         Some((snapshot, digest)) if digest == input.digest => {
-            rewritten::<fyrr_core::directory::DirectorySnapshot>(snapshot.schema_version)?;
-            snapshot.clone()
+            rewritten::<DirectorySnapshot>(snapshot.schema_version)?;
+            Cow::Borrowed(snapshot)
         }
-        _ => crate::io::directory_snapshot(config, store, root, input).await?,
+        _ => Cow::Owned(crate::io::directory_snapshot(config, store, root, input).await?),
     };
     if snapshot.namespace != config.namespace.name || snapshot.hashing != *hashing {
         return Err(WriterError::DirectorySnapshotInvalid);
@@ -581,7 +583,10 @@ mod tests {
         // Nothing is stored under the input's object: only a read fails.
         let written = Some((&snapshot, digest.as_str()));
         let taken = read_directory(config, store, &root, inputs, hashing, written).await;
-        assert_eq!(taken.unwrap(), Some(snapshot.clone()));
+        assert!(matches!(
+            taken.unwrap(),
+            Some(std::borrow::Cow::Borrowed(value)) if std::ptr::eq(value, &snapshot)
+        ));
         let other = format!("sha256:{}", "0".repeat(64));
         let written = Some((&snapshot, other.as_str()));
         let read = read_directory(config, store, &root, inputs, hashing, written).await;
