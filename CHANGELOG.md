@@ -21,8 +21,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   during a scheduled Keycloak read. A revocation can wait for the write
   group in progress when the read finishes.
 - The reader can rescore fewer stored vectors for unfiltered one-bit cosine
-  searches with full access. Approximate vector and hybrid rankings can
-  change. Explicit `rescore_candidates` and exact searches are unchanged.
+  searches with full access. A warm vector-only query for up to ten results
+  can use a smaller pool than a hybrid or larger request. Approximate
+  rankings can change. Explicit `rescore_candidates` and exact searches
+  are unchanged.
 - Concurrent `aggregate` results share a 256 MiB limit outside
   `reader.memory_max_bytes` through send or disconnect. A result that
   cannot fit returns `busy` (HTTP 503) without partial groups. Retry

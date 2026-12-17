@@ -1385,7 +1385,16 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
         let mut telemetry = Telemetry::default();
         let before = searched();
         let (rows, by_index) = reader
-            .dense_traced(&query, 75, false, Some("s"), &mut telemetry)
+            .dense_traced(
+                &query,
+                75,
+                false,
+                Some(dense::DensePage {
+                    source: "s",
+                    top_ten: false,
+                }),
+                &mut telemetry,
+            )
             .await
             .unwrap();
         assert!(by_index);
@@ -1563,16 +1572,38 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
         // An unfiltered search can receive an unordered pool from the segment merge.
         let n = rows.len();
         let (mut rows, _) = super::dense::shortlisted(rows, 1, n, n);
-        super::dense::rescore_prefix(&mut rows, 1, dimensions)
+        super::dense::rescore_prefix(&mut rows, 1, dimensions, dense::Rescore::Window)
     };
     let spread = [2.0, 2.0, 2.1, 2.2, 2.25, 2.25, 2.4];
     assert_eq!(prefix(&spread, 1024), 6);
     assert_eq!(prefix(&spread, 256), 7);
     let mut pairs = [0.1, 1., 1., 1., 1., 1., 1., 1.02, 1.04, 1.05].map(|distance| (0, distance));
-    assert_eq!(super::dense::rescore_prefix(&mut pairs, 2, 8192), 9);
+    assert_eq!(
+        super::dense::rescore_prefix(&mut pairs, 2, 8192, dense::Rescore::Window),
+        9
+    );
     assert_eq!(prefix(&[1., 2., 3., 4., 4., 5.], 1024), 5);
     assert_eq!(prefix(&[0., 1., 2., 3., 4.], 1024), 5);
     assert_eq!(prefix(&[1., 2., 3., 4., f32::NAN], 1024), 5);
+
+    // Keep ties at the page margin and at the lookahead row. Never widen
+    // the fusion window, even for flat estimates or a zero tenth distance.
+    let page = |rows: &mut [(u64, f32)]| {
+        rows.reverse();
+        dense::rescore_prefix(rows, 75, 1024, dense::Rescore::TopTen)
+    };
+    let mut rows = [(0, 2.0); 400];
+    rows[..10].fill((0, 1.0));
+    rows[10..90].fill((0, 1.15625));
+    rows[90..300].fill((0, 1.5));
+    assert_eq!(page(&mut rows), 90);
+    rows[10..77].fill((0, 1.25));
+    rows[77..90].fill((0, 1.5));
+    assert_eq!(page(&mut rows[..300]), 77);
+    rows[..10].fill((0, 0.0));
+    assert_eq!(page(&mut rows), 300);
+    rows.fill((0, 1.0));
+    assert_eq!(page(&mut rows), 400);
 }
 
 /// The unindexed rows a request selects, counted from the bitmaps, are those a
@@ -2786,7 +2817,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     };
     reader.rows = selection(Some(Vec::new()), false);
     Arc::get_mut(&mut reader.generation).unwrap().roots = empty_roots();
-    let plan = super::dense::ProbePlan::unfiltered(40, false);
+    let plan = super::dense::ProbePlan::unfiltered(40, dense::Rescore::Fixed);
 
     // Maps and matching roots are present, but `maps_enabled` is false.
     assert_eq!(

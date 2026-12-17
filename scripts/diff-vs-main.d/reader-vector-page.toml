@@ -1,0 +1,89 @@
+# A single source with a full grant. Ten copies of document 5 are near
+# the supplied vector, and tie with one another after exact scoring.
+[fixture]
+sources = false
+documents = 300
+nprobes = 65536
+mirror_max_bytes = 67108864
+env = { FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051" }
+append = """
+[[sources]]
+id = "allowed"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.scope]
+paths = ["sources"]
+[[identity.api_keys]]
+name = "reader"
+roles = ["read", "admin"]
+key = { env = "FYRR_TEST_READ_KEY" }
+readers = ["grp:allow"]
+[writer]
+threads = 1
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "index one source"
+run = ["writer", "sync", "allowed", "--full"]
+snapshot = false
+[step.files]
+"sources/0.txt" = "fixture document 5"
+"sources/1.txt" = "fixture document 5"
+"sources/2.txt" = "fixture document 5"
+"sources/3.txt" = "fixture document 5"
+"sources/4.txt" = "fixture document 5"
+"sources/6.txt" = "fixture document 5"
+"sources/7.txt" = "fixture document 5"
+"sources/8.txt" = "fixture document 5"
+"sources/9.txt" = "fixture document 5"
+
+[[step]]
+name = "publish the index"
+host = "commit"
+run = ["writer", "commit"]
+# Concurrent writer index builds made 136 and 137 reads on identical binaries.
+# Compare every reader request.
+ignore_requests = ['^GET ok dataset\.lance/data/\{hex\}\.lance$']
+snapshot = false
+
+[[step]]
+name = "publish the key"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "vector page"
+# sin(6 * (d + 5)) against sin(6 * (d + 7)) gives a positive distance.
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = -2994 }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true }, diagnostics = true } }
+snapshot = false
+
+[[step]]
+name = "same vector in a hybrid"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = -2994 }, query = "document 5", consistency = "strong", limit = 10, output = "metadata", fields = { scores = true }, diagnostics = true } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
+
+[[expect]]
+match = '^vector page \| answer\.metadata\.telemetry\.dense_candidates_fetched: 300 -> 76$'
+why = "The standalone page keeps one lookahead row beyond the 75 candidates. The hybrid still rescores all 300."

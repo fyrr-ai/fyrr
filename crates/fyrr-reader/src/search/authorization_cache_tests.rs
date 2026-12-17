@@ -689,7 +689,10 @@ async fn maps_come_with_the_first_dense_search(
                 &vector,
                 DENSE_CANDIDATES,
                 false,
-                Some("allowed"),
+                Some(dense::DensePage {
+                    source: "allowed",
+                    top_ten: false,
+                }),
                 &mut Telemetry::default(),
             )
             .await
@@ -1037,7 +1040,7 @@ async fn maps_come_with_the_first_dense_search(
     let a_before = worker_a.mirror.counters();
     let totals_before_b = attrib_reader.mirror.totals();
     worker_b.mirror.start_request(false);
-    let plan = super::dense::ProbePlan::unfiltered(16, false);
+    let plan = super::dense::ProbePlan::unfiltered(16, dense::Rescore::Fixed);
     let query_vec = vec![1.0_f32; worker_b.published().embedding().dimensions as usize];
     let (_, _, found, _) = worker_b.candidates(&query_vec, 4, &plan).await.unwrap();
     assert!(found, "dense candidates should find rows");
