@@ -32,7 +32,7 @@ from ..connector import (
 from ..validate import ContractViolation
 from . import conversation, render
 from .auth import AppAuth
-from .client import ApiError, Client
+from .client import ApiError, Client, ResponseLimit
 from .config import RepositoryScope, Scope, Settings
 from .feeds import (
     ConversationRef,
@@ -284,7 +284,7 @@ class GitHub(Connector[Settings, Scope]):
                             change = replace(
                                 change, source_revision=change.source_revision + ":" + stamp
                             )
-                    except render.InvalidDocument:
+                    except (render.InvalidDocument, ResponseLimit):
                         change = self._bad(file.root, repo, "github-file", file.blob)
                     acquired.append(change)
                     if len(acquired) == 8:
