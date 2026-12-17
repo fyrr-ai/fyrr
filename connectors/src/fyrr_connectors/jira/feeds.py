@@ -85,6 +85,10 @@ def rotation(ids, marker, elapsed):
     return selected, selected[-1], budget == len(ids) or len(after) <= budget
 
 
+class BindingRevisionLimit(ValueError):
+    """The serialized issue binding exceeded `MAX_REVISION_BYTES`."""
+
+
 @dataclass(frozen=True)
 class IssueBinding:
     project: int
@@ -113,7 +117,7 @@ class IssueBinding:
     def revision(self, digest):
         value = digest + ":" + self.suffix()
         if len(value.encode()) > MAX_REVISION_BYTES:
-            raise ValueError("jira_binding_revision_limit")
+            raise BindingRevisionLimit("jira_binding_revision_limit")
         return value
 
     @classmethod

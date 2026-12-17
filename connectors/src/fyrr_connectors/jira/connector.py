@@ -26,7 +26,7 @@ from .auth import Identity
 from .client import ApiError, Client, number
 from .comments import visibility_signature
 from .config import Scope, Settings
-from .feeds import Cursor, IssueBinding, fingerprint, rotation, stamp
+from .feeds import BindingRevisionLimit, Cursor, IssueBinding, fingerprint, rotation, stamp
 from .members import Directory, account_id, user_id
 from .permissions import DYNAMIC, PolicyGraph, container, digest, field_id, policy_token
 from .projects import Project, lead
@@ -172,15 +172,22 @@ class Jira(Connector[Settings, Scope]):
                 readers=self.context.readers if self.context.permissions == "fixed" else (),
             )
             encoded = ContentBatcher.encode(change)
-        except (ADFError, ContractViolation):
-            revision = IssueBinding(
+        except (ADFError, ContractViolation, BindingRevisionLimit):
+            binding = IssueBinding(
                 project.id,
                 render.number_level(issue["fields"]),
                 dynamic,
                 tuple(sorted({tuple(t[1:]) for t in targets})),
                 groups,
                 visibility_signature(comments) if self.context.permissions == "sync" else None,
-            ).revision(hashlib.sha256(("bad:" + self._root(identity)).encode()).hexdigest())
+            )
+            bad = "bad:" + self._root(identity)
+            try:
+                revision = binding.revision(hashlib.sha256(bad.encode()).hexdigest())
+            except BindingRevisionLimit:
+                revision = IssueBinding(project.id).revision(
+                    hashlib.sha256((bad + ":" + binding.suffix()).encode()).hexdigest()
+                )
             meta = Metadata(
                 source_uri=self.identity.site + "/browse/" + issue["key"], source_type="jira-issue"
             )

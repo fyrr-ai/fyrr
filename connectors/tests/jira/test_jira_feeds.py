@@ -144,6 +144,8 @@ def test_jira_fetched_parent_must_match_queued_project(jira, jira_index):
 
 
 def test_jira_quarantine_preserves_good_and_continues(jira, jira_index):
+    from jira_kit import Index
+
     jira.issue(101)
     jira_index.sync()
     prior = text(jira_index)
@@ -152,6 +154,45 @@ def test_jira_quarantine_preserves_good_and_continues(jira, jira_index):
     jira_index.sync()
     assert prior in text(jira_index) and "Healthy." in text(jira_index)
     assert json.loads(jira_index.cursor)["updated"] > 0
+
+    # Three distinct UUIDv4 comment restriction groups exceed MAX_REVISION_BYTES;
+    # quarantine the issue with a bounded revision so sibling issues and permissions still sync.
+    sync_index = Index(jira, mode="sync")
+    jira.issue(103, summary="Overflowing new issue.")
+    jira.issue(104, summary="Published before overflow.")
+    group_ids = (
+        "a3f1c2e4-8b9d-4c1a-9f0e-1234567890ab",
+        "b7e2d905-3c4a-4e8b-a1d2-9876543210fe",
+        "c9a4f617-2d5e-4b3c-8a71-abcdef012345",
+    )
+    for ordinal, group_id in enumerate(group_ids, start=1):
+        jira.group(group_id, ["U001"])
+        jira.comment(
+            103,
+            300 + ordinal,
+            f"Restricted {ordinal}.",
+            visibility={"type": "group", "identifier": group_id},
+        )
+    changes = sync_index.sync()
+    key = next(root for root in changes if root.endswith(":103"))
+    assert [section["text"] for section in changes[key]["sections"]] == ["\0"]
+    assert "Published before overflow." in text(sync_index)
+    assert list(sync_index.run("permissions"))
+
+    # A previously published issue that later overflows keeps its last good document.
+    prior_sync = text(sync_index)
+    for ordinal, group_id in enumerate(group_ids, start=1):
+        jira.comment(
+            104,
+            400 + ordinal,
+            f"Restricted {ordinal}.",
+            visibility={"type": "group", "identifier": group_id},
+        )
+    jira.issue(105, summary="Sibling survives.")
+    changes = sync_index.sync()
+    key = next(root for root in changes if root.endswith(":104"))
+    assert [section["text"] for section in changes[key]["sections"]] == ["\0"]
+    assert prior_sync in text(sync_index) and "Sibling survives." in text(sync_index)
 
 
 def _paragraph(*nodes):
