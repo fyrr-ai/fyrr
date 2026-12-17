@@ -323,12 +323,12 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         (0..rows as u64).map(|row| ((row / 50) << 32) | (row % 50)),
     ));
     let store = dataset.object_store(None).await.unwrap();
-    for (query, ties, fetched, bound_hits) in [
+    for (query, ties, fetched, bound_hits, matches) in [
         // 6, 24 and 96 rows: the first fetch that goes past the 43 best.
-        ("beacon", 43, 6 + 24 + 96, 0),
-        ("flood", BOUND, 6 + 24 + 96 + BOUND as u64, 1),
-        ("gamma", 5, 6, 0),
-        ("absent", 0, 0, 0),
+        ("beacon", 43, 6 + 24 + 96, 0, 150),
+        ("flood", BOUND, 6 + 24 + 96 + BOUND as u64, 1, 200),
+        ("gamma", 5, 6, 0, 10),
+        ("absent", 0, 0, 0, 0),
     ] {
         let text = TextMatch::default();
         let lexical = async || {
@@ -398,6 +398,25 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         );
         assert_eq!(read.read_iops == 0, query == "absent");
         assert_eq!((searched, bound), (fetched, bound_hits), "{query}");
+
+        // All matches fit in a hybrid window, even the 200-way tie.
+        // Its scores and row IDs are sufficient until fusion.
+        let lane = PreparedReader::lexical_lane(
+            &dataset,
+            &eligible,
+            None,
+            query,
+            &text,
+            None,
+            LexicalTarget::Deferred("source"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.io_stats_incremental().read_iops, 0, "{query}");
+        let super::query::LexicalLane::Hybrid(_, (scores, ..)) = lane else {
+            panic!("expected deferred keys");
+        };
+        assert_eq!(scores.len(), matches, "{query}");
 
         if matches!(query, "beacon" | "gamma") {
             // Tied and untied pages in a batch share the same payload read.

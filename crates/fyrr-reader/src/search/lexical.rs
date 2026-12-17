@@ -1,3 +1,4 @@
+use super::query::LexicalLane;
 use super::*;
 use fyrr_core::attributes::analyzer::{Analyzer, Tokenizer};
 use fyrr_core::attributes::{AttributeType, attribute_index_name};
@@ -18,6 +19,8 @@ pub(super) enum LexicalTarget<'a> {
     Candidates(usize),
     /// Match by root, keeping the complete lane for hybrid normalization.
     Hybrid(&'a str),
+    /// A supplied vector can match the complete lane by row ID.
+    Deferred(&'a str),
     /// A single-source, one-row-per-document lane with no other ranking inputs.
     Page {
         source: &'a str,
@@ -740,14 +743,30 @@ impl PreparedReader {
         rights: Option<&FuzzyRights<'_>>,
         target: LexicalTarget<'_>,
     ) -> Result<super::query::LexicalRows> {
+        Self::lexical_lane(dataset, eligible, predicate, query, text, rights, target)
+            .await?
+            .keys()
+    }
+
+    pub(super) async fn lexical_lane(
+        dataset: &Dataset,
+        eligible: &RowAddrMask,
+        predicate: Option<&str>,
+        query: &str,
+        text: &TextMatch,
+        rights: Option<&FuzzyRights<'_>>,
+        target: LexicalTarget<'_>,
+    ) -> Result<LexicalLane> {
         let eligible_count = eligible.max_len().unwrap_or(0);
         if eligible_count == 0 {
-            return Ok((Vec::new(), 0, 0, false));
+            return Ok(LexicalLane::Keys((Vec::new(), 0, 0, false)));
         }
         let text_query = text.query(dataset, rights, query).await?;
         let limit = match target {
             LexicalTarget::Candidates(count) => count,
-            LexicalTarget::Page { .. } | LexicalTarget::Hybrid(_) => LEXICAL_CANDIDATES,
+            LexicalTarget::Page { .. } | LexicalTarget::Hybrid(_) | LexicalTarget::Deferred(_) => {
+                LEXICAL_CANDIDATES
+            }
         };
         let fetch_bound = lexical_fetch_bound(limit);
         // Raw BM25 only needs one score past the page to prove a strict cutoff.
@@ -842,7 +861,9 @@ impl PreparedReader {
                     }
                     Some((k, score))
                 }
-                LexicalTarget::Candidates(_) | LexicalTarget::Hybrid(_) => None,
+                LexicalTarget::Candidates(_)
+                | LexicalTarget::Hybrid(_)
+                | LexicalTarget::Deferred(_) => None,
             };
             if unresolved && window != fetch_bound {
                 // A plain tie without repeated rows needs no exclusion mask.
@@ -866,15 +887,25 @@ impl PreparedReader {
                 let cutoff = rows[limit - 1].1;
                 rows.truncate(rows.partition_point(|row| row.1.total_cmp(&cutoff).is_ge()));
             }
+            // A tie across the lane cutoff needs roots to decide which
+            // scores enter fusion. Otherwise score order alone suffices.
+            if let LexicalTarget::Deferred(source) = target
+                && rows.len() <= limit
+            {
+                return Ok(LexicalLane::Hybrid(
+                    source.to_owned(),
+                    (rows, fetched, u64::from(unresolved), window > first),
+                ));
+            }
             rows.sort_unstable_by_key(|row| row.0);
             let selected: Vec<_> = rows.iter().map(|row| row.0).collect();
             // A page has one source and unique roots. Use the same projection
             // for every query in a batch so shared hydration reads each
             // winner's source and record just once, even with mixed ties.
             let (columns, source): (&[&str], _) = match target {
-                LexicalTarget::Page { source, .. } | LexicalTarget::Hybrid(source) => {
-                    (&["root_id", "_rowid"], Some(source))
-                }
+                LexicalTarget::Page { source, .. }
+                | LexicalTarget::Hybrid(source)
+                | LexicalTarget::Deferred(source) => (&["root_id", "_rowid"], Some(source)),
                 LexicalTarget::Candidates(_) => {
                     (&["source_id", "root_id", "record_id", "_rowid"], None)
                 }
@@ -902,7 +933,12 @@ impl PreparedReader {
             }
             // At the bound only the fetched subset is stable-key ordered;
             // telemetry explicitly records incomplete cutoff-tie coverage.
-            return Ok((rows, fetched, u64::from(unresolved), window > first));
+            return Ok(LexicalLane::Keys((
+                rows,
+                fetched,
+                u64::from(unresolved),
+                window > first,
+            )));
         }
     }
     pub(super) fn lane_rows(

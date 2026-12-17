@@ -5,7 +5,23 @@ use tokio::sync::OwnedSemaphorePermit;
 
 pub(super) const BATCH_HIT_BYTES: u64 = 1 << 20;
 
-pub(super) type LexicalRows = (Vec<Candidate>, u64, u64, bool);
+pub(super) type LexicalRows<T = Candidate> = (Vec<T>, u64, u64, bool);
+
+#[derive(Clone)]
+pub(super) enum LexicalLane {
+    Keys(LexicalRows),
+    Hybrid(String, LexicalRows<(u64, f32)>),
+}
+
+impl LexicalLane {
+    pub(super) fn keys(self) -> Result<LexicalRows> {
+        match self {
+            Self::Keys(rows) => Ok(rows),
+            Self::Hybrid(..) => Err(SearchResultInvalid),
+        }
+    }
+}
+
 type DenseQuery = Result<Vec<Candidate>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,10 +52,10 @@ fn ranks_text(args: &QueryRequest) -> bool {
     args.has_text() && args.members.retrieval != Some(Retrieval::Vector)
 }
 
-fn record_lexical(
+fn record_lexical<T>(
     telemetry: &mut Telemetry,
-    (rows, fetched, bound_hits, widened): LexicalRows,
-) -> Vec<Candidate> {
+    (rows, fetched, bound_hits, widened): LexicalRows<T>,
+) -> Vec<T> {
     if let Some(lane) = telemetry
         .diagnostics
         .as_mut()
@@ -378,7 +394,7 @@ impl PreparedReader {
             let (start, counters) = (Instant::now(), self.mirror.counters());
             let ranked = lexical
                 .into_iter()
-                .map(|rows| Ok(record_lexical(&mut telemetry, rows?)))
+                .map(|rows| Ok(record_lexical(&mut telemetry, rows?.keys()?)))
                 .collect::<Result<_>>()?;
             self.stage(&mut telemetry, "fusion", start, counters);
             ranked
@@ -702,9 +718,9 @@ impl PreparedReader {
         lexical_predicates: Option<(&str, &str)>,
         text: Option<&TextMatch>,
         target: LexicalTarget<'_>,
-    ) -> Vec<Result<LexicalRows>> {
+    ) -> Vec<Result<LexicalLane>> {
         let Some(text) = text else {
-            return vec![Ok((Vec::new(), 0, 0, false)); queries.len()];
+            return vec![Ok(LexicalLane::Keys((Vec::new(), 0, 0, false))); queries.len()];
         };
         let lexical_predicate = lexical_predicates.map(|(request, _)| request);
         // What full windows of near words are checked against, over all the
@@ -743,14 +759,14 @@ impl PreparedReader {
                     let _claims = (pin?, reservation, slot);
                     #[cfg(test)]
                     hooks.hybrid_scan.block_once();
-                    Self::lexical(
+                    Self::lexical_lane(
                         &dataset,
                         &selected,
                         None,
                         &query,
                         &text,
                         None,
-                        LexicalTarget::Hybrid(&source),
+                        LexicalTarget::Deferred(&source),
                     )
                     .await
                 });
@@ -759,7 +775,7 @@ impl PreparedReader {
                     _ => Err(StorageUnavailable),
                 }
             } else {
-                Self::lexical(
+                Self::lexical_lane(
                     &self.dataset,
                     self.selected_rows(),
                     lexical_predicate,
@@ -928,10 +944,44 @@ impl PreparedReader {
         }
     }
 
+    async fn hybrid_page(
+        &self,
+        dense: Vec<Candidate>,
+        lexical: Vec<(u64, f32)>,
+        source: &str,
+        limit: usize,
+    ) -> Result<Vec<Candidate>> {
+        let weight = self.published().settings().retrieval.dense_weight;
+        let (mut rows, mut pending) = crate::retrieval::hybrid_page(dense, lexical, weight, limit)?;
+        if !pending.is_empty() {
+            pending.sort_unstable_by_key(|row| row.row_id);
+            let selected: Vec<_> = pending.iter().map(|row| row.row_id).collect();
+            let keys = self
+                .rows_by_id(&selected, &["root_id"], IncompatibleIndex)
+                .await?;
+            if ids(&keys)?.values().as_ref() != selected.as_slice() {
+                return Err(SearchResultInvalid);
+            }
+            let roots = strings(&keys, "root_id")?;
+            rows.extend(pending.into_iter().enumerate().map(|(i, row)| Candidate {
+                source: source.to_owned(),
+                root: roots.value(i).to_owned(),
+                row_id: row.row_id,
+                record: None,
+                score: row.score,
+                lexical: row.lexical,
+                distance: None,
+            }));
+        }
+        let mut rows = crate::retrieval::sorted(rows)?;
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
     async fn compose_queries(
         &mut self,
         args: &QueryRequest,
-        lexical: Vec<Result<LexicalRows>>,
+        lexical: Vec<Result<LexicalLane>>,
         dense: Vec<DenseQuery>,
         telemetry: &mut Telemetry,
     ) -> Result<Vec<Vec<Candidate>>> {
@@ -940,16 +990,24 @@ impl PreparedReader {
         for (lexical, dense) in lexical.into_iter().zip(dense) {
             let dense = dense?;
             let (stage, counters) = (Instant::now(), self.mirror.counters());
-            let lexical = record_lexical(telemetry, lexical?);
-            let inputs = ranking::inputs(self, args, [&dense, &lexical]).await?;
-            let selected = self.rank_candidates(
-                args,
-                k,
-                args.members.retrieval,
-                dense,
-                ranks_text(args).then_some(lexical),
-                inputs,
-            )?;
+            let selected = match lexical? {
+                LexicalLane::Keys(rows) => {
+                    let lexical = record_lexical(telemetry, rows);
+                    let inputs = ranking::inputs(self, args, [&dense, &lexical]).await?;
+                    self.rank_candidates(
+                        args,
+                        k,
+                        args.members.retrieval,
+                        dense,
+                        ranks_text(args).then_some(lexical),
+                        inputs,
+                    )?
+                }
+                LexicalLane::Hybrid(source, rows) => {
+                    let lexical = record_lexical(telemetry, rows);
+                    self.hybrid_page(dense, lexical, &source, k).await?
+                }
+            };
             self.stage(telemetry, "fusion", stage, counters);
             ranked_queries.push(selected);
         }

@@ -184,15 +184,26 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     );
     // A small page can defer record IDs. It must still match the full
     // ranking, including both scores when a scan returns complete keys.
-    let fused = async |limit: usize, exact: bool| {
-        let body = json!({"query": "row", "vector": vec![0.5; 16], "limit": limit,
+    let fused = async |query: &str, limit: usize, exact: bool| {
+        let body = json!({"query": query, "vector": vec![0.5; 16], "limit": limit,
             "exact": exact, "group_documents": false, "fields": {"scores": true}, "output": "metadata"});
         let answer = ask(&reader, body).await;
         assert_eq!(roots(&answer).len(), limit);
         answer.1["hits"].as_array().unwrap().clone()
     };
     for exact in [false, true] {
-        assert_eq!(fused(50, exact).await, fused(75, exact).await[..50]);
+        assert_eq!(
+            fused("row", 50, exact).await,
+            fused("row", 75, exact).await[..50]
+        );
+        // One overlap and three lexical-only hits tied for the last place.
+        // The smallest root is last in physical order.
+        let terms = "0 3594 3597 3600";
+        let page = fused(terms, 2, exact).await;
+        assert_eq!(page, fused(terms, 75, exact).await[..2]);
+        assert_eq!(page[0]["root_id"], "r0000");
+        assert_eq!(page[1]["root_id"], "r3594");
+        assert!(page[1]["distance"].is_null());
     }
 
     // A single matching identifier beats a full page of equally close vectors.

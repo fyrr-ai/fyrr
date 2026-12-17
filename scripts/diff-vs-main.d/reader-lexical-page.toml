@@ -72,6 +72,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "fuse all admitted scores before selecting one hit"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj", vector = { "$vector" = 0 }, limit = 1, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
 name = "rank a strict BM25 page"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { query = "čaj med", retrieval = "lexical", limit = 1, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
 snapshot = false
