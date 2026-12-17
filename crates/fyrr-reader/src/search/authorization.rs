@@ -1404,10 +1404,6 @@ pub(crate) struct PartitionMap {
 }
 
 impl PartitionMap {
-    pub(crate) fn segment(&self) -> &str {
-        &self.segment
-    }
-
     pub(crate) fn admitted_rows(&self) -> u64 {
         self.admitted.iter().map(|rows| u64::from(*rows)).sum()
     }

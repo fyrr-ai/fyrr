@@ -164,16 +164,21 @@ async fn filtered_ann_on_storage() {
             // probes inspect, from 4 to 16 rows per candidate: 8 to 32 at two.
             // The root of 4401 rows is 66, that of one probe's rows below 32.
             // Without a filter: flat distances (#313) deepen only a filtered pool.
+            let before = partitions_searched();
             let (rows, t) = filtered_dense(&mut reader, UNFILTERED, 2, 65536).await;
+            let all_partitions = partitions_searched() - before;
             assert_eq!(rows.len(), 2);
             assert_eq!(t.dense_candidates_fetched, 32, "{t:?}");
             let (rows, t) = filtered_dense(&mut reader, UNFILTERED, 2, 1).await;
             assert_eq!(rows.len(), 2);
             assert!((8..32).contains(&t.dense_candidates_fetched), "{t:?}");
-            // (b) 4000 selected rows likewise.
+            // (b) The second commit added only a correlated row. Even when
+            // probing every partition, ALL must skip that entire segment.
+            let before = partitions_searched();
             let (rows, t) = filtered_dense(&mut reader, ALL, 10, 65536).await;
             assert!(searched_index(&t), "{t:?}");
             assert_eq!(rows.len(), 10);
+            assert!(partitions_searched() - before < all_partitions);
             let (rows, t) = filtered_dense(&mut reader, ALL, 1, 1).await;
             assert!(searched_index(&t), "{t:?}");
             assert_eq!(rows.len(), 1);

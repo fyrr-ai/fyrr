@@ -1,0 +1,70 @@
+# The key can read both segments. Only the original segment has allowed
+# rows. The new segment has the query vector, but only in denied.
+[fixture]
+documents = 512
+publish = false
+nprobes = 65536
+mirror_max_bytes = 67108864
+env = { FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051" }
+append = """
+[[identity.api_keys]]
+name = "both"
+roles = ["read", "admin"]
+key = { env = "FYRR_TEST_READ_KEY" }
+readers = ["grp:allow", "grp:deny"]
+[writer]
+threads = 1
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "index both sources"
+host = "commit"
+run = ["writer", "commit"]
+# Writer index builds read the same data files 367 vs 386
+# times on identical binaries. Compare every request from the reader.
+ignore_requests = ['^GET ok dataset\.lance/data/\{hex\}\.lance$']
+want = 0
+snapshot = false
+
+[[step]]
+name = "append only to denied"
+files = { "sources/new.txt" = "fixture document 512" }
+run = ["writer", "sync", "denied"]
+snapshot = false
+
+[[step]]
+name = "publish the second segment"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "publish the key"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "filtered ANN skips the second segment"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "fixture document 512", retrieval = "vector", sources = ["allowed"], consistency = "strong", diagnostics = true, limit = 10, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "the other filter needs both segments"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "fixture document 512", retrieval = "vector", sources = ["denied"], consistency = "strong", diagnostics = true, limit = 10, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
