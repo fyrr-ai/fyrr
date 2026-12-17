@@ -279,7 +279,7 @@ pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
 /// Whether a permission or member envelope waits after what `head`'s manifest took.
 pub(crate) async fn authorization_pending(config: &Config, head: &ServingHead) -> Result<bool> {
     let pending =
-        pending_of::<PreparedEnvelope>(config, head, None, &mut Read::default(), true).await?;
+        pending_of::<Arc<PreparedEnvelope>>(config, head, None, &mut Read::default(), true).await?;
     Ok(pending
         .iter()
         .any(|envelope| envelope.kind.is_authorization()))

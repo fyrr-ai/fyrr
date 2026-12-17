@@ -9,10 +9,11 @@ use fyrr_core::limits::{Json, MAX_ENVELOPE_AGE, MAX_PENDING_CONTENT_ENVELOPES, j
 use fyrr_core::publication::{PolicyArtifact, ServingHead};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 pub(crate) async fn commit_group(
     config: &Config,
-    pending: Vec<PreparedEnvelope>,
+    pending: Vec<Arc<PreparedEnvelope>>,
     head: &ServingHead,
     policy: &PolicyArtifact,
 ) -> Result<Vec<PreparedEnvelope>> {
@@ -22,7 +23,7 @@ pub(crate) async fn commit_group(
 
 pub(crate) fn select_group(
     config: &Config,
-    mut pending: Vec<PreparedEnvelope>,
+    mut pending: Vec<Arc<PreparedEnvelope>>,
     head: &ServingHead,
     policy: &PolicyArtifact,
     taken: &Taken,
@@ -56,8 +57,8 @@ pub(crate) fn select_group(
     let trains = pending
         .iter()
         .any(|e| matches!(&e.payload, EnvelopePayload::Content(p) if !p.fragments.is_empty()));
-    if trains || !pending.iter().any(publishes) {
-        return Ok(pending);
+    if trains || !pending.iter().any(|e| publishes(e)) {
+        return Ok(owned(pending));
     }
     // Content that only deletes is bounded: the authorization that waits and
     // content that publishes nothing never fill its group and are committed with
@@ -67,13 +68,19 @@ pub(crate) fn select_group(
     let (waiting, content): (Vec<_>, Vec<_>) =
         pending.into_iter().partition(|e| e.kind.is_authorization());
     let mut group = select_from_sorted(config, content, head)?;
-    group.extend(waiting);
+    group.extend(owned(waiting));
     Ok(group)
+}
+
+// Only the selected group needs owned bodies. A body outside the cache
+// has a single owner and moves into the group without a copy.
+fn owned(group: Vec<Arc<PreparedEnvelope>>) -> Vec<PreparedEnvelope> {
+    group.into_iter().map(Arc::unwrap_or_clone).collect()
 }
 
 /// Orders `pending` by priority, then by source, rotated by `rotation`, then by
 /// sequence.
-fn sort_for_selection(pending: &mut [PreparedEnvelope], unresolved: &[String], rotation: u64) {
+fn sort_for_selection(pending: &mut [Arc<PreparedEnvelope>], unresolved: &[String], rotation: u64) {
     let order: HashMap<String, usize> = pending
         .iter()
         .map(|e| e.source_id.clone())
@@ -150,9 +157,9 @@ impl SlotIndex {
 }
 
 fn take_slots(
-    slots: &mut [Option<PreparedEnvelope>],
+    slots: &mut [Option<Arc<PreparedEnvelope>>],
     indices: &[usize],
-    out: &mut Vec<PreparedEnvelope>,
+    out: &mut Vec<Arc<PreparedEnvelope>>,
 ) {
     let start = out.len();
     out.extend(indices.iter().filter_map(|&idx| slots[idx].take()));
@@ -160,14 +167,17 @@ fn take_slots(
 }
 
 /// The envelope of a slot that no group has taken yet.
-fn untaken(slots: &[Option<PreparedEnvelope>], idx: usize) -> &PreparedEnvelope {
+fn untaken(slots: &[Option<Arc<PreparedEnvelope>>], idx: usize) -> &PreparedEnvelope {
     slots[idx]
         .as_ref()
         .unwrap_or_else(|| unreachable!("slot {idx} is taken"))
 }
 
 /// Drops the taken slots at the front of `queue` and returns the first left.
-fn first_untaken(queue: &mut VecDeque<usize>, slots: &[Option<PreparedEnvelope>]) -> Option<usize> {
+fn first_untaken(
+    queue: &mut VecDeque<usize>,
+    slots: &[Option<Arc<PreparedEnvelope>>],
+) -> Option<usize> {
     while queue.front().is_some_and(|&i| slots[i].is_none()) {
         queue.pop_front();
     }
@@ -179,7 +189,7 @@ fn first_untaken(queue: &mut VecDeque<usize>, slots: &[Option<PreparedEnvelope>]
 /// re-partitioning `pending`.
 fn select_from_sorted(
     config: &Config,
-    pending: Vec<PreparedEnvelope>,
+    pending: Vec<Arc<PreparedEnvelope>>,
     head: &ServingHead,
 ) -> Result<Vec<PreparedEnvelope>> {
     let n = pending.len();
@@ -213,9 +223,9 @@ fn select_from_sorted(
                 .push_back(idx);
         }
     }
-    let mut slots: Vec<Option<PreparedEnvelope>> = pending.into_iter().map(Some).collect();
+    let mut slots: Vec<Option<Arc<PreparedEnvelope>>> = pending.into_iter().map(Some).collect();
     let weighs = |e: &PreparedEnvelope| head.content.is_some() || publishes(e);
-    let mut group: Vec<PreparedEnvelope> = Vec::new();
+    let mut group: Vec<Arc<PreparedEnvelope>> = Vec::new();
     let mut rows = 0u64;
     let mut bytes = 0u64;
     let mut envelopes = 0u64;
@@ -404,7 +414,8 @@ fn select_from_sorted(
             break;
         }
     }
-    Ok(group)
+    drop(slots);
+    Ok(owned(group))
 }
 
 pub(super) fn envelope_work(config: &Config, envelope: &PreparedEnvelope) -> Result<(u64, u64)> {
@@ -611,6 +622,10 @@ mod tests {
             committed_at: fyrr_core::clock::now(),
         });
 
+        let select_from_sorted =
+            |config: &Config, pending: Vec<PreparedEnvelope>, head: &ServingHead| {
+                super::select_from_sorted(config, pending.into_iter().map(Arc::new).collect(), head)
+            };
         let ids_of = |envelopes: Vec<PreparedEnvelope>| -> Vec<String> {
             envelopes.into_iter().map(|e| e.envelope_id).collect()
         };

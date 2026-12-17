@@ -11,6 +11,7 @@ use fyrr_storage::{namespace_store, read_older_manifest};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Where an envelope that is not [`Taken`] is in its lifecycle. The committer, cleanup, `writer
 /// status` and the worker match on [`classify`], and on nothing else.
@@ -327,7 +328,7 @@ pub(super) struct Walk<L> {
 /// committer, less for a count and the idle check.
 pub(crate) trait Link {
     /// Of an envelope read under `config`; the rest of it is dropped.
-    fn read(config: &Config, envelope: PreparedEnvelope) -> Self;
+    fn read(config: &Config, envelope: Arc<PreparedEnvelope>) -> Self;
     fn id(&self) -> &str;
     fn source_id(&self) -> &str;
     fn kind(&self) -> SyncKind;
@@ -336,8 +337,8 @@ pub(crate) trait Link {
 }
 
 impl Link for PreparedEnvelope {
-    fn read(_: &Config, envelope: PreparedEnvelope) -> Self {
-        envelope
+    fn read(_: &Config, envelope: Arc<PreparedEnvelope>) -> Self {
+        Arc::unwrap_or_clone(envelope)
     }
     fn id(&self) -> &str {
         &self.envelope_id
@@ -366,6 +367,42 @@ pub(crate) trait Waiting: Link {
 }
 
 impl Waiting for PreparedEnvelope {
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    fn rejection_generation(&self) -> u32 {
+        self.rejection_generation
+    }
+    fn created_at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.created_at
+    }
+    fn complete_read(&self) -> bool {
+        crate::apply::complete_read(self)
+    }
+}
+
+impl Link for Arc<PreparedEnvelope> {
+    fn read(_: &Config, envelope: Arc<PreparedEnvelope>) -> Self {
+        envelope
+    }
+    fn id(&self) -> &str {
+        &self.envelope_id
+    }
+    fn source_id(&self) -> &str {
+        &self.source_id
+    }
+    fn kind(&self) -> SyncKind {
+        self.kind
+    }
+    fn previous(&self) -> Option<&String> {
+        self.previous.as_ref()
+    }
+    fn lease_generation(&self) -> u64 {
+        self.lease_generation
+    }
+}
+
+impl Waiting for Arc<PreparedEnvelope> {
     fn sequence(&self) -> u64 {
         self.sequence
     }
@@ -421,7 +458,7 @@ pub(super) async fn walk<L: Link>(
                 Ok(Some(envelope))
                     if envelope.namespace == config.namespace.name && envelope.kind == kind =>
                 {
-                    read.insert(L::read(config, envelope))
+                    read.insert(L::read(config, Arc::new(envelope)))
                 }
                 Ok(_) | Err(WriterError::PublicationInvalid) => return Ok((None, found.ids)),
                 Err(error) => return Err(error),
