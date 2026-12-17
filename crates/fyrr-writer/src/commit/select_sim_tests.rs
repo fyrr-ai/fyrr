@@ -282,7 +282,11 @@ impl Model for SelectModel {
                 }
                 let mut selected = select_group(
                     &h.config,
-                    h.pending.iter().cloned().map(std::sync::Arc::new).collect(),
+                    h.pending
+                        .iter()
+                        .cloned()
+                        .map(|e| Candidate::read(&h.config, std::sync::Arc::new(e)))
+                        .collect(),
                     &h.head,
                     &h.policy,
                     &h.taken,

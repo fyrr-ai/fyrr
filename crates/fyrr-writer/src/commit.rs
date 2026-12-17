@@ -31,6 +31,7 @@ mod log;
 mod namespace;
 mod publication;
 mod select;
+mod spill;
 mod taken;
 
 #[cfg(test)]
@@ -325,10 +326,10 @@ pub(crate) async fn drain_authorization(
     loop {
         // As before: the links a walk read by ID may be of any kind.
         let remaining: Vec<_> =
-            pending_of::<Arc<PreparedEnvelope>>(config, &lease.head().await?, None, read, true)
+            pending_of::<select::Candidate>(config, &lease.head().await?, None, read, true)
                 .await?
                 .into_iter()
-                .filter(|e| e.kind.is_authorization())
+                .filter(|e| e.kind().is_authorization())
                 .collect();
         if remaining.is_empty() {
             return Ok(groups);
@@ -627,7 +628,7 @@ mod group_tests {
                     document.intent = DocumentIntent::Delete;
                 }
             }
-            Arc::new(envelope)
+            select::Candidate::read(&config, Arc::new(envelope))
         };
         let bound = MAX_PENDING_CONTENT_ENVELOPES;
         let mut pending = vec![envelope("a", 0, false)];
@@ -637,7 +638,7 @@ mod group_tests {
             .await
             .unwrap();
         assert_eq!(group.len() as u64, bound + 1);
-        pending.retain(|e| group.iter().all(|taken| taken.envelope_id != e.envelope_id));
+        pending.retain(|e| group.iter().all(|taken| taken.envelope_id != e.id()));
         assert_eq!(pending.len(), 1);
         let group = commit_group(&config, pending, &head, &policy)
             .await
@@ -1056,7 +1057,7 @@ mod chain_tests {
             (&source, SyncKind::Permissions),
             last,
             applied.map(end).as_ref(),
-            &listed,
+            (&listed, &mut Default::default()),
         )
         .await
         .unwrap()
@@ -1123,7 +1124,10 @@ mod chain_tests {
                     (&source, SyncKind::Permissions),
                     None,
                     applied.map(end).as_ref(),
-                    &BTreeMap::<String, PreparedEnvelope>::new(),
+                    (
+                        &BTreeMap::<String, PreparedEnvelope>::new(),
+                        &mut Default::default(),
+                    ),
                 )
                 .await
                 .unwrap()

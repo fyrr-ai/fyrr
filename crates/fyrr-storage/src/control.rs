@@ -37,6 +37,14 @@ pub struct Held<T> {
 impl<T: Contract> Held<T> {
     /// The object at `path`, in one GET, as [`read_contract`] reads it.
     pub async fn read(store: &dyn ObjectStore, path: &Path) -> Result<Self, StorageError> {
+        Ok(Self::read_with_bytes(store, path).await?.0)
+    }
+
+    /// Keep the exact GET bytes alongside the parsed body for local spooling.
+    pub async fn read_with_bytes(
+        store: &dyn ObjectStore,
+        path: &Path,
+    ) -> Result<(Self, impl AsRef<[u8]>), StorageError> {
         let result = store
             .get(path)
             .await
@@ -44,16 +52,19 @@ impl<T: Contract> Held<T> {
         Self::of(result).await
     }
 
-    async fn of(result: object_store::GetResult) -> Result<Self, StorageError> {
+    async fn of(result: object_store::GetResult) -> Result<(Self, impl AsRef<[u8]>), StorageError> {
         let e_tag = result.meta.e_tag.clone();
         let bytes = result
             .bytes()
             .await
             .map_err(|_| StorageError::StorageUnavailable)?;
-        Ok(Self {
-            value: parse_stored(&bytes, StorageError::PublicationInvalid)?,
-            e_tag,
-        })
+        Ok((
+            Self {
+                value: parse_stored(&bytes, StorageError::PublicationInvalid)?,
+                e_tag,
+            },
+            bytes,
+        ))
     }
 
     /// The object at `path` now, in one GET, at the moment a plain read would
@@ -77,7 +88,7 @@ impl<T: Contract> Held<T> {
             ..Default::default()
         };
         match store.get_opts(path, options).await {
-            Ok(result) => *self = Self::of(result).await?,
+            Ok(result) => *self = Self::of(result).await?.0,
             Err(object_store::Error::NotModified { .. }) => {}
             Err(_) => return Err(StorageError::StorageUnavailable),
         }

@@ -3,6 +3,8 @@
 [fixture]
 documents = 0
 publish = false
+# Force the first publication to recover both inputs outside the body cache.
+config = { commit = "# fyrr-test-envelope-bytes = 0\n" }
 
 [[step]]
 name = "read permissions"
