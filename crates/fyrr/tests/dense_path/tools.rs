@@ -456,19 +456,32 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
         let armed = Arc::new(AtomicBool::new(false));
         let heads = Arc::new(AtomicUsize::new(0));
         let events = Arc::new(Mutex::new(Vec::new()));
+        let last_identity = Arc::new(Mutex::new(None));
         let hook: super::boundary::BoundaryHook = Arc::new({
             let (hold_background, background_thread) =
                 (hold_background.clone(), background_thread.clone());
-            let (armed, heads, events, revoked) = (
+            let (armed, heads, events, last_identity, revoked) = (
                 armed.clone(),
                 heads.clone(),
                 events.clone(),
+                last_identity.clone(),
                 revoked.clone(),
             );
             move |request, bytes, after| {
                 if !request.starts_with("GET ") || !request.contains("/head.json ") {
                     return false;
                 }
+                let identity = if after && bytes.starts_with(b"HTTP/1.1 200 ") {
+                    let split = bytes.windows(4).position(|v| v == b"\r\n\r\n").unwrap();
+                    let head: Value = serde_json::from_slice(&bytes[split + 4..]).unwrap();
+                    let identity = head["identity"].clone();
+                    *last_identity.lock().unwrap() = Some(identity.clone());
+                    Some(identity)
+                } else if after && bytes.starts_with(b"HTTP/1.1 304 ") {
+                    last_identity.lock().unwrap().clone()
+                } else {
+                    None
+                };
                 let thread = std::thread::current().id();
                 if !after && hold_background.swap(false, Ordering::SeqCst) {
                     *background_thread.lock().unwrap() = Some(thread);
@@ -486,18 +499,14 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
                         };
                         events.lock().unwrap().push((phase, None));
                     } else {
-                        let split = bytes.windows(4).position(|v| v == b"\r\n\r\n").unwrap();
-                        let head: Value = serde_json::from_slice(&bytes[split + 4..]).unwrap();
+                        let identity = identity.unwrap();
                         let admission = heads.load(Ordering::SeqCst) == 1;
                         let phase = if admission {
                             "admission_read"
                         } else {
                             "output_read"
                         };
-                        events
-                            .lock()
-                            .unwrap()
-                            .push((phase, Some(head["identity"].clone())));
+                        events.lock().unwrap().push((phase, Some(identity)));
                         if admission {
                             // Preserve the old admission response, but publish the
                             // real identity change before any output recheck starts.

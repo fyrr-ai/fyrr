@@ -13,20 +13,40 @@ pub async fn read_contract<T: Contract>(
     store: &dyn ObjectStore,
     path: &Path,
 ) -> Result<T, StorageError> {
-    let bytes = store
-        .get(path)
-        .await
-        .map_err(|_| StorageError::StorageUnavailable)?
-        .bytes()
-        .await
-        .map_err(|_| StorageError::StorageUnavailable)?;
-    parse_stored(&bytes, StorageError::PublicationInvalid)
+    Ok(Held::read(store, path).await?.value)
+}
+
+/// The outcome of one conditional contract GET.
+#[derive(Debug)]
+pub enum ContractRead<T> {
+    Found(Held<T>),
+    NotModified,
+    NotFound,
+}
+
+pub async fn read_conditional_contract<T: Contract>(
+    store: &dyn ObjectStore,
+    path: &Path,
+    e_tag: Option<&str>,
+) -> Result<ContractRead<T>, StorageError> {
+    let conditional = e_tag.is_some();
+    let options = object_store::GetOptions {
+        if_none_match: e_tag.map(str::to_owned),
+        ..Default::default()
+    };
+    match store.get_opts(path, options).await {
+        Ok(result) => Held::of(result).await.map(ContractRead::Found),
+        Err(object_store::Error::NotModified { .. }) if conditional => {
+            Ok(ContractRead::NotModified)
+        }
+        Err(object_store::Error::NotFound { .. }) => Ok(ContractRead::NotFound),
+        Err(_) => Err(StorageError::StorageUnavailable),
+    }
 }
 
 /// A stored object as one GET returned it: its body, and the e-tag of the
 /// response that carried it. That e-tag, not a listing's, says whether storage
 /// still holds the bytes the body was read from.
-#[cfg(feature = "writer-support")]
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Held<T> {
     pub value: T,
@@ -47,11 +67,10 @@ pub async fn read_held_bytes(
     held_bytes(result).await
 }
 
-#[cfg(feature = "writer-support")]
 async fn held_bytes(
-    result: object_store::GetResult,
+    mut result: object_store::GetResult,
 ) -> Result<Held<impl AsRef<[u8]>>, StorageError> {
-    let e_tag = result.meta.e_tag.clone();
+    let e_tag = result.meta.e_tag.take();
     let value = result
         .bytes()
         .await
@@ -59,11 +78,18 @@ async fn held_bytes(
     Ok(Held { value, e_tag })
 }
 
-#[cfg(feature = "writer-support")]
 impl<T: Contract> Held<T> {
     /// The object at `path`, in one GET, as [`read_contract`] reads it.
     pub async fn read(store: &dyn ObjectStore, path: &Path) -> Result<Self, StorageError> {
-        Self::parse(read_held_bytes(store, path).await?)
+        let result = store
+            .get(path)
+            .await
+            .map_err(|_| StorageError::StorageUnavailable)?;
+        Self::of(result).await
+    }
+
+    async fn of(result: object_store::GetResult) -> Result<Self, StorageError> {
+        Self::parse(held_bytes(result).await?)
     }
 
     fn parse(raw: Held<impl AsRef<[u8]>>) -> Result<Self, StorageError> {
@@ -80,23 +106,16 @@ impl<T: Contract> Held<T> {
     /// fails as a plain GET does. Without an e-tag, it is a plain GET. A store
     /// that ignores the condition answers with the object, read as a plain GET
     /// reads it. Never a HEAD, nor a time or version.
+    #[cfg(feature = "writer-support")]
     pub async fn again(
         &mut self,
         store: &dyn ObjectStore,
         path: &Path,
     ) -> Result<(), StorageError> {
-        let Some(e_tag) = &self.e_tag else {
-            *self = Self::read(store, path).await?;
-            return Ok(());
-        };
-        let options = object_store::GetOptions {
-            if_none_match: Some(e_tag.clone()),
-            ..Default::default()
-        };
-        match store.get_opts(path, options).await {
-            Ok(result) => *self = Self::parse(held_bytes(result).await?)?,
-            Err(object_store::Error::NotModified { .. }) => {}
-            Err(_) => return Err(StorageError::StorageUnavailable),
+        match read_conditional_contract(store, path, self.e_tag.as_deref()).await? {
+            ContractRead::Found(next) => *self = next,
+            ContractRead::NotModified => {}
+            ContractRead::NotFound => return Err(StorageError::StorageUnavailable),
         }
         Ok(())
     }
@@ -276,15 +295,11 @@ pub async fn read_optional_contract<T: Contract>(
     store: &dyn ObjectStore,
     path: &Path,
 ) -> Result<Option<T>, StorageError> {
-    let bytes = match store.get(path).await {
-        Ok(result) => result
-            .bytes()
-            .await
-            .map_err(|_| StorageError::StorageUnavailable)?,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
-        Err(_) => return Err(StorageError::StorageUnavailable),
-    };
-    parse_stored(&bytes, StorageError::PublicationInvalid).map(Some)
+    match read_conditional_contract(store, path, None).await? {
+        ContractRead::Found(held) => Ok(Some(held.value)),
+        ContractRead::NotFound => Ok(None),
+        ContractRead::NotModified => Err(StorageError::StorageUnavailable),
+    }
 }
 
 /// Parses a stored contract. One written by an earlier fyrr is refused with

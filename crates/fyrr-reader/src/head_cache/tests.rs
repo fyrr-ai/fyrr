@@ -250,7 +250,9 @@ async fn a_fresh_head_read_is_what_checks_see_next() {
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
     let store = heads.store();
-    cache.read(&store, &heads.root).await.unwrap();
+    let first = cache.read(&store, &heads.root).await.unwrap();
+    let unchanged = cache.read_fresh(store.as_ref(), &heads.root).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &unchanged));
     // A version check, a refresh or a generation being opened reads a newer
     // head: requests see it at once, never the older one they held.
     let changed = heads.publish(1).await;
@@ -259,7 +261,54 @@ async fn a_fresh_head_read_is_what_checks_see_next() {
         changed
     );
     assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
-    assert_eq!(heads.reads(), 2);
+    heads
+        .inner
+        .delete(&heads.root.clone().join("head.json"))
+        .await
+        .unwrap();
+    assert!(cache.read_fresh(store.as_ref(), &heads.root).await.is_err());
+    assert!(cache.held_in_memory().is_none());
+    assert_eq!(heads.reads(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_not_modified_retries_after_conflicting_keys() {
+    let heads = Heads::new().await;
+    let path = heads.root.clone().join(API_KEYS_FILE);
+    let mut keys: ApiKeysArtifact = parse_contract(
+        &std::fs::read(crate::repo().join("fixtures/contracts/api-keys-artifact/artifact.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    heads
+        .inner
+        .put(&path, fyrr_core::write_contract(&keys).into())
+        .await
+        .unwrap();
+    let cache = HeadCache::<ApiKeysArtifact>::with_file(secs(60), API_KEYS_FILE);
+    let store = heads.store();
+    let read = || cache.read_fresh(store.as_ref(), &heads.root);
+    let first = read().await.unwrap();
+    assert!(Arc::ptr_eq(&first, &read().await.unwrap()));
+
+    // The slow GET captures a 304 before the revocation, then finishes last.
+    let slow = heads.slow(2);
+    let (late, revoked) = tokio::join!(cache.read_fresh(slow.as_ref(), &heads.root), async {
+        tokio::time::sleep(secs(1)).await;
+        keys.keys.clear();
+        heads
+            .inner
+            .put(&path, fyrr_core::write_contract(&keys).into())
+            .await
+            .unwrap();
+        read().await.unwrap()
+    });
+    assert_eq!(*revoked, keys);
+    assert_eq!(*late.unwrap(), keys);
+    assert_eq!(heads.reads(), 5);
+    heads.inner.delete(&path).await.unwrap();
+    assert_eq!(read().await, Err(StorageError::StorageUnavailable));
+    assert!(cache.held_in_memory().is_none());
 }
 
 #[tokio::test(start_paused = true)]
