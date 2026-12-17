@@ -7,28 +7,45 @@ use checks::{TICK, VersionChecks};
 mod warming;
 use warming::Warming;
 
-fn blocking_thread_limit(worker_count: usize, concurrency: usize) -> usize {
-    worker_count
-        .saturating_add(concurrency.max(2))
-        .saturating_add(2)
+/// Leave room for I/O and scheduler timers even when every native slot
+/// is busy decoding, scoring or building an answer between awaits.
+pub(crate) fn serving_runtime(config: &fyrr_core::config::Config) -> tokio::runtime::Builder {
+    let concurrency = config.reader.concurrency;
+    let worker_count = crate::generation::PreparationReservation::worker_count(config);
+    let workers = std::thread::available_parallelism().map_or(2, |cpus| cpus.get().min(8));
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
+        .worker_threads(workers + concurrency)
+        // Bound blocking I/O and two checksum verifiers consistently on both paths.
+        .max_blocking_threads(
+            worker_count
+                .saturating_add(concurrency.max(2))
+                .saturating_add(2),
+        )
+        .enable_all();
+    builder
 }
 
 pub(crate) async fn start(reader: PreparedReader) -> Result<McpService> {
-    start_guarded(reader, (), false, None).await
+    start_guarded(reader, (), false, false, None).await
 }
 
-/// `start`, with a `guard` that the scheduler's thread holds until it ends.
+/// `start`, with a `guard` that the scheduler holds through reader teardown.
 /// With `sleeps`, the scheduler makes no storage request while it serves
 /// nothing: after one check interval without a request it stops its version
 /// checks, and the next request waits for a check before it is answered.
+/// With `shared_runtime`, the configured HTTP namespace shares the caller's
+/// multi-thread runtime instead of starting a second runtime thread.
 /// With a `room`, a namespace whose files do not fit the mirror asks for the
 /// room of another one.
 pub(crate) async fn start_guarded<G: Send + 'static>(
     reader: PreparedReader,
     guard: G,
     sleeps: bool,
+    shared_runtime: bool,
     room: Option<Room>,
 ) -> Result<McpService> {
+    let config = reader.namespace.config.clone();
     let http = reader.namespace.config.reader.http.is_some();
     let instructions = reader
         .namespace
@@ -54,43 +71,44 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     let first_check = overtaken.then_some(Duration::from_secs(1));
     let (reload, control) = mpsc::channel::<oneshot::Sender<Result<Value>>>(1);
     let (prewarm, prewarm_asked) = mpsc::channel::<Instant>(1);
-    std::thread::spawn(move || {
-        // Dropped last: after the runtime and the readers it owned.
-        let _guard = guard;
-        // Native scans include CPU decoding on Tokio workers. Cap the pool on
-        // large hosts; request admission and generation budgets remain separate.
-        let worker_threads =
-            std::thread::available_parallelism().map_or(2, |cpus| cpus.get().min(8));
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(worker_threads)
-            // Every driver may park on native I/O. Two checksum verifiers can
-            // also block; reserve those independently plus at least two I/O
-            // workers (one per admitted request at scale). An artifact read on
-            // a miss (a policy or an identity) is hashed and parsed here too:
-            // it takes a thread for that time only, and waits for one when
-            // none is free.
-            .max_blocking_threads(blocking_thread_limit(worker_count, cap))
-            .enable_all()
-            .build()
-            .unwrap_or_else(|error| panic!("reader runtime: {error:?}"));
-        runtime.block_on(async move {
-            Scheduler::new(
-                first_check,
-                sleeps,
-                prewarm_asked,
-                room,
-                native_slots,
-                template,
-                input,
-                control,
-                served,
-                worker_count,
-                cap,
-            )
-            .run()
-            .await;
+    let run = async move {
+        Scheduler::new(
+            first_check,
+            sleeps,
+            prewarm_asked,
+            room,
+            native_slots,
+            template,
+            input,
+            control,
+            served,
+            worker_count,
+            cap,
+        )
+        .run()
+        .await;
+    };
+    if shared_runtime
+        && !sleeps
+        && tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::spawn(async move {
+            let _guard = guard;
+            run.await;
         });
-    });
+    } else {
+        // Stdio and evictable namespaces run their scheduler on a dedicated
+        // runtime so even detached native work stops before the teardown
+        // guard drops (and before Slot wakes an opener).
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let runtime = serving_runtime(&config)
+                .build()
+                .unwrap_or_else(|error| panic!("reader runtime: {error:?}"));
+            runtime.block_on(run);
+        });
+    }
     Ok(McpService {
         #[cfg(test)]
         native_slots: observed_native_slots,
@@ -335,6 +353,27 @@ impl Scheduler {
                 },
             }
         }
+
+        // A shared runtime outlives this scheduler. Dropping a JoinHandle
+        // would detach its task and let it retain a reader after shutdown.
+        for task in self.running.iter() {
+            task.abort();
+        }
+        if let Some(task) = self.collection.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        for task in [
+            self.preparation.take(),
+            self.warm.active.take().map(|warm| warm.task),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+        while self.running.next().await.is_some() {}
     }
     async fn fail(&mut self, reason: &str) {
         // Publish failure before dropping readers and native sessions:
@@ -490,32 +529,28 @@ impl Scheduler {
                 permit,
             ));
             let pin = reader.generation.publication.mirror_pin.request();
-            // A request does CPU work (decoding, scoring, excerpts) between
-            // its awaits. Polled on a blocking thread of its own, which
-            // `blocking_thread_limit` reserves, it keeps that work off the
-            // runtime workers that run this loop and drive I/O. The permit
-            // and pin move with it; completion returns the reader here.
-            self.running.push(tokio::task::spawn_blocking(move || {
-                tokio::runtime::Handle::current().block_on(async move {
-                    let _pin = pin;
-                    let read_storage = matches!(&job.access, RequestAccess::Authenticated(subject) if subject.read_storage);
-                    reader
-                        .mirror
-                        .start_request(read_storage);
-                    if let Err(code) = job.bind(&mut reader).await {
-                        // Answer a timed-out binding before cleanup (#399 N126).
-                        job.reply.refuse(code);
-                        if code == DeadlineExceeded {
-                            clean_up(&mut reader).await;
-                        }
-                        reader.current.execution_slot.take();
-                        return reader;
+            // Keep each request in its own task for panic isolation. The
+            // scheduler recovers the copy and learns from it on completion.
+            self.running.push(tokio::spawn(async move {
+                #[cfg(test)]
+                let _ = hooks.request_thread.set(std::thread::current().id());
+                let _pin = pin;
+                let read_storage = matches!(&job.access, RequestAccess::Authenticated(subject) if subject.read_storage);
+                reader.mirror.start_request(read_storage);
+                if let Err(code) = job.bind(&mut reader).await {
+                    // Answer a timed-out binding before cleanup (#399 N126).
+                    job.reply.refuse(code);
+                    if code == DeadlineExceeded {
+                        tokio::task::yield_now().await;
+                        clean_up(&mut reader).await;
                     }
-                    let finished = execute(reader, job).await;
-                    #[cfg(test)]
-                    hooks.request_return.wait_once().await;
-                    finished
-                })
+                    reader.current.execution_slot.take();
+                    return reader;
+                }
+                let finished = execute(reader, job).await;
+                #[cfg(test)]
+                hooks.request_return.wait_once().await;
+                finished
             }));
         }
     }
@@ -1313,6 +1348,65 @@ mod accounting_tests {
             total,
             "on_warmed must release the warming copy permit after replacing template"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn dispatch_uses_the_callers_worker_and_releases_the_guard_last() {
+        struct Guard {
+            publication: std::sync::Weak<crate::search::PublicationResources>,
+            released: mpsc::UnboundedSender<bool>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.released.send(self.publication.upgrade().is_none());
+            }
+        }
+
+        let fixture = LocalPublication::create("handoff").await;
+        let reader = fixture.open_reader().await;
+        let hooks = reader.test_hooks.clone();
+        let (released, mut done) = mpsc::unbounded_channel();
+        let guard = Guard {
+            publication: Arc::downgrade(&reader.generation.publication),
+            released,
+        };
+        // Only one async worker. A blocking-pool task also has a runtime
+        // handle, but cannot run on this thread.
+        let worker = tokio::spawn(async { std::thread::current().id() })
+            .await
+            .unwrap();
+        // Keep a second reader alive until the scheduler shuts down.
+        hooks
+            .cache_warming
+            .enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let service = start_guarded(reader, guard, false, true, None)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            hooks.cache_warming.entered.notified(),
+        )
+        .await
+        .unwrap();
+        service
+            .call_json(
+                ToolCall::Report,
+                RequestAccess::Authenticated(fixture.subject()),
+                Instant::now(),
+                Arc::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        drop(service);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), done.recv())
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(hooks.request_thread.get(), Some(&worker));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

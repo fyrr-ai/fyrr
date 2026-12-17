@@ -61,8 +61,10 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
         eprintln!("error: configuration_invalid");
         return ExitCode::from(exit::CONFIG);
     }
-    // SDK dispatch stays ordered on one reactor; native work uses the bounded workers.
-    let runtime = if serving {
+    let runtime = if serving_http {
+        crate::serve::serving_runtime(&loaded.config).build()
+    } else if serving {
+        // Keep stdio SDK dispatch ordered on one reactor.
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

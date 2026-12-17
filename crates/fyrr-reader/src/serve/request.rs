@@ -312,6 +312,7 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
     }
     reader.current.grant = None;
     if stopped {
+        tokio::task::yield_now().await;
         clean_up(&mut reader).await;
     }
     reader.current.public = false;
