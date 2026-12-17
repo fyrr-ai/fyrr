@@ -1117,6 +1117,11 @@ impl MirrorStore {
             "telemetry event=mirror_digest_mismatch blob={name}"
         ));
     }
+    #[cfg(test)]
+    pub(crate) fn sweep_runs(&self) -> u64 {
+        self.shared.test.sweep_runs.load(Ordering::SeqCst)
+    }
+
     pub(crate) async fn evict_unpinned(&self) -> std::io::Result<()> {
         self.sweep(false).await
     }

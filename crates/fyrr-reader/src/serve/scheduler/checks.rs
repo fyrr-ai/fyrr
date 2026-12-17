@@ -24,6 +24,8 @@ pub(super) struct VersionChecks {
     activity: Activity,
     last_request: Instant,
     next: Instant,
+    /// Independent of head reads brought forward by strong requests.
+    collect_at: Instant,
     interval: Duration,
     /// Start of the latest check.
     started: Instant,
@@ -42,6 +44,7 @@ impl VersionChecks {
         sleeps: bool,
     ) -> Self {
         let interval = interval.min(Duration::from_secs(30));
+        let next = now + first.unwrap_or(interval).min(interval);
         Self {
             activity: if sleeps {
                 Activity::Active
@@ -49,7 +52,8 @@ impl VersionChecks {
                 Activity::AlwaysOn
             },
             last_request: now,
-            next: now + first.unwrap_or(interval).min(interval),
+            next,
+            collect_at: next,
             interval,
             started: now,
             checked: None,
@@ -83,11 +87,24 @@ impl VersionChecks {
         true
     }
 
+    pub(super) fn collection_due(&mut self, now: Instant) -> bool {
+        if self.dormant() || now < self.collect_at {
+            return false;
+        }
+        self.collect_at = now + self.interval;
+        true
+    }
+
+    /// Retry a failed mirror collection after 1 s, matching failed version checks.
+    pub(super) fn retry_collection(&mut self, now: Instant) {
+        self.collect_at = self.collect_at.min(now + Duration::from_secs(1));
+    }
+
     pub(super) fn timer(&self, now: Instant) -> Option<Instant> {
         if self.dormant() {
             return None;
         }
-        let next = self.next.min(now + IDLE_TICK);
+        let next = self.next.min(self.collect_at).min(now + IDLE_TICK);
         Some(self.idle_at().map_or(next, |idle| idle.min(next)))
     }
 
@@ -190,6 +207,7 @@ impl VersionChecks {
             .saturating_sub(gap);
         if hidden >= TICK {
             self.next = self.next.checked_sub(hidden).unwrap_or(now);
+            self.collect_at = self.collect_at.checked_sub(hidden).unwrap_or(now);
         }
         if gap + hidden >= STALL && now >= self.next {
             self.stalled = Some(now);

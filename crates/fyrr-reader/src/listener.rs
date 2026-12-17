@@ -162,6 +162,7 @@ async fn serve_connection(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _permit = permit;
+    let _ = socket.set_nodelay(true);
     let io = hyper_util::rt::TokioIo::new(WriteStall::new(socket));
     let service = hyper_util::service::TowerToHyperService::new(router);
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -347,6 +348,29 @@ mod tests {
             _ => listener.poll_accept(cx).map_ok(|(socket, _)| socket),
         };
         (fault, accept)
+    }
+
+    #[tokio::test]
+    async fn served_connections_disable_nagle() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let socket = listener.accept().await.unwrap().0.into_std().unwrap();
+        let probe = socket.try_clone().unwrap();
+        let permit = std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap();
+        let connection = serve_connection(
+            tokio::net::TcpStream::from_std(socket).unwrap(),
+            Router::new(),
+            CancellationToken::new(),
+            permit,
+        );
+        tokio::pin!(connection);
+        assert!(futures::poll!(connection).is_pending());
+        assert!(probe.nodelay().unwrap());
     }
 
     /// One accept error between two requests leaves the listener serving: a
