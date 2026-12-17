@@ -737,21 +737,18 @@ impl ScimState {
     fn snapshot(&self, config: &Config) -> Result<DirectorySnapshot> {
         let mut snapshot = crate::directory_pull::base(config, "scim");
         let hasher = Hasher::new(config);
-        let mut keys = BTreeMap::new();
+        snapshot.users.reserve(self.users.len());
         for (id, user) in &self.users {
             let raw = raw_email(user)?;
             let valid_email = is_valid_email(raw);
             let email = clean_name(raw);
             let corporate = valid_email && crate::directory_pull::corporate(config, &email);
-            let key = hasher.principal(
-                "key",
-                &if corporate {
-                    email.clone()
-                } else {
-                    format!("scim-unmapped:{id}")
-                },
-            )?;
-            keys.insert(id.clone(), key.clone());
+            let principal = if corporate {
+                email
+            } else {
+                format!("scim-unmapped:{id}")
+            };
+            let key = hasher.principal("key", &principal)?;
             let aliases = user["emails"]
                 .as_array()
                 .into_iter()
@@ -759,6 +756,9 @@ impl ScimState {
                 .filter_map(|v| v["value"].as_str())
                 .filter(|e| corporate && is_valid_email(e))
                 .filter_map(|e| {
+                    if e == raw {
+                        return Some(Ok(key.clone()));
+                    }
                     let cleaned = clean_name(e);
                     crate::directory_pull::corporate(config, &cleaned)
                         .then(|| hasher.principal("key", &cleaned))
@@ -785,19 +785,20 @@ impl ScimState {
             }
             snapshot.users.push(DirectoryUser {
                 key,
-                token: hasher.principal(
-                    "tok",
-                    &if corporate {
-                        format!("usr:{email}")
-                    } else {
-                        format!("usr:scim-unmapped:{id}")
-                    },
-                )?,
+                token: hasher.principal("tok", &format!("usr:{principal}"))?,
                 active: user["active"].as_bool() == Some(true) && corporate,
                 aliases,
                 subjects,
             });
         }
+        // Users were pushed in ID order. Borrow both sides of the lookup
+        // for the lifetime of the group pass.
+        let keys: std::collections::HashMap<_, _> = self
+            .users
+            .keys()
+            .zip(&snapshot.users)
+            .map(|(id, user)| (id.as_str(), &user.key))
+            .collect();
         // Each group's token, hashed where it is first needed: as a member
         // of another group or as the group's own.
         let mut tokens: BTreeMap<String, String> = BTreeMap::new();
@@ -810,10 +811,11 @@ impl ScimState {
             Ok(token)
         };
         for (id, group) in &self.groups {
-            let mut members = Vec::new();
-            for member in group["members"].as_array().into_iter().flatten() {
+            let entries = group["members"].as_array().map_or(&[][..], Vec::as_slice);
+            let mut members = Vec::with_capacity(entries.len());
+            for member in entries {
                 let reference = text(member, "value")?;
-                if let Some(key) = keys.get(reference) {
+                if let Some(&key) = keys.get(reference) {
                     if member["type"].as_str() == Some("Group") {
                         return Err(ScimError::new(400, "invalidValue"));
                     }
@@ -1025,6 +1027,7 @@ async fn build(
         snapshot.links = current.links.clone();
     }
     let bytes = serde_json::to_vec(&state).map_err(|_| ScimError::new(400, "invalidSyntax"))?;
+    drop(state);
     let digest = fyrr_reader::embedding::digest(&bytes);
     let epoch = lease.holder().epoch;
     let object = format!("directory/state-{epoch}-{}.json", &digest[7..]);
@@ -2473,7 +2476,7 @@ mod tests {
         assert_ne!(non_corp[0].key, non_corp[1].key);
         assert_ne!(non_corp[0].token, non_corp[1].token);
         let corp = snap.users.iter().find(|u| u.active).unwrap();
-        assert_eq!(corp.aliases.len(), 1);
+        assert_eq!(corp.aliases.as_slice(), std::slice::from_ref(&corp.key));
 
         // Legacy stored state with pre-PR malformed emails (`a@@outside.test`,
         // trailing space `"ada@example.test "`) must remain loadable, fail closed
