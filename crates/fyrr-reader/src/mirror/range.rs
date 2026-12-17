@@ -249,9 +249,10 @@ impl MirrorStore {
     /// What the publication of this handle states for the object behind `blob`.
     pub(super) fn manifest_expected(&self, blob: &std::path::Path) -> Option<&Expected> {
         let name = blob.file_name()?.to_str()?;
-        self.files.as_ref()?.get(name)
+        self.files.as_ref()?.by_name.get(name)?.expected.as_ref()
     }
     /// The size the publication of this handle states for the object behind `blob`.
+    #[cfg(test)]
     pub(super) fn manifest_size(&self, blob: &std::path::Path) -> Option<u64> {
         self.manifest_expected(blob).map(|expected| expected.size)
     }
