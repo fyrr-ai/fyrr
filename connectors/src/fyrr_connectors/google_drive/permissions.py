@@ -58,8 +58,9 @@ def readers(
 
     `drive` holds the permission IDs of the shared drive `drive_id` itself. A
     permission is the drive's membership only where the API says so: a detail
-    inherited from the drive. The same ID granted on the file directly or
-    through a folder is a reader of the file. The list states the inheritance
+    inherited from the drive, even for members who joined after the snapshot.
+    The same ID granted directly on the file or through a folder remains a
+    reader of the file. The list states the inheritance
     when every member is on the file as membership; that an ID is present is
     no evidence. Without it (a limited-access folder) the memberships the
     file still shows are dropped rather than frozen onto the rows, and so is
@@ -85,7 +86,7 @@ def readers(
         permission
         for permission in permissions
         if drive is None
-        or permission.get("id") not in drive
+        or (permission.get("id") not in drive and not any(map(from_drive, details(permission))))
         or any(map(granted, details(permission)))
     ]
     members = {
