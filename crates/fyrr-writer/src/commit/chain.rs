@@ -140,7 +140,7 @@ pub(crate) async fn named_by(
             (&source, kind),
             last,
             end,
-            (&BTreeMap::new(), &mut Default::default()),
+            &BTreeMap::new(),
         )
         .await?;
         named.extend(visited);
@@ -242,7 +242,6 @@ pub(crate) async fn chains<L: Link>(
     let kept = kept.filter(|(_, entry)| entry.purged_at.is_none());
     let kept = kept.flat_map(|(source, _)| SyncKind::ALL.map(|kind| (source.clone(), kind)));
     let others: BTreeSet<_> = others.chain(kept).collect();
-    let mut spill = super::spill::Spill::default();
     for key in keys.iter().chain(others.difference(&keys)) {
         if !keys.contains(key) && unreadable.is_subset(&named) {
             break;
@@ -288,7 +287,7 @@ pub(crate) async fn chains<L: Link>(
                 (source, kind),
                 last,
                 end,
-                (listed, &mut spill),
+                listed,
             )
             .await?;
             named.extend(visited);
@@ -330,12 +329,8 @@ pub(super) struct Walk<L> {
 pub(crate) trait Link {
     /// Of an envelope read under `config`; the rest of it is dropped.
     fn read(config: &Config, envelope: Arc<PreparedEnvelope>) -> Self;
-    fn uncached(
-        config: &Config,
-        envelope: Arc<PreparedEnvelope>,
-        _: &[u8],
-        _: &mut super::spill::Spill,
-    ) -> Self
+    /// The original bytes are available when the read cache is not retaining the body.
+    fn uncached(config: &Config, envelope: Arc<PreparedEnvelope>, _: &[u8]) -> Self
     where
         Self: Sized,
     {
@@ -441,7 +436,7 @@ pub(super) async fn walk<L: Link>(
     (source, kind): (&String, SyncKind),
     last: Option<String>,
     end: Option<&LastEnvelope>,
-    (listed, spill): (&BTreeMap<String, L>, &mut super::spill::Spill),
+    listed: &BTreeMap<String, L>,
 ) -> Result<(Option<Walk<L>>, BTreeSet<String>)> {
     let mut found = Walk {
         ids: BTreeSet::new(),
@@ -470,7 +465,7 @@ pub(super) async fn walk<L: Link>(
                 Ok(Some((envelope, raw)))
                     if envelope.namespace == config.namespace.name && envelope.kind == kind =>
                 {
-                    read.insert(L::uncached(config, Arc::new(envelope), raw.as_ref(), spill))
+                    read.insert(L::uncached(config, Arc::new(envelope), raw.as_ref()))
                 }
                 Ok(_) | Err(WriterError::PublicationInvalid) => return Ok((None, found.ids)),
                 Err(error) => return Err(error),
@@ -525,7 +520,7 @@ pub(crate) async fn delivered_since_read(
         (source, SyncKind::Content),
         last.map(|end| end.id.clone()),
         base.watermark(source, SyncKind::Content),
-        (&BTreeMap::new(), &mut Default::default()),
+        &BTreeMap::new(),
     )
     .await?;
     for link in walked.into_iter().flat_map(|walk| walk.links) {

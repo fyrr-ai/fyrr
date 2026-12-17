@@ -68,6 +68,8 @@ libc = "0.2"
 rustix = { version = "1.1", features = ["process", "stdio", "fs", "rand", "net"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 half = "2"
+# Already in the graph through Arrow IPC. Keep excess commit candidates in RAM.
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std"] }
 object_store = { version = "0.14", features = ["aws"] }
 async-trait = "0.1"
 lance-index = { version = "=15.0.0", default-features = false }

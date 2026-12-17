@@ -36,6 +36,7 @@ tokio-util.workspace = true
 futures.workspace = true
 hex.workspace = true
 half.workspace = true
+lz4_flex.workspace = true
 
 axum.workspace = true
 reqwest.workspace = true

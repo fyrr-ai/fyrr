@@ -159,7 +159,7 @@ impl ChainHarness {
                 (&src, sync_kind),
                 tracker.cursor_last.clone(),
                 tracker.watermark.as_ref(),
-                (&self.listed, &mut Default::default()),
+                &self.listed,
             )
             .await
             .map_err(|e| Failure::new("walk-error", format!("walk failed for {kind:?}: {e}")))?;

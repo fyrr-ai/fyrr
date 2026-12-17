@@ -1,10 +1,6 @@
 //! Which envelopes one commit takes, and the group that publishes them.
 
-use super::{
-    Link, Taken, Waiting, blocked_sources, group, open_rejections, publishes,
-    spill::{Record, Spill},
-    taken,
-};
+use super::{Link, Taken, Waiting, blocked_sources, group, open_rejections, publishes, taken};
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
@@ -15,14 +11,40 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 enum Body {
-    Memory(Arc<PreparedEnvelope>),
-    // Observe bounds errors only when selection weighs this unit.
-    Spilled(Record, Result<Measure>),
+    Ready(Arc<PreparedEnvelope>),
+    Packed(Box<[u8]>),
 }
 
-#[derive(Clone)]
+impl Body {
+    fn unpack(bytes: &[u8]) -> Result<PreparedEnvelope> {
+        let raw = lz4_flex::decompress_size_prepended(bytes)
+            .map_err(|_| WriterError::PublicationInvalid)?;
+        fyrr_core::parse_contract(&raw).map_err(|_| WriterError::PublicationInvalid)
+    }
+
+    // Only units reached by the original selection loop need weighing.
+    // Keep the decoded body for commit if this unit fits.
+    fn for_weighing(&mut self) -> Result<&PreparedEnvelope> {
+        if let Self::Packed(bytes) = self {
+            *self = Self::Ready(Arc::new(Self::unpack(bytes)?));
+        }
+        let Self::Ready(e) = self else { unreachable!() };
+        Ok(e)
+    }
+
+    fn into_owned(self) -> Result<PreparedEnvelope> {
+        match self {
+            Self::Ready(e) => Ok(Arc::unwrap_or_clone(e)),
+            // Initial training and some authorization reads bypass weighing.
+            Self::Packed(bytes) => Self::unpack(&bytes),
+        }
+    }
+}
+
+/// Fields needed before selection reaches this envelope's unit.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Candidate {
     envelope_id: String,
     source_id: String,
@@ -40,7 +62,7 @@ pub(crate) struct Candidate {
 }
 
 impl Candidate {
-    fn new(e: Arc<PreparedEnvelope>, record: Option<Record>) -> Self {
+    fn new(e: Arc<PreparedEnvelope>, raw: Option<&[u8]>) -> Self {
         Self {
             envelope_id: e.envelope_id.clone(),
             source_id: e.source_id.clone(),
@@ -54,9 +76,15 @@ impl Candidate {
             part: group::part_before(&e).is_some(),
             trains: matches!(&e.payload, EnvelopePayload::Content(p) if !p.fragments.is_empty()),
             publishes: publishes(&e),
-            body: match record {
-                Some(record) => Body::Spilled(record, measure(&e)),
-                None => Body::Memory(e),
+            // Pack the GET itself. Re-encoding rounds created_at to microseconds.
+            body: if let Some(raw) = raw
+                && raw.len() as u64 <= fyrr_core::limits::MAX_ENVELOPE_BYTES
+                && let packed = lz4_flex::compress_prepend_size(raw)
+                && packed.len() < raw.len()
+            {
+                Body::Packed(packed.into_boxed_slice())
+            } else {
+                Body::Ready(e)
             },
         }
     }
@@ -64,21 +92,14 @@ impl Candidate {
     fn part_before(&self) -> Option<&String> {
         self.previous.as_ref().filter(|_| self.part)
     }
-
-    fn work(&self, config: &Config) -> Result<(u64, u64)> {
-        match &self.body {
-            Body::Memory(e) => envelope_work(config, e),
-            Body::Spilled(_, measured) => Ok((*measured)?.work(config)),
-        }
-    }
 }
 
 impl Link for Candidate {
     fn read(_: &Config, e: Arc<PreparedEnvelope>) -> Self {
         Self::new(e, None)
     }
-    fn uncached(config: &Config, e: Arc<PreparedEnvelope>, raw: &[u8], spill: &mut Spill) -> Self {
-        Self::new(e, spill.append(config, raw))
+    fn uncached(_: &Config, e: Arc<PreparedEnvelope>, raw: &[u8]) -> Self {
+        Self::new(e, Some(raw))
     }
     fn id(&self) -> &str {
         &self.envelope_id
@@ -171,16 +192,8 @@ pub(crate) fn select_group(
     Ok(group)
 }
 
-// Authenticate and decode the entire selected group before commit_one can
-// change any state. A scratch failure abandons the group for a fresh read.
 fn owned(group: Vec<Candidate>) -> Result<Vec<PreparedEnvelope>> {
-    group
-        .into_iter()
-        .map(|e| match e.body {
-            Body::Memory(body) => Ok(Arc::unwrap_or_clone(body)),
-            Body::Spilled(record, _) => record.read(),
-        })
-        .collect()
+    group.into_iter().map(|e| e.body.into_owned()).collect()
 }
 
 /// Orders `pending` by priority, then by source, rotated by `rotation`, then by
@@ -460,11 +473,13 @@ fn select_from_sorted(
         let (mut next_rows, mut next_bytes, mut next_envelopes, mut over) =
             (0u64, 0u64, 0u64, false);
         for &idx in &unit_slots {
-            let envelope = untaken(&slots, idx);
+            let envelope = slots[idx]
+                .as_mut()
+                .unwrap_or_else(|| unreachable!("slot {idx} is taken"));
             if !weighs(envelope) {
                 continue;
             }
-            let (work, size) = envelope.work(config)?;
+            let (work, size) = envelope_work(config, envelope.body.for_weighing()?)?;
             over |= work > fyrr_storage::group_max_rows()
                 || size > config.writer.commit.group_max_bytes.as_u64();
             next_rows = next_rows.saturating_add(work);
@@ -517,35 +532,7 @@ fn select_from_sorted(
 }
 
 pub(super) fn envelope_work(config: &Config, envelope: &PreparedEnvelope) -> Result<(u64, u64)> {
-    Ok(measure(envelope)?.work(config))
-}
-
-#[derive(Clone, Copy)]
-struct Measure {
-    rows: u64,
-    bytes: u64,
-    patches: u64,
-}
-
-impl Measure {
-    fn work(self, config: &Config) -> (u64, u64) {
-        let extra = if self.patches == 0 {
-            0
-        } else {
-            crate::prepare::within(
-                self.patches
-                    .saturating_mul(crate::prepare::patch_bound(config)),
-                config.writer.commit.group_max_bytes.as_u64(),
-                self.bytes,
-            )
-        };
-        (self.rows, self.bytes.saturating_add(extra))
-    }
-}
-
-fn measure(envelope: &PreparedEnvelope) -> Result<Measure> {
-    let mut patches = 0;
-    let (rows, bytes) = match &envelope.payload {
+    Ok(match &envelope.payload {
         EnvelopePayload::Content(p) => {
             let rows = p.fragments.iter().try_fold(0u64, |sum, f| {
                 sum.checked_add(f.rows)
@@ -565,7 +552,7 @@ fn measure(envelope: &PreparedEnvelope) -> Result<Measure> {
                 .iter()
                 .filter(|d| d.intent != DocumentIntent::Replace)
                 .count() as u64;
-            patches = p
+            let patches = p
                 .documents
                 .iter()
                 .filter(|d| d.intent == DocumentIntent::Patch)
@@ -573,7 +560,11 @@ fn measure(envelope: &PreparedEnvelope) -> Result<Measure> {
             (
                 rows.checked_add(deletes)
                     .ok_or(WriterError::EnvelopeBoundsInvalid)?,
-                bytes,
+                bytes.saturating_add(crate::prepare::within(
+                    patches.saturating_mul(crate::prepare::patch_bound(config)),
+                    config.writer.commit.group_max_bytes.as_u64(),
+                    bytes,
+                )),
             )
         }
         // A permission envelope is weighed by its roots: the committer rewrites
@@ -590,11 +581,6 @@ fn measure(envelope: &PreparedEnvelope) -> Result<Measure> {
             p.root_ids.len() as u64,
             json_len(&p.root_ids, Json::Compact) as u64,
         ),
-    };
-    Ok(Measure {
-        rows,
-        bytes,
-        patches,
     })
 }
 
@@ -760,6 +746,20 @@ mod tests {
                     head,
                 )
             };
+        // A cache miss keeps the exact input, including sub-microsecond timestamps.
+        let raw = include_str!("../../../../fixtures/contracts/prepared-envelope/content.json")
+            .replace(".000000Z", ".123456789Z");
+        let raw = raw.as_bytes();
+        let original: PreparedEnvelope = fyrr_core::parse_contract(raw).unwrap();
+        let packed = Candidate::uncached(&config, Arc::new(original.clone()), raw);
+        assert!(matches!(packed.body, Body::Packed(_)));
+        assert_eq!(owned(vec![packed.clone()]).unwrap(), vec![original.clone()]);
+        let cached = Candidate::read(&config, Arc::new(base_envelope(SyncKind::Content, "b", 1)));
+        let group =
+            super::select_from_sorted(&config, vec![packed, cached], &published_head).unwrap();
+        assert_eq!(group[0], original);
+        assert_eq!(group.len(), 2);
+
         let ids_of = |envelopes: Vec<PreparedEnvelope>| -> Vec<String> {
             envelopes.into_iter().map(|e| e.envelope_id).collect()
         };

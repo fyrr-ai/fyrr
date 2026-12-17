@@ -31,7 +31,6 @@ mod log;
 mod namespace;
 mod publication;
 mod select;
-mod spill;
 mod taken;
 
 #[cfg(test)]
@@ -1057,7 +1056,7 @@ mod chain_tests {
             (&source, SyncKind::Permissions),
             last,
             applied.map(end).as_ref(),
-            (&listed, &mut Default::default()),
+            &listed,
         )
         .await
         .unwrap()
@@ -1124,10 +1123,7 @@ mod chain_tests {
                     (&source, SyncKind::Permissions),
                     None,
                     applied.map(end).as_ref(),
-                    (
-                        &BTreeMap::<String, PreparedEnvelope>::new(),
-                        &mut Default::default(),
-                    ),
+                    &BTreeMap::<String, PreparedEnvelope>::new(),
                 )
                 .await
                 .unwrap()

@@ -127,7 +127,7 @@ impl Read {
 /// [`pending`], with the policy of `head` when the caller has read it, reading only
 /// what `read` does not tell of the listing; with `authorization`, only the
 /// authorization envelopes, a partial read that leaves the pending gauge as it is.
-/// The drain shares cached bodies and spills the rest for this selection.
+/// The drain shares cached bodies and packs uncached candidates in memory.
 /// The idle check keeps only its projection beyond what `read` holds.
 pub(super) async fn pending_of<L: Waiting>(
     config: &Config,
@@ -163,7 +163,6 @@ pub(super) async fn pending_of<L: Waiting>(
         .cloned()
         .collect();
     let mut foreign = false;
-    let mut spill = super::spill::Spill::default();
     let (fresh, unreadable) = read_envelopes_held(config, &unread, |path, held, raw| {
         let envelope = &held.value;
         // Nothing is held from the first one of another namespace on.
@@ -183,7 +182,7 @@ pub(super) async fn pending_of<L: Waiting>(
             if cached {
                 L::read(config, held.value)
             } else {
-                L::uncached(config, held.value, raw, &mut spill)
+                L::uncached(config, held.value, raw)
             }
         });
         (path.clone(), link)
@@ -348,13 +347,23 @@ pub(super) async fn read_envelopes_held<T>(
         rest = after;
         let read = futures::future::join_all(
             run.iter()
-                .map(|object| fyrr_storage::Held::read_with_bytes(store, &object.location)),
+                .map(|object| fyrr_storage::read_held_bytes(store, &object.location)),
         )
         .await;
         for (object, envelope) in run.iter().zip(read) {
             let path = &object.location;
-            match envelope {
-                Ok((envelope, raw)) => envelopes.push(keep(path, envelope, raw.as_ref())),
+            let raw = envelope?;
+            let bytes = raw.value.as_ref();
+            match fyrr_storage::parse_stored(bytes, fyrr_storage::StorageError::PublicationInvalid)
+            {
+                Ok(value) => envelopes.push(keep(
+                    path,
+                    fyrr_storage::Held {
+                        value,
+                        e_tag: raw.e_tag,
+                    },
+                    bytes,
+                )),
                 Err(fyrr_storage::StorageError::PublicationInvalid) => {
                     crate::telemetry::envelope_unreadable(path);
                     if let Some(id) = envelope_id_of(path) {
