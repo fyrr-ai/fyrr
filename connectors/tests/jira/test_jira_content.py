@@ -85,16 +85,41 @@ def test_jira_fixed_http_gateway_real_requests_and_null_fields(monkeypatch):
         monkeypatch.setenv("FYRR_TEST_JIRA_TOKEN", fake.world.token)
         fake.world.issue(
             101,
-            summary="fixture document 0",
+            summary=" \t",
             description=None,
             status=None,
             issuetype={"id": "1"},
             reporter=None,
+            labels=None,
         )
         index = Index(fake.world)
         index.settings["api_endpoint"] = fake.endpoint
         index.sync()
-        assert len(index.published) == 1
+        (root,) = index.published
+        assert index.published[root]["metadata"].get("title") is None
+        assert index.published[root]["metadata"]["labels"] == []
+
+        title = "Ř" * 254 + "🚀"
+        fake.world.projects[1]["name"] = "  Vývoj\t" + "ž" * 600
+        fake.world.edit(
+            101,
+            summary=title + " pokračování",
+            status={"name": " In\x7f progress\t"},
+            labels=[" z ", "a\tb", "a b", "", None],
+        )
+        index.sync()
+        meta = index.published[root]["metadata"]
+        assert meta["title"] == title
+        assert meta["project"] == "Vývoj " + "ž" * 508
+        assert meta["status"] == "In progress"
+        assert meta["labels"] == ["a b", "z"]
+
+        fake.world.projects[1]["name"] = ""
+        fake.world.edit(101, summary="  Příliš\n  žlutý\t")
+        index.sync()
+        meta = index.published[root]["metadata"]
+        assert meta["title"] == "Příliš žlutý"
+        assert meta.get("project") is None
         fake.world.comment(101, 201, "fixture document 3")
         index.sync()
         fake.world.delete_comment(101, 201)

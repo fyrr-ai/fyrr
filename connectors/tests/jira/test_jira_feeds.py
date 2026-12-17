@@ -243,16 +243,17 @@ def test_jira_later_dynamic_holder_within_same_second_replaces_permission(jira, 
     assert not any(t.endswith(":U001") for t in records[0].readers)
 
 
-def test_jira_metadata_list_is_bounded_and_bad_metadata_is_quarantined(jira, jira_index):
+def test_jira_bounds_metadata_and_quarantines_invalid_text(jira, jira_index):
     jira.issue(101, labels=[f"label-{i:02}" for i in reversed(range(40))])
-    jira.issue(102, reporter={"displayName": "A" * 1025})
-    jira.issue(103)
+    jira.issue(102, reporter={"displayName": "  A\n" + "🚀" * 256})
+    jira.issue(103, summary="bad\0text")
     jira_index.sync()
     roots = jira_index.published
     assert len(roots) == 2
     row = next(v for k, v in roots.items() if k.endswith(":101"))
     assert row["metadata"]["labels"] == [f"label-{i:02}" for i in range(32)]
-    assert any(k.endswith(":103") for k in roots)
+    row = next(v for k, v in roots.items() if k.endswith(":102"))
+    assert row["metadata"]["author"] == "A " + "🚀" * 255
 
 
 def test_jira_first_batch_is_durable_before_a_later_document_failure(jira, jira_index):

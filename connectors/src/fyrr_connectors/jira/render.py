@@ -2,15 +2,25 @@
 
 import hashlib
 import json
+import unicodedata
 from datetime import datetime
 
 from ..arrow import Location, Metadata, Section
-from ..validate import MAX_LABELS
+from ..validate import MAX_LABELS, MAX_METADATA_VALUE_BYTES
 from .adf import ADFError, text
 from .comments import visibility_signature
 from .feeds import IssueBinding
 
 FORMAT = "jira-1"
+
+
+def _clean(value: object, max_chars: int | None = None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    spaced = "".join(" " if unicodedata.category(c) == "Cc" else c for c in value)
+    line = " ".join(spaced.split())[:max_chars]
+    data = line.encode(errors="replace")[:MAX_METADATA_VALUE_BYTES]
+    return data.decode(errors="ignore").rstrip() or None
 
 
 def date(value):
@@ -40,7 +50,8 @@ def document(identity, project, issue, comments, context, targets=(), dynamic=Fa
     uri = identity.site + "/browse/" + issue["key"]
     sections = []
     # The key opens the summary so excerpts and key queries carry it.
-    summary = f"{issue['key']} {text(fields.get('summary'))}"
+    title = text(fields.get("summary"))
+    summary = f"{issue['key']} {title}"
     field_values = {"summary": summary, "description": fields.get("description")}
     for key in ("status", "issuetype", "priority", "reporter", "assignee"):
         value = fields.get(key)
@@ -50,8 +61,10 @@ def document(identity, project, issue, comments, context, targets=(), dynamic=Fa
             )
             if label:
                 field_values[key] = label
-    if fields.get("labels"):
-        field_values["labels"] = ", ".join(fields["labels"])
+    raw_labels = fields.get("labels")
+    labels = [v for v in raw_labels if isinstance(v, str)] if isinstance(raw_labels, list) else []
+    if labels:
+        field_values["labels"] = ", ".join(labels)
     # Only under fixed readers: Jira hides a link from a reader who may not see
     # the linked issue, and a synced audience covers this issue alone.
     if context.permissions == "fixed":
@@ -125,11 +138,13 @@ def document(identity, project, issue, comments, context, targets=(), dynamic=Fa
     meta = Metadata(
         source_uri=uri,
         source_type="jira-issue",
-        title=text(fields.get("summary"))[:256],
-        author=text(author) or None,
-        project=project.name,
-        status=fields["status"].get("name") if isinstance(fields.get("status"), dict) else None,
-        labels=sorted(set(fields.get("labels", [])))[:MAX_LABELS],
+        title=_clean(title, 256),
+        author=_clean(text(author)),
+        project=_clean(project.name),
+        status=_clean(fields["status"].get("name"))
+        if isinstance(fields.get("status"), dict)
+        else None,
+        labels=sorted({label for value in labels if (label := _clean(value))})[:MAX_LABELS],
         created_at=date(fields.get("created")),
         updated_at=date(fields.get("updated")),
     )
