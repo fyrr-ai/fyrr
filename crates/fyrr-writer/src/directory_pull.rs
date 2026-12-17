@@ -190,9 +190,26 @@ struct Token {
     value: String,
     expires: Option<Instant>,
 }
+/// Conservative expiry deadline for an OAuth `expires_in` lifetime, measured
+/// from `started` (just before the winning token request was sent) with a
+/// bounded safety margin for `expires_in > 1` to absorb server-side whole-second
+/// JWT truncation and small clock skew.
+fn token_expiry(started: Instant, expires_in: u64) -> Option<Instant> {
+    if expires_in == 0 {
+        return None;
+    }
+    let margin = if expires_in > 1 {
+        (expires_in / 10).clamp(1, 5)
+    } else {
+        0
+    };
+    started.checked_add(Duration::from_secs(expires_in - margin))
+}
 impl ServiceAccount {
     async fn exchange(&self, client: &reqwest::Client) -> Result<Token> {
+        let started = std::sync::Mutex::new(Instant::now());
         let response = answer(|| async {
+            *started.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let post = client.post(self.endpoint.clone()).form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", self.id.as_str()),
@@ -202,11 +219,12 @@ impl ServiceAccount {
         })
         .await?;
         // Count only a positive lifetime supplied by the token endpoint, from
-        // receipt. Never infer expiry from a refusal, a JWT or the wall clock.
+        // the start of the winning request with a bounded safety margin. Never
+        // infer expiry from a refusal, a JWT or the wall clock.
+        let started = *started.lock().unwrap_or_else(|e| e.into_inner());
         let expires = response["expires_in"]
             .as_u64()
-            .filter(|&n| n > 0)
-            .and_then(|n| Instant::now().checked_add(Duration::from_secs(n)));
+            .and_then(|n| token_expiry(started, n));
         Ok(Token {
             value: text(&response, "access_token")?.to_owned(),
             expires,
@@ -1314,6 +1332,79 @@ mod tests {
             assert_eq!(exchanges.load(Ordering::SeqCst), 1);
             server.abort();
         }
+        // Token expiry is measured from the winning request's start (not after
+        // response receipt or before retry waits) with a bounded safety margin
+        // for lifetimes > 1s.
+        let base_time = Instant::now();
+        assert_eq!(token_expiry(base_time, 0), None);
+        assert_eq!(
+            token_expiry(base_time, 1),
+            Some(base_time + Duration::from_secs(1))
+        );
+        assert_eq!(
+            token_expiry(base_time, 2),
+            Some(base_time + Duration::from_secs(1))
+        );
+        assert_eq!(
+            token_expiry(base_time, 3),
+            Some(base_time + Duration::from_secs(2))
+        );
+        assert_eq!(
+            token_expiry(base_time, 60),
+            Some(base_time + Duration::from_secs(55))
+        );
+        let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_addr = token_listener.local_addr().unwrap();
+        let token_attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let token_server = tokio::spawn({
+            let token_attempts = token_attempts.clone();
+            async move {
+                while let Ok((mut stream, _)) = token_listener.accept().await {
+                    let attempt = token_attempts.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    if attempt == 0 {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            )
+                            .await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let body = r#"{"access_token":"tok","expires_in":1}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                    }
+                }
+            }
+        });
+        let account = ServiceAccount {
+            endpoint: format!("http://{token_addr}/token").parse().unwrap(),
+            id: "fixture".into(),
+            secret: "fixture".into(),
+            token: tokio::sync::Mutex::new(None),
+        };
+        let token_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let before = Instant::now();
+        let token = account.exchange(&token_client).await.unwrap();
+        let after = Instant::now();
+        token_server.abort();
+        let expires = token.expires.unwrap();
+        assert_eq!(token_attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            expires >= before + Duration::from_millis(200) + Duration::from_secs(1),
+            "expiry must be measured from the winning retry, not before retry backoff"
+        );
+        assert!(
+            expires <= after + Duration::from_secs(1) - Duration::from_millis(100),
+            "expiry must be measured from request start, not response receipt"
+        );
         // Broken body stream after 200 headers is retried and succeeds on the next try.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

@@ -137,9 +137,11 @@ not use `built_at` to order files.
 
 With `client_id`, the writer uses the service account to request a new
 access token once the positive `expires_in` lifetime returned by Keycloak
-has elapsed since receipt. Concurrent pages share that exchange. A request
-that returns `401` after expiry can retry once. An earlier `401` or any
-`403` fails the pull. The original `--timeout` covers all exchanges.
+has elapsed (measured from the start of the token request, minus a bounded
+safety margin for lifetimes longer than one second). Concurrent pages share
+that exchange. A request that returns `401` after expiry can retry once. An
+earlier `401` or any `403` fails the pull. The original `--timeout` covers all
+exchanges.
 
 A token supplied directly or issued without a usable lifetime must last
 for the whole read. Partial or failed pulls publish no directory snapshot.
