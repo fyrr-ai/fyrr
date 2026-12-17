@@ -280,11 +280,14 @@ impl Model for SelectModel {
                 if h.pending.is_empty() {
                     return Ok(());
                 }
-                let mut selected =
-                    select_group(&h.config, h.pending.clone(), &h.head, &h.policy, &h.taken)
-                        .map_err(|e| {
-                            Failure::new("select-error", format!("select_group failed: {e}"))
-                        })?;
+                let mut selected = select_group(
+                    &h.config,
+                    h.pending.iter().cloned().map(std::sync::Arc::new).collect(),
+                    &h.head,
+                    &h.policy,
+                    &h.taken,
+                )
+                .map_err(|e| Failure::new("select-error", format!("select_group failed: {e}")))?;
 
                 if h.bug.as_deref() == Some("allow-blocked-content")
                     && h.head.content.is_some()

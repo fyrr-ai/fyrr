@@ -19,6 +19,7 @@ use fyrr_core::publication::{PolicyArtifact, ServingHead};
 use fyrr_storage::namespace_store;
 use lance::Dataset;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// The source and kind, the sequence and the ID of an envelope judged after the
 /// authorization envelopes.
@@ -343,10 +344,10 @@ struct IdleLink<const FIRST: bool> {
 }
 
 impl<const FIRST: bool> Link for IdleLink<FIRST> {
-    fn read(config: &Config, envelope: PreparedEnvelope) -> Self {
+    fn read(config: &Config, envelope: Arc<PreparedEnvelope>) -> Self {
         let publishes = crate::commit::publishes(&envelope);
         Self {
-            link: StatusLink::from(&envelope),
+            link: StatusLink::from(envelope.as_ref()),
             sequence: envelope.sequence,
             rejection_generation: envelope.rejection_generation,
             created_at: envelope.created_at,

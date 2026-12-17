@@ -12,9 +12,13 @@ use fyrr_storage::namespace_store;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub async fn pending(config: &Config, head: &ServingHead) -> Result<Vec<PreparedEnvelope>> {
-    pending_of(config, head, None, &mut Read::default(), false).await
+    let pending =
+        pending_of::<Arc<PreparedEnvelope>>(config, head, None, &mut Read::default(), false)
+            .await?;
+    Ok(pending.into_iter().map(Arc::unwrap_or_clone).collect())
 }
 
 /// What one `commit_until_stopped`, or one turn of `writer maintain`, read of the
@@ -42,7 +46,7 @@ pub(super) struct Entry {
 
 /// What [`Read`] keeps of an envelope.
 pub(super) enum Kept {
-    Body(Box<PreparedEnvelope>),
+    Body(Arc<PreparedEnvelope>),
     /// Its body is not held: whether it is taken, and of an authorization kind.
     Passed {
         taken: bool,
@@ -92,7 +96,7 @@ impl Read {
     pub(super) fn hold(
         &mut self,
         object: &object_store::ObjectMeta,
-        read: &fyrr_storage::Held<PreparedEnvelope>,
+        read: &fyrr_storage::Held<Arc<PreparedEnvelope>>,
         taken: bool,
         passed: bool,
     ) {
@@ -106,7 +110,7 @@ impl Read {
             }
         } else {
             self.bytes = bytes;
-            Kept::Body(Box::new(envelope.clone()))
+            Kept::Body(Arc::clone(envelope))
         };
         let entry = Entry {
             e_tag: read.e_tag.clone(),
@@ -120,7 +124,8 @@ impl Read {
 /// [`pending`], with the policy of `head` when the caller has read it, reading only
 /// what `read` does not tell of the listing; with `authorization`, only the
 /// authorization envelopes, a partial read that leaves the pending gauge as it is.
-/// It keeps of each what `L` does: beyond that, `read` holds the only bodies.
+/// The drain shares bodies with `read` through selection. The idle check
+/// keeps only its projection beyond what `read` holds.
 pub(super) async fn pending_of<L: Waiting>(
     config: &Config,
     head: &ServingHead,
@@ -165,6 +170,10 @@ pub(super) async fn pending_of<L: Waiting>(
         // One stored under another name is taken by the ID it holds.
         let taken = known.contains(&envelope.envelope_id);
         let passed = taken || (authorization && !envelope.kind.is_authorization());
+        let held = fyrr_storage::Held {
+            value: Arc::new(held.value),
+            e_tag: held.e_tag,
+        };
         read.hold(&listed[path], &held, taken, passed);
         (path.clone(), (!passed).then(|| L::read(config, held.value)))
     })
@@ -191,7 +200,7 @@ pub(super) async fn pending_of<L: Waiting>(
         {
             continue;
         }
-        result.push(L::read(config, (**envelope).clone()));
+        result.push(L::read(config, Arc::clone(envelope)));
     }
     let mut result = confirmed(config, head, policy, result, &unreadable, &known).await?;
     result.sort_by(|a: &L, b| (a.source_id(), a.sequence()).cmp(&(b.source_id(), b.sequence())));

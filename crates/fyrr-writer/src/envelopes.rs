@@ -14,6 +14,7 @@ use fyrr_core::publication::{ContentManifest, ServingHead};
 use fyrr_storage::{namespace_store, optional_head, pinned};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const STATUS_PAGE_PATHS: usize = 128;
 #[cfg(not(test))]
@@ -95,8 +96,8 @@ impl From<&PreparedEnvelope> for StatusLink {
 }
 
 impl crate::commit::Link for StatusLink {
-    fn read(_: &Config, envelope: PreparedEnvelope) -> Self {
-        Self::from(&envelope)
+    fn read(_: &Config, envelope: Arc<PreparedEnvelope>) -> Self {
+        Self::from(envelope.as_ref())
     }
     fn id(&self) -> &str {
         &self.id

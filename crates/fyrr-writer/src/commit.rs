@@ -325,7 +325,7 @@ pub(crate) async fn drain_authorization(
     loop {
         // As before: the links a walk read by ID may be of any kind.
         let remaining: Vec<_> =
-            pending_of::<PreparedEnvelope>(config, &lease.head().await?, None, read, true)
+            pending_of::<Arc<PreparedEnvelope>>(config, &lease.head().await?, None, read, true)
                 .await?
                 .into_iter()
                 .filter(|e| e.kind.is_authorization())
@@ -627,7 +627,7 @@ mod group_tests {
                     document.intent = DocumentIntent::Delete;
                 }
             }
-            envelope
+            Arc::new(envelope)
         };
         let bound = MAX_PENDING_CONTENT_ENVELOPES;
         let mut pending = vec![envelope("a", 0, false)];
@@ -661,7 +661,7 @@ mod read_tests {
         let envelope: PreparedEnvelope =
             fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
         let read_as = |e_tag: Option<&str>| fyrr_storage::Held {
-            value: envelope.clone(),
+            value: Arc::new(envelope.clone()),
             e_tag: e_tag.map(Into::into),
         };
         let tagged = read_as(Some("tag"));
@@ -676,6 +676,9 @@ mod read_tests {
         let mut read = Read::default();
         let held = entry("a", 10);
         read.hold(&held, &tagged, false, false);
+        assert!(
+            matches!(read.get(&held), Some(Kept::Body(body)) if Arc::ptr_eq(body, &tagged.value))
+        );
         assert!(body(&read, &held) && read.has(&held, false));
         let mut other = held.clone();
         other.size = 11;
