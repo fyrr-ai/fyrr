@@ -1413,7 +1413,7 @@ pub(crate) async fn serve(
         asks: asks.clone(),
         reply: configured_reply.clone(),
     };
-    let service = match crate::serve::start_guarded(reader, (), false, Some(room)).await {
+    let service = match crate::serve::start_guarded(reader, (), false, true, Some(room)).await {
         Ok(service) => service,
         Err(err) => {
             if let Some(task) = api_keys_refresh {

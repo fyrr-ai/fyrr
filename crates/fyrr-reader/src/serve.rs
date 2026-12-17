@@ -203,6 +203,7 @@ type RecordedTakes = Vec<(Vec<String>, usize)>;
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct TestHooks {
+    pub(crate) request_thread: std::sync::OnceLock<std::thread::ThreadId>,
     pub(crate) scheduler_failed: tokio::sync::Notify,
     /// Set before `start`: the scheduler's busy tick comes once an hour, so
     /// that only what wakes it dispatches a pending request.
@@ -374,7 +375,7 @@ use mcp::tool_error;
 use preparation::*;
 use request::execute;
 pub(crate) use request::{RequestAccess, ToolCall, fit_search};
-pub(crate) use scheduler::{start, start_guarded};
+pub(crate) use scheduler::{serving_runtime, start, start_guarded};
 
 /// How the reader answers a namespace that asked for room in the mirror.
 #[derive(Default)]

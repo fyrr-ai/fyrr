@@ -464,7 +464,7 @@ impl Namespaces {
             asks: self.asks.clone(),
             reply: reply.clone(),
         };
-        let service = crate::serve::start_guarded(reader, slot, true, Some(room)).await?;
+        let service = crate::serve::start_guarded(reader, slot, true, false, Some(room)).await?;
         Ok(Arc::new(Served {
             config,
             admission,

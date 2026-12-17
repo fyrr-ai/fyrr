@@ -1296,7 +1296,9 @@ impl PreparedReader {
         let roots = self.generation.roots().ok_or(PartitionMapUnavailable)?;
         // Binding the admission checked segment UUIDs and partition counts
         // in publication order. Keep that alignment when skipping work.
-        let segments = indexes.iter().filter(|i| i.name == Layout::VECTOR_INDEX);
+        // Keep offsets in the lazy stream so its closures do not borrow
+        // segment arguments across polls of the spawned request.
+        let segments = (0..indexes.len()).filter(|&i| indexes[i].name == Layout::VECTOR_INDEX);
         if roots.len() != maps.len()
             || segments.clone().count() != maps.len()
             || maps
@@ -1318,13 +1320,16 @@ impl PreparedReader {
                 .zip(roots.iter())
                 .all(|(map, root)| map.all_codes_admitted(root.num_rows()))
             && segments.clone().all(|segment| {
-                segment.fragment_bitmap.as_ref().is_some_and(|coverage| {
-                    coverage.iter().all(|id| {
-                        self.selected_rows()
-                            .allow_list()
-                            .is_some_and(|allowed| allowed.get_fragment_bitmap(id).is_some())
+                indexes[segment]
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|coverage| {
+                        coverage.iter().all(|id| {
+                            self.selected_rows()
+                                .allow_list()
+                                .is_some_and(|allowed| allowed.get_fragment_bitmap(id).is_some())
+                        })
                     })
-                })
             });
         let width = segment_width(
             lance_core::utils::tokio::get_num_compute_intensive_cpus(),
@@ -1382,7 +1387,7 @@ impl PreparedReader {
                 || lance::index::prefilter::prefilter_may_match_segment(
                     self.selected_rows(),
                     None,
-                    segment.fragment_bitmap.as_ref(),
+                    indexes[*segment].fragment_bitmap.as_ref(),
                     !self.dataset.manifest().uses_stable_row_ids(),
                 )
         });
@@ -1448,7 +1453,7 @@ impl PreparedReader {
             // A segment whose files hold rows another segment answers for admits only its own
             // fragments, so that those rows take no place in its candidates.
             let prefilter = if map.foreign {
-                match segment.fragment_bitmap.as_ref() {
+                match indexes[segment].fragment_bitmap.as_ref() {
                     Some(coverage) => {
                         let mut own = RowAddrTreeMap::new();
                         for fragment in coverage {

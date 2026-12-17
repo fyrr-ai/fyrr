@@ -156,10 +156,9 @@ impl PreparedReader {
         validated: &'a mut [Condition<'_>],
     ) -> impl Iterator<Item = ContainsStep<'a>> + 'a {
         if let [(first, any, false), rest @ ..] = &*validated {
-            let candidates = rest
-                .iter()
-                .take_while(|(condition, _, _)| condition.attribute == first.attribute)
-                .map(|&(_, text, all)| (text, all));
+            let candidates = (0..rest.len())
+                .take_while(|&i| rest[i].0.attribute == first.attribute)
+                .map(|i| (rest[i].1, rest[i].2));
             if let Some((rotation, _)) = self
                 .selective_match(&first.attribute, any, candidates)
                 .await
