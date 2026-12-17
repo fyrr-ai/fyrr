@@ -1207,7 +1207,16 @@ impl PreparedReader {
         };
         let maps = admission.maps.as_deref().ok_or(PartitionMapUnavailable)?;
         let roots = self.generation.roots().ok_or(PartitionMapUnavailable)?;
-        if roots.len() != maps.len() {
+        // Binding the admission checked segment UUIDs and partition counts
+        // in publication order. Keep that alignment when skipping work.
+        let segments = indexes.iter().filter(|i| i.name == Layout::VECTOR_INDEX);
+        if roots.len() != maps.len()
+            || segments.clone().count() != maps.len()
+            || maps
+                .iter()
+                .zip(roots.iter())
+                .any(|(map, index)| map.admitted.len() != index.total_partitions())
+        {
             return Err(PartitionMapUnavailable);
         }
         // A segment can still hold codes for a fragment it no longer covers.
@@ -1266,12 +1275,21 @@ impl PreparedReader {
             });
         let mut ranking = None;
         let mut walk = ProbeWalk::default();
-        let searches = tasks.enumerate().map(|(map_no, scoring_tasks)| {
+        // Only a physical row address identifies its fragment. Keep the
+        // original plan and the unindexed tail even if no segment survives.
+        let tasks = tasks.enumerate().zip(segments).filter(|((i, _), segment)| {
+            self.current.filter.is_none()
+                || maps[*i].foreign
+                || lance::index::prefilter::prefilter_may_match_segment(
+                    self.selected_rows(),
+                    None,
+                    segment.fragment_bitmap.as_ref(),
+                    !self.dataset.manifest().uses_stable_row_ids(),
+                )
+        });
+        let searches = tasks.map(|((map_no, scoring_tasks), segment)| -> Result<_> {
             let map = &maps[map_no];
             let index = &roots[map_no];
-            if map.admitted.len() != index.total_partitions() {
-                return Err(PartitionMapUnavailable);
-            }
             let query = Query {
                 column: "vector".into(),
                 key: key.clone(),
@@ -1322,17 +1340,7 @@ impl PreparedReader {
             // A segment whose files hold rows another segment answers for admits only its own
             // fragments, so that those rows take no place in its candidates.
             let prefilter = if map.foreign {
-                let mut uuid_buf = [0u8; 36];
-                match self
-                    .generation
-                    .publication
-                    .indexes
-                    .iter()
-                    .find(|segment| {
-                        segment.uuid.hyphenated().encode_lower(&mut uuid_buf) == map.segment()
-                    })
-                    .and_then(|segment| segment.fragment_bitmap.as_ref())
-                {
+                match segment.fragment_bitmap.as_ref() {
                     Some(coverage) => {
                         let mut own = RowAddrTreeMap::new();
                         for fragment in coverage {
