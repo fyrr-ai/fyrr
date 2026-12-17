@@ -30,12 +30,15 @@ fn check_grant(grant: Option<&RequestGrant>, refused: &AtomicBool) -> Result<()>
 /// Re-checks the request's grant (token expiry and held API-key grant, 0
 /// storage reads) and the namespace serving head right before candidate text
 /// is emitted to a reranker.
+#[allow(clippy::too_many_arguments)]
 async fn verify_rerank_authorization(
     store: &Arc<dyn object_store::ObjectStore>,
     root: &object_store::path::Path,
     admitted: &fyrr_core::publication::ServingHead,
     heads: &crate::head_cache::HeadCache,
     namespace: &str,
+    public: bool,
+    publication_id: &str,
     request_grant: Option<&RequestGrant>,
     refused_guard: &AtomicBool,
 ) -> Result<()> {
@@ -44,16 +47,26 @@ async fn verify_rerank_authorization(
         .await
         .map_err(|_| StorageUnavailable)?;
     check_grant(request_grant, refused_guard)?;
-    let current = heads.read(store, root).await?;
+    let current = if public {
+        heads.read_fresh(store.as_ref(), root).await?
+    } else {
+        heads.read(store, root).await?
+    };
     // A changed grant snapshot drops the entire candidate payload:
     // no text from the old admission is sent, including revoked rows. A
     // namespace deleted and created again may name the same policy and
-    // identity pointers; only its incarnation tells it apart.
-    if current.namespace != namespace
+    // identity pointers; only its incarnation tells it apart. Public queries
+    // carry no principal grant and must recheck the live publication too so
+    // cached content or a closed write API never extends public access.
+    let changed = current.namespace != namespace
         || current.incarnation != admitted.incarnation
         || current.policy != admitted.policy
-        || current.identity != admitted.identity
-    {
+        || if public {
+            current.content.as_ref().map(|p| p.publication_id.as_str()) != Some(publication_id)
+        } else {
+            current.identity != admitted.identity
+        };
+    if changed {
         refused_guard.store(true, Ordering::Release);
         return Err(AuthorizationUnavailable);
     }
@@ -374,6 +387,8 @@ async fn rerank_inner(
             let admitted = reader.head.clone();
             let heads = reader.namespace.head_cache.clone();
             let config_snapshot = reader.namespace.config.clone();
+            let public = reader.current.public;
+            let publication_id = reader.manifest.publication_id.clone();
             let grant = reader.current.grant.clone();
             let refused = refused_admission.clone();
             let refused_guard = refused.clone();
@@ -384,6 +399,8 @@ async fn rerank_inner(
                     &admitted,
                     &heads,
                     &config_snapshot.namespace.name,
+                    public,
+                    &publication_id,
                     grant.as_ref(),
                     &refused_guard,
                 )
@@ -860,6 +877,181 @@ mod api_key_tests {
                 .put(
                     &root.clone().join("head.json"),
                     write_contract(admitted.as_ref()).into(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // 6. Public query reranking:
+        //    (a) an identity-only update advances `reader.head` and populates
+        //        `identity_cache` so public reranking and `/readyz` stay healthy;
+        //    (b) late content retraction and late policy closure during body
+        //        emission bypass the 60 s head cache (`read_fresh`) and abort
+        //        before candidate text leaves the reader.
+        let open_api: fyrr_core::config::WriteApiSettings =
+            serde_json::from_value(serde_json::json!({"open": true})).unwrap();
+        let http_public: fyrr_core::config::HttpConfig =
+            serde_json::from_value(serde_json::json!({
+                "listen": "127.0.0.1:0",
+                "public_url": "https://reader.invalid/mcp",
+                "public_read": true
+            }))
+            .unwrap();
+        let namespace = Arc::get_mut(&mut reader.namespace).unwrap();
+        Arc::make_mut(&mut namespace.config).reader.http = Some(http_public);
+        let manifest = Arc::make_mut(&mut reader.manifest);
+        manifest.chains.clear();
+        manifest.settings.namespace.write_api = Some(open_api.clone());
+        let publication_id = manifest.publication_id.clone();
+        let policy = Arc::make_mut(&mut reader.policy);
+        policy.fixed_grants.clear();
+        policy.retired_sources.clear();
+        policy.row_acl_sequence = None;
+        policy.settings.namespace.write_api = Some(open_api);
+        Arc::make_mut(&mut reader.head).content = Some(fyrr_core::publication::ContentPointer {
+            publication_id: publication_id.clone(),
+            sequence: reader.manifest.sequence,
+            lance_version: reader.manifest.lance_version,
+            manifest: format!("publications/{publication_id}.json"),
+            committed_at: fyrr_core::clock::now(),
+        });
+        Arc::get_mut(&mut reader.namespace).unwrap().head_cache =
+            crate::head_cache::HeadCache::with_interval(std::time::Duration::from_secs(60));
+        reader.current.public = true;
+        reader.current.grant = None;
+
+        // (a) Identity-only update on an open public namespace.
+        let mut next_identity: fyrr_core::identity::IdentityArtifact = serde_json::from_str(
+            include_str!("../../../../fixtures/contracts/identity-artifact/artifact.json"),
+        )
+        .unwrap();
+        next_identity.namespace = reader.published().name().to_owned();
+        next_identity.generation = reader.head.identity.generation + 1;
+        let next_identity_bytes = write_contract(&next_identity);
+        let next_identity_digest = fyrr_core::limits::digest(&next_identity_bytes);
+        let next_identity_path = format!(
+            "identity/{}-{}.json",
+            next_identity.generation,
+            &next_identity_digest["sha256:".len()..]
+        );
+        remote
+            .put(
+                &Path::from(format!("{root}/{next_identity_path}")),
+                next_identity_bytes.into(),
+            )
+            .await
+            .unwrap();
+        let mut head_with_new_identity = reader.head.as_ref().clone();
+        head_with_new_identity.identity = fyrr_core::publication::GenerationPointer {
+            generation: next_identity.generation,
+            object: next_identity_path,
+            digest: next_identity_digest,
+        };
+        remote
+            .put(
+                &root.clone().join("head.json"),
+                write_contract(&head_with_new_identity).into(),
+            )
+            .await
+            .unwrap();
+        let server_public_ok = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut total = Vec::new();
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                total.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&total).contains("secret candidate text") {
+                    break;
+                }
+            }
+            let body = r#"{"data":[{"index":0,"relevance_score":0.9}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            (listener, String::from_utf8_lossy(&total).into_owned())
+        });
+        let mut ranked = vec![vec![candidate()]];
+        let mut telemetry = Telemetry::default();
+        assert!(
+            !apply(&mut reader, &["needle"], &mut ranked, None, &mut telemetry)
+                .await
+                .unwrap()
+        );
+        let (mut listener, public_payload) = server_public_ok.await.unwrap();
+        assert!(public_payload.contains("secret candidate text"));
+        assert_eq!(reader.head.identity, head_with_new_identity.identity);
+        assert!(
+            reader
+                .namespace
+                .identity_cache
+                .held(&reader.head.identity)
+                .is_some(),
+            "public identity-only update must populate identity_cache for /readyz"
+        );
+
+        // (b) Late content retraction and late policy closure inside
+        // `verify_rerank_authorization` with a warm 60 s head cache.
+        let public_base = reader.head.clone();
+        for case in ["public-retracted", "public-closed"] {
+            pause_on_head.store(head_reads.load(Ordering::SeqCst) + 3, Ordering::SeqCst);
+            let server = tokio::spawn(async move {
+                let accepted =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                        .await;
+                let mut received = Vec::new();
+                if let Ok(Ok((mut socket, _))) = accepted {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        socket.read_to_end(&mut received),
+                    )
+                    .await;
+                }
+                (listener, String::from_utf8_lossy(&received).into_owned())
+            });
+            let mut ranked = vec![vec![candidate()]];
+            let mut telemetry = Telemetry::default();
+            let (outcome, ()) = tokio::join!(
+                apply(&mut reader, &["needle"], &mut ranked, None, &mut telemetry),
+                async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), paused.notified())
+                        .await
+                        .expect("public rerank pauses inside verify_rerank_authorization");
+                    let mut updated = public_base.as_ref().clone();
+                    if case == "public-retracted" {
+                        updated.content.as_mut().unwrap().publication_id =
+                            "pub-retracted-000000000000000000".into();
+                    } else {
+                        updated.policy.generation += 1;
+                    }
+                    remote
+                        .put(
+                            &root.clone().join("head.json"),
+                            write_contract(&updated).into(),
+                        )
+                        .await
+                        .unwrap();
+                    release.notify_one();
+                }
+            );
+            assert_eq!(outcome, Err(AuthorizationUnavailable), "{case}");
+            assert!(ranked[0].is_empty(), "{case}");
+            let (returned, payload) = server.await.unwrap();
+            listener = returned;
+            assert!(
+                !payload.contains("secret candidate text") && !payload.contains("needle"),
+                "{case}: text left the reader: {payload:?}"
+            );
+            pause_on_head.store(0, Ordering::SeqCst);
+            remote
+                .put(
+                    &root.clone().join("head.json"),
+                    write_contract(public_base.as_ref()).into(),
                 )
                 .await
                 .unwrap();
