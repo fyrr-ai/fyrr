@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 from github_kit import Index
 
-from fyrr_connectors import testkit
+from fyrr_connectors import _http, testkit
 from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.github import GitHub, render
 from fyrr_connectors.github.client import ApiError
@@ -108,14 +108,21 @@ def test_ack_and_replay_uses_pending_revision_view(github, index):
     assert json.loads(index.cursor)["repos"]["1"]["since"]
 
 
-@pytest.mark.parametrize("bad", ["\0", "x" * 100, b"\xff"])
-def test_bad_or_oversized_document_does_not_stall(github, index, bad):
-    index.limits = replace(index.limits, document_max_bytes=64)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "\0",
+        pytest.param("x" * 4097, id="document-limit"),
+        b"\xff",
+        pytest.param("x" * 4096, id="blob-limit"),
+    ],
+)
+def test_bad_or_oversized_document_does_not_stall(github, index, bad, monkeypatch):
+    # A file at the document limit exceeds the HTTP limit once base64 encoded.
+    monkeypatch.setattr(_http, "MAX_RESPONSE", 4096)
+    index.limits = replace(index.limits, document_max_bytes=4096)
     github.branch(1, {"bad.md": bad, "good.md": "Good."})
-    changes = index.sync()
-    assert len(changes) == 2
-    assert any(change["sections"] == [{"text": "\0"}] for change in changes.values())
-    assert len(index.published) == 1 and index.cursor
+    synced(index, [file_root("bad.md")], file_root("good.md"))
 
 
 def test_quarantine_keeps_last_good_revision(github, index):
@@ -291,8 +298,21 @@ def test_display_values_are_fitted_and_the_sync_continues(github, index, fields,
 
 
 def test_markdown_headings_are_fitted(github, index):
-    github.branch(1, {"a.md": "Intro.\n#\n# Ta\tb\x01c\n# Title\nEnd."})
-    index.sync()
+    github.branch(
+        1,
+        {
+            "a.md": "Intro.\n#\n# Ta\tb\x01c\n# Title\nEnd.",
+            "title.md": "\n# Title\n\nBody\n",
+            "text.markdown": "\n# Přehled\n\nText\n",
+            "blank.md": "\n",
+        },
+    )
+    changes = index.sync()
+    for path, title, body in (("title.md", "Title", "Body"), ("text.markdown", "Přehled", "Text")):
+        (section,) = index.published[file_root(path)]["sections"]
+        assert section["text"] == f"# {title}\n\n{body}"
+        assert section["location"] == {"kind": "heading", "label": f"{title} (line 2)", "index": 2}
+    assert changes[file_root("blank.md")]["op"] == "delete"
     labels = [s["location"]["label"] for s in index.published[file_root("a.md")]["sections"]]
     assert labels == ["a.md (line 1)", "Ta b c (line 3)", "Title (line 4)"]
 

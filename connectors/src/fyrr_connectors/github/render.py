@@ -183,28 +183,25 @@ def file(
     start = 1
     heading = ref.path
     split = PurePosixPath(ref.path).suffix.lower() in MARKDOWN
-    for ordinal, (line, title, _) in enumerate(markdown.lines(source.splitlines()), 1):
-        if split and title is not None and buffer:
+
+    def flush() -> None:
+        if chunk := "\n".join(buffer):
             sections.append(
                 Section(
-                    text="\n".join(buffer),
+                    text=chunk,
                     location=Location(
                         kind="heading", label=fit(f"{heading} (line {start})"), index=start
                     ),
                 )
             )
+
+    for ordinal, (line, title, _) in enumerate(markdown.lines(source.splitlines()), 1):
+        if split and title is not None and buffer:
+            flush()
             buffer = []
             start, heading = ordinal, line.lstrip("# ")[:512]
         buffer.append(line)
-    if buffer:
-        sections.append(
-            Section(
-                text="\n".join(buffer),
-                location=Location(
-                    kind="heading", label=fit(f"{heading} (line {start})"), index=start
-                ),
-            )
-        )
+    flush()
     facts = commit.get("commit") if isinstance(commit, dict) else None
     author = facts.get("author") if isinstance(facts, dict) else None
     committer = facts.get("committer") if isinstance(facts, dict) else None
