@@ -4,7 +4,7 @@ use super::*;
 use fyrr_core::limits::{Json as Form, digest, digest_json};
 use fyrr_core::publication::{WRITE_WINDOW, WriteReceipt};
 
-fn generation(head: &ServingHead) -> u64 {
+pub(crate) fn generation(head: &ServingHead) -> u64 {
     head.writes.as_ref().map_or(0, |w| w.generation)
 }
 
@@ -35,6 +35,9 @@ pub(crate) struct Retry {
 }
 
 impl Retry {
+    pub(crate) fn payload(&self) -> &str {
+        &self.payload
+    }
     pub(super) fn bind(
         head: &ServingHead,
         subject: &str,

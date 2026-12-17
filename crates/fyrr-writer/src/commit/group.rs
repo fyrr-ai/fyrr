@@ -23,6 +23,9 @@ pub(crate) struct Outcome {
     /// The IDs of the API's writes that end unpublished, as their rows were not read.
     pub(crate) unread: Vec<String>,
     pub(crate) applied: BTreeMap<String, crate::apply::Applied>,
+    /// True when the group attempted a fenced `head.writes` CAS without a new
+    /// content manifest (`skipped && recorded`).
+    pub(crate) writes_only: bool,
 }
 
 /// Commits `envelopes` together. Returns the Lance version it serves.
@@ -87,6 +90,7 @@ pub(crate) async fn commit_as(
         rejected,
         unread,
         applied: outcome_applied,
+        ..
     } = outcome;
     stage(stage_timings, "envelopes", preparation_start);
     let grants_start = std::time::Instant::now();
@@ -293,6 +297,7 @@ pub(crate) async fn commit_as(
     if skipped && let Some(version) = head.content.as_ref().map(|p| p.lance_version) {
         verify_lineage(&dataset, &lineage).await?;
         if recorded {
+            outcome.writes_only = true;
             lease.publish(head).await?;
         } else {
             // Confirm the lease before answering a condition without a CAS.

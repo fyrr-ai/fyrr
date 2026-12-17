@@ -76,11 +76,23 @@ impl Write {
     }
 }
 
+/// What a head CAS whose outcome is uncertain attempted to publish.
+enum TriedKind {
+    /// A new content manifest at `sequence` carrying this `lease`.
+    Content { sequence: u64, lease: Lease },
+    /// A head-only `head.writes` update for skipped keyed writes (no new
+    /// content manifest or `head.content.sequence` bump).
+    WritesOnly {
+        incarnation: String,
+        before_generation: u64,
+        keys: Vec<(String, String)>,
+    },
+}
+
 /// A publication whose head failed to be written and may be served nevertheless: no
 /// other manifest of its sequence names its lease.
 struct Tried {
-    sequence: u64,
-    lease: Lease,
+    kind: TriedKind,
     /// Its writes, and what it did with them.
     writes: Vec<String>,
     outcome: Outcome,
@@ -89,27 +101,85 @@ impl Tried {
     /// Whether it is served, or was before what is: none when the kept history does
     /// not reach it. Under a later lease, so that its head cannot land any more.
     async fn published(&self, config: &Config, head: &ServingHead) -> Result<Option<bool>> {
-        let content = head.content.as_ref();
-        let Some(content) = content.filter(|content| content.sequence >= self.sequence) else {
-            return Ok(Some(false));
-        };
-        let (store, root) = namespace_store(config)?;
-        let mut chain = fyrr_storage::manifest_chain(store, root, Some(content.manifest.clone()));
-        while let Some(manifest) = chain.try_next().await? {
-            if manifest.sequence == self.sequence {
-                let CommitLineage { holder, epoch, .. } = &manifest.lineage;
-                return Ok(Some(
-                    (holder, epoch) == (&self.lease.holder, &self.lease.epoch),
-                ));
+        match &self.kind {
+            TriedKind::Content { sequence, lease } => {
+                let content = head.content.as_ref();
+                let Some(content) = content.filter(|content| content.sequence >= *sequence) else {
+                    return Ok(Some(false));
+                };
+                let (store, root) = namespace_store(config)?;
+                let mut chain =
+                    fyrr_storage::manifest_chain(store, root, Some(content.manifest.clone()));
+                while let Some(manifest) = chain.try_next().await? {
+                    if manifest.sequence == *sequence {
+                        let CommitLineage { holder, epoch, .. } = &manifest.lineage;
+                        return Ok(Some((holder, epoch) == (&lease.holder, &lease.epoch)));
+                    }
+                    if manifest.sequence < *sequence {
+                        // A gap (e.g. from `restore_missing_held` skipping a missing
+                        // manifest while keeping its Lance data) means we cannot prove
+                        // `sequence` was never served: stop early with unknown.
+                        return Ok(None);
+                    }
+                }
+                Ok(None)
             }
-            if manifest.sequence < self.sequence {
-                // A gap (e.g. from `restore_missing_held` skipping a missing
-                // manifest while keeping its Lance data) means we cannot prove
-                // `self.sequence` was never served: stop early with unknown.
-                return Ok(None);
+            TriedKind::WritesOnly {
+                incarnation,
+                before_generation,
+                keys,
+            } => {
+                if head.incarnation != *incarnation {
+                    return Ok(Some(false));
+                }
+                if keys.is_empty() {
+                    return Ok(None);
+                }
+                let current = crate::write_api::generation(head);
+                let Some(last_gen) =
+                    before_generation.checked_add(u64::try_from(keys.len()).unwrap_or(u64::MAX))
+                else {
+                    return Ok(None);
+                };
+                // Our atomic CAS would have bumped `head.writes.generation` to
+                // `last_gen`, recording `keys[offset]` at `before_generation + 1 + offset`.
+                if current < last_gen {
+                    return Ok(Some(false));
+                }
+                let receipts = head
+                    .writes
+                    .as_ref()
+                    .map_or(&[][..], |window| window.receipts.as_slice());
+                let Some(first_gen) = current
+                    .checked_sub(u64::try_from(receipts.len()).unwrap_or(u64::MAX))
+                    .and_then(|base| base.checked_add(1))
+                else {
+                    return Ok(None);
+                };
+                if last_gen < first_gen {
+                    return Ok(None);
+                }
+                let all_visible_match = keys.iter().enumerate().all(|(offset, (key, payload))| {
+                    let target = before_generation + 1 + offset as u64;
+                    let Some(index) = target.checked_sub(first_gen) else {
+                        return true;
+                    };
+                    usize::try_from(index)
+                        .ok()
+                        .and_then(|i| receipts.get(i))
+                        .is_some_and(|receipt| receipt.key == *key && receipt.payload == *payload)
+                });
+                if !all_visible_match {
+                    Ok(Some(false))
+                } else if before_generation + 1 >= first_gen {
+                    Ok(Some(true))
+                } else {
+                    // Evicted prefix cannot distinguish our atomic A+B CAS from
+                    // another writer publishing X at 11 and B at 12.
+                    Ok(None)
+                }
             }
         }
-        Ok(None)
     }
 }
 
@@ -676,9 +746,28 @@ async fn publish_groups(
                 // local storage a 412 Precondition miss is guaranteed uncommitted,
                 // while S3 412 stays uncertain because object_store retries 5xx.
                 if error == WriterError::HeadCasFailed && lease.write_uncertain().await {
+                    let kind = if outcome.writes_only {
+                        let keys = begun
+                            .iter()
+                            .filter_map(|write| {
+                                let retry = write.retry.as_ref()?;
+                                write.result(&outcome).ok()?;
+                                Some((retry.key.clone(), retry.payload().to_owned()))
+                            })
+                            .collect();
+                        TriedKind::WritesOnly {
+                            incarnation: head.incarnation.clone(),
+                            before_generation: crate::write_api::generation(&head),
+                            keys,
+                        }
+                    } else {
+                        TriedKind::Content {
+                            sequence: next_sequence(&head)?,
+                            lease: lease.holder().clone(),
+                        }
+                    };
                     let tried = Tried {
-                        sequence: next_sequence(&head)?,
-                        lease: lease.holder().clone(),
+                        kind,
                         writes,
                         outcome,
                     };
@@ -1130,8 +1219,11 @@ pub(crate) mod tests {
             let (writes, mut queue) = Queue::new();
             let (failed, answer) = write(&config, &head.incarnation);
             let tried = Tried {
-                sequence: 2,
-                lease: crate::lease::new_lease(None, fyrr_core::clock::now(), TURN, b"x").unwrap(),
+                kind: TriedKind::Content {
+                    sequence: 2,
+                    lease: crate::lease::new_lease(None, fyrr_core::clock::now(), TURN, b"x")
+                        .unwrap(),
+                },
                 writes: vec![failed.envelope.envelope_id.clone()],
                 outcome: Outcome::default(),
             };
@@ -1375,12 +1467,112 @@ pub(crate) mod tests {
             committed_at: fyrr_core::clock::now(),
         });
         let tried = Tried {
-            sequence: 4,
-            lease: crate::lease::new_lease(None, fyrr_core::clock::now(), TURN, b"stop").unwrap(),
+            kind: TriedKind::Content {
+                sequence: 4,
+                lease: crate::lease::new_lease(None, fyrr_core::clock::now(), TURN, b"stop")
+                    .unwrap(),
+            },
             writes: Vec::new(),
             outcome: Outcome::default(),
         };
         assert_eq!(tried.published(&config, &head).await, Ok(None));
+
+        // Uncertain head-only CAS (`skipped && recorded`): checks `head.writes`
+        // at exact generations rather than a non-existent content manifest at
+        // `sequence + 1`.
+        let receipt = |key: &str, payload: &str| fyrr_core::publication::WriteReceipt {
+            key: key.to_owned(),
+            payload: payload.to_owned(),
+            response: fyrr_core::http_api::WriteResponse::default(),
+        };
+        let key_a = "sha256:key-a".to_owned();
+        let payload_a = "sha256:payload-a".to_owned();
+        let key_b = "sha256:key-b".to_owned();
+        let payload_b = "sha256:payload-b".to_owned();
+        let writes_tried = Tried {
+            kind: TriedKind::WritesOnly {
+                incarnation: head.incarnation.clone(),
+                before_generation: 10,
+                keys: vec![
+                    (key_a.clone(), payload_a.clone()),
+                    (key_b.clone(), payload_b.clone()),
+                ],
+            },
+            writes: Vec::new(),
+            outcome: Outcome::default(),
+        };
+        // Unchanged generation -> proven not landed.
+        head.writes = Some(fyrr_core::publication::WriteWindow {
+            generation: 10,
+            receipts: Vec::new(),
+        });
+        assert_eq!(
+            writes_tried.published(&config, &head).await,
+            Ok(Some(false))
+        );
+        // Another writer published only A (and another write at generation 12):
+        // must NOT falsely confirm the A+B group.
+        head.writes = Some(fyrr_core::publication::WriteWindow {
+            generation: 12,
+            receipts: vec![
+                receipt(&key_a, &payload_a),
+                receipt("sha256:other", "sha256:other"),
+            ],
+        });
+        assert_eq!(
+            writes_tried.published(&config, &head).await,
+            Ok(Some(false))
+        );
+        // 16 unrelated writes (generations 11..=26) -> our target slots are still
+        // in window and hold other keys -> proven not landed.
+        head.writes = Some(fyrr_core::publication::WriteWindow {
+            generation: 10 + fyrr_core::publication::WRITE_WINDOW as u64,
+            receipts: (0..fyrr_core::publication::WRITE_WINDOW)
+                .map(|i| receipt(&format!("sha256:other-{i}"), "sha256:other"))
+                .collect(),
+        });
+        assert_eq!(
+            writes_tried.published(&config, &head).await,
+            Ok(Some(false))
+        );
+        // Both A and B present at exact generations 11..=12 -> proven landed.
+        head.writes = Some(fyrr_core::publication::WriteWindow {
+            generation: 12,
+            receipts: vec![receipt(&key_a, &payload_a), receipt(&key_b, &payload_b)],
+        });
+        assert_eq!(writes_tried.published(&config, &head).await, Ok(Some(true)));
+        // Partial eviction: A (gen 11) was evicted while B matches at gen 12 ->
+        // unknown (503 for A; B still resolves from its live receipt), never
+        // falsely confirming A if another writer wrote X at 11 and B at 12.
+        let mut landed_tail = vec![receipt(&key_b, &payload_b)];
+        landed_tail.extend(
+            (1..fyrr_core::publication::WRITE_WINDOW)
+                .map(|i| receipt(&format!("sha256:later-{i}"), "sha256:later")),
+        );
+        head.writes = Some(fyrr_core::publication::WriteWindow {
+            generation: 12 + fyrr_core::publication::WRITE_WINDOW as u64 - 1,
+            receipts: landed_tail,
+        });
+        assert_eq!(writes_tried.published(&config, &head).await, Ok(None));
+        // One more write evicts B too (window 13..=28) -> unknown (503).
+        head.writes = Some(fyrr_core::publication::WriteWindow {
+            generation: 12 + fyrr_core::publication::WRITE_WINDOW as u64,
+            receipts: (0..fyrr_core::publication::WRITE_WINDOW)
+                .map(|i| receipt(&format!("sha256:later-{i}"), "sha256:later"))
+                .collect(),
+        });
+        assert_eq!(writes_tried.published(&config, &head).await, Ok(None));
+        // Different incarnation never matches a prior incarnation's head-only CAS.
+        let mut recreated = head.clone();
+        recreated.incarnation = format!("{}-recreated", head.incarnation);
+        recreated.writes = Some(fyrr_core::publication::WriteWindow {
+            generation: 12,
+            receipts: vec![receipt(&key_a, &payload_a), receipt(&key_b, &payload_b)],
+        });
+        assert_eq!(
+            writes_tried.published(&config, &recreated).await,
+            Ok(Some(false))
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
