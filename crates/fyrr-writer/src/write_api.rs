@@ -47,7 +47,7 @@ mod execute;
 mod order;
 mod parse;
 mod retry;
-pub(crate) use retry::Retry;
+pub(crate) use retry::{Retry, generation};
 mod schema;
 
 use execute::execute;
