@@ -19,6 +19,21 @@ def test_a_typed_entity_and_a_typed_mention_are_indexed_as_typed(slack, slack_in
     slack_index.sync()
     assert bodies(slack_index.published) == "a &lt; b, <@U001> and @Fixture author"
 
+    # A 512-byte cut landing on whitespace (including after a multi-byte prefix)
+    # must strip trailing space so single-author metadata passes contract validation.
+    slack.user("U002", profile={"display_name": "😀" * 127 + "abc z"})
+    slack.post(text="Long user author.", user="U002", seconds=600)
+    slack_index.scope = {**slack_index.scope, "bots": True}
+    slack.post(
+        text="Long bot author.",
+        subtype="bot_message",
+        bot_profile={"name": "ř" * 255 + "x 🚀"},
+        seconds=1200,
+    )
+    changes = slack_index.sync()
+    authors = {change["metadata"]["author"] for change in changes.values()}
+    assert authors == {"😀" * 127 + "abc", "ř" * 255 + "x"}
+
 
 def test_typed_mentions_within_the_bound_as_typed_are_published(slack, slack_index):
     """Six typed `<@U001>` are 42 bytes as typed and 90 rendered as mentions:
