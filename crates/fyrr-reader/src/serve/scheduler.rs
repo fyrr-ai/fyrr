@@ -121,6 +121,9 @@ struct Scheduler {
     /// The requests to prewarm (`McpService::prewarm`).
     prewarm_asked: mpsc::Receiver<Instant>,
     preparation: Option<VersionPreparation>,
+    collection: Option<tokio::task::JoinHandle<bool>>,
+    head_failed: bool,
+    collection_failed: bool,
     warm: Warming,
     handover: bool,
     /// Jobs still using replaced incarnations. Zero waits for a successful
@@ -189,6 +192,9 @@ impl Scheduler {
             prewarm_asked,
             warm: Warming::new(&template, started, room),
             preparation: None,
+            collection: None,
+            head_failed: false,
+            collection_failed: false,
             handover: false,
             replaced_jobs: None,
             reported_reserved: None,
@@ -308,6 +314,9 @@ impl Scheduler {
                         control_closed = true;
                     }
                 },
+                Some(result) = OptionFuture::from(self.collection.as_mut()) => {
+                    self.on_collected(result).await;
+                },
                 Some(prepared) = OptionFuture::from(self.preparation.as_mut()) => {
                     self.on_prepared(prepared).await;
                 },
@@ -346,13 +355,14 @@ impl Scheduler {
         !self.pending.is_empty()
             || !self.running.is_empty()
             || self.preparation.is_some()
+            || self.collection.is_some()
             || self.warm.requested_until.is_some()
             || self.handover
     }
-    /// When an idle loop must pass next: unless dormant, at its idle tick and
-    /// its next version check; when it falls dormant; when a warming is due;
-    /// when a retired pin expires. `None`: only a request, a prewarm, a
-    /// signal, a control or room made wakes it.
+    /// When an idle loop must pass next: unless dormant, at its idle tick,
+    /// its next version check or mirror collection; when it falls dormant;
+    /// when a warming is due; when a retired pin expires. `None`: only a
+    /// request, a prewarm, a signal, a control or room made wakes it.
     fn timer(&self, now: Instant) -> Option<Instant> {
         let template = self.template.as_ref();
         let due = [
@@ -368,13 +378,42 @@ impl Scheduler {
         ];
         due.into_iter().flatten().min()
     }
+    async fn on_collected(&mut self, result: std::result::Result<bool, tokio::task::JoinError>) {
+        self.collection = None;
+        let failed = result.unwrap_or(true);
+        self.collection_failed = failed;
+        if failed {
+            self.checks.retry_collection(Instant::now());
+        }
+        self.served.write().await.check_failed = self.head_failed || failed;
+    }
+
     fn prepare_if_due(&mut self, now: Instant) {
+        // Run periodic mirror collection on its own task so strong freshness
+        // checks never block on a full directory walk, and never start one
+        // during sequential handover when no template lease is held.
+        if !self.handover
+            && self.template.is_some()
+            && self.collection.is_none()
+            && self.checks.collection_due(now)
+        {
+            let mirror = self.context.namespace.mirror.clone();
+            self.collection = Some(tokio::spawn(async move {
+                // Match the 10 ms bound previously enforced inline in `prepare_version`:
+                // a timeout leaves `check_failed` clear rather than wedging readiness.
+                matches!(
+                    tokio::time::timeout(Duration::from_millis(10), mirror.evict_unpinned()).await,
+                    Ok(Err(_))
+                )
+            }));
+        }
         if self.preparation.is_some() {
             return;
         }
         let trigger = if self.handover {
-            // Release the old generation only after its users have drained.
-            if !self.running.is_empty() || self.warm.active.is_some() {
+            // Release the old generation only after its users, warming and any
+            // in-flight collection have drained so the template pin stays held.
+            if !self.running.is_empty() || self.warm.active.is_some() || self.collection.is_some() {
                 return;
             }
             if self.template.take().is_some() {
@@ -392,7 +431,7 @@ impl Scheduler {
             {
                 return;
             }
-            Trigger::Collect
+            Trigger::Freshness
         };
         if self.checks.advance_if_due(now) {
             self.prepare(trigger);
@@ -493,7 +532,8 @@ impl Scheduler {
         // Readiness follows the last check that was not superseded.
         if !superseded {
             let failed = !matches!(prepared, Ok(Ok(_)) | Ok(Err(PreparationBudgetExhausted)));
-            self.served.write().await.check_failed = failed;
+            self.head_failed = failed;
+            self.served.write().await.check_failed = failed || self.collection_failed;
         }
         self.checks.finish(matches!(prepared, Ok(Ok(_))));
         match prepared {
@@ -511,7 +551,13 @@ impl Scheduler {
                         .check_by(Instant::now() + Duration::from_secs(1));
                 }
                 self.handover = false;
-                *self.served.write().await = reader.readiness_state();
+                if self.collection.is_none() {
+                    // `reopen` already completed its own `evict_unpinned()` sweep.
+                    self.collection_failed = false;
+                }
+                let mut state = reader.readiness_state();
+                state.check_failed = self.collection_failed;
+                *self.served.write().await = state;
                 log_refresh("ready", reader.manifest.sequence);
                 self.warm.replaced(reader);
             }
@@ -1014,6 +1060,113 @@ mod accounting_tests {
         assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    fn strong_job(queued: bool) -> Job {
+        let (reply, _rx) = oneshot::channel();
+        let now = Instant::now();
+        Job {
+            request: ToolCall::Report,
+            reply: Reply::Json(reply),
+            timing: RequestTiming {
+                arrived: now,
+                deadline: now + Duration::from_secs(10),
+                cancelled: CancellationToken::new(),
+            },
+            subject: None,
+            response_claims: Arc::default(),
+            strong: true,
+            queued: Arc::new(std::sync::atomic::AtomicBool::new(queued)),
+        }
+    }
+
+    #[tokio::test]
+    async fn strong_reads_leave_sweeps_on_the_periodic_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = LocalPublication::create("strong-sweep").await;
+        let (mut scheduler, _tx) = scheduler_for(fixture.open_reader().await);
+        let namespace = scheduler.context.namespace.clone();
+        let opened = namespace.mirror.sweep_runs();
+        let start = Instant::now();
+        let interval = Duration::from_secs(8);
+        scheduler.checks = VersionChecks::new(start, interval, None, true);
+        let lock = PreparedReader::mirror_dataset_directory(&fixture.config)
+            .unwrap()
+            .join("mirror.lock");
+
+        // Strong reads before the periodic deadline run no mirror sweep.
+        for step in 1..=3 {
+            scheduler.on_job(Some(strong_job(true)));
+            let now = start + interval / 4 * step;
+            scheduler.prepare_if_due(now);
+            assert!(scheduler.collection.is_none());
+            let prepared = scheduler.preparation.take().unwrap().await;
+            scheduler.on_prepared(prepared).await;
+            let job = scheduler.pending.pop_front().unwrap();
+            assert!(!scheduler.checks.awaits_check(&job, now));
+            assert!(!scheduler.served.read().await.check_failed);
+            assert_eq!(namespace.mirror.sweep_runs() - opened, 0);
+        }
+
+        // At the periodic deadline, a failing sweep marks readiness unhealthy
+        // and schedules a 1 s retry without being cleared by a passing head check.
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        scheduler.on_job(Some(strong_job(true)));
+        let due = start + interval;
+        scheduler.prepare_if_due(due);
+        let collection = scheduler.collection.take().unwrap();
+        scheduler.on_collected(collection.await).await;
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let prepared = scheduler.preparation.take().unwrap().await;
+        scheduler.on_prepared(prepared).await;
+        let _ = scheduler.pending.pop_front().unwrap();
+        assert!(scheduler.served.read().await.check_failed);
+        assert_eq!(namespace.mirror.sweep_runs() - opened, 1);
+
+        // Passing strong head check before the 1 s retry keeps `check_failed`.
+        let before_retry = Instant::now() + Duration::from_millis(100);
+        scheduler.on_job(Some(strong_job(true)));
+        scheduler.prepare_if_due(before_retry);
+        assert!(scheduler.collection.is_none());
+        let prepared = scheduler.preparation.take().unwrap().await;
+        scheduler.on_prepared(prepared).await;
+        let _ = scheduler.pending.pop_front().unwrap();
+        assert!(scheduler.served.read().await.check_failed);
+
+        // Handover suppresses collection without consuming the retry deadline.
+        let saved_template = scheduler.template.take();
+        scheduler.handover = true;
+        let after_retry = Instant::now() + Duration::from_secs(2);
+        scheduler.prepare_if_due(after_retry);
+        assert!(scheduler.collection.is_none());
+        if let Some(prep) = scheduler.preparation.take() {
+            prep.abort();
+        }
+        scheduler.handover = false;
+        scheduler.template = saved_template;
+
+        // Once handover ends, the pending retry runs immediately and clears readiness.
+        scheduler.prepare_if_due(after_retry);
+        let collection = scheduler.collection.take().unwrap();
+        scheduler.on_collected(collection.await).await;
+        if let Some(prep) = scheduler.preparation.take() {
+            prep.abort();
+        }
+        assert!(!scheduler.served.read().await.check_failed);
+        assert_eq!(namespace.mirror.sweep_runs() - opened, 2);
+
+        // A timed-out collection (`Ok(false)`) also clears a prior failure, matching main.
+        scheduler.on_collected(Ok(true)).await;
+        assert!(scheduler.served.read().await.check_failed);
+        scheduler.on_collected(Ok(false)).await;
+        assert!(!scheduler.served.read().await.check_failed);
+
+        // Dormancy suppresses both collection and head checks.
+        let idle = after_retry + interval * 2;
+        assert!(scheduler.checks.sleep_if_due(idle));
+        scheduler.prepare_if_due(idle);
+        assert!(scheduler.collection.is_none() && scheduler.preparation.is_none());
+    }
+
     #[tokio::test]
     async fn on_job_ignores_already_answered_dead_job() {
         let fixture = LocalPublication::create("dead-job").await;
@@ -1024,30 +1177,12 @@ mod accounting_tests {
         assert!(scheduler.checks.sleep_if_due(now));
         assert!(scheduler.checks.advance_if_due(now));
 
-        let make_job = |queued: bool| {
-            let (reply, _rx) = oneshot::channel();
-            let now = Instant::now();
-            Job {
-                request: ToolCall::Report,
-                reply: Reply::Json(reply),
-                timing: RequestTiming {
-                    arrived: now,
-                    deadline: now + Duration::from_secs(10),
-                    cancelled: CancellationToken::new(),
-                },
-                subject: None,
-                response_claims: Arc::default(),
-                strong: true,
-                queued: Arc::new(std::sync::atomic::AtomicBool::new(queued)),
-            }
-        };
-
-        scheduler.on_job(Some(make_job(false)));
+        scheduler.on_job(Some(strong_job(false)));
         assert!(scheduler.checks.dormant());
         assert!(!scheduler.checks.advance_if_due(now));
         assert!(scheduler.pending.is_empty());
 
-        scheduler.on_job(Some(make_job(true)));
+        scheduler.on_job(Some(strong_job(true)));
         assert_eq!(scheduler.pending.len(), 1);
         assert!(scheduler.checks.advance_if_due(now));
 

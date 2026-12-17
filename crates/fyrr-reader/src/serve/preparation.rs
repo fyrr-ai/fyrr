@@ -62,13 +62,13 @@ pub(super) fn prepare_warm(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Trigger {
     Reload,
-    Collect,
+    Freshness,
 }
 
 pub(super) fn prepare_version(
     context: &PreparationContext,
     reader: Option<&PreparedReader>,
-    trigger: Trigger,
+    #[cfg_attr(not(feature = "test-store"), allow(unused_variables))] trigger: Trigger,
     cancel_warm: Option<CancellationToken>,
 ) -> VersionPreparation {
     let context = context.clone();
@@ -118,17 +118,6 @@ pub(super) fn prepare_version(
                             &head.identity,
                         )
                         .await?;
-                    // Collection must not queue the head check behind a large
-                    // cache fill in this or another reader process.
-                    if trigger == Trigger::Collect
-                        && let Ok(result) = tokio::time::timeout(
-                            Duration::from_millis(10),
-                            namespace.mirror.evict_unpinned(),
-                        )
-                        .await
-                    {
-                        result.map_err(|_| StorageUnavailable)?;
-                    }
                     return Ok(None);
                 }
                 if let Some(cancel) = cancel_warm {
