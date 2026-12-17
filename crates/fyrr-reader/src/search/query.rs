@@ -375,7 +375,11 @@ impl PreparedReader {
                 crate::sync::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
             let dense = async {
                 embedded?;
-                self.dense_batch(args, &mut vectors, dense_source, &mut telemetry)
+                let page = dense_source.map(|source| dense::DensePage {
+                    source,
+                    top_ten: k <= 10 && text.is_none() && batch.is_none(),
+                });
+                self.dense_batch(args, &mut vectors, page, &mut telemetry)
                     .await
             };
             match ended {
@@ -856,7 +860,7 @@ impl PreparedReader {
         &self,
         args: &QueryRequest,
         vectors: &mut embedding::QueryWork,
-        single_source: Option<&str>,
+        page: Option<dense::DensePage<'_>>,
         telemetry: &mut Telemetry,
     ) -> Result<(Vec<DenseQuery>, bool)> {
         let attribute = args.search.vector_attribute.as_deref();
@@ -897,14 +901,14 @@ impl PreparedReader {
                         attribute,
                         &vector,
                         args.search.exact == Some(true),
-                        single_source,
+                        page,
                         telemetry,
                     )
                     .await
                     .map(|mut rows| {
                         // Named vectors and exact or fallback scans return full keys.
                         // Match the lexical lane's key before combining raw scores.
-                        if single_source.is_some() && ranks_text(args) {
+                        if page.is_some() && ranks_text(args) {
                             for row in &mut rows {
                                 row.record = None;
                             }

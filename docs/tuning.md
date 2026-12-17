@@ -487,10 +487,21 @@ deepen it to sixteen times ([dense search under a request filter](#dense-search-
 
 For an unfiltered one-bit cosine search with access to every indexed row
 and no unindexed tail, the reader can fetch fewer stored vectors from that
-pool. It keeps at least 300 candidates, all estimated distances within
-`4 / sqrt(dimensions)` of the 75th distance in relative terms, and ties at
-the new boundary. For example, at 1,024 dimensions the margin is 12.5%.
-This heuristic can miss neighbors when the index underestimates their rank.
+pool. For the full ranking window it keeps at least 300 candidates and all
+estimated distances within `4 / sqrt(dimensions)` of the 75th distance in
+relative terms. At 1,024 dimensions the margin is 12.5%.
+
+A single vector-only search for up to ten results can narrow that window
+on a warm reader. This requires a single source, one record per document
+and no boosts, caps or reranker. For a positive tenth estimated distance
+the reader keeps at least 76 candidates and a relative margin of
+`5 / sqrt(dimensions)` around that distance, up to the full window above.
+The extra row lets the reader detect a tie at the 75th exact distance.
+Hybrid search and the `/recall` endpoint use the full ranking window.
+
+Both rules keep ties at the chosen boundary. They can miss neighbors when
+the index underestimates their rank. An approximate top ten can therefore
+change after warmup or differ from the first ten hits of a larger request.
 If all rescored rows qualify at the exact cutoff, the reader retries with
 the original pool. Setting `rescore_candidates` disables the reduction.
 Partition routing and explicit exact searches are unchanged.

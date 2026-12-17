@@ -1,5 +1,19 @@
 use super::*;
 
+/// A single source with unique roots and no ranking inputs beyond the search lanes.
+#[derive(Clone, Copy)]
+pub(crate) struct DensePage<'a> {
+    pub source: &'a str,
+    pub top_ten: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rescore {
+    Fixed,
+    Window,
+    TopTen,
+}
+
 /// Partition probe targets and the number of candidates to rescore.
 ///
 /// The filter's rows are assumed to spread over partitions like the subject's
@@ -13,15 +27,15 @@ pub(super) struct ProbePlan {
     /// Probe targets are multiplied by `scale.0 / scale.1` (at least 1).
     pub(super) scale: (u128, u128),
     shortlist: usize,
-    adaptive: bool,
+    rescore: Rescore,
 }
 
 impl ProbePlan {
-    pub(super) fn unfiltered(shortlist: usize, adaptive: bool) -> Self {
+    pub(super) fn unfiltered(shortlist: usize, rescore: Rescore) -> Self {
         Self {
             scale: (1, 1),
             shortlist,
-            adaptive,
+            rescore,
         }
     }
 
@@ -59,7 +73,7 @@ impl ProbePlan {
         (index < exact).then_some(Self {
             scale,
             shortlist,
-            adaptive: false,
+            rescore: Rescore::Fixed,
         })
     }
 
@@ -276,12 +290,16 @@ pub(super) fn shortlisted(
     (rows, pool)
 }
 
-/// One-bit distance estimates are noisier in fewer dimensions. Keep a relative
-/// margin on the whole fusion window, plus at least the usual four windows.
-/// This is a recall heuristic, not a bound on the quantization error.
-pub(super) fn rescore_prefix(ranked: &mut [(u64, f32)], k: usize, dimensions: u32) -> usize {
+/// One-bit distance estimates are noisier in fewer dimensions. The relative
+/// margins are recall heuristics, not bounds on the quantization error.
+pub(super) fn rescore_prefix(
+    ranked: &mut [(u64, f32)],
+    k: usize,
+    dimensions: u32,
+    rescore: Rescore,
+) -> usize {
     let minimum = k * RESCORE_INITIAL;
-    if ranked.len() <= minimum {
+    if rescore == Rescore::Fixed || ranked.len() < minimum {
         return ranked.len();
     }
     // The pool can arrive in any order. Keep all ties at the boundary.
@@ -293,8 +311,16 @@ pub(super) fn rescore_prefix(ranked: &mut [(u64, f32)], k: usize, dimensions: u3
     if cutoff <= 0.0 {
         return ranked.len();
     }
-    let limit = cutoff * (1.0 + 4.0 / f64::from(dimensions).sqrt());
-    let threshold = limit.max(f64::from(ranked[minimum - 1].1));
+    let scale = f64::from(dimensions).sqrt();
+    let limit = cutoff * (1.0 + 4.0 / scale);
+    let mut threshold = limit.max(f64::from(ranked[minimum - 1].1));
+    if rescore == Rescore::TopTen && ranked[9].1 > 0.0 {
+        // A standalone page needs no fusion scores. Allow more relative
+        // error at rank ten, retaining the whole lane and one row beyond it
+        // so refinement can still detect a tie at the exact cutoff.
+        let page = f64::from(ranked[9].1) * (1.0 + 5.0 / scale);
+        threshold = threshold.min(page.max(f64::from(ranked[k].1)));
+    }
     ranked.partition_point(|&(_, distance)| f64::from(distance) <= threshold)
 }
 
@@ -571,7 +597,7 @@ impl PreparedReader {
         attribute: Option<&str>,
         vector: &[f32],
         exact: bool,
-        single_source: Option<&str>,
+        page: Option<DensePage<'_>>,
         telemetry: &mut Telemetry,
     ) -> Result<Vec<Candidate>> {
         if let Some(path) = &mut telemetry.diagnostics {
@@ -591,7 +617,7 @@ impl PreparedReader {
         }
         let rows = match attribute {
             None => {
-                self.dense_traced(vector, DENSE_CANDIDATES, exact, single_source, telemetry)
+                self.dense_traced(vector, DENSE_CANDIDATES, exact, page, telemetry)
                     .await?
                     .0
             }
@@ -691,6 +717,7 @@ impl PreparedReader {
         eligible: usize,
         k: usize,
         exact: bool,
+        top_ten: bool,
     ) -> Option<ProbePlan> {
         // A prior ANN request can leave maps even when this query is exact.
         if exact || !self.rows.maps_enabled() || self.filter_fits_rescore(k) {
@@ -703,7 +730,7 @@ impl PreparedReader {
         if self.current.filter.is_none()
             && let Some(depth) = self.namespace.config.vector_search().rescore_candidates
         {
-            return Some(ProbePlan::unfiltered(depth, false));
+            return Some(ProbePlan::unfiltered(depth, Rescore::Fixed));
         }
         let published = self.published();
         let mut shortlist = k * RESCORE_INITIAL;
@@ -720,12 +747,21 @@ impl PreparedReader {
         if self.current.filter.is_none() {
             // Keep the full pool for partial grants. An earlier probe stop
             // must never rescore more rows than probe_widening = 1.
-            let adaptive = shortlist > DENSE_CANDIDATES * RESCORE_INITIAL
-                && maps
+            let rescore = if k != DENSE_CANDIDATES
+                || published.settings().dense_rq_bits != 1
+                || (!top_ten && shortlist == k * RESCORE_INITIAL)
+                || published.settings().dense_metric != fyrr_core::config::DenseMetric::Cosine
+                || maps
                     .iter()
-                    .all(|map| map.admitted_rows() == map.indexed_rows)
-                && published.settings().dense_metric == fyrr_core::config::DenseMetric::Cosine;
-            return Some(ProbePlan::unfiltered(shortlist, adaptive));
+                    .any(|map| map.admitted_rows() != map.indexed_rows)
+            {
+                Rescore::Fixed
+            } else if top_ten {
+                Rescore::TopTen
+            } else {
+                Rescore::Window
+            };
+            return Some(ProbePlan::unfiltered(shortlist, rescore));
         }
         ProbePlan::filtered(
             maps,
@@ -745,7 +781,7 @@ impl PreparedReader {
         vector: &[f32],
         k: usize,
         exact: bool,
-        single_source: Option<&str>,
+        page: Option<DensePage<'_>>,
         telemetry: &mut Telemetry,
     ) -> Result<(Vec<Candidate>, bool)> {
         embedding::validate(
@@ -764,7 +800,13 @@ impl PreparedReader {
             return Ok((Vec::new(), false));
         }
         let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
-        let mut probes = self.partition_plan(admission.maps.as_deref(), eligible, k, exact);
+        let mut probes = self.partition_plan(
+            admission.maps.as_deref(),
+            eligible,
+            k,
+            exact,
+            page.is_some_and(|p| p.top_ten),
+        );
         let has_index = self
             .generation
             .publication
@@ -808,16 +850,18 @@ impl PreparedReader {
                     .refine_dense_candidates(vector, candidates, wanted, k, pool, !cut, telemetry)
                     .await?
                 {
-                    DenseRefinement::Rows(rows) => {
-                        (self.dense_keys(rows, wanted, single_source).await?, found)
-                    }
+                    DenseRefinement::Rows(rows) => (
+                        self.dense_keys(rows, wanted, page.map(|p| p.source))
+                            .await?,
+                        found,
+                    ),
                     DenseRefinement::Expand(next) => {
                         Self::stage_time(telemetry, "dense_refinement", refine_start);
                         if let Some(lane) = observed_dense(telemetry) {
                             lane.widened = true;
                         }
                         // On a tie restore the original pool before widening it.
-                        plan.adaptive = false;
+                        plan.rescore = Rescore::Fixed;
                         if pool >= plan.shortlist {
                             plan.shortlist = next;
                         }
@@ -1531,8 +1575,13 @@ impl PreparedReader {
         drop(batches);
         let (mut ranked, mut pool) =
             shortlisted(candidates.into_iter().collect(), k, shortlist, deepest);
-        if plan.adaptive && ranked.len() == pool && admission.unindexed.iter().next().is_none() {
-            pool = rescore_prefix(&mut ranked, k, self.published().embedding().dimensions);
+        if ranked.len() == pool && admission.unindexed.iter().next().is_none() {
+            pool = rescore_prefix(
+                &mut ranked,
+                k,
+                self.published().embedding().dimensions,
+                plan.rescore,
+            );
             ranked.truncate(pool);
         }
         let found = !ranked.is_empty();
