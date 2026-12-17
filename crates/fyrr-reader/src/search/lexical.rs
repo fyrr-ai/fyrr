@@ -734,6 +734,22 @@ impl PreparedReader {
         Ok(None)
     }
 
+    pub(super) fn lexical_mask(
+        eligible: &RowAddrMask,
+        unrestricted: bool,
+        rows: &[(u64, f32)],
+    ) -> Option<RowAddrMask> {
+        if rows.is_empty() {
+            return (!unrestricted).then(|| eligible.clone());
+        }
+        Some(
+            eligible
+                .clone()
+                .also_block(rows.iter().map(|row| row.0).collect()),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) async fn lexical(
         dataset: &Dataset,
         eligible: &RowAddrMask,
@@ -743,14 +759,22 @@ impl PreparedReader {
         rights: Option<&FuzzyRights<'_>>,
         target: LexicalTarget<'_>,
     ) -> Result<super::query::LexicalRows> {
-        Self::lexical_lane(dataset, eligible, predicate, query, text, rights, target)
-            .await?
-            .keys()
+        Self::lexical_lane(
+            dataset,
+            (eligible, false),
+            predicate,
+            query,
+            text,
+            rights,
+            target,
+        )
+        .await?
+        .keys()
     }
 
     pub(super) async fn lexical_lane(
         dataset: &Dataset,
-        eligible: &RowAddrMask,
+        (eligible, unrestricted): (&RowAddrMask, bool),
         predicate: Option<&str>,
         query: &str,
         text: &TextMatch,
@@ -788,10 +812,6 @@ impl PreparedReader {
             // A full page can contain only elements of one array. Keep each
             // row's best score and spend the rest of the window on unseen rows.
             let requested = window - rows.len();
-            let mut remaining = eligible.clone();
-            if !rows.is_empty() {
-                remaining = remaining.also_block(rows.iter().map(|row| row.0).collect());
-            }
             let mut scan = dataset.scan();
             scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
             // The mask narrows top-k. Flat tail/overlay scoring of several attributes
@@ -800,9 +820,10 @@ impl PreparedReader {
             if let Some(predicate) = predicate {
                 scan.filter(predicate).map_err(|_| IncompatibleIndex)?;
             }
-            scan.prefilter(true)
-                .with_row_id_prefilter(remaining)
-                .with_row_id();
+            scan.prefilter(true).with_row_id();
+            if let Some(remaining) = Self::lexical_mask(eligible, unrestricted, &rows) {
+                scan.with_row_id_prefilter(remaining);
+            }
             scan.full_text_search(
                 FullTextSearchQuery::new_query(text_query.clone()).limit(Some(requested as i64)),
             )

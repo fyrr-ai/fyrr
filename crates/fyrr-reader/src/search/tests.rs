@@ -401,9 +401,13 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
 
         // All matches fit in a hybrid window, even the 200-way tie.
         // Its scores and row IDs are sufficient until fusion.
+        assert!(PreparedReader::lexical_mask(&eligible, true, &[]).is_none());
+        assert!(PreparedReader::lexical_mask(&eligible, false, &[]).is_some());
+        let retry = PreparedReader::lexical_mask(&eligible, true, &[(0, 1.0)]).unwrap();
+        assert!(!retry.selected(0) && retry.selected(1));
         let lane = PreparedReader::lexical_lane(
             &dataset,
-            &eligible,
+            (&eligible, true),
             None,
             query,
             &text,
@@ -739,7 +743,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
 async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
     use arrow_array::{FixedSizeListArray, RecordBatchIterator, types::Float32Type};
     use lance_linalg::distance::DistanceType;
-    // A fragmented table, but only 34 candidates from 17 files.
+    // 256 files share 16 workers.
     // Skip a row in each file to exercise non-contiguous offsets.
     let values = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
         (0..768u16).map(|id| Some([Some(f32::from(id)), Some(0.0)])),
@@ -762,7 +766,7 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
     .await
     .unwrap();
     let key: arrow_array::ArrayRef = Arc::new(Float32Array::from(vec![1.0, 0.0]));
-    let expected: Vec<_> = (0..51u16)
+    let expected: Vec<_> = (0..768u16)
         .filter(|id| id % 3 != 1)
         .map(|id| {
             let address = (u64::from(id / 3) << 32) | u64::from(id % 3);
@@ -787,7 +791,14 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
     scored.sort_unstable_by_key(|r| r.0);
     assert_eq!(scored, expected);
 
+    let full =
+        RowAddrMask::from_allowed((0..768u64).map(|id| ((id / 3) << 32) | (id % 3)).collect());
+    assert!(dense::all_physical_rows_admitted(dataset.manifest(), &full));
     dataset.delete("id = 1").await.unwrap();
+    assert!(!dense::all_physical_rows_admitted(
+        dataset.manifest(),
+        &full
+    ));
     assert!(score(&dataset, 16).await.is_none());
 }
 
@@ -1173,8 +1184,9 @@ fn pinned_publication_serves_only_its_own_namespace_incarnation() {
 #[test]
 fn the_earlier_stop_scales_nprobes_by_the_share_of_rows_a_subject_reads() {
     let map = |admitted: u32| PartitionMap {
-        segment: String::new(),
-        admitted: vec![admitted; 100],
+        total: Default::default(),
+        segment: Box::default(),
+        admitted: vec![admitted; 100].into_boxed_slice(),
         indexed_rows: 100 * 500,
         foreign: false,
     };
@@ -1341,12 +1353,16 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
         admission: Arc::new(Admission {
             eligible: reader.rows.eligible().clone(),
             admitted: 512,
-            maps: Some(vec![PartitionMap {
-                segment: vector_uuid,
-                admitted: vec![150, 150, 212, 0],
-                indexed_rows: 2_048,
-                foreign: false,
-            }]),
+            maps: Some(
+                vec![PartitionMap {
+                    total: Default::default(),
+                    segment: vector_uuid.into_boxed_str(),
+                    admitted: vec![150, 150, 212, 0].into_boxed_slice(),
+                    indexed_rows: 2_048,
+                    foreign: false,
+                }]
+                .into_boxed_slice(),
+            ),
             ..Admission::nothing()
         }),
         maps_enabled: true,
@@ -1399,8 +1415,9 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
 fn filtered_index_search_reads_fewer_bytes_than_the_exact_scan() {
     use super::dense::ProbePlan;
     let map = |admitted: u32| PartitionMap {
-        segment: String::new(),
-        admitted: vec![admitted; 182],
+        total: Default::default(),
+        segment: Box::default(),
+        admitted: vec![admitted; 182].into_boxed_slice(),
         indexed_rows: 182 * 550,
         foreign: false,
     };
@@ -1510,8 +1527,9 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
                     for row in (1..rows.len()).rev() {
                         rows.swap(row, usize::try_from(next()).unwrap() % (row + 1));
                     }
-                    let (got, got_pool) =
+                    let (mut got, got_pool) =
                         super::dense::shortlisted(rows.clone(), k, shortlist, deepest);
+                    got.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
                     let (want, want_pool) = full(rows, k, shortlist, deepest);
                     assert_eq!(
                         got_pool, want_pool,
@@ -2484,11 +2502,18 @@ fn a_dense_search_scores_on_its_share_of_the_tasks_and_multi_bit_codes_on_one() 
     assert_eq!(width(10, 5, true), 5);
 
     let segment = |rows, partitions| PartitionMap {
-        segment: String::new(),
-        admitted: vec![1; partitions],
+        total: Default::default(),
+        segment: Box::default(),
+        admitted: vec![1; partitions].into_boxed_slice(),
         indexed_rows: rows,
         foreign: false,
     };
+    let mut covered = segment(100, 100);
+    assert!(covered.all_codes_admitted(100));
+    assert_eq!(covered.total.get(), Some(&100));
+    assert!(!covered.all_codes_admitted(101));
+    covered.foreign = true;
+    assert!(!covered.all_codes_admitted(100));
     let maps = [segment(1000, 100), segment(150, 10), segment(30, 10)];
     // Ten probes inspect 100, 150 and 30 rows. A full scan reverses the
     // order of the first two segments.
@@ -2740,15 +2765,17 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
             segments: Vec::new(),
             cache_fits: false,
             same_routing: Default::default(),
+            centroid_budget: Default::default(),
+            centroids: Default::default(),
             mirror: reader.mirror.worker(),
             table: tokio::sync::OnceCell::new(),
         }))
         .unwrap();
         Arc::new(cell)
     };
-    let selection = |maps, maps_enabled| RowSelection::Complete {
+    let selection = |maps: Option<Vec<PartitionMap>>, maps_enabled| RowSelection::Complete {
         admission: Arc::new(Admission {
-            maps,
+            maps: maps.map(Vec::into_boxed_slice),
             ..Admission::nothing()
         }),
         maps_enabled,
@@ -2776,8 +2803,9 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     // Vector roots opened, but segment count disagrees with maps.
     reader.rows = selection(
         Some(vec![PartitionMap {
+            total: Default::default(),
             segment: "missing".into(),
-            admitted: vec![1],
+            admitted: vec![1].into_boxed_slice(),
             indexed_rows: 1,
             foreign: false,
         }]),
@@ -2993,6 +3021,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
     // Non-empty admission with an empty filter selection also short-circuits.
     reader.rows = RowSelection::Complete {
         admission: Arc::new(Admission {
+            all_physical_rows_admitted: true,
             eligible: Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1]))),
             ..Admission::nothing()
         }),
@@ -3002,6 +3031,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         predicate: "plain = 'none'".into(),
         eligible: Arc::new(RowAddrMask::allow_nothing()),
     });
+    assert!(!reader.unrestricted());
     reader
         .apply_contains(Some(&[cond("tags", Some("alpha"))]), Some(&phrase))
         .await
@@ -3263,8 +3293,8 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
     assert!(reader.selected_rows().selected(1));
 }
 
-#[tokio::test]
-async fn vector_filter_reuses_the_mask_unless_every_physical_row_is_selected() {
+#[test]
+fn dense_vector_filter_requires_every_physical_row() {
     use lance_table::format::{Fragment, Manifest};
     let mut fragments = vec![Fragment::new(0), Fragment::new(7)];
     for fragment in &mut fragments {
@@ -3279,17 +3309,19 @@ async fn vector_filter_reuses_the_mask_unless_every_physical_row_is_selected() {
     let second = 7u64 << 32;
     let mask = |ids: &[u64]| Arc::new(RowAddrMask::from_allowed(ids.iter().copied().collect()));
     let full = mask(&[0, 1, second, second + 1]);
-    assert!(dense::vector_filter(&manifest, &full, true).is_none());
-    assert!(dense::vector_filter(&manifest, &full, false).is_some());
-    // A missing row still requires the filter, even with an extra offset.
-    for selected in [mask(&[0, 1, second]), mask(&[0, 1, second, second + 2])] {
-        let loaded = dense::vector_filter(&manifest, &selected, true)
-            .unwrap()
-            .load()
-            .await
-            .unwrap();
-        assert!(Arc::ptr_eq(&loaded, &selected));
-        assert_eq!(Arc::strong_count(&selected), 2);
+    assert!(dense::all_physical_rows_admitted(&manifest, &full));
+    let high = 4096_u64 << 32;
+    for selected in [
+        mask(&[0, 1, second]),
+        mask(&[0, 1, second, second + 2]),
+        mask(&[0, 1, second, second + 1, high]),
+        Arc::new(RowAddrMask::from_block([1, high].into_iter().collect())),
+    ] {
+        assert!(!dense::all_physical_rows_admitted(&manifest, &selected));
+        let contains = dense::membership(&selected);
+        for id in [0, 1, 2, second, second + 1, second + 2, high, high + 1] {
+            assert_eq!(contains(id), selected.selected(id));
+        }
     }
     // A residual scan can restrict reads to two runs of two rows.
     // The same number of scattered rows must keep the original scan.
@@ -3311,7 +3343,7 @@ async fn vector_filter_reuses_the_mask_unless_every_physical_row_is_selected() {
     assert_eq!(scoped.as_slice(), &manifest.fragments[1..]);
     assert!(dense::masked_fragments(&manifest, &full, 2).is_none());
     manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
-    assert!(dense::vector_filter(&manifest, &full, true).is_some());
+    assert!(!dense::all_physical_rows_admitted(&manifest, &full));
     assert!(dense::masked_fragments(&manifest, &sparse, 1).is_none());
 }
 

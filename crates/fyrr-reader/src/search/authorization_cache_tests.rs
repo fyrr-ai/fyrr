@@ -99,7 +99,7 @@ fn an_entry_without_maps_does_not_replace_one_with_them() {
     let mut cache = AuthorizationCache::default();
     let admission = |maps: Option<Vec<PartitionMap>>| {
         Arc::new(Admission {
-            maps,
+            maps: maps.map(Vec::into_boxed_slice),
             ..Admission::nothing()
         })
     };
@@ -133,8 +133,9 @@ fn an_entry_without_maps_does_not_replace_one_with_them() {
     let mut k3 = key("three");
     k3.content = 2;
     let routed_with_map = admission(Some(vec![PartitionMap {
+        total: Default::default(),
         segment: "seg".into(),
-        admitted: vec![1, 2, 3],
+        admitted: vec![1, 2, 3].into_boxed_slice(),
         indexed_rows: 6,
         foreign: false,
     }]));
@@ -149,8 +150,9 @@ fn an_entry_without_maps_does_not_replace_one_with_them() {
     cache.keep(
         key("two"),
         admission(Some(vec![PartitionMap {
+            total: Default::default(),
             segment: "seg-two".into(),
-            admitted: vec![4, 5],
+            admitted: vec![4, 5].into_boxed_slice(),
             indexed_rows: 9,
             foreign: false,
         }])),
@@ -312,7 +314,7 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
                         };
                     }
                     let routed = Arc::new(Admission {
-                        maps: Some(Vec::new()),
+                        maps: Some(Box::default()),
                         fallback_probes: 32,
                         ..Admission::nothing()
                     });
@@ -772,8 +774,8 @@ async fn maps_come_with_the_first_dense_search(
         maps.iter()
             .map(|m| {
                 (
-                    m.segment.clone(),
-                    m.admitted.clone(),
+                    m.segment.to_string(),
+                    m.admitted.to_vec(),
                     m.indexed_rows,
                     m.foreign,
                 )

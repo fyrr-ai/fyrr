@@ -18,16 +18,22 @@ pub(crate) fn same_routing<'a>(
     models.all(|(other, array)| other == metric && array.is_some_and(|c| c.to_data() == centroids))
 }
 
+pub(crate) struct CentroidCache<'a> {
+    pub(crate) budget: u64,
+    pub(crate) values: &'a std::sync::OnceLock<Vec<f32>>,
+}
+
 /// Rank a cosine index's partitions. The distances passed to Lance for
 /// scoring must remain squared L2 even when the probe order changes.
 pub(crate) fn centroid_order(
     centers: &FixedSizeListArray,
     key: &dyn Array,
     cosine_routing: bool,
+    cache: Option<CentroidCache<'_>>,
 ) -> Option<(UInt32Array, Float32Array)> {
     let (distances, angles) = match key.data_type() {
         DataType::Float16 => {
-            widened_distances::<{ cfg!(fyrr_unoptimized) }>(centers, key, cosine_routing)?
+            widened_distances::<{ cfg!(fyrr_unoptimized) }>(centers, key, cosine_routing, cache)?
         }
         DataType::Float32 if cosine_routing => (
             DistanceType::L2.batch(key, centers).ok()?,
@@ -56,6 +62,7 @@ fn widened_distances<const USE_ARROW: bool>(
     centers: &FixedSizeListArray,
     key: &dyn Array,
     cosine_routing: bool,
+    cache: Option<CentroidCache<'_>>,
 ) -> Option<(Float32Array, Option<Float32Array>)> {
     let query = key.as_any().downcast_ref::<Float16Array>()?;
     let values = centers.values().as_any().downcast_ref::<Float16Array>()?;
@@ -75,12 +82,18 @@ fn widened_distances<const USE_ARROW: bool>(
     let query = query.values().to_f32_vec();
     let mut distances = vec![0.0; centers.len()];
     let mut angles = cosine_routing.then(|| vec![0.0; centers.len()]);
+    let cached = cache
+        .filter(|cache| values.len() as u64 <= cache.budget / 4)
+        .map(|cache| cache.values.get_or_init(|| values.values().to_f32_vec()))
+        .filter(|matrix| matrix.len() == values.len());
     let mut scratch = Vec::new();
     for (i, output) in distances.chunks_mut(rows).enumerate() {
         let start = i * rows;
         let len = output.len() * dim;
         let block;
-        let widened: &[f32] = if USE_ARROW {
+        let widened: &[f32] = if let Some(matrix) = cached {
+            &matrix[start * dim..][..len]
+        } else if USE_ARROW {
             // The workspace dev profile optimizes Arrow but not the reader.
             block = cast(&values.slice(start * dim, len), &DataType::Float32).ok()?;
             block.as_any().downcast_ref::<Float32Array>()?.values()

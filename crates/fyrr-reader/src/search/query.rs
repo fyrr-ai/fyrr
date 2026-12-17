@@ -649,20 +649,22 @@ impl PreparedReader {
                 // The lexical lane holds its own handles of the dataset and of
                 // the selection, whose rows routing does not change.
                 let selected = Arc::clone(self.selected_rows());
+                let unrestricted = self.unrestricted();
                 let lexical_lane = async {
                     let Some(query) = query else {
                         return Ok(None);
                     };
-                    Self::lexical(
+                    Self::lexical_lane(
                         &dataset,
-                        &selected,
+                        (&selected, unrestricted),
                         predicate.as_deref(),
                         query,
                         &text,
                         None,
                         LexicalTarget::Candidates(LEXICAL_CANDIDATES),
                     )
-                    .await
+                    .await?
+                    .keys()
                     .map(Some)
                 };
                 let (start, counters) = (Instant::now(), self.mirror.counters());
@@ -722,6 +724,7 @@ impl PreparedReader {
         let Some(text) = text else {
             return vec![Ok(LexicalLane::Keys((Vec::new(), 0, 0, false))); queries.len()];
         };
+        let unrestricted = self.unrestricted();
         let lexical_predicate = lexical_predicates.map(|(request, _)| request);
         // What full windows of near words are checked against, over all the
         // queries of the request: the grant's rows, and its SQL where the text
@@ -761,7 +764,7 @@ impl PreparedReader {
                     hooks.hybrid_scan.block_once();
                     Self::lexical_lane(
                         &dataset,
-                        &selected,
+                        (&selected, unrestricted),
                         None,
                         &query,
                         &text,
@@ -777,7 +780,7 @@ impl PreparedReader {
             } else {
                 Self::lexical_lane(
                     &self.dataset,
-                    self.selected_rows(),
+                    (self.selected_rows(), unrestricted),
                     lexical_predicate,
                     query,
                     text,

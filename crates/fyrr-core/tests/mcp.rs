@@ -197,6 +197,10 @@ fn the_short_cut_for_a_flat_query_body_reads_what_the_whole_decoder_reads() {
     let numbers = "1.000000059604644775390625000001,9007199791611905,-9007199791611905,\
                    0,-0,-0.0,7,-7,1e-50,1e39,3.4028235e38,18446744073709551615,2.5E-3";
     let short = [
+        r#"{"vector":[1],"fields":{"scores":true}}"#.to_owned(),
+        r#"{"fields":{}}"#.to_owned(),
+        r#"{"fields":{"\u0073cores":true}}"#.to_owned(),
+        r#"{"query":"čaj","fields":{"include":["title"],"highlights":true}}"#.to_owned(),
         serde_json::to_string(&QueryRequest::from(SearchInput {
             vector: Some(vec![0.125]),
             ..SearchInput::default()
@@ -223,7 +227,14 @@ fn the_short_cut_for_a_flat_query_body_reads_what_the_whole_decoder_reads() {
         assert!(read.is_some(), "{body}");
         assert_eq!(read, whole(body.as_bytes()), "{body}");
     }
-    let other: [&[u8]; 25] = [
+    let other: [&[u8]; 32] = [
+        br#"{"fields":{"scores":true,"\u0073cores":false}}"#,
+        br#"{"fields":null,"fields":{}}"#,
+        br#"{"fields":{"unknown":true}}"#,
+        br#"{"fields":[null,null,true,false]}"#,
+        br#"{"fields":{"scores":null}}"#,
+        br#"{"fields":{"include":false}}"#,
+        br#"{"fields":null,"order":{"relevance":null}}"#,
         br#"{"vector":[1],"filter":null,"filter":null}"#,
         br#"{"vector":[1],"filter":false}"#,
         br#"{"vector":[1],"attributes":[]}"#,

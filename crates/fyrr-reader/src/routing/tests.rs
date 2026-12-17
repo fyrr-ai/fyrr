@@ -13,9 +13,32 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
     });
     let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(rows, 1024);
     let key = centers.value(34);
-    let (ids, distances) = centroid_order(&centers, key.as_ref(), false).unwrap();
+    let (ids, distances) = centroid_order(&centers, key.as_ref(), false, None).unwrap();
+    let values = std::sync::OnceLock::new();
+    let bytes = 35 * 1024 * 4;
+    for budget in [bytes - 1, bytes] {
+        for cosine in [false, true] {
+            let cache = CentroidCache {
+                budget,
+                values: &values,
+            };
+            let (order, scores) =
+                centroid_order(&centers, key.as_ref(), cosine, Some(cache)).unwrap();
+            let (reference, expected) =
+                centroid_order(&centers, key.as_ref(), cosine, None).unwrap();
+            assert_eq!(order, reference);
+            assert!(
+                scores
+                    .values()
+                    .iter()
+                    .zip(expected.values())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert_eq!(values.get().is_some(), budget == bytes);
+        }
+    }
     // Exercise the slice kernel even when the dev build uses Arrow.
-    let (direct, angles) = widened_distances::<false>(&centers, key.as_ref(), true).unwrap();
+    let (direct, angles) = widened_distances::<false>(&centers, key.as_ref(), true, None).unwrap();
     let angles = angles.unwrap();
     for (i, &id) in ids.values().iter().enumerate() {
         assert_eq!(direct.value(id as usize), distances.value(i));
@@ -39,7 +62,7 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
         2,
     );
     let key = Float16Array::from(vec![f16::ONE, f16::ZERO]);
-    let (ids, distances) = centroid_order(&centers, &key, true).unwrap();
+    let (ids, distances) = centroid_order(&centers, &key, true, None).unwrap();
     assert_eq!(ids.values(), &[1, 0]);
     assert_eq!(distances.values(), &[0.5625, 0.125]);
 }
