@@ -329,6 +329,13 @@ pub(super) struct Walk<L> {
 pub(crate) trait Link {
     /// Of an envelope read under `config`; the rest of it is dropped.
     fn read(config: &Config, envelope: Arc<PreparedEnvelope>) -> Self;
+    /// The original bytes are available when the read cache is not retaining the body.
+    fn uncached(config: &Config, envelope: Arc<PreparedEnvelope>, _: &[u8]) -> Self
+    where
+        Self: Sized,
+    {
+        Self::read(config, envelope)
+    }
     fn id(&self) -> &str;
     fn source_id(&self) -> &str;
     fn kind(&self) -> SyncKind;
@@ -454,11 +461,11 @@ pub(super) async fn walk<L: Link>(
         let mut read = None;
         let link = match listed.get(&id) {
             Some(link) => link,
-            None => match crate::io::stored_link(store, root, &id).await {
-                Ok(Some(envelope))
+            None => match crate::io::stored_link_bytes(store, root, &id).await {
+                Ok(Some((envelope, raw)))
                     if envelope.namespace == config.namespace.name && envelope.kind == kind =>
                 {
-                    read.insert(L::read(config, Arc::new(envelope)))
+                    read.insert(L::uncached(config, Arc::new(envelope), raw.as_ref()))
                 }
                 Ok(_) | Err(WriterError::PublicationInvalid) => return Ok((None, found.ids)),
                 Err(error) => return Err(error),

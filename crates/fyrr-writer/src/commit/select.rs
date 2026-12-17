@@ -1,6 +1,6 @@
 //! Which envelopes one commit takes, and the group that publishes them.
 
-use super::{Taken, blocked_sources, group, open_rejections, publishes, taken};
+use super::{Link, Taken, Waiting, blocked_sources, group, open_rejections, publishes, taken};
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
@@ -11,9 +11,131 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+#[cfg_attr(test, derive(Clone))]
+enum Body {
+    Ready(Arc<PreparedEnvelope>),
+    Packed(Box<[u8]>),
+}
+
+impl Body {
+    fn unpack(bytes: &[u8]) -> Result<PreparedEnvelope> {
+        let raw = lz4_flex::decompress_size_prepended(bytes)
+            .map_err(|_| WriterError::PublicationInvalid)?;
+        fyrr_core::parse_contract(&raw).map_err(|_| WriterError::PublicationInvalid)
+    }
+
+    // Only units reached by the original selection loop need weighing.
+    // Keep the decoded body for commit if this unit fits.
+    fn for_weighing(&mut self) -> Result<&PreparedEnvelope> {
+        if let Self::Packed(bytes) = self {
+            *self = Self::Ready(Arc::new(Self::unpack(bytes)?));
+        }
+        let Self::Ready(e) = self else { unreachable!() };
+        Ok(e)
+    }
+
+    fn into_owned(self) -> Result<PreparedEnvelope> {
+        match self {
+            Self::Ready(e) => Ok(Arc::unwrap_or_clone(e)),
+            // Initial training and some authorization reads bypass weighing.
+            Self::Packed(bytes) => Self::unpack(&bytes),
+        }
+    }
+}
+
+/// Fields needed before selection reaches this envelope's unit.
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct Candidate {
+    envelope_id: String,
+    source_id: String,
+    kind: SyncKind,
+    previous: Option<String>,
+    lease_generation: u64,
+    sequence: u64,
+    rejection_generation: u32,
+    created_at: chrono::DateTime<chrono::Utc>,
+    complete: bool,
+    part: bool,
+    trains: bool,
+    publishes: bool,
+    body: Body,
+}
+
+impl Candidate {
+    fn new(e: Arc<PreparedEnvelope>, raw: Option<&[u8]>) -> Self {
+        Self {
+            envelope_id: e.envelope_id.clone(),
+            source_id: e.source_id.clone(),
+            kind: e.kind,
+            previous: e.previous.clone(),
+            lease_generation: e.lease_generation,
+            sequence: e.sequence,
+            rejection_generation: e.rejection_generation,
+            created_at: e.created_at,
+            complete: crate::apply::complete_read(&e),
+            part: group::part_before(&e).is_some(),
+            trains: matches!(&e.payload, EnvelopePayload::Content(p) if !p.fragments.is_empty()),
+            publishes: publishes(&e),
+            // Pack the GET itself. Re-encoding rounds created_at to microseconds.
+            body: if let Some(raw) = raw
+                && raw.len() as u64 <= fyrr_core::limits::MAX_ENVELOPE_BYTES
+                && let packed = lz4_flex::compress_prepend_size(raw)
+                && packed.len() < raw.len()
+            {
+                Body::Packed(packed.into_boxed_slice())
+            } else {
+                Body::Ready(e)
+            },
+        }
+    }
+
+    fn part_before(&self) -> Option<&String> {
+        self.previous.as_ref().filter(|_| self.part)
+    }
+}
+
+impl Link for Candidate {
+    fn read(_: &Config, e: Arc<PreparedEnvelope>) -> Self {
+        Self::new(e, None)
+    }
+    fn uncached(_: &Config, e: Arc<PreparedEnvelope>, raw: &[u8]) -> Self {
+        Self::new(e, Some(raw))
+    }
+    fn id(&self) -> &str {
+        &self.envelope_id
+    }
+    fn source_id(&self) -> &str {
+        &self.source_id
+    }
+    fn kind(&self) -> SyncKind {
+        self.kind
+    }
+    fn previous(&self) -> Option<&String> {
+        self.previous.as_ref()
+    }
+    fn lease_generation(&self) -> u64 {
+        self.lease_generation
+    }
+}
+
+impl Waiting for Candidate {
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    fn rejection_generation(&self) -> u32 {
+        self.rejection_generation
+    }
+    fn created_at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.created_at
+    }
+    fn complete_read(&self) -> bool {
+        self.complete
+    }
+}
+
 pub(crate) async fn commit_group(
     config: &Config,
-    pending: Vec<Arc<PreparedEnvelope>>,
+    pending: Vec<Candidate>,
     head: &ServingHead,
     policy: &PolicyArtifact,
 ) -> Result<Vec<PreparedEnvelope>> {
@@ -23,7 +145,7 @@ pub(crate) async fn commit_group(
 
 pub(crate) fn select_group(
     config: &Config,
-    mut pending: Vec<Arc<PreparedEnvelope>>,
+    mut pending: Vec<Candidate>,
     head: &ServingHead,
     policy: &PolicyArtifact,
     taken: &Taken,
@@ -54,11 +176,9 @@ pub(crate) fn select_group(
     // all stay pending. They are judged at once, so that the newest members
     // snapshot is served, every rejection is recorded and a commit with nothing
     // else to do writes nothing.
-    let trains = pending
-        .iter()
-        .any(|e| matches!(&e.payload, EnvelopePayload::Content(p) if !p.fragments.is_empty()));
-    if trains || !pending.iter().any(|e| publishes(e)) {
-        return Ok(owned(pending));
+    let trains = pending.iter().any(|e| e.trains);
+    if trains || !pending.iter().any(|e| e.publishes) {
+        return owned(pending);
     }
     // Content that only deletes is bounded: the authorization that waits and
     // content that publishes nothing never fill its group and are committed with
@@ -68,19 +188,17 @@ pub(crate) fn select_group(
     let (waiting, content): (Vec<_>, Vec<_>) =
         pending.into_iter().partition(|e| e.kind.is_authorization());
     let mut group = select_from_sorted(config, content, head)?;
-    group.extend(owned(waiting));
+    group.extend(owned(waiting)?);
     Ok(group)
 }
 
-// Only the selected group needs owned bodies. A body outside the cache
-// has a single owner and moves into the group without a copy.
-fn owned(group: Vec<Arc<PreparedEnvelope>>) -> Vec<PreparedEnvelope> {
-    group.into_iter().map(Arc::unwrap_or_clone).collect()
+fn owned(group: Vec<Candidate>) -> Result<Vec<PreparedEnvelope>> {
+    group.into_iter().map(|e| e.body.into_owned()).collect()
 }
 
 /// Orders `pending` by priority, then by source, rotated by `rotation`, then by
 /// sequence.
-fn sort_for_selection(pending: &mut [Arc<PreparedEnvelope>], unresolved: &[String], rotation: u64) {
+fn sort_for_selection(pending: &mut [Candidate], unresolved: &[String], rotation: u64) {
     let order: HashMap<String, usize> = pending
         .iter()
         .map(|e| e.source_id.clone())
@@ -156,28 +274,21 @@ impl SlotIndex {
     }
 }
 
-fn take_slots(
-    slots: &mut [Option<Arc<PreparedEnvelope>>],
-    indices: &[usize],
-    out: &mut Vec<Arc<PreparedEnvelope>>,
-) {
+fn take_slots(slots: &mut [Option<Candidate>], indices: &[usize], out: &mut Vec<Candidate>) {
     let start = out.len();
     out.extend(indices.iter().filter_map(|&idx| slots[idx].take()));
     out[start..].sort_by_key(|e| e.sequence);
 }
 
 /// The envelope of a slot that no group has taken yet.
-fn untaken(slots: &[Option<Arc<PreparedEnvelope>>], idx: usize) -> &PreparedEnvelope {
+fn untaken(slots: &[Option<Candidate>], idx: usize) -> &Candidate {
     slots[idx]
         .as_ref()
         .unwrap_or_else(|| unreachable!("slot {idx} is taken"))
 }
 
 /// Drops the taken slots at the front of `queue` and returns the first left.
-fn first_untaken(
-    queue: &mut VecDeque<usize>,
-    slots: &[Option<Arc<PreparedEnvelope>>],
-) -> Option<usize> {
+fn first_untaken(queue: &mut VecDeque<usize>, slots: &[Option<Candidate>]) -> Option<usize> {
     while queue.front().is_some_and(|&i| slots[i].is_none()) {
         queue.pop_front();
     }
@@ -189,7 +300,7 @@ fn first_untaken(
 /// re-partitioning `pending`.
 fn select_from_sorted(
     config: &Config,
-    pending: Vec<Arc<PreparedEnvelope>>,
+    pending: Vec<Candidate>,
     head: &ServingHead,
 ) -> Result<Vec<PreparedEnvelope>> {
     let n = pending.len();
@@ -213,7 +324,7 @@ fn select_from_sorted(
             }
             Some(SlotIndex::Many(list)) => list.push(idx),
         }
-        if let Some(before) = group::part_before(envelope) {
+        if let Some(before) = envelope.part_before() {
             by_part_before.entry(before.clone()).or_default().push(idx);
         }
         if envelope.kind == SyncKind::Permissions {
@@ -223,9 +334,9 @@ fn select_from_sorted(
                 .push_back(idx);
         }
     }
-    let mut slots: Vec<Option<Arc<PreparedEnvelope>>> = pending.into_iter().map(Some).collect();
-    let weighs = |e: &PreparedEnvelope| head.content.is_some() || publishes(e);
-    let mut group: Vec<Arc<PreparedEnvelope>> = Vec::new();
+    let mut slots: Vec<Option<Candidate>> = pending.into_iter().map(Some).collect();
+    let weighs = |e: &Candidate| head.content.is_some() || e.publishes;
+    let mut group: Vec<Candidate> = Vec::new();
     let mut rows = 0u64;
     let mut bytes = 0u64;
     let mut envelopes = 0u64;
@@ -324,7 +435,7 @@ fn select_from_sorted(
                             continue;
                         };
                         ids.push(envelope.envelope_id.as_str());
-                        if crate::apply::complete_read(envelope) {
+                        if envelope.complete {
                             break;
                         }
                     }
@@ -362,11 +473,13 @@ fn select_from_sorted(
         let (mut next_rows, mut next_bytes, mut next_envelopes, mut over) =
             (0u64, 0u64, 0u64, false);
         for &idx in &unit_slots {
-            let envelope = untaken(&slots, idx);
+            let envelope = slots[idx]
+                .as_mut()
+                .unwrap_or_else(|| unreachable!("slot {idx} is taken"));
             if !weighs(envelope) {
                 continue;
             }
-            let (work, size) = envelope_work(config, envelope)?;
+            let (work, size) = envelope_work(config, envelope.body.for_weighing()?)?;
             over |= work > fyrr_storage::group_max_rows()
                 || size > config.writer.commit.group_max_bytes.as_u64();
             next_rows = next_rows.saturating_add(work);
@@ -415,7 +528,7 @@ fn select_from_sorted(
         }
     }
     drop(slots);
-    Ok(owned(group))
+    owned(group)
 }
 
 pub(super) fn envelope_work(config: &Config, envelope: &PreparedEnvelope) -> Result<(u64, u64)> {
@@ -624,8 +737,29 @@ mod tests {
 
         let select_from_sorted =
             |config: &Config, pending: Vec<PreparedEnvelope>, head: &ServingHead| {
-                super::select_from_sorted(config, pending.into_iter().map(Arc::new).collect(), head)
+                super::select_from_sorted(
+                    config,
+                    pending
+                        .into_iter()
+                        .map(|e| Candidate::read(config, Arc::new(e)))
+                        .collect(),
+                    head,
+                )
             };
+        // A cache miss keeps the exact input, including sub-microsecond timestamps.
+        let raw = include_str!("../../../../fixtures/contracts/prepared-envelope/content.json")
+            .replace(".000000Z", ".123456789Z");
+        let raw = raw.as_bytes();
+        let original: PreparedEnvelope = fyrr_core::parse_contract(raw).unwrap();
+        let packed = Candidate::uncached(&config, Arc::new(original.clone()), raw);
+        assert!(matches!(packed.body, Body::Packed(_)));
+        assert_eq!(owned(vec![packed.clone()]).unwrap(), vec![original.clone()]);
+        let cached = Candidate::read(&config, Arc::new(base_envelope(SyncKind::Content, "b", 1)));
+        let group =
+            super::select_from_sorted(&config, vec![packed, cached], &published_head).unwrap();
+        assert_eq!(group[0], original);
+        assert_eq!(group.len(), 2);
+
         let ids_of = |envelopes: Vec<PreparedEnvelope>| -> Vec<String> {
             envelopes.into_iter().map(|e| e.envelope_id).collect()
         };

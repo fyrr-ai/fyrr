@@ -93,13 +93,14 @@ impl Read {
 
     /// Keeps what was read of the object listed as `object`: its body, unless the drain
     /// does not need it (`passed`) or it is past the bound, and the e-tag of the read.
+    /// Returns whether the cache kept the body.
     pub(super) fn hold(
         &mut self,
         object: &object_store::ObjectMeta,
         read: &fyrr_storage::Held<Arc<PreparedEnvelope>>,
         taken: bool,
         passed: bool,
-    ) {
+    ) -> bool {
         let envelope = &read.value;
         self.forget(&object.location);
         let bytes = self.bytes.saturating_add(object.size);
@@ -112,20 +113,22 @@ impl Read {
             self.bytes = bytes;
             Kept::Body(Arc::clone(envelope))
         };
+        let cached = matches!(held, Kept::Body(_));
         let entry = Entry {
             e_tag: read.e_tag.clone(),
             size: object.size,
             kept: held,
         };
         (self.envelopes).insert(object.location.clone(), entry);
+        cached
     }
 }
 
 /// [`pending`], with the policy of `head` when the caller has read it, reading only
 /// what `read` does not tell of the listing; with `authorization`, only the
 /// authorization envelopes, a partial read that leaves the pending gauge as it is.
-/// The drain shares bodies with `read` through selection. The idle check
-/// keeps only its projection beyond what `read` holds.
+/// The drain shares cached bodies and packs uncached candidates in memory.
+/// The idle check keeps only its projection beyond what `read` holds.
 pub(super) async fn pending_of<L: Waiting>(
     config: &Config,
     head: &ServingHead,
@@ -160,7 +163,7 @@ pub(super) async fn pending_of<L: Waiting>(
         .cloned()
         .collect();
     let mut foreign = false;
-    let (fresh, unreadable) = read_envelopes_held(config, &unread, |path, held| {
+    let (fresh, unreadable) = read_envelopes_held(config, &unread, |path, held, raw| {
         let envelope = &held.value;
         // Nothing is held from the first one of another namespace on.
         foreign |= envelope.namespace != config.namespace.name;
@@ -174,8 +177,15 @@ pub(super) async fn pending_of<L: Waiting>(
             value: Arc::new(held.value),
             e_tag: held.e_tag,
         };
-        read.hold(&listed[path], &held, taken, passed);
-        (path.clone(), (!passed).then(|| L::read(config, held.value)))
+        let cached = read.hold(&listed[path], &held, taken, passed);
+        let link = (!passed).then(|| {
+            if cached {
+                L::read(config, held.value)
+            } else {
+                L::uncached(config, held.value, raw)
+            }
+        });
+        (path.clone(), link)
     })
     .await?;
     if foreign {
@@ -318,14 +328,14 @@ pub(crate) async fn read_envelopes_with<T>(
     listed: &[object_store::ObjectMeta],
     mut keep: impl FnMut(&Path, PreparedEnvelope) -> T,
 ) -> Result<(Vec<T>, BTreeSet<String>)> {
-    read_envelopes_held(config, listed, |path, held| keep(path, held.value)).await
+    read_envelopes_held(config, listed, |path, held, _| keep(path, held.value)).await
 }
 
 /// [`read_envelopes_with`], each envelope with the e-tag of the GET that read it.
 pub(super) async fn read_envelopes_held<T>(
     config: &Config,
     listed: &[object_store::ObjectMeta],
-    mut keep: impl FnMut(&Path, fyrr_storage::Held<PreparedEnvelope>) -> T,
+    mut keep: impl FnMut(&Path, fyrr_storage::Held<PreparedEnvelope>, &[u8]) -> T,
 ) -> Result<(Vec<T>, BTreeSet<String>)> {
     let (store, _) = namespace_store(config)?;
     let store = store.as_ref();
@@ -337,13 +347,23 @@ pub(super) async fn read_envelopes_held<T>(
         rest = after;
         let read = futures::future::join_all(
             run.iter()
-                .map(|object| fyrr_storage::Held::read(store, &object.location)),
+                .map(|object| fyrr_storage::read_held_bytes(store, &object.location)),
         )
         .await;
         for (object, envelope) in run.iter().zip(read) {
             let path = &object.location;
-            match envelope {
-                Ok(envelope) => envelopes.push(keep(path, envelope)),
+            let raw = envelope?;
+            let bytes = raw.value.as_ref();
+            match fyrr_storage::parse_stored(bytes, fyrr_storage::StorageError::PublicationInvalid)
+            {
+                Ok(value) => envelopes.push(keep(
+                    path,
+                    fyrr_storage::Held {
+                        value,
+                        e_tag: raw.e_tag,
+                    },
+                    bytes,
+                )),
                 Err(fyrr_storage::StorageError::PublicationInvalid) => {
                     crate::telemetry::envelope_unreadable(path);
                     if let Some(id) = envelope_id_of(path) {

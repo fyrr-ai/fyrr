@@ -24,6 +24,14 @@ pub(crate) async fn stored_link(
     root: &Path,
     id: &str,
 ) -> Result<Option<PreparedEnvelope>> {
+    Ok(stored_link_bytes(store, root, id).await?.map(|(e, _)| e))
+}
+
+pub(crate) async fn stored_link_bytes(
+    store: &dyn ObjectStore,
+    root: &Path,
+    id: &str,
+) -> Result<Option<(PreparedEnvelope, impl AsRef<[u8]>)>> {
     let path = root.clone().join("envelopes").join(format!("{id}.json"));
     let object = match store.get(&path).await {
         Ok(object) => object,
@@ -35,7 +43,7 @@ pub(crate) async fn stored_link(
         .await
         .map_err(|_| WriterError::StorageUnavailable)?;
     match fyrr_core::parse_contract::<PreparedEnvelope>(&bytes) {
-        Ok(envelope) if envelope.envelope_id == id => Ok(Some(envelope)),
+        Ok(envelope) if envelope.envelope_id == id => Ok(Some((envelope, bytes))),
         _ => Err(WriterError::PublicationInvalid),
     }
 }

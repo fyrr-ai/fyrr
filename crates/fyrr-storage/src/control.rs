@@ -33,26 +33,43 @@ pub struct Held<T> {
     pub e_tag: Option<String>,
 }
 
+/// Keep the ETag with the exact bytes from that GET. A caller reading a run of
+/// objects can then parse and release each one before decoding the next.
+#[cfg(feature = "writer-support")]
+pub async fn read_held_bytes(
+    store: &dyn ObjectStore,
+    path: &Path,
+) -> Result<Held<impl AsRef<[u8]>>, StorageError> {
+    let result = store
+        .get(path)
+        .await
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    held_bytes(result).await
+}
+
+#[cfg(feature = "writer-support")]
+async fn held_bytes(
+    result: object_store::GetResult,
+) -> Result<Held<impl AsRef<[u8]>>, StorageError> {
+    let e_tag = result.meta.e_tag.clone();
+    let value = result
+        .bytes()
+        .await
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    Ok(Held { value, e_tag })
+}
+
 #[cfg(feature = "writer-support")]
 impl<T: Contract> Held<T> {
     /// The object at `path`, in one GET, as [`read_contract`] reads it.
     pub async fn read(store: &dyn ObjectStore, path: &Path) -> Result<Self, StorageError> {
-        let result = store
-            .get(path)
-            .await
-            .map_err(|_| StorageError::StorageUnavailable)?;
-        Self::of(result).await
+        Self::parse(read_held_bytes(store, path).await?)
     }
 
-    async fn of(result: object_store::GetResult) -> Result<Self, StorageError> {
-        let e_tag = result.meta.e_tag.clone();
-        let bytes = result
-            .bytes()
-            .await
-            .map_err(|_| StorageError::StorageUnavailable)?;
+    fn parse(raw: Held<impl AsRef<[u8]>>) -> Result<Self, StorageError> {
         Ok(Self {
-            value: parse_stored(&bytes, StorageError::PublicationInvalid)?,
-            e_tag,
+            value: parse_stored(raw.value.as_ref(), StorageError::PublicationInvalid)?,
+            e_tag: raw.e_tag,
         })
     }
 
@@ -77,7 +94,7 @@ impl<T: Contract> Held<T> {
             ..Default::default()
         };
         match store.get_opts(path, options).await {
-            Ok(result) => *self = Self::of(result).await?,
+            Ok(result) => *self = Self::parse(held_bytes(result).await?)?,
             Err(object_store::Error::NotModified { .. }) => {}
             Err(_) => return Err(StorageError::StorageUnavailable),
         }
