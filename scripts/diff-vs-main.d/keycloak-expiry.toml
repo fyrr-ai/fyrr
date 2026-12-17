@@ -1,0 +1,22 @@
+# The first count outlives the token. Accept the most recently issued
+# token on each side so we can compare the same publication across renewal.
+[fixture]
+sources = false
+keycloak = { users = 4, groups = 1, token_seconds = 3 }
+
+[[step]]
+name = "create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "read across expiry"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/users/count$", do = "delay", seconds = 3.25 }]
+want = 0
+
+[[expect]]
+match = '^read across expiry \| keycloak\.POST token: 1 -> 2$'
+why = "The service account refreshes once after the first token expires."

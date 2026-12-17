@@ -318,7 +318,9 @@ class Keycloak(http.server.ThreadingHTTPServer):
     each (`g000c0`…, without children), and user N in groups N % groups and
     7N % groups. Each membership request is answered `delay_ms` late, and each
     read of a group's children `group_delay_ms` late; the service pulls every
-    `sync_interval` (15 min unless given). A step's `keycloak_events` change it, delay or refuse a
+    `sync_interval` (15 min unless given). With `token_seconds`, the provider
+    issues service account tokens and reports that lifetime in seconds. A
+    step's `keycloak_events` change it, delay or refuse a
     request while the pull runs; its requests are counted by kind, and its
     membership reads measured: the most users read at once and the most earlier
     users unfinished when a user's reads start (`keycloak.users in flight`,
@@ -358,6 +360,8 @@ class Keycloak(http.server.ThreadingHTTPServer):
         self.delay = realm.get("delay_ms", 0) / 1000
         self.group_delay = realm.get("group_delay_ms", 0) / 1000
         self.sync_interval = realm.get("sync_interval", "15m")
+        self.token_seconds = realm.get("token_seconds")
+        self.token_number = 0
         self.counts = collections.Counter()
         self.events = []
         self.reads = {}
@@ -434,6 +438,25 @@ class KeycloakHandler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass  # a pull that failed dropped the reads it no longer needs
 
+    def do_POST(self):
+        if (
+            self.path != "/realms/diff/protocol/openid-connect/token"
+            or not self.server.token_seconds
+        ):
+            return self.reply(404, {})
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        if urllib.parse.parse_qs(data.decode()) != {
+            "client_id": ["diff-client"],
+            "grant_type": ["client_credentials"],
+            "client_secret": ["diff-fixture-token"],
+        }:
+            return self.reply(401, {})
+        with self.server.lock:
+            self.server.counts["POST token"] += 1
+            self.server.token_number += 1
+            token = f"fixture-{self.server.token_number}"
+        self.reply(200, {"access_token": token, "expires_in": self.server.token_seconds})
+
     def do_GET(self):
         started = time.monotonic()
         url = urllib.parse.urlsplit(self.path)
@@ -447,6 +470,11 @@ class KeycloakHandler(http.server.BaseHTTPRequestHandler):
         fail = duplicate = False
         removed = []
         with server.lock:
+            if (
+                server.token_seconds
+                and self.headers.get("Authorization") != f"Bearer fixture-{server.token_number}"
+            ):
+                return self.reply(401, {})
             step = server.steps
             server.counts[f"GET {kind}"] += 1
             for event in server.events:
@@ -1096,6 +1124,8 @@ fixture = "{self.root / "input.json"}"
                     "credentials = { env = 'FYRR_TEST_KEYCLOAK_TOKEN' }\n"
                     f"sync_interval = '{self.keycloak.sync_interval}'\n"
                 )
+                if self.keycloak.token_seconds:
+                    config += "client_id = 'diff-client'\n"
             path = directory / "fyrr.toml"
             path.write_text(config)
             configs[host] = path
@@ -2215,7 +2245,15 @@ SCENARIO = {
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
         "keycloak": dict.fromkeys(
-            ["users", "groups", "children", "delay_ms", "group_delay_ms", "sync_interval"]
+            [
+                "users",
+                "groups",
+                "children",
+                "delay_ms",
+                "group_delay_ms",
+                "sync_interval",
+                "token_seconds",
+            ]
         ),
         "fake": {"script": None, "source": None, "env": None},
     },

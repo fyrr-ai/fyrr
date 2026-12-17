@@ -135,12 +135,14 @@ replacing `snapshot_file` atomically, and install exports in source order.
 An older file installed last can restore a revoked grant. The writer does
 not use `built_at` to order files.
 
-A pull uses one access token and does not refresh it mid-read. Its remaining
-lifetime must exceed the read duration; increasing `--timeout` does not
-extend that lifetime. With `client_id`, configure the service-account
-client's token lifespan in Keycloak for the expected read duration. The
-short-lived admin-token example suits small realms. Partial or failed
-pulls publish no directory snapshot.
+With `client_id`, the writer uses the service account to request a new
+access token once the positive `expires_in` lifetime returned by Keycloak
+has elapsed since receipt. Concurrent pages share that exchange. A request
+that returns `401` after expiry can retry once. An earlier `401` or any
+`403` fails the pull. The original `--timeout` covers all exchanges.
+
+A token supplied directly or issued without a usable lifetime must last
+for the whole read. Partial or failed pulls publish no directory snapshot.
 
 ### Other directory providers
 
