@@ -213,7 +213,11 @@ impl KeycloakRead {
     /// the pull reads no other, and a realm's full representations would be
     /// held for the whole pull.
     async fn pages(&self, parts: &[&str], keep: &[&str]) -> Result<Vec<Value>> {
-        let url = append(&self.base, parts)?;
+        let mut url = append(&self.base, parts)?;
+        // We walk every child page. Keycloak can skip counting each group's children.
+        if matches!(parts, ["groups"] | ["groups", _, "children"]) {
+            url.query_pairs_mut().append_pair("subGroupsCount", "false");
+        }
         let mut result = Vec::new();
         loop {
             let page = self.page(&url, result.len(), keep).await?;
@@ -589,6 +593,21 @@ pub(crate) async fn pull_until(
     timeout: std::time::Duration,
     stop: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<Option<Value>> {
+    pull_during(config, timeout, stop, |_, _| std::future::ready(())).await
+}
+
+/// Lend the pull's lease to the local committer for the duration of a Keycloak read.
+/// Once the read ends, finish any group already in progress before taking the head
+/// from which to publish the directory. Both steps use the same fencing token.
+pub(crate) async fn pull_during<F: std::future::Future<Output = ()>>(
+    config: &Config,
+    timeout: std::time::Duration,
+    stop: Option<&tokio_util::sync::CancellationToken>,
+    writes: impl FnOnce(
+        std::sync::Arc<crate::lease::LeaseGuard>,
+        tokio_util::sync::CancellationToken,
+    ) -> F,
+) -> Result<Option<Value>> {
     // The namespace lease is held from before the read until its publication, so
     // an older read can never publish after a newer one and restore a grant that
     // the newer one revoked.
@@ -601,14 +620,32 @@ pub(crate) async fn pull_until(
                 _ => Err(WriterError::DirectoryPullUnsupported),
             }
         };
-        let read = tokio::time::timeout(timeout, read);
-        let read = match stop {
-            Some(stop) => tokio::select! {
-                read = read => read,
-                () = stop.cancelled() => return Ok(None),
-            },
-            None => read.await,
+        let reading = async {
+            let read = tokio::time::timeout(timeout, read);
+            match stop {
+                Some(stop) => tokio::select! {
+                    read = read => Some(read),
+                    () = stop.cancelled() => None,
+                },
+                None => Some(read.await),
+            }
         };
+        let result = if config.identity.directory.provider == DirectoryProvider::Keycloak {
+            let done = tokio_util::sync::CancellationToken::new();
+            let (result, ()) = tokio::join!(
+                biased;
+                async {
+                    let result = reading.await;
+                    done.cancel();
+                    result
+                },
+                writes(lease.clone(), done.clone()),
+            );
+            result
+        } else {
+            reading.await
+        };
+        let Some(read) = result else { return Ok(None) };
         let mut snapshot = read.map_err(|_| WriterError::DirectoryPullTimeout)??;
         // When the directory was read where it comes from: a Keycloak read
         // when it started, a snapshot file when it was built, by its
@@ -1082,16 +1119,19 @@ mod tests {
         let hasher = Hasher::new(&config);
         let entry = |id: &str| serde_json::json!({"id": id});
         // Valid two-level tree: g0 -> [g0c0, g0c1], g1 -> [g1c0].
-        let (api, server) = api_of(move |path, _| match path {
+        let (api, server) = api_of(move |path, query| match path {
+            _ if query.get("subGroupsCount").map(String::as_str) != Some("false") => {
+                (400, Value::Null)
+            }
+            "/groups" => (200, serde_json::json!([entry("g0"), entry("g1")])),
             "/groups/g0/children" => (200, serde_json::json!([entry("g0c0"), entry("g0c1")])),
             "/groups/g1/children" => (200, serde_json::json!([entry("g1c0")])),
             _ => (200, serde_json::json!([])),
         })
         .await;
         let mut edges = 0;
-        let groups = read_groups(&api, &hasher, vec![entry("g0"), entry("g1")], &mut edges)
-            .await
-            .unwrap();
+        let top = api.pages(&["groups"], GROUP_FIELDS).await.unwrap();
+        let groups = read_groups(&api, &hasher, top, &mut edges).await.unwrap();
         server.abort();
         assert_eq!(groups.len(), 5);
         assert_eq!(edges, 3);

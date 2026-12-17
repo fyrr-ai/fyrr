@@ -463,6 +463,19 @@ pub(crate) async fn direct(
     stop: &AtomicBool,
     contended: &Contended<'_>,
 ) -> Result<Tick> {
+    direct_with(config, queue, one_group, stop, contended, None).await
+}
+
+/// As `direct`, borrowing the directory pull's lease when it is already held.
+/// The pull remains responsible for renewal and release.
+pub(crate) async fn direct_with(
+    config: &Config,
+    queue: &mut Queue,
+    one_group: bool,
+    stop: &AtomicBool,
+    contended: &Contended<'_>,
+    borrowed: Option<Arc<LeaseGuard>>,
+) -> Result<Tick> {
     let name = &config.namespace.name;
     let asked = match queue.asked.take() {
         Some(asked) => asked.take().await,
@@ -478,40 +491,46 @@ pub(crate) async fn direct(
             maintenance: Due::default(),
         });
     }
-    let (held, since) = match asked {
-        Some((held, since)) => (Ok(held), since),
-        None => {
-            let since = Instant::now();
-            (Held::acquire(config).await, since)
-        }
-    };
+    let since = asked
+        .as_ref()
+        .map_or_else(Instant::now, |(_, since)| *since);
     let turn = queue.begin(since);
-    let until = if one_group { since } else { turn };
+    let groups = Groups {
+        until: if one_group { since } else { turn },
+        stop,
+        contended,
+    };
     let mut begun = Vec::new();
     let mut published = None;
     let mut uncertain = false;
-    let result = match held {
-        Ok(held) => {
-            held.with(|lease| {
-                let (queue, begun, published, uncertain) =
-                    (&mut *queue, &mut begun, &mut published, &mut uncertain);
-                async move {
-                    let groups = Groups {
-                        until,
-                        stop,
-                        contended,
-                    };
-                    publish_groups(config, &lease, queue, begun, published, uncertain, groups).await
-                }
-            })
-            .await
+    let publish = {
+        let (queue, begun, published, uncertain) =
+            (&mut *queue, &mut begun, &mut published, &mut uncertain);
+        move |lease: Arc<LeaseGuard>| async move {
+            publish_groups(config, &lease, queue, begun, published, uncertain, groups).await
         }
-        Err(error) => Err(error),
     };
-    if result.as_ref().err() == Some(&WriterError::CommitterBusy) {
-        let asked = Asked::new(config, &queue.wake, queue.also.as_ref());
-        queue.asked = Some(asked);
-    }
+    let result = if let Some(lease) = borrowed {
+        debug_assert!(asked.is_none());
+        if let Ok(head) = lease.head().await {
+            crate::sidecars::after_acquire(config, &head);
+        }
+        publish(lease).await
+    } else {
+        let held = match asked {
+            Some((held, _)) => Ok(held),
+            None => Held::acquire(config).await,
+        };
+        let result = match held {
+            Ok(held) => held.with(publish).await,
+            Err(error) => Err(error),
+        };
+        if result.as_ref().err() == Some(&WriterError::CommitterBusy) {
+            let asked = Asked::new(config, &queue.wake, queue.also.as_ref());
+            queue.asked = Some(asked);
+        }
+        result
+    };
     settle(config, name, queue, begun, published, uncertain, result).await
 }
 
@@ -609,6 +628,7 @@ async fn publish_groups(
     }: Groups<'_>,
 ) -> Result<Tick> {
     let (store, root) = namespace_store(config)?;
+    let before = lease.publications().await;
     let initial = lease.head().await?;
     // The namespace as it is now, which decides whatever the requests saw.
     let policy = rewritable_policy(config, store.as_ref(), &root, &initial).await?;
@@ -683,7 +703,7 @@ async fn publish_groups(
         Due::default()
     };
     Ok(Tick {
-        published: lease.published().await,
+        published: lease.publications().await != before,
         maintenance,
     })
 }

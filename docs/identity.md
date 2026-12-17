@@ -123,7 +123,17 @@ its connection or is answered 5xx or 429 is tried 3 more times, after 0.25 s,
 0.5 s and 1 s (or `Retry-After`, capped at 30 s, when sent), before it fails
 the pull. The whole pull, retries included, uses `--timeout` (default `10m`).
 
-Keycloak membership reads can miss changes during a pull; see [source revocation timing](security.md#source-polling).
+Keycloak counts can detect a short page but cannot give all requests a
+common point in time. If a group moves from user A to user B after the
+writer checks A and before it reads B, the publication can grant the group
+to both users until the next successful pull. See
+[source revocation timing](security.md#source-polling).
+
+If membership must come from one revision, use the `snapshot` provider
+with a consistent export from the source. Finish writing the file before
+replacing `snapshot_file` atomically, and install exports in source order.
+An older file installed last can restore a revoked grant. The writer does
+not use `built_at` to order files.
 
 A pull uses one access token and does not refresh it mid-read. Its remaining
 lifetime must exceed the read duration; increasing `--timeout` does not

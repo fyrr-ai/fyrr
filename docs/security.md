@@ -202,8 +202,12 @@ of that source that reads the changed rights and a commit publishes them;
 Keycloak membership changes similarly need a successful directory pull and
 commit. A pull reads the memberships of up to 16 users at once, so a change
 that lands during a pull may reach a user only at the next pull: that user's
-reads can run up to 15 users ahead of user order. Sync intervals alone provide
-no end-to-end wall-clock bound.
+reads can run up to 15 users ahead of user order. During a scheduled
+Keycloak read, the service can publish document writes with the previous
+directory in effect. A revocation waits for the write group already in
+progress when the read finishes. The service publishes the directory
+before starting another group. Sync intervals alone provide no end-to-end
+wall-clock bound.
 
 ## Canonical directory
 
