@@ -13,7 +13,7 @@ pub(super) struct Served {
     pub(super) room_reply: Option<Arc<crate::serve::RoomReply>>,
 }
 impl Served {
-    fn is_live(&self) -> bool {
+    pub(super) fn is_live(&self) -> bool {
         !self.service.is_closed()
     }
     /// The admission of `reader`; every namespace shares the deployment's API keys.

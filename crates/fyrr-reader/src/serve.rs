@@ -132,6 +132,59 @@ struct Job {
     /// a job whose deadline passed or that it left before that.
     queued: Arc<std::sync::atomic::AtomicBool>,
 }
+#[cfg(test)]
+pub(crate) struct TestJob(Job);
+
+#[cfg(test)]
+impl TestJob {
+    pub(crate) fn answer_json(self, body: Vec<u8>) {
+        if let Reply::Json(tx) = self.0.reply {
+            let _ = tx.send(Ok(body));
+        }
+    }
+}
+
+#[cfg(test)]
+impl McpService {
+    pub(crate) fn test_channel() -> (Self, mpsc::Receiver<TestJob>) {
+        let (sender, mut rx) = mpsc::channel(4);
+        let (tx, jobs) = mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                if tx.send(TestJob(job)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (reload, _) = mpsc::channel(1);
+        let (prewarm, _) = mpsc::channel(1);
+        let service = Self {
+            native_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            http: true,
+            instructions: None,
+            sender,
+            cancellations: Default::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            reload,
+            prewarm,
+            publication: Arc::new(tokio::sync::RwLock::new(crate::readiness::Readiness {
+                ready: true,
+                state: crate::generation::GenerationState::WarmReady,
+                publication_id: String::new(),
+                io: Default::default(),
+                preparation_reserved_bytes: 0,
+                minimum_memory_bytes: 0,
+                native_cache_needed_bytes: 0,
+                native_cache_available_bytes: 0,
+                cache_degraded: false,
+                rss_bytes: None,
+                check_failed: false,
+            })),
+        };
+        (service, jobs)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct McpService {
     #[cfg(test)]
