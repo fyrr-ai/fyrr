@@ -7,6 +7,8 @@ pub(crate) struct DensePage<'a> {
     pub top_ten: bool,
 }
 
+const PAGE_LEN: usize = 10;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rescore {
     Fixed,
@@ -334,11 +336,18 @@ pub(super) fn shortlisted(
 /// margins are recall heuristics, not bounds on the quantization error.
 pub(super) fn rescore_prefix(
     ranked: &mut [(u64, f32)],
-    k: usize,
+    retain: usize,
     dimensions: u32,
     rescore: Rescore,
 ) -> usize {
-    let minimum = k * RESCORE_INITIAL;
+    // A standalone page can retain just ten rows. Keep the original ranking
+    // window for the broad cap and the fallback on a zero tenth distance.
+    let window = if rescore == Rescore::TopTen {
+        DENSE_CANDIDATES
+    } else {
+        retain
+    };
+    let minimum = window * RESCORE_INITIAL;
     if rescore == Rescore::Fixed || ranked.len() < minimum {
         return ranked.len();
     }
@@ -347,17 +356,27 @@ pub(super) fn rescore_prefix(
     if !ranked[0].1.is_sign_positive() || !ranked[ranked.len() - 1].1.is_finite() {
         return ranked.len();
     }
-    let cutoff = f64::from(ranked[k - 1].1);
+    let cutoff = f64::from(ranked[window - 1].1);
     if cutoff <= 0.0 {
         return ranked.len();
     }
     let margin = 1.0 + 4.0 / f64::from(dimensions).sqrt();
-    let threshold = if rescore == Rescore::TopTen && ranked[9].1 > 0.0 {
-        // A standalone page needs no fusion scores. Limit broad margins to two
-        // initial windows, keeping one row beyond k to detect an exact tie.
+    let threshold = if rescore == Rescore::TopTen && ranked[PAGE_LEN - 1].1 > 0.0 {
+        let target = f64::from(ranked[PAGE_LEN - 1].1) * margin;
+        let floor = if retain == PAGE_LEN {
+            // Identical vectors can have different estimates. Before shrinking
+            // below the usual window, keep one row outside the margin so a
+            // tied page need not repeat the search.
+            let inside = ranked[..window].partition_point(|&(_, d)| f64::from(d) <= target);
+            (PAGE_LEN * RESCORE_INITIAL).max(inside + 1)
+        } else {
+            window + 1
+        };
         let ceiling = ranked.len().min(2 * minimum);
-        (f64::from(ranked[9].1) * margin)
-            .clamp(f64::from(ranked[k].1), f64::from(ranked[ceiling - 1].1))
+        target.clamp(
+            f64::from(ranked[floor - 1].1),
+            f64::from(ranked[ceiling - 1].1),
+        )
     } else {
         (cutoff * margin).max(f64::from(ranked[minimum - 1].1))
     };
@@ -391,6 +410,7 @@ pub(super) struct ProbeWalk {
     searched: bool,
     widened: bool,
     cut: bool,
+    page_only: bool,
 }
 
 fn observed_dense(telemetry: &mut Telemetry) -> Option<&mut DenseExecution> {
@@ -875,8 +895,7 @@ impl PreparedReader {
         self.authorization()?;
         let eligible = usize::try_from(self.selected_rows().max_len().unwrap_or(0))
             .map_err(|_| StorageUnavailable)?;
-        let wanted = k.min(eligible);
-        if wanted == 0 {
+        if eligible == 0 {
             return Ok((Vec::new(), false));
         }
         let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
@@ -897,10 +916,14 @@ impl PreparedReader {
         let mut query_array = None;
         loop {
             let start = Instant::now();
+            let mut wanted = k.min(eligible);
             let routed = match &mut probes {
                 Some(plan) if self.generation.reservation.warm() => {
                     match self.candidates(vector, k, plan).await {
                         Ok((rows, pool, found, walk)) => {
+                            if walk.page_only {
+                                wanted = PAGE_LEN;
+                            }
                             if let Some(lane) = observed_dense(telemetry) {
                                 lane.probes_widened |= walk.widened;
                                 lane.probes_cut_short |= walk.cut;
@@ -1653,12 +1676,16 @@ impl PreparedReader {
         let (mut ranked, mut pool) =
             shortlisted(candidates.into_iter().collect(), k, shortlist, deepest);
         if ranked.len() == pool && admission.unindexed.iter().next().is_none() {
+            // Only a fully admitted, untuned standalone page can discard the
+            // wider ranking window. A retry restores it with Rescore::Fixed.
+            let page = plan.rescore == Rescore::TopTen && plan.automatic_probes && all_admitted;
             pool = rescore_prefix(
                 &mut ranked,
-                k,
+                if page { PAGE_LEN } else { k },
                 self.published().embedding().dimensions,
                 plan.rescore,
             );
+            walk.page_only = page && pool < shortlist;
             ranked.truncate(pool);
         }
         let found = !ranked.is_empty();

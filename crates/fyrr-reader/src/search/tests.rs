@@ -1642,10 +1642,26 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
     rows[599..602].fill((0, 1.05));
     rows[602..].fill((0, 1.1));
     assert_eq!(page(&mut rows), 602);
+    // A standalone page can read just the ten winning keys. It still needs
+    // the whole margin on a difficult query and every tie at its floor.
+    let auto = |rows: &mut [(u64, f32)]| {
+        rows.reverse();
+        dense::rescore_prefix(rows, 10, 1024, dense::Rescore::TopTen)
+    };
+    assert_eq!(auto(&mut rows), 602);
     assert_eq!(
         dense::rescore_prefix(&mut rows, 75, 1024, dense::Rescore::Window),
         700
     );
+    rows[..10].fill((0, 0.5));
+    rows[10..41].fill((0, 0.75));
+    assert_eq!(auto(&mut rows), 41);
+    assert_eq!(page(&mut rows), 599);
+    // Identical neighbors can have slightly different distance estimates.
+    // Keep a lookahead beyond the margin, including ties on that row.
+    rows[10..40].fill((0, 0.51));
+    rows[40..42].fill((0, 0.75));
+    assert_eq!(auto(&mut rows), 42);
 }
 
 /// The unindexed rows a request selects, counted from the bitmaps, are those a

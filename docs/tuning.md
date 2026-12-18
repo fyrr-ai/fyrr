@@ -419,7 +419,7 @@ defaults of a new namespace, recorded in it and fixed for its life.
 
 ### `[namespace.retrieval]`
 
-A query takes 75 candidates from the dense lane and 200 from the lexical one,
+A hybrid query takes up to 75 candidates from the dense lane and 200 from the lexical one,
 and its answer holds as many of the fused hits as its `limit` asks for (at
 most 75).
 
@@ -494,9 +494,16 @@ relative terms. At 1,024 dimensions the margin is 12.5%.
 A single vector-only search for up to ten results can narrow that window
 on a warm reader. This requires a single source, one record per document
 and no boosts, caps or reranker. For a positive tenth estimated distance
-the reader applies the same relative margin to that distance. It keeps
-at least 76 candidates and stops at 600 unless more candidates tie there.
-The extra row beyond 75 lets the reader detect a tie at the exact cutoff.
+the reader applies the same relative margin to that distance. It stops
+at 600 candidates unless more candidates tie there.
+
+With every stored code readable and no `reader.nprobes` or namespace
+tuning table, the reader keeps at least 40 candidates (four pages of ten).
+When fewer than 76 estimates fit the margin, it includes the next row
+outside the margin to reduce retries on identical vectors. When the pool
+shrinks, it reads keys for the ten best rescored rows and all ties at tenth
+place. A pinned probe count or namespace table keeps the minimum at 76,
+one beyond the 75th row to detect a tie at the exact cutoff.
 Hybrid search and the `/recall` endpoint use the full ranking window.
 
 Both rules keep ties at the chosen boundary. They can miss neighbors when
