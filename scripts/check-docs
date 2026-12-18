@@ -14,8 +14,8 @@ docs/configuration.md, docs/identity.md, docs/tuning.md and
 docs/reader-writer.md: every key of schemas/config.schema.json is
 documented once, in one of them, with its default, `required` or `absent`,
 and its schema range;
-config/fyrr.example.toml and the `config` block of the Helm chart's values
-pass `config check --no-env`; the chart's block listens on its `reader.port`.
+config/fyrr.example.toml, examples/local-cache/cache.toml and the Helm chart's
+`config` block pass `config check --no-env`; the block listens on `reader.port`.
 docs/mcp-tools.md: every tool argument of fixtures/mcp/tools-list.json is
 documented with its schema ranges; the error table equals
 fixtures/mcp/error-codes.json.
@@ -391,22 +391,19 @@ def check_configuration(full=None):
 
     if full is None:
         return
-    example = ROOT / "config/fyrr.example.toml"
-    check = run(
-        full,
-        "--config",
-        str(example),
-        "config",
-        "check",
-        "--no-env",
-        env={**os.environ, "VIRTUAL_ENV": str(ROOT / "connectors/.venv")},
-    )
-    if check.returncode != 0:
-        fail(
-            "config/fyrr.example.toml",
-            f"config check --no-env exits {check.returncode}",
+    for example in ("config/fyrr.example.toml", "examples/local-cache/cache.toml"):
+        check = run(
+            full,
+            "--config",
+            str(ROOT / example),
+            "config",
+            "check",
+            "--no-env",
+            env={**os.environ, "VIRTUAL_ENV": str(ROOT / "connectors/.venv")},
         )
-        print(check.stdout + check.stderr, file=sys.stderr)
+        if check.returncode != 0:
+            fail(example, f"config check --no-env exits {check.returncode}")
+            print(check.stdout + check.stderr, file=sys.stderr)
 
 
 def chart_config():

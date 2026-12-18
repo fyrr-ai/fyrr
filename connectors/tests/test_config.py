@@ -110,12 +110,17 @@ def test_omitted_defaults_are_fresh_for_each_parse_and_schema() -> None:
     first = LocalFilesScope.parse({"paths": ["/srv/a"]})
     schema = LocalFilesScope.json_schema()
     first.include.append("*.secret")
+    first.exclude.append("*.tmp")
     second = LocalFilesScope.parse({"paths": ["/srv/b"]})
     assert second.include == ["**/*"] and second.include is not first.include
+    assert second.exclude == [] and second.exclude is not first.exclude
     assert LocalFilesScope.json_schema() == schema
     assert schema["properties"]["include"]["default"] == ["**/*"]
+    assert schema["properties"]["exclude"]["default"] == []
     # An explicit value is still converted to a tuple.
-    assert LocalFilesScope.parse({"paths": ["/srv"], "include": ["*.md"]}).include == ("*.md",)
+    parsed = LocalFilesScope.parse({"paths": ["/srv"], "include": ["*.md"], "exclude": [".git/**"]})
+    assert parsed.include == ("*.md",)
+    assert parsed.exclude == (".git/**",)
 
     class Inner(ConfigModel):
         tags: list[str] = setting(description="Tags", default_factory=lambda: ["a"])

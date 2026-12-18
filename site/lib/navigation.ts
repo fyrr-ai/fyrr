@@ -8,6 +8,11 @@ export const navigation = [
         "Two folders, one toy model, no accounts. Ada still cannot read payroll."
       ],
       [
+        "local-cache.md",
+        "Local cache with Docker Compose",
+        "Search a folder in another language. The index and model stay on your machine."
+      ],
+      [
         "architecture.md",
         "How fyrr works",
         "A writer, a reader and a bucket walk into a bar. Nobody brings a database."

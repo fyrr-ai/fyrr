@@ -1,9 +1,12 @@
 # Quickstart
 
 Index a Markdown folder on your machine, then search and fetch it from
-Claude Code over MCP. No accounts or embedding keys are needed. With Docker,
-[use the published image](#fastest-the-published-image) and skip the build.
-The first build downloads dependencies. You need Linux (x86-64 or aarch64), git, curl,
+Claude Code over MCP. No accounts or embedding keys are needed. For automatic
+updates and multilingual search on your CPU, use the
+[local cache with Docker Compose](local-cache.md).
+For a one-time import with toy embeddings, [use the published image](#fastest-the-published-image).
+
+Building from source downloads dependencies. You need Linux (x86-64 or aarch64), git, curl,
 openssl, Python 3.11+, rustup, uv, a C compiler (GCC 12+ or Clang 6+), jq, binutils and
 about 10 GiB free. Install Claude Code before connecting the client.
 Clone below, or use an existing checkout. Run the remaining commands from

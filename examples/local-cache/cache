@@ -1,0 +1,75 @@
+#!/bin/sh
+# Share one private identity between the scheduler and every stdio reader.
+set -eu
+if [ "$#" -eq 1 ] && [ "$1" = health ]; then
+    # Only the scheduler serves metrics, after the initial sync and commit.
+    exec python3 - <<'PY'
+from http.client import HTTPConnection, HTTPException
+
+def check(host, path):
+    conn = HTTPConnection(host, timeout=2)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise SystemExit(f"{host}{path} returned HTTP {response.status}")
+        return response.read()
+    except (OSError, HTTPException) as error:
+        raise SystemExit(f"{host}{path} unavailable ({error})")
+    finally:
+        conn.close()
+
+metrics = check("127.0.0.1:9090", "/metrics")
+if b"fyrr_writer_failed_sources 0" not in metrics.splitlines():
+    raise SystemExit("Check the latest sync in docker compose logs fyrr")
+check("embeddings:8080", "/health")
+print("ready")
+PY
+fi
+
+KEY="${HOME:-/home/fyrr}/identity.key"
+if [ "$#" -eq 0 ] && [ ! -e "$KEY" ]; then
+    python3 - "$KEY" <<'PY'
+import os, secrets, sys
+key = sys.argv[1]
+tmp = f"{key}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+try:
+    with os.fdopen(fd, "w") as handle:
+        handle.write(secrets.token_hex(32) + "\n")
+    try:
+        os.link(tmp, key)
+    except FileExistsError:
+        pass
+finally:
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+PY
+elif [ ! -e "$KEY" ]; then
+    echo "cache: not initialized yet; run 'docker compose up --wait' first" >&2
+    exit 1
+fi
+FYRR_IDENTITY_KEY=$(cat "$KEY")
+export FYRR_IDENTITY_KEY
+
+if [ "$#" -gt 0 ]; then
+    exec fyrr "$@"
+fi
+
+log() {
+    printf 'cache: %s\n' "$1" >&2
+}
+
+log "creating namespace"
+fyrr writer namespace create
+if [ ! -r /notes ] || [ ! -x /notes ]; then
+    log "/notes is not readable by UID $(id -u); check permissions or ACLs on FYRR_NOTES"
+fi
+log "initial sync of /notes (first run embeds files; unchanged files are cached; watch with: docker compose logs -f fyrr)"
+fyrr writer sync --timeout 1h
+log "committing index"
+fyrr writer commit
+log "serving"
+exec fyrr writer serve --timeout 1h

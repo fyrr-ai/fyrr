@@ -9,6 +9,15 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- A [Docker Compose example](docs/local-cache.md) keeps a local
+  folder of Markdown and text files searchable over MCP with a multilingual
+  embedding model on the CPU. Its health check covers the model and
+  scheduled sync failures through the new `fyrr_writer_failed_sources` gauge.
+- The `local-files` connector adds `scope.exclude` with directory pruning
+  before opening excluded subtrees, and opt-in `settings.metadata` (`title`
+  and `updated_at`) and `settings.markdown_sections` (CommonMark ATX heading
+  sections). Enabling either setting advances `source_revision` once so
+  existing files republish with the extracted metadata or sections.
 - `fyrr writer serve` counts failed head writes, unreadable envelope reads and
   blocked chain observations on `/metrics`, beside the existing log lines.
 

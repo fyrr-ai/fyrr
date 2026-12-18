@@ -1,0 +1,77 @@
+name: fyrr-local-cache
+
+services:
+  # Only this one-shot download has Internet access. It never sees the notes.
+  model:
+    image: &llama ghcr.io/ggml-org/llama.cpp:server@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1
+    volumes:
+      - model:/models
+    working_dir: /models
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        sha=f905325002c0ac60729f0abefaf5ea515a8e233f74fe07445ec2a613b5694795
+        if [ -f bekko.gguf ] && echo "$$sha  bekko.gguf" | sha256sum -c -; then
+          exit 0
+        fi
+        curl -fsSL --retry 3 -o bekko.part https://huggingface.co/hotchpotch/bekko-embedding-v1-a25m-GGUF/resolve/e66a79ccc629ecce20a9c54c55bf3d5a8d7a4b13/bekko-embedding-v1-a25m-Q8_0.gguf
+        echo "$$sha  bekko.part" | sha256sum -c -
+        mv bekko.part bekko.gguf
+
+  embeddings:
+    image: *llama
+    user: "65532:65532"
+    depends_on:
+      model:
+        condition: service_completed_successfully
+    networks: [local]
+    volumes:
+      - model:/models:ro
+    # An encoder processes each input in one physical batch up to ubatch-size.
+    # ctx-size is split across parallel slots (2 x 8192 = 8192 tokens per slot).
+    command: >-
+      --model /models/bekko.gguf --alias bekko-embedding-v1-a25m
+      --embedding --pooling mean --embd-normalize 2
+      --parallel 2 --threads ${FYRR_EMBED_THREADS:--1}
+      --ctx-size 16384 --batch-size 8192 --ubatch-size 8192
+      --no-ui --log-verbosity 1
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  fyrr:
+    image: ${FYRR_IMAGE:-ghcr.io/fyrr-ai/fyrr:0.2.0}
+    depends_on:
+      embeddings:
+        condition: service_healthy
+    networks: [local]
+    environment:
+      FYRR_CONFIG: /etc/fyrr/cache.toml
+      LANG: C.UTF-8
+    volumes:
+      - cache:/home/fyrr
+      - ./cache.toml:/etc/fyrr/cache.toml:ro
+      - ./cache:/usr/local/bin/cache:ro
+      - type: bind
+        source: ${FYRR_NOTES:?Set FYRR_NOTES to the directory to index}
+        target: /notes
+        read_only: true
+        bind:
+          create_host_path: false
+    entrypoint: ["/usr/local/bin/cache"]
+    healthcheck:
+      test: ["CMD", "cache", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 2
+      start_period: 1h
+
+networks:
+  local:
+    internal: true
+
+volumes:
+  cache:
+  model:
