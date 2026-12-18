@@ -85,7 +85,11 @@ enum TriedKind {
     WritesOnly {
         incarnation: String,
         before_generation: u64,
-        keys: Vec<(String, String)>,
+        keys: Vec<(String, String, WriteResponse)>,
+        /// Whether any unkeyed write shared this skipped group: `head.writes`
+        /// carries no lease identity, so matching receipts alone cannot prove
+        /// whether our CAS landed or another writer replayed the keyed writes.
+        has_unkeyed: bool,
     },
 }
 
@@ -128,6 +132,7 @@ impl Tried {
                 incarnation,
                 before_generation,
                 keys,
+                has_unkeyed,
             } => {
                 if head.incarnation != *incarnation {
                     return Ok(Some(false));
@@ -159,23 +164,33 @@ impl Tried {
                 if last_gen < first_gen {
                     return Ok(None);
                 }
-                let all_visible_match = keys.iter().enumerate().all(|(offset, (key, payload))| {
-                    let target = before_generation + 1 + offset as u64;
-                    let Some(index) = target.checked_sub(first_gen) else {
-                        return true;
-                    };
-                    usize::try_from(index)
-                        .ok()
-                        .and_then(|i| receipts.get(i))
-                        .is_some_and(|receipt| receipt.key == *key && receipt.payload == *payload)
-                });
+                let all_visible_match =
+                    keys.iter()
+                        .enumerate()
+                        .all(|(offset, (key, payload, response))| {
+                            let target = before_generation + 1 + offset as u64;
+                            let Some(index) = target.checked_sub(first_gen) else {
+                                return true;
+                            };
+                            usize::try_from(index)
+                                .ok()
+                                .and_then(|i| receipts.get(i))
+                                .is_some_and(|receipt| {
+                                    receipt.key == *key
+                                        && receipt.payload == *payload
+                                        && receipt.response == *response
+                                })
+                        });
                 if !all_visible_match {
                     Ok(Some(false))
-                } else if before_generation + 1 >= first_gen {
+                } else if before_generation + 1 >= first_gen && !*has_unkeyed {
                     Ok(Some(true))
                 } else {
                     // Evicted prefix cannot distinguish our atomic A+B CAS from
-                    // another writer publishing X at 11 and B at 12.
+                    // another writer publishing X at 11 and B at 12; similarly,
+                    // receipts carry no lease identity, so a mixed group with
+                    // unkeyed writes resolves keyed writes individually and
+                    // reports unknown for unkeyed writes.
                     Ok(None)
                 }
             }
@@ -751,14 +766,16 @@ async fn publish_groups(
                             .iter()
                             .filter_map(|write| {
                                 let retry = write.retry.as_ref()?;
-                                write.result(&outcome).ok()?;
-                                Some((retry.key.clone(), retry.payload().to_owned()))
+                                let response = write.result(&outcome).ok()?;
+                                Some((retry.key.clone(), retry.payload().to_owned(), response))
                             })
                             .collect();
+                        let has_unkeyed = begun.iter().any(|write| write.retry.is_none());
                         TriedKind::WritesOnly {
                             incarnation: head.incarnation.clone(),
                             before_generation: crate::write_api::generation(&head),
                             keys,
+                            has_unkeyed,
                         }
                     } else {
                         TriedKind::Content {
@@ -1480,11 +1497,22 @@ pub(crate) mod tests {
         // Uncertain head-only CAS (`skipped && recorded`): checks `head.writes`
         // at exact generations rather than a non-existent content manifest at
         // `sequence + 1`.
-        let receipt = |key: &str, payload: &str| fyrr_core::publication::WriteReceipt {
-            key: key.to_owned(),
-            payload: payload.to_owned(),
-            response: fyrr_core::http_api::WriteResponse::default(),
+        let skipped_resp = fyrr_core::http_api::WriteResponse {
+            skipped: Some(1),
+            ..Default::default()
         };
+        let applied_resp = fyrr_core::http_api::WriteResponse {
+            upserted: 1,
+            skipped: Some(0),
+            ..Default::default()
+        };
+        let receipt_with =
+            |key: &str, payload: &str, response| fyrr_core::publication::WriteReceipt {
+                key: key.to_owned(),
+                payload: payload.to_owned(),
+                response,
+            };
+        let receipt = |key: &str, payload: &str| receipt_with(key, payload, skipped_resp);
         let key_a = "sha256:key-a".to_owned();
         let payload_a = "sha256:payload-a".to_owned();
         let key_b = "sha256:key-b".to_owned();
@@ -1494,9 +1522,10 @@ pub(crate) mod tests {
                 incarnation: head.incarnation.clone(),
                 before_generation: 10,
                 keys: vec![
-                    (key_a.clone(), payload_a.clone()),
-                    (key_b.clone(), payload_b.clone()),
+                    (key_a.clone(), payload_a.clone(), skipped_resp),
+                    (key_b.clone(), payload_b.clone(), skipped_resp),
                 ],
+                has_unkeyed: false,
             },
             writes: Vec::new(),
             outcome: Outcome::default(),
@@ -1535,12 +1564,46 @@ pub(crate) mod tests {
             writes_tried.published(&config, &head).await,
             Ok(Some(false))
         );
-        // Both A and B present at exact generations 11..=12 -> proven landed.
+        // Both A and B present at exact generations 11..=12 with matching responses -> proven landed.
         head.writes = Some(fyrr_core::publication::WriteWindow {
             generation: 12,
             receipts: vec![receipt(&key_a, &payload_a), receipt(&key_b, &payload_b)],
         });
         assert_eq!(writes_tried.published(&config, &head).await, Ok(Some(true)));
+        // Same keys and payloads at exact generations, but a different committed
+        // response (e.g. another writer applied A instead of skipping) -> proven not ours.
+        head.writes = Some(fyrr_core::publication::WriteWindow {
+            generation: 12,
+            receipts: vec![
+                receipt_with(&key_a, &payload_a, applied_resp),
+                receipt(&key_b, &payload_b),
+            ],
+        });
+        assert_eq!(
+            writes_tried.published(&config, &head).await,
+            Ok(Some(false))
+        );
+        // A mixed group containing unkeyed writes cannot confirm those unkeyed
+        // writes from receipts alone -> unknown (keyed resolve from live receipts,
+        // unkeyed answer 503 outcome_unknown).
+        let mixed_tried = Tried {
+            kind: TriedKind::WritesOnly {
+                incarnation: head.incarnation.clone(),
+                before_generation: 10,
+                keys: vec![
+                    (key_a.clone(), payload_a.clone(), skipped_resp),
+                    (key_b.clone(), payload_b.clone(), skipped_resp),
+                ],
+                has_unkeyed: true,
+            },
+            writes: Vec::new(),
+            outcome: Outcome::default(),
+        };
+        head.writes = Some(fyrr_core::publication::WriteWindow {
+            generation: 12,
+            receipts: vec![receipt(&key_a, &payload_a), receipt(&key_b, &payload_b)],
+        });
+        assert_eq!(mixed_tried.published(&config, &head).await, Ok(None));
         // Partial eviction: A (gen 11) was evicted while B matches at gen 12 ->
         // unknown (503 for A; B still resolves from its live receipt), never
         // falsely confirming A if another writer wrote X at 11 and B at 12.
