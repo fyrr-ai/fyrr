@@ -5,6 +5,9 @@ use super::*;
 pub(crate) struct DensePage<'a> {
     pub key_source: Option<&'a str>,
     pub rescore: Rescore,
+    /// For a warm single-query standalone vector page with uniform hit output,
+    /// defer `root_id` reads until hydration when no distance tie crosses `cutoff`.
+    pub defer_standalone: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -38,6 +41,7 @@ impl<'a> DensePage<'a> {
         limit: usize,
         text_ranked: bool,
         batch: bool,
+        uniform_output: bool,
     ) -> Self {
         let warm = state == GenerationState::WarmReady;
         // Standalone top-ten routing and refinement stay stable across warmup.
@@ -53,6 +57,7 @@ impl<'a> DensePage<'a> {
         Self {
             key_source: warm.then_some(source),
             rescore,
+            defer_standalone: (!text_ranked && !batch && warm && uniform_output).then_some(limit),
         }
     }
 }
@@ -1550,18 +1555,32 @@ impl PreparedReader {
 
     pub(super) async fn dense_lane(
         &self,
-        rows: Vec<(u64, f32)>,
+        mut rows: Vec<(u64, f32)>,
         wanted: usize,
         page: Option<DensePage<'_>>,
     ) -> Result<DenseLane> {
         // Refinement kept every exact cutoff tie. Only a tie spanning
-        // the window needs roots before the two lanes can be combined.
-        if let Some(DensePage {
-            key_source: Some(source),
-            rescore: Rescore::Hybrid,
-        }) = page
-            && rows.len() == wanted
-        {
+        // the window (or the standalone page cutoff) needs roots ahead of
+        // fusion or hydration.
+        let deferred_source = match page {
+            Some(DensePage {
+                key_source: Some(source),
+                rescore: Rescore::Hybrid,
+                ..
+            }) if rows.len() == wanted => Some(source),
+            Some(DensePage {
+                key_source: Some(source),
+                defer_standalone: Some(cutoff),
+                ..
+            }) if rows.len() == wanted => {
+                rows.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+                let cutoff_clear =
+                    rows.len() <= cutoff || rows[cutoff - 1].1.total_cmp(&rows[cutoff].1).is_lt();
+                cutoff_clear.then_some(source)
+            }
+            _ => None,
+        };
+        if let Some(source) = deferred_source {
             self.authorization()?;
             for &(id, distance) in &rows {
                 if !self.selected_rows().selected(id) {

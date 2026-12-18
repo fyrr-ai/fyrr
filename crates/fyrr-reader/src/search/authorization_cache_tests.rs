@@ -693,6 +693,7 @@ async fn maps_come_with_the_first_dense_search(
                 Some(dense::DensePage {
                     key_source: Some("allowed"),
                     rescore: dense::Rescore::Window,
+                    defer_standalone: None,
                 }),
                 &mut Telemetry::default(),
             )

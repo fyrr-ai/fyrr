@@ -412,12 +412,20 @@ impl PreparedReader {
             },
             |(count, output)| count as usize >= selected.len() && output != OutputMode::Metadata,
         );
-        // A single-source page can rank on roots alone. Complete the selected
-        // identities in the same authorized take as the payload.
+        // A single-source page can rank on roots alone (or defer roots too when
+        // no tie crosses the page cutoff). Complete deferred identities in the
+        // same authorized take as the payload.
         let mut columns = vec!["metadata_json"];
-        let deferred = selected.iter().any(|hit| hit.candidate.record.is_none());
-        if deferred {
-            columns.extend(["source_id", "record_id"]);
+        let deferred_record = selected.iter().any(|hit| hit.candidate.record.is_none());
+        let deferred_root = selected.iter().any(|hit| hit.defer_root);
+        if deferred_record || deferred_root {
+            columns.push("source_id");
+        }
+        if deferred_root {
+            columns.push("root_id");
+        }
+        if deferred_record {
+            columns.push("record_id");
         }
         if all_text {
             columns.push("searchable_text");
@@ -480,16 +488,44 @@ impl PreparedReader {
             }
         }
         self.reserve_response(arrays.saturating_sub(covered.saturating_sub(fixed)))?;
-        if deferred {
+        if deferred_record || deferred_root {
             let sources = strings(&batch, "source_id")?;
-            let records = strings(&batch, "record_id")?;
+            let roots = deferred_root
+                .then(|| strings(&batch, "root_id"))
+                .transpose()?;
+            let records = deferred_record
+                .then(|| strings(&batch, "record_id"))
+                .transpose()?;
             for hit in &mut selected {
                 let candidate = &mut hit.candidate;
                 let row = *rows.get(&candidate.row_id).ok_or(StorageUnavailable)?;
                 if sources.value(row) != candidate.source {
                     return Err(StorageUnavailable);
                 }
-                candidate.record = Some(records.value(row).to_owned());
+                if hit.defer_root {
+                    roots
+                        .ok_or(StorageUnavailable)?
+                        .value(row)
+                        .clone_into(&mut candidate.root);
+                    hit.defer_root = false;
+                }
+                if candidate.record.is_none() {
+                    candidate.record =
+                        Some(records.ok_or(StorageUnavailable)?.value(row).to_owned());
+                }
+            }
+            // Internal score ties inside a deferred single-source page use the
+            // hydrated roots to match `retrieval::sorted`'s deterministic order.
+            if deferred_root && recency_text.is_none() {
+                selected.sort_by(|a, b| {
+                    b.candidate
+                        .score
+                        .total_cmp(&a.candidate.score)
+                        .then_with(|| {
+                            (&a.candidate.source, &a.candidate.root)
+                                .cmp(&(&b.candidate.source, &b.candidate.root))
+                        })
+                });
             }
         }
         let texts = strings(&batch, "metadata_json")?;
@@ -637,6 +673,9 @@ impl PreparedReader {
         let mut excerpt_jobs = Vec::new();
         let mut hit_terms = Vec::new();
         for (index, hit) in selected.into_iter().enumerate() {
+            if hit.defer_root {
+                return Err(StorageUnavailable);
+            }
             let candidate = hit.candidate;
             let record = candidate.record.ok_or(StorageUnavailable)?;
             let RowMetadata {

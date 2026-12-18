@@ -277,13 +277,27 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
     // 5 * 1024 / 50, rounded up: what the last search of a lane may fetch.
     const BOUND: usize = 103;
     let columns = ["source_id", "root_id", "record_id"];
-    let schema = Arc::new(Schema::new(
-        columns
-            .into_iter()
-            .chain(["searchable_text"])
-            .map(|name| Field::new(name, DataType::Utf8, false))
-            .collect::<Vec<_>>(),
-    ));
+    let mut fields: Vec<Field> = columns
+        .into_iter()
+        .chain(["searchable_text", "metadata_json"])
+        .map(|name| Field::new(name, DataType::Utf8, false))
+        .collect();
+    fields.extend([
+        Field::new("title", DataType::Utf8, true),
+        Field::new("team", DataType::Utf8, true),
+        Field::new("status", DataType::Utf8, true),
+        Field::new(
+            "labels",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+        Field::new(
+            "created_at",
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        ),
+    ]);
+    let schema = Arc::new(Schema::new(fields));
     let text = |row: usize| match row {
         // `beacon`: three rows above 40 that tie at the cutoff, and weaker ones.
         0..3 => "beacon beacon",
@@ -310,6 +324,33 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
             )),
             Arc::new(StringArray::from(vec!["record"; rows])),
             Arc::new(StringArray::from((0..rows).map(text).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(
+                (0..rows)
+                    .map(|row| {
+                        let root = format!("žluťoučký-{:03}", rows - row);
+                        let body = text(row);
+                        let rev = record_revision("source", &root, "record", body);
+                        serde_json::json!({
+                            "_fyrr_record_revision": rev,
+                            "_fyrr_text_utf8_bytes": body.len(),
+                            "source_uri": format!("api://{root}"),
+                            "source_type": "api",
+                        })
+                        .to_string()
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            arrow_array::new_null_array(&DataType::Utf8, rows),
+            arrow_array::new_null_array(&DataType::Utf8, rows),
+            arrow_array::new_null_array(&DataType::Utf8, rows),
+            arrow_array::new_null_array(
+                &DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                rows,
+            ),
+            arrow_array::new_null_array(
+                &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
+                rows,
+            ),
         ],
     )
     .unwrap();
@@ -453,6 +494,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
                         limit: LIMIT,
                         probe: true,
                         weight,
+                        defer_keys: false,
                     },
                 )
                 .await
@@ -477,15 +519,55 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
                 (fetched, bound, widened),
                 (if tie { 6 + 150 } else { 6 }, 0, tie)
             );
+            // Warm pages with no tie across the cutoff skip pre-hydration key reads;
+            // cutoff ties still read keys to resolve the boundary.
+            store.io_stats_incremental();
+            let deferred = PreparedReader::lexical_lane(
+                &dataset,
+                (&eligible, true),
+                None,
+                query,
+                &text,
+                None,
+                LexicalTarget::Page {
+                    source: "source",
+                    limit: LIMIT,
+                    probe: true,
+                    weight: None,
+                    defer_keys: true,
+                },
+            )
+            .await
+            .unwrap();
+            let deferred_io = store.io_stats_incremental();
+            if query == "gamma" {
+                assert_eq!(deferred_io.read_iops, 0, "gamma defers root_id reads");
+                let super::query::LexicalLane::DeferredPage(src, (rows, ..)) = deferred else {
+                    panic!("expected DeferredPage for gamma");
+                };
+                assert_eq!(src, "source");
+                assert_eq!(rows.len(), raw.len());
+                let mut got_ids: Vec<_> = rows.iter().map(|r| r.row_id).collect();
+                let mut exp_ids: Vec<_> = raw.iter().map(|r| r.row_id).collect();
+                got_ids.sort_unstable();
+                exp_ids.sort_unstable();
+                assert_eq!(got_ids, exp_ids);
+            } else {
+                assert!(
+                    matches!(deferred, super::query::LexicalLane::Keys(..)),
+                    "beacon cutoff tie must resolve keys"
+                );
+            }
         }
     }
 
     // Three neighbors tie. Row 0 also matches the text and a lexical-only
     // hit beats the other two. Their roots run against their row IDs.
-    let manifest = serde_json::from_str(include_str!(
+    let mut manifest: fyrr_core::publication::ContentManifest = serde_json::from_str(include_str!(
         "../../../../fixtures/contracts/content-manifest/manifest.json"
     ))
     .unwrap();
+    manifest.settings.namespace.attributes.clear();
     let mut reader = synthetic_reader(
         &root,
         Arc::new(dataset),
@@ -499,11 +581,37 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
     let page = Some(dense::DensePage {
         key_source: Some("source"),
         rescore: dense::Rescore::Hybrid,
+        defer_standalone: None,
     });
     let mut distances: Vec<_> = (0..75)
         .rev()
         .map(|i| (id(i), if i < 3 { 1.0 } else { i as f32 }))
         .collect();
+    // Without a tie across `limit = 2`, hybrid defers root_id reads into hydration.
+    *reader.test_hooks.takes.lock().unwrap() = Some(Vec::new());
+    let lane = reader
+        .dense_lane(distances.clone(), 75, page)
+        .await
+        .unwrap();
+    let deferred_hybrid = reader
+        .hybrid_page_ranked(lane, vec![(id(0), 5.0), (id(200), 5.0)], "source", 2, true)
+        .await
+        .unwrap();
+    assert!(
+        matches!(deferred_hybrid, super::query::RankedQuery::Deferred(_, ref w) if w.len() == 2)
+    );
+    assert!(
+        reader
+            .test_hooks
+            .takes
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .is_empty()
+    );
+
+    // With a cutoff tie at `limit = 3`, hybrid falls back to reading the 4 candidate roots.
     *reader.test_hooks.takes.lock().unwrap() = Some(Vec::new());
     let lane = reader
         .dense_lane(distances.clone(), 75, page)
@@ -522,6 +630,86 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
     assert_eq!(
         reader.test_hooks.takes.lock().unwrap().take().unwrap(),
         [(vec!["root_id".to_owned(), "_rowid".to_owned()], 4)]
+    );
+
+    // Standalone dense defers when no tie crosses `limit`, and falls back when a tie crosses it.
+    let standalone_page = Some(dense::DensePage {
+        key_source: Some("source"),
+        rescore: dense::Rescore::TopTen,
+        defer_standalone: Some(3),
+    });
+    *reader.test_hooks.takes.lock().unwrap() = Some(Vec::new());
+    let standalone_ok = reader
+        .dense_lane(distances.clone(), 75, standalone_page)
+        .await
+        .unwrap();
+    assert!(matches!(standalone_ok, dense::DenseLane::Deferred(..)));
+    assert!(
+        reader
+            .test_hooks
+            .takes
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .is_empty()
+    );
+    let mut standalone_tied = distances.clone();
+    standalone_tied.iter_mut().find(|r| r.0 == id(3)).unwrap().1 = 1.0;
+    let standalone_fallback = reader
+        .dense_lane(standalone_tied, 75, standalone_page)
+        .await
+        .unwrap();
+    assert!(matches!(standalone_fallback, dense::DenseLane::Keys(..)));
+
+    // Deferred hydration populates `root_id` in one take and orders internal score ties
+    // by `(score DESC, source ASC, root ASC)` even when inputs arrive in reverse root order.
+    let tied_selected: Vec<_> = (350..354)
+        .map(|row| SelectedHit {
+            candidate: Candidate {
+                row_id: id(row),
+                source: "source".into(),
+                root: String::new(),
+                record: None,
+                score: 2.0,
+                lexical: Some(2.0),
+                distance: None,
+            },
+            defer_root: true,
+            query: "gamma",
+            query_index: None,
+            output: OutputMode::Metadata,
+            excerpt_chars: 100,
+        })
+        .collect();
+    *reader.test_hooks.takes.lock().unwrap() = Some(Vec::new());
+    let hydrated = reader
+        .hydrate_selected(tied_selected, Vec::new(), Telemetry::default(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        hydrated
+            .hits
+            .iter()
+            .map(|h| h.root_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "žluťoučký-047",
+            "žluťoučký-048",
+            "žluťoučký-049",
+            "žluťoučký-050"
+        ]
+    );
+    assert_eq!(
+        reader
+            .test_hooks
+            .takes
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .len(),
+        1
     );
 
     // A tie across rank 75 decides which row enters fusion even when
@@ -1572,6 +1760,7 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
                 Some(dense::DensePage {
                     key_source: Some("s"),
                     rescore: dense::Rescore::Window,
+                    defer_standalone: None,
                 }),
                 &mut telemetry,
             )
@@ -1614,6 +1803,7 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
             Some(dense::DensePage {
                 key_source: Some("s"),
                 rescore: dense::Rescore::Hybrid,
+                defer_standalone: None,
             }),
             &mut telemetry,
         )
@@ -1817,18 +2007,23 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
     // warmup. Only a warm reader defers identity columns or narrows hybrid.
     for state in [GenerationState::Serving, GenerationState::WarmReady] {
         let warm = state == GenerationState::WarmReady;
-        let plan = dense::DensePage::new("s", state, 10, false, false);
+        let plan = dense::DensePage::new("s", state, 10, false, false, true);
         assert_eq!(plan.rescore, dense::Rescore::TopTen, "{state:?}");
         assert_eq!(plan.key_source.is_some(), warm);
+        assert_eq!(plan.defer_standalone, warm.then_some(10));
         assert_eq!(
-            dense::DensePage::new("s", state, 11, false, false).rescore,
+            dense::DensePage::new("s", state, 10, false, false, false).defer_standalone,
+            None
+        );
+        assert_eq!(
+            dense::DensePage::new("s", state, 11, false, false, true).rescore,
             dense::Rescore::Window
         );
         assert_eq!(
-            dense::DensePage::new("s", state, 10, false, true).rescore,
+            dense::DensePage::new("s", state, 10, false, true, true).rescore,
             dense::Rescore::Window
         );
-        let hybrid = dense::DensePage::new("s", state, 10, true, false);
+        let hybrid = dense::DensePage::new("s", state, 10, true, false, true);
         assert_eq!(
             hybrid.rescore,
             if warm {
@@ -1838,6 +2033,7 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
             }
         );
         assert_eq!(hybrid.key_source.is_some(), warm);
+        assert_eq!(hybrid.defer_standalone, None);
     }
     // A standalone page can read just the ten winning keys. It still needs
     // the whole margin on a difficult query and every tie at its floor.
