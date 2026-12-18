@@ -105,7 +105,15 @@ scripts/ci --jobs=2     # bound concurrent Rust cases (default: CPU/memory based
 scripts/ci --step=configuration "--step=schema drift" # exact names; others n/e
 scripts/ci --step="reference docs" # standalone reference-doc verification
 scripts/check-docs --render        # rewrite the generated docs: API routes, README index
+scripts/ci --step="formal verification" # bounded protocol checks only
 ```
+
+The [TLA+ models](formal/README.md) cover publication, recovery, revocation,
+namespace deletion and sync replay. Both tiers run `scripts/check-formal`.
+It downloads the pinned native Everystate executable on first use.
+The Rust case workers separately check the traces named in `scripts/ci-cases.json`
+against the same models. Update the model and its Rust observations together
+when changing a protocol.
 
 `scripts/ci` runs doctor, rustfmt, clippy for the workspace and the
 reader-only build, the test-case ownership guard, unit, contract,

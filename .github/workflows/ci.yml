@@ -239,7 +239,7 @@ jobs:
           key: fyrr-quickstart-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           path: target/ci-build/full/fyrr
 
-  # Compiler lints, cargo-deny, Helm chart and Python connector SDK checks run
+  # Compiler lints, formal verification, cargo-deny, Helm and Python checks run
   # beside `build`, off the critical path of the quick Rust test shards.
   quick-checks:
     name: lint, clippy and python
@@ -283,6 +283,7 @@ jobs:
             --quick
             --step=doctor
             --step=rustfmt
+            "--step=formal verification"
             "--step=clippy (full workspace)"
             "--step=clippy (reader-only build)"
             "--step=reader-only binary (normal features)"

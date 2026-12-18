@@ -1348,7 +1348,12 @@ whose publication was under way can still appear. `503 busy` says that nothing
 was written.
 
 If the writer confirms publication after losing the storage acknowledgment,
-it returns the original filter counts. If the client loses the HTTP response
+it returns the original filter counts. If the namespace is deleted before
+the writer can confirm publication, it returns `503 outcome_unknown` even
+if the name has already been reused. The write may have reached the old
+namespace. Repeating it without an `idempotency_key` can write to the new one.
+
+If the client loses the HTTP response
 and sends the request again without an `idempotency_key`, the writer treats it
 as a new write. It can overwrite later changes to the same IDs and evaluates
 `delete_where` and `patch_where` again, including against newly added documents. Use

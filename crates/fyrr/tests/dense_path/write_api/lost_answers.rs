@@ -17,19 +17,33 @@ async fn write_key(writer: &Writer) -> Value {
     response.json::<Value>().await.unwrap()["idempotency_key"].take()
 }
 
-/// A publication whose head was written and whose answer was lost is not made
-/// again: the request is answered from it, with what it changed.
+/// A lost answer is recovered from the original publication. Deleting the
+/// namespace destroys that evidence, even if a new head exists at the same path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_storage() {
+    for change in [Namespace::Kept, Namespace::Deleted, Namespace::Recreated] {
+        lost_patch(change).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Namespace {
+    Kept,
+    Deleted,
+    Recreated,
+}
+
+async fn lost_patch(change: Namespace) {
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
-    // Maintenance would publish too.
+    // Maintenance would publish too. Deletion waits for the lease to drain.
     let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let serve = "[writer.serve]\nmaintenance=false\n# fyrr-test-lease-ttl = 3s\n";
+    std::fs::write(&config, text + serve).unwrap();
     let (gate, hook) = RequestGate::rejecting(|request, body, after| {
         after
             && request.starts_with("PUT ")
@@ -48,20 +62,49 @@ async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_
         "conditions": {"d": {"field": "owner", "op": "eq", "value": null}}});
     let (answer, ()) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &patch), async {
         gate.entered_async().await;
+        if change != Namespace::Kept {
+            assert_eq!(super::hosts::publication(&config).await.1.sequence, 2);
+            fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
+            let delete = [
+                "writer",
+                "namespace",
+                "delete",
+                "--delete-data",
+                "dense-fixture",
+            ];
+            success(&config, &delete);
+            if change == Namespace::Recreated {
+                success(&config, &["writer", "namespace", "create"]);
+            }
+        }
         gate.release();
     });
-    assert_eq!(
-        answer,
-        (
-            200,
-            json!({"upserted": 0, "deleted": 0, "patched": 1, "skipped": 0})
-        )
-    );
-    assert_eq!(super::hosts::publication(&config).await.1.sequence, 2);
+    if change == Namespace::Kept {
+        assert_eq!(
+            answer,
+            (
+                200,
+                json!({"upserted": 0, "deleted": 0, "patched": 1, "skipped": 0})
+            )
+        );
+        assert_eq!(super::hosts::publication(&config).await.1.sequence, 2);
+    } else {
+        assert_eq!(
+            answer,
+            (503, json!({"error": "outcome_unknown"})),
+            "{change:?}"
+        );
+        let loaded = fyrr_core::config::load(&config).unwrap();
+        let head = fyrr_storage::optional_head(&loaded.config).await.unwrap();
+        assert_eq!(head.is_some(), change == Namespace::Recreated);
+        assert!(head.is_none_or(|head| head.content.is_none()));
+    }
     drop(writer);
     let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(log.contains("code=head_cas_failed"), "{log}");
-    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    if change == Namespace::Kept {
+        assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -214,6 +257,15 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
     if keyed {
         taken["idempotency_key"] = write_key(&writer).await;
     }
+    let receipt = |head: &ServingHead| {
+        taken["idempotency_key"].as_str().is_some_and(|key| {
+            let hash = fyrr_core::limits::digest(key.as_bytes());
+            head.writes
+                .as_ref()
+                .is_some_and(|w| w.receipts.iter().any(|r| r.key == hash))
+        })
+    };
+    let mut trace = Vec::new();
     let between = async {
         staged(&config, before.len(), 1).await;
         let rows = objects(&config, "dataset.lance/data");
@@ -224,6 +276,13 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
         std::fs::rename(&file, file.with_extension("gone")).unwrap();
         lease.release().await.unwrap();
         gate.entered_async().await;
+        if matches!(meanwhile, Meanwhile::Cut { .. }) {
+            let (head, manifest) = super::hosts::publication(&config).await;
+            trace.push(
+                json!({"state":{"seq":manifest.sequence-1, "landed":manifest.sequence==2,
+                "receipt":receipt(&head)}}),
+            );
+        }
         if meanwhile != Meanwhile::Nothing {
             fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
             let other = another(&config, &root, address, "other").await;
@@ -232,10 +291,31 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
             drop(other);
         }
         if matches!(meanwhile, Meanwhile::Cut { .. }) {
+            use futures::TryStreamExt;
+            let (_, manifest) = super::hosts::publication(&config).await;
+            trace.push(json!({"action":"OtherWriter","state":{"seq":manifest.sequence-1}}));
             fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
             for _ in 0..2 {
                 run_when_free(&config, &["writer", "maintain"]).await;
             }
+            let loaded = fyrr_core::config::load(&config).unwrap();
+            let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+            let head = fyrr_storage::optional_head(&loaded.config)
+                .await
+                .unwrap()
+                .unwrap();
+            let chain = fyrr_storage::manifest_chain(
+                store,
+                ns,
+                Some(head.content.as_ref().unwrap().manifest.clone()),
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+            let retained = chain.iter().any(|m| m.sequence == 2);
+            trace.push(json!({"action":"Trim","state":{
+                "first":if retained {"ours"} else {"gap"},
+                "receipt":receipt(&head)}}));
         }
         std::fs::rename(file.with_extension("gone"), &file).unwrap();
         gate.release();
@@ -253,6 +333,22 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
         second,
         between
     );
+    if matches!(meanwhile, Meanwhile::Cut { .. }) {
+        let answer = match (one.0, one.1["error"].as_str()) {
+            (200, None) => "ok",
+            (503, Some("outcome_unknown")) => "unknown",
+            _ => "unexpected",
+        };
+        trace.push(json!({"action":"Resolve","state":{"answer":answer}}));
+        record_trace(
+            if keyed {
+                "Recovery.keyed"
+            } else {
+                "Recovery.unkeyed"
+            },
+            json!(trace),
+        );
+    }
     let case = format!("written: {written}, {meanwhile:?}");
     let ok = (200, json!({"upserted": 1, "deleted": 0}));
     let unknown = (503, json!({"error": "outcome_unknown"}));

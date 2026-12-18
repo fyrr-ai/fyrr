@@ -504,11 +504,13 @@ step "doctor" none "$ROOT/scripts/doctor" "${doctor_args[@]}"
 if ((!ONLY_STEPS && !PREBUILT)); then step "build test executables" none ensure_build; fi
 if ((PREBUILT && !ONLY_STEPS)); then
   not_evaluated "rustfmt" "handled outside --prebuilt"
+  not_evaluated "formal verification" "handled outside --prebuilt"
   not_evaluated "clippy (full workspace)" "handled outside --prebuilt"
   not_evaluated "clippy (reader-only build)" "handled outside --prebuilt"
   not_evaluated "reader-only binary (normal features)" "handled outside --prebuilt"
 else
   step "rustfmt" none cargo fmt --all --check
+  step "formal verification" none env FYRR_CI_LOG_DIR="$LOGS" "$ROOT/scripts/check-formal"
   step "clippy (full workspace)" none cargo clippy --locked --workspace --all-targets -- -D warnings
   step "clippy (reader-only build)" none cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings
   # Test targets enable test-clock through dev-dependencies. Clippy and the

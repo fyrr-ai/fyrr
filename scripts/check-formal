@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Exhaust the models or check observations from the Rust case runner.
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+# Several prebuilt case workers may need the first download at once.
+mkdir -p "$TOOLS_DIR"
+(
+  flock 9
+  ensure_tool everystate 0
+) 9>"$TOOLS_DIR/.everystate.lock"
+checker="$TOOLS_DIR/everystate/everystate"
+
+if [[ ${1:-} == --conform ]]; then
+  shift
+  (($#)) || die "expected a trace file"
+  for path in "$@"; do
+    name="${path##*/}"
+    model="${name%%.*}"
+    hidden=0
+    # A finite prefix can conform even when the decisive observation is
+    # missing. Check the length and require the opposite outcome to fail.
+    case "$name" in
+      Publication.json) steps=7; field=action; fault='"Publish"' ;;
+      Publication.cas.json) steps=6; field=action; fault='"Publish"' ;;
+      Recovery.keyed.json) steps=4; field=state.answer; fault='"unknown"' ;;
+      Recovery.unkeyed.json) steps=4; field=state.answer; fault='"ok"' ;;
+      Revocation.*.json) steps=5; field=state.reply; fault='"row"' ;;
+      Purge.json)
+        # Inside the resumed command: takeover, drain, list, two checks and
+        # batches, first empty listing, second wait and final listing.
+        hidden=10; steps=4; field=state.head; fault=1 ;;
+      SyncReplay.json) steps=11; field=state.visible; fault=true ;;
+      *) die "unknown trace: $name" ;;
+    esac
+    check=("$checker" conform -json -hidden "$hidden" -config "$ROOT/formal/$model.cfg")
+    echo "checking $path"
+    "${check[@]}" -trace "$path" "$ROOT/formal/$model.tla" >"$path.result" ||
+      { cat "$path.result" >&2; exit 1; }
+    jq -e --argjson steps "$steps" '.status == "conforms" and .ignored == 0 and
+      .observations == $steps and .matched == $steps' "$path.result" >/dev/null ||
+      die "incomplete match: $path"
+    jq -ce "select(.[-1].$field != null) | .[-1].$field = $fault" "$path" >"$path.mutant" ||
+      die "missing final $field: $path"
+    rc=0
+    "${check[@]}" -trace "$path.mutant" "$ROOT/formal/$model.tla" >"$path.mutant.result" || rc=$?
+    if [[ $rc != 20 ]] || ! jq -e --argjson steps "$steps" \
+      '.status == "mismatch" and .failed.index == $steps' "$path.mutant.result" >/dev/null; then
+      die "expected a mismatch on the last observation: $path.mutant"
+    fi
+  done
+  exit 0
+fi
+
+cd "$ROOT"
+out="$(realpath -m -- "${FYRR_CI_LOG_DIR:-$ROOT/target}/formal")"
+mkdir -p "$out"
+cd "$ROOT/formal"
+"$checker" --version
+
+check_model() {
+  local model="$1" report="$out/$1.json"
+  jq -e --arg model "$model" '
+    any(.[].cases[]? | select(.tier == "quick") | .traces[]?; split(".")[0] == $model)
+  ' "$ROOT/scripts/ci-cases.json" >/dev/null || die "no quick Rust trace for $model"
+  "$checker" -json -config "$model.cfg" "$model.tla" >"$report" || { cat "$report"; return 1; }
+  jq -er --arg model "$model" '
+    if .status == "ok" and .queue == 0 and .distinct > 1 then
+      "\($model): \(.distinct) states, depth \(.depth)"
+    else error(tostring) end' "$report"
+}
+
+counterexample() {
+  local model="$1" fault="$2" property="$3" kind="${4:-INVARIANT}" code=12 rc=0
+  local base="$out/$model.$fault.$property"
+  grep -qw "$property" "$model.cfg" || die "$property missing from $model.cfg"
+  [[ "$kind" != PROPERTY ]] || code=13
+  # Isolate the property so a shorter trace for another failure cannot mask it.
+  printf 'SPECIFICATION Spec\nCONSTANT Fault = "%s"\n%s %s\nCHECK_DEADLOCK FALSE\n' \
+    "$fault" "$kind" "$property" >"$base.cfg"
+  "$checker" -json -config "$base.cfg" "$model.tla" >"$base.json" || rc=$?
+  if [[ "$rc" != "$code" ]] || ! jq -e --arg name "$property" \
+      '.name == $name and (.trace | length) > 1' "$base.json" >/dev/null; then
+    cat "$base.json" >&2
+    die "expected $model.$fault to violate $property"
+  fi
+  echo "$model.$fault caught by $property"
+}
+
+check_model Publication
+counterexample Publication ignoreCAS Fenced PROPERTY
+counterexample Publication ignoreCAS Durable
+counterexample Publication forgetTaken NoFalseRefusal
+
+check_model Recovery
+counterexample Recovery gapIsMiss RetryNeedsProof
+counterexample Recovery sequenceOnly NoFalseSuccess
+
+check_model Revocation
+counterexample Revocation skipRecheck NoDisclosure
+counterexample Revocation ignoreFloor NoDisclosure
+counterexample Revocation ignoreKey NoDisclosure
+counterexample Revocation ignoreIdentity NoDisclosure
+counterexample Revocation ignoreIncarnation NoDisclosure
+
+check_model Purge
+counterexample Purge staleBatch ReplacementIntact
+counterexample Purge earlyRelease FenceLast
+counterexample Purge blindRelease NewFenceIntact
+counterexample Purge adopt ReplacementIntact
+counterexample Purge noDeadline ReplacementIntact
+
+check_model SyncReplay
+counterexample SyncReplay earlyCursor DurableCursor
+counterexample SyncReplay skipLink NoGap
+counterexample SyncReplay trustOrphan NoGap
+counterexample SyncReplay ignoreRights RightsFirst PROPERTY
+counterexample SyncReplay keepGrant NoResurrection
+counterexample SyncReplay stall CaughtUp PROPERTY
