@@ -26,9 +26,23 @@ def account(body, settings):
     identity = body.get("id")
     if not isinstance(identity, str) or not re.fullmatch(r"[UW][A-Z0-9]{2,31}", identity):
         raise ValueError("slack_member_identity_invalid")
-    flags = [body.get(key) for key in ("deleted", "is_restricted", "is_ultra_restricted", "is_bot")]
-    if body.get("team_id") != settings.workspace_id or any(
-        not isinstance(value, bool) for value in flags
+    deleted = body.get("deleted")
+    is_bot = body.get("is_bot")
+    restricted = body.get("is_restricted")
+    ultra_restricted = body.get("is_ultra_restricted")
+    if body.get("team_id") != settings.workspace_id or not isinstance(deleted, bool):
+        raise ValueError("slack_member_workspace_or_flags_invalid")
+    if not deleted:
+        if not isinstance(is_bot, bool):
+            raise ValueError("slack_member_workspace_or_flags_invalid")
+    elif is_bot is not None and not isinstance(is_bot, bool):
+        raise ValueError("slack_member_workspace_or_flags_invalid")
+    active = not deleted and is_bot is False
+    if active:
+        if not isinstance(restricted, bool) or not isinstance(ultra_restricted, bool):
+            raise ValueError("slack_member_workspace_or_flags_invalid")
+    elif (restricted is not None and not isinstance(restricted, bool)) or (
+        ultra_restricted is not None and not isinstance(ultra_restricted, bool)
     ):
         raise ValueError("slack_member_workspace_or_flags_invalid")
     profile = body.get("profile", {})
@@ -39,16 +53,16 @@ def account(body, settings):
     if raw is not None:
         if not isinstance(raw, str):
             raise ValueError("slack_member_email_invalid")
-        if corporate_email(raw, settings.corporate_domains) and not flags[3]:
+        if corporate_email(raw, settings.corporate_domains) and is_bot is False:
             email = raw
     return SourceUser(
         id=user_id(settings.workspace_id, identity),
-        active=not flags[0] and not flags[3],
+        active=active,
         email=email,
         email_verification=EmailVerification.VERIFIED_CORPORATE
         if email
         else EmailVerification.UNVERIFIED,
-    ), (flags[1] or flags[2])
+    ), bool(restricted) or bool(ultra_restricted)
 
 
 @dataclass(frozen=True)

@@ -39,7 +39,13 @@ def test_public_floor_contains_full_humans_but_only_channel_guests(slack, slack_
     slack.user("U005", is_restricted=True)  # Guest outside the channel.
     slack.user("U006", deleted=True)
     slack.user("U007", is_bot=True)
-    slack.members["C001"] = ["U001", "U003", "U004", "U006", "U007"]
+    slack.user("U008", deleted=True)
+    for key in ("is_restricted", "is_ultra_restricted", "is_bot"):
+        del slack.users["U008"][key]
+    slack.user("U009", is_bot=True)
+    for key in ("is_restricted", "is_ultra_restricted"):
+        del slack.users["U009"][key]
+    slack.members["C001"] = ["U001", "U003", "U004", "U006", "U007", "U008", "U009"]
     assert grants(slack_index)[CONTAINER].readers == (
         GROUP,
         "usr:slack.com:T001:U003",
@@ -49,6 +55,8 @@ def test_public_floor_contains_full_humans_but_only_channel_guests(slack, slack_
     assert group.members == ("usr:slack.com:T001:U001", "usr:slack.com:T001:U002")
     assert not users["slack.com:T001:U006"].active
     assert not users["slack.com:T001:U007"].active
+    assert not users["slack.com:T001:U008"].active
+    assert not users["slack.com:T001:U009"].active
 
 
 @pytest.mark.parametrize(
@@ -298,6 +306,10 @@ def test_members_contract_golden(slack, slack_index):
 
 def test_missing_user_flags_cannot_form_a_workspace_group(slack, slack_index):
     del slack.users["U001"]["is_restricted"]
+    with pytest.raises(ValueError, match="workspace_or_flags"):
+        members(slack_index)
+    slack.users["U001"]["is_restricted"] = False
+    slack.user("U002", deleted=True, is_restricted="yes")
     with pytest.raises(ValueError, match="workspace_or_flags"):
         members(slack_index)
 
