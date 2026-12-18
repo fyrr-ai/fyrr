@@ -690,7 +690,7 @@ async fn maps_come_with_the_first_dense_search(
                 DENSE_CANDIDATES,
                 false,
                 Some(dense::DensePage {
-                    source: "allowed",
+                    key_source: Some("allowed"),
                     top_ten: false,
                 }),
                 &mut Telemetry::default(),

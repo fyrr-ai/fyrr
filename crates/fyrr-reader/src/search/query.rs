@@ -301,14 +301,16 @@ impl PreparedReader {
                 && args.members.caps.is_none()
                 && rerank::configured(self, args.members.rerank.as_ref()).is_none()
         });
-        // On a warm mirror both lanes can match documents by root alone.
-        // On a cold one the second take can fetch extra identity pages.
-        let dense_source = page_source.filter(|_| {
-            dense_requested
-                && self.generation_state == GenerationState::WarmReady
-                && k < DENSE_CANDIDATES
-                && selected > k as u64
-        });
+        let dense_page = page_source
+            .filter(|_| dense_requested && k < DENSE_CANDIDATES && selected > k as u64)
+            .map(|source| {
+                dense::DensePage::new(
+                    source,
+                    self.generation_state,
+                    k,
+                    text.is_none() && batch.is_none(),
+                )
+            });
         // A single string field scores each document once, just as the
         // default text does. A tie below the page needs no document keys.
         let single_string = |text: &TextMatch| {
@@ -333,7 +335,7 @@ impl PreparedReader {
                 weight: (vector_source != VectorSource::None)
                     .then(|| 1.0 - self.published().settings().retrieval.dense_weight),
             }
-        } else if let Some(source) = dense_source {
+        } else if let Some(source) = dense_page.and_then(|p| p.key_source) {
             LexicalTarget::Hybrid(source)
         } else {
             LexicalTarget::Candidates(LEXICAL_CANDIDATES)
@@ -375,11 +377,7 @@ impl PreparedReader {
                 crate::sync::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
             let dense = async {
                 embedded?;
-                let page = dense_source.map(|source| dense::DensePage {
-                    source,
-                    top_ten: k <= 10 && text.is_none() && batch.is_none(),
-                });
-                self.dense_batch(args, &mut vectors, page, &mut telemetry)
+                self.dense_batch(args, &mut vectors, dense_page, &mut telemetry)
                     .await
             };
             match ended {
@@ -908,7 +906,7 @@ impl PreparedReader {
                     .map(|mut rows| {
                         // Named vectors and exact or fallback scans return full keys.
                         // Match the lexical lane's key before combining raw scores.
-                        if page.is_some() && ranks_text(args) {
+                        if page.is_some_and(|p| p.key_source.is_some()) && ranks_text(args) {
                             for row in &mut rows {
                                 row.record = None;
                             }

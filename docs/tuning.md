@@ -492,10 +492,13 @@ estimated distances within `4 / sqrt(dimensions)` of the 75th distance in
 relative terms. At 1,024 dimensions the margin is 12.5%.
 
 A single vector-only search for up to ten results can narrow that window
-on a warm reader. This requires a single source, one record per document
-and no boosts, caps or reranker. For a positive tenth estimated distance
-the reader applies the same relative margin to that distance. It stops
-at 600 candidates unless more candidates tie there.
+before and after mirror warmup. This requires a single source, one record
+per document and no boosts, caps or reranker. For a positive tenth estimated
+distance the reader applies the same relative margin to that distance.
+It stops at 600 candidates unless more candidates tie there. Before warmup,
+if the original pool covers at least half the table, the reader keeps the
+original read ranges to avoid extra requests and scores only the shorter
+prefix.
 
 With every stored code readable and no `reader.nprobes` or namespace
 tuning table, the reader keeps at least 40 candidates (four pages of ten).
@@ -508,7 +511,7 @@ Hybrid search and the `/recall` endpoint use the full ranking window.
 
 Both rules keep ties at the chosen boundary. They can miss neighbors when
 the index underestimates their rank. An approximate top ten can therefore
-change after warmup or differ from the first ten hits of a larger request.
+differ from the first ten hits of a larger request.
 If all rescored rows qualify at the exact cutoff, the reader retries with
 the original pool. Setting `rescore_candidates` disables the reduction.
 Partition routing and explicit exact searches are unchanged.
@@ -588,7 +591,7 @@ supplied vectors.
 #### Tune vector search for a namespace
 
 With no `reader.nprobes` and no tuning table for the namespace, the
-reader normally starts at 256 partitions. For a warm, unfiltered vector-only
+reader normally starts at 256 partitions. For an unfiltered vector-only
 page of at most ten results, it can rank partitions by cosine similarity.
 If the nearest eight centers are clearly separated from the 128th, it
 starts at 192. Otherwise it keeps 256. The walk can still widen to reach

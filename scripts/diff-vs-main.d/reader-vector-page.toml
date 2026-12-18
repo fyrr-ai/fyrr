@@ -68,6 +68,45 @@ run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
 snapshot = false
 
+# A replacement generation serves requests before its delayed prewarm.
+[[step]]
+name = "add a document"
+run = ["writer", "sync", "allowed", "--full"]
+files = { "sources/300.txt" = "fixture document 300" }
+snapshot = false
+
+[[step]]
+name = "publish the replacement"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "activate the replacement"
+# The same binary can read four or five scalar lookup files during activation.
+# Compare every request of both vector queries.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_)?page_lookup\.lance$']
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { source_id = "allowed", root_id = "300.txt", consistency = "strong" } }
+snapshot = false
+
+[[step]]
+name = "vector page before warmup"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = -2994 }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true }, diagnostics = true } }
+snapshot = false
+
+[[step]]
+name = "stop before warmup"
+stop = "reader"
+snapshot = false
+
+[[step]]
+name = "restart on the same publication"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
 [[step]]
 name = "vector page"
 # sin(6 * (d + 5)) against sin(6 * (d + 7)) gives a positive distance.
@@ -85,9 +124,9 @@ stop = "reader"
 snapshot = false
 
 [[expect]]
-match = '^vector page \| answer\.metadata\.telemetry\.dense_candidates_fetched: 76 -> 40$'
+match = '^vector page before warmup \| answer\.metadata\.telemetry\.dense_candidates_fetched: 300 -> 40$'
 why = "The automatic page keeps four pages of ten. The hybrid still rescores all 300."
 
 [[expect]]
-match = '^vector page \| answer\.metadata\.telemetry\.diagnostics\.dense\.retained: 75 -> 10$'
+match = '^vector page before warmup \| answer\.metadata\.telemetry\.diagnostics\.dense\.retained: 75 -> 10$'
 why = "Only the standalone page can keep ten rows after ordering the eleven tied rows by key."
