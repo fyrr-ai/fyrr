@@ -612,24 +612,27 @@ impl Scheduler {
                 let (failed, kept) = std::mem::take(&mut self.pending)
                     .into_iter()
                     .partition::<VecDeque<_>, _>(|job| {
-                        job.strong
-                            && !superseded
-                            && self.checks.started_at_or_after(job.timing.arrived)
+                        !superseded
+                            && if job.strong {
+                                self.checks.started_at_or_after(job.timing.arrived)
+                            } else {
+                                self.checks.dormant()
+                            }
                     });
                 self.pending = kept;
                 for job in failed {
                     job.reply.refuse(StorageUnavailable);
                 }
-                // Only strong reads that arrived later or whose check was
-                // superseded still need another check.
-                let behind = self.pending.iter().any(|job| job.strong);
-                if self.checks.dormant() {
-                    // Nothing older may answer what waited for this check.
-                    for job in self.pending.drain(..) {
-                        job.reply.refuse(StorageUnavailable);
-                    }
+                if !superseded && self.checks.dormant() {
                     self.warm.requested_until = None;
                 }
+                // Only strong reads that arrived later or whose check was
+                // superseded, or waking reads whose check was superseded, need
+                // an immediate retry.
+                let behind = self
+                    .pending
+                    .iter()
+                    .any(|job| job.strong || (superseded && self.checks.dormant()));
                 log_refresh(
                     "retry",
                     self.template.as_ref().map_or(0, |r| r.manifest.sequence),
@@ -1227,14 +1230,41 @@ mod accounting_tests {
         assert!(scheduler.checks.awaits_check(&scheduler.pending[0], now));
         assert!(scheduler.checks.advance_if_due(now));
         scheduler.checks.start();
+        // A superseded wake preparation keeps pending cached/strong jobs and
+        // prewarm alive and schedules an immediate retry instead of refusing them.
+        scheduler.warm.requested_until = Some(now + Duration::from_secs(30));
+        let mut cached = strong_job(true);
+        cached.strong = false;
+        scheduler.pending.push_back(cached);
+        scheduler.on_prepared(Ok(Err(PreparationSuperseded))).await;
+        assert!(scheduler.checks.dormant());
+        assert_eq!(scheduler.pending.len(), 2);
+        assert!(scheduler.warm.requested_until.is_some());
+        assert!(scheduler.checks.advance_if_due(Instant::now()));
+
+        // A real wake failure refuses cached jobs covered by the failed check,
+        // clears prewarm, but keeps a strong job that arrived after the check started.
+        scheduler.checks.start();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let mut late_strong = strong_job(true);
+        late_strong.timing.arrived = Instant::now();
+        scheduler.pending.push_back(late_strong);
+        scheduler.on_prepared(Ok(Err(StorageUnavailable))).await;
+        assert!(scheduler.checks.dormant());
+        assert_eq!(scheduler.pending.len(), 1);
+        assert!(scheduler.pending[0].strong);
+        assert!(scheduler.warm.requested_until.is_none());
+        assert!(scheduler.checks.advance_if_due(Instant::now()));
+
+        scheduler.checks.start();
         // A second cached request arriving while the wake check is in flight
         // must not force another wake check or block dispatch once it completes.
         tokio::time::advance(Duration::from_millis(10)).await;
-        let mut cached = strong_job(true);
-        cached.strong = false;
-        cached.timing.arrived = Instant::now();
-        scheduler.checks.on_job(&cached, true);
-        scheduler.pending.push_back(cached);
+        let mut cached2 = strong_job(true);
+        cached2.strong = false;
+        cached2.timing.arrived = Instant::now();
+        scheduler.checks.on_job(&cached2, true);
+        scheduler.pending.push_back(cached2);
         let after_second = Instant::now();
         scheduler.on_prepared(Ok(Ok(None))).await;
         assert!(!scheduler.checks.dormant());
