@@ -35,6 +35,9 @@ run on that host as the same user; it cannot be shared with other hosts,
 also not over a network file system. Use S3 as soon as a second host needs
 the namespace.
 
+For one person's notes, [Local cache with Docker Compose](local-cache.md)
+runs the writer, a stdio reader and a multilingual model on one machine.
+
 When a writer runs as PID 1 in the full image, it also reaps orphaned
 processes during worker cleanup. Run unrelated processes in separate
 containers.

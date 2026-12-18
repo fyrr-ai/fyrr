@@ -55,6 +55,10 @@ pub(crate) static SIDECAR_QUEUE_AGE: Metric = Metric::histogram(
     "Time from a file's sidecar job being queued to its sidecar written: how long a published file above 1 MiB had none.",
 );
 
+pub(crate) static FAILED_SOURCES: Metric = Metric::gauge(
+    "fyrr_writer_failed_sources",
+    "Sources whose latest scheduled worker failed to start or finish successfully.",
+);
 static OLDEST_SOURCE_READ: Metric = Metric::gauge(
     "fyrr_writer_oldest_source_read_timestamp_seconds",
     "Oldest known successful upstream read by kind, in Unix seconds, or zero if none known. Does not indicate publication.",
@@ -82,6 +86,7 @@ pub(crate) struct SourceReads(std::collections::BTreeMap<(usize, SyncKind), i64>
 
 impl SourceReads {
     pub(crate) fn new(config: &Config) -> Self {
+        fyrr_reader::metrics::set(&FAILED_SOURCES, &[], 0);
         let reads = Self(
             config
                 .sources

@@ -665,6 +665,7 @@ async fn google_drive_quarantine_and_permission_read_failure_keeps_rights_on_sto
     let mut process = super::hosts::CommitProcess::from_command(serve, Default::default());
     let body = super::hosts::writer_metrics(metrics, |body| {
         body.contains("fyrr_writer_missing_source_reads{kind=\"members\"} 0\n")
+            && body.contains("fyrr_writer_failed_sources 1\n")
     })
     .await;
     assert!(
@@ -684,6 +685,7 @@ async fn google_drive_quarantine_and_permission_read_failure_keeps_rights_on_sto
     fyrr_core::clock::advance(Duration::from_secs(61)).unwrap();
     let body = super::hosts::writer_metrics(metrics, |body| {
         body.contains("fyrr_writer_missing_source_reads{kind=\"permissions\"} 0\n")
+            && body.contains("fyrr_writer_failed_sources 0\n")
     })
     .await;
     Command::new("kill")

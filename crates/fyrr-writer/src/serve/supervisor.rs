@@ -21,9 +21,22 @@ struct Schedule {
     // Head changes wake successful sources but never bypass failure backoff.
     started: u64,
     failures: u32,
+    // A spawn failure counts for health but does not advance the retry backoff.
+    reported_failed: bool,
 }
 
 impl Schedule {
+    fn report_failure(&mut self, failed: bool) {
+        if self.reported_failed != failed {
+            self.reported_failed = failed;
+            fyrr_reader::metrics::add(
+                &crate::telemetry::FAILED_SOURCES,
+                &[],
+                if failed { 1 } else { -1 },
+            );
+        }
+    }
+
     fn finish(
         &mut self,
         source: &SourceConfig,
@@ -31,6 +44,7 @@ impl Schedule {
         result: std::io::Result<Option<Outcome>>,
     ) {
         let failed = !matches!(&result, Ok(Some(outcome)) if outcome.failure().is_none());
+        self.report_failure(failed);
         self.failures = if failed {
             self.failures.saturating_add(1)
         } else {
@@ -76,7 +90,8 @@ pub(super) fn run(
         Schedule {
             due: Due::At(fyrr_core::clock::now()),
             started: 0,
-            failures: 0
+            failures: 0,
+            reported_failed: false,
         };
         count
     ];
@@ -140,6 +155,7 @@ pub(super) fn run(
                     running.push((i, worker));
                 }
                 Err(_) => {
+                    schedule.report_failure(true);
                     let retry = now + TimeDelta::seconds(1);
                     schedule.due = Due::At(retry);
                     failed_worker(

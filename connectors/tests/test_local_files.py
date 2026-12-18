@@ -3,9 +3,8 @@
 from pathlib import Path
 
 from fyrr_connectors.arrow import rows_to_json
-from fyrr_connectors.config import NoConfig
 from fyrr_connectors.connector import Limits, SourceContext
-from fyrr_connectors.local_files import LocalFiles, LocalFilesScope
+from fyrr_connectors.local_files import LocalFiles, LocalFilesScope, LocalFilesSettings
 
 LIMITS = Limits(max_rows=256, max_bytes=1 << 20, document_max_bytes=1 << 16)
 
@@ -21,17 +20,32 @@ class Writer:
         merged = {**self.published, **self.pending}
         return {root: value[0] for root, value in merged.items() if value is not None}
 
-    def sync(self, paths: list[Path]) -> list[dict]:
+    def sync(
+        self,
+        paths: list[Path],
+        *,
+        include: list[str] | None = None,
+        exclude: list[str] | None = None,
+        metadata: bool = False,
+        markdown_sections: bool = False,
+    ) -> list[dict]:
         """One content sync; the changes it emitted."""
         view = self.view()
         pages = iter([list(view.items())])
+        raw_scope: dict[str, object] = {"paths": [str(path) for path in paths]}
+        if include is not None:
+            raw_scope["include"] = include
+        if exclude is not None:
+            raw_scope["exclude"] = exclude
         connector = LocalFiles(
             SourceContext(
                 source_id="files",
                 permissions="fixed",
                 readers=("grp:a",),
-                settings=NoConfig(),
-                scope=LocalFilesScope.parse({"paths": [str(path) for path in paths]}),
+                settings=LocalFilesSettings.parse(
+                    {"metadata": metadata, "markdown_sections": markdown_sections}
+                ),
+                scope=LocalFilesScope.parse(raw_scope),
                 limits=LIMITS,
                 lookup_revisions=lambda roots: {r: view[r] for r in roots if r in view},
                 next_revisions=lambda: next(pages, []),
@@ -295,7 +309,7 @@ def test_a_file_whose_row_is_over_a_batch_is_quarantined(tmp_path: Path) -> None
             source_id="files",
             permissions="fixed",
             readers=("grp:a",),
-            settings=NoConfig(),
+            settings=LocalFilesSettings(),
             scope=LocalFilesScope.parse({"paths": [str(root)]}),
             limits=limits,
         )
@@ -334,7 +348,7 @@ def test_the_largest_marker_fits_the_bound_config_validation_reserves(tmp_path: 
             source_id="files",
             permissions="fixed",
             readers=(),
-            settings=NoConfig(),
+            settings=LocalFilesSettings(),
             scope=LocalFilesScope.parse({"paths": [str(base)]}),
             limits=Limits(max_rows=256, max_bytes=1 << 20, document_max_bytes=16),
         )
@@ -345,7 +359,37 @@ def test_the_largest_marker_fits_the_bound_config_validation_reserves(tmp_path: 
     assert len(change["metadata"]["source_uri"].encode()) == MAX_URI_BYTES
     assert [section["text"] for section in change["sections"]] == ["\0"]
     size = batch.changes.get_total_buffer_size()
-    assert size <= int(bound.replace("_", "")), size
+    bound_bytes = int(bound.replace("_", ""))
+    assert size <= bound_bytes, size
+
+    # With metadata=True and a 255-byte filename stem, the fallback strips
+    # title/updated_at when needed so the marker still fits LOCAL_FILES_MARKER_BYTES.
+    long_rel = "/".join(("a" * 250, "c" * (MAX_ID_BYTES - 507), "b" * 255))
+    long_base = tmp_path / "meta"
+    left_meta = MAX_URI_BYTES - len("file://") - len(str(long_base)) - 1 - len(long_rel)
+    while left_meta > 1:
+        part = min(255, left_meta - 1)
+        long_base = long_base / ("d" * part)
+        left_meta -= part + 1
+    long_base = long_base / ("e" * left_meta) if left_meta else long_base
+    (long_base / long_rel).parent.mkdir(parents=True)
+    (long_base / long_rel).write_bytes(b"too long for the text limit")
+    meta_connector = LocalFiles(
+        SourceContext(
+            source_id="files",
+            permissions="fixed",
+            readers=(),
+            settings=LocalFilesSettings(metadata=True, markdown_sections=True),
+            scope=LocalFilesScope.parse({"paths": [str(long_base)]}),
+            limits=Limits(max_rows=256, max_bytes=bound_bytes, document_max_bytes=16),
+        )
+    )
+    (meta_batch,) = meta_connector.content(None)
+    assert meta_batch.changes.get_total_buffer_size() <= bound_bytes
+    (meta_change,) = rows_to_json(meta_batch.changes)
+    assert [section["text"] for section in meta_change["sections"]] == ["\0"]
+    assert "title" not in meta_change["metadata"]
+    assert "updated_at" not in meta_change["metadata"]
 
 
 def test_each_file_is_built_and_checked_once(tmp_path: Path, monkeypatch) -> None:
@@ -378,7 +422,7 @@ def test_the_revision_view_is_read_whole_within_a_limit() -> None:
         source_id="files",
         permissions="fixed",
         readers=("grp:a",),
-        settings=NoConfig(),
+        settings=LocalFilesSettings(),
         scope=LocalFilesScope.parse({"paths": ["/"]}),
         limits=LIMITS,
         next_revisions=lambda: next(pages),
@@ -391,3 +435,289 @@ def test_the_revision_view_is_read_whole_within_a_limit() -> None:
         assert str(error) == "view_limit"
     else:
         raise AssertionError("a view over the limit was read")
+
+
+def test_exclude_prunes_directories_skips_files_deletes_and_filters_listing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+
+    from fyrr_connectors import testkit
+
+    root = tmp_path / "vault"
+    pruned_dirs = [
+        root / ".git",
+        root / "node_modules",
+        root / "pkg" / "node_modules",
+        root / "target",
+        root / ".venv",
+        root / ".obsidian",
+        root / ".trash",
+        root / "drafts",
+        root / "a" / "exact",
+    ]
+    for directory in pruned_dirs:
+        (directory / "nested").mkdir(parents=True)
+        (directory / "nested" / "ignored.md").write_text("ignored")
+    (root / "sub").mkdir()
+    (root / "sub" / "rootonly").mkdir()
+    (root / "sub" / "rootonly" / "kept.md").write_text("nested rootonly kept")
+    (root / "rootonly").mkdir()
+    (root / "rootonly" / "ignored.md").write_text("top rootonly ignored")
+    (root / "keep.md").write_text("keep")
+    (root / "sub" / "keep.txt").write_text("keep")
+    (root / "sub" / "wip.draft.md").write_text("draft")
+    (root / "sub" / "scratch.tmp").write_text("tmp")
+    (root / "sub" / "secret.txt").write_text("secret")
+
+    excludes = [
+        ".git/**",
+        "node_modules/**",
+        "**/node_modules/**",
+        "target/**",
+        ".venv/**",
+        ".obsidian/**",
+        ".trash/**",
+        "drafts/**",
+        "/rootonly/",
+        "a/exact",
+        "*.tmp",
+        "**/*.draft.md",
+        "secret.txt",
+    ]
+    pruned_paths = {str(directory) for directory in (*pruned_dirs, root / "rootonly")}
+    real_open = os.open
+
+    def guarded_open(path, flags, *args, **kwargs):
+        if str(path) in pruned_paths:
+            raise PermissionError(f"excluded directory opened: {path}")
+        return real_open(path, flags, *args, **kwargs)
+
+    # Also lock an excluded directory on disk when running unprivileged.
+    locked = root / ".git"
+    os.chmod(locked, 0o000)
+    monkeypatch.setattr(os, "open", guarded_open)
+    try:
+        writer = Writer()
+        writer.sync([root], exclude=excludes)
+        assert sorted(writer.commit()) == ["keep.md", "sub/keep.txt", "sub/rootonly/kept.md"]
+
+        listing = testkit.run_sync(
+            "local-files",
+            "reconcile",
+            scope={"paths": [str(root)], "exclude": excludes},
+            readers=("grp:a",),
+        )
+        listed = [rid for doc in listing.documents for rid in doc["body"]["root_ids"]]
+        assert listed == ["keep.md", "sub/keep.txt", "sub/rootonly/kept.md"]
+
+        # A previously indexed file that later matches `exclude` is deleted.
+        changes = writer.sync([root], exclude=[*excludes, "sub/keep.txt"])
+        assert [(c["root_id"], c["op"]) for c in changes] == [("sub/keep.txt", "delete")]
+        assert sorted(writer.commit()) == ["keep.md", "sub/rootonly/kept.md"]
+    finally:
+        os.chmod(locked, 0o755)
+
+
+def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
+    import os
+
+    from fyrr_connectors.validate import MAX_METADATA_VALUE_BYTES
+
+    stamp = 1_700_000_000
+    files = {
+        "fm_unquoted.md": "---\ntitle: Příliš žluťoučký kůň\n---\n# Ignored H1\nBody.\n",
+        "fm_single.md": "---\ntitle: 'Alice''s Note: Part 1'\n---\nBody.\n",
+        "fm_double.md": '---\ntitle: "Quoted \\"Title\\""\n...\nBody.\n',
+        "fm_nested.md": '---\nauthor:\n  title: Lead\ntitle: ""\n---\n# Real H1 ##\nBody.\n',
+        "h1_after_fence.md": (
+            "```sh\n# fake in backticks\n```\n"
+            "~~~\n# fake in tildes\n~~~\n"
+            "# Skutečný nadpis ###\nBody.\n"
+        ),
+        "h2_only.md": "## Only H2\nBody.\n",
+        "plain.txt": "# Heading in text file\nBody.\n",
+        "long_fm.md": f"---\ntitle: {'ž' * 600}\n---\nBody.\n",
+    }
+    for name, body in files.items():
+        path = tmp_path / name
+        path.write_text(body, encoding="utf-8")
+        os.utime(path, (stamp, stamp))
+
+    bad_utf8 = tmp_path / "broken.md"
+    bad_utf8.write_bytes(b"bad\xffbytes")
+    os.utime(bad_utf8, (stamp, stamp))
+
+    oversized = tmp_path / "huge.md"
+    oversized.write_bytes(b"x" * (LIMITS.document_max_bytes + 1))
+    os.utime(oversized, (stamp, stamp))
+
+    # Default settings keep null metadata and single-section documents (backward compatible).
+    default_writer = Writer()
+    default_changes = {c["root_id"]: c for c in default_writer.sync([tmp_path])}
+    assert default_changes["fm_unquoted.md"]["metadata"].get("title") is None
+    assert default_changes["fm_unquoted.md"]["metadata"].get("updated_at") is None
+    assert len(default_changes["fm_unquoted.md"]["sections"]) == 1
+
+    # Opt-in metadata extracts titles (with YAML edge cases) and updated_at.
+    extra = {
+        "fm_comment_only.md": "---\ntitle: # just a comment\n---\n  # Indented H1\nBody.\n",
+        "fm_inline_comment.md": "---\ntitle: Hello World # trailing note\n---\nBody.\n",
+        "fm_list.md": "---\ntitle: [one, two]\n---\n# C#\nBody.\n",
+        "fm_block_comment.md": "---\ntitle: | # block scalar\n  ignored\n---\n# Block Fallback\n",
+        "fm_indented_fence.md": (
+            "---\nsummary: |\n  ---\n# YAML comment\ntitle: Actual title\n---\n# Real heading\n"
+        ),
+        "bom_h1.md": "\ufeff# BOM Heading\nBody.\n",
+        "padded.md": f"---\ntitle: a{' ' * 25_000}b\n---\n# h{' ' * 25_000}z\nBody.\n",
+        "fm_unicode_esc.md": '---\ntitle: "\\u010caj o p\\u00e1t\\u00e9"\n---\nBody.\n',
+    }
+    for name, body in extra.items():
+        path = tmp_path / name
+        path.write_text(body, encoding="utf-8")
+        os.utime(path, (stamp, stamp))
+
+    writer = Writer()
+    changes = {c["root_id"]: c for c in writer.sync([tmp_path], metadata=True)}
+    writer.commit()
+
+    assert changes["fm_unquoted.md"]["metadata"]["title"] == "Příliš žluťoučký kůň"
+    assert changes["fm_single.md"]["metadata"]["title"] == "Alice's Note: Part 1"
+    assert changes["fm_double.md"]["metadata"]["title"] == 'Quoted "Title"'
+    assert changes["fm_nested.md"]["metadata"]["title"] == "Real H1"
+    assert changes["fm_comment_only.md"]["metadata"]["title"] == "Indented H1"
+    assert changes["fm_inline_comment.md"]["metadata"]["title"] == "Hello World"
+    assert changes["fm_list.md"]["metadata"]["title"] == "C#"
+    assert changes["fm_block_comment.md"]["metadata"]["title"] == "Block Fallback"
+    assert changes["fm_indented_fence.md"]["metadata"]["title"] == "Actual title"
+    assert changes["bom_h1.md"]["metadata"]["title"] == "BOM Heading"
+    assert changes["padded.md"]["metadata"]["title"] == "a"
+    assert changes["fm_unicode_esc.md"]["metadata"]["title"] == "Čaj o páté"
+    assert changes["h1_after_fence.md"]["metadata"]["title"] == "Skutečný nadpis"
+    assert changes["h2_only.md"]["metadata"]["title"] == "h2_only"
+    assert changes["plain.txt"]["metadata"]["title"] == "plain"
+    long_title = changes["long_fm.md"]["metadata"]["title"]
+    assert len(long_title.encode("utf-8")) <= MAX_METADATA_VALUE_BYTES
+    assert long_title == "ž" * (MAX_METADATA_VALUE_BYTES // 2)
+
+    for root_id, change in changes.items():
+        assert change["metadata"]["updated_at"] == "2023-11-14T22:13:20Z", root_id
+
+    for quarantined, stem in (("broken.md", "broken"), ("huge.md", "huge")):
+        assert changes[quarantined]["sections"] == [{"text": "\0"}]
+        assert changes[quarantined]["metadata"]["title"] == stem
+
+    # Changing mtime under metadata=True advances source_revision (including 1 us deltas).
+    ns_base = 1_100_000_000_000_000_000
+    os.utime(tmp_path / "fm_unquoted.md", ns=(ns_base + 1_000, ns_base + 1_000))
+    touched = writer.sync([tmp_path], metadata=True)
+    assert [c["root_id"] for c in touched] == ["fm_unquoted.md"]
+    assert touched[0]["metadata"]["updated_at"] == "2004-11-09T11:33:20.000001Z"
+    assert touched[0]["source_revision"] != changes["fm_unquoted.md"]["source_revision"]
+    os.utime(tmp_path / "fm_unquoted.md", ns=(ns_base + 2_000, ns_base + 2_000))
+    touched_us = writer.sync([tmp_path], metadata=True)
+    assert [c["root_id"] for c in touched_us] == ["fm_unquoted.md"]
+    assert touched_us[0]["metadata"]["updated_at"] == "2004-11-09T11:33:20.000002Z"
+    assert touched_us[0]["source_revision"] != touched[0]["source_revision"]
+    # Enabling markdown_sections also advances source_revision for existing files.
+    re_extracted = writer.sync([tmp_path], metadata=True, markdown_sections=True)
+    assert len(re_extracted) == len(changes)
+
+
+def test_include_keeps_path_match_semantics(tmp_path: Path) -> None:
+    import pytest
+
+    for rel in ("a.md", "docs/y.md", "docs/private/z.md", "team/docs/x.md"):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(rel)
+
+    assert sorted(c["root_id"] for c in Writer().sync([tmp_path], include=["docs/*.md"])) == [
+        "docs/y.md",
+        "team/docs/x.md",
+    ]
+    assert sorted(c["root_id"] for c in Writer().sync([tmp_path], include=["./*.md"])) == [
+        "a.md",
+        "docs/private/z.md",
+        "docs/y.md",
+        "team/docs/x.md",
+    ]
+    assert sorted(c["root_id"] for c in Writer().sync([tmp_path], include=["docs/**"])) == [
+        "docs/y.md",
+        "team/docs/x.md",
+    ]
+    assert Writer().sync([tmp_path], include=["/docs/*.md"]) == []
+    with pytest.raises(ValueError):
+        Writer().sync([tmp_path], include=[""])
+
+
+def test_markdown_heading_sections(tmp_path: Path) -> None:
+    from fyrr_connectors.validate import MAX_METADATA_VALUE_BYTES
+
+    giant = "ž" * 600
+    (tmp_path / "guide.md").write_text(
+        "Intro before headings.\n\n"
+        "  # First Heading\n"
+        "Alpha text.\n\n"
+        "```python\n"
+        "# comment inside code\n"
+        "## also not a heading\n"
+        "```\n\n"
+        "~~~\n"
+        "# comment in tilde fence\n"
+        "~~~\n\n"
+        "## Žluťoučký kůň ##\n"
+        "Czech body.\n\n"
+        "## C#\n"
+        "Sharp.\n\n"
+        f"### {giant}\n"
+        "Tail.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "frontmatter.MARKDOWN").write_text(
+        "---\nsummary: |\n  ---\n# yaml comment is not a heading\n"
+        "title: Note\n---\n\n## Details\nInside details.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "no_headings.md").write_text("Just a paragraph.\nSecond line.\n", encoding="utf-8")
+    (tmp_path / "empty.md").write_text("   \n", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("# One\nBody\n## Two\nMore\n", encoding="utf-8")
+
+    changes = {c["root_id"]: c for c in Writer().sync([tmp_path], markdown_sections=True)}
+
+    guide_sections = changes["guide.md"]["sections"]
+    assert len(guide_sections) == 5
+    assert guide_sections[0] == {"text": "Intro before headings."}
+    assert guide_sections[1]["location"] == {
+        "kind": "heading",
+        "label": "First Heading",
+        "index": 1,
+    }
+    assert "# comment inside code" in guide_sections[1]["text"]
+    assert "# comment in tilde fence" in guide_sections[1]["text"]
+    assert guide_sections[2] == {
+        "text": "## Žluťoučký kůň ##\nCzech body.",
+        "location": {"kind": "heading", "label": "Žluťoučký kůň", "index": 2},
+    }
+    assert guide_sections[3] == {
+        "text": "## C#\nSharp.",
+        "location": {"kind": "heading", "label": "C#", "index": 3},
+    }
+    giant_label = guide_sections[4]["location"]["label"]
+    assert guide_sections[4]["location"]["kind"] == "heading"
+    assert guide_sections[4]["location"]["index"] == 4
+    assert len(giant_label.encode("utf-8")) <= MAX_METADATA_VALUE_BYTES
+    assert giant_label == "ž" * (MAX_METADATA_VALUE_BYTES // 2)
+
+    fm_sections = changes["frontmatter.MARKDOWN"]["sections"]
+    assert len(fm_sections) == 2
+    assert "location" not in fm_sections[0]
+    assert "# yaml comment is not a heading" in fm_sections[0]["text"]
+    assert fm_sections[1] == {
+        "text": "## Details\nInside details.",
+        "location": {"kind": "heading", "label": "Details", "index": 1},
+    }
+
+    assert changes["no_headings.md"]["sections"] == [{"text": "Just a paragraph.\nSecond line.\n"}]
+    assert changes["empty.md"]["sections"] == [{"text": "   \n"}]
+    assert changes["notes.txt"]["sections"] == [{"text": "# One\nBody\n## Two\nMore\n"}]

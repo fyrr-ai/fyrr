@@ -100,6 +100,10 @@ Every way: no database. See [use cases](https://fyrr.dev/use-cases) and
 
 ## Quick start
 
+For a folder you edit often, [run a local cache with Docker Compose](docs/local-cache.md).
+fyrr watches for changes to Markdown and text files. A small multilingual
+model runs on your CPU, so you can search English notes in Czech, for example.
+
 With Docker, the [published image](docs/quickstart.md#fastest-the-published-image)
 indexes a Markdown folder and answers over MCP in a few commands, with no
 build.
@@ -140,9 +144,9 @@ The example's top hit is `notes/backup.md`, with the answer:
   and Jira have been tested only against synthetic APIs, not real workspaces.
 - **Your documents are not text.** There is no PDF, Office or image
   extraction.
-- **You cannot send text to an embeddings service.** You provide an
-  OpenAI-compatible `/embeddings` endpoint, and document and query text is
-  sent to it.
+- **You cannot send text to an embeddings service.** Document and query text
+  goes to the configured OpenAI-compatible `/embeddings` endpoint. You can
+  [run it on the same machine](docs/local-cache.md).
 - **You do not run Linux.** Linux (x86_64, aarch64) is the only supported
   platform, for builds, binaries and images.
 - **You want TLS built in.** The HTTP listener speaks plain HTTP; outside
@@ -154,7 +158,7 @@ The example's top hit is `notes/backup.md`, with the answer:
 
 | Section | Pages |
 | --- | --- |
-| Get started | [Quickstart](docs/quickstart.md) · [How fyrr works](docs/architecture.md) |
+| Get started | [Quickstart](docs/quickstart.md) · [Local cache with Docker Compose](docs/local-cache.md) · [How fyrr works](docs/architecture.md) |
 | Guides | [Test against local storage](docs/guides/testing.md) · [Vector search](docs/guides/vector-search.md) · [Full-text search](docs/guides/full-text-search.md) · [Hybrid search with fusion](docs/guides/hybrid-search.md) · [Permissions on written documents](docs/guides/permissions.md) · [Bulk loading](docs/guides/bulk-loading.md) |
 | Run it | [Security model](docs/security.md) · [HTTP login and users](docs/http-users.md) · [Deployment](docs/deployment.md) · [AWS Lambda (experimental)](docs/lambda.md) · [Operations](docs/operations.md) · [Storage request costs](docs/storage-costs.md) · [Software factories](docs/software-factory.md) · [Connect an agent](docs/connect.md) |
 | Reference | [Configuration](docs/configuration.md) · [Identity and access](docs/identity.md) · [Tuning](docs/tuning.md) · [Reader memory investigation](docs/investigations/reader-memory-budget.md) · [Reader query and fetch costs](docs/investigations/reader-query-and-fetch.md) · [Retrieval evaluation](docs/investigations/retrieval-evaluation.md) · [Write latency investigation](docs/investigations/write-latency.md) · [Bounded API batch handoff](docs/investigations/writer-handoff.md) · [Directory pulls and write latency](docs/investigations/directory-pull-ordering.md) · [Million-row query investigation](docs/investigations/million-row-query.md) · [Contract load investigation](docs/investigations/contract-load.md) · [Config for the process and for one namespace](docs/investigations/config-per-namespace.md) · [Reader and writer](docs/reader-writer.md) · [CLI](docs/cli.md) · [MCP tools](docs/mcp-tools.md) · [HTTP JSON API](docs/http-api.md) · [API reference](docs/api-reference.md) · [Guarantees](docs/guarantees.md) · [Limits](docs/limits.md) |
