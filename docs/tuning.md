@@ -494,9 +494,9 @@ relative terms. At 1,024 dimensions the margin is 12.5%.
 A single vector-only search for up to ten results can narrow that window
 on a warm reader. This requires a single source, one record per document
 and no boosts, caps or reranker. For a positive tenth estimated distance
-the reader keeps at least 76 candidates and a relative margin of
-`5 / sqrt(dimensions)` around that distance, up to the full window above.
-The extra row lets the reader detect a tie at the 75th exact distance.
+the reader applies the same relative margin to that distance. It keeps
+at least 76 candidates and stops at 600 unless more candidates tie there.
+The extra row beyond 75 lets the reader detect a tie at the exact cutoff.
 Hybrid search and the `/recall` endpoint use the full ranking window.
 
 Both rules keep ties at the chosen boundary. They can miss neighbors when

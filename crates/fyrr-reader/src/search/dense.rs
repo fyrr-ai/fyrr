@@ -311,16 +311,16 @@ pub(super) fn rescore_prefix(
     if cutoff <= 0.0 {
         return ranked.len();
     }
-    let scale = f64::from(dimensions).sqrt();
-    let limit = cutoff * (1.0 + 4.0 / scale);
-    let mut threshold = limit.max(f64::from(ranked[minimum - 1].1));
-    if rescore == Rescore::TopTen && ranked[9].1 > 0.0 {
-        // A standalone page needs no fusion scores. Allow more relative
-        // error at rank ten, retaining the whole lane and one row beyond it
-        // so refinement can still detect a tie at the exact cutoff.
-        let page = f64::from(ranked[9].1) * (1.0 + 5.0 / scale);
-        threshold = threshold.min(page.max(f64::from(ranked[k].1)));
-    }
+    let margin = 1.0 + 4.0 / f64::from(dimensions).sqrt();
+    let threshold = if rescore == Rescore::TopTen && ranked[9].1 > 0.0 {
+        // A standalone page needs no fusion scores. Limit broad margins to two
+        // initial windows, keeping one row beyond k to detect an exact tie.
+        let ceiling = ranked.len().min(2 * minimum);
+        (f64::from(ranked[9].1) * margin)
+            .clamp(f64::from(ranked[k].1), f64::from(ranked[ceiling - 1].1))
+    } else {
+        (cutoff * margin).max(f64::from(ranked[minimum - 1].1))
+    };
     ranked.partition_point(|&(_, distance)| f64::from(distance) <= threshold)
 }
 
