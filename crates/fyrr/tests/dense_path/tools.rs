@@ -393,6 +393,54 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         visible_window["documents"][0]["records"][0], *visible_record,
         "hidden section length/change leaves the visible identity, revision and window unchanged"
     );
+    // Compact MCP mode omits outputSchema and structuredContent across tools and errors.
+    let compact_cfg = root.join("compact.toml");
+    let compact_text = text.replace_exactly("[reader]", "[reader]\nmcp_format = \"compact\"", 1);
+    std::fs::write(&compact_cfg, compact_text).unwrap();
+    let mut compact = Mcp::open(&compact_cfg);
+    compact.send(json!({"jsonrpc":"2.0","id":"list-compact","method":"tools/list","params":{}}));
+    let listed = compact.read();
+    let compact_tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(compact_tools.len(), 4);
+    for tool in compact_tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert!(tool.get("outputSchema").is_none(), "{tool}");
+    }
+    let compact_text_of = |result: Value, expect_err: bool| -> String {
+        assert_eq!(result["isError"], expect_err, "{result}");
+        assert!(result.get("structuredContent").is_none(), "{result}");
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+    let search_txt = compact_text_of(
+        compact.call(
+            "search",
+            json!({"order":"updated_at","limit":2,"output":"metadata"}),
+        ),
+        false,
+    );
+    assert!(search_txt.contains("[1] r7"), "{search_txt}");
+    assert!(!search_txt.contains("sha256:"), "{search_txt}");
+    let fetch_txt = compact_text_of(
+        compact.call("fetch", json!({"source_id":"allowed","root_id":"r0"})),
+        false,
+    );
+    assert!(fetch_txt.starts_with("# r0"), "{fetch_txt}");
+    let filters_txt = compact_text_of(compact.call("list_filters", json!({})), false);
+    assert!(
+        filters_txt.contains("projects: public-project (8)"),
+        "{filters_txt}"
+    );
+    let agg_txt = compact_text_of(
+        compact.call("aggregate", json!({"aggregations":[{"op":"count"}]})),
+        false,
+    );
+    assert_eq!(agg_txt, "total: 10");
+    let err_txt = compact_text_of(compact.call("search", json!({"query":"x","limit":0})), true);
+    assert!(
+        err_txt.starts_with("error invalid_argument (retryable=false, member=limit): "),
+        "{err_txt}"
+    );
+    drop(compact);
     // Another admitted subject cannot reuse the authenticated cursor.
     let fresh_split = body(fresh.call("fetch", json!({"source_id":"allowed","root_id":"split"})));
     let other = root.join("other.toml");

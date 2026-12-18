@@ -24,6 +24,7 @@ impl EmbeddingWire {
             slots: service.slots.clone(),
             cancellations: service.cancellations.clone(),
             response_claims: Arc::default(),
+            mcp_format: service.mcp_format,
         };
         let serving = tokio::spawn(service.run_stdio(transport));
         let (read, write) = tokio::io::split(client);

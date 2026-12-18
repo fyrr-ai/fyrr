@@ -263,6 +263,7 @@ impl Default for ReaderConfig {
             version_check_interval: default_version_check_interval(),
             max_response_bytes: None,
             instructions: None,
+            mcp_format: McpFormat::Structured,
         }
     }
 }

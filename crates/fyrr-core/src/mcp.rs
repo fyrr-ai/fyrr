@@ -243,6 +243,20 @@ fn search_description() -> String {
     )
 }
 
+fn search_description_compact() -> String {
+    format!(
+        "Search the authorized corpus (lexical and dense). Only documents the caller may \
+         read are returned; an empty result is not an error. \
+         Excerpts are passages of up to {EXCERPT_CODEPOINTS} codepoints. \
+         Filters match exactly; an unknown value gives no hits. A hit holds the tokens of \
+         phrase.text adjacent and in order; phrase needs the namespace's fts_positions. \
+         queries replaces query; limit is per query (default/max 20), interleaved by rank \
+         then query index and deduplicated. text_hits applies per query before deduplication. \
+         For context on a task, search with both the ticket's title and its body as two queries. \
+         {DATA_NOT_INSTRUCTIONS}"
+    )
+}
+
 fn fetch_description() -> String {
     format!(
         "Fetch authorized documents by exact source URI, source_id with root_id, or documents \
@@ -675,6 +689,24 @@ pub fn tools_list() -> Value {
         tool("list_filters", list_filters_description(), tool_schema::<ListFiltersInput>(false), tool_schema::<ListFiltersOutput>(true), "List authorized filter values"),
         tool("aggregate", aggregate_description(), tool_schema::<AggregateInput>(false), tool_schema::<AggregateOutput>(true), "Count authorized documents")
     ]})
+}
+
+/// The compact `tools/list` result for `reader.mcp_format = "compact"`: omits
+/// `outputSchema` on every tool because compact mode returns plain text
+/// without `structuredContent`.
+pub fn tools_list_compact() -> Value {
+    let mut list = tools_list();
+    if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
+        for entry in tools {
+            if let Some(map) = entry.as_object_mut() {
+                map.remove("outputSchema");
+                if map.get("name").and_then(Value::as_str) == Some("search") {
+                    map.insert("description".into(), json!(search_description_compact()));
+                }
+            }
+        }
+    }
+    list
 }
 
 /// The error-code list with retryability, for clients and the golden test.

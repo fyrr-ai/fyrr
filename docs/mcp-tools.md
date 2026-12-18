@@ -52,7 +52,20 @@ instructions.
 ```
 
 Unknown tools and arguments outside the schema return a tool error without
-ending the process. Over Streamable HTTP, a `tools/call` request in which an
+ending the process.
+
+By default (`reader.mcp_format = "structured"`), `tools/list` includes
+`outputSchema` and every `tools/call` reply carries `structuredContent` plus a
+matching JSON string in `content[0].text`. Setting
+[`reader.mcp_format`](reader-writer.md#reader) to `"compact"` omits
+`outputSchema` from `tools/list`, omits `structuredContent`, and formats tool
+replies and errors as concise plain text in `content[0].text` (dropping null
+fields, `record_id`/`revision` hashes, excerpt offsets, and zero telemetry so
+LLM agents spend fewer tokens). For `search`, `reader.max_response_bytes`
+bounds the compact reply directly. Callers that parse `structuredContent` or
+pass `fetch` windows should keep the default `structured` format.
+
+Over Streamable HTTP, a `tools/call` request in which an
 object inside its `params`, at any depth, names a member twice returns the
 tool error `invalid_argument`, as the JSON routes refuse such a body. A
 message that names one of its own members twice, such as `id` or one it does
@@ -383,12 +396,14 @@ answers `{"groups": [{"key": [], "values": [12]}], "metadata": {...}}`.
 
 ## Errors
 
-A failed tool call returns `isError: true` with a structured error
-(`schemas/mcp-tool-error.schema.json`) that holds only `code`, `message`,
-`retryable` and, with `invalid_argument`, `member` when the failed member can be
-named: its path in the tool's input schema, such as `limit` or
-`exclude[0].root_id`. A `member` is built from the names of the published schema
-and array indexes, never from a value or a key of the arguments.
+A failed tool call returns `isError: true`. In the default `structured` format
+it carries a structured error (`schemas/mcp-tool-error.schema.json`) that holds
+only `code`, `message`, `retryable` and, with `invalid_argument`, `member` when
+the failed member can be named: its path in the tool's input schema, such as
+`limit` or `exclude[0].root_id`. In `compact` format it returns the same fields
+as a single plain-text line without `structuredContent`. A `member` is built
+from the names of the published schema and array indexes, never from a value or
+a key of the arguments.
 
 - A name the schema does not declare, anywhere in the arguments, leaves `member`
   out of the whole refusal, whatever else fails.
@@ -435,7 +450,9 @@ Error messages never contain document text, identities or query text.
 
 ## Response metadata
 
-Every successful tool response carries `metadata`:
+In the default `structured` format, every successful tool response carries
+`metadata` (in `compact` format, only non-empty `degraded`, `stale_version: true`,
+and `fetch`'s non-zero `omitted_bytes` appear as trailing notice lines):
 
 | Field | Meaning |
 | --- | --- |

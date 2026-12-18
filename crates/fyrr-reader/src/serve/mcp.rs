@@ -1,5 +1,17 @@
 use super::*;
 
+/// The tool error of `code` formatted according to `format`.
+pub(super) fn format_error(
+    format: fyrr_core::config::McpFormat,
+    code: ReaderError,
+    member: Option<&Member>,
+) -> CallToolResult {
+    match format {
+        fyrr_core::config::McpFormat::Structured => tool_error(code, member),
+        fyrr_core::config::McpFormat::Compact => compact::tool_error(code, member),
+    }
+}
+
 /// The tool error of `code`, and of the member of the arguments that failed
 /// when `invalid_argument` names one.
 pub(super) fn tool_error(code: ReaderError, member: Option<&Member>) -> CallToolResult {
@@ -124,11 +136,19 @@ impl ServerHandler for McpService {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        // The catalog is the same for every request of the process: built on
+        // The catalog is the same for every request of a format: built on
         // the first, cloned for the others.
         static TOOLS: std::sync::LazyLock<Option<ListToolsResult>> =
             std::sync::LazyLock::new(|| serde_json::from_value(fyrr_core::mcp::tools_list()).ok());
-        TOOLS
+        static TOOLS_COMPACT: std::sync::LazyLock<Option<ListToolsResult>> =
+            std::sync::LazyLock::new(|| {
+                serde_json::from_value(fyrr_core::mcp::tools_list_compact()).ok()
+            });
+        let tools: &Option<ListToolsResult> = match self.mcp_format {
+            fyrr_core::config::McpFormat::Structured => &TOOLS,
+            fyrr_core::config::McpFormat::Compact => &TOOLS_COMPACT,
+        };
+        tools
             .clone()
             .ok_or_else(|| rmcp::ErrorData::internal_error("storage_unavailable", None))
     }
@@ -139,7 +159,11 @@ impl ServerHandler for McpService {
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let subject = prepared::<crate::auth::AuthenticatedSubject>(&context.extensions);
         if self.http && subject.is_none() {
-            return tool_response(tool_error(AuthorizationUnavailable, None));
+            return tool_response(format_error(
+                self.mcp_format,
+                AuthorizationUnavailable,
+                None,
+            ));
         }
         let arrived = prepared::<Instant>(&context.extensions).unwrap_or_else(Instant::now);
         let parsed = prepared::<Result<ToolCall, Refused>>(&context.extensions);
@@ -151,7 +175,11 @@ impl ServerHandler for McpService {
         }) {
             Ok(call) => call,
             Err(refused) => {
-                return tool_response(tool_error(InvalidArgument, refused.member.as_ref()));
+                return tool_response(format_error(
+                    self.mcp_format,
+                    InvalidArgument,
+                    refused.member.as_ref(),
+                ));
             }
         };
         let admission = match context.extensions.get::<StdioAdmission>() {
@@ -177,7 +205,7 @@ impl ServerHandler for McpService {
                     None,
                 ));
             }
-            Err(code) => return tool_response(tool_error(code, None)),
+            Err(code) => return tool_response(format_error(self.mcp_format, code, None)),
         };
         let id_bytes = if matches!(call, ToolCall::Aggregate(_)) {
             fyrr_core::limits::json_len(&context.id, fyrr_core::limits::Json::Compact)
@@ -186,20 +214,32 @@ impl ServerHandler for McpService {
         };
         let tool = call.name();
         let timing = call.timing(arrived, admitted.token.clone());
-        let answer = self
-            .run(
-                call,
-                subject.map_or(RequestAccess::Stdio, RequestAccess::Authenticated),
-                timing,
-                admitted.claims.clone(),
-                false,
-                |tx| Reply::Mcp(tx, id_bytes),
-            )
-            .await;
-        if let Err(code) = answer {
-            code.log_if_renamed(tool);
-        }
-        tool_response(tool_result(answer))
+        let access = subject.map_or(RequestAccess::Stdio, RequestAccess::Authenticated);
+        let result = match self.mcp_format {
+            fyrr_core::config::McpFormat::Structured => {
+                let answer = self
+                    .run(call, access, timing, admitted.claims.clone(), false, |tx| {
+                        Reply::Mcp(tx, id_bytes)
+                    })
+                    .await;
+                if let Err(code) = answer {
+                    code.log_if_renamed(tool);
+                }
+                tool_result(answer)
+            }
+            fyrr_core::config::McpFormat::Compact => {
+                let answer = self
+                    .run(call, access, timing, admitted.claims.clone(), false, |tx| {
+                        Reply::McpCompact(tx, id_bytes)
+                    })
+                    .await;
+                if let Err(code) = answer {
+                    code.log_if_renamed(tool);
+                }
+                compact::tool_result(answer)
+            }
+        };
+        tool_response(result)
     }
 }
 /// Stdio stores prepared values on the request and HTTP on its parts.

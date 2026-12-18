@@ -99,11 +99,12 @@ impl ResponseClaims {
 type StdioResponseClaims =
     Arc<std::sync::Mutex<std::collections::HashMap<RequestId, Arc<ResponseClaims>>>>;
 
-/// The worker sends HTTP bytes or the structured value the MCP SDK needs.
+/// The worker sends HTTP bytes, the structured MCP value, or compact MCP text.
 /// The reply channel also determines which representation the budget counts.
 enum Reply {
     Json(oneshot::Sender<Result<Vec<u8>>>),
     Mcp(oneshot::Sender<Result<Value>>, usize),
+    McpCompact(oneshot::Sender<Result<String>>, usize),
 }
 impl Reply {
     fn refuse(self, error: ReaderError) {
@@ -112,6 +113,9 @@ impl Reply {
                 let _ = tx.send(Err(error));
             }
             Self::Mcp(tx, _) => {
+                let _ = tx.send(Err(error));
+            }
+            Self::McpCompact(tx, _) => {
                 let _ = tx.send(Err(error));
             }
         }
@@ -161,6 +165,7 @@ impl McpService {
         let service = Self {
             native_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             http: true,
+            mcp_format: fyrr_core::config::McpFormat::Structured,
             instructions: None,
             sender,
             cancellations: Default::default(),
@@ -190,6 +195,7 @@ pub(crate) struct McpService {
     #[cfg(test)]
     native_slots: Arc<tokio::sync::Semaphore>,
     http: bool,
+    mcp_format: fyrr_core::config::McpFormat,
     instructions: Option<String>,
     sender: mpsc::Sender<Job>,
     cancellations: CancellationRegistry,
@@ -419,12 +425,12 @@ fn tool_results(answer: oneshot::Receiver<Result<Value>>) -> oneshot::Receiver<C
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod compact;
 pub(crate) mod mcp;
 mod preparation;
 mod request;
 mod scheduler;
 mod stdio;
-use mcp::tool_error;
 use preparation::*;
 use request::execute;
 pub(crate) use request::{RequestAccess, ToolCall, fit_search};
