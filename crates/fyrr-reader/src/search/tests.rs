@@ -1592,18 +1592,27 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
         rows.reverse();
         dense::rescore_prefix(rows, 75, 1024, dense::Rescore::TopTen)
     };
-    let mut rows = [(0, 2.0); 400];
+    let mut rows = [(0, 2.0); 700];
     rows[..10].fill((0, 1.0));
-    rows[10..90].fill((0, 1.15625));
-    rows[90..300].fill((0, 1.5));
+    rows[10..90].fill((0, 1.125));
+    rows[90..300].fill((0, 1.14));
     assert_eq!(page(&mut rows), 90);
     rows[10..77].fill((0, 1.25));
-    rows[77..90].fill((0, 1.5));
+    rows[77..300].fill((0, 1.5));
     assert_eq!(page(&mut rows[..300]), 77);
     rows[..10].fill((0, 0.0));
     assert_eq!(page(&mut rows), 300);
     rows.fill((0, 1.0));
-    assert_eq!(page(&mut rows), 400);
+    assert_eq!(page(&mut rows), 700);
+
+    // Only the standalone page caps a broad margin. Include every tie at the cap.
+    rows[599..602].fill((0, 1.05));
+    rows[602..].fill((0, 1.1));
+    assert_eq!(page(&mut rows), 602);
+    assert_eq!(
+        dense::rescore_prefix(&mut rows, 75, 1024, dense::Rescore::Window),
+        700
+    );
 }
 
 /// The unindexed rows a request selects, counted from the bitmaps, are those a
