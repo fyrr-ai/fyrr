@@ -118,7 +118,7 @@ fn unit_length<K>(rows: &mut [Candidate<K>], floor: f64) {
     }
 }
 
-fn normalize_lanes<K>(dense: &mut [Candidate], lexical: &mut [Candidate<K>], weight: f64) {
+fn normalize_lanes<D, K>(dense: &mut [Candidate<D>], lexical: &mut [Candidate<K>], weight: f64) {
     // Only a full dense shortlist has a cutoff for omitted neighbors.
     // Keep single-lane scoring, including lexical fallback, unchanged.
     if dense.len() != DENSE_CANDIDATES || lexical.is_empty() || weight == 0.0 || weight == 1.0 {
@@ -142,7 +142,7 @@ fn normalize_lanes<K>(dense: &mut [Candidate], lexical: &mut [Candidate<K>], wei
 }
 
 /// Keep the raw scores for the hit before normalizing both complete lanes.
-fn prepare_lanes<K>(dense: &mut [Candidate], lexical: &mut [Candidate<K>], weight: f64) {
+fn prepare_lanes<D, K>(dense: &mut [Candidate<D>], lexical: &mut [Candidate<K>], weight: f64) {
     for row in &mut *dense {
         row.distance = Some(-row.score);
     }
@@ -152,34 +152,45 @@ fn prepare_lanes<K>(dense: &mut [Candidate], lexical: &mut [Candidate<K>], weigh
     normalize_lanes(dense, lexical, weight);
 }
 
-/// A pinned row ID identifies a whole document here. The text scan has
-/// already deduplicated and sorted its rows. Keep both complete windows
-/// through normalization, including lexical scores below the page.
-pub(crate) fn hybrid_page(
-    dense: Vec<Candidate>,
-    lexical: Vec<(u64, f32)>,
-    weight: f64,
-    limit: usize,
-) -> Result<(Vec<Candidate>, Vec<Candidate<()>>)> {
-    let mut dense = ranked(dense)?;
-    let mut lexical: Vec<_> = lexical
-        .into_iter()
+type UnkeyedRows = Vec<Candidate<()>>;
+
+fn unkeyed(rows: Vec<(u64, f32)>, sign: f64) -> UnkeyedRows {
+    rows.into_iter()
         .map(|(row_id, score)| Candidate {
             row_id,
             source: (),
             root: (),
             record: None,
-            score: f64::from(score),
+            score: sign * f64::from(score),
             lexical: None,
             distance: None,
         })
-        .collect();
+        .collect()
+}
+
+/// Refinement may return distances in any order. Equal distances are
+/// interchangeable for normalization once the lane cutoff is resolved.
+pub(crate) fn dense_scores(rows: Vec<(u64, f32)>) -> UnkeyedRows {
+    let mut dense = unkeyed(rows, -1.0);
+    dense.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+    dense
+}
+
+/// A pinned row ID identifies a whole document here. Both lanes are
+/// unique and ranked. Keep both complete windows through normalization.
+pub(crate) fn hybrid_page<D>(
+    mut dense: Vec<Candidate<D>>,
+    lexical: Vec<(u64, f32)>,
+    weight: f64,
+    limit: usize,
+) -> Result<(Vec<Candidate<D>>, UnkeyedRows)> {
+    let mut lexical = unkeyed(lexical, 1.0);
     prepare_lanes(&mut dense, &mut lexical, weight);
     // As in compose, start each sum at positive zero even for a zero weight.
     for row in &mut dense {
         row.score = 0.0 + row.score * weight;
     }
-    // Keep the dense key for every overlap. A single source cannot
+    // Keep the dense row for every overlap. A single source cannot
     // change the ordering through the soft source cap.
     let mut by_id: BTreeMap<_, _> = dense.iter_mut().map(|row| (row.row_id, row)).collect();
     lexical.retain_mut(|row| {
@@ -199,8 +210,7 @@ pub(crate) fn hybrid_page(
     if scores.iter().any(|score| !score.is_finite()) {
         return Err(StorageUnavailable);
     }
-    // Only lexical-only rows that could reach the page still need a
-    // root. Include every final-score tie for the stable key ordering.
+    // Include every final-score tie for the stable key ordering.
     if scores.len() > limit {
         let cutoff = *scores
             .select_nth_unstable_by(limit - 1, |a, b| b.total_cmp(a))

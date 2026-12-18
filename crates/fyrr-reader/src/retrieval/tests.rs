@@ -89,6 +89,41 @@ fn a_fused_hit_keeps_the_raw_lexical_score_and_distance_of_its_lanes() {
     assert_eq!(raw("x"), (Some(7.5), Some(0.25)));
     assert_eq!(raw("y"), (None, Some(0.5)));
     assert_eq!(raw("z"), (Some(3.0), None));
+
+    // Compare both complete windows to keyed composition, including
+    // overlapping rows and a page with winners from both lanes.
+    let keyed = |id: u64, score: f64| Candidate {
+        row_id: id,
+        ..row("a", &format!("{id:03}"), "1", score)
+    };
+    let distances: Vec<_> = (0..75).rev().map(|i| (i, i as f32 / 100.0)).collect();
+    let scores: Vec<_> = (0..200).map(|i| (i * 3, (200 - i) as f32)).collect();
+    let expected = compose(
+        distances
+            .iter()
+            .map(|&(i, d)| keyed(i, -f64::from(d)))
+            .collect(),
+        scores
+            .iter()
+            .map(|&(i, s)| keyed(i, f64::from(s)))
+            .collect(),
+        60,
+        &RetrievalConfig::default(),
+        &Bonus::new(),
+        &Selection::default(),
+    )
+    .unwrap();
+    let (mut dense, lexical) = hybrid_page(dense_scores(distances), scores, 0.5, 60).unwrap();
+    assert!(!lexical.is_empty());
+    dense.extend(lexical);
+    dense.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.row_id.cmp(&b.row_id)));
+    assert_eq!(dense.len(), expected.len());
+    for (hit, want) in dense.iter().zip(expected) {
+        assert_eq!(
+            (hit.row_id, hit.score, hit.distance, hit.lexical),
+            (want.row_id, want.score, want.distance, want.lexical)
+        );
+    }
 }
 
 #[test]

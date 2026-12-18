@@ -507,14 +507,20 @@ outside the margin to reduce retries on identical vectors. When the pool
 shrinks, it reads keys for the ten best rescored rows and all ties at tenth
 place. A pinned probe count or namespace table keeps the minimum at 76,
 one beyond the 75th row to detect a tie at the exact cutoff.
-Hybrid search and the `/recall` endpoint use the full ranking window.
 
-Both rules keep ties at the chosen boundary. They can miss neighbors when
-the index underestimates their rank. An approximate top ten can therefore
-differ from the first ten hits of a larger request.
+A warm hybrid page of fewer than 75 hits keeps the full 75 neighbors
+for fusion. Under the same layout, access and tuning conditions, it
+rescores the nearest 300 estimates and any ties at 300 when the 75th
+estimated distance is positive. The `/recall` endpoint keeps the usual
+full-window margin.
+
+These rules keep ties at the chosen boundary. They can miss neighbors when
+the index underestimates their rank. An approximate hybrid page can
+therefore change after warmup, and an approximate top ten can differ from
+the first ten hits of a larger request.
 If all rescored rows qualify at the exact cutoff, the reader retries with
 the original pool. Setting `rescore_candidates` disables the reduction.
-Partition routing and explicit exact searches are unchanged.
+Explicit exact searches bypass both partition routing and refinement.
 
 ### `[namespace]` vector index
 
@@ -591,8 +597,9 @@ supplied vectors.
 #### Tune vector search for a namespace
 
 With no `reader.nprobes` and no tuning table for the namespace, the
-reader normally starts at 256 partitions. For an unfiltered vector-only
-page of at most ten results, it can rank partitions by cosine similarity.
+reader normally starts at 256 partitions. It can rank partitions by cosine
+similarity for unfiltered vector-only pages of up to ten hits (before and
+after mirror warmup) and for warm hybrid pages of fewer than 75 hits.
 If the nearest eight centers are clearly separated from the 128th, it
 starts at 192. Otherwise it keeps 256. The walk can still widen to reach
 its row target. This trades some recall on individual queries for less
@@ -600,8 +607,8 @@ work. The initial candidate budget still uses 256.
 
 Automatic routing requires full access, a single source with one record
 per document and a fully indexed one-bit cosine model shared across
-segments with more than 256 partitions each. Hybrid, exact, named vector
-and reranked searches keep their usual routing. Set `reader.nprobes = 256`
+segments with more than 256 partitions each. Exact searches, named vectors,
+boosts, caps and reranking keep their usual routing. Set `reader.nprobes = 256`
 to keep the standard squared Euclidean order and floor.
 
 To tune one dataset, add a table under `reader.vector_search` with its

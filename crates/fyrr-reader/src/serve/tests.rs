@@ -158,6 +158,7 @@ async fn recall_matches_an_exact_reference_of_the_test() {
                 .dense_traced(&vector, 75, false, None, &mut Default::default())
                 .await
                 .unwrap();
+            let approximate = approximate.keys().unwrap();
             assert!(by_index);
             let exact = reference_rows(&reader, &vector).await;
             assert_eq!(exact.len(), 75);
