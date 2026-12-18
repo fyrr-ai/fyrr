@@ -18,6 +18,7 @@ def read(client, channel, start, bots, limit):
     if start not in before:
         Channel.read(client, channel.id)
         return None
+    seen_root = False
     found = {}
     size = 0
     try:
@@ -30,6 +31,8 @@ def read(client, channel, start, bots, limit):
                     stamp != start and timestamp(body.get("thread_ts")) != start
                 ):
                     raise ValueError("slack_thread_parent_invalid")
+                if stamp == start:
+                    seen_root = True
                 item = Message.parse(body, bots)
                 if item is not None:
                     if item.eligible:
@@ -44,7 +47,7 @@ def read(client, channel, start, bots, limit):
                     found[stamp] = item
     except ApiError:
         raise
-    if start not in found:
+    if not seen_root:
         raise ValueError("slack_thread_incomplete")
     after = history(client, channel, start, start)
     if before != after or Channel.read(client, channel.id) != channel:

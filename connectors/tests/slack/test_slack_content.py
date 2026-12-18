@@ -31,9 +31,18 @@ def test_slack_old_thread_growth_and_reply_deletion_without_new_parent_time(slac
     assert "Late reply." in bodies(changes)
     assert any("thread" in key for key in changes)
     assert min(initial) not in slack_index.published
+    # Deleting the parent leaves a tombstone root while replies remain live.
+    parent["subtype"] = "tombstone"
+    parent["text"] = "This message was deleted."
+    slack_index.sync()
+    assert "Late reply." in bodies(slack_index.published)
+    assert "Parent." not in bodies(slack_index.published)
+    assert any(":thread:" in key for key in slack_index.listing())
     slack.remove("C001", reply["ts"])
     slack_index.sync()
     assert "Late reply." not in bodies(slack_index.published)
+    assert not any(":thread:" in key for key in slack_index.published)
+    assert not any(":thread:" in key for key in slack_index.listing())
 
 
 @pytest.mark.parametrize("subtype", [None, "me_message", "file_share"])
