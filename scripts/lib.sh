@@ -138,7 +138,8 @@ cargo() {
 # checksum. pins.env names it per build host as <NAME>_URL_<ARCH> and
 # <NAME>_SHA256_<ARCH>. The stamp, written last, holds the mode and
 # checksum of every extracted file. A missing, damaged or non-executable
-# file or an unfinished extraction triggers a fresh download.
+# file or an unfinished extraction triggers a fresh download. Pass 0 as
+# the second argument for an archive without a top-level directory.
 ensure_tool() {
   local name="$1" pin arch dir="$TOOLS_DIR/$1" tmp rc=0
   pin="${name^^}"
@@ -157,7 +158,7 @@ ensure_tool() {
     curl -fsSL --retry 3 -o "$tmp/archive" "$url" &&
       echo "$sha  $tmp/archive" | sha256sum -c --quiet - &&
       rm -rf "$dir" && mkdir -p "$dir" &&
-      tar -xzf "$tmp/archive" --strip-components=1 -C "$dir" &&
+      tar -xzf "$tmp/archive" --strip-components="${2:-1}" -C "$dir" &&
       inventory >"$tmp/stamp" &&
       mv "$tmp/stamp" "$dir/.$sha"
   } || rc=$?

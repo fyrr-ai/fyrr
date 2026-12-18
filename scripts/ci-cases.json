@@ -182,8 +182,8 @@
     },
     "cases": {
       "full:fyrr:test:integration/dense_path::coordination::coordination_documents_of_a_newer_minor_survive_the_older_writer_on_local_storage": {"tier": "quick", "seconds": 9},
-      "full:fyrr:test:integration/dense_path::coordination::coordination_live_holder_is_busy_then_fenced_after_expiry_on_local_storage": {"tier": "quick", "seconds": 25.262},
-      "full:fyrr:test:integration/dense_path::coordination::coordination_stale_publish_preserves_authoritative_head_on_local_storage": {"tier": "quick", "seconds": 1.535},
+      "full:fyrr:test:integration/dense_path::coordination::coordination_live_holder_is_busy_then_fenced_after_expiry_on_local_storage": {"tier": "quick", "seconds": 25.262, "traces": ["Publication"]},
+      "full:fyrr:test:integration/dense_path::coordination::coordination_stale_publish_preserves_authoritative_head_on_local_storage": {"tier": "quick", "seconds": 1.535, "traces": ["Publication.cas"]},
       "full:fyrr:test:integration/dense_path::dense_path_and_namespace_contracts_on_local_storage": {"tier": "full", "seconds": 32.088},
       "full:fyrr:test:integration/dense_path::local_storage::local_storage_publishes_and_serves_with_permission_filtering": {"tier": "quick", "seconds": 31.39},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_cold_commit_opens_no_older_vector_segment_as_the_index_grows": {"tier": "full", "seconds": 30},
@@ -197,7 +197,8 @@
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_sync_worker_reads_no_more_manifests_as_the_history_grows": {"tier": "full", "seconds": 23.8},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_sync_worker_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 25},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_and_receipts_read_the_chain_no_more_than_main": {"tier": "full", "seconds": 14.8},
-      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_without_envelopes_reads_the_chain_no_more_than_main": {"tier": "full", "seconds": 13.8}
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_without_envelopes_reads_the_chain_no_more_than_main": {"tier": "full", "seconds": 13.8},
+      "full:fyrr:test:integration/dense_path::namespace_delete::interrupted_delete_finishes_when_run_again_on_local_storage": {"tier": "quick", "seconds": 9.375, "traces": ["Purge"]}
     }
   },
   "local-storage-reader-requests": {
@@ -342,7 +343,7 @@
       "full:fyrr:test:integration/dense_path::embedding::tools_embedding_wait_revocation_on_storage": {"tier": "quick", "seconds": 7.738},
       "full:fyrr:test:integration/dense_path::embedding::tools_policy_change_before_a_cancellation_on_storage": {"tier": "quick", "seconds": 2.858},
       "full:fyrr:test:integration/dense_path::rerank::tools_rerank_revoke_before_body_emission_sends_no_text_on_storage": {"tier": "quick", "seconds": 13.604},
-      "full:fyrr:test:integration/dense_path::tools::tools_every_admitted_result_and_error_rechecks_identity_on_storage": {"tier": "quick", "seconds": 16.049},
+      "full:fyrr:test:integration/dense_path::tools::tools_every_admitted_result_and_error_rechecks_identity_on_storage": {"tier": "quick", "seconds": 16.049, "traces": ["Revocation.0", "Revocation.1", "Revocation.2", "Revocation.3", "Revocation.4"]},
       "full:fyrr:test:integration/dense_path::tools::tools_fuzzy_checks_follow_the_grant_on_storage": {"tier": "quick", "seconds": 15},
       "full:fyrr:test:integration/dense_path::write_api_query::identity_write_api_gives_each_sub_query_its_own_excerpt_of_a_shared_record_on_storage": {"tier": "full", "seconds": 5},
       "full:fyrr:test:integration/dense_path::write_api_query::identity_write_api_highlights_the_tokens_an_excerpt_matches_on_storage": {"tier": "full", "seconds": 40},
@@ -460,7 +461,8 @@
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_crud_patch_replay_collision_and_revocation_on_storage": {"tier": "full", "seconds": 47.941},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_refuses_a_state_over_its_bound_on_storage": {"tier": "full", "seconds": 60},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_reads_each_stored_object_once_per_call_on_storage": {"tier": "full", "seconds": 30},
-      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_a_user_s_deletion_leaves_a_group_without_members_on_storage": {"tier": "full", "seconds": 40}
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_a_user_s_deletion_leaves_a_group_without_members_on_storage": {"tier": "full", "seconds": 40},
+      "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_a_lost_answer_out_of_the_history_is_unknown_on_storage": {"tier": "quick", "seconds": 5.2, "traces": ["Recovery.keyed", "Recovery.unkeyed"]}
     }
   },
   "local-github": {
@@ -509,6 +511,9 @@
     "backend": "local",
     "owns": {
       "full:fyrr:test:integration/dense_path::incremental::": {"tier": "full", "seconds": 25.288}
+    },
+    "cases": {
+      "full:fyrr:test:integration/dense_path::incremental::replay::incremental_a_returned_document_purged_before_its_rights_is_read_again_on_storage": {"tier": "quick", "seconds": 32.5, "traces": ["SyncReplay"]}
     }
   },
   "local-jira": {

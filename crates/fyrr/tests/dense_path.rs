@@ -110,6 +110,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+/// CI checks these observations against the protocol with everystate conform.
+/// Keep only abstract positions and outcomes, never payloads or credentials.
+fn record_trace(name: &str, observations: Value) {
+    if let Some(dir) = std::env::var_os("FYRR_TRACE_DIR") {
+        let path = PathBuf::from(dir).join(format!("{name}.json"));
+        let file = std::fs::File::create_new(path).unwrap();
+        serde_json::to_writer(file, &observations).unwrap();
+    }
+}
+
 fn run(config: &Path, args: &[&str]) -> Output {
     run_with(config, args, &[])
 }

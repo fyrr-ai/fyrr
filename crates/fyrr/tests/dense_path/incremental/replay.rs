@@ -498,14 +498,46 @@ async fn incremental_a_returned_document_is_not_served_to_its_old_readers_on_sto
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_returned_document_purged_before_its_rights_is_read_again_on_storage() {
+    // The source cursor counts logical changes. After loss the same changes
+    // may have new envelope IDs, so match the manifest to the confirmed ID.
+    async fn commit_observed(run: &Run, trace: &mut Vec<Value>) {
+        let cursor = cursor_of(&run.worker, SyncKind::Content).await;
+        let position = cursor.cursor.unwrap().parse::<u64>().unwrap();
+        let last = cursor.last.unwrap();
+        let log: std::collections::BTreeMap<_, _> = envelopes(&run.worker)
+            .await
+            .into_iter()
+            .map(|(_, e)| e)
+            .filter(|e| e.source_id == "incremental" && e.kind == SyncKind::Content)
+            .map(|e| (e.envelope_id, e.cursor.end.parse::<u64>().unwrap()))
+            .collect();
+        let durable: BTreeSet<_> = log.values().copied().collect();
+        trace.push(json!({"action":"Prepare","state":{"log":durable}}));
+        trace.push(json!({"action":"Confirm","state":{"cursor":position}}));
+        assert_eq!(log[&last.id], position);
+        publish(&run.commit);
+        let manifest = publication(&run.commit).await.1;
+        let mark = &manifest.chains["incremental"][&SyncKind::Content];
+        let readers = served(&run.rows().await, SYNCED);
+        trace.push(json!({"action":"Commit","state":{
+            "mark":log[&mark.id],
+            "visible":readers.is_some_and(|r| !r.is_empty()),
+        }}));
+        assert_eq!(*mark, last);
+    }
     let mut run = Run::new(true);
+    let mut trace = vec![];
     run.content(json!([content(SYNCED, 5)]));
     run.permissions(named([SYNCED], "p1", &["grp:group"]));
-    publish(&run.commit);
+    commit_observed(&run, &mut trace).await;
     run.gone(Gone::Log, &[SYNCED]);
-    publish(&run.commit);
+    commit_observed(&run, &mut trace).await;
+    lose_content_cursor(&run.worker).await;
+    trace.push(json!({"action":"LoseCursor"}));
     run.content(json!([content(SYNCED, 5)]));
-    publish(&run.commit);
+    trace.push(json!({"action":"Recover"}));
+    commit_observed(&run, &mut trace).await;
+    record_trace("SyncReplay", json!(trace));
     assert_eq!(served(&run.rows().await, SYNCED), Some(Vec::new()));
     command(&run.commit, &["writer", "maintain"]);
     run.permissions(named([SYNCED], "p1", &["grp:group"]));

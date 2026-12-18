@@ -452,6 +452,12 @@ async fn interrupted_delete_finishes_when_run_again_on_local_storage() {
     let commit = quick_lease(&commit);
     let name = config.namespace.name.clone();
     let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
+    let old = fyrr_storage::optional_head(&config)
+        .await
+        .unwrap()
+        .unwrap()
+        .incarnation;
+    let fence = namespace.clone().join(".namespace-delete.json");
     // A refused export leaves the fence behind; removing the head by hand is a
     // deletion that stopped right after unpublishing the namespace.
     let missing = root.join("missing-export");
@@ -485,6 +491,9 @@ async fn interrupted_delete_finishes_when_run_again_on_local_storage() {
         report(&refused)
     );
     let kept: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
+    let fenced =
+        |list: &[object_store::ObjectMeta]| usize::from(list.iter().any(|o| o.location == fence));
+    let blocked = fyrr_storage::optional_head(&config).await.unwrap();
     assert_eq!(kept.len(), left.len());
     // The namespace is listed while any object remains under it.
     let listed = |prefix: &str| {
@@ -499,16 +508,32 @@ async fn interrupted_delete_finishes_when_run_again_on_local_storage() {
             .status
             .success()
     );
-    for _ in 0..2 {
+    let mut trace = vec![
+        json!({"state":{"fence":fenced(&left)}}),
+        json!({"action":"Unpublish","state":{"head":usize::from(blocked.is_some()),"fence":fenced(&kept)}}),
+    ];
+    for attempt in 0..2 {
         let resumed = delete_command(&commit, &["delete", "--delete-data", &name]);
         assert!(resumed.status.success(), "{}", report(&resumed));
         let left: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
+        if attempt == 0 {
+            trace.push(
+                json!({"action":"Release","state":{"head":0,"fence":fenced(&left),
+                "objects":if left.is_empty() {vec![]} else {vec!["old"]}}}),
+            );
+        }
         assert!(left.is_empty(), "{left:?}");
         // No object is left under the name, so it is not listed.
         assert_eq!(listed(&name), json!({"namespaces":[]}));
     }
     let created = delete_command(&commit, &["create"]);
     assert!(created.status.success(), "{}", report(&created));
+    let new = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
+    trace.push(
+        json!({"action":"Recreate","state":{"head":if old == new.incarnation {1} else {2},
+        "fence":fenced(&store.list(Some(&namespace)).try_collect::<Vec<_>>().await.unwrap())}}),
+    );
+    record_trace("Purge", json!(trace));
 }
 
 /// A listed key that a delete does not remove, as of the folder marker `marker/` on S3,

@@ -484,13 +484,16 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
     )
     .unwrap();
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    for (name, args) in [
+    for (index, (name, args)) in [
         ("fetch", json!({"source_id":"allowed","root_id":"r0"})),
         ("fetch", json!({"cursor":"invalid"})),
         ("list_filters", json!({})),
         ("aggregate", json!({"aggregations":[{"op":"count"}]})),
         ("search", json!({"order":"updated_at"})),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         // The admission read is held while a whole `writer commit` runs; on a
         // loaded host that outlasts the default deadline of a call, which then
         // ends without the output recheck this test waits for (#399, N104).
@@ -608,6 +611,22 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
         }
         let old = &observed[position("admission_read")].1;
         let new = &observed[position("output_read")].1;
+        let reply = match response["structuredContent"]["code"].as_str() {
+            Some("authorization_unavailable") if response["isError"] == true => "refused",
+            Some("scan_limit_exceeded") => "scanLimit",
+            None if response["isError"] == false => "row",
+            _ => "unexpected",
+        };
+        record_trace(
+            &format!("Revocation.{index}"),
+            json!([
+                {"state":{"kind":"identity"}},
+                {"action":"SelectRow","state":{"admitted":1}},
+                {"action":"Publish","state":{"head":3}},
+                {"action":"Observe","state":{"seen":if old == new {1} else {3}}},
+                {"action":"Deliver","state":{"reply":reply}}
+            ]),
+        );
         assert!(old.as_ref().is_some_and(Value::is_object));
         assert_ne!(
             old, new,

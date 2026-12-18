@@ -331,10 +331,24 @@ async fn coordination_stale_publish_preserves_authoritative_head(backend: Backen
         .await
         .unwrap();
     let authoritative = store.get(&path).await.unwrap();
-    assert_eq!(
-        result.map_err(fyrr_writer::WriterError::as_str),
-        Err("head_cas_failed")
+    let result = result.map_err(fyrr_writer::WriterError::as_str);
+    let action = match result {
+        Err("head_cas_failed") => "FencedOut",
+        Ok(()) => "Publish",
+        _ => "unexpected",
+    };
+    record_trace(
+        "Publication.cas",
+        json!([
+            {"action":"Submit","params":[1]},
+            {"action":"Dispatch","params":[1]},
+            {"action":"Expire"},
+            {"action":"Submit","params":[2]},
+            {"action":"Dispatch","params":[2],"state":{"version":if etag != original {2} else {1}}},
+            {"action":action,"params":[1],"state":{"version":if authoritative.meta.e_tag == etag {2} else {3}}}
+        ]),
     );
+    assert_eq!(result, Err("head_cas_failed"));
     assert_eq!(authoritative.meta.e_tag, etag);
     assert_eq!(
         authoritative.bytes().await.unwrap().as_ref(),
@@ -399,15 +413,46 @@ async fn coordination_live_holder_is_busy_then_fenced_after_expiry(backend: Back
     );
     let head: ServingHead = parse_contract(&bytes).unwrap();
     assert!(head.content.is_some());
-    assert!(head.lease.unwrap().epoch > saved.lease.as_ref().unwrap().epoch);
-
-    assert_eq!(
-        holder
-            .publish(saved)
-            .await
-            .map_err(fyrr_writer::WriterError::as_str),
-        Err("lease_lost")
+    let first = saved.lease.as_ref().unwrap().epoch;
+    let second = head.lease.as_ref().unwrap();
+    let result = holder
+        .publish(saved)
+        .await
+        .map_err(fyrr_writer::WriterError::as_str);
+    // One publication. Compare its actual lineage and the pointer still
+    // authoritative after the old holder tries to replace it.
+    let (stored, manifest) = publication(&config).await;
+    let history = |head: &ServingHead| {
+        let writer = if manifest.lineage.holder == second.holder {
+            2
+        } else {
+            1
+        };
+        head.content
+            .iter()
+            .filter(|p| p.publication_id == manifest.publication_id)
+            .map(|_| json!({"id":writer, "epoch":manifest.lineage.epoch-first+1}))
+            .collect::<Vec<_>>()
+    };
+    let action = match result {
+        Err("lease_lost") => "FencedOut",
+        Ok(()) => "Publish",
+        _ => "unexpected",
+    };
+    record_trace(
+        "Publication",
+        json!([
+            {"action":"Submit","params":[1]},
+            {"action":"Dispatch","params":[1],"state":{"busy":busy.status.code()==Some(75)}},
+            {"action":"Expire"},
+            {"action":"Submit","params":[2]},
+            {"action":"Dispatch","params":[2],"state":{"version":second.epoch-first+1}},
+            {"action":"Publish","params":[2],"state":{"history":history(&head)}},
+            {"action":action,"params":[1],"state":{"history":history(&stored)}}
+        ]),
     );
+    assert!(second.epoch > first);
+    assert_eq!(result, Err("lease_lost"));
     assert_eq!(
         holder
             .release()

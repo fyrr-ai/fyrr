@@ -634,6 +634,7 @@ def run(spec, compiled=None):
     failures = []
     for group, names in groups.items():
         env = dict(os.environ)
+        traces = []
         python = group.startswith("python:")
         if python:
             directory = group.split(":")[1]
@@ -653,10 +654,28 @@ def run(spec, compiled=None):
             # Read at run time, as under Cargo: the executables name no checkout.
             env["CARGO_MANIFEST_DIR"] = str(cwd)
             env["FYRR_GATE_BINARY"] = str(ROOT / compiled["binaries"][group.split(":")[0]])
+            traces = [
+                trace
+                for name in names
+                for trace in spec["cases"][f"{group}/{name}"].get("traces", [])
+            ]
+            if traces:
+                # Never accept observations left by an earlier invocation.
+                env["FYRR_TRACE_DIR"] = tempfile.mkdtemp(prefix="traces-", dir=logs.resolve())
             if spec.get("batch") and "FYRR_TEST_TMP" in env:
                 env["TMPDIR"] = env["FYRR_TEST_TMP"]
         try:
             failure = run_group(group, names, command, cwd, env, None if python else logs)
+            if traces and not failure:
+                directory = Path(env["FYRR_TRACE_DIR"])
+                subprocess.run(
+                    [
+                        ROOT / "scripts/check-formal",
+                        "--conform",
+                        *(directory / f"{t}.json" for t in traces),
+                    ],
+                    check=True,
+                )
         except Exception as error:
             # A harness error fails every case of this run, even one libtest passed.
             failure = f"{group}: {type(error).__name__}: {error}"
