@@ -435,13 +435,14 @@ pub(crate) async fn ensure_writable(config: &Config, kind: SyncKind) -> Result<(
     Ok(())
 }
 
-/// Cursor acquisition checks on both sides of its CAS, so a new source cannot
-/// enter between the deletion fence and the active-worker inventory.
+/// Cursor acquisition checks on both sides of its CAS, returning the live
+/// `head.incarnation` so a new cursor cannot cross a delete-and-recreate
+/// boundary or enter between the deletion fence and the active-worker inventory.
 pub(crate) async fn sources_allowed(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
-) -> Result<()> {
+) -> Result<String> {
     let fence = deletion_fence(config, store, root).await?;
     // A source writes only into a namespace that exists: not after its head
     // was removed, whether the deletion is still running or has finished.
@@ -449,7 +450,7 @@ pub(crate) async fn sources_allowed(
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     let Some((fence, _, _)) = fence else {
-        return Ok(());
+        return Ok(head.incarnation);
     };
     if head.namespace != config.namespace.name {
         return Err(WriterError::PublicationNamespaceInvalid);
@@ -466,7 +467,7 @@ pub(crate) async fn sources_allowed(
         // Advance the namespace token before permitting a source to write.
         LeaseGuard::with_unscanned(config, |_| async { Ok::<(), WriterError>(()) }).await?;
     }
-    Ok(())
+    Ok(head.incarnation)
 }
 
 async fn fence_sources(

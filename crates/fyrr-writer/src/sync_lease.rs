@@ -352,7 +352,18 @@ impl CursorLease {
         // Before the lease is taken: a failure after it would leave it held.
         let observed = fyrr_storage::observed_durability(config)?;
         let (store, root) = namespace_store(config)?;
-        crate::commit::sources_allowed(config, store.as_ref(), &root).await?;
+        Self::acquire_in(config, observed, store, root, source, kind).await
+    }
+
+    async fn acquire_in(
+        config: &Config,
+        observed: fyrr_storage::ObservedDurability,
+        store: Arc<dyn ObjectStore>,
+        root: Path,
+        source: &str,
+        kind: SyncKind,
+    ) -> Result<Arc<Self>> {
+        let incarnation = crate::commit::sources_allowed(config, store.as_ref(), &root).await?;
         let path = cursor_path(&root, source, kind);
         let ttl = fyrr_storage::lease_ttl();
         let (held, created) = match Self::read(config, store.as_ref(), &path, source, kind).await? {
@@ -394,11 +405,25 @@ impl CursorLease {
             }),
             ttl,
         });
-        if let Err(error) = crate::commit::sources_allowed(config, store.as_ref(), &root).await {
-            // A cursor created in a namespace that was deleted meanwhile would
-            // outlive it and be taken for the state of a new one. Only this
-            // cursor goes: a new incarnation may have written its own.
-            if created && error == WriterError::NamespaceUnavailable {
+        let post_check = crate::commit::sources_allowed(config, store.as_ref(), &root)
+            .await
+            .and_then(|after| {
+                if after == incarnation {
+                    Ok(())
+                } else {
+                    Err(WriterError::NamespaceChanged)
+                }
+            });
+        if let Err(error) = post_check {
+            // A cursor created in a namespace that was deleted or recreated
+            // meanwhile would outlive it and be taken for the state of a new
+            // incarnation. Only our exact created version goes.
+            if created
+                && matches!(
+                    error,
+                    WriterError::NamespaceUnavailable | WriterError::NamespaceChanged
+                )
+            {
                 let file = fyrr_storage::relative_path(&lease.path, &root);
                 let _ = fyrr_storage::delete_if_match(config, &file, &version).await;
             } else {
@@ -1183,6 +1208,56 @@ pub(crate) mod tests {
             assert_eq!(puts.load(Ordering::SeqCst), after_release, "{label}");
             std::fs::remove_dir_all(root).unwrap();
         }
+
+        // If the namespace is deleted and recreated with a new incarnation
+        // between pre- and post-create `sources_allowed` checks, acquisition
+        // must fail with `NamespaceChanged` and remove the stale created cursor.
+        let (config, root) = crate::lease::tests::local_config("cursor-incarnation-swap");
+        crate::lease::tests::put_head(&config).await;
+        let (store, ns) = namespace_store(&config).unwrap();
+        let observed = fyrr_storage::observed_durability(&config).unwrap();
+        let head_path = ns.clone().join("head.json");
+        let cursor = cursor_path(&ns, "swap", SyncKind::Permissions);
+        let hooked: Arc<dyn ObjectStore> =
+            Arc::new(fyrr_storage::hooked::Hooked::new(store.clone()).on_put({
+                let head_path = head_path.clone();
+                let cursor = cursor.clone();
+                move |inner, path, payload, options| {
+                    let head_path = head_path.clone();
+                    let cursor = cursor.clone();
+                    async move {
+                        let res = inner.put_opts(&path, payload, options).await?;
+                        if path == cursor {
+                            let bytes = inner.get(&head_path).await?.bytes().await?;
+                            let mut head: fyrr_core::publication::ServingHead =
+                                fyrr_core::parse_contract(&bytes).unwrap();
+                            head.incarnation = format!("{}-recreated", head.incarnation);
+                            inner
+                                .put(&head_path, fyrr_core::write_contract(&head).into())
+                                .await?;
+                        }
+                        Ok(res)
+                    }
+                }
+            }));
+        assert_eq!(
+            CursorLease::acquire_in(
+                &config,
+                observed,
+                hooked,
+                ns.clone(),
+                "swap",
+                SyncKind::Permissions,
+            )
+            .await
+            .err(),
+            Some(WriterError::NamespaceChanged)
+        );
+        assert!(
+            store.head(&cursor).await.is_err(),
+            "stale cursor created across incarnation swap must be removed"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A panic inside `CursorLease::with` stops and joins the background
