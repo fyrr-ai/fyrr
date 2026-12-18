@@ -662,7 +662,10 @@ async fn settle(
         }
         if error.is_storage_unavailable() {
             match fyrr_storage::optional_head(config).await {
-                Ok(None) => refuse_all(&|_| WriterError::NamespaceChanged.into()),
+                Ok(None) => refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
+                    true => ApiError::OUTCOME_UNKNOWN,
+                    false => WriterError::NamespaceChanged.into(),
+                }),
                 Ok(Some(_)) if error == WriterError::Storage(crate::StorageCause::NotFound) => {
                     refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
                         true => ApiError::OUTCOME_UNKNOWN,
@@ -853,6 +856,16 @@ async fn group(
                         .ok_or(ApiError::OUTCOME_UNKNOWN),
                 );
             }
+        } else {
+            // Proven not landed on the same incarnation: clear `taken` so a
+            // write left queued (or failing before re-entry) does not falsely
+            // report `outcome_unknown` or leak staged files. Keep `taken` across
+            // an incarnation change, which cannot prove the old incarnation's outcome.
+            for write in &queue.waiting {
+                if held(write) && write.incarnation == head.incarnation {
+                    write.taken.store(false, Ordering::Release);
+                }
+            }
         }
         queue.tried = None;
     }
@@ -889,7 +902,12 @@ async fn group(
         }
         if queue.waiting[at].incarnation != head.incarnation {
             let write = queue.waiting.remove(at);
-            write.answer(Err(WriterError::NamespaceChanged.into()));
+            let error = if write.taken.load(Ordering::Acquire) {
+                ApiError::OUTCOME_UNKNOWN
+            } else {
+                WriterError::NamespaceChanged.into()
+            };
+            write.answer(Err(error));
             continue;
         }
         if let Some(retry) = &queue.waiting[at].retry {
@@ -1697,6 +1715,88 @@ pub(crate) mod tests {
             WriterError::NamespaceChanged.into()
         );
         assert!(queue.waiting.is_empty());
+
+        // An uncertain write (`taken == true`) whose namespace was deleted must
+        // answer `outcome_unknown` rather than claiming `namespace_changed`.
+        let (writes, mut queue) = Queue::new();
+        let (w, mut answer) = write(&config, "inc-1");
+        w.taken.store(true, Ordering::Release);
+        assert!(writes.send(w).is_ok());
+        queue.take_in();
+        let _ = settle(
+            &config,
+            &config.namespace.name,
+            &mut queue,
+            Vec::new(),
+            None,
+            false,
+            Err(WriterError::Storage(crate::StorageCause::NotFound)),
+        )
+        .await;
+        assert_eq!(
+            answer.try_recv().unwrap().unwrap_err(),
+            ApiError::OUTCOME_UNKNOWN
+        );
+        assert!(queue.waiting.is_empty());
+
+        // `group()` clears `taken` when `tried.published` proves non-application
+        // on the same incarnation, and answers `outcome_unknown` (not
+        // `namespace_changed`) when an uncertain write meets a new incarnation.
+        crate::lease::tests::put_head(&config).await;
+        let head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
+        let (writes, mut queue) = Queue::new();
+        let (w, mut answer) = write(&config, &head.incarnation);
+        w.taken.store(true, Ordering::Release);
+        let taken = w.taken.clone();
+        queue.tried = Some(Tried {
+            kind: TriedKind::Content {
+                sequence: 1,
+                lease: crate::lease::new_lease(None, fyrr_core::clock::now(), TURN, b"same")
+                    .unwrap(),
+            },
+            writes: vec![w.envelope.envelope_id.clone()],
+            outcome: Outcome::default(),
+        });
+        assert!(writes.send(w).is_ok());
+        queue.take_in();
+        let mut begun = Vec::new();
+        assert!(
+            group(&config, &head, true, &mut queue, &mut begun)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!taken.load(Ordering::Acquire));
+        assert_eq!(
+            answer.try_recv().unwrap().unwrap_err(),
+            WriterError::NamespaceReadOnly.into()
+        );
+
+        let (writes, mut queue) = Queue::new();
+        let (w, mut answer) = write(&config, "old-incarnation");
+        w.taken.store(true, Ordering::Release);
+        queue.tried = Some(Tried {
+            kind: TriedKind::Content {
+                sequence: 1,
+                lease: crate::lease::new_lease(None, fyrr_core::clock::now(), TURN, b"old")
+                    .unwrap(),
+            },
+            writes: vec![w.envelope.envelope_id.clone()],
+            outcome: Outcome::default(),
+        });
+        assert!(writes.send(w).is_ok());
+        queue.take_in();
+        let mut begun = Vec::new();
+        assert!(
+            group(&config, &head, false, &mut queue, &mut begun)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            answer.try_recv().unwrap().unwrap_err(),
+            ApiError::OUTCOME_UNKNOWN
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
