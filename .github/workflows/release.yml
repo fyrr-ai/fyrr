@@ -119,7 +119,7 @@ jobs:
         run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
 
       - name: Shared Cargo compilation cache
-        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
+        uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1
         with:
           version: ${{ steps.mbx.outputs.version }}
           backend: github
