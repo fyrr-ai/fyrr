@@ -11,9 +11,10 @@ from urllib.parse import urlsplit
 from .._http import MAX_ENTRIES
 from ..connector import SourceGroup
 from ..consistency import ConfirmedFacts
-from .client import Client, number
+from .client import ApiError, Client, number
 from .config import Settings
 from .members import Directory, account_id, user_id
+from .projects import Project
 
 DYNAMIC = {"reporter", "assignee", "userCF", "groupCF"}
 
@@ -228,17 +229,16 @@ class PolicyGraph:
         scheme = self.client.call(
             f"/project/{project}/permissionscheme", params={"expand": "permissions"}
         )
-        security = self.client.call(f"/project/{project}/issuesecuritylevelscheme")
+        security_id, raw_levels = _security_scheme(self.client, project)
         scheme_id = number(scheme.get("id"))
-        security_id = number(security.get("id"))
         grants = scheme.get("permissions")
-        if not isinstance(grants, list) or not isinstance(security.get("levels"), list):
+        if not isinstance(grants, list):
             raise ValueError("jira_policy_catalog_invalid")
         rules = [g["holder"] for g in grants if g.get("permission") == "BROWSE_PROJECTS"]
         self.rules[project] = rules
         self.static[project] = self.holders(project, rules)
         levels: dict[int, list[dict[str, Any]]] = {
-            number(item["id"]): [] for item in security["levels"]
+            number(item.get("id")): [] for item in raw_levels
         }
         # scheme and level filters are inclusive, not an intersection: query one scheme.
         items = (
@@ -355,18 +355,17 @@ class PolicyGraph:
             fresh_scheme = self.client.call(
                 f"/project/{project}/permissionscheme", params={"expand": "permissions"}
             )
-            fresh_security = self.client.call(f"/project/{project}/issuesecuritylevelscheme")
+            fresh_security_id, fresh_levels = _security_scheme(self.client, project)
             if (
                 number(fresh_scheme.get("id")) != scheme
-                or number(fresh_security.get("id")) != security
+                or fresh_security_id != security
                 or [
                     g["holder"]
                     for g in fresh_scheme.get("permissions", [])
                     if g.get("permission") == "BROWSE_PROJECTS"
                 ]
                 != self.rules[project]
-                or {number(i["id"]) for i in fresh_security.get("levels", [])}
-                != set(self.levels[project])
+                or {number(i.get("id")) for i in fresh_levels} != set(self.levels[project])
             ):
                 raise ValueError("jira_policy_association_changed")
         self.confirm()
@@ -389,6 +388,32 @@ class PolicyGraph:
                 )
             )
         return tuple(groups)
+
+
+def _security_scheme(client: Client, project: int) -> tuple[int | None, list[dict[str, Any]]]:
+    """Read a project's issue security scheme, returning `(None, [])` when none is assigned."""
+    try:
+        body = client.call(f"/project/{project}/issuesecuritylevelscheme")
+    except ApiError as error:
+        if error.gone:
+            # 404 can also mean the project was deleted or became inaccessible;
+            # re-read it so access loss fails closed instead of masking it.
+            if Project.parse(client.call(f"/project/{project}"), project).archived:
+                raise ValueError("jira_policy_association_changed") from None
+            return None, []
+        raise
+    if not isinstance(body, dict):
+        raise ValueError("jira_policy_catalog_invalid")
+    raw_id = body.get("id")
+    raw_levels = body.get("levels")
+    if raw_id is None:
+        if raw_levels is None or raw_levels == []:
+            return None, []
+        raise ValueError("jira_policy_catalog_invalid")
+    security_id = number(raw_id)
+    if not isinstance(raw_levels, list) or not all(isinstance(item, dict) for item in raw_levels):
+        raise ValueError("jira_policy_catalog_invalid")
+    return security_id, raw_levels
 
 
 def _applications(answer):

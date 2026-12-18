@@ -273,7 +273,10 @@ class FakeJira:
             if parts[2] == "permissionscheme":
                 return {"id": identity, "permissions": self.schemes[identity]}
             if parts[2] == "issuesecuritylevelscheme":
-                return {"id": identity, "levels": [{"id": str(i)} for i in self.levels[identity]]}
+                levels = self.levels[identity]
+                if levels is None:
+                    raise KeyError
+                return {"id": identity, "levels": [{"id": str(i)} for i in levels]}
             if parts[2] == "role":
                 if len(parts) == 3:
                     return {
