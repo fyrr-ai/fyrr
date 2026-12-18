@@ -128,6 +128,41 @@ pub(super) fn all_physical_rows_admitted(
     false
 }
 
+/// A segment bitmap can still name retired fragments even when every stored
+/// code is admitted. Let Lance check deletions in that case, without making
+/// it intersect the full grant with its deletion mask on every query.
+pub(super) fn vector_prefilter(
+    dataset: &Arc<Dataset>,
+    indexes: &[lance_table::format::IndexMetadata],
+    selected: &Arc<RowAddrMask>,
+    all_admitted: bool,
+) -> Arc<dyn lance_index::prefilter::PreFilter> {
+    if all_admitted
+        && let Some(allowed) = selected.allow_list()
+        && indexes
+            .iter()
+            .filter(|index| index.name == Layout::VECTOR_INDEX)
+            .all(|index| {
+                index.fragment_bitmap.as_ref().is_some_and(|coverage| {
+                    coverage
+                        .iter()
+                        .all(|id| allowed.get_fragment_bitmap(id).is_some())
+                })
+            })
+    {
+        return Arc::new(lance_index::prefilter::NoFilter);
+    }
+    Arc::new(DatasetPreFilter::new(
+        dataset.clone(),
+        indexes,
+        if all_admitted {
+            None
+        } else {
+            Some(Box::new(RowAdmission(selected.clone())))
+        },
+    ))
+}
+
 /// Index only low fragment IDs. Whole fragments and block lists keep Lance's semantics.
 pub(super) fn membership(selected: &RowAddrMask) -> impl Fn(u64) -> bool + '_ {
     let mut fragments = Vec::new();
@@ -1354,45 +1389,29 @@ impl PreparedReader {
         {
             return Err(PartitionMapUnavailable);
         }
-        // A segment can still hold codes for a fragment it no longer covers.
-        // Keep the mask unless every stored code belongs to an admitted row.
         let mut candidates = std::collections::HashMap::<u64, f32>::with_capacity(
             deepest.saturating_mul(maps.len().min(8)).min(9_600),
         );
-        let unrestricted = self.unrestricted()
+        // Check the physical grant and every stored code, including codes
+        // left behind by partial maintenance, before omitting the grant mask.
+        let all_admitted = self.unrestricted()
             && self.published().settings().dense_rq_bits == 1
+            && segments
+                .clone()
+                .all(|i| indexes[i].fragment_bitmap.is_some())
             && maps
                 .iter()
                 .zip(roots.iter())
-                .all(|(map, root)| map.all_codes_admitted(root.num_rows()))
-            && segments.clone().all(|segment| {
-                indexes[segment]
-                    .fragment_bitmap
-                    .as_ref()
-                    .is_some_and(|coverage| {
-                        coverage.iter().all(|id| {
-                            self.selected_rows()
-                                .allow_list()
-                                .is_some_and(|allowed| allowed.get_fragment_bitmap(id).is_some())
-                        })
-                    })
-            });
+                .all(|(map, root)| map.all_codes_admitted(root.num_rows()));
         let width = segment_width(
             lance_core::utils::tokio::get_num_compute_intensive_cpus(),
             maps.len(),
-            unrestricted && self.generation_state == GenerationState::WarmReady,
+            all_admitted && self.generation_state == GenerationState::WarmReady,
             self.current.copy_claim.as_deref(),
             PreparationReservation::worker_count(&self.namespace.config),
         );
-        let prefilter: Arc<dyn lance_index::prefilter::PreFilter> = if unrestricted {
-            Arc::new(lance_index::prefilter::NoFilter)
-        } else {
-            Arc::new(DatasetPreFilter::new(
-                self.dataset.clone(),
-                indexes.as_ref(),
-                Some(Box::new(RowAdmission(self.selected_rows().clone()))),
-            ))
-        };
+        let prefilter =
+            vector_prefilter(&self.dataset, indexes, self.selected_rows(), all_admitted);
         let key = embedding::query_array(vector, self.published().settings().dense_element);
         // Cosine partitions are those of the normalized query; the other
         // metrics keep the length that they measure.
