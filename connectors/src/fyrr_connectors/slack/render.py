@@ -40,6 +40,7 @@ def display(value):
             " ".join("".join(c for c in value if unicodedata.category(c) != "Cc").split())
             .encode()[:512]
             .decode(errors="ignore")
+            .rstrip()
             or None
         )
     except UnicodeError:
