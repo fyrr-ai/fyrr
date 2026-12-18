@@ -89,23 +89,114 @@ impl ProbePlan {
     }
 }
 
+enum PartitionOrder {
+    Ranked(crate::routing::RankedCentroids),
+    PreSorted(UInt32Array, Float32Array),
+}
+
+impl PartitionOrder {
+    fn separated(&self) -> bool {
+        match self {
+            Self::Ranked(ranked) => ranked.separated,
+            Self::PreSorted(_, _) => false,
+        }
+    }
+
+    fn take_probes(
+        &mut self,
+        admitted: &[u32],
+        nprobes: usize,
+        target: u64,
+        widened: Option<(usize, u64)>,
+    ) -> (Vec<u32>, Vec<f32>, bool) {
+        match self {
+            Self::Ranked(ranked) => ranked.take_probes(admitted, nprobes, target, widened),
+            Self::PreSorted(partitions, distances) => take_probes(
+                partitions
+                    .values()
+                    .iter()
+                    .copied()
+                    .zip(distances.values().iter().copied()),
+                admitted,
+                nprobes,
+                target,
+                widened,
+            ),
+        }
+    }
+}
+
 fn partition_order(
     index: &dyn VectorIndex,
     query: &Query,
     cosine_routing: bool,
     cache: Option<crate::routing::CentroidCache<'_>>,
-) -> Result<(UInt32Array, Float32Array, bool)> {
+    initial_prefix: usize,
+) -> Result<PartitionOrder> {
     if index.metric_type() == lance_linalg::distance::DistanceType::Cosine
         && let Some(centers) = index.ivf_model().centroids_array()
-        && let Some(order) =
-            crate::routing::centroid_order(centers, query.key.as_ref(), cosine_routing, cache)
+        && let Some(order) = crate::routing::centroid_order(
+            centers,
+            query.key.as_ref(),
+            cosine_routing,
+            cache,
+            initial_prefix,
+        )
     {
-        return Ok(order);
+        return Ok(PartitionOrder::Ranked(order));
     }
     index
         .find_partitions(query)
-        .map(|(ids, distances)| (ids, distances, false))
+        .map(|(ids, distances)| PartitionOrder::PreSorted(ids, distances))
         .map_err(|_| PartitionMapUnavailable)
+}
+
+/// Whether the searched vector index segments cover pairwise disjoint physical
+/// fragments so no row ID can be emitted by two segments.
+pub(super) fn segments_disjoint(
+    uses_stable_row_ids: bool,
+    indexes: &[lance_table::format::IndexMetadata],
+    segments: &[usize],
+) -> bool {
+    if segments.len() <= 1 {
+        return true;
+    }
+    if uses_stable_row_ids {
+        return false;
+    }
+    for (i, &left) in segments.iter().enumerate() {
+        let Some(left) = indexes[left].fragment_bitmap.as_ref() else {
+            return false;
+        };
+        for &right in &segments[i + 1..] {
+            let Some(right) = indexes[right].fragment_bitmap.as_ref() else {
+                return false;
+            };
+            if !left.is_disjoint(right) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Deduplicate candidate `(row_id, distance)` pairs in place, keeping the
+/// minimum distance per row ID with `f32::min` semantics.
+pub(super) fn dedup_min_distance(candidates: &mut Vec<(u64, f32)>) {
+    if candidates.len() <= 1 {
+        return;
+    }
+    candidates.sort_unstable_by_key(|&(id, _)| id);
+    let mut write = 0usize;
+    for read in 1..candidates.len() {
+        if candidates[read].0 == candidates[write].0 {
+            candidates[write].1 = candidates[write].1.min(candidates[read].1);
+        } else {
+            write += 1;
+            candidates[write] = candidates[read];
+        }
+    }
+    candidates.truncate(write + 1);
 }
 
 pub(super) fn all_physical_rows_admitted(
@@ -1457,9 +1548,8 @@ impl PreparedReader {
         {
             return Err(PartitionMapUnavailable);
         }
-        let mut candidates = std::collections::HashMap::<u64, f32>::with_capacity(
-            deepest.saturating_mul(maps.len().min(8)).min(9_600),
-        );
+        let mut candidates =
+            Vec::<(u64, f32)>::with_capacity(deepest.saturating_mul(maps.len().min(8)).min(9_600));
         // Check the physical grant and every stored code, including codes
         // left behind by partial maintenance, before omitting the grant mask.
         let all_admitted = self.unrestricted()
@@ -1522,123 +1612,135 @@ impl PreparedReader {
         let mut walk = ProbeWalk::default();
         // Only a physical row address identifies its fragment. Keep the
         // original plan and the unindexed tail even if no segment survives.
-        let tasks = tasks.enumerate().zip(segments).filter(|((i, _), segment)| {
-            self.current.filter.is_none()
-                || maps[*i].foreign
-                || lance::index::prefilter::prefilter_may_match_segment(
-                    self.selected_rows(),
-                    None,
-                    indexes[*segment].fragment_bitmap.as_ref(),
-                    !self.dataset.manifest().uses_stable_row_ids(),
-                )
-        });
-        let searches = tasks.map(|((map_no, scoring_tasks), segment)| -> Result<_> {
-            let map = &maps[map_no];
-            let index = &roots[map_no];
-            let query = Query {
-                column: "vector".into(),
-                key: key.clone(),
-                k: deepest,
-                lower_bound: None,
-                upper_bound: None,
-                minimum_nprobes: map.admitted.len(),
-                maximum_nprobes: Some(map.admitted.len()),
-                search_effort: 0.5,
-                ef: None,
-                refine_factor: None,
-                metric_type: None,
-                use_index: true,
-                query_parallelism: scoring_tasks,
-                dist_q_c: 0.0,
-                approx_mode: ApproxMode::default(),
-                rq_graph_scoring: Default::default(),
-            };
-            // Share only the unfiltered order. Each segment still walks it
-            // with its own admitted counts, probe target and prefilter.
-            let (partitions, distances, separated) = if share && let Some(order) = &ranking {
-                order
-            } else {
-                let cache = (share || roots.len() == 1).then(|| crate::routing::CentroidCache {
-                    budget: roots.centroid_budget.get().copied().unwrap_or_default(),
-                    values: &roots.centroids,
-                });
-                ranking.insert(partition_order(
-                    index.as_ref(),
-                    &query,
-                    cosine_routing,
-                    cache,
-                )?)
-            };
-            let nprobes = if automatic && *separated {
-                192
-            } else {
-                nprobes
-            };
-            // A request filter keeps its own probe target and cost model.
-            let widened = match self.current.filter {
-                None => map.widened(nprobes, shortlist, widening),
-                Some(_) => None,
-            };
-            let (selected, selected_distances, segment_cut) = take_probes(
-                partitions
-                    .values()
-                    .iter()
-                    .copied()
-                    .zip(distances.values().iter().copied()),
-                &map.admitted,
-                nprobes,
-                plan.target(map, nprobes),
-                widened,
-            );
-            walk.searched |= !selected.is_empty();
-            walk.cut |= segment_cut;
-            walk.widened |= selected.len() > nprobes;
-            let count = selected.len();
-            let index = index.clone();
-            let metrics = Arc::clone(&metrics);
-            // A segment whose files hold rows another segment answers for admits only its own
-            // fragments, so that those rows take no place in its candidates.
-            let prefilter = if map.foreign {
-                match indexes[segment].fragment_bitmap.as_ref() {
-                    Some(coverage) => {
-                        let mut own = RowAddrTreeMap::new();
-                        for fragment in coverage {
-                            own.insert_fragment(fragment);
-                        }
-                        Arc::new(DatasetPreFilter::new(
-                            self.dataset.clone(),
-                            indexes.as_ref(),
-                            Some(Box::new(RowAdmission(Arc::new(
-                                self.selected_rows()
-                                    .as_ref()
-                                    .clone()
-                                    .intersect(RowAddrMask::from_allowed(own)),
-                            )))),
-                        ))
-                    }
-                    None => prefilter.clone(),
-                }
-            } else {
-                prefilter.clone()
-            };
-            Ok(async move {
-                let batches = index
-                    .search_partitions(
-                        query,
-                        Arc::new(UInt32Array::from(selected)),
-                        Arc::new(Float32Array::from(selected_distances)),
-                        0,
-                        count,
-                        prefilter,
+        let active_segments: Vec<((usize, i32), usize)> = tasks
+            .enumerate()
+            .zip(segments)
+            .filter(|((i, _), segment)| {
+                self.current.filter.is_none()
+                    || maps[*i].foreign
+                    || lance::index::prefilter::prefilter_may_match_segment(
+                        self.selected_rows(),
                         None,
-                        metrics,
+                        indexes[*segment].fragment_bitmap.as_ref(),
+                        !self.dataset.manifest().uses_stable_row_ids(),
                     )
-                    .await
-                    .map_err(|_| StorageUnavailable)?;
-                crate::metrics::add(&crate::metrics::DENSE_PARTITIONS, &[], count as i64);
-                Ok(batches.map_err(|_| StorageUnavailable))
             })
-        });
+            .collect();
+        let active_indices: Vec<usize> = active_segments.iter().map(|&(_, seg)| seg).collect();
+        let disjoint = active_segments.iter().all(|&((i, _), _)| !maps[i].foreign)
+            && segments_disjoint(
+                self.dataset.manifest().uses_stable_row_ids(),
+                indexes,
+                &active_indices,
+            );
+        let initial_prefix = (nprobes + nprobes / 4).max(128);
+        let searches =
+            active_segments
+                .into_iter()
+                .map(|((map_no, scoring_tasks), segment)| -> Result<_> {
+                    let map = &maps[map_no];
+                    let index = &roots[map_no];
+                    let query = Query {
+                        column: "vector".into(),
+                        key: key.clone(),
+                        k: deepest,
+                        lower_bound: None,
+                        upper_bound: None,
+                        minimum_nprobes: map.admitted.len(),
+                        maximum_nprobes: Some(map.admitted.len()),
+                        search_effort: 0.5,
+                        ef: None,
+                        refine_factor: None,
+                        metric_type: None,
+                        use_index: true,
+                        query_parallelism: scoring_tasks,
+                        dist_q_c: 0.0,
+                        approx_mode: ApproxMode::default(),
+                        rq_graph_scoring: Default::default(),
+                    };
+                    // Share only the unfiltered order. Each segment still walks it
+                    // with its own admitted counts, probe target and prefilter.
+                    let order = if share && let Some(order) = &mut ranking {
+                        order
+                    } else {
+                        let cache =
+                            (share || roots.len() == 1).then(|| crate::routing::CentroidCache {
+                                budget: roots.centroid_budget.get().copied().unwrap_or_default(),
+                                cached: &roots.centroids,
+                            });
+                        ranking.insert(partition_order(
+                            index.as_ref(),
+                            &query,
+                            cosine_routing,
+                            cache,
+                            initial_prefix,
+                        )?)
+                    };
+                    let nprobes = if automatic && order.separated() {
+                        192
+                    } else {
+                        nprobes
+                    };
+                    // A request filter keeps its own probe target and cost model.
+                    let widened = match self.current.filter {
+                        None => map.widened(nprobes, shortlist, widening),
+                        Some(_) => None,
+                    };
+                    let (selected, selected_distances, segment_cut) = order.take_probes(
+                        &map.admitted,
+                        nprobes,
+                        plan.target(map, nprobes),
+                        widened,
+                    );
+                    walk.searched |= !selected.is_empty();
+                    walk.cut |= segment_cut;
+                    walk.widened |= selected.len() > nprobes;
+                    let count = selected.len();
+                    let index = index.clone();
+                    let metrics = Arc::clone(&metrics);
+                    // A segment whose files hold rows another segment answers for admits only its own
+                    // fragments, so that those rows take no place in its candidates.
+                    let prefilter = if map.foreign {
+                        match indexes[segment].fragment_bitmap.as_ref() {
+                            Some(coverage) => {
+                                let mut own = RowAddrTreeMap::new();
+                                for fragment in coverage {
+                                    own.insert_fragment(fragment);
+                                }
+                                Arc::new(DatasetPreFilter::new(
+                                    self.dataset.clone(),
+                                    indexes.as_ref(),
+                                    Some(Box::new(RowAdmission(Arc::new(
+                                        self.selected_rows()
+                                            .as_ref()
+                                            .clone()
+                                            .intersect(RowAddrMask::from_allowed(own)),
+                                    )))),
+                                ))
+                            }
+                            None => prefilter.clone(),
+                        }
+                    } else {
+                        prefilter.clone()
+                    };
+                    Ok(async move {
+                        let batches = index
+                            .search_partitions(
+                                query,
+                                Arc::new(UInt32Array::from(selected)),
+                                Arc::new(Float32Array::from(selected_distances)),
+                                0,
+                                count,
+                                prefilter,
+                                None,
+                                metrics,
+                            )
+                            .await
+                            .map_err(|_| StorageUnavailable)?;
+                        crate::metrics::add(&crate::metrics::DENSE_PARTITIONS, &[], count as i64);
+                        Ok(batches.map_err(|_| StorageUnavailable))
+                    })
+                });
         // Start another segment as soon as any search finishes. We merge by
         // minimum distance per row, then shortlist by (distance, row id).
         let mut batches = futures::stream::iter(searches)
@@ -1649,15 +1751,11 @@ impl PreparedReader {
             while let Some(batch) = batches.try_next().await? {
                 let row_ids = ids(&batch)?;
                 let distance = column::<Float32Array>(&batch, "_distance", IndexRowsInvalid)?;
-                for row in 0..batch.num_rows() {
-                    let id = row_ids.value(row);
+                for (&id, &d) in row_ids.values().iter().zip(distance.values().iter()) {
                     if !selected(id) {
                         return Err(AuthorizationUnavailable);
                     }
-                    candidates
-                        .entry(id)
-                        .and_modify(|d| *d = d.min(distance.value(row)))
-                        .or_insert(distance.value(row));
+                    candidates.push((id, d));
                 }
             }
             Ok(())
@@ -1673,8 +1771,10 @@ impl PreparedReader {
         }
         drain_result?;
         drop(batches);
-        let (mut ranked, mut pool) =
-            shortlisted(candidates.into_iter().collect(), k, shortlist, deepest);
+        if !disjoint {
+            dedup_min_distance(&mut candidates);
+        }
+        let (mut ranked, mut pool) = shortlisted(candidates, k, shortlist, deepest);
         if ranked.len() == pool && admission.unindexed.iter().next().is_none() {
             // Only a fully admitted, untuned standalone page can discard the
             // wider ranking window. A retry restores it with Rescore::Fixed.

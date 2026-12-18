@@ -13,43 +13,47 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
     });
     let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(rows, 1024);
     let key = centers.value(34);
-    let (ids, distances, _) = centroid_order(&centers, key.as_ref(), false, None).unwrap();
-    let values = std::sync::OnceLock::new();
-    let bytes = 35 * 1024 * 4;
-    for budget in [bytes - 1, bytes] {
+    let (ids, distances, _) = centroid_order(&centers, key.as_ref(), false, None, 16)
+        .unwrap()
+        .into_sorted();
+    let norms_bytes = (35 * std::mem::size_of::<f32>()) as u64;
+    let total_bytes = (35 * 1024 * std::mem::size_of::<f32>()) as u64 + norms_bytes;
+    for budget in [norms_bytes - 1, total_bytes - 1, total_bytes] {
+        let cached = CachedCentroids::default();
         for cosine in [false, true] {
             let cache = CentroidCache {
                 budget,
-                values: &values,
+                cached: &cached,
             };
             let (order, scores, _) =
-                centroid_order(&centers, key.as_ref(), cosine, Some(cache)).unwrap();
-            let (reference, expected, _) =
-                centroid_order(&centers, key.as_ref(), cosine, None).unwrap();
+                centroid_order(&centers, key.as_ref(), cosine, Some(cache), 16)
+                    .unwrap()
+                    .into_sorted();
+            let (reference, expected, _) = centroid_order(&centers, key.as_ref(), cosine, None, 16)
+                .unwrap()
+                .into_sorted();
             assert_eq!(order, reference);
             assert!(
                 scores
-                    .values()
                     .iter()
-                    .zip(expected.values())
+                    .zip(expected.iter())
                     .all(|(a, b)| a.to_bits() == b.to_bits())
             );
-            assert_eq!(values.get().is_some(), budget == bytes);
+            assert_eq!(cached.values.get().is_some(), budget == total_bytes);
+            assert_eq!(
+                cached.norms.get().is_some(),
+                cosine && budget >= norms_bytes
+            );
         }
     }
     // Exercise the slice kernel even when the dev build uses Arrow.
     let (direct, angles) = widened_distances::<false>(&centers, key.as_ref(), true, None).unwrap();
     let angles = angles.unwrap();
-    for (i, &id) in ids.values().iter().enumerate() {
-        assert_eq!(direct.value(id as usize), distances.value(i));
-        assert_eq!(angles.value(id as usize), if id == 34 { 0.0 } else { 1.0 });
+    for (i, &id) in ids.iter().enumerate() {
+        assert_eq!(direct[id as usize], distances[i]);
+        assert_eq!(angles[id as usize], if id == 34 { 0.0 } else { 1.0 });
     }
-    let order: Vec<_> = ids
-        .values()
-        .iter()
-        .copied()
-        .zip(distances.values().iter().copied())
-        .collect();
+    let order: Vec<_> = ids.iter().copied().zip(distances.iter().copied()).collect();
     assert_eq!(order[0], (34, 0.0));
     let mut rest = order[1..].to_vec();
     rest.sort_unstable_by_key(|pair| pair.0);
@@ -62,9 +66,23 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
         2,
     );
     let key = Float16Array::from(vec![f16::ONE, f16::ZERO]);
-    let (ids, distances, _) = centroid_order(&centers, &key, true, None).unwrap();
-    assert_eq!(ids.values(), &[1, 0]);
-    assert_eq!(distances.values(), &[0.5625, 0.125]);
+    let (ids, distances, _) = centroid_order(&centers, &key, true, None, 16)
+        .unwrap()
+        .into_sorted();
+    assert_eq!(ids.as_slice(), &[1, 0]);
+    assert_eq!(distances.as_slice(), &[0.5625, 0.125]);
+
+    // A zero-length centroid produces NaN cosine distance and falls back to L2 order.
+    let with_zero = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(
+        [[0.0, 0.0], [0.75, 0.25], [0.25, 0.0]].map(|r| Some(r.map(|x| Some(f16::from_f32(x))))),
+        2,
+    );
+    let (ids, distances, separated) = centroid_order(&with_zero, &key, true, None, 16)
+        .unwrap()
+        .into_sorted();
+    assert!(!separated);
+    assert_eq!(ids.as_slice(), &[1, 2, 0]);
+    assert_eq!(distances.as_slice(), &[0.125, 0.5625, 1.0]);
 
     // In 16 dimensions the gap must be at least one. Seven aligned
     // centers are insufficient, eight reach it, 128 leave no gap.
@@ -76,9 +94,62 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
         });
         let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(rows, 16);
         let key = centers.value(255);
-        let (_, _, gap) = centroid_order(&centers, key.as_ref(), true, None).unwrap();
-        assert_eq!(gap, separated);
+        let ranked = centroid_order(&centers, key.as_ref(), true, None, 16).unwrap();
+        assert_eq!(ranked.separated, separated);
+        // Partial sort keeps the unsorted tail untouched until a sparse walk needs it.
+        assert_eq!(ranked.sorted_prefix, 128);
     }
+
+    // Derived cosine matches Lance's cosine batch kernel and lazy take_probes
+    // matches a full sort across dense and sparse admitted counts.
+    let mut rng = fyrr_test_support::testgen::Rng::new(90210);
+    let dim = 64usize;
+    let count = 300usize;
+    let mut flat = Vec::with_capacity(count * dim);
+    for _ in 0..(count * dim) {
+        let v = (rng.below(2001) as f32 - 1000.0) / 1000.0;
+        flat.push(Some(f16::from_f32(v)));
+    }
+    let rows = flat.chunks_exact(dim).map(|c| Some(c.to_vec()));
+    let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(
+        rows,
+        i32::try_from(dim).unwrap(),
+    );
+    let key = centers.value(42);
+    let (l2, angles) = widened_distances::<false>(&centers, key.as_ref(), true, None).unwrap();
+    let angles = angles.unwrap();
+    let q_f32 = key
+        .as_any()
+        .downcast_ref::<Float16Array>()
+        .unwrap()
+        .values()
+        .to_f32_vec();
+    let c_f32 = centers
+        .values()
+        .as_any()
+        .downcast_ref::<Float16Array>()
+        .unwrap()
+        .values()
+        .to_f32_vec();
+    let mut ref_cos = vec![0.0f32; count];
+    lance_linalg::distance::cosine_distance_batch_into(&q_f32, &c_f32, dim, &mut ref_cos);
+    for (got, want) in angles.iter().zip(ref_cos.iter()) {
+        assert!((got - want).abs() < 1e-5, "got={got} want={want}");
+    }
+    let mut lazy = RankedCentroids::new(l2.clone(), Some(angles.clone()), dim, 128);
+    let (full_ids, full_dists, _) =
+        RankedCentroids::new(l2, Some(angles), dim, count).into_sorted();
+    let full_ranked = full_ids.iter().copied().zip(full_dists.iter().copied());
+    let dense_admitted = vec![10u32; count];
+    let got_dense = lazy.take_probes(&dense_admitted, 32, 320, None);
+    let want_dense = take_probes(full_ranked.clone(), &dense_admitted, 32, 320, None);
+    assert_eq!(got_dense, want_dense);
+    assert_eq!(lazy.sorted_prefix, 128);
+    let sparse_admitted: Vec<u32> = (0..count).map(|i| u32::from(i % 7 == 0)).collect();
+    let got_sparse = lazy.take_probes(&sparse_admitted, 32, 40, Some((36, 36)));
+    let want_sparse = take_probes(full_ranked, &sparse_admitted, 32, 40, Some((36, 36)));
+    assert_eq!(got_sparse, want_sparse);
+    assert_eq!(lazy.sorted_prefix, count);
 }
 
 #[test]

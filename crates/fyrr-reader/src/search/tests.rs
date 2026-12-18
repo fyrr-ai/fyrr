@@ -91,6 +91,22 @@ async fn the_sql_prefilter_stays_unless_every_index_the_query_reads_covers_every
     assert!(prefilter(&["title"]));
     assert!(prefilter(&["searchable_text", "title"]));
     assert!(prefilter(&["title", "searchable_text"]));
+
+    // Disjoint-segment detection for candidate merge.
+    let base = indexes[0].clone();
+    let mut disjoint = base.clone();
+    if let Some(bm) = disjoint.fragment_bitmap.as_mut() {
+        bm.clear();
+        bm.insert(99);
+    }
+    let mut missing = base.clone();
+    missing.fragment_bitmap = None;
+    let segments = [base.clone(), disjoint, base, missing];
+    assert!(dense::segments_disjoint(false, &segments, &[0]));
+    assert!(dense::segments_disjoint(false, &segments, &[0, 1]));
+    assert!(!dense::segments_disjoint(true, &segments, &[0, 1]));
+    assert!(!dense::segments_disjoint(false, &segments, &[0, 2]));
+    assert!(!dense::segments_disjoint(false, &segments, &[0, 3]));
 }
 
 /// The text lane over attributes whose full-text index does not cover the last
@@ -817,6 +833,18 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
         &full
     ));
     assert!(score(&dataset, 16).await.is_none());
+
+    // In-place min-distance deduplication for overlapping segments.
+    let mut rows = vec![
+        (3, 0.5_f32),
+        (1, 0.8),
+        (3, 0.2),
+        (2, f32::NAN),
+        (2, 0.4),
+        (1, 0.9),
+    ];
+    dense::dedup_min_distance(&mut rows);
+    assert_eq!(rows, vec![(1, 0.8), (2, 0.4), (3, 0.2)]);
 }
 
 #[tokio::test]
