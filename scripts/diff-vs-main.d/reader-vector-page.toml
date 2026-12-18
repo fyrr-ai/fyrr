@@ -119,6 +119,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "fuse before reading document keys"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 42 }, query = "5", consistency = "strong", limit = 10, output = "metadata", fields = { scores = true }, diagnostics = true } }
+snapshot = false
+
+[[step]]
 name = "stop the reader"
 stop = "reader"
 snapshot = false

@@ -4,7 +4,29 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(crate) struct DensePage<'a> {
     pub key_source: Option<&'a str>,
-    pub top_ten: bool,
+    pub rescore: Rescore,
+}
+
+#[derive(Clone)]
+pub(crate) enum DenseLane {
+    Keys(Vec<Candidate>),
+    Deferred(String, Vec<(u64, f32)>),
+}
+
+impl DenseLane {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Keys(rows) => rows.len(),
+            Self::Deferred(_, rows) => rows.len(),
+        }
+    }
+
+    pub(crate) fn keys(self) -> Result<Vec<Candidate>> {
+        match self {
+            Self::Keys(rows) => Ok(rows),
+            Self::Deferred(..) => Err(SearchResultInvalid),
+        }
+    }
 }
 
 const PAGE_LEN: usize = 10;
@@ -14,21 +36,32 @@ impl<'a> DensePage<'a> {
         source: &'a str,
         state: GenerationState,
         limit: usize,
-        standalone: bool,
+        text_ranked: bool,
+        batch: bool,
     ) -> Self {
-        // Routing and refinement depend on the page. Only deferring identity
-        // columns to a second take risks extra storage reads before warmup.
+        let warm = state == GenerationState::WarmReady;
+        // Standalone top-ten routing and refinement stay stable across warmup.
+        // Hybrid key deferral and bounded refinement stay warm-only so cold
+        // mirrors cannot incur extra identity or sparse vector reads.
+        let rescore = if !text_ranked && !batch && limit <= PAGE_LEN {
+            Rescore::TopTen
+        } else if text_ranked && warm {
+            Rescore::Hybrid
+        } else {
+            Rescore::Window
+        };
         Self {
-            key_source: (state == GenerationState::WarmReady).then_some(source),
-            top_ten: standalone && limit <= PAGE_LEN,
+            key_source: warm.then_some(source),
+            rescore,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Rescore {
+pub(crate) enum Rescore {
     Fixed,
     Window,
+    Hybrid,
     TopTen,
 }
 
@@ -47,7 +80,7 @@ pub(super) struct ProbePlan {
     shortlist: usize,
     rescore: Rescore,
     // Keep the same partition walk if a tie disables adaptive rescoring.
-    automatic_probes: bool,
+    pub(super) automatic_probes: bool,
 }
 
 impl ProbePlan {
@@ -97,6 +130,14 @@ impl ProbePlan {
             rescore: Rescore::Fixed,
             automatic_probes: false,
         })
+    }
+
+    pub(super) fn refinement(&self, all_admitted: bool) -> Rescore {
+        if self.rescore == Rescore::Hybrid && !(self.automatic_probes && all_admitted) {
+            Rescore::Window
+        } else {
+            self.rescore
+        }
     }
 
     pub(super) fn target(&self, map: &PartitionMap, nprobes: usize) -> u64 {
@@ -468,7 +509,11 @@ pub(super) fn rescore_prefix(
         return ranked.len();
     }
     let margin = 1.0 + 4.0 / f64::from(dimensions).sqrt();
-    let threshold = if rescore == Rescore::TopTen && ranked[PAGE_LEN - 1].1 > 0.0 {
+    let threshold = if rescore == Rescore::Hybrid {
+        // Four full windows, including every estimate tied at the boundary.
+        // An exact tie filling this pool restores the original shortlist.
+        f64::from(ranked[minimum - 1].1)
+    } else if rescore == Rescore::TopTen && ranked[PAGE_LEN - 1].1 > 0.0 {
         let target = f64::from(ranked[PAGE_LEN - 1].1) * margin;
         let floor = if retain == PAGE_LEN {
             // Identical vectors can have different estimates. Before shrinking
@@ -999,7 +1044,7 @@ impl PreparedReader {
         exact: bool,
         page: Option<DensePage<'_>>,
         telemetry: &mut Telemetry,
-    ) -> Result<Vec<Candidate>> {
+    ) -> Result<DenseLane> {
         if let Some(path) = &mut telemetry.diagnostics {
             path.dense = Some(DenseExecution {
                 candidate_limit: DENSE_CANDIDATES,
@@ -1021,7 +1066,7 @@ impl PreparedReader {
                     .await?
                     .0
             }
-            Some(name) => self.dense_named(name, vector, exact, telemetry).await?,
+            Some(name) => DenseLane::Keys(self.dense_named(name, vector, exact, telemetry).await?),
         };
         if let Some(lane) = observed_dense(telemetry) {
             lane.retained = rows.len();
@@ -1111,13 +1156,13 @@ impl PreparedReader {
         self.generation.reservation.warm() && self.current.filter.is_none() && !exact
     }
 
-    fn partition_plan(
+    pub(super) fn partition_plan(
         &self,
         maps: Option<&[PartitionMap]>,
         eligible: usize,
         k: usize,
         exact: bool,
-        top_ten: bool,
+        target: Rescore,
     ) -> Option<ProbePlan> {
         // A prior ANN request can leave maps even when this query is exact.
         if exact || !self.rows.maps_enabled() || self.filter_fits_rescore(k) {
@@ -1149,21 +1194,19 @@ impl PreparedReader {
             // must never rescore more rows than probe_widening = 1.
             let rescore = if k != DENSE_CANDIDATES
                 || published.settings().dense_rq_bits != 1
-                || (!top_ten && shortlist == k * RESCORE_INITIAL)
+                || (target == Rescore::Window && shortlist == k * RESCORE_INITIAL)
                 || published.settings().dense_metric != fyrr_core::config::DenseMetric::Cosine
                 || maps
                     .iter()
                     .any(|map| map.admitted_rows() != map.indexed_rows)
             {
                 Rescore::Fixed
-            } else if top_ten {
-                Rescore::TopTen
             } else {
-                Rescore::Window
+                target
             };
             let mut plan = ProbePlan::unfiltered(shortlist, rescore);
-            plan.automatic_probes =
-                rescore == Rescore::TopTen && self.namespace.config.automatic_vector_probes();
+            plan.automatic_probes = matches!(rescore, Rescore::TopTen | Rescore::Hybrid)
+                && self.namespace.config.automatic_vector_probes();
             return Some(plan);
         }
         ProbePlan::filtered(
@@ -1186,7 +1229,7 @@ impl PreparedReader {
         exact: bool,
         page: Option<DensePage<'_>>,
         telemetry: &mut Telemetry,
-    ) -> Result<(Vec<Candidate>, bool)> {
+    ) -> Result<(DenseLane, bool)> {
         embedding::validate(
             vector,
             self.published().embedding().dimensions,
@@ -1199,7 +1242,7 @@ impl PreparedReader {
         let eligible = usize::try_from(self.selected_rows().max_len().unwrap_or(0))
             .map_err(|_| StorageUnavailable)?;
         if eligible == 0 {
-            return Ok((Vec::new(), false));
+            return Ok((DenseLane::Keys(Vec::new()), false));
         }
         let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
         let mut probes = self.partition_plan(
@@ -1207,7 +1250,7 @@ impl PreparedReader {
             eligible,
             k,
             exact,
-            page.is_some_and(|p| p.top_ten),
+            page.map_or(Rescore::Window, |p| p.rescore),
         );
         let has_index = self
             .generation
@@ -1256,11 +1299,9 @@ impl PreparedReader {
                     .refine_dense_candidates(vector, candidates, wanted, k, pool, walk, telemetry)
                     .await?
                 {
-                    DenseRefinement::Rows(rows) => (
-                        self.dense_keys(rows, wanted, page.and_then(|p| p.key_source))
-                            .await?,
-                        found,
-                    ),
+                    DenseRefinement::Rows(rows) => {
+                        (self.dense_lane(rows, wanted, page).await?, found)
+                    }
                     DenseRefinement::Expand(next) => {
                         Self::stage_time(telemetry, "dense_refinement", refine_start);
                         if let Some(lane) = observed_dense(telemetry) {
@@ -1275,21 +1316,23 @@ impl PreparedReader {
                     }
                 }
             } else {
-                self.native_dense_rows(
-                    "vector",
-                    query_array.get_or_insert_with(|| Float32Array::from(vector.to_vec())),
-                    wanted,
-                    k,
-                    self.native_index_allowed(exact),
-                    self.fallback_probes,
-                    telemetry,
-                )
-                .await?
+                let (rows, found) = self
+                    .native_dense_rows(
+                        "vector",
+                        query_array.get_or_insert_with(|| Float32Array::from(vector.to_vec())),
+                        wanted,
+                        k,
+                        self.native_index_allowed(exact),
+                        self.fallback_probes,
+                        telemetry,
+                    )
+                    .await?;
+                (DenseLane::Keys(rows), found)
             };
             if rows.len() < wanted {
                 by_index = false;
-                rows = self
-                    .native_dense_rows(
+                rows = DenseLane::Keys(
+                    self.native_dense_rows(
                         "vector",
                         query_array.get_or_insert_with(|| Float32Array::from(vector.to_vec())),
                         wanted,
@@ -1299,7 +1342,8 @@ impl PreparedReader {
                         telemetry,
                     )
                     .await?
-                    .0;
+                    .0,
+                );
             }
             if rows.len() != wanted {
                 return Err(StorageUnavailable);
@@ -1504,9 +1548,39 @@ impl PreparedReader {
         })
     }
 
+    pub(super) async fn dense_lane(
+        &self,
+        rows: Vec<(u64, f32)>,
+        wanted: usize,
+        page: Option<DensePage<'_>>,
+    ) -> Result<DenseLane> {
+        // Refinement kept every exact cutoff tie. Only a tie spanning
+        // the window needs roots before the two lanes can be combined.
+        if let Some(DensePage {
+            key_source: Some(source),
+            rescore: Rescore::Hybrid,
+        }) = page
+            && rows.len() == wanted
+        {
+            self.authorization()?;
+            for &(id, distance) in &rows {
+                if !self.selected_rows().selected(id) {
+                    return Err(AuthorizationUnavailable);
+                }
+                if !distance.is_finite() {
+                    return Err(StorageUnavailable);
+                }
+            }
+            return Ok(DenseLane::Deferred(source.to_owned(), rows));
+        }
+        self.dense_keys(rows, wanted, page.and_then(|p| p.key_source))
+            .await
+            .map(DenseLane::Keys)
+    }
+
     /// Keep the full recall window, including cutoff ties, even when only
     /// the page needs record IDs. In a one-record layout each root is unique.
-    async fn dense_keys(
+    pub(super) async fn dense_keys(
         &self,
         mut ranked: Vec<(u64, f32)>,
         wanted: usize,
@@ -2009,7 +2083,7 @@ impl PreparedReader {
                 &mut ranked,
                 if page { PAGE_LEN } else { k },
                 self.published().embedding().dimensions,
-                plan.rescore,
+                plan.refinement(all_admitted),
             );
             walk.page_only = page && pool < shortlist;
             // On a small cold table the full window reads most or all of

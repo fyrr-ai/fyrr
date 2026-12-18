@@ -399,7 +399,7 @@ diagnostics. The extra bytes count toward the response budget.
 | Field in diagnostics | Meaning |
 | --- | --- |
 | `lexical.candidate_limit`, `dense.candidate_limit` | Maximum rows before boosts and grouping, 200 and 75 respectively. |
-| `retained` | Rows kept by that lane. A vector-only query for up to ten results can retain ten rows after [refinement](tuning.md#refinement). When `lexical.direct_page` is true the lane returned the ranked page directly, already limited to the requested size. |
+| `retained` | Rows kept by that lane. A vector-only query for up to ten results can retain ten rows after [refinement](tuning.md#refinement). Hybrid pages still retain up to 75 dense rows for fusion even when the reader rescores only 300 candidates. When `lexical.direct_page` is true the lane returned the ranked page directly, already limited to the requested size. |
 | `filter` | How the reader constrained the lane, including authorization. `row_mask`, `sql` or `sql_and_row_mask` for a scan or native index prefilter, `selected_rows` for scoring selected row IDs and `partition_routing` for the partition walk. |
 | `dense.route` | `indexed` for an index search (which can include a flat tail), `exact_requested` for explicit `exact: true`, or `exact_fallback` for an automatic flat search, including a selective filter or a short index answer. |
 | `widened` | A wider lexical window or dense candidate pool was used. A filtered vector search can choose the larger pool on its first pass. |

@@ -479,6 +479,62 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
             );
         }
     }
+
+    // Three neighbors tie. Row 0 also matches the text and a lexical-only
+    // hit beats the other two. Their roots run against their row IDs.
+    let manifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    let mut reader = synthetic_reader(
+        &root,
+        Arc::new(dataset),
+        Arc::default(),
+        manifest,
+        rows as u64,
+    )
+    .await;
+    reader.admit_synthetic_rows(eligible);
+    let id = |i: u64| ((i / 50) << 32) | (i % 50);
+    let page = Some(dense::DensePage {
+        key_source: Some("source"),
+        rescore: dense::Rescore::Hybrid,
+    });
+    let mut distances: Vec<_> = (0..75)
+        .rev()
+        .map(|i| (id(i), if i < 3 { 1.0 } else { i as f32 }))
+        .collect();
+    *reader.test_hooks.takes.lock().unwrap() = Some(Vec::new());
+    let lane = reader
+        .dense_lane(distances.clone(), 75, page)
+        .await
+        .unwrap();
+    let hits = reader
+        .hybrid_page(lane, vec![(id(0), 5.0), (id(200), 5.0)], "source", 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+        [id(0), id(200), id(2)]
+    );
+    assert_eq!((hits[0].distance, hits[0].lexical), (Some(1.0), Some(5.0)));
+    assert_eq!(hits[2].root, "žluťoučký-398");
+    assert_eq!(
+        reader.test_hooks.takes.lock().unwrap().take().unwrap(),
+        [(vec!["root_id".to_owned(), "_rowid".to_owned()], 4)]
+    );
+
+    // A tie across rank 75 decides which row enters fusion even when
+    // both dense contributions normalize to zero.
+    distances.push((id(75), 74.0));
+    let lane = reader
+        .dense_lane(distances, 75, page)
+        .await
+        .unwrap()
+        .keys()
+        .unwrap();
+    assert_eq!(lane.len(), 75);
+    assert_eq!(lane.last().unwrap().row_id, id(75));
 }
 
 /// A refill skips the row that filled the first page, even when its matching
@@ -1515,12 +1571,13 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
                 false,
                 Some(dense::DensePage {
                     key_source: Some("s"),
-                    top_ten: false,
+                    rescore: dense::Rescore::Window,
                 }),
                 &mut telemetry,
             )
             .await
             .unwrap();
+        let rows = rows.keys().unwrap();
         assert!(by_index);
         assert_eq!(rows.len(), 75);
         let ids: BTreeSet<u64> = rows.iter().map(|row| row.row_id).collect();
@@ -1542,6 +1599,29 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
     assert_eq!(widened_t.dense_candidates_fetched, 300, "{widened_t:?}");
     assert_eq!(widened_t.dense_tie_bound_hits, 1);
     assert!(widened.iter().all(|id| *id < 300));
+
+    // Without an early stop, all 512 rows tie at squared distance
+    // 1.5625. The first 300 must trigger a second pass.
+    Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
+        .reader
+        .nprobes = None;
+    let mut telemetry = Telemetry::default();
+    let (lane, _) = reader
+        .dense_traced(
+            &axis(2, -0.75, None),
+            75,
+            false,
+            Some(dense::DensePage {
+                key_source: Some("s"),
+                rescore: dense::Rescore::Hybrid,
+            }),
+            &mut telemetry,
+        )
+        .await
+        .unwrap();
+    assert_eq!(lane.keys().unwrap().len(), 75);
+    assert_eq!(telemetry.dense_candidates_fetched, 300 + 512);
+    assert_eq!(telemetry.dense_tie_bound_hits, 0);
 }
 
 #[test]
@@ -1734,16 +1814,30 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
     rows[602..].fill((0, 1.1));
     assert_eq!(page(&mut rows), 602);
     // A standalone page uses the same probe and rescore policy before
-    // warmup. Only a warm reader can defer the remaining identity columns.
+    // warmup. Only a warm reader defers identity columns or narrows hybrid.
     for state in [GenerationState::Serving, GenerationState::WarmReady] {
-        let plan = dense::DensePage::new("s", state, 10, true);
-        assert!(plan.top_ten, "{state:?}");
+        let warm = state == GenerationState::WarmReady;
+        let plan = dense::DensePage::new("s", state, 10, false, false);
+        assert_eq!(plan.rescore, dense::Rescore::TopTen, "{state:?}");
+        assert_eq!(plan.key_source.is_some(), warm);
         assert_eq!(
-            plan.key_source.is_some(),
-            state == GenerationState::WarmReady
+            dense::DensePage::new("s", state, 11, false, false).rescore,
+            dense::Rescore::Window
         );
-        assert!(!dense::DensePage::new("s", state, 11, true).top_ten);
-        assert!(!dense::DensePage::new("s", state, 10, false).top_ten);
+        assert_eq!(
+            dense::DensePage::new("s", state, 10, false, true).rescore,
+            dense::Rescore::Window
+        );
+        let hybrid = dense::DensePage::new("s", state, 10, true, false);
+        assert_eq!(
+            hybrid.rescore,
+            if warm {
+                dense::Rescore::Hybrid
+            } else {
+                dense::Rescore::Window
+            }
+        );
+        assert_eq!(hybrid.key_source.is_some(), warm);
     }
     // A standalone page can read just the ten winning keys. It still needs
     // the whole margin on a difficult query and every tie at its floor.
@@ -1755,6 +1849,19 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
     assert_eq!(
         dense::rescore_prefix(&mut rows, 75, 1024, dense::Rescore::Window),
         700
+    );
+    let mut hybrid: Vec<_> = (0..1200)
+        .rev()
+        .map(|i| (i, 1.0 + i as f32 / 100_000.0))
+        .collect();
+    assert_eq!(
+        dense::rescore_prefix(&mut hybrid, 75, 1024, dense::Rescore::Hybrid),
+        300
+    );
+    hybrid[299..302].fill((0, 1.003));
+    assert_eq!(
+        dense::rescore_prefix(&mut hybrid, 75, 1024, dense::Rescore::Hybrid),
+        302
     );
     rows[..10].fill((0, 0.5));
     rows[10..41].fill((0, 0.75));
@@ -2933,6 +3040,7 @@ async fn synthetic_reader_in(
 async fn unavailable_partition_maps_return_partition_map_unavailable() {
     use arrow_array::{Int64Array, RecordBatchIterator};
     use arrow_schema::{DataType, Field, Schema};
+    use dense::{ProbePlan, Rescore};
 
     let scratch = crate::test_support::TempDir::lance_pin("partition-map-unavailable");
     let manifest: ContentManifest = serde_json::from_str(include_str!(
@@ -3018,6 +3126,58 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     assert_eq!(
         reader.candidates(&[1.0; 8], 10, &plan).await.unwrap_err(),
         ReaderError::PartitionMapUnavailable
+    );
+
+    // Hybrid routing needs full partition maps, readable codes and the
+    // default probe settings. Explicit depth bypasses adaptive refinement.
+    reader.configure_publication(|config| {
+        config.namespace.settings.dense_rq_bits = 1;
+        config.namespace.settings.dense_metric = fyrr_core::config::DenseMetric::Cosine;
+    });
+    let plan = |reader: &PreparedReader, admitted| {
+        let map = PartitionMap {
+            total: Default::default(),
+            segment: Box::default(),
+            admitted: vec![admitted; 512].into_boxed_slice(),
+            indexed_rows: 512 * 6400,
+            foreign: false,
+        };
+        reader.partition_plan(Some(&[map]), 2_000_000, 75, false, Rescore::Hybrid)
+    };
+    let automatic = plan(&reader, 6400).unwrap();
+    assert!(automatic.automatic_probes);
+    assert_eq!(automatic.refinement(true), Rescore::Hybrid);
+    assert_eq!(automatic.refinement(false), Rescore::Window);
+    assert_eq!(
+        plan(&reader, 6000),
+        Some(ProbePlan::unfiltered(1200, Rescore::Fixed))
+    );
+    reader.current.filter = Some(FilterSelection::Masked {
+        predicate: None,
+        eligible: Arc::new(RowAddrMask::from_allowed((0..512).collect())),
+    });
+    let filtered = plan(&reader, 6400).unwrap();
+    assert!(!filtered.automatic_probes);
+    assert_eq!(filtered.refinement(true), Rescore::Fixed);
+    reader.current.filter = None;
+    Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
+        .reader
+        .nprobes = Some(256);
+    let pinned = plan(&reader, 6400).unwrap();
+    assert!(!pinned.automatic_probes);
+    assert_eq!(pinned.refinement(true), Rescore::Window);
+    let config = Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config);
+    config.reader.nprobes = None;
+    config.reader.vector_search.insert(
+        config.namespace.name.clone(),
+        fyrr_core::config::VectorSearch {
+            rescore_candidates: Some(96),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        plan(&reader, 6400),
+        Some(ProbePlan::unfiltered(96, Rescore::Fixed))
     );
 }
 

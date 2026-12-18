@@ -680,6 +680,7 @@ async fn maps_come_with_the_first_dense_search(
             .dense_traced(&vector, DENSE_CANDIDATES, false, None, &mut telemetry)
             .await
             .unwrap();
+        let rows = rows.keys().unwrap();
         assert!(telemetry.stage_us.contains_key("dense_sparse_read"));
         assert_eq!(rows[0].root, "0.txt");
         // This subject sees one record per root, all from "allowed". Ranking
@@ -691,12 +692,13 @@ async fn maps_come_with_the_first_dense_search(
                 false,
                 Some(dense::DensePage {
                     key_source: Some("allowed"),
-                    top_ten: false,
+                    rescore: dense::Rescore::Window,
                 }),
                 &mut Telemetry::default(),
             )
             .await
             .unwrap();
+        let roots = roots.keys().unwrap();
         assert_eq!(roots.len(), rows.len());
         for (root, row) in roots.iter().zip(&rows) {
             assert_eq!((root.row_id, root.score), (row.row_id, row.score));

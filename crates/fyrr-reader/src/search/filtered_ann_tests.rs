@@ -44,6 +44,7 @@ async fn dense_query(
         .dense_traced(&vector, k, false, None, &mut telemetry)
         .await
         .unwrap();
+    let rows = rows.keys().unwrap();
     // The index found the rows exactly when the search of the index ran: a
     // recall run reports an exact scan as `approximate: false`.
     assert_eq!(
@@ -130,6 +131,7 @@ async fn filtered_ann_on_storage() {
                         .dense_traced(&vector, 10, true, None, &mut Telemetry::default())
                         .await
                         .unwrap();
+                    let rows = rows.keys().unwrap();
                     assert!(!index);
                     assert_eq!(rows.len(), 10);
                     assert!(rows.iter().all(|row| row.source == source));

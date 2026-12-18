@@ -1,4 +1,4 @@
-use super::dense::RESCORED_ROWS;
+use super::dense::{DenseLane, RESCORED_ROWS};
 use super::*;
 use lance::cache::DeepSizeOf;
 use tokio::sync::OwnedSemaphorePermit;
@@ -22,7 +22,7 @@ impl LexicalLane {
     }
 }
 
-type DenseQuery = Result<Vec<Candidate>>;
+type DenseQuery = Result<DenseLane>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VectorSource {
@@ -308,7 +308,8 @@ impl PreparedReader {
                     source,
                     self.generation_state,
                     k,
-                    text.is_none() && batch.is_none(),
+                    text.is_some(),
+                    batch.is_some(),
                 )
             });
         // A single string field scores each document once, just as the
@@ -387,7 +388,7 @@ impl PreparedReader {
         } else {
             (
                 lexical.await,
-                Ok((vec![Ok(Vec::new()); queries.len()], false)),
+                Ok((vec![Ok(DenseLane::Keys(Vec::new())); queries.len()], false)),
             )
         };
         let (dense, embedding_failed) = dense?;
@@ -681,7 +682,8 @@ impl PreparedReader {
                         Self::stage_time(&mut telemetry, "admission", route_start);
                     }
                     self.dense_attribute(attribute, vector, false, None, &mut telemetry)
-                        .await
+                        .await?
+                        .keys()
                 };
                 // A failed lexical lane answers first, as when it ran alone
                 // first, and stops the dense lane, a stalled walk included.
@@ -906,14 +908,17 @@ impl PreparedReader {
                     .map(|mut rows| {
                         // Named vectors and exact or fallback scans return full keys.
                         // Match the lexical lane's key before combining raw scores.
-                        if page.is_some_and(|p| p.key_source.is_some()) && ranks_text(args) {
-                            for row in &mut rows {
+                        if page.is_some_and(|p| p.key_source.is_some())
+                            && ranks_text(args)
+                            && let DenseLane::Keys(keyed) = &mut rows
+                        {
+                            for row in keyed {
                                 row.record = None;
                             }
                         }
                         rows
                     }),
-                Err(_) => Ok(Vec::new()),
+                Err(_) => Ok(DenseLane::Keys(Vec::new())),
             };
             results.push(result);
         }
@@ -949,15 +954,24 @@ impl PreparedReader {
         }
     }
 
-    async fn hybrid_page(
+    pub(super) async fn hybrid_page(
         &self,
-        dense: Vec<Candidate>,
+        dense: DenseLane,
         lexical: Vec<(u64, f32)>,
         source: &str,
         limit: usize,
     ) -> Result<Vec<Candidate>> {
         let weight = self.published().settings().retrieval.dense_weight;
-        let (mut rows, mut pending) = crate::retrieval::hybrid_page(dense, lexical, weight, limit)?;
+        let (mut rows, mut pending) = match dense {
+            DenseLane::Keys(rows) => crate::retrieval::hybrid_page(rows, lexical, weight, limit)?,
+            DenseLane::Deferred(_, rows) => {
+                let dense = crate::retrieval::dense_scores(rows);
+                let (mut dense, lexical) =
+                    crate::retrieval::hybrid_page(dense, lexical, weight, limit)?;
+                dense.extend(lexical);
+                (Vec::new(), dense)
+            }
+        };
         if !pending.is_empty() {
             pending.sort_unstable_by_key(|row| row.row_id);
             let selected: Vec<_> = pending.iter().map(|row| row.row_id).collect();
@@ -975,7 +989,7 @@ impl PreparedReader {
                 record: None,
                 score: row.score,
                 lexical: row.lexical,
-                distance: None,
+                distance: row.distance,
             }));
         }
         let mut rows = crate::retrieval::sorted(rows)?;
@@ -997,6 +1011,15 @@ impl PreparedReader {
             let (stage, counters) = (Instant::now(), self.mirror.counters());
             let selected = match lexical? {
                 LexicalLane::Keys(rows) => {
+                    // A lexical cutoff tie or a scan requiring keys uses
+                    // ordinary composition with both lanes keyed.
+                    let dense = match dense {
+                        DenseLane::Keys(rows) => rows,
+                        DenseLane::Deferred(source, rows) => {
+                            self.dense_keys(rows, DENSE_CANDIDATES, Some(&source))
+                                .await?
+                        }
+                    };
                     let lexical = record_lexical(telemetry, rows);
                     let inputs = ranking::inputs(self, args, [&dense, &lexical]).await?;
                     self.rank_candidates(

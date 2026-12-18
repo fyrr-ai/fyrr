@@ -133,6 +133,7 @@ impl PreparedReader {
             let (nearest, by_index) = self
                 .dense_traced(&vector, MAX_RECALL_RANK, false, None, &mut telemetry)
                 .await?;
+            let nearest = nearest.keys()?;
             approximate &= by_index;
             let sample = self.recall_sample(
                 DenseCompletion::new(vector, &nearest, predicate.clone()),
