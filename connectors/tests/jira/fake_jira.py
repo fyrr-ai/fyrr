@@ -226,7 +226,9 @@ class FakeJira:
             if types and int(fields["issuetype"]["id"]) not in map(int, types[-1].split(",")):
                 continue
             labels = re.findall(r"labels in \(([^)]*)\)", query)
-            if labels and not set(fields["labels"]) & set(json.loads("[" + labels[-1] + "]")):
+            if labels and not set(fields.get("labels") or ()) & set(
+                json.loads("[" + labels[-1] + "]")
+            ):
                 continue
             dates = re.findall(r'updated\s*(>=|<=)\s*"([^"]+)"', query)
             updated = int(datetime.fromisoformat(fields["updated"]).timestamp())

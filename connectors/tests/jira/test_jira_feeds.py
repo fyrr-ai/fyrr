@@ -47,7 +47,9 @@ def test_jira_edit_and_deleted_comment_without_parent_updated(jira, jira_index):
     assert "Changed issue." in text(jira_index)
 
 
-@pytest.mark.parametrize("change", ["move", "type", "label", "archive", "delete"])
+@pytest.mark.parametrize(
+    "change", ["move", "type", "label", "null-label", "missing-label", "archive", "delete"]
+)
 def test_jira_complete_reconcile_scope_loss(jira, jira_index, change):
     jira.project(2)
     jira.issue(101, labels=["selected"])
@@ -59,6 +61,11 @@ def test_jira_complete_reconcile_scope_loss(jira, jira_index, change):
         jira.edit(101, issuetype={"id": "2", "name": "Other"})
     elif change == "label":
         jira.edit(101, labels=[])
+    elif change == "null-label":
+        jira.edit(101, labels=None)
+    elif change == "missing-label":
+        jira.edit(101)
+        jira.issues[101]["fields"].pop("labels", None)
     elif change == "archive":
         jira.projects[1]["archived"] = True
     else:
