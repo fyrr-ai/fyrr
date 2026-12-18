@@ -937,9 +937,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         if let Some(keepalive) = keepalive.take() {
             keepalive.stop().await?;
         }
-        claim.refresh_and_verify().await?;
-        claim.check_live().await?;
-        put_immutable(store.as_ref(), &root.clone().join("head.json"), &created).await?;
+        publish_copied_head(store.as_ref(), &root, claim.as_ref(), &created).await?;
         Ok(copied)
     }
     .await;
@@ -966,6 +964,26 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
             "copied_at": recovery.copied_at,
         })),
     }))
+}
+
+/// Refreshes and verifies the destination copy claim, then publishes `head.json`
+/// within the remaining local safety margin (`2/3 * lease_ttl`) so a stalled PUT
+/// aborts while `ttl / 3` still remains for any already-sent request to settle
+/// before `.namespace-copy.json` expires.
+async fn publish_copied_head(
+    store: &dyn ObjectStore,
+    root: &Path,
+    claim: &CopyClaimGuard,
+    created: &ServingHead,
+) -> Result<()> {
+    claim.refresh_and_verify().await?;
+    let budget = claim.remaining_margin().await?;
+    tokio::time::timeout(
+        budget,
+        put_immutable(store, &root.clone().join("head.json"), created),
+    )
+    .await
+    .map_err(|_| WriterError::LeaseLost)?
 }
 
 /// `copy_incomplete` unless every data, deletion and index file of
@@ -1315,6 +1333,62 @@ mod tests {
         assert!(store.head(&claim_path).await.is_ok());
         release_copy_claim(&config, store.as_ref(), &claim_path, &mut adopted).await;
         assert!(store.head(&claim_path).await.is_err());
+
+        // A stalled `head.json` publish (or a `refresh_and_verify` that exhausts the
+        // claim's safety margin) must abort with `LeaseLost` instead of publishing
+        // `head.json` after `.namespace-copy.json` could expire.
+        tokio::time::pause();
+        let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let seed_ns = Path::from(format!("namespaces/{}-seed", config.namespace.name));
+        create_in(&config, mem.as_ref(), &seed_ns, config.namespace_settings())
+            .await
+            .unwrap();
+        let sample_head = fyrr_storage::head_in(mem.as_ref(), &seed_ns)
+            .await
+            .unwrap()
+            .unwrap();
+        let ttl = fyrr_storage::lease_ttl();
+        for stall_refresh in [false, true] {
+            let ns_case = Path::from(format!(
+                "namespaces/{}-timeout-{stall_refresh}",
+                config.namespace.name
+            ));
+            let stalled = Arc::new(fyrr_storage::hooked::Hooked::new(mem.clone()).on_put(
+                move |inner, location, payload, options| async move {
+                    if stall_refresh
+                        && location.as_ref().ends_with(COPY_CLAIM)
+                        && matches!(options.mode, object_store::PutMode::Update(_))
+                    {
+                        let res = inner.put_opts(&location, payload, options).await?;
+                        tokio::time::advance(ttl).await;
+                        return Ok(res);
+                    }
+                    if !stall_refresh && location.as_ref().ends_with("/head.json") {
+                        tokio::time::sleep(ttl).await;
+                    }
+                    inner.put_opts(&location, payload, options).await
+                },
+            ));
+            let claim_case = CopyClaimGuard::acquire(&config, stalled.clone(), ns_case.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                publish_copied_head(
+                    stalled.as_ref(),
+                    &ns_case,
+                    claim_case.as_ref(),
+                    &sample_head
+                )
+                .await
+                .unwrap_err(),
+                WriterError::LeaseLost,
+                "stall_refresh={stall_refresh}"
+            );
+            assert!(
+                mem.head(&ns_case.clone().join("head.json")).await.is_err(),
+                "stalled copy must not publish head.json (stall_refresh={stall_refresh})"
+            );
+        }
 
         std::fs::remove_dir_all(root).unwrap();
     }
