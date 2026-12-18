@@ -519,7 +519,7 @@ Partition routing and explicit exact searches are unchanged.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `nprobes` | `256` | 1–65536: the fewest vector-index partitions searched per index segment, counting only partitions that hold rows the caller may read, or all such partitions if fewer exist. A caller who may read only part of the rows searches more partitions, nearest first; see [callers who read few rows](#callers-who-read-few-rows). |
+| `nprobes` | `256` or `192` [automatically](#tune-vector-search-for-a-namespace) | Set 1–65536 to choose the minimum number of readable partitions searched per index segment. The reader searches all readable partitions if fewer exist. A caller who may read only part of the rows searches more partitions, nearest first. See [callers who read few rows](#callers-who-read-few-rows). |
 | `probe_widening` | `0.35` | 0–1: how far a caller who may read only part of a segment's rows searches beyond `nprobes` partitions when the search has no request filter. With share *s* of the segment's indexed rows readable, the walk can stop once it has taken `nprobes` × (1 ÷ *s*)^`probe_widening` partitions, rounded up, and they hold the rows the search asks the index for; see [callers who read few rows](#callers-who-read-few-rows). `1` turns that stop off. |
 | `vector_search` | `{}` | [Tune partition selection and rescoring for individual namespaces](#tune-vector-search-for-a-namespace). |
 | `memory_max_bytes` | `2304MiB` | Memory budget for native caches, publication preparation and requests. Must exceed both 128 MiB and `dedup_max_bytes`. |
@@ -580,9 +580,23 @@ supplied vectors.
 
 #### Tune vector search for a namespace
 
-Start with the defaults. To tune one dataset, add a table under
-`reader.vector_search` with its exact namespace name. For example, these
-settings affect only `articles`.
+With no `reader.nprobes` and no tuning table for the namespace, the
+reader normally starts at 256 partitions. For a warm, unfiltered vector-only
+page of at most ten results, it can rank partitions by cosine similarity.
+If the nearest eight centers are clearly separated from the 128th, it
+starts at 192. Otherwise it keeps 256. The walk can still widen to reach
+its row target. This trades some recall on individual queries for less
+work. The initial candidate budget still uses 256.
+
+Automatic routing requires full access, a single source with one record
+per document and a fully indexed one-bit cosine model shared across
+segments with more than 256 partitions each. Hybrid, exact, named vector
+and reranked searches keep their usual routing. Set `reader.nprobes = 256`
+to keep the standard squared Euclidean order and floor.
+
+To tune one dataset, add a table under `reader.vector_search` with its
+exact namespace name. Even an empty table disables automatic probe
+selection for that namespace. These settings affect only `articles`.
 
 ```toml
 [reader.vector_search.articles]
@@ -592,8 +606,8 @@ cosine_routing = true
 ```
 
 - `nprobes` (1–65536) replaces `reader.nprobes` for this namespace. Omit
-  it to inherit that value. A higher floor searches more partitions and
-  can increase recall, latency and storage reads.
+  it to inherit that value or 256 if unset. A higher floor searches more
+  partitions and can increase recall, latency and storage reads.
 - `rescore_candidates` (76–1200) selects how many approximate candidates
   to rescore initially with stored vectors on the warm, unfiltered primary
   index, including its part of a hybrid query. Keep at least one candidate
@@ -602,8 +616,8 @@ cosine_routing = true
   native fallback keep their existing refinement rules. Omit this field
   to let the reader choose the initial pool automatically.
 - `cosine_routing` (default `false`) orders partitions by the angle between
-  the query and each partition center. The default uses squared Euclidean
-  distance to the center. The two orders can differ when centers have
+  the query and each partition center. With the table present, `false` or
+  omission uses squared Euclidean distance. The orders can differ when centers have
   different lengths. This option applies only to warm, unfiltered searches
   of the primary cosine index, including the vector part of hybrid searches.
   The reader keeps the default order for any segment with an undefined

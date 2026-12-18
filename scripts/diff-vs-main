@@ -1049,6 +1049,7 @@ class Run:
         for row in range(fixture.get("documents", 8)):
             (sources / f"{row}.txt").write_text(f"fixture document {row % 768}")
         (self.root / "input.json").write_text('{"epoch":0}')
+        probes = fixture.get("nprobes", 1)
         worker = f"""[namespace]
 name = "{self.namespace}"
 {fixture.get("namespace_settings", "")}[storage]
@@ -1064,7 +1065,7 @@ stdio_readers = ["grp:allow"]
 hashing_key = {{ env = "FYRR_TEST_SECRET" }}
 encryption_key = {{ env = "FYRR_TEST_ENCRYPTION_KEY" }}
 [reader]
-nprobes = {fixture.get("nprobes", 1)}
+{"" if probes == "default" else f"nprobes = {probes}"}
 mirror_path = "{self.root / "mirror"}"
 mirror_max_bytes = {fixture.get("mirror_max_bytes", 16777216)}
 {fixture.get("reader", "")}[[sources]]

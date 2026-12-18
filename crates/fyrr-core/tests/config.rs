@@ -1772,6 +1772,21 @@ fn the_text_analyzer_is_one_effective_setting_of_the_publication() {
 /// within its bounds and refuses the ones just past them.
 #[test]
 fn dense_index_settings_have_a_default_and_are_bounded() {
+    let auto = parse(MINIMAL).unwrap().config;
+    let pinned = parse(&format!("{MINIMAL}\n[reader]\nnprobes=256"))
+        .unwrap()
+        .config;
+    assert_eq!(auto.vector_nprobes(), 256);
+    assert_eq!(pinned.vector_nprobes(), 256);
+    assert!(auto.automatic_vector_probes());
+    assert!(!pinned.automatic_vector_probes());
+    let manual = parse(&format!(
+        "{MINIMAL}\n[reader.vector_search.acme]\ncosine_routing=false"
+    ))
+    .unwrap()
+    .config;
+    assert!(!manual.automatic_vector_probes());
+    assert!(manual.named("other").automatic_vector_probes());
     let configured = |name: &str, settings: &str| {
         parse(&format!(
             "{MINIMAL}\n[reader]\nnprobes=41\n[reader.vector_search.{name}]\n{settings}"

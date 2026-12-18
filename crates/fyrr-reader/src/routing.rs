@@ -24,13 +24,14 @@ pub(crate) struct CentroidCache<'a> {
 }
 
 /// Rank a cosine index's partitions. The distances passed to Lance for
-/// scoring must remain squared L2 even when the probe order changes.
+/// scoring must remain squared L2 even when the probe order changes. The
+/// last value says whether the nearest centers are well separated.
 pub(crate) fn centroid_order(
     centers: &FixedSizeListArray,
     key: &dyn Array,
     cosine_routing: bool,
     cache: Option<CentroidCache<'_>>,
-) -> Option<(UInt32Array, Float32Array)> {
+) -> Option<(UInt32Array, Float32Array, bool)> {
     let (distances, angles) = match key.data_type() {
         DataType::Float16 => {
             widened_distances::<{ cfg!(fyrr_unoptimized) }>(centers, key, cosine_routing, cache)?
@@ -51,7 +52,25 @@ pub(crate) fn centroid_order(
     )
     .ok()?;
     let sorted = take(&distances, &ids, None).ok()?;
-    Some((ids, sorted.as_any().downcast_ref::<Float32Array>()?.clone()))
+    // A broad neighborhood needs more probes. Compare the nearest eight
+    // centers with rank 128 in units of 1/sqrt(dimensions), the scale of
+    // cosine noise for isotropic vectors. This is a recall heuristic.
+    let separated = angles.is_some_and(|angles| {
+        let Some(&boundary) = ids.values().get(127) else {
+            return false;
+        };
+        let nearest = ids.values()[..8]
+            .iter()
+            .map(|&i| angles.value(i as usize))
+            .sum::<f32>()
+            / 8.0;
+        (angles.value(boundary as usize) - nearest) * (key.len() as f32).sqrt() >= 4.0
+    });
+    Some((
+        ids,
+        sorted.as_any().downcast_ref::<Float32Array>()?.clone(),
+        separated,
+    ))
 }
 
 /// Lance routes normalized cosine queries by squared L2. Widen the f16

@@ -28,7 +28,7 @@ provider = "none"
 version_check_interval = "30s"
 # instructions = "..."  # replaces the text MCP clients show the agent; "" sends none
 
-# Optional overrides for the namespace named articles. Omit for automatic rescoring.
+# Omit this table for automatic probe selection in articles.
 # [reader.vector_search.articles]
 # nprobes = 224
 # rescore_candidates = 96

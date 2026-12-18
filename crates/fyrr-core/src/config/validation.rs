@@ -528,7 +528,11 @@ fn reader(config: &Config, error: &mut impl FnMut(&str, String)) {
             reader.filter_count_max_rows,
             FILTER_COUNT_MAX_ROWS,
         ),
-        ("reader.nprobes", reader.nprobes, NPROBES_MAX),
+        (
+            "reader.nprobes",
+            reader.nprobes.unwrap_or_else(default_nprobes),
+            NPROBES_MAX,
+        ),
     ] {
         if let Some(message) = range_issue(value as u64, 1, max) {
             error(path, message);

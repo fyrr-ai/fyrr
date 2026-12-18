@@ -13,7 +13,7 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
     });
     let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(rows, 1024);
     let key = centers.value(34);
-    let (ids, distances) = centroid_order(&centers, key.as_ref(), false, None).unwrap();
+    let (ids, distances, _) = centroid_order(&centers, key.as_ref(), false, None).unwrap();
     let values = std::sync::OnceLock::new();
     let bytes = 35 * 1024 * 4;
     for budget in [bytes - 1, bytes] {
@@ -22,9 +22,9 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
                 budget,
                 values: &values,
             };
-            let (order, scores) =
+            let (order, scores, _) =
                 centroid_order(&centers, key.as_ref(), cosine, Some(cache)).unwrap();
-            let (reference, expected) =
+            let (reference, expected, _) =
                 centroid_order(&centers, key.as_ref(), cosine, None).unwrap();
             assert_eq!(order, reference);
             assert!(
@@ -62,9 +62,23 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
         2,
     );
     let key = Float16Array::from(vec![f16::ONE, f16::ZERO]);
-    let (ids, distances) = centroid_order(&centers, &key, true, None).unwrap();
+    let (ids, distances, _) = centroid_order(&centers, &key, true, None).unwrap();
     assert_eq!(ids.values(), &[1, 0]);
     assert_eq!(distances.values(), &[0.5625, 0.125]);
+
+    // In 16 dimensions the gap must be at least one. Seven aligned
+    // centers are insufficient, eight reach it, 128 leave no gap.
+    for (aligned, separated) in [(7, false), (8, true), (128, false)] {
+        let rows = (0..256).map(|i| {
+            let mut row = [Some(f16::ZERO); 16];
+            row[usize::from(i < 256 - aligned)] = Some(f16::ONE);
+            Some(row)
+        });
+        let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(rows, 16);
+        let key = centers.value(255);
+        let (_, _, gap) = centroid_order(&centers, key.as_ref(), true, None).unwrap();
+        assert_eq!(gap, separated);
+    }
 }
 
 #[test]

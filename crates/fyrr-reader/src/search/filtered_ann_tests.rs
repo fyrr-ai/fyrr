@@ -21,7 +21,7 @@ async fn dense_query(
 ) -> (Vec<Candidate>, Telemetry) {
     Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
         .reader
-        .nprobes = nprobes;
+        .nprobes = Some(nprobes);
     let mut args = serde_json::json!({"query":"routing-only query", "limit":10});
     if !sources.is_empty() {
         args["sources"] = serde_json::json!(sources);
