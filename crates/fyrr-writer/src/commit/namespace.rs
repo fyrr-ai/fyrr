@@ -293,13 +293,7 @@ async fn deletion_fence(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
-) -> Result<
-    Option<(
-        DeleteFence,
-        object_store::UpdateVersion,
-        chrono::DateTime<chrono::Utc>,
-    )>,
-> {
+) -> Result<Option<(DeleteFence, object_store::UpdateVersion)>> {
     fence_in(&config.namespace.name, store, root).await
 }
 
@@ -329,13 +323,7 @@ async fn fence_in(
     namespace: &str,
     store: &dyn ObjectStore,
     root: &Path,
-) -> Result<
-    Option<(
-        DeleteFence,
-        object_store::UpdateVersion,
-        chrono::DateTime<chrono::Utc>,
-    )>,
-> {
+) -> Result<Option<(DeleteFence, object_store::UpdateVersion)>> {
     let object = match store.get(&root.clone().join(DELETE_FENCE)).await {
         Ok(object) => object,
         Err(object_store::Error::NotFound { .. }) => return Ok(None),
@@ -345,7 +333,6 @@ async fn fence_in(
         return Err(WriterError::LeaseInvalid);
     }
     let version = crate::lease::version_of(&object.meta);
-    let written = object.meta.last_modified;
     let fence: DeleteFence =
         serde_json::from_slice(&object.bytes().await?).map_err(|_| WriterError::LeaseInvalid)?;
     if fence.version != 1
@@ -358,7 +345,7 @@ async fn fence_in(
     {
         return Err(WriterError::LeaseInvalid);
     }
-    Ok(Some((fence, version, written)))
+    Ok(Some((fence, version)))
 }
 
 /// Whether the namespace exists or is being deleted: what is under its prefix is not
@@ -477,7 +464,7 @@ pub(crate) async fn sources_allowed(
     let head = fyrr_storage::head_in(store, root)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
-    let Some((fence, _, _)) = fence else {
+    let Some((fence, _)) = fence else {
         return Ok(head.incarnation);
     };
     if head.namespace != config.namespace.name {
@@ -513,7 +500,7 @@ async fn fence_sources(
         epoch: lease.holder().epoch,
     };
     let mode = match deletion_fence(config, store, root).await? {
-        Some((_, version, _)) => object_store::PutMode::Update(version),
+        Some((_, version)) => object_store::PutMode::Update(version),
         None => object_store::PutMode::Create,
     };
     let bytes = serde_json::to_vec(&fence).map_err(|_| WriterError::LeaseInvalid)?;
@@ -588,20 +575,24 @@ async fn delete_in(
             serde_json::json!({"dry_run":true,"objects":objects.len(),"bytes":objects.iter().map(|object|object.size).sum::<u64>()}),
         );
     }
+    let mut fenced_at = None;
     if !published && !fenced {
         fence_debris(config, store.as_ref(), root).await?;
+        fenced_at = Some(tokio::time::Instant::now());
         // A concurrent creation may have published `head.json` before the
         // debris fence landed; re-check so we never skip `unpublish`.
         published = fyrr_storage::head_in(store.as_ref(), root).await?.is_some();
     }
     let verified = if published {
-        unpublish(config, store.clone(), root, export).await?
+        let (verified, at) = unpublish(config, store.clone(), root, export).await?;
+        fenced_at = Some(at);
+        verified
     } else if let Some(export) = export {
         Some(verify_export(store.as_ref(), root, None, export).await?)
     } else {
         None
     };
-    purge(config, store.as_ref(), root, verified.as_ref()).await?;
+    purge(config, store.as_ref(), root, verified.as_ref(), fenced_at).await?;
     Ok(serde_json::json!({"deleted":true}))
 }
 
@@ -638,16 +629,17 @@ async fn fence_debris(config: &Config, store: &dyn ObjectStore, root: &Path) -> 
 }
 
 /// Fences the sources, checks the export when there is one and removes the
-/// head. Returns the keys the export verified.
+/// head. Returns the keys the export verified and when the fence was written.
 async fn unpublish(
     config: &Config,
     store: Arc<dyn ObjectStore>,
     root: &Path,
     export: Option<&std::path::Path>,
-) -> Result<Option<BTreeSet<Path>>> {
+) -> Result<(Option<BTreeSet<Path>>, tokio::time::Instant)> {
     LeaseGuard::with_unscanned(config, |lease| async move {
         let head = lease.head().await?;
         fence_sources(config, store.as_ref(), root, &lease).await?;
+        let fenced_at = tokio::time::Instant::now();
         let verified = match export {
             Some(export) => Some(verify_export(store.as_ref(), root, Some(&lease), export).await?),
             None => None,
@@ -657,7 +649,7 @@ async fn unpublish(
         // drops on the fence, which a deletion that fails leaves for the
         // next lease to end.
         crate::sidecars::cancel(&crate::sidecars::Target::of(config, &head.incarnation)?);
-        Ok(verified)
+        Ok((verified, fenced_at))
     })
     .await
 }
@@ -808,7 +800,7 @@ async fn fence_held(
 ) -> Result<bool> {
     Ok(matches!(
         deletion_fence(config, store, root).await?,
-        Some((_, now, _)) if now.e_tag == held.e_tag && now.version == held.version
+        Some((_, now)) if now.e_tag == held.e_tag && now.version == held.version
     ))
 }
 
@@ -834,12 +826,17 @@ async fn purge(
     store: &dyn ObjectStore,
     root: &Path,
     verified: Option<&BTreeSet<Path>>,
+    fenced_at: Option<tokio::time::Instant>,
 ) -> Result<()> {
-    let Some((fence_record, held, written)) = deletion_fence(config, store, root).await? else {
+    let Some((fence_record, held)) = deletion_fence(config, store, root).await? else {
         return fence_removed(config).await;
     };
+    // Wait monotonically for one full `lease_ttl` (measured from when this
+    // call wrote the fence, or from observing a pre-existing fence) rather
+    // than subtracting local wall clock from remote `last_modified`.
     let ttl = fyrr_storage::lease_ttl();
-    if let Ok(wait) = (written + ttl - fyrr_core::clock::now()).to_std() {
+    let wait = fenced_at.map_or(ttl, |at| ttl.saturating_sub(at.elapsed()));
+    if !wait.is_zero() {
         tokio::time::sleep(wait).await;
     }
     let fence = root.clone().join(DELETE_FENCE);
@@ -1490,7 +1487,7 @@ pub(crate) mod tests {
                     async move { inner.delete(&location).await.map(|()| location) }
                 }
             });
-        purge(&config, &store, &ns, None).await.unwrap();
+        purge(&config, &store, &ns, None, None).await.unwrap();
         let calls = calls.lock().unwrap().clone();
         let runs: Vec<_> = calls
             .split(|call| *call == "fence")
@@ -1662,7 +1659,9 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                purge(&config, store.as_ref(), &ns, None).await.unwrap_err(),
+                purge(&config, store.as_ref(), &ns, None, None)
+                    .await
+                    .unwrap_err(),
                 expected
             );
             assert!(
@@ -1719,7 +1718,7 @@ pub(crate) mod tests {
             }
         });
         assert_eq!(
-            purge(&config, &racing, &ns, None).await.unwrap_err(),
+            purge(&config, &racing, &ns, None, None).await.unwrap_err(),
             WriterError::NamespaceChanged
         );
         assert!(store.head(&live_data).await.is_ok());
@@ -1758,6 +1757,56 @@ pub(crate) mod tests {
             assert!(
                 mem.head(&ns.clone().join("head.json")).await.is_err(),
                 "stalled create_new must not publish head.json (advance_in_place={advance_in_place})"
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        // 5. `purge` must wait monotonically for `lease_ttl` regardless of
+        // remote `last_modified` clock skew (neither skipping the wait under
+        // forward client skew nor sleeping past `lease_ttl` under backward skew).
+        let ttl = fyrr_storage::lease_ttl();
+        for skew_secs in [-600_i64, 600_i64] {
+            let (config, root) =
+                crate::lease::tests::local_config(&format!("purge-skew-{skew_secs}"));
+            let (store, ns) = namespace_store(&config).unwrap();
+            let fence_path = ns.clone().join(DELETE_FENCE);
+            let fence = DeleteFence {
+                version: 1,
+                namespace: config.namespace.name.clone(),
+                incarnation: String::new(),
+                holder: format!("holder-{}", "5".repeat(32)),
+                epoch: 0,
+            };
+            store
+                .put(&fence_path, serde_json::to_vec(&fence).unwrap().into())
+                .await
+                .unwrap();
+            let skewed = fyrr_storage::hooked::Hooked::new(store.clone()).on_get({
+                let fence_path = fence_path.clone();
+                move |inner, location, options| {
+                    let fence_path = fence_path.clone();
+                    async move {
+                        let mut result = inner.get_opts(&location, options).await?;
+                        if location == fence_path {
+                            result.meta.last_modified =
+                                fyrr_core::clock::now() + chrono::Duration::seconds(skew_secs);
+                        }
+                        Ok(result)
+                    }
+                }
+            });
+            let before = tokio::time::Instant::now();
+            purge(&config, &skewed, &ns, None, Some(before))
+                .await
+                .unwrap();
+            let elapsed = before.elapsed();
+            assert!(
+                elapsed >= ttl * 2,
+                "skew={skew_secs}s: purge must wait both lease_ttl windows (got {elapsed:?})"
+            );
+            assert!(
+                elapsed < ttl * 2 + std::time::Duration::from_secs(5),
+                "skew={skew_secs}s: purge must not sleep for remote clock skew (got {elapsed:?})"
             );
             let _ = std::fs::remove_dir_all(root);
         }
@@ -1811,7 +1860,7 @@ pub(crate) mod tests {
             .unwrap();
         deletes.store(0, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
-            purge(&config, &stuck, &ns, None).await.unwrap_err(),
+            purge(&config, &stuck, &ns, None, None).await.unwrap_err(),
             WriterError::NamespaceDeleting
         );
         assert_eq!(
