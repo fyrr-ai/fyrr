@@ -1,5 +1,4 @@
-# A single source with a full grant. Ten copies of document 5 are near
-# the supplied vector, and tie with one another after exact scoring.
+# Eleven copies of document 5 tie across the page boundary after exact scoring.
 [fixture]
 sources = false
 documents = 300
@@ -45,6 +44,7 @@ snapshot = false
 "sources/7.txt" = "fixture document 5"
 "sources/8.txt" = "fixture document 5"
 "sources/9.txt" = "fixture document 5"
+"sources/10.txt" = "fixture document 5"
 
 [[step]]
 name = "publish the index"
@@ -85,5 +85,9 @@ stop = "reader"
 snapshot = false
 
 [[expect]]
-match = '^vector page \| answer\.metadata\.telemetry\.dense_candidates_fetched: 300 -> 76$'
-why = "The standalone page keeps one lookahead row beyond the 75 candidates. The hybrid still rescores all 300."
+match = '^vector page \| answer\.metadata\.telemetry\.dense_candidates_fetched: 76 -> 40$'
+why = "The automatic page keeps four pages of ten. The hybrid still rescores all 300."
+
+[[expect]]
+match = '^vector page \| answer\.metadata\.telemetry\.diagnostics\.dense\.retained: 75 -> 10$'
+why = "Only the standalone page can keep ten rows after ordering the eleven tied rows by key."

@@ -399,7 +399,7 @@ diagnostics. The extra bytes count toward the response budget.
 | Field in diagnostics | Meaning |
 | --- | --- |
 | `lexical.candidate_limit`, `dense.candidate_limit` | Maximum rows before boosts and grouping, 200 and 75 respectively. |
-| `retained` | Rows kept by that lane. When `lexical.direct_page` is true the lane returned the ranked page directly, already limited to the requested size. |
+| `retained` | Rows kept by that lane. A warm vector-only query for up to ten results can retain ten rows after [refinement](tuning.md#refinement). When `lexical.direct_page` is true the lane returned the ranked page directly, already limited to the requested size. |
 | `filter` | How the reader constrained the lane, including authorization. `row_mask`, `sql` or `sql_and_row_mask` for a scan or native index prefilter, `selected_rows` for scoring selected row IDs and `partition_routing` for the partition walk. |
 | `dense.route` | `indexed` for an index search (which can include a flat tail), `exact_requested` for explicit `exact: true`, or `exact_fallback` for an automatic flat search, including a selective filter or a short index answer. |
 | `widened` | A wider lexical window or dense candidate pool was used. A filtered vector search can choose the larger pool on its first pass. |
@@ -767,13 +767,15 @@ current time as the origin: send the time of the request. An attribute that is
 not declared or has another type, a weight or midpoint out of range and a
 missing `origin` are `400 invalid_argument`.
 
-Boosts apply to the candidates the lanes retrieve, not to the whole namespace:
-the 200 of the text lane and the 75 of the vector lane, see
-[tuning](tuning.md#namespaceretrieval).
+Boosts apply to the candidates the lanes retrieve, up to 200 from the text
+lane and 75 from the vector lane. See [tuning](tuning.md#namespaceretrieval).
 They are the rows the caller may read and the request's filters select, so a
 boost never reads an attribute of a document the caller cannot read. The boost
 is added to a candidate's fused score before the hits are picked, so
-`source_cap` still applies: a boost that adds 0 everywhere returns the answer a request without `boosts` returns. A document among the candidates
+`source_cap` still applies. A zero boost leaves the candidates' scores
+unchanged. Supplying `boosts` disables [vector page refinement](tuning.md#refinement),
+so an approximate search can find different candidates even with a zero boost.
+A document among the candidates
 can reach the first rank through a boost whatever its relevance rank; one
 outside them cannot. A reranker blends its score with the boosted one; with a
 reranker weight of 1 the reranker alone decides the order.
