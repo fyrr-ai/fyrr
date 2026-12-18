@@ -186,7 +186,7 @@ impl Scheduler {
         if self.warm.requested_until.is_some() {
             return;
         }
-        let woke = self.checks.wake();
+        let woke = self.checks.wake(self.preparation.is_some());
         self.warm.requested_until = Some(until);
         // A warming that failed is repeated when its delay has passed.
         if self.warm.loss.is_none() {

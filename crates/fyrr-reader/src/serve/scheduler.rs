@@ -1227,9 +1227,28 @@ mod accounting_tests {
         assert!(scheduler.checks.awaits_check(&scheduler.pending[0], now));
         assert!(scheduler.checks.advance_if_due(now));
         scheduler.checks.start();
+        // A second cached request arriving while the wake check is in flight
+        // must not force another wake check or block dispatch once it completes.
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let mut cached = strong_job(true);
+        cached.strong = false;
+        cached.timing.arrived = Instant::now();
+        scheduler.checks.on_job(&cached, true);
+        scheduler.pending.push_back(cached);
+        let after_second = Instant::now();
         scheduler.on_prepared(Ok(Ok(None))).await;
         assert!(!scheduler.checks.dormant());
-        assert!(!scheduler.checks.awaits_check(&scheduler.pending[0], now));
+        assert!(!scheduler.checks.advance_if_due(after_second));
+        assert!(
+            !scheduler
+                .checks
+                .awaits_check(&scheduler.pending[0], after_second)
+        );
+        assert!(
+            !scheduler
+                .checks
+                .awaits_check(&scheduler.pending[1], after_second)
+        );
 
         scheduler.on_job(None);
         assert!(scheduler.eof);
