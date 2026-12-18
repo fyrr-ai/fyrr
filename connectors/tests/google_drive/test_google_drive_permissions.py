@@ -169,6 +169,16 @@ def test_shared_drive_membership_changes_without_any_file_change(
     assert documents == {}
     assert list(grants["drive-eng"].readers) == ["grp:eng@example.com", f"usr:{ALICE}"]
     assert index.permissions() == ({}, {}), "an unchanged drive is not handed over again"
+    # Removing the last scoped member drops the drive from discovery; its grant must still revoke.
+    drive.leave("drive-eng", f"p-{ALICE}")
+    documents, grants = index.permissions()
+    assert documents == {}
+    assert "drive-eng" in grants and list(grants["drive-eng"].readers) == []
+    assert index.permissions() == ({}, {}), "a revoked drive is not handed over twice"
+    # Re-entering discovery re-emits the drive grant.
+    drive.join("drive-eng", type="user", emailAddress=ALICE)
+    documents, grants = index.permissions()
+    assert list(grants["drive-eng"].readers) == ["grp:eng@example.com", f"usr:{ALICE}"]
     # A reset cursor reads everything again.
     index.permission_cursor = None
     documents, grants = index.permissions()
