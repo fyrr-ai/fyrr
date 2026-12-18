@@ -28,6 +28,8 @@ pub(super) enum LexicalTarget<'a> {
         probe: bool,
         // Only a hybrid fallback normalizes and weights the BM25 score.
         weight: Option<f64>,
+        // Warm single-query pages without cutoff ties defer `root_id` until hydration.
+        defer_keys: bool,
     },
 }
 
@@ -916,6 +918,41 @@ impl PreparedReader {
                 return Ok(LexicalLane::Hybrid(
                     source.to_owned(),
                     (rows, fetched, u64::from(unresolved), window > first),
+                ));
+            }
+            // A warm single-query page with no tie across its cutoff needs no
+            // `root_id` before hydration; any internal score tie is ordered
+            // deterministically once hydration reads `root_id`.
+            if let LexicalTarget::Page {
+                source,
+                limit: k,
+                defer_keys: true,
+                ..
+            } = target
+                && let Some((_, score)) = &page
+                && rows.len() <= k
+            {
+                let mut deferred = Vec::with_capacity(rows.len());
+                for &(row_id, raw) in &rows {
+                    let raw = f64::from(raw);
+                    let final_score = score(raw);
+                    if !final_score.is_finite() {
+                        return Err(StorageUnavailable);
+                    }
+                    deferred.push(Candidate {
+                        row_id,
+                        source: (),
+                        root: (),
+                        record: None,
+                        score: final_score,
+                        lexical: Some(raw),
+                        distance: None,
+                    });
+                }
+                deferred.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+                return Ok(LexicalLane::DeferredPage(
+                    source.to_owned(),
+                    (deferred, fetched, u64::from(unresolved), window > first),
                 ));
             }
             rows.sort_unstable_by_key(|row| row.0);

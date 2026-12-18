@@ -11,15 +11,22 @@ pub(super) type LexicalRows<T = Candidate> = (Vec<T>, u64, u64, bool);
 pub(super) enum LexicalLane {
     Keys(LexicalRows),
     Hybrid(String, LexicalRows<(u64, f32)>),
+    /// Warm single-source page with no cutoff tie, deferring `root_id` until hydration.
+    DeferredPage(String, LexicalRows<Candidate<()>>),
 }
 
 impl LexicalLane {
     pub(super) fn keys(self) -> Result<LexicalRows> {
         match self {
             Self::Keys(rows) => Ok(rows),
-            Self::Hybrid(..) => Err(SearchResultInvalid),
+            Self::Hybrid(..) | Self::DeferredPage(..) => Err(SearchResultInvalid),
         }
     }
+}
+
+pub(super) enum RankedQuery {
+    Keys(Vec<Candidate>),
+    Deferred(String, Vec<Candidate<()>>),
 }
 
 type DenseQuery = Result<DenseLane>;
@@ -301,6 +308,7 @@ impl PreparedReader {
                 && args.members.caps.is_none()
                 && rerank::configured(self, args.members.rerank.as_ref()).is_none()
         });
+        let uniform_output = args.search.text_hits.is_none_or(|n| n as usize >= k);
         let dense_page = page_source
             .filter(|_| dense_requested && k < DENSE_CANDIDATES && selected > k as u64)
             .map(|source| {
@@ -310,6 +318,7 @@ impl PreparedReader {
                     k,
                     text.is_some(),
                     batch.is_some(),
+                    uniform_output,
                 )
             });
         // A single string field scores each document once, just as the
@@ -335,6 +344,9 @@ impl PreparedReader {
                     && selected == self.manifest.stats.rows,
                 weight: (vector_source != VectorSource::None)
                     .then(|| 1.0 - self.published().settings().retrieval.dense_weight),
+                defer_keys: self.generation_state == GenerationState::WarmReady
+                    && batch.is_none()
+                    && uniform_output,
             }
         } else if let Some(source) = dense_page.and_then(|p| p.key_source) {
             LexicalTarget::Hybrid(source)
@@ -397,7 +409,16 @@ impl PreparedReader {
             let (start, counters) = (Instant::now(), self.mirror.counters());
             let ranked = lexical
                 .into_iter()
-                .map(|rows| Ok(record_lexical(&mut telemetry, rows?.keys()?)))
+                .map(|rows| match rows? {
+                    LexicalLane::Keys(rows) => {
+                        Ok(RankedQuery::Keys(record_lexical(&mut telemetry, rows)))
+                    }
+                    LexicalLane::DeferredPage(source, rows) => Ok(RankedQuery::Deferred(
+                        source,
+                        record_lexical(&mut telemetry, rows),
+                    )),
+                    LexicalLane::Hybrid(..) => Err(SearchResultInvalid),
+                })
                 .collect::<Result<_>>()?;
             self.stage(&mut telemetry, "fusion", start, counters);
             ranked
@@ -713,8 +734,14 @@ impl PreparedReader {
             .iter()
             .map(|sub| sub.query.as_deref().unwrap_or(""))
             .collect();
-        self.finish_search_batch(args, &queries, ranked, embedding_failed, telemetry)
-            .await
+        self.finish_search_batch(
+            args,
+            &queries,
+            ranked.into_iter().map(RankedQuery::Keys).collect(),
+            embedding_failed,
+            telemetry,
+        )
+        .await
     }
 
     async fn lexical_batch(
@@ -954,6 +981,7 @@ impl PreparedReader {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn hybrid_page(
         &self,
         dense: DenseLane,
@@ -961,6 +989,23 @@ impl PreparedReader {
         source: &str,
         limit: usize,
     ) -> Result<Vec<Candidate>> {
+        match self
+            .hybrid_page_ranked(dense, lexical, source, limit, false)
+            .await?
+        {
+            RankedQuery::Keys(rows) => Ok(rows),
+            RankedQuery::Deferred(..) => Err(SearchResultInvalid),
+        }
+    }
+
+    pub(super) async fn hybrid_page_ranked(
+        &self,
+        dense: DenseLane,
+        lexical: Vec<(u64, f32)>,
+        source: &str,
+        limit: usize,
+        defer_root: bool,
+    ) -> Result<RankedQuery> {
         let weight = self.published().settings().retrieval.dense_weight;
         let (mut rows, mut pending) = match dense {
             DenseLane::Keys(rows) => crate::retrieval::hybrid_page(rows, lexical, weight, limit)?,
@@ -972,6 +1017,12 @@ impl PreparedReader {
                 (Vec::new(), dense)
             }
         };
+        // When both lanes were deferred and no score tie crosses `limit`,
+        // hydration reads `root_id` with the payload and breaks internal ties.
+        if defer_root && rows.is_empty() && pending.len() <= limit {
+            pending.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+            return Ok(RankedQuery::Deferred(source.to_owned(), pending));
+        }
         if !pending.is_empty() {
             pending.sort_unstable_by_key(|row| row.row_id);
             let selected: Vec<_> = pending.iter().map(|row| row.row_id).collect();
@@ -994,7 +1045,7 @@ impl PreparedReader {
         }
         let mut rows = crate::retrieval::sorted(rows)?;
         rows.truncate(limit);
-        Ok(rows)
+        Ok(RankedQuery::Keys(rows))
     }
 
     async fn compose_queries(
@@ -1003,14 +1054,35 @@ impl PreparedReader {
         lexical: Vec<Result<LexicalLane>>,
         dense: Vec<DenseQuery>,
         telemetry: &mut Telemetry,
-    ) -> Result<Vec<Vec<Candidate>>> {
+    ) -> Result<Vec<RankedQuery>> {
         let k = args.effective_limit() as usize;
+        let defer_root =
+            args.search.queries.is_none() && args.search.text_hits.is_none_or(|n| n as usize >= k);
         let mut ranked_queries = Vec::new();
         for (lexical, dense) in lexical.into_iter().zip(dense) {
             let dense = dense?;
             let (stage, counters) = (Instant::now(), self.mirror.counters());
-            let selected = match lexical? {
-                LexicalLane::Keys(rows) => {
+            let selected = match (lexical?, dense) {
+                (LexicalLane::Keys(rows), DenseLane::Deferred(source, dense))
+                    if !ranks_text(args) && defer_root =>
+                {
+                    let _ = record_lexical(telemetry, rows);
+                    let winners = dense
+                        .into_iter()
+                        .take(k)
+                        .map(|(row_id, dist)| Candidate {
+                            row_id,
+                            source: (),
+                            root: (),
+                            record: None,
+                            score: -f64::from(dist),
+                            lexical: None,
+                            distance: Some(f64::from(dist)),
+                        })
+                        .collect();
+                    RankedQuery::Deferred(source, winners)
+                }
+                (LexicalLane::Keys(rows), dense) => {
                     // A lexical cutoff tie or a scan requiring keys uses
                     // ordinary composition with both lanes keyed.
                     let dense = match dense {
@@ -1022,19 +1094,21 @@ impl PreparedReader {
                     };
                     let lexical = record_lexical(telemetry, rows);
                     let inputs = ranking::inputs(self, args, [&dense, &lexical]).await?;
-                    self.rank_candidates(
+                    RankedQuery::Keys(self.rank_candidates(
                         args,
                         k,
                         args.members.retrieval,
                         dense,
                         ranks_text(args).then_some(lexical),
                         inputs,
-                    )?
+                    )?)
                 }
-                LexicalLane::Hybrid(source, rows) => {
+                (LexicalLane::Hybrid(source, rows), dense) => {
                     let lexical = record_lexical(telemetry, rows);
-                    self.hybrid_page(dense, lexical, &source, k).await?
+                    self.hybrid_page_ranked(dense, lexical, &source, k, defer_root)
+                        .await?
                 }
+                (LexicalLane::DeferredPage(..), _) => return Err(SearchResultInvalid),
             };
             self.stage(telemetry, "fusion", stage, counters);
             ranked_queries.push(selected);
@@ -1047,10 +1121,39 @@ impl PreparedReader {
         &mut self,
         args: &QueryRequest,
         queries: &[&str],
-        mut ranked_queries: Vec<Vec<Candidate>>,
+        ranked_queries: Vec<RankedQuery>,
         embedding_failed: bool,
         mut telemetry: Telemetry,
     ) -> Result<SearchOutput> {
+        let defer_root =
+            ranked_queries.len() == 1 && matches!(ranked_queries[0], RankedQuery::Deferred(..));
+        if defer_root
+            && (args.search.queries.is_some()
+                || args.members.sub_queries.is_some()
+                || args.members.fusion.is_some()
+                || rerank::configured(self, args.members.rerank.as_ref()).is_some())
+        {
+            return Err(SearchResultInvalid);
+        }
+        let mut ranked_queries = ranked_queries
+            .into_iter()
+            .map(|entry| match entry {
+                RankedQuery::Keys(rows) => Ok(rows),
+                RankedQuery::Deferred(source, rows) if defer_root => Ok(rows
+                    .into_iter()
+                    .map(|row| Candidate {
+                        row_id: row.row_id,
+                        source: source.clone(),
+                        root: String::new(),
+                        record: None,
+                        score: row.score,
+                        lexical: row.lexical,
+                        distance: row.distance,
+                    })
+                    .collect()),
+                RankedQuery::Deferred(..) => Err(SearchResultInvalid),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let k = args.effective_limit() as usize;
         let output = args.search.output.unwrap_or(OutputMode::Excerpt);
         let max_documents = if args.search.queries.is_some() || args.members.sub_queries.is_some() {
@@ -1064,12 +1167,18 @@ impl PreparedReader {
             vec![]
         };
         let choice = args.members.rerank.as_ref();
-        if (args.has_text() || choice.is_some_and(|r| r.query.is_some()))
+        if !defer_root
+            && (args.has_text() || choice.is_some_and(|r| r.query.is_some()))
             && rerank::apply(self, queries, &mut ranked_queries, choice, &mut telemetry).await?
         {
             degraded.push(Lane::Rerank);
         }
-        let selected = select_hits(ranked_queries, queries, args, output, k, max_documents);
+        let mut selected = select_hits(ranked_queries, queries, args, output, k, max_documents);
+        if defer_root {
+            for hit in &mut selected {
+                hit.defer_root = true;
+            }
+        }
         self.hydrate_selected(
             selected,
             degraded,

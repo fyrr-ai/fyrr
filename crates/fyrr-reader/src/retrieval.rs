@@ -469,6 +469,7 @@ mod tests;
 /// A surviving hit carries the winning query's text policy through hydration.
 pub(crate) struct SelectedHit<'a> {
     pub candidate: Candidate,
+    pub defer_root: bool,
     pub query: &'a str,
     pub query_index: Option<u32>,
     pub output: OutputMode,
@@ -486,6 +487,7 @@ pub(crate) fn select_hits<'q>(
     // `k` is the hits a query gives text to when `text_hits` says nothing.
     let hit = |query_index: usize, rank: usize, k: usize, candidate: Candidate| SelectedHit {
         candidate,
+        defer_root: false,
         query: queries[query_index],
         query_index: (args.search.queries.is_some() || args.members.sub_queries.is_some()).then(
             || {
