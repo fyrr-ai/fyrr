@@ -815,6 +815,21 @@ pub struct ReaderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = INSTRUCTIONS_MAX_CHARS))]
     pub instructions: Option<String>,
+    /// Wire format of MCP tool results: `structured` (default) sends
+    /// `structuredContent` with its JSON text copy and `outputSchema` in
+    /// `tools/list`; `compact` sends concise plain text without
+    /// `structuredContent` or `outputSchema`.
+    #[serde(default)]
+    pub mcp_format: McpFormat,
+}
+
+/// Wire format of MCP tool definitions and results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpFormat {
+    #[default]
+    Structured,
+    Compact,
 }
 
 impl ReaderConfig {

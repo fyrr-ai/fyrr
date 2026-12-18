@@ -41,6 +41,14 @@ fn sent_len(out: &SearchOutput) -> usize {
     serde_json::to_vec(&sent).unwrap().len()
 }
 
+fn sent_compact_len(out: &SearchOutput) -> usize {
+    let result = crate::serve::compact::tool_result(Ok(crate::serve::compact::format_search(out)));
+    let response = crate::serve::mcp::tool_response(result).unwrap();
+    let mut sent = rmcp::model::ServerResult::from(response);
+    sent.strip_result_type_for_legacy_peer();
+    serde_json::to_vec(&sent).unwrap().len()
+}
+
 fn per_query(out: &SearchOutput, query: u32) -> usize {
     out.hits
         .iter()
@@ -71,11 +79,12 @@ fn wire_size_accounting_matches_serde_with_escaped_text_and_counters() {
                 hits_dropped: dropped,
             });
             out.metadata.omitted_bytes = u64::from(dropped);
-            for sent in [Sent::Mcp, Sent::Json] {
+            for sent in [Sent::Mcp, Sent::McpCompact, Sent::Json] {
                 let bytes: usize = out
                     .hits
                     .iter()
-                    .map(|hit| hit_size(hit, sent).unwrap().sent)
+                    .enumerate()
+                    .map(|(index, hit)| hit_size(index + 1, hit, sent).unwrap().sent)
                     .sum();
                 let envelope = envelope_len(&out, sent).unwrap();
                 assert_eq!(
@@ -116,9 +125,13 @@ fn wire_size_accounting_matches_serde_with_escaped_text_and_counters() {
     // A hit's text copy is counted, not serialized into a second buffer.
     let hit = &output(&[1], 1).hits[0];
     BUDGET_SERIALIZED_BYTES.with(|count| count.set(0));
-    hit_size(hit, Sent::Mcp).unwrap();
+    hit_size(1, hit, Sent::Mcp).unwrap();
     let buffered = BUDGET_SERIALIZED_BYTES.with(|count| count.get());
     assert_eq!(buffered, serde_json::to_vec(hit).unwrap().len());
+    assert_eq!(
+        COMPACT_SEPARATOR_JSON_BYTES,
+        json_len(crate::serve::compact::HIT_SEPARATOR, Json::Compact) - 2
+    );
 }
 
 #[test]
@@ -323,4 +336,29 @@ fn a_json_answer_is_sized_by_its_body() {
         assert!(body(&cut).len() <= max, "{max}");
         assert_eq!(cut.truncated.is_none(), max >= size, "{max}");
     }
+
+    // Compact MCP fits far more hits under the same budget, tracks interior
+    // rank shifts (10 -> 9), and matches the exact serialized MCP wire bytes.
+    let compact_size = sent_compact_len(&out);
+    assert!(compact_size < size);
+    let mut whole_compact = out.clone();
+    fit_response(&mut whole_compact, compact_size, Sent::McpCompact).unwrap();
+    assert_eq!(whole_compact, out);
+    let asymmetric = output(&[10, FLOOR], 6);
+    let asym_size = sent_compact_len(&asymmetric);
+    for max in [asym_size - 1, asym_size / 2, asym_size / 4] {
+        let mut cut = asymmetric.clone();
+        fit_response(&mut cut, max, Sent::McpCompact).unwrap();
+        assert_eq!(
+            sent_compact_len(&cut),
+            answer_len(&cut, Sent::McpCompact).unwrap(),
+            "{max}"
+        );
+        assert!(sent_compact_len(&cut) <= max, "{max}");
+    }
+    let mut impossible = output(&[2], 1);
+    assert_eq!(
+        fit_response(&mut impossible, 10, Sent::McpCompact),
+        Err(ReaderError::Busy)
+    );
 }

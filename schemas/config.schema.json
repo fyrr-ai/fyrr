@@ -49,7 +49,8 @@
         "mirror_max_bytes": 8589934592,
         "memory_max_bytes": "2304MiB",
         "dedup_max_bytes": "128MiB",
-        "version_check_interval": "30s"
+        "version_check_interval": "30s",
+        "mcp_format": "structured"
       }
     },
     "writer": {
@@ -1194,6 +1195,11 @@
           ],
           "description": "Text sent to MCP clients as `instructions` in the `initialize` result.\nAbsent sends the built-in text; an empty string sends none.",
           "maxLength": 4096
+        },
+        "mcp_format": {
+          "$ref": "#/$defs/McpFormat",
+          "description": "Wire format of MCP tool results: `structured` (default) sends\n`structuredContent` with its JSON text copy and `outputSchema` in\n`tools/list`; `compact` sends concise plain text without\n`structuredContent` or `outputSchema`.",
+          "default": "structured"
         }
       },
       "description": "Reader settings."
@@ -1282,6 +1288,14 @@
         }
       },
       "description": "Search overrides for one namespace. Unset fields follow the reader defaults."
+    },
+    "McpFormat": {
+      "type": "string",
+      "enum": [
+        "structured",
+        "compact"
+      ],
+      "description": "Wire format of MCP tool definitions and results."
     },
     "WriterConfig": {
       "type": "object",

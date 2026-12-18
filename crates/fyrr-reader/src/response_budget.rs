@@ -118,9 +118,14 @@ pub(crate) enum Sent {
     /// An MCP tool result: the structured JSON and its text copy, an escaped
     /// JSON string of the same answer.
     Mcp,
+    /// A compact MCP tool result: plain text alone, without `structuredContent`.
+    McpCompact,
     /// An HTTP or CLI JSON answer: the structured JSON alone.
     Json,
 }
+
+/// JSON-escaped length of `compact::HIT_SEPARATOR` (`"\n---\n"` -> `\n---\n`).
+const COMPACT_SEPARATOR_JSON_BYTES: usize = 7;
 
 /// Size of the MCP tool result, including its text and structured JSON copies.
 fn response_len(output: &SearchOutput) -> Result<usize> {
@@ -130,10 +135,19 @@ fn response_len(output: &SearchOutput) -> Result<usize> {
     serialized_len(&result)
 }
 
+/// Size of a compact MCP tool result wrapping `text` alone.
+fn compact_result_len(text: String) -> Result<usize> {
+    let mut result =
+        rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]);
+    result.result_type = None;
+    serialized_len(&result)
+}
+
 /// Size of the answer as `sent` sends it.
 fn answer_len(output: &SearchOutput, sent: Sent) -> Result<usize> {
     match sent {
         Sent::Mcp => response_len(output),
+        Sent::McpCompact => compact_result_len(crate::serve::compact::format_search(output)),
         Sent::Json => serialized_len(output),
     }
 }
@@ -146,25 +160,45 @@ struct HitSize {
     sent: usize,
 }
 
-/// A hit appears as JSON, and in an MCP tool result also inside a JSON string
-/// in the text copy. The escaped string is counted, not kept.
-fn hit_size(hit: &SearchHit, sent: Sent) -> Result<HitSize> {
-    let json = serialized_json(hit)?;
-    if sent == Sent::Json {
-        return Ok(HitSize {
-            json: json.len(),
-            sent: json.len(),
-        });
+/// A hit appears as JSON, in structured MCP also inside a JSON string in the
+/// text copy, and in compact MCP as a JSON-escaped plain-text block.
+fn hit_size(rank: usize, hit: &SearchHit, sent: Sent) -> Result<HitSize> {
+    match sent {
+        Sent::Json => {
+            let len = serialized_len(hit)?;
+            Ok(HitSize {
+                json: len,
+                sent: len,
+            })
+        }
+        Sent::Mcp => {
+            let json = serialized_json(hit)?;
+            let text = std::str::from_utf8(&json).map_err(|_| StorageUnavailable)?;
+            Ok(HitSize {
+                json: json.len(),
+                sent: json.len() + json_len(text, Json::Compact) - 2,
+            })
+        }
+        Sent::McpCompact => {
+            let json = serialized_len(hit)?;
+            let formatted = crate::serve::compact::format_search_hit(rank, hit);
+            Ok(HitSize {
+                json,
+                sent: json_len(&formatted, Json::Compact) - 2,
+            })
+        }
     }
-    let text = std::str::from_utf8(&json).map_err(|_| StorageUnavailable)?;
-    Ok(HitSize {
-        json: json.len(),
-        sent: json.len() + json_len(text, Json::Compact) - 2,
-    })
 }
 
 /// The answer without its hits: the envelope with its counters.
 fn envelope_len(output: &SearchOutput, sent: Sent) -> Result<usize> {
+    if sent == Sent::McpCompact {
+        return if output.hits.is_empty() {
+            compact_result_len(crate::serve::compact::format_search(output))
+        } else {
+            compact_result_len(crate::serve::compact::format_search_notices(output))
+        };
+    }
     let empty = SearchOutput {
         hits: Vec::new(),
         truncated: output.truncated.clone(),
@@ -174,13 +208,41 @@ fn envelope_len(output: &SearchOutput, sent: Sent) -> Result<usize> {
 }
 
 /// The answer's size from its envelope and the sent bytes of its `hits` hits.
-/// Each separating comma appears once in each copy of the answer.
+/// Each separating comma or compact hit divider appears between consecutive hits.
 fn sized_response_len(envelope: usize, hit_bytes: usize, hits: usize, sent: Sent) -> usize {
-    let copies = match sent {
+    let separator = match sent {
         Sent::Mcp => 2,
+        Sent::McpCompact => COMPACT_SEPARATOR_JSON_BYTES,
         Sent::Json => 1,
     };
-    envelope + hit_bytes + copies * hits.saturating_sub(1)
+    envelope + hit_bytes + separator * hits.saturating_sub(1)
+}
+
+/// Remove the tracked hit size at `index`, updating `hit_bytes` and any compact
+/// rank digits shortened by shifting later hits left.
+fn remove_hit_size(
+    sizes: &mut Vec<HitSize>,
+    hit_bytes: &mut usize,
+    index: usize,
+    sent: Sent,
+) -> usize {
+    let size = sizes.remove(index);
+    *hit_bytes -= size.sent;
+    if sent == Sent::McpCompact {
+        let mut power = 10usize;
+        while power - 2 < sizes.len() {
+            let shifted = power - 2;
+            if shifted >= index {
+                sizes[shifted].sent -= 1;
+                *hit_bytes -= 1;
+            }
+            let Some(next) = power.checked_mul(10) else {
+                break;
+            };
+            power = next;
+        }
+    }
+    size.json
 }
 
 /// Trim authorized, ranked hits after telemetry is finalized. Each query keeps
@@ -193,7 +255,8 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize, sent: Sent) ->
     let mut sizes: Vec<_> = output
         .hits
         .iter()
-        .map(|hit| hit_size(hit, sent))
+        .enumerate()
+        .map(|(index, hit)| hit_size(index + 1, hit, sent))
         .collect::<Result<_, _>>()?;
     let had_hits = !output.hits.is_empty();
     let mut hit_bytes: usize = sizes.iter().map(|size| size.sent).sum();
@@ -221,9 +284,8 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize, sent: Sent) ->
             continue;
         }
         *left -= 1;
-        let size = sizes.remove(index);
-        drop_hit(output, index, size.json)?;
-        hit_bytes -= size.sent;
+        let json = remove_hit_size(&mut sizes, &mut hit_bytes, index, sent);
+        drop_hit(output, index, json)?;
         envelope = envelope_len(output, sent)?;
     }
     for index in (0..output.hits.len()).rev() {
@@ -236,7 +298,7 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize, sent: Sent) ->
         }
         let excerpt = hit.excerpt.take();
         let content = hit.content.take();
-        let size = hit_size(hit, sent)?;
+        let size = hit_size(index + 1, hit, sent)?;
         // Short content can cost as much as or less than the JSON null.
         if size.sent >= sizes[index].sent {
             hit.excerpt = excerpt;
@@ -259,9 +321,8 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize, sent: Sent) ->
         let Some(index) = output.hits.len().checked_sub(1) else {
             return Err(Busy);
         };
-        let size = sizes.remove(index);
-        drop_hit(output, index, size.json)?;
-        hit_bytes -= size.sent;
+        let json = remove_hit_size(&mut sizes, &mut hit_bytes, index, sent);
+        drop_hit(output, index, json)?;
         envelope = envelope_len(output, sent)?;
     }
     // A page that loses every hit is an error: an empty result reads as the end

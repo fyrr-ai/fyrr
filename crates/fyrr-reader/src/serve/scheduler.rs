@@ -47,6 +47,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
 ) -> Result<McpService> {
     let config = reader.namespace.config.clone();
     let http = reader.namespace.config.reader.http.is_some();
+    let mcp_format = reader.namespace.config.reader.mcp_format;
     let instructions = reader
         .namespace
         .config
@@ -116,6 +117,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
         #[cfg(test)]
         native_slots: observed_native_slots,
         http,
+        mcp_format,
         instructions,
         sender,
         cancellations: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),

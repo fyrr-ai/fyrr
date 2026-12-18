@@ -9,6 +9,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- `[reader] mcp_format = "compact"` (default `"structured"`) cuts MCP token
+  overhead for LLM agents by omitting `outputSchema` from `tools/list` and
+  `structuredContent` from tool replies, returning concise plain text (with
+  `reader.max_response_bytes` applied to compact `search` replies). Enabled by
+  default in `examples/local-cache/cache.toml`.
 - A [Docker Compose example](docs/local-cache.md) keeps a local
   folder of Markdown and text files searchable over MCP with a multilingual
   embedding model on the CPU. Its health check covers the model and

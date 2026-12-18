@@ -37,6 +37,7 @@ pub(super) struct StdioTransport<R: tokio::io::AsyncRead, W: tokio::io::AsyncWri
     pub(super) slots: Arc<tokio::sync::Semaphore>,
     pub(super) cancellations: CancellationRegistry,
     pub(super) response_claims: StdioResponseClaims,
+    pub(super) mcp_format: fyrr_core::config::McpFormat,
 }
 impl<R, W> rmcp::transport::Transport<RoleServer> for StdioTransport<R, W>
 where
@@ -74,7 +75,7 @@ where
                 if duplicate {
                     // rmcp tracks requests by ID too; never let a duplicate overwrite
                     // an executing request's cancellation or response ownership.
-                    let mut result = tool_error(Busy, None);
+                    let mut result = mcp::format_error(self.mcp_format, Busy, None);
                     result.result_type = None;
                     self.inner
                         .send(ServerJsonRpcMessage::Response(JsonRpcResponse {
@@ -139,6 +140,7 @@ pub(crate) async fn serve_stdio(reader: PreparedReader) -> Result<()> {
         slots: service.slots.clone(),
         cancellations: service.cancellations.clone(),
         response_claims: Arc::default(),
+        mcp_format: service.mcp_format,
     };
     service.run_stdio(transport).await
 }

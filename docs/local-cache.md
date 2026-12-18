@@ -106,8 +106,11 @@ results to its own model provider.
 
 Keep the MCP session open for repeated searches. It reuses the reader and
 cached query vectors. [`cache.toml`](../examples/local-cache/cache.toml) sets
-[`reader.instructions`](reader-writer.md#reader) tailored to local notes so
-agents know when to search by meaning, pass `phrase`, or sort by recency.
+[`reader.mcp_format = "compact"`](reader-writer.md#reader) so MCP replies send
+concise plain text without `outputSchema` or duplicated `structuredContent`
+JSON, and sets [`reader.instructions`](reader-writer.md#reader) tailored to
+local notes so agents know when to search by meaning, pass `phrase`, sort by
+recency, or open a hit's `root_id` directly.
 
 For a known error message or identifier, ask the agent to pass a `phrase`
 filter to the [search tool](mcp-tools.md#search). For example, the following

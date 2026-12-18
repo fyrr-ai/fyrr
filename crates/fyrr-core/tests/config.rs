@@ -322,6 +322,18 @@ fn example_and_minimal_files_are_valid() {
         Vec::<String>::new()
     );
     assert_eq!(
+        minimal.config.reader.mcp_format,
+        fyrr_core::config::McpFormat::Structured
+    );
+    let compact = parse(&format!("{MINIMAL}\n[reader]\nmcp_format = \"compact\"\n"))
+        .expect("mcp_format parses");
+    assert_eq!(errors(&compact), Vec::<String>::new());
+    assert_eq!(
+        compact.config.reader.mcp_format,
+        fyrr_core::config::McpFormat::Compact
+    );
+    assert!(parse(&format!("{MINIMAL}\n[reader]\nmcp_format = \"plain\"\n")).is_err());
+    assert_eq!(
         minimal.config.reader.version_check_interval.to_string(),
         "30s"
     );

@@ -251,6 +251,7 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
                 match job.reply {
                     Reply::Json(_) => crate::response_budget::Sent::Json,
                     Reply::Mcp(_, _) => crate::response_budget::Sent::Mcp,
+                    Reply::McpCompact(_, _) => crate::response_budget::Sent::McpCompact,
                 },
             )?,
             Answer::Aggregate(output, _) => {
@@ -308,6 +309,20 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
                 Answer::Other(value) => Ok(value),
             });
             deliver(&reader, timing, request, tx, structured, claims, aggregate).await;
+        }
+        Reply::McpCompact(tx, id_bytes) => {
+            let formatted = result.and_then(|answer| match answer {
+                Answer::Search(output) => Ok(compact::format_search(&output)),
+                Answer::Aggregate(output, mut bytes) => {
+                    // Reserve against the shared 256 MiB cap before allocating the text copy.
+                    bytes.reserve_mcp(&output, id_bytes)?;
+                    let text = compact::format_aggregate(&output);
+                    aggregate = Some(bytes);
+                    Ok(text)
+                }
+                Answer::Other(value) => compact::format_other(request.name(), value),
+            });
+            deliver(&reader, timing, request, tx, formatted, claims, aggregate).await;
         }
     }
     reader.current.grant = None;
