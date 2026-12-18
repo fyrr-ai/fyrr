@@ -359,11 +359,7 @@ impl Model for MembershipModel {
             }
             MembershipAction::GrantContainer { container, reader } => {
                 let cid = container_id(container);
-                let mut readers = h
-                    .grants
-                    .get(&cid)
-                    .map(|g| g.readers.clone())
-                    .unwrap_or_default();
+                let mut readers = h.grants.get(&cid).map_or_default(|g| g.readers.clone());
                 let tok = reader.token();
                 if !readers.contains(&tok) {
                     readers.push(tok);

@@ -326,9 +326,8 @@ pub(crate) async fn write_manifest(
         .await?;
     }
     // Carried forward, and moved on by what this one took.
-    let (mut chains, open) = previous_manifest
-        .map(|m| (m.chains.clone(), m.open_rejections.clone()))
-        .unwrap_or_default();
+    let (mut chains, open) =
+        previous_manifest.map_or_default(|m| (m.chains.clone(), m.open_rejections.clone()));
     let rejected = &head.rejected_envelope_ids;
     advance(&mut chains, receipts.iter().chain(rejected));
     let open_rejections = open_rejections(open.iter().chain(rejected), applied);
@@ -488,14 +487,12 @@ async fn file_inventory(
     // new data, deletion, manifest and transaction files, not the whole S3
     // corpus; Lance's metadata names the files of a new index segment.
     let dataset_root = root.clone().join("dataset.lance");
-    let mut inventory: BTreeMap<String, (u64, String)> = previous_manifest
-        .map(|m| {
-            m.files
-                .iter()
-                .map(|f| (f.path.clone(), (f.size_bytes, f.digest.clone())))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut inventory: BTreeMap<String, (u64, String)> = previous_manifest.map_or_default(|m| {
+        m.files
+            .iter()
+            .map(|f| (f.path.clone(), (f.size_bytes, f.digest.clone())))
+            .collect()
+    });
     // The recorder keys an object by the path Lance wrote it at.
     let data = dataset.data_dir();
     let lance_root = data

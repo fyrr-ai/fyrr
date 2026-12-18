@@ -1149,7 +1149,7 @@ fn validate_incoming_issuers(
     existing: Option<&Value>,
     expected_issuer: Option<&str>,
 ) -> Result<()> {
-    let prior = existing.map(user_subjects).unwrap_or_default();
+    let prior = existing.map_or_default(user_subjects);
     for (issuer, subject) in user_subjects(incoming) {
         if prior.contains(&(issuer, subject)) {
             continue;

@@ -78,9 +78,8 @@ pub(super) fn prepare_version(
             r.generation.publication.mirror_pin.clone(),
         )
     });
-    let session = reader
-        .map(|r| Arc::downgrade(&r.generation.publication.native_session))
-        .unwrap_or_default();
+    let session =
+        reader.map_or_default(|r| Arc::downgrade(&r.generation.publication.native_session));
     tokio::spawn(async move {
         let preparation = async {
             let namespace = context.namespace;

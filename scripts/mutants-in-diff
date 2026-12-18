@@ -50,7 +50,7 @@ for package in "$@"; do
   # baseline is skipped: the required checks run the unmutated tests, and a
   # failing one could only make a mutant look caught, never missed.
   timeout --signal=INT --kill-after=60 "$left" \
-    cargo mutants --no-config --in-place --in-diff "$diff" -p "$package" \
+    scripts/cargo mutants --no-config --in-place --in-diff "$diff" -p "$package" \
     --exclude-re '<impl .*(Debug|Display) for ' --exclude-re '::fmt -> ' \
     --exclude-re '::expecting -> ' \
     --baseline=skip --timeout 300 --build-timeout 900 \

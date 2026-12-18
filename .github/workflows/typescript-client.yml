@@ -14,6 +14,7 @@ on:
       - "schemas/openapi.json"
       - "examples/guides/**"
       - ".github/workflows/typescript-client.yml"
+      - ".github/actions/setup-forge/action.yml"
   pull_request:
     paths:
       - "clients/typescript/**"
@@ -21,6 +22,7 @@ on:
       - "schemas/openapi.json"
       - "examples/guides/**"
       - ".github/workflows/typescript-client.yml"
+      - ".github/actions/setup-forge/action.yml"
 
 permissions:
   contents: read
@@ -31,8 +33,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  # See ci.yml: keeps generated build-script output in the cached target/.
-  MBX_SHARE_OUT_DIR: "0"
+  FYRR_CI_FORGE: "1"
 
 jobs:
   typescript-client:
@@ -83,17 +84,11 @@ jobs:
           rustup toolchain install "$channel" --profile minimal
           rustup default "$channel"
 
-      - name: Read the mbx pin (mise.toml)
-        id: mbx
+      # Only the main CI job seeds both feature sets and the Clippy cache.
+      - uses: ./.github/actions/setup-forge
+        env:
+          ACTIONS_CACHE_MODE: read
         if: steps.binary.outputs.cache-hit != 'true'
-        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
-
-      - name: Shared Cargo compilation cache
-        if: steps.binary.outputs.cache-hit != 'true'
-        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
-        with:
-          version: ${{ steps.mbx.outputs.version }}
-          backend: github
 
       - name: Build the full fyrr binary
         if: steps.binary.outputs.cache-hit != 'true'

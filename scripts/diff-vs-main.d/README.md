@@ -22,8 +22,9 @@ It uses Cargo's integration test target to enable the test clock and storage
 diagnostics. It does not run the configuration test row.
 
 The base checkout is `target/diff-vs-main/base` (and `--head REV`'s is
-`target/diff-vs-main/head`), each with its own `target/` of several GB. mbx shares
-the compiled dependencies. `target/diff-vs-main/bin` keeps local copies of
+`target/diff-vs-main/head`), each with its own `target/` of several GB.
+Each revision uses its own build helpers. Local Forge builds share cached
+dependencies across checkouts. `target/diff-vs-main/bin` keeps local copies of
 binaries built without the shared cache. Delete
 `target/diff-vs-main` to reclaim the space; it holds nothing else. Runs in one checkout
 take turns: they share its worktrees and binaries, so a second one waits for the

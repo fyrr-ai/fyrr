@@ -195,7 +195,7 @@ def build():
             args = ["-p", "fyrr", "--test", "integration", "--no-default-features"]
         messages = output(
             [
-                "mbx",
+                str(ROOT / "scripts/cargo"),
                 "test",
                 "--locked",
                 *args,
@@ -251,10 +251,7 @@ def artifacts():
 
 
 def output(command, cwd=ROOT):
-    environment = dict(os.environ)
-    if command[0] == "mbx":
-        environment.pop("RUSTC_WRAPPER", None)
-    return subprocess.check_output(command, cwd=cwd, env=environment, text=True)
+    return subprocess.check_output(command, cwd=cwd, text=True)
 
 
 def rust_inventory(compiled):

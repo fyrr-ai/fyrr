@@ -201,6 +201,7 @@ loader.exec_module(rows)
         (["crates/fyrr/tests/dense_path/incremental/chunks.rs"], ["local: incremental"]),
         (["crates/fyrr/tests/dense_path/incremental.rs"], ["local: incremental"]),
         (["crates/fyrr/tests/dense_path/jira.rs"], []),
+        ([".github/actions/setup-forge/action.yml"], EVERY),
         (["crates/fyrr/tests/dense_path.rs"], EVERY),
         # A helper that more than one module uses lives in the harness.
         (["crates/fyrr/tests/dense_path/harness/hosts.rs"], EVERY),
@@ -268,6 +269,7 @@ loader.exec_module(rows)
         "incremental-tests",
         "incremental-module",
         "unmapped-tests",
+        "setup-forge",
         "harness",
         "harness-module",
         "core-mcp",

@@ -54,6 +54,7 @@ impl ControlLimits {
 
 /// Namespace routes charge the key before opening a namespace. On MCP
 /// the key, principal and groups spend their allowances together.
+#[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
 pub(super) async fn count_principal(
     state: &HttpState,
     deadline: tokio::time::Instant,

@@ -14,7 +14,7 @@
 #             (--build-context release=<dir>); nothing is compiled. The
 #             release pipeline packages scripts/release's binaries this way.
 ARG BINARIES=builder
-ARG RUST_IMAGE=rust:1.97.1-trixie@sha256:b1b3c9c0d921d7fa0a6d1f9ec7e4eab87f8c8ec97644c3d791450f131dec813f
+ARG RUST_IMAGE=rust:1.100.1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401
 ARG PYTHON_IMAGE=python:3.13.17-slim-trixie@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962
 ARG READER_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.12.21@sha256:a7aed3216253ee804de3e2d8afa5073baa1a177335345d43845cd4165e43b711
@@ -25,7 +25,7 @@ FROM ${UV_IMAGE} AS uv
 # git checkouts and target between builds).
 FROM ${RUST_IMAGE} AS builder
 ARG CARGO_BUILD_JOBS=4
-ENV RUSTUP_TOOLCHAIN=1.97.1 \
+ENV RUSTUP_TOOLCHAIN=1.100.1 \
     CARGO_TARGET_DIR=/cache/target
 WORKDIR /src
 COPY scripts/lib.sh scripts/pins.env scripts/

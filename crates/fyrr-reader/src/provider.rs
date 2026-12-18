@@ -227,7 +227,7 @@ pub(crate) async fn drain_body(
 /// total would exceed it. Reservations are never refunded.
 pub(crate) fn reserve_spend(spent: &AtomicU64, cost: u64, limit: u64) -> bool {
     spent
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |spent| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |spent| {
             spent.checked_add(cost).filter(|next| *next <= limit)
         })
         .is_ok()

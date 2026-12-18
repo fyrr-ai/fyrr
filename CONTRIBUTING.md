@@ -12,31 +12,46 @@ scripts use Bash and GNU utilities. `scripts/ci` runs on x86-64; aarch64 is
 built and its images are checked by the release job. Linux is the only
 supported build host.
 
-Prerequisites: git, curl, openssl, Python 3.11 or newer, Docker with the compose
-plugin, rustup, uv,
-mise with `mise install` (mr-boxington, pinned in `mise.toml`), binutils (`readelf`), jq, a C compiler (GCC 12+ or Clang 6+), and about 10 GiB
-of free space for `target/`.
+Install git, curl, openssl, Python 3.11 or newer, Docker with the compose
+plugin, rustup, uv, mise, binutils (`readelf`), jq and a C compiler (GCC 12+
+or Clang 6+). Allow about 10 GiB for `target/`.
 
 ```sh
+mise install             # mr-boxington (mbx), pinned in mise.toml
 scripts/doctor           # all checks, including Docker
 scripts/doctor --local   # local development without Docker
 ```
 
-`scripts/doctor` checks the pinned Rust toolchain and components and prepares
-checksum-verified cargo-deny in `target/tools`, uv-managed Python
-and the locked `connectors/.venv`. Default mode also prepares the S3 fixture
-image. Local mode warns about missing CI-only mbx. It is idempotent.
+If mise is inactive in your shell, prefix these scripts with `mise exec --`,
+for example `mise exec -- scripts/doctor --local`. You can rerun
+`scripts/doctor` safely. It checks Rust 1.100.1 (`rust-toolchain.toml`),
+rustfmt, clippy and mbx. It prepares checksum-verified cargo-deny in
+`target/tools`, uv-managed Python and the locked `connectors/.venv`.
+Default mode also prepares the S3 fixture image. Local mode warns if mbx
+is missing. The build helpers require it.
 
 ## Building
 
 ```sh
-cargo build --locked -p fyrr                                   # full build
-cargo build --locked -p fyrr --no-default-features             # reader-only build
+scripts/cargo build --locked -p fyrr                          # full build
+scripts/cargo build --locked -p fyrr --no-default-features    # reader-only build
 ```
 
-Both builds write `target/debug/fyrr`, so the second replaces the first; use
-`--target-dir` to keep both. Use rustup's Cargo (`~/.cargo/bin` first on
-`PATH`) and this checkout's own `target/`. The build links no Python.
+Use `scripts/cargo` for local builds, tests, checks and clippy. With mise
+inactive, run `mise exec -- scripts/cargo build --locked -p fyrr`. The first
+local build downloads [Forge v0.2.3](https://github.com/0xtlt/forge/releases/tag/v0.2.3)
+into `target/tools/forge` and verifies the checksum from `scripts/pins.env`.
+Keep the Forge pin and its compiler backend in sync with `rust-toolchain.toml`.
+A standalone `cargo build --locked -p fyrr` works without Forge or mbx.
+Switching between build tools can rebuild dependencies.
+
+Forge shares compiled artifacts across worktrees under `~/.cache/fyrr-forge`
+by default. To limit this store to 40 GB, run
+`FORGE_HOME=~/.cache/fyrr-forge target/tools/forge/bin/forge store config set --max-size 40G`
+after the first build.
+
+Both variants write `target/debug/fyrr` in this checkout, so copy the first
+binary before building the second if you need both. Neither links Python.
 
 To run the bundled providers from a development build, point the writer at
 the venv: `VIRTUAL_ENV=$PWD/connectors/.venv target/debug/fyrr writer
@@ -104,9 +119,20 @@ It keeps going after a failure and writes
 Set `FYRR_CI_LOG_DIR` to choose a different directory. Relative paths are
 resolved from the checkout root.
 
-Build helpers use pinned mr-boxington (`mbx`) with rustup's Cargo first on
-`PATH`. Each test feature set is built once; cases execute preserved full
-and reader-only artifacts in a bounded pool. Set `--jobs=N` or
+Local builds, including `scripts/ci`, run Forge under `mbx reserve` with
+rustup's Cargo first on `PATH`. Each build reserves up to eight cores by
+default. Set `FORGE_JOBS` to change this or pass a positive `-j` to
+`scripts/cargo` for one build.
+
+On GitHub Actions, the shared test build, compiler checks, mutation jobs
+and TypeScript client's Rust build use Forge. The mbx action caches Cargo's
+`target/` for the pinned Rust and Forge versions. Only the CI build on
+`main` refreshes this cache after removing workspace artifacts. Standalone
+CI, including verification before a release, and release builds use mbx
+with LLVM and a separate cache.
+
+Each test feature set is built once. Cases execute preserved
+full and reader-only artifacts in a bounded pool. Set `--jobs=N` or
 `FYRR_CI_JOBS=N` to bound concurrency. Every case also reserves two cores
 from the mbx scheduler, which the builds of every checkout on the machine
 share, so concurrent runs in several worktrees wait for cores instead of
@@ -130,7 +156,7 @@ top-level run removes them when no process of the checkout uses them, and a
 reboot always. Never share a
 writable `CARGO_TARGET_DIR` or run two top-level CI processes in one
 checkout. Compiler actions can be shared across worktrees; their Cargo
-outputs stay private. The shared store is kept under 40 GiB (`MBX_GC_MAX_SIZE`),
+outputs stay private. The mbx store is kept under 40 GiB (`MBX_GC_MAX_SIZE`),
 and linked executables are excluded (`MBX_CACHE_LINKS=0`) so ~500 MiB test
 binaries do not evict shared dependency rlibs.
 
@@ -163,7 +189,7 @@ entry it can reuse a successful first PR run from the past 24 hours. The
 tested merge must have the same tree and parents matching main and the PR
 head. `scripts/ci-queue-reuse` checks the recorded merge SHA and every
 expected job, including each shard. Both required aggregate checks still run
-and report the source run ID. Changes to workflows or the reuse script,
+and report the source run ID. Changes to workflows, local actions or the reuse script,
 missing evidence and API errors all trigger normal queue testing.
 
 Every PR starts the `select` job of
@@ -192,8 +218,9 @@ modules `scripts/ci-cases.json` gives each of
 those rows select that row, and the harness they share
 (`crates/fyrr/tests/dense_path.rs` and `dense_path/harness/`, where every helper
 that more than one module uses lives) selects every row that runs cases from them.
-A change to `.github/workflows/ci.yml` or `scripts/ci-shards.json` selects
-every row the map names. One `build` job compiles the test executables for
+A change to `.github/workflows/ci.yml`, `.github/actions/setup-forge/action.yml`
+or `scripts/ci-shards.json` selects every row the map names.
+One `build` job compiles the test executables for
 every leg of `rows`, which runs them prebuilt (`FYRR_CI_PREBUILT=1`). The quick
 job leaves the quick cases of each row a leg runs whole to that leg
 (`scripts/ci --skip-step=NAME`): the required `full-tier rows for changed
@@ -304,7 +331,7 @@ not create.
   list only shrinks.
 - **Contracts.** `schemas/`, the SDK's schema copies and `fixtures/mcp/` are
   generated from the Rust types. Regenerate them with
-  `FYRR_UPDATE_GOLDEN=1 cargo test --locked -p fyrr-core --test integration generated::`
+  `FYRR_UPDATE_GOLDEN=1 scripts/cargo test --locked -p fyrr-core --test integration generated::`
   and review the diff. Compare each changed contract with its last released
   version. If all changes are additive (for example, new optional fields),
   use the next minor version; otherwise use the next major version, and
@@ -346,8 +373,8 @@ not create.
 
 ## Code and commits
 
-- `cargo fmt --all` and `cargo clippy … -D warnings` for both builds;
-  `ruff check` and `ruff format` for Python.
+- Run `cargo fmt --all` and `scripts/cargo clippy … -- -D warnings` for both
+  builds. Use `ruff check` and `ruff format` for Python.
 - Code, comments, docs and commit messages are in English.
 - Subjects follow `type(scope): summary` (`fix(writer): …`,
   `docs(connectors): …`), imperative, at most 72 characters. The body says

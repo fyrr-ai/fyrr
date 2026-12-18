@@ -64,8 +64,7 @@ impl Order {
             .waiting
             .values()
             .find(|e| e.namespace == namespace)
-            .map(|e| e.gate.clone())
-            .unwrap_or_default();
+            .map_or_default(|e| e.gate.clone());
         let entry = Entry {
             gate,
             namespace: namespace.to_owned(),

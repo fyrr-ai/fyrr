@@ -1367,7 +1367,7 @@ impl PreparedReader {
         let fixed = &policy.fixed_grants;
         // While a copy's rights are read again, the readers of a withheld
         // source's rows admit no one: they are the rights the copy carried.
-        let withheld = identity.closed().map(|r| r.withheld()).unwrap_or_default();
+        let withheld = identity.closed().map_or_default(|r| r.withheld());
         if fixed.is_empty() && withheld.is_empty() {
             return Ok(row_acl);
         }

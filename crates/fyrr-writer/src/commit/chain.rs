@@ -122,7 +122,7 @@ pub(crate) async fn named_by(
 ) -> Result<BTreeSet<String>> {
     let (store, root) = namespace_store(config)?;
     let manifest = previous_manifest(store.as_ref(), &root, head).await?;
-    let ends = manifest.map(|m| m.chains).unwrap_or_default();
+    let ends = manifest.map_or_default(|m| m.chains);
     let source = source.to_owned();
     let mut named = BTreeSet::new();
     for kind in SyncKind::ALL {

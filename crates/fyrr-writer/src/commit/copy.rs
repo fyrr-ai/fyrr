@@ -555,8 +555,7 @@ fn normalized_endpoint(endpoint: Option<&str>) -> Option<String> {
         let host = url.host_str().unwrap_or("");
         let port = url
             .port_or_known_default()
-            .map(|port| format!(":{port}"))
-            .unwrap_or_default();
+            .map_or_default(|port| format!(":{port}"));
         let path = url.path().trim_end_matches('/');
         Some(format!("{scheme}://{host}{port}{path}"))
     } else {

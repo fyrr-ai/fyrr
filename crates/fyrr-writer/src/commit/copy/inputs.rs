@@ -143,7 +143,7 @@ struct CarriedObject {
 
 fn try_reserve(remaining: &AtomicUsize, len: usize) -> bool {
     remaining
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
             cur.checked_sub(len)
         })
         .is_ok()

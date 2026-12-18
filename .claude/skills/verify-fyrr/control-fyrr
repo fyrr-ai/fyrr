@@ -214,8 +214,8 @@ def configs(run, profile, endpoint, address):
 def launch(args):
     if not BINARY.exists():
         die(
-            f"{BINARY} is missing; build it first: "
-            "mise exec -- bash -c 'source scripts/lib.sh && cargo build --locked -p fyrr'"
+            f"{BINARY} is missing. Build it with "
+            "mise exec -- scripts/cargo build --locked -p fyrr"
         )
     _, namespace, keys = PROFILES[args.profile]
     run = Run(time.strftime("%Y%m%dT%H%M%S") + "-" + secrets.token_hex(2))

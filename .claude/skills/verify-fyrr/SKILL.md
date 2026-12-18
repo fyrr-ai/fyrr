@@ -39,28 +39,21 @@ storage (`examples/quickstart/run --s3`, `scripts/s3-fixture`), OIDC login
 
 ## Launch
 
-Build once per checkout, and again after every change to `crates/`. Always
-build this way, through mise and mr-boxington:
+Build once per checkout and again after every change to `crates/`.
 
 ```sh
 mise install                                # the tools mise pins, mbx among them
 mise exec -- scripts/doctor --local         # toolchain, connectors/.venv
-mise exec -- bash -c 'source scripts/lib.sh && cargo build --locked -p fyrr'
+mise exec -- scripts/cargo build --locked -p fyrr
 ```
 
-The first two prepare a checkout and change nothing when it is prepared; run
-them when unsure. The build goes through mise because `scripts/lib.sh` wraps `cargo build` in
-`mbx` (mr-boxington), which `mise.toml` pins and which shares compiler
-results between checkouts. `mise exec --` puts that `mbx` on `PATH` whether
-or not the shell has mise shims; `lib.sh` itself puts rustup's Cargo first.
-The build writes `target/debug/fyrr`: seconds when the shared store has the
-results, several minutes when it does not. Never run two builds in one
-checkout at once, and do not mix in a plain `cargo build`: it does not share
-the store and recompiles the dependency graph. `python3` and `jq`, which the
-drives use, are not pinned by `mise.toml`; `scripts/doctor` checks that they
-are on `PATH`. This skill proves behavior and replaces no test: the gate for
-a change is still `scripts/ci --quick` (CONTRIBUTING.md), which builds through
-the same mbx.
+The first two commands prepare the checkout and check for `python3` and
+`jq`. Omit `mise exec --` if mise is active in your shell. `scripts/cargo`
+uses the pinned mbx scheduler and fetches checksum-verified Forge on first
+use. Forge shares its cache across checkouts and writes this checkout's
+binary to `target/debug/fyrr`. Never run two builds in one checkout at once.
+Mixing in plain `cargo build` can recompile dependencies. The verification
+gate remains `scripts/ci --quick` (CONTRIBUTING.md).
 
 Then start one instance, with the profile the feature file names:
 

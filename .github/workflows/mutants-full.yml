@@ -35,8 +35,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  # As in ci.yml: build-script OUT_DIRs stay in target/, which the cache holds.
-  MBX_SHARE_OUT_DIR: "0"
+  FYRR_CI_FORGE: "1"
 
 jobs:
   plan:
@@ -85,18 +84,14 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Read the mbx pin (mise.toml)
-        id: mbx
-        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-forge
 
-      # Restores main's target cache. A workflow_dispatch run saves none
-      # (`save-on-workflow-dispatch` is off by default), so it cannot evict
-      # the one `ci` restores.
-      - name: Shared Cargo compilation cache
-        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
-        with:
-          version: ${{ steps.mbx.outputs.version }}
-          backend: github
+      # Each mutation links a different executable over a multi-hour shard.
+      - name: Limit the Forge store during the shard
+        run: |
+          source scripts/lib.sh
+          ensure_tool forge
+          FORGE_HOME="$HOME/.cache/fyrr-forge" target/tools/forge/bin/forge store config set --max-size 8G
 
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants --version 27.1.0

@@ -56,8 +56,7 @@ fn stored_settings_required(schema: &mut schemars::Schema) {
     for key in COMPLETE_MEMBERS {
         let members: Vec<String> = defaults[key]
             .as_object()
-            .map(|members| members.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|members| members.keys().cloned().collect());
         if let Some(property) = schema
             .get_mut("properties")
             .and_then(|properties| properties.get_mut(key))

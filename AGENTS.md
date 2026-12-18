@@ -81,13 +81,14 @@ this file and CONTRIBUTING.md, not in issues.
 
 ## Safety
 
-- Use rustup's Cargo (`~/.cargo/bin` first on `PATH`) with this checkout's
-  own `target/`.
+- Use `scripts/cargo` for local builds, tests, checks and clippy. It puts
+  rustup's Cargo first on `PATH` and runs Forge under `mbx reserve`. Use this
+  checkout's own `target/` and avoid mixing in plain Cargo builds.
 - Builds and test cases of every checkout share the mbx scheduler, and it
   divides the cores. Do not throttle `scripts/ci` with `--jobs`, `taskset`,
-  `nice` or `CARGO_BUILD_JOBS` to make room for another checkout. Use one
-  mbx store (`MBX_CACHE_DIR`) for every command in a checkout; a second one
-  recompiles the whole dependency graph. Keep `MBX_CACHE_LINKS=0` (default in
+  `nice` or `CARGO_BUILD_JOBS` to make room for another checkout. Keep the
+  same Forge cache (default `~/.cache/fyrr-forge`) and mbx store
+  (`MBX_CACHE_DIR`) across commands. Keep `MBX_CACHE_LINKS=0` (default in
   `scripts/lib.sh` and `scripts/ci-cases`) so ~500 MiB test executables do not
   evict shared dependency rlibs, and configure a fast linker (`mold` or `lld`)
   in `mbx` where available.

@@ -984,8 +984,7 @@ pub(super) fn unchanged_key(
     let secret = |reference: Option<&fyrr_core::config::SecretRef>| {
         reference
             .and_then(|reference| reference.resolve(env).ok())
-            .map(|secret| digest(secret.expose().as_bytes()))
-            .unwrap_or_default()
+            .map_or_default(|secret| digest(secret.expose().as_bytes()))
     };
     let identity = &config.identity;
     let secrets = [

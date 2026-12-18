@@ -166,6 +166,46 @@ def test_build_helpers_default_mbx_cache_links_off(override, expected):
     assert py.stdout == expected
 
 
+def test_local_and_opted_in_ci_builds_reserve_cores_for_forge_except_release(tmp_path):
+    mbx = tmp_path / "mbx"
+    mbx.write_text('#!/bin/sh\ntest -z "$RUSTC_WRAPPER" || exit 1\nprintf "%s\\n" "$@"\n')
+    mbx.chmod(0o755)
+    env = dict(
+        os.environ,
+        CARGO_HOME=str(tmp_path),
+        PATH=f"{tmp_path}:{os.environ['PATH']}",
+        RUSTC_WRAPPER="other",
+    )
+
+    def build(*args, hosted="false", ci_forge=""):
+        return subprocess.check_output(
+            [
+                "bash",
+                "-c",
+                'source scripts/lib.sh; ensure_tool() { test "$1" = forge; }; cargo "$@"',
+                "test",
+                *args,
+            ],
+            cwd=SCRIPT.parents[1],
+            env=dict(env, GITHUB_ACTIONS=hosted, FYRR_CI_FORGE=ci_forge),
+            text=True,
+        ).splitlines()
+
+    for command in ("build", "test", "check", "clippy", "mutants"):
+        args = [command, "--locked"]
+        local = build(*args)
+        assert local[0] == "reserve" and "--no-llvm-fallback" in local
+        assert local[-2:] == args
+        assert build(*args, hosted="true") == args
+        assert build(*args, hosted="true", ci_forge="1") == local
+    for jobs in (["--jobs", "1"], ["--jobs=1"], ["-j1"], ["-vj1"]):
+        assert build("build", *jobs)[:3] == ["reserve", "--cpus", "1"]
+    for flags in (["--release"], ["-r"], ["-qr"], ["--profile=release"], ["--profile", "release"]):
+        assert build("build", *flags) == ["build", *flags]
+        assert build("build", *flags, hosted="true", ci_forge="1") == ["build", *flags]
+    assert build("test", "--", "--release")[0] == "reserve"
+
+
 def test_shard_rows_partitions_every_row_once_and_balances_load():
     expanded = {
         "a": {"cases": {"c1": {"tier": "quick", "seconds": 100.0}}},

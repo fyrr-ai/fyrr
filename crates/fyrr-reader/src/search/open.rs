@@ -154,8 +154,7 @@ impl PreparedReader {
         )
         .ok_or(IncompatibleIndex)?;
         let (queries, mut reranker) = previous
-            .map(|providers| (Some(providers.query_embeddings), providers.reranker))
-            .unwrap_or_default();
+            .map_or_default(|providers| (Some(providers.query_embeddings), providers.reranker));
         let query_embeddings = match queries {
             Some(shared) if shared.serves(published.embedding()) => shared,
             // The first open, or a namespace recreated with another profile.
