@@ -283,7 +283,7 @@ pub(crate) struct VectorRoots {
     pub(crate) same_routing: std::sync::OnceLock<bool>,
     /// Only spend unused table bytes. Never claim pages from the next generation.
     pub(crate) centroid_budget: std::sync::OnceLock<u64>,
-    pub(crate) centroids: std::sync::OnceLock<Vec<f32>>,
+    pub(crate) centroids: crate::routing::CachedCentroids,
     /// Dedicated mirror handle shared by all operations on `segments` so no
     /// worker's live request counters are ever pinned to shared roots.
     pub(crate) mirror: MirrorStore,

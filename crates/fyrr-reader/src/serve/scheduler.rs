@@ -142,6 +142,7 @@ struct Scheduler {
     collection: Option<tokio::task::JoinHandle<bool>>,
     head_failed: bool,
     collection_failed: bool,
+    served_check_failed: bool,
     warm: Warming,
     handover: bool,
     /// Jobs still using replaced incarnations. Zero waits for a successful
@@ -213,6 +214,7 @@ impl Scheduler {
             collection: None,
             head_failed: false,
             collection_failed: false,
+            served_check_failed: false,
             handover: false,
             replaced_jobs: None,
             reported_reserved: None,
@@ -417,6 +419,12 @@ impl Scheduler {
         ];
         due.into_iter().flatten().min()
     }
+    async fn set_check_failed(&mut self, check_failed: bool) {
+        if self.served_check_failed != check_failed {
+            self.served.write().await.check_failed = check_failed;
+            self.served_check_failed = check_failed;
+        }
+    }
     async fn on_collected(&mut self, result: std::result::Result<bool, tokio::task::JoinError>) {
         self.collection = None;
         let failed = result.unwrap_or(true);
@@ -424,7 +432,7 @@ impl Scheduler {
         if failed {
             self.checks.retry_collection(Instant::now());
         }
-        self.served.write().await.check_failed = self.head_failed || failed;
+        self.set_check_failed(self.head_failed || failed).await;
     }
 
     fn prepare_if_due(&mut self, now: Instant) {
@@ -568,7 +576,8 @@ impl Scheduler {
         if !superseded {
             let failed = !matches!(prepared, Ok(Ok(_)) | Ok(Err(PreparationBudgetExhausted)));
             self.head_failed = failed;
-            self.served.write().await.check_failed = failed || self.collection_failed;
+            self.set_check_failed(failed || self.collection_failed)
+                .await;
         }
         self.checks.finish(matches!(prepared, Ok(Ok(_))));
         match prepared {
@@ -593,6 +602,7 @@ impl Scheduler {
                 let mut state = reader.readiness_state();
                 state.check_failed = self.collection_failed;
                 *self.served.write().await = state;
+                self.served_check_failed = self.collection_failed;
                 log_refresh("ready", reader.manifest.sequence);
                 self.warm.replaced(reader);
             }
@@ -1138,10 +1148,17 @@ mod accounting_tests {
             scheduler.prepare_if_due(now);
             assert!(scheduler.collection.is_none());
             let prepared = scheduler.preparation.take().unwrap().await;
-            scheduler.on_prepared(prepared).await;
+            // Passing freshness checks must not take a write lock on `served`
+            // when `check_failed` is already unchanged.
+            let served = Arc::clone(&scheduler.served);
+            let read_guard = served.read().await;
+            tokio::time::timeout(Duration::from_millis(250), scheduler.on_prepared(prepared))
+                .await
+                .expect("healthy freshness check must not block on served write lock");
+            assert!(!read_guard.check_failed);
+            drop(read_guard);
             let job = scheduler.pending.pop_front().unwrap();
             assert!(!scheduler.checks.awaits_check(&job, now));
-            assert!(!scheduler.served.read().await.check_failed);
             assert_eq!(namespace.mirror.sweep_runs() - opened, 0);
         }
 
