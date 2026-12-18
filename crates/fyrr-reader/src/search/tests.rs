@@ -1349,6 +1349,22 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
         config.namespace.settings.dense_rq_bits = 1;
     });
     reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..512)));
+    // A retired fragment in the bitmap needs Lance's deletion check. Only
+    // the partial grant needs a query mask as well.
+    let mut coverage = reader.generation.publication.indexes.as_ref().clone();
+    let full = Arc::new(RowAddrMask::from_allowed((0..n as u64).collect()));
+    assert!(dense::vector_prefilter(&reader.dataset, &coverage, &full, true).is_empty());
+    coverage[0].fragment_bitmap.as_mut().unwrap().insert(7);
+    for (selected, all) in [(&full, true), (reader.selected_rows(), false)] {
+        let filter = dense::vector_prefilter(&reader.dataset, &coverage, selected, all);
+        assert!(!filter.is_empty());
+        assert_eq!(filter.deletions_only(), all);
+        filter.wait_for_ready().await.unwrap();
+        let mask = filter.mask();
+        assert!(mask.selected(0));
+        assert_eq!(mask.selected(512), all);
+        assert!(!mask.selected(7 << 32));
+    }
     reader.rows = RowSelection::Complete {
         admission: Arc::new(Admission {
             eligible: reader.rows.eligible().clone(),
