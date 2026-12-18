@@ -118,12 +118,13 @@ pub(super) async fn probe(
     // Never probe the head: a server ignoring If-Match may delete the probe.
     let capability = delete(store, client, &probe, wrong).await;
     boundary.delete(&probe).await.map_err(|_| failure())?;
-    if capability? != 412 {
-        return Err(object_store::Error::NotSupported {
+    match capability? {
+        412 => Ok(()),
+        200..=299 | 400 | 501 => Err(object_store::Error::NotSupported {
             source: "S3 conditional DELETE capability probe must return HTTP 412".into(),
-        });
+        }),
+        _ => Err(failure()),
     }
-    Ok(())
 }
 
 pub(super) async fn delete_file(
@@ -137,6 +138,10 @@ pub(super) async fn delete_file(
     let path = file.split('/').fold(root.clone(), Path::join);
     match delete(store, client, &path, tag).await? {
         200..=299 => Ok(()),
+        404 => Err(object_store::Error::NotFound {
+            path: path.to_string(),
+            source: "object does not exist".into(),
+        }),
         409 | 412 => Err(object_store::Error::Precondition {
             path: path.to_string(),
             source: "namespace head changed".into(),
@@ -157,7 +162,20 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[tokio::test]
     async fn capability_probe_rejects_ignored_conditions_and_reuses_store_transport() {
-        for supported in [false, true] {
+        let cases = [
+            (StatusCode::OK, StatusCode::OK, "not-supported"),
+            (StatusCode::NOT_IMPLEMENTED, StatusCode::OK, "not-supported"),
+            (StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK, "generic"),
+            (StatusCode::TOO_MANY_REQUESTS, StatusCode::OK, "generic"),
+            (StatusCode::FORBIDDEN, StatusCode::OK, "generic"),
+            (StatusCode::PRECONDITION_FAILED, StatusCode::OK, "ok"),
+            (
+                StatusCode::PRECONDITION_FAILED,
+                StatusCode::NOT_FOUND,
+                "not-found",
+            ),
+        ];
+        for (probe_status, target_status, expected) in cases {
             let heads = Arc::new(AtomicUsize::new(0));
             let observed = heads.clone();
             let app = Router::new()
@@ -167,14 +185,17 @@ mod tests {
                           uri: axum::http::Uri,
                           headers: HeaderMap| async move {
                         assert_eq!(headers.get("x-store-transport").unwrap(), "shared");
-                        if method == Method::DELETE && uri.path().ends_with("head.json") {
+                        let is_head = method == Method::DELETE && uri.path().ends_with("head.json");
+                        if is_head {
                             heads.fetch_add(1, Ordering::SeqCst);
                         }
                         let wrong = headers
                             .get("if-match")
                             .is_some_and(|tag| tag == "\"fyrr-wrong-tag\"");
-                        let status = if wrong && supported {
-                            StatusCode::PRECONDITION_FAILED
+                        let status = if wrong {
+                            probe_status
+                        } else if is_head {
+                            target_status
                         } else {
                             StatusCode::OK
                         };
@@ -217,13 +238,27 @@ mod tests {
                 "\"head-version\"",
             )
             .await;
-            assert_eq!(result.is_ok(), supported);
-            assert_eq!(heads.load(Ordering::SeqCst), usize::from(supported));
-            if !supported {
-                assert!(matches!(
-                    result,
-                    Err(object_store::Error::NotSupported { .. })
-                ));
+            let reached_head = probe_status == StatusCode::PRECONDITION_FAILED;
+            assert_eq!(
+                heads.load(Ordering::SeqCst),
+                usize::from(reached_head),
+                "probe={probe_status} target={target_status}"
+            );
+            match expected {
+                "ok" => assert!(result.is_ok(), "{result:?}"),
+                "not-supported" => assert!(
+                    matches!(result, Err(object_store::Error::NotSupported { .. })),
+                    "probe={probe_status}: {result:?}"
+                ),
+                "generic" => assert!(
+                    matches!(result, Err(object_store::Error::Generic { .. })),
+                    "probe={probe_status}: {result:?}"
+                ),
+                "not-found" => assert!(
+                    matches!(result, Err(object_store::Error::NotFound { .. })),
+                    "target={target_status}: {result:?}"
+                ),
+                _ => unreachable!(),
             }
             server.abort();
         }
