@@ -3,7 +3,7 @@
 [fixture]
 sources = false
 documents = 300
-nprobes = 65536
+nprobes = "default"
 mirror_max_bytes = 67108864
 env = { FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051" }
 append = """

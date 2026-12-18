@@ -14,6 +14,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A warm vector-only search for up to ten results can choose between 192
+  and 256 probes by cosine similarity on a fully accessible one-bit cosine
+  index. Approximate rankings can change. Set `reader.nprobes = 256` to
+  keep the previous routing. Hybrid, filtered and exact searches are unchanged.
 - Keycloak pulls with `client_id` can renew an expired service account
   token within the original timeout. A token supplied directly must
   still last for the whole read.

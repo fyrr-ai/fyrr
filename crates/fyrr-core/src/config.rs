@@ -740,9 +740,19 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// Minimum partitions to probe after applying the namespace override.
+    /// Probe floor before query-specific routing.
     pub fn vector_nprobes(&self) -> usize {
-        self.vector_search().nprobes.unwrap_or(self.reader.nprobes)
+        self.vector_search()
+            .nprobes
+            .or(self.reader.nprobes)
+            .unwrap_or_else(default_nprobes)
+    }
+
+    /// An explicit floor or namespace tuning table pins the routing policy,
+    /// even when the settings coincide with the defaults.
+    pub fn automatic_vector_probes(&self) -> bool {
+        self.reader.nprobes.is_none()
+            && !self.reader.vector_search.contains_key(&self.namespace.name)
     }
 }
 
@@ -760,10 +770,10 @@ pub struct ReaderConfig {
     #[serde(default = "default_filter_rows")]
     #[schemars(range(min = 1, max = FILTER_COUNT_MAX_ROWS))]
     pub filter_count_max_rows: usize,
-    /// Nearest permission-bearing IVF partitions searched per index segment.
-    #[serde(default = "default_nprobes")]
-    #[schemars(range(min = 1, max = NPROBES_MAX))]
-    pub nprobes: usize,
+    /// Minimum readable IVF partitions per segment. Omit for automatic routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "usize", range(min = 1, max = NPROBES_MAX))]
+    pub nprobes: Option<usize>,
     /// Exponent of the earlier stop for callers who may read part of a segment's rows:
     /// once `nprobes x (indexed rows / readable rows)^probe_widening` partitions hold
     /// as many readable rows as the rescore pool. 1 turns the earlier stop off.

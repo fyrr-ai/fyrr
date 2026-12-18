@@ -253,7 +253,7 @@ impl Default for ReaderConfig {
             http: None,
             concurrency: default_concurrency(),
             filter_count_max_rows: default_filter_rows(),
-            nprobes: default_nprobes(),
+            nprobes: None,
             probe_widening: default_probe_widening(),
             vector_search: BTreeMap::new(),
             mirror_path: None,

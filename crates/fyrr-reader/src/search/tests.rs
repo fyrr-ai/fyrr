@@ -1396,7 +1396,7 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
     let mut search = Vec::new();
     for widening in [1.0, 0.35] {
         let config = Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config);
-        config.reader.nprobes = 1;
+        config.reader.nprobes = Some(1);
         config.reader.probe_widening = widening;
         let mut telemetry = Telemetry::default();
         let before = searched();

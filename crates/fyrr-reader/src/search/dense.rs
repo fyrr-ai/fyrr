@@ -28,6 +28,8 @@ pub(super) struct ProbePlan {
     pub(super) scale: (u128, u128),
     shortlist: usize,
     rescore: Rescore,
+    // Keep the same partition walk if a tie disables adaptive rescoring.
+    automatic_probes: bool,
 }
 
 impl ProbePlan {
@@ -36,6 +38,7 @@ impl ProbePlan {
             scale: (1, 1),
             shortlist,
             rescore,
+            automatic_probes: false,
         }
     }
 
@@ -74,6 +77,7 @@ impl ProbePlan {
             scale,
             shortlist,
             rescore: Rescore::Fixed,
+            automatic_probes: false,
         })
     }
 
@@ -88,7 +92,7 @@ fn partition_order(
     query: &Query,
     cosine_routing: bool,
     cache: Option<crate::routing::CentroidCache<'_>>,
-) -> Result<(UInt32Array, Float32Array)> {
+) -> Result<(UInt32Array, Float32Array, bool)> {
     if index.metric_type() == lance_linalg::distance::DistanceType::Cosine
         && let Some(centers) = index.ivf_model().centroids_array()
         && let Some(order) =
@@ -98,6 +102,7 @@ fn partition_order(
     }
     index
         .find_partitions(query)
+        .map(|(ids, distances)| (ids, distances, false))
         .map_err(|_| PartitionMapUnavailable)
 }
 
@@ -796,7 +801,10 @@ impl PreparedReader {
             } else {
                 Rescore::Window
             };
-            return Some(ProbePlan::unfiltered(shortlist, rescore));
+            let mut plan = ProbePlan::unfiltered(shortlist, rescore);
+            plan.automatic_probes =
+                rescore == Rescore::TopTen && self.namespace.config.automatic_vector_probes();
+            return Some(plan);
         }
         ProbePlan::filtered(
             maps,
@@ -1424,8 +1432,6 @@ impl PreparedReader {
         };
         let nprobes = self.namespace.config.vector_nprobes();
         let widening = self.namespace.config.reader.probe_widening;
-        let cosine_routing =
-            self.current.filter.is_none() && self.namespace.config.vector_search().cosine_routing;
         let tasks = scoring_tasks(
             width,
             maps,
@@ -1442,6 +1448,16 @@ impl PreparedReader {
                         .map(|root| (root.metric_type(), root.ivf_model().centroids_array())),
                 )
             });
+        // Only change the walk over a single, fully admitted routing model.
+        // Keep the original shortlist budget and scoring parallelism.
+        let automatic = plan.automatic_probes
+            && all_admitted
+            && (share || roots.len() == 1)
+            && roots[0].total_partitions() > nprobes
+            && admission.unindexed.iter().next().is_none();
+        let cosine_routing = automatic
+            || (self.current.filter.is_none()
+                && self.namespace.config.vector_search().cosine_routing);
         let mut ranking = None;
         let mut walk = ProbeWalk::default();
         // Only a physical row address identifies its fragment. Keep the
@@ -1479,7 +1495,7 @@ impl PreparedReader {
             };
             // Share only the unfiltered order. Each segment still walks it
             // with its own admitted counts, probe target and prefilter.
-            let (partitions, distances) = if share && let Some(order) = &ranking {
+            let (partitions, distances, separated) = if share && let Some(order) = &ranking {
                 order
             } else {
                 let cache = (share || roots.len() == 1).then(|| crate::routing::CentroidCache {
@@ -1492,6 +1508,11 @@ impl PreparedReader {
                     cosine_routing,
                     cache,
                 )?)
+            };
+            let nprobes = if automatic && *separated {
+                192
+            } else {
+                nprobes
             };
             // A request filter keeps its own probe target and cost model.
             let widened = match self.current.filter {
