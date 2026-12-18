@@ -787,7 +787,24 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
         .unwrap()
     };
     assert!(score(&dataset, 15).await.is_none());
-    let mut scored = score(&dataset, 16).await.unwrap().rows;
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let baseline_tasks = metrics.num_alive_tasks();
+    let mut peak_tasks = baseline_tasks;
+    let mut scored = {
+        let mut scored_fut = std::pin::pin!(score(&dataset, 16));
+        std::future::poll_fn(|cx| {
+            let poll = scored_fut.as_mut().poll(cx);
+            peak_tasks = peak_tasks.max(metrics.num_alive_tasks());
+            poll
+        })
+        .await
+        .unwrap()
+        .rows
+    };
+    assert_eq!(
+        peak_tasks, baseline_tasks,
+        "shared lite scheduler should not spawn per-fragment I/O loop tasks"
+    );
     scored.sort_unstable_by_key(|r| r.0);
     assert_eq!(scored, expected);
 

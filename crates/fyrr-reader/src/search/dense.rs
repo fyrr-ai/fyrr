@@ -413,9 +413,11 @@ pub(super) struct SparseScores {
 }
 
 /// Score small groups where they arrive instead of waiting for a scan to
-/// assemble a batch across many files. Each take uses this request's store.
+/// assemble a batch across many files. Each take shares one lite scheduler on
+/// this request's store so warm reads do not spawn per-fragment I/O loops.
 /// Lance takes logical offsets, which equal physical offsets only without
-/// deletions. The sorted candidates already passed the request's row mask.
+/// deletions. The sorted, deduplicated candidates already passed the request's
+/// row mask.
 pub(super) async fn score_fragments(
     dataset: &Dataset,
     admitted: &[u64],
@@ -424,6 +426,7 @@ pub(super) async fn score_fragments(
     metric: lance_linalg::distance::DistanceType,
     start: Instant,
 ) -> Result<Option<SparseScores>> {
+    use futures::StreamExt;
     use lance_core::utils::address::RowAddress;
     let manifest = dataset.manifest();
     // Keep the scan on less fragmented tables. On large ones even a
@@ -445,8 +448,24 @@ pub(super) async fn score_fragments(
     }
     let projection = dataset
         .schema()
-        .project_preserve_system_columns(&["vector", "_rowaddr"])
+        .project(&["vector"])
         .map_err(|_| PublicationInvalid)?;
+    let store = dataset
+        .object_store(None)
+        .await
+        .map_err(|_| StorageUnavailable)?;
+    let scheduler = lance_io::scheduler::ScanScheduler::new(
+        store.clone(),
+        lance_io::scheduler::SchedulerConfig {
+            io_buffer_size_bytes: lance_io::scheduler::SchedulerConfig::max_bandwidth_bytes(
+                store.io_parallelism(),
+            ),
+            use_lite_scheduler: Some(true),
+        },
+    );
+    let read_config = lance::dataset::fragment::FragReadConfig::default()
+        .with_scan_scheduler(scheduler)
+        .with_row_address(true);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let worker = || async {
         let mut offsets = Vec::new();
@@ -463,32 +482,50 @@ pub(super) async fn score_fragments(
                     .iter()
                     .map(|&id| RowAddress::from(id).row_offset()),
             );
-            let batch = file
-                .take(&offsets, &projection)
+            let reader = file
+                .open(&projection, read_config.clone())
                 .await
                 .map_err(|_| StorageUnavailable)?;
-            let read = micros(start.elapsed());
-            let ids = column::<UInt64Array>(&batch, "_rowaddr", SearchResultInvalid)?;
-            let vectors =
-                column::<arrow_array::FixedSizeListArray>(&batch, "vector", SearchResultInvalid)?;
-            if ids.null_count() != 0
-                || ids.values().as_ref() != requested
-                || vectors.null_count() != 0
-            {
+            let mut batches = reader
+                .take(&offsets, u32::MAX, None)
+                .await
+                .map_err(|_| StorageUnavailable)?;
+            let mut seen = 0usize;
+            while let Some(batch_fut) = batches.next().await {
+                let batch = batch_fut.await.map_err(|_| StorageUnavailable)?;
+                let read = micros(start.elapsed());
+                let ids = column::<UInt64Array>(&batch, "_rowaddr", SearchResultInvalid)?;
+                let vectors = column::<arrow_array::FixedSizeListArray>(
+                    &batch,
+                    "vector",
+                    SearchResultInvalid,
+                )?;
+                let expected = requested
+                    .get(seen..seen + batch.num_rows())
+                    .ok_or(SearchResultInvalid)?;
+                if ids.null_count() != 0
+                    || ids.values().as_ref() != expected
+                    || vectors.null_count() != 0
+                {
+                    return Err(SearchResultInvalid);
+                }
+                seen += batch.num_rows();
+                let scoring = Instant::now();
+                let distances = metric
+                    .batch(key.as_ref(), vectors)
+                    .map_err(|_| StorageUnavailable)?;
+                scores.read_us = scores.read_us.max(read);
+                scores.score_us += micros(scoring.elapsed());
+                scores.rows.extend(
+                    expected
+                        .iter()
+                        .copied()
+                        .zip(distances.values().iter().copied()),
+                );
+            }
+            if seen != requested.len() {
                 return Err(SearchResultInvalid);
             }
-            let scoring = Instant::now();
-            let distances = metric
-                .batch(key.as_ref(), vectors)
-                .map_err(|_| StorageUnavailable)?;
-            scores.read_us = scores.read_us.max(read);
-            scores.score_us += micros(scoring.elapsed());
-            scores.rows.extend(
-                requested
-                    .iter()
-                    .copied()
-                    .zip(distances.values().iter().copied()),
-            );
         }
         Ok::<_, ReaderError>(scores)
     };
