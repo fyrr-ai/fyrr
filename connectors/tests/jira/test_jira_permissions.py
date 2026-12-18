@@ -206,6 +206,77 @@ def test_jira_unknown_security_and_comment_visibility_are_denied(jira, jira_inde
     assert row["sections"][-1]["readers"] == []
 
 
+@pytest.mark.parametrize("absent", ["404", "empty", "null_id", "empty_levels"])
+def test_jira_project_without_security_scheme_syncs_and_fails_closed(jira, jira_index, absent):
+    jira_index.mode = "sync"
+    jira.issue(101)
+    jira.issue(102, security={"id": "20"})
+    original = jira.answer
+    if absent == "404":
+        jira.levels[1] = None
+    else:
+        payloads = {"empty": {}, "null_id": {"id": None}, "empty_levels": {"levels": []}}
+        payload = payloads[absent]
+        jira.answer = lambda path, params, body: (
+            payload
+            if path == "/project/1/issuesecuritylevelscheme"
+            else original(path, params, body)
+        )
+    content = jira_index.sync()
+    assert len(content) == 2
+    records, _ = readers(jira_index)
+    groups = tokens(jira_index)
+    prefix = f"jira:{jira.cloud}:issue:"
+    assert allowed(records[prefix + "101"], groups, jira.cloud, "U001")
+    assert not allowed(records[prefix + "102"], groups, jira.cloud, "U001")
+
+
+def test_jira_missing_security_scheme_errors_fail_closed(jira, jira_index):
+    from fyrr_connectors.jira.client import ApiError
+
+    jira_index.mode = "sync"
+    jira.issue(101)
+    jira.levels[1] = None
+    # Mid-run attachment of a security scheme fails finish().
+    jira.after(
+        lambda _m, p, _a, _b: p == "/search/jql",
+        lambda: jira.levels.__setitem__(1, {}),
+    )
+    with pytest.raises(ValueError, match="jira_policy_association_changed"):
+        readers(jira_index)
+    # Losing project access right before finish()'s security-scheme 404 fails closed.
+    jira.levels[1] = None
+    seen_scheme_reads = 0
+
+    def drop_project_on_finish_scheme(method, path, params, body):
+        nonlocal seen_scheme_reads
+        if path == "/project/1/permissionscheme":
+            seen_scheme_reads += 1
+            return seen_scheme_reads == 2
+        return False
+
+    jira.after(drop_project_on_finish_scheme, lambda: jira.projects.pop(1))
+    with pytest.raises(ApiError) as gone:
+        readers(jira_index)
+    assert gone.value.status == 404
+    jira.project(1)
+    jira.levels[1] = None
+    # Malformed payload (levels without an id) and non-404 errors still fail closed.
+    original = jira.answer
+    jira.answer = lambda path, params, body: (
+        {"levels": [{"id": "20"}]}
+        if path == "/project/1/issuesecuritylevelscheme"
+        else original(path, params, body)
+    )
+    with pytest.raises(ValueError, match="jira_policy_catalog_invalid"):
+        readers(jira_index)
+    jira.answer = original
+    jira.fail("/project/1/issuesecuritylevelscheme", status=403)
+    with pytest.raises(ApiError) as failure:
+        readers(jira_index)
+    assert failure.value.status == 403
+
+
 def test_jira_failed_secured_enumeration_yields_no_permission_heartbeat(jira, jira_index):
     jira_index.mode = "sync"
     jira.levels[1][20] = [{"type": "group", "value": "g1"}]
