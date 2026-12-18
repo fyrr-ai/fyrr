@@ -3,11 +3,27 @@ use super::*;
 /// A single source with unique roots and no ranking inputs beyond the search lanes.
 #[derive(Clone, Copy)]
 pub(crate) struct DensePage<'a> {
-    pub source: &'a str,
+    pub key_source: Option<&'a str>,
     pub top_ten: bool,
 }
 
 const PAGE_LEN: usize = 10;
+
+impl<'a> DensePage<'a> {
+    pub(super) fn new(
+        source: &'a str,
+        state: GenerationState,
+        limit: usize,
+        standalone: bool,
+    ) -> Self {
+        // Routing and refinement depend on the page. Only deferring identity
+        // columns to a second take risks extra storage reads before warmup.
+        Self {
+            key_source: (state == GenerationState::WarmReady).then_some(source),
+            top_ten: standalone && limit <= PAGE_LEN,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rescore {
@@ -502,6 +518,8 @@ pub(super) struct ProbeWalk {
     widened: bool,
     cut: bool,
     page_only: bool,
+    // A dense read can include rows outside the rescore prefix.
+    score_only: Option<RowAddrMask>,
 }
 
 fn observed_dense(telemetry: &mut Telemetry) -> Option<&mut DenseExecution> {
@@ -1218,7 +1236,7 @@ impl PreparedReader {
                                     lane.filter = SearchFilter::PartitionRouting;
                                 }
                             }
-                            Some((plan, rows, pool, found, walk.cut))
+                            Some((plan, rows, pool, found, walk))
                         }
                         Err(PartitionMapUnavailable) => None,
                         Err(error) => return Err(error),
@@ -1228,18 +1246,18 @@ impl PreparedReader {
             };
             Self::stage_time(telemetry, "dense_routing_ann", start);
             let refine_start = Instant::now();
-            let (mut rows, mut by_index) = if let Some((plan, candidates, pool, found, cut)) =
+            let (mut rows, mut by_index) = if let Some((plan, candidates, pool, found, walk)) =
                 routed
             {
                 // A pass in which the earlier stop cut a walk short is the
                 // last: a pool that grows would search and rescore more than
                 // the walk without it.
                 match self
-                    .refine_dense_candidates(vector, candidates, wanted, k, pool, !cut, telemetry)
+                    .refine_dense_candidates(vector, candidates, wanted, k, pool, walk, telemetry)
                     .await?
                 {
                     DenseRefinement::Rows(rows) => (
-                        self.dense_keys(rows, wanted, page.map(|p| p.source))
+                        self.dense_keys(rows, wanted, page.and_then(|p| p.key_source))
                             .await?,
                         found,
                     ),
@@ -1294,8 +1312,8 @@ impl PreparedReader {
     }
 
     /// Rescores `candidates`. A tie at the cutoff of a full pool grows the
-    /// pool when `expand` allows, up to `k * RESCORE_MAXIMUM`; a tie it does
-    /// not grow counts as unresolved.
+    /// pool up to `k * RESCORE_MAXIMUM` unless the walk was cut short.
+    /// A tie that cannot grow the pool counts as unresolved.
     #[allow(clippy::too_many_arguments)]
     async fn refine_dense_candidates(
         &self,
@@ -1304,7 +1322,7 @@ impl PreparedReader {
         wanted: usize,
         k: usize,
         shortlist: usize,
-        expand: bool,
+        walk: ProbeWalk,
         telemetry: &mut Telemetry,
     ) -> Result<DenseRefinement> {
         let tie_bound = k * RESCORE_MAXIMUM;
@@ -1359,8 +1377,8 @@ impl PreparedReader {
             None => {
                 self.scan_candidates(
                     admitted.into_iter().chain(tail),
+                    walk.score_only.as_ref(),
                     tie_bound,
-                    threads,
                     key,
                     metric,
                     sparse_start,
@@ -1389,7 +1407,7 @@ impl PreparedReader {
                 && fetched >= shortlist
                 && (fetched as u64) < self.selected_rows().max_len().unwrap_or(0)
             {
-                if expand && shortlist < tie_bound {
+                if !walk.cut && shortlist < tie_bound {
                     return Ok(DenseRefinement::Expand((shortlist * 2).min(tie_bound)));
                 }
                 telemetry.dense_tie_bound_hits += 1;
@@ -1401,8 +1419,8 @@ impl PreparedReader {
     async fn scan_candidates(
         &self,
         admitted: impl Iterator<Item = u64>,
+        score_only: Option<&RowAddrMask>,
         tie_bound: usize,
-        threads: usize,
         key: arrow_array::ArrayRef,
         metric: lance_linalg::distance::DistanceType,
         sparse_start: Instant,
@@ -1411,6 +1429,7 @@ impl PreparedReader {
         // let other fragments progress while one stream waits for its next
         // batch. Keep each fragment in one scan and share the decode budget.
         let manifest = self.dataset.manifest();
+        let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus();
         let count = admitted.size_hint().0;
         let width = if manifest.uses_stable_row_ids() || count > tie_bound {
             1
@@ -1437,23 +1456,35 @@ impl PreparedReader {
         // All scans share one scoring window.
         let mut read_us = 0;
         let mut batches = futures::stream::select_all(streams)
+            .map_err(|_| StorageUnavailable)
             .map_ok(|batch| {
                 read_us = micros(sparse_start.elapsed());
                 let key = key.clone();
                 async move {
+                    let batch = if let Some(mask) = score_only {
+                        let keep = arrow_array::BooleanArray::from_iter(
+                            ids(&batch)?
+                                .values()
+                                .iter()
+                                .map(|&id| Some(mask.selected(id))),
+                        );
+                        lance::deps::datafusion::arrow::compute::filter_record_batch(&batch, &keep)
+                            .map_err(|_| StorageUnavailable)?
+                    } else {
+                        batch
+                    };
                     let start = Instant::now();
                     let batch =
                         lance_index::vector::flat::compute_distance(key, metric, "vector", batch)
-                            .await?;
+                            .await
+                            .map_err(|_| StorageUnavailable)?;
                     Ok((batch, micros(start.elapsed())))
                 }
             })
             .try_buffered(2);
         let mut ranked = Vec::new();
         let mut score_us = 0;
-        while let Some((batch, elapsed)) =
-            batches.try_next().await.map_err(|_| StorageUnavailable)?
-        {
+        while let Some((batch, elapsed)) = batches.try_next().await? {
             score_us += elapsed;
             let row_ids = ids(&batch)?;
             let distances = column::<Float32Array>(&batch, "_distance", SearchResultInvalid)?;
@@ -1981,7 +2012,20 @@ impl PreparedReader {
                 plan.rescore,
             );
             walk.page_only = page && pool < shortlist;
-            ranked.truncate(pool);
+            // On a small cold table the full window reads most or all of
+            // the rows together. Dropping rows can split a single read into
+            // dozens of requests. Keep that read and score only the prefix.
+            if plan.rescore == Rescore::TopTen
+                && pool < shortlist
+                && self.generation_state != GenerationState::WarmReady
+                && self.manifest.stats.rows <= 2 * shortlist as u64
+            {
+                walk.score_only = Some(RowAddrMask::from_allowed(
+                    ranked[..pool].iter().map(|row| row.0).collect(),
+                ));
+            } else {
+                ranked.truncate(pool);
+            }
         }
         let found = !ranked.is_empty();
         let result = ranked.into_iter().map(|(id, _)| id).collect();

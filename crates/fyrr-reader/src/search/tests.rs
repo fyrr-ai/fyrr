@@ -1514,7 +1514,7 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
                 75,
                 false,
                 Some(dense::DensePage {
-                    source: "s",
+                    key_source: Some("s"),
                     top_ten: false,
                 }),
                 &mut telemetry,
@@ -1733,6 +1733,18 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
     rows[599..602].fill((0, 1.05));
     rows[602..].fill((0, 1.1));
     assert_eq!(page(&mut rows), 602);
+    // A standalone page uses the same probe and rescore policy before
+    // warmup. Only a warm reader can defer the remaining identity columns.
+    for state in [GenerationState::Serving, GenerationState::WarmReady] {
+        let plan = dense::DensePage::new("s", state, 10, true);
+        assert!(plan.top_ten, "{state:?}");
+        assert_eq!(
+            plan.key_source.is_some(),
+            state == GenerationState::WarmReady
+        );
+        assert!(!dense::DensePage::new("s", state, 11, true).top_ten);
+        assert!(!dense::DensePage::new("s", state, 10, false).top_ten);
+    }
     // A standalone page can read just the ten winning keys. It still needs
     // the whole margin on a difficult query and every tie at its floor.
     let auto = |rows: &mut [(u64, f32)]| {
