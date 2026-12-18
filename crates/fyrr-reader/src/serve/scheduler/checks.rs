@@ -16,8 +16,8 @@ enum Activity {
     AlwaysOn,
     Active,
     Dormant,
-    /// Requests arrived while dormant. Wait for a check started after the last one.
-    Waking,
+    /// Requests arrived while dormant. Wait for a check started at or after the wake.
+    Waking(Instant),
 }
 
 pub(super) struct VersionChecks {
@@ -63,7 +63,7 @@ impl VersionChecks {
     }
 
     pub(super) fn dormant(&self) -> bool {
-        matches!(self.activity, Activity::Dormant | Activity::Waking)
+        matches!(self.activity, Activity::Dormant | Activity::Waking(_))
     }
 
     fn idle_at(&self) -> Option<Instant> {
@@ -114,11 +114,20 @@ impl VersionChecks {
     }
 
     /// Wake for a request or prewarm and return its timestamp.
-    pub(super) fn wake(&mut self) -> Instant {
+    /// While `checking` is true, an in-flight wake check already satisfies
+    /// concurrent cached arrivals without resetting `next` or moving the wake
+    /// anchor past its start time.
+    pub(super) fn wake(&mut self, checking: bool) -> Instant {
         self.touch();
-        if self.dormant() {
-            self.next = self.last_request;
-            self.activity = Activity::Waking;
+        match self.activity {
+            Activity::Dormant => {
+                self.next = self.last_request;
+                self.activity = Activity::Waking(self.last_request);
+            }
+            Activity::Waking(_) if !checking => {
+                self.next = self.last_request;
+            }
+            Activity::AlwaysOn | Activity::Active | Activity::Waking(_) => {}
         }
         self.last_request
     }
@@ -138,7 +147,7 @@ impl VersionChecks {
     }
 
     pub(super) fn on_job(&mut self, job: &Job, checking: bool) {
-        self.wake();
+        self.wake(checking);
         #[cfg(feature = "test-store")]
         if fyrr_storage::test_store::version_check()
             == Some(fyrr_storage::test_store::VersionCheck::Every)
@@ -162,9 +171,11 @@ impl VersionChecks {
             self.checked = Some(self.started);
         }
         // A check begun before a gap or wake cannot clear that wait.
-        if self.predates_stall()
-            || (self.activity == Activity::Waking && !self.started_at_or_after(self.last_request))
-        {
+        let predates_wake = matches!(
+            self.activity,
+            Activity::Waking(woke_at) if !self.started_at_or_after(woke_at)
+        );
+        if self.predates_stall() || predates_wake {
             self.next = Instant::now();
         } else if success {
             self.stalled = None;
