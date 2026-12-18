@@ -64,11 +64,14 @@ def test_jira_comments_name_their_author(jira, jira_index):
     jira.comment(101, 201, "Staff.")
     jira.comment(101, 202, "Customer.", author={"displayName": "Cora", "accountType": "customer"})
     del jira.comment(101, 203, "Anonymous.")["author"]
+    jira.comment(101, 204, "Deleted author.", author=None)
+    jira_index.scope["skip_comment_authors"] = ["U999"]
     sections = jira_index.sync()["jira:11111111-1111-4111-8111-111111111111:issue:101"]["sections"]
     assert [s["text"] for s in sections if s["location"]["kind"] == "comment"] == [
         "Fixture author:\nStaff.",
         "Cora (customer):\nCustomer.",
         "unknown:\nAnonymous.",
+        "unknown:\nDeleted author.",
     ]
 
 
