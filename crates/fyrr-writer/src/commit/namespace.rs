@@ -576,7 +576,10 @@ async fn delete_in(
         );
     }
     let mut fenced_at = None;
-    if !published && !fenced {
+    if !published && fenced {
+        take_over(config, store.as_ref(), root).await?;
+        fenced_at = Some(tokio::time::Instant::now());
+    } else if !published {
         fence_debris(config, store.as_ref(), root).await?;
         fenced_at = Some(tokio::time::Instant::now());
         // A concurrent creation may have published `head.json` before the
@@ -596,6 +599,51 @@ async fn delete_in(
     Ok(serde_json::json!({"deleted":true}))
 }
 
+/// A holder no lease names, for a fence written without one.
+fn fence_holder() -> Result<String> {
+    let mut holder = [0; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut holder)
+        .map_err(|_| WriterError::RuntimeUnavailable)?;
+    Ok(format!("holder-{}", hex::encode(holder)))
+}
+
+/// Replaces the fence that a deletion left after its head went, so that the
+/// run that wrote it, if it still runs, stops at its next fence check. The
+/// batch it may have checked the old fence for is bounded in `purge`, which
+/// this run waits out before it removes anything. Of two runs that take the
+/// same fence over, one is refused.
+async fn take_over(config: &Config, store: &dyn ObjectStore, root: &Path) -> Result<()> {
+    // Another run finished meanwhile: `purge` answers for the missing fence.
+    let Some((mut fence, version)) = deletion_fence(config, store, root).await? else {
+        return Ok(());
+    };
+    fence.holder = fence_holder()?;
+    let bytes = serde_json::to_vec(&fence).map_err(|_| WriterError::LeaseInvalid)?;
+    match store
+        .put_opts(
+            &root.clone().join(DELETE_FENCE),
+            bytes.into(),
+            object_store::PutMode::Update(version).into(),
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. }) => {
+            Err(WriterError::NamespaceDeleting)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// What a run answers when the fence is no longer the one it holds: with none
+/// left another run finished, and with a new one another run deletes the name.
+async fn fence_lost(config: &Config, store: &dyn ObjectStore, root: &Path) -> Result<()> {
+    if deletion_fence(config, store, root).await?.is_some() {
+        return Err(WriterError::NamespaceDeleting);
+    }
+    fence_removed(config).await
+}
+
 /// Debris has no head to hold a lease with: its fence names no incarnation, so
 /// that the deletion can be run again like any other.
 async fn fence_debris(config: &Config, store: &dyn ObjectStore, root: &Path) -> Result<()> {
@@ -607,14 +655,11 @@ async fn fence_debris(config: &Config, store: &dyn ObjectStore, root: &Path) -> 
         }
         Err(_) => return Err(WriterError::StorageUnavailable),
     }
-    let mut holder = [0; 16];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut holder)
-        .map_err(|_| WriterError::RuntimeUnavailable)?;
     let fence = DeleteFence {
         version: 1,
         namespace: config.namespace.name.clone(),
         incarnation: String::new(),
-        holder: format!("holder-{}", hex::encode(holder)),
+        holder: fence_holder()?,
         epoch: 0,
     };
     let bytes = serde_json::to_vec(&fence).map_err(|_| WriterError::LeaseInvalid)?;
@@ -847,7 +892,7 @@ async fn purge(
     let mut sidecar_passes = 0;
     loop {
         if !fence_held(config, store, root, &held).await? {
-            return fence_removed(config).await;
+            return fence_lost(config, store, root).await;
         }
         let objects: Vec<_> = store.list(Some(root)).try_collect().await?;
         let mut stale_probes = BTreeSet::new();
@@ -914,19 +959,33 @@ async fn purge(
             }
             sidecar_passes += 1;
         }
-        // The fence before every `CONCURRENCY` deletes, as many as a run
-        // may send after another has taken the name. For a debris fence, also
+        // The fence before every `CONCURRENCY` deletes. For a debris fence, also
         // verify no concurrent creation published `head.json` after the listing.
+        //
+        // A run that takes the name over waits one `lease_ttl` after it replaced
+        // the fence. A batch is sent within half of one from before its fence
+        // check, or not at all, which leaves the other half for a request
+        // already sent to settle: no batch of this run reaches storage after
+        // another run finished and the name was created again.
         for batch in rest.chunks(crate::io::CONCURRENCY) {
+            let deadline = tokio::time::Instant::now() + ttl / 2;
             if !fence_held(config, store, root, &held).await? {
-                return fence_removed(config).await;
+                return fence_lost(config, store, root).await;
             }
             if fence_record.incarnation.is_empty()
                 && fyrr_storage::head_in(store, root).await?.is_some()
             {
                 return Err(WriterError::NamespaceChanged);
             }
-            crate::io::delete_all(store, batch.iter().cloned()).await?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(WriterError::StorageUnavailable);
+            }
+            tokio::time::timeout_at(
+                deadline,
+                crate::io::delete_all(store, batch.iter().cloned()),
+            )
+            .await
+            .map_err(|_| WriterError::StorageUnavailable)??;
         }
         last = rest;
     }
@@ -1498,6 +1557,105 @@ pub(crate) mod tests {
             Some(&crate::io::CONCURRENCY),
             "{calls:?}"
         );
+        let left: Vec<_> = inner.list(Some(&ns)).try_collect().await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A fence of a deletion whose head went, and `count` objects beside it.
+    async fn fenced_debris(store: &dyn ObjectStore, ns: &Path, name: &str, count: usize) {
+        let body = serde_json::json!({
+            "version": 1, "namespace": name, "incarnation": "f".repeat(32),
+            "holder": format!("holder-{}", "0".repeat(32)), "epoch": 1,
+        });
+        store
+            .put(
+                &ns.clone().join(DELETE_FENCE),
+                serde_json::to_vec(&body).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        for i in 0..count {
+            let key = ns.clone().join(format!("data/{i}.bin"));
+            store.put(&key, "x".into()).await.unwrap();
+        }
+    }
+
+    /// A deletion that stalls between its fence check and its batch, while a
+    /// second one finishes and the name is used again, sends no batch: the
+    /// object the new namespace stores under an old key stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_batch_is_not_sent_once_the_name_is_used_again() {
+        let _serial = crate::sidecars::tests::SERIAL.lock().await;
+        let (config, root) = crate::lease::tests::local_config("purge-stall");
+        let (inner, ns) = namespace_store(&config).unwrap();
+        fenced_debris(inner.as_ref(), &ns, "purge-stall", 3).await;
+        let fence = ns.clone().join(DELETE_FENCE);
+        let reused = ns.clone().join("data/0.bin");
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = fyrr_storage::hooked::Hooked::new(inner.clone()).on_get({
+            let (config, ns, reused) = (config.clone(), ns.clone(), reused.clone());
+            move |inner, location, options| {
+                let (config, ns, reused) = (config.clone(), ns.clone(), reused.clone());
+                let read = (location == fence)
+                    .then(|| reads.fetch_add(1, std::sync::atomic::Ordering::AcqRel));
+                async move {
+                    let answer = inner.get_opts(&location, options).await;
+                    // The third read is the check before the first batch.
+                    if read == Some(2) {
+                        let name = config.namespace.name.clone();
+                        let second = delete_in(&config, inner.clone(), &ns, None, Some(&name))
+                            .await
+                            .unwrap();
+                        assert_eq!(second["deleted"], true);
+                        inner.put(&reused, "new".into()).await.unwrap();
+                    }
+                    answer
+                }
+            }
+        });
+        assert_eq!(
+            purge(&config, &store, &ns, None, None).await.unwrap_err(),
+            WriterError::StorageUnavailable
+        );
+        let kept = inner.get(&reused).await.unwrap().bytes().await.unwrap();
+        assert_eq!(kept.as_ref(), b"new");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A deletion that finds the fence of another takes it over: the first
+    /// run stops at its next check with nothing more removed, and says that
+    /// the name is still being deleted.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_deletion_takes_the_fence_from_the_first() {
+        let _serial = crate::sidecars::tests::SERIAL.lock().await;
+        let (config, root) = crate::lease::tests::local_config("purge-takeover");
+        let (inner, ns) = namespace_store(&config).unwrap();
+        fenced_debris(inner.as_ref(), &ns, "purge-takeover", 3).await;
+        let taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = fyrr_storage::hooked::Hooked::new(inner.clone()).on_list({
+            let (config, ns) = (config.clone(), ns.clone());
+            move |inner, prefix| {
+                let (config, ns) = (config.clone(), ns.clone());
+                let first = !taken.swap(true, std::sync::atomic::Ordering::AcqRel);
+                async move {
+                    if first {
+                        take_over(&config, inner.as_ref(), &ns).await.unwrap();
+                    }
+                    inner.list(prefix.as_ref()).try_collect().await
+                }
+            }
+        });
+        assert_eq!(
+            purge(&config, &store, &ns, None, None).await.unwrap_err(),
+            WriterError::NamespaceDeleting
+        );
+        let left: Vec<_> = inner.list(Some(&ns)).try_collect().await.unwrap();
+        assert_eq!(left.len(), 4, "{left:?}");
+        // The run that took the fence finishes the deletion.
+        let name = config.namespace.name.clone();
+        let second = delete_in(&config, inner.clone(), &ns, None, Some(&name)).await;
+        assert_eq!(second.unwrap()["deleted"], true);
         let left: Vec<_> = inner.list(Some(&ns)).try_collect().await.unwrap();
         assert!(left.is_empty(), "{left:?}");
         std::fs::remove_dir_all(root).unwrap();

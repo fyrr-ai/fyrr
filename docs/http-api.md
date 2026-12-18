@@ -254,8 +254,13 @@ takes `{"namespace":"NAME"}`, the name repeated, and answers `{"deleted":true}`.
 It needs an API key with the `admin` role whose `namespace_prefix` allows the
 namespace. While the committer holds the namespace lease, as right after a write,
 it answers `503 busy` at once, with nothing deleted: send it again. Otherwise it
-is answered when every object is gone, and it waits one minute, the time a lease
-lives without a renewal, twice: two minutes. A client needs a timeout above that; the deletion goes on when the client gives up. See
+is answered when every object is gone. Deletion waits twice for a one-minute
+lease to expire. Set the client timeout above two minutes.
+
+**A client timeout does not cancel deletion.** A second delete of the same
+namespace, also from the CLI, takes the deletion over and waits the two
+minutes again; the first one then stops with `namespace_deleting` or
+`storage_unavailable` and removes nothing more. See
 [`fyrr writer namespace delete`](cli.md#fyrr-writer) for what it removes.
 
 ## Listing namespaces

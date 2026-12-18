@@ -1,0 +1,27 @@
+# Pause one deletion after the fence check of its first batch. A second
+# deletion takes the fence over and finishes, and the name is created again
+# with the same policy. The first one must not send its batch afterwards.
+[fixture]
+sources = false
+config = { all = "# fyrr-test-lease-ttl = 3s\n" }
+
+[[step]]
+name = "create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "paused delete"
+run = ["writer", "namespace", "delete", "--delete-data", "diff-fixture"]
+events = [
+  { method = "GET", path = "namespace-delete", phase = "after", nth = 5, do = "run", steps = [
+      { name = "second delete", run = ["writer", "namespace", "delete", "--delete-data", "diff-fixture"], snapshot = false },
+      { name = "reuse", run = ["writer", "namespace", "create"], snapshot = false }
+  ] }
+]
+snapshot = false
+
+[[step]]
+name = "read replacement"
+run = ["writer", "namespace", "create"]
+snapshot = false
