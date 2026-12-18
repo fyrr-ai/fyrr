@@ -515,6 +515,67 @@ enum DenseRefinement {
 
 const BATCH: usize = 128;
 const FRAGMENT_READS: usize = 16;
+const MAX_SPARSE_WORKERS: usize = 4;
+const MAX_SPARSE_DEMAND: usize = 3;
+const MIN_GROUPS_PER_HELPER: usize = 8;
+
+#[derive(Debug)]
+pub(super) struct HelperPermit {
+    pool: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for HelperPermit {
+    fn drop(&mut self) {
+        self.pool.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Borrow non-blocking helper tasks for [`score_fragments`] when request
+/// demand is low (`demand <= MAX_SPARSE_DEMAND`) and the shared worker pool
+/// has spare room (`demand + borrowed <= budget`). Permits return on drop,
+/// including on error, panic, or cancellation.
+pub(super) fn borrow_sparse_helpers(
+    pool: &Arc<std::sync::atomic::AtomicUsize>,
+    demand: usize,
+    budget: usize,
+    groups: usize,
+) -> Vec<HelperPermit> {
+    let demand = demand.max(1);
+    if demand > MAX_SPARSE_DEMAND {
+        return Vec::new();
+    }
+    let room = budget.saturating_sub(demand);
+    let max_extra = MAX_SPARSE_WORKERS.saturating_sub(1);
+    let want = (room / demand)
+        .min(max_extra)
+        .min(groups / MIN_GROUPS_PER_HELPER);
+    if want == 0 {
+        return Vec::new();
+    }
+    let mut current = pool.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        let avail = room.saturating_sub(current);
+        let take = want.min(avail);
+        if take == 0 {
+            return Vec::new();
+        }
+        match pool.compare_exchange_weak(
+            current,
+            current + take,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return (0..take)
+                    .map(|_| HelperPermit {
+                        pool: Arc::clone(pool),
+                    })
+                    .collect();
+            }
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct SparseScores {
@@ -523,21 +584,134 @@ pub(super) struct SparseScores {
     score_us: u64,
 }
 
+struct SparseRead<'a> {
+    dataset: &'a Dataset,
+    projection: &'a lance_core::datatypes::Schema,
+    read_config: &'a lance::dataset::fragment::FragReadConfig,
+    key: &'a arrow_array::ArrayRef,
+    metric: lance_linalg::distance::DistanceType,
+    start: Instant,
+}
+
+async fn score_fragment_group(
+    read: &SparseRead<'_>,
+    requested: &[u64],
+    offsets: &mut Vec<u32>,
+    scores: &mut SparseScores,
+) -> Result<()> {
+    use futures::StreamExt;
+    use lance_core::utils::address::RowAddress;
+    let file = read
+        .dataset
+        .get_fragment(RowAddress::from(requested[0]).fragment_id() as usize)
+        .ok_or(PublicationInvalid)?;
+    offsets.clear();
+    offsets.extend(
+        requested
+            .iter()
+            .map(|&id| RowAddress::from(id).row_offset()),
+    );
+    let reader = file
+        .open(read.projection, read.read_config.clone())
+        .await
+        .map_err(|_| StorageUnavailable)?;
+    let mut batches = reader
+        .take(offsets, u32::MAX, None)
+        .await
+        .map_err(|_| StorageUnavailable)?;
+    let mut seen = 0usize;
+    while let Some(batch_fut) = batches.next().await {
+        let batch = batch_fut.await.map_err(|_| StorageUnavailable)?;
+        let elapsed = micros(read.start.elapsed());
+        let ids = column::<UInt64Array>(&batch, "_rowaddr", SearchResultInvalid)?;
+        let vectors =
+            column::<arrow_array::FixedSizeListArray>(&batch, "vector", SearchResultInvalid)?;
+        let expected = requested
+            .get(seen..seen + batch.num_rows())
+            .ok_or(SearchResultInvalid)?;
+        if ids.null_count() != 0 || ids.values().as_ref() != expected || vectors.null_count() != 0 {
+            return Err(SearchResultInvalid);
+        }
+        seen += batch.num_rows();
+        let scoring = Instant::now();
+        let distances = read
+            .metric
+            .batch(read.key.as_ref(), vectors)
+            .map_err(|_| StorageUnavailable)?;
+        scores.read_us = scores.read_us.max(elapsed);
+        scores.score_us += micros(scoring.elapsed());
+        scores.rows.extend(
+            expected
+                .iter()
+                .copied()
+                .zip(distances.values().iter().copied()),
+        );
+    }
+    if seen != requested.len() {
+        return Err(SearchResultInvalid);
+    }
+    Ok(())
+}
+
+struct SparseWork {
+    dataset: Arc<Dataset>,
+    admitted: Arc<[u64]>,
+    groups: Vec<(usize, usize)>,
+    projection: lance_core::datatypes::Schema,
+    read_config: lance::dataset::fragment::FragReadConfig,
+    key: arrow_array::ArrayRef,
+    metric: lance_linalg::distance::DistanceType,
+    start: Instant,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+async fn run_sparse_worker(work: &SparseWork, lanes: usize) -> Result<SparseScores> {
+    let read = SparseRead {
+        dataset: &work.dataset,
+        projection: &work.projection,
+        read_config: &work.read_config,
+        key: &work.key,
+        metric: work.metric,
+        start: work.start,
+    };
+    let lane = || async {
+        let mut offsets = Vec::new();
+        let mut scores = SparseScores::default();
+        while let Some(&(from, to)) = work
+            .groups
+            .get(work.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        {
+            score_fragment_group(&read, &work.admitted[from..to], &mut offsets, &mut scores)
+                .await?;
+        }
+        Ok::<_, ReaderError>(scores)
+    };
+    let mut scores = SparseScores::default();
+    for part in futures::future::try_join_all((0..lanes).map(|_| lane())).await? {
+        scores.read_us = scores.read_us.max(part.read_us);
+        scores.score_us += part.score_us;
+        scores.rows.extend(part.rows);
+    }
+    Ok(scores)
+}
+
 /// Score small groups where they arrive instead of waiting for a scan to
 /// assemble a batch across many files. Each take shares one lite scheduler on
 /// this request's store so warm reads do not spawn per-fragment I/O loops.
-/// Lance takes logical offsets, which equal physical offsets only without
-/// deletions. The sorted, deduplicated candidates already passed the request's
-/// row mask.
+/// Under low demand on a multi-thread runtime, spare worker tasks share the
+/// fragment decode and float16 scoring work while falling back to a single
+/// task as demand rises. Lance takes logical offsets, which equal physical
+/// offsets only without deletions. The sorted, deduplicated candidates
+/// already passed the request's row mask.
 pub(super) async fn score_fragments(
-    dataset: &Dataset,
+    dataset: &Arc<Dataset>,
     admitted: &[u64],
     threads: usize,
     key: &arrow_array::ArrayRef,
     metric: lance_linalg::distance::DistanceType,
     start: Instant,
+    slot: Option<&crate::sync::ExecutionSlot>,
 ) -> Result<Option<SparseScores>> {
-    use futures::StreamExt;
     use lance_core::utils::address::RowAddress;
     let manifest = dataset.manifest();
     // Keep the scan on less fragmented tables. On large ones even a
@@ -577,76 +751,96 @@ pub(super) async fn score_fragments(
     let read_config = lance::dataset::fragment::FragReadConfig::default()
         .with_scan_scheduler(scheduler)
         .with_row_address(true);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let worker = || async {
-        let mut offsets = Vec::new();
-        let mut scores = SparseScores::default();
-        while let Some(&requested) =
-            groups.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    let helpers = match slot {
+        Some(slot)
+            if tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread =>
         {
-            let file = dataset
-                .get_fragment(fragment(requested[0]) as usize)
-                .ok_or(PublicationInvalid)?;
-            offsets.clear();
-            offsets.extend(
-                requested
-                    .iter()
-                    .map(|&id| RowAddress::from(id).row_offset()),
-            );
-            let reader = file
-                .open(&projection, read_config.clone())
-                .await
-                .map_err(|_| StorageUnavailable)?;
-            let mut batches = reader
-                .take(&offsets, u32::MAX, None)
-                .await
-                .map_err(|_| StorageUnavailable)?;
-            let mut seen = 0usize;
-            while let Some(batch_fut) = batches.next().await {
-                let batch = batch_fut.await.map_err(|_| StorageUnavailable)?;
-                let read = micros(start.elapsed());
-                let ids = column::<UInt64Array>(&batch, "_rowaddr", SearchResultInvalid)?;
-                let vectors = column::<arrow_array::FixedSizeListArray>(
-                    &batch,
-                    "vector",
-                    SearchResultInvalid,
-                )?;
-                let expected = requested
-                    .get(seen..seen + batch.num_rows())
-                    .ok_or(SearchResultInvalid)?;
-                if ids.null_count() != 0
-                    || ids.values().as_ref() != expected
-                    || vectors.null_count() != 0
-                {
-                    return Err(SearchResultInvalid);
-                }
-                seen += batch.num_rows();
-                let scoring = Instant::now();
-                let distances = metric
-                    .batch(key.as_ref(), vectors)
-                    .map_err(|_| StorageUnavailable)?;
-                scores.read_us = scores.read_us.max(read);
-                scores.score_us += micros(scoring.elapsed());
-                scores.rows.extend(
-                    expected
-                        .iter()
-                        .copied()
-                        .zip(distances.values().iter().copied()),
-                );
-            }
-            if seen != requested.len() {
-                return Err(SearchResultInvalid);
-            }
+            let (demand, cap) = slot.demand();
+            let budget = cap.min(threads / 2).max(1);
+            borrow_sparse_helpers(slot.sparse_helpers(), demand, budget, groups.len())
         }
-        Ok::<_, ReaderError>(scores)
+        _ => Vec::new(),
     };
-    let mut scores = SparseScores::default();
-    scores.rows.reserve_exact(admitted.len());
-    for part in futures::future::try_join_all((0..FRAGMENT_READS).map(|_| worker())).await? {
-        scores.read_us = scores.read_us.max(part.read_us);
-        scores.score_us += part.score_us;
-        scores.rows.extend(part.rows);
+    if helpers.is_empty() {
+        let read = SparseRead {
+            dataset,
+            projection: &projection,
+            read_config: &read_config,
+            key,
+            metric,
+            start,
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worker = || async {
+            let mut offsets = Vec::new();
+            let mut scores = SparseScores::default();
+            while let Some(&requested) =
+                groups.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                score_fragment_group(&read, requested, &mut offsets, &mut scores).await?;
+            }
+            Ok::<_, ReaderError>(scores)
+        };
+        let mut scores = SparseScores::default();
+        scores.rows.reserve_exact(admitted.len());
+        for part in futures::future::try_join_all((0..FRAGMENT_READS).map(|_| worker())).await? {
+            scores.read_us = scores.read_us.max(part.read_us);
+            scores.score_us += part.score_us;
+            scores.rows.extend(part.rows);
+        }
+        return Ok(Some(scores));
     }
+    let mut group_ranges = Vec::with_capacity(groups.len());
+    let mut offset = 0usize;
+    for group in &groups {
+        let end = offset + group.len();
+        group_ranges.push((offset, end));
+        offset = end;
+    }
+    let total_workers = 1 + helpers.len();
+    let lanes_for = |idx: usize| {
+        FRAGMENT_READS / total_workers + usize::from(idx < FRAGMENT_READS % total_workers)
+    };
+    let shared = Arc::new(SparseWork {
+        dataset: Arc::clone(dataset),
+        admitted: Arc::from(admitted),
+        groups: group_ranges,
+        projection,
+        read_config,
+        key: key.clone(),
+        metric,
+        start,
+        next: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut tasks = tokio::task::JoinSet::new();
+    for (idx, permit) in helpers.into_iter().enumerate() {
+        let work = Arc::clone(&shared);
+        let lanes = lanes_for(idx + 1);
+        tasks.spawn(async move {
+            let _permit = permit;
+            run_sparse_worker(&work, lanes).await
+        });
+    }
+    let drain = async {
+        let mut merged = SparseScores::default();
+        while let Some(part) = tasks.join_next().await {
+            let part = part.map_err(|_| StorageUnavailable)??;
+            merged.read_us = merged.read_us.max(part.read_us);
+            merged.score_us += part.score_us;
+            merged.rows.extend(part.rows);
+        }
+        Ok::<_, ReaderError>(merged)
+    };
+    let (local, remote) =
+        futures::future::try_join(run_sparse_worker(&shared, lanes_for(0)), drain).await?;
+    let mut scores = SparseScores {
+        rows: Vec::with_capacity(admitted.len()),
+        read_us: local.read_us.max(remote.read_us),
+        score_us: local.score_us + remote.score_us,
+    };
+    scores.rows.extend(local.rows);
+    scores.rows.extend(remote.rows);
     Ok(Some(scores))
 }
 
@@ -1150,6 +1344,7 @@ impl PreparedReader {
                 &key,
                 metric,
                 sparse_start,
+                self.current.execution_slot.as_deref(),
             )
             .await?
         } else {

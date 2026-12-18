@@ -315,15 +315,24 @@ async fn warming_keeps_a_failed_check() {
 #[tokio::test]
 async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let admitted = Arc::new(tokio::sync::Semaphore::new(2));
+    let helpers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let slot = || {
         ExecutionSlot::new(
             pool.clone(),
+            admitted.clone(),
+            1,
+            helpers.clone(),
             Arc::default(),
             pool.clone().try_acquire_owned().unwrap(),
         )
     };
     // The provider answers while the lane still runs.
     let early = slot();
+    assert_eq!(early.demand(), (1, 1));
+    let _queued = admitted.clone().try_acquire_many_owned(2).unwrap();
+    assert_eq!(early.demand(), (2, 1));
+    drop(_queued);
     let (_running, mut lane) = tokio::sync::oneshot::channel::<()>();
     let (ended, ()) = ExecutionSlot::wait_beside(Some(&early), &mut lane, async {})
         .await
