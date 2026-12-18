@@ -24,7 +24,9 @@ class Comment:
                 f"/issue/{issue}/comment/{identity}"
             ):
                 raise ValueError("jira_comment_parent_mismatch")
-            if body.get("author", {}).get("accountId") not in skip:
+            author = body.get("author")
+            account = author.get("accountId") if isinstance(author, dict) else None
+            if account not in skip:
                 result[identity] = cls(identity, body)
         return tuple(result[key] for key in sorted(result))
 
