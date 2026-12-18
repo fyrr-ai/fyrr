@@ -755,7 +755,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
     use arrow_array::{FixedSizeListArray, RecordBatchIterator, types::Float32Type};
     use lance_linalg::distance::DistanceType;
@@ -771,16 +771,18 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
     ])
     .unwrap();
     let path = crate::test_support::TempDir::lance_pin("sparse-vector");
-    let mut dataset = Dataset::write(
-        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
-        path.to_str().unwrap(),
-        Some(lance::dataset::WriteParams {
-            max_rows_per_file: 3,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
+    let dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            path.to_str().unwrap(),
+            Some(lance::dataset::WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
     let key: arrow_array::ArrayRef = Arc::new(Float32Array::from(vec![1.0, 0.0]));
     let expected: Vec<_> = (0..768u16)
         .filter(|id| id % 3 != 1)
@@ -790,24 +792,26 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
         })
         .collect();
     let admitted: Vec<_> = expected.iter().map(|r| r.0).collect();
-    let score = async |dataset: &Dataset, threads| {
-        dense::score_fragments(
-            dataset,
-            &admitted,
-            threads,
-            &key,
-            DistanceType::L2,
-            Instant::now(),
-        )
-        .await
-        .unwrap()
-    };
-    assert!(score(&dataset, 15).await.is_none());
+    let score =
+        async |dataset: &Arc<Dataset>, threads, slot: Option<&crate::sync::ExecutionSlot>| {
+            dense::score_fragments(
+                dataset,
+                &admitted,
+                threads,
+                &key,
+                DistanceType::L2,
+                Instant::now(),
+                slot,
+            )
+            .await
+            .unwrap()
+        };
+    assert!(score(&dataset, 15, None).await.is_none());
     let metrics = tokio::runtime::Handle::current().metrics();
     let baseline_tasks = metrics.num_alive_tasks();
     let mut peak_tasks = baseline_tasks;
     let mut scored = {
-        let mut scored_fut = std::pin::pin!(score(&dataset, 16));
+        let mut scored_fut = std::pin::pin!(score(&dataset, 16, None));
         std::future::poll_fn(|cx| {
             let poll = scored_fut.as_mut().poll(cx);
             peak_tasks = peak_tasks.max(metrics.num_alive_tasks());
@@ -824,15 +828,74 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
     scored.sort_unstable_by_key(|r| r.0);
     assert_eq!(scored, expected);
 
+    // Elastic helper borrowing respects demand cap, budget, and drops permits cleanly.
+    let helper_pool = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first = dense::borrow_sparse_helpers(&helper_pool, 1, 8, 64);
+    assert_eq!(first.len(), 3);
+    let second = dense::borrow_sparse_helpers(&helper_pool, 2, 8, 16);
+    assert_eq!(second.len(), 2);
+    assert!(dense::borrow_sparse_helpers(&helper_pool, 4, 8, 256).is_empty());
+    drop(first);
+    drop(second);
+    assert_eq!(helper_pool.load(std::sync::atomic::Ordering::Acquire), 0);
+
+    // Low demand on a multi-thread runtime runs sparse scoring in parallel and
+    // returns every helper permit; queued demand above the cap stays single-task.
+    let native = Arc::new(tokio::sync::Semaphore::new(8));
+    let admitted_slots = Arc::new(tokio::sync::Semaphore::new(16));
+    let slot = crate::sync::ExecutionSlot::new(
+        native.clone(),
+        admitted_slots.clone(),
+        8,
+        helper_pool.clone(),
+        Arc::default(),
+        native.clone().try_acquire_owned().unwrap(),
+    );
+    let _req_permit = admitted_slots.clone().try_acquire_owned().unwrap();
+    let mut parallel_peak = metrics.num_alive_tasks();
+    let mut parallel = {
+        let mut fut = std::pin::pin!(score(&dataset, 16, Some(&slot)));
+        std::future::poll_fn(|cx| {
+            let poll = fut.as_mut().poll(cx);
+            parallel_peak = parallel_peak.max(metrics.num_alive_tasks());
+            poll
+        })
+        .await
+        .unwrap()
+        .rows
+    };
+    assert!(parallel_peak > baseline_tasks);
+    assert_eq!(helper_pool.load(std::sync::atomic::Ordering::Acquire), 0);
+    parallel.sort_unstable_by_key(|r| r.0);
+    assert_eq!(parallel, expected);
+    // Three more admitted/queued requests push demand to 4 -> single-task path.
+    let _queued = admitted_slots.clone().try_acquire_many_owned(3).unwrap();
+    let queued_base = metrics.num_alive_tasks();
+    let mut queued_peak = queued_base;
+    let _ = {
+        let mut fut = std::pin::pin!(score(&dataset, 16, Some(&slot)));
+        std::future::poll_fn(|cx| {
+            let poll = fut.as_mut().poll(cx);
+            queued_peak = queued_peak.max(metrics.num_alive_tasks());
+            poll
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(queued_peak, queued_base);
+    drop(_queued);
+    drop(_req_permit);
+
     let full =
         RowAddrMask::from_allowed((0..768u64).map(|id| ((id / 3) << 32) | (id % 3)).collect());
     assert!(dense::all_physical_rows_admitted(dataset.manifest(), &full));
+    let mut dataset = Arc::try_unwrap(dataset).unwrap();
     dataset.delete("id = 1").await.unwrap();
     assert!(!dense::all_physical_rows_admitted(
         dataset.manifest(),
         &full
     ));
-    assert!(score(&dataset, 16).await.is_none());
+    assert!(score(&Arc::new(dataset), 16, None).await.is_none());
 
     // In-place min-distance deduplication for overlapping segments.
     let mut rows = vec![

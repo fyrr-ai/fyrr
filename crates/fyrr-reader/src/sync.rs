@@ -13,6 +13,9 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug)]
 pub(crate) struct ExecutionSlot {
     pool: Arc<tokio::sync::Semaphore>,
+    admitted: Arc<tokio::sync::Semaphore>,
+    cap: usize,
+    sparse_helpers: Arc<std::sync::atomic::AtomicUsize>,
     /// Wakes the scheduler, which dispatches pending requests with a permit
     /// given up here.
     released: Arc<tokio::sync::Notify>,
@@ -21,14 +24,30 @@ pub(crate) struct ExecutionSlot {
 impl ExecutionSlot {
     pub(crate) fn new(
         pool: Arc<tokio::sync::Semaphore>,
+        admitted: Arc<tokio::sync::Semaphore>,
+        cap: usize,
+        sparse_helpers: Arc<std::sync::atomic::AtomicUsize>,
         released: Arc<tokio::sync::Notify>,
         held: tokio::sync::OwnedSemaphorePermit,
     ) -> Arc<Self> {
         Arc::new(Self {
             pool,
+            admitted,
+            cap,
+            sparse_helpers,
             released,
             held: Mutex::new(Some(held)),
         })
+    }
+    /// Current request demand across active native turns and admitted or queued
+    /// requests (`McpService::slots`), paired with the configured concurrency cap.
+    pub(crate) fn demand(&self) -> (usize, usize) {
+        let active = self.cap.saturating_sub(self.pool.available_permits());
+        let in_flight = (self.cap * 2).saturating_sub(self.admitted.available_permits());
+        (active.max(in_flight).max(1), self.cap)
+    }
+    pub(crate) fn sparse_helpers(&self) -> &Arc<std::sync::atomic::AtomicUsize> {
+        &self.sparse_helpers
     }
     /// Gives the slot up for a provider wait during which the request runs
     /// nothing native; `reacquire` takes one back before it does. Returns the

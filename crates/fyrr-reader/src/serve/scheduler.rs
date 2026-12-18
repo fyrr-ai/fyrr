@@ -57,6 +57,8 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     let worker_count =
         crate::generation::PreparationReservation::worker_count(&reader.namespace.config);
     let native_slots = Arc::new(tokio::sync::Semaphore::new(cap));
+    let slots = Arc::new(tokio::sync::Semaphore::new(cap * 2));
+    let admitted = slots.clone();
     #[cfg(test)]
     let observed_native_slots = native_slots.clone();
     let template = reader;
@@ -78,6 +80,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
             prewarm_asked,
             room,
             native_slots,
+            admitted,
             template,
             input,
             control,
@@ -116,7 +119,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
         instructions,
         sender,
         cancellations: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        slots: Arc::new(tokio::sync::Semaphore::new(cap * 2)),
+        slots,
         reload,
         prewarm,
         publication,
@@ -161,6 +164,8 @@ struct Scheduler {
     reload_reply: Option<oneshot::Sender<Result<Value>>>,
     reload_force: bool,
     native_slots: Arc<tokio::sync::Semaphore>,
+    admitted: Arc<tokio::sync::Semaphore>,
+    sparse_helpers: Arc<std::sync::atomic::AtomicUsize>,
     /// A request gave its native permit up (for a provider wait or on drop).
     released: Arc<tokio::sync::Notify>,
     /// The request copies of the template that may be alive at once, the
@@ -185,6 +190,7 @@ impl Scheduler {
         prewarm_asked: mpsc::Receiver<Instant>,
         room: Option<Room>,
         native_slots: Arc<tokio::sync::Semaphore>,
+        admitted: Arc<tokio::sync::Semaphore>,
         template: PreparedReader,
         input: mpsc::Receiver<Job>,
         control: mpsc::Receiver<oneshot::Sender<Result<Value>>>,
@@ -229,6 +235,8 @@ impl Scheduler {
             reload_reply: None,
             reload_force: false,
             native_slots,
+            admitted,
+            sparse_helpers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             released: Arc::default(),
             copies: Arc::new(tokio::sync::Semaphore::new(worker_count)),
             #[cfg(test)]
@@ -533,6 +541,9 @@ impl Scheduler {
             };
             reader.current.execution_slot = Some(ExecutionSlot::new(
                 self.native_slots.clone(),
+                self.admitted.clone(),
+                self.cap,
+                self.sparse_helpers.clone(),
                 self.released.clone(),
                 permit,
             ));
@@ -934,6 +945,7 @@ mod accounting_tests {
             prewarm_asked,
             None,
             Arc::new(tokio::sync::Semaphore::new(cap)),
+            Arc::new(tokio::sync::Semaphore::new(cap * 2)),
             reader,
             input,
             control,
