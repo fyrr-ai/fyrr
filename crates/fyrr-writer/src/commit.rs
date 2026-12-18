@@ -501,9 +501,9 @@ mod classify_tests {
             },
         )]);
         let chains = |source: &str, chain: Option<(SyncKind, Chain)>| {
-            chain
-                .map(|(kind, chain)| BTreeMap::from([((source.to_owned(), kind), chain)]))
-                .unwrap_or_default()
+            chain.map_or_default(|(kind, chain)| {
+                BTreeMap::from([((source.to_owned(), kind), chain)])
+            })
         };
         use SyncKind::{Content, Members, Permissions, Reconcile};
         let broken = |kind| Some((kind, Chain::Broken));

@@ -44,19 +44,12 @@ pub fn test_providers() -> PathBuf {
     repo().join("crates/fyrr/tests/providers")
 }
 
-/// The fixture directory `scripts/ci` sets (`FYRR_TEST_TMP`), else Cargo's
-/// scratch directory `<target>/tmp` beside this executable's
-/// `<target>/<profile>/deps`, by its real path. Local storage refuses a root
-/// below a symlink, and `target/` may be a link to a build volume.
+/// The fixture directory set by `scripts/ci`, else `target/tmp`, which both
+/// Cargo and `scripts/ci` create. Local storage refuses a root below a
+/// symlink, and `target/` may be a link to a build volume.
 pub fn target_tmp() -> PathBuf {
     std::env::var_os("FYRR_TEST_TMP")
-        .map_or_else(
-            || {
-                let executable = std::env::current_exe().unwrap();
-                executable.parent().unwrap().join("../../tmp")
-            },
-            PathBuf::from,
-        )
+        .map_or_else(|| repo().join("target/tmp"), PathBuf::from)
         .canonicalize()
         .unwrap()
 }

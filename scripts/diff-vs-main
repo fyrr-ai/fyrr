@@ -8,8 +8,8 @@ Builds the binaries used by the selected scenarios for `--base` (default
 `origin/main`) and `--head` (default the working tree), then runs the scenarios of
 `scripts/diff-vs-main.d/` (or the named ones) on a fresh fixture for each.
 The base checkout (and `--head REV`) is a worktree under `target/diff-vs-main/`
-with its own `target/`: mbx shares the compiled dependencies between them, and
-this checkout's test binaries stay its own.
+with its own `target/`. Each revision uses its own build helpers. Local Forge
+builds share cached dependencies while keeping test binaries in each checkout.
 
 A scenario is a TOML file: a fixture, then steps. A step runs the CLI on a host
 (`worker` or `commit`), changes an object in storage, or both; events attached to

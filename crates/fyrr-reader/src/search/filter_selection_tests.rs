@@ -418,8 +418,7 @@ async fn admission(dataset: &Dataset, predicate: &str, hidden: &[&str]) -> RowAd
 fn rows_of(selection: &RowAddrTreeMap) -> Vec<u64> {
     RowAddrMask::from_allowed(selection.clone())
         .iter_addrs()
-        .map(|rows| rows.map(u64::from).collect())
-        .unwrap_or_default()
+        .map_or_default(|rows| rows.map(u64::from).collect())
 }
 
 fn masked_scan(

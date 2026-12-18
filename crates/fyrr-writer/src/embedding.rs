@@ -790,9 +790,11 @@ fn read_vector(path: &Path, dimensions: u32, element: DenseElement) -> Result<Op
     {
         return Ok(None);
     }
-    let vector = payload
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    let (values, _) = payload.as_chunks::<4>();
+    let vector = values
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect::<Vec<_>>();
     if validate(&vector, dimensions, element).is_err() {
         return Ok(None);

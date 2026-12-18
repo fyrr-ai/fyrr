@@ -54,8 +54,7 @@ pub(super) async fn newest_model(
     let column = dataset
         .schema()
         .field_by_id(segment.fields[0])
-        .map(|field| field.name.clone())
-        .unwrap_or_default();
+        .map_or_default(|field| field.name.clone());
     let model = dataset
         .open_vector_index(&column, &segment.uuid, &NoOpMetricsCollector)
         .await?;

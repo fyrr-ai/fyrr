@@ -82,20 +82,63 @@ export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 # Use shared compiler results on every host, including edited local worktrees.
 export MBX_LEARNED_INCREMENTAL="${MBX_LEARNED_INCREMENTAL:-0}"
 export MBX_EAGER_INCREMENTAL="${MBX_EAGER_INCREMENTAL:-0}"
-cargo() {
-  case "${1:-}" in
-    # mbx supplies the one rustc wrapper for this build; wrappers cannot stack.
-    build|test|check|clippy) env -u RUSTC_WRAPPER mbx "$@" ;;
-    *) "$CARGO_BIN/cargo" "$@" ;;
-  esac
+
+rust_channel() { sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml"; }
+
+# Jobs using .github/actions/setup-forge opt in to Forge on Actions.
+# Standalone verification and release builds use mbx + LLVM. Reserve the
+# same number of cores as Forge uses, including an explicit Cargo -j.
+forge_jobs() {
+  [[ "${GITHUB_ACTIONS:-}" != true || "${FYRR_CI_FORGE:-}" == 1 ]] || return 1
+  local jobs="${FORGE_JOBS:-}"
+  while (($#)); do
+    case "$1" in
+      --) break ;;
+      --release|--profile=release) return 1 ;;
+      --profile) [[ "${2:-}" != release ]] || return 1 ;;
+      --jobs) jobs="${2:-}" ;;
+      --jobs=*) jobs="${1#*=}" ;;
+      -[vqjr]*)
+        [[ ! "$1" =~ ^-[vq]*r ]] || return 1
+        if [[ "$1" =~ ^-[vq]*j=?(.*)$ ]]; then jobs="${BASH_REMATCH[1]:-${2:-}}"; fi
+        ;;
+    esac
+    shift
+  done
+  if [[ -z "$jobs" ]]; then
+    # Leave room for other worktrees on large hosts.
+    jobs="$(nproc)"
+    ((jobs <= 8)) || jobs=8
+  fi
+  [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$jobs"
 }
 
-# Fetch the pinned archive of <name> (helm, cargo-deny) into
-# target/tools/<name> once and verify its checksum. pins.env names the archive
-# per build host as <NAME>_URL_<ARCH> and <NAME>_SHA256_<ARCH>. The stamp,
-# written last, holds the mode and checksum of every extracted file, so a
-# missing, damaged or non-executable file and an unfinished extraction fetch
-# the archive again.
+cargo() {
+  case "${1:-}" in
+    build|test|check|clippy|mutants) ;;
+    *) "$CARGO_BIN/cargo" "$@"; return ;;
+  esac
+  local jobs
+  if ! jobs="$(forge_jobs "$@")"; then
+    env -u RUSTC_WRAPPER mbx "$@"
+    return
+  fi
+
+  # Only Forge wraps rustc. Its writable cache lives outside the verified archive.
+  ensure_tool forge || return 1
+  env -u RUSTC_WRAPPER FORGE_JOBS="$jobs" \
+    FORGE_HOME="${FORGE_HOME:-$HOME/.cache/fyrr-forge}" \
+    FORGE_BACKEND="$TOOLS_DIR/forge/backend/librustc_codegen_forge.so" \
+    mbx reserve --cpus "$jobs" -- "$TOOLS_DIR/forge/bin/forge" \
+    "+$(rust_channel)" --no-llvm-fallback "$@"
+}
+
+# Fetch the pinned archive into target/tools/<name> once and verify its
+# checksum. pins.env names it per build host as <NAME>_URL_<ARCH> and
+# <NAME>_SHA256_<ARCH>. The stamp, written last, holds the mode and
+# checksum of every extracted file. A missing, damaged or non-executable
+# file or an unfinished extraction triggers a fresh download.
 ensure_tool() {
   local name="$1" pin arch dir="$TOOLS_DIR/$1" tmp rc=0
   pin="${name^^}"

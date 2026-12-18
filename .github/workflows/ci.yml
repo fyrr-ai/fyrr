@@ -135,7 +135,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ROWS: ${{ steps.rows.outputs.rows }}
         run: |
-          if git diff --quiet --no-renames refs/remotes/origin/queue-base HEAD -- .github/workflows scripts/ci-queue-reuse &&
+          if git diff --quiet --no-renames refs/remotes/origin/queue-base HEAD -- .github/workflows .github/actions scripts/ci-queue-reuse &&
              run="$(timeout 30s scripts/ci-queue-reuse "$ROWS")" && [[ "$run" =~ ^[0-9]+$ ]]; then
             echo "run=$run" >> "$GITHUB_OUTPUT"
             echo "Reusing [PR CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run) for this exact tree and base." >> "$GITHUB_STEP_SUMMARY"
@@ -147,9 +147,11 @@ jobs:
   # or push to main. `quick-tests` and `rows` both execute this single archive
   # with FYRR_CI_PREBUILT=1 instead of compiling the workspace twice. On push to
   # main, the merge queue already verified the exact commit, so this job only
-  # refreshes the dependency-only mbx cache and the quickstart binary cache.
+  # refreshes the Forge dependency cache and the quickstart binary cache.
   build:
     name: build test executables
+    env:
+      FYRR_CI_FORGE: "1"
     needs: select
     if: >-
       ${{ always() && !cancelled() && (
@@ -182,16 +184,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Read the mbx pin (mise.toml)
-        id: mbx
-        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
-
-      - name: Shared Cargo compilation cache
-        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
-        with:
-          version: ${{ steps.mbx.outputs.version }}
-          backend: github
-          save-on-workflow-dispatch: 'true'
+      - uses: ./.github/actions/setup-forge
 
       - name: Build the test executables
         # `bash` adds `-o pipefail`: a failing tar fails the step.
@@ -233,19 +226,11 @@ jobs:
             "--step=clippy (reader-only build)" \
             "--step=reader-only binary (normal features)"
 
-      # A fresh checkout gives every workspace source a new mtime, so workspace
-      # crates and test executables always rebuild. Drop them before the mbx
-      # action saves target/; dependencies are kept.
+      # A fresh checkout gives workspace sources new mtimes. Save only
+      # dependencies and keep the verified quickstart binary separately.
       - name: Drop workspace build products from the target cache
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-        run: |
-          du -sh target/debug
-          for depinfo in target/debug/deps/*.d; do
-            grep -q "^crates/.*:\$" "$depinfo" || continue
-            unit="$(basename "$depinfo" .d)"
-            rm -f "target/debug/deps/$unit" "target/debug/deps/$unit".* "target/debug/deps/lib$unit".*
-          done
-          du -sh target/debug
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: cargo clean --locked --workspace --profile dev
 
       - name: Cache the verified binary for future quickstart changes
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
@@ -258,6 +243,8 @@ jobs:
   # beside `build`, off the critical path of the quick Rust test shards.
   quick-checks:
     name: lint, clippy and python
+    env:
+      FYRR_CI_FORGE: "1"
     needs: select
     if: >-
       ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
@@ -284,15 +271,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Read the mbx pin (mise.toml)
-        id: mbx
-        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
-
-      - name: Shared Cargo compilation cache
-        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
-        with:
-          version: ${{ steps.mbx.outputs.version }}
-          backend: github
+      - uses: ./.github/actions/setup-forge
 
       - name: scripts/ci (lint, clippy and python)
         env:
@@ -520,11 +499,7 @@ jobs:
         if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         run: |
           du -sh target/debug
-          for depinfo in target/debug/deps/*.d; do
-            grep -q "^crates/.*:\$" "$depinfo" || continue
-            unit="$(basename "$depinfo" .d)"
-            rm -f "target/debug/deps/$unit" "target/debug/deps/$unit".* "target/debug/deps/lib$unit".*
-          done
+          cargo clean --locked --workspace --profile dev
           du -sh target/debug
 
       - name: Show the summary

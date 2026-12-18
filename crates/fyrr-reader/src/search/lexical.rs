@@ -236,7 +236,7 @@ impl FuzzyRights<'_> {
     fn take(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         self.checks
-            .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+            .try_update(Relaxed, Relaxed, |left| left.checked_sub(1))
             .is_ok()
     }
 }

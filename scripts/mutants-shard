@@ -43,7 +43,7 @@ mkdir -p "$out"
 # which took over 900 seconds on a 4-core runner for the reader and the writer;
 # later mutants rebuild only the package.
 timeout --signal=INT --kill-after=60 "$((minutes * 60))" \
-  cargo mutants --in-place -p "$package" --shard "$shard" \
+  scripts/cargo mutants --in-place -p "$package" --shard "$shard" \
   --baseline=skip --timeout 300 --build-timeout 2700 \
   --output "$out" "${args[@]}"
 code=$?

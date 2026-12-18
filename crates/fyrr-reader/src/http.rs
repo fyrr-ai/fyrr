@@ -411,6 +411,7 @@ struct Call {
 /// without one, and puts the tool call it parses into its extensions. 413 for
 /// a body over `MAX_REQUEST_BYTES` and 408 for one slower than `IO_TIMEOUT` or
 /// a deadline already past.
+#[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
 async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Response> {
     let (mut parts, body) = request.into_parts();
     let bytes =
@@ -704,6 +705,7 @@ async fn accounted(mut request: Request, next: Next) -> Response {
     )
 }
 /// Only the configured query route can install this access marker.
+#[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
 async fn admit_public(state: &HttpState, call: Call) -> Result<Request, Response> {
     timeout_at(call.deadline, spend(state, "public"))
         .await?
@@ -717,6 +719,7 @@ async fn admit_public(state: &HttpState, call: Call) -> Result<Request, Response
 /// response. A cancellation takes a control slot before authentication.
 /// Refuse invalid envelopes after admitting the caller and before acting
 /// on the message.
+#[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
 async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<Request, Response> {
     let deadline = call.deadline;
     let token = bearer(&call.parts.headers);
@@ -810,6 +813,7 @@ async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<
 }
 /// The caller that `token` authenticates in `namespace`: an API key on a reader
 /// whose configuration declares API keys, an OIDC token otherwise.
+#[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
 async fn authenticate(
     state: &HttpState,
     token: Option<&str>,
@@ -887,6 +891,7 @@ fn refusal(state: &HttpState, api_key: bool, code: ReaderError) -> Response {
 /// consulted for them. Whatever then keeps a caller out of a namespace,
 /// including that it does not exist or has no content, is answered as a
 /// caller its identity does not bind.
+#[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
 async fn open_named(
     state: &HttpState,
     subject: &crate::auth::AuthenticatedSubject,
@@ -1609,6 +1614,7 @@ pub(crate) async fn accept(
     Ok(())
 }
 
+#[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
 async fn timeout_at<T>(
     deadline: tokio::time::Instant,
     future: impl std::future::Future<Output = T>,

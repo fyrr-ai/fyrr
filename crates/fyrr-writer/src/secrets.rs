@@ -154,12 +154,11 @@ fn open_validated(
     // A validated ciphertext has an even number of lowercase hex digits.
     // Decode without checking the alphabet again for each pair.
     let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+    let (pairs, _) = envelope.ciphertext.as_bytes().as_chunks::<2>();
     let mut bytes = SecretBytes(
-        envelope
-            .ciphertext
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|pair| digit(pair[0]) << 4 | digit(pair[1]))
+        pairs
+            .iter()
+            .map(|&[hi, lo]| digit(hi) << 4 | digit(lo))
             .collect::<Vec<_>>(),
     );
     let plaintext = key

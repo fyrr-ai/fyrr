@@ -970,12 +970,12 @@ async fn put_once(job: &Job, payload: PutPayload) -> std::result::Result<Outcome
 async fn may_write(job: &Job) -> std::result::Result<bool, ()> {
     #[cfg(test)]
     tests::before_put(&job.path).await;
-    if job.cancelled() || gone(&job.target).await.map_err(drop)? {
-        return Ok(false);
-    }
+    let allowed = !job.cancelled() && !gone(&job.target).await.map_err(drop)?;
     #[cfg(test)]
-    tests::after_check(&job.path).await;
-    Ok(true)
+    if allowed {
+        tests::after_check(&job.path).await;
+    }
+    Ok(allowed)
 }
 
 /// Whether the namespace of `target` is gone for its jobs: no head, a head of
@@ -1387,8 +1387,7 @@ pub(crate) async fn finished(target: &Target) -> Tally {
     state()
         .tallies
         .remove(&space)
-        .map(|(tally, _)| tally)
-        .unwrap_or_default()
+        .map_or_default(|(tally, _)| tally)
 }
 
 async fn until(done: impl Fn(&State) -> bool) {

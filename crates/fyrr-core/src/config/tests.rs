@@ -169,8 +169,7 @@ fn a_key_the_schema_does_not_list_is_refused() {
         }
         let known: Vec<&String> = node["properties"]
             .as_object()
-            .map(|properties| properties.keys().collect())
-            .unwrap_or_default();
+            .map_or_default(|properties| properties.keys().collect());
         assert_eq!(
             node.get("additionalProperties"),
             Some(&Json::Bool(false)),

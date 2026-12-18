@@ -58,7 +58,7 @@ pub(crate) async fn build(
     let mut inputs = inputs.to_vec();
     inputs.retain(|input| !retired(input, policy));
     let gate = recovery.filter(|r| r.accepted_at.is_none());
-    let running = gate.map(|_| running(config)).unwrap_or_default();
+    let running = gate.map_or_default(|_| running(config));
     // The permission reads that clear, by the index of their first envelope.
     let clearing_reads = match gate {
         Some(gate) => clearing(envelopes, &|entry| {
