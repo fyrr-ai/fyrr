@@ -185,6 +185,33 @@ fn sidecar(location: &Path, root: &Path) -> bool {
     crate::sidecars::is_sidecar(&fyrr_storage::relative_path(location, root))
 }
 
+/// Whether `relative` (directly under a namespace root) matches the exact
+/// `.conditional-delete-probe-<pid>-<nanos>-<seq>` marker written by
+/// `fyrr_storage::conditional::probe`.
+pub(super) fn is_conditional_delete_probe(relative: &str) -> bool {
+    let Some(rest) = relative.strip_prefix(".conditional-delete-probe-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let valid = |part: Option<&str>| {
+        part.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    };
+    valid(parts.next()) && valid(parts.next()) && valid(parts.next()) && parts.next().is_none()
+}
+
+/// Whether `object` is an orphaned conditional-delete probe older than
+/// `2 * ttl` (headroom for client/server clock skew above the probe's 15 s
+/// timeout), safe to ignore in export verification or remove as debris.
+pub(super) fn stale_conditional_delete_probe(
+    object: &object_store::ObjectMeta,
+    root: &Path,
+    ttl: std::time::Duration,
+) -> bool {
+    is_conditional_delete_probe(&fyrr_storage::relative_path(&object.location, root))
+        && chrono::Duration::from_std(ttl * 2)
+            .is_ok_and(|age| object.last_modified + age < fyrr_core::clock::now())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ClearToCreate {
     /// No live `head.json` was listed; remove these headless sidecars first.
@@ -208,11 +235,12 @@ async fn clear_to_create(
     {
         return Ok(ClearToCreate::HeadExists);
     }
+    let ttl = fyrr_storage::lease_ttl();
     let mut debris = Vec::new();
-    for object in listed.iter().map(|object| &object.location) {
-        if sidecar(object, root) {
-            debris.push(object.clone());
-        } else if !own.contains(object) {
+    for object in &listed {
+        if sidecar(&object.location, root) || stale_conditional_delete_probe(object, root, ttl) {
+            debris.push(object.location.clone());
+        } else if !own.contains(&object.location) {
             return Err(WriterError::NamespaceDeleting);
         }
     }
@@ -641,10 +669,22 @@ async fn verify_export(
     export: &std::path::Path,
 ) -> Result<BTreeSet<Path>> {
     // Sidecars are derived from verified files: no export lists them, and
-    // one may land while this runs ([`crate::sidecars`]).
-    let derived = |location: &Path| sidecar(location, root);
+    // one may land while this runs ([`crate::sidecars`]). Stale orphaned S3
+    // conditional-delete probes are likewise ignored; fresh probes are active
+    // and return retryable `NamespaceDeleting` instead of `ExportInvalid`.
+    let ttl = fyrr_storage::lease_ttl();
+    let derived = |object: &object_store::ObjectMeta| {
+        sidecar(&object.location, root) || stale_conditional_delete_probe(object, root, ttl)
+    };
+    let fresh_probe = |object: &object_store::ObjectMeta| {
+        is_conditional_delete_probe(&fyrr_storage::relative_path(&object.location, root))
+            && !stale_conditional_delete_probe(object, root, ttl)
+    };
     let mut objects: Vec<_> = store.list(Some(root)).try_collect().await?;
-    objects.retain(|object| !derived(&object.location));
+    if objects.iter().any(fresh_probe) {
+        return Err(WriterError::NamespaceDeleting);
+    }
+    objects.retain(|object| !derived(object));
     let verified: BTreeMap<_, _> = objects
         .iter()
         .filter(|object| {
@@ -694,12 +734,15 @@ async fn verify_export(
     // A worker stalled past lease expiry may finish an already admitted PUT.
     // Its immutable envelope must be included in this verified export.
     let current: Vec<_> = store.list(Some(root)).try_collect().await?;
+    if current.iter().any(fresh_probe) {
+        return Err(WriterError::NamespaceDeleting);
+    }
     let current: BTreeMap<_, _> = current
         .into_iter()
         .filter(|object| {
             object.location != root.clone().join(DELETE_FENCE)
                 && object.location != root.clone().join("head.json")
-                && !derived(&object.location)
+                && !derived(object)
         })
         .map(|object| {
             (
@@ -809,6 +852,16 @@ async fn purge(
             return fence_removed(config).await;
         }
         let objects: Vec<_> = store.list(Some(root)).try_collect().await?;
+        let mut stale_probes = BTreeSet::new();
+        for object in &objects {
+            if is_conditional_delete_probe(&fyrr_storage::relative_path(&object.location, root)) {
+                if stale_conditional_delete_probe(object, root, ttl) {
+                    stale_probes.insert(object.location.clone());
+                } else {
+                    return Err(WriterError::NamespaceDeleting);
+                }
+            }
+        }
         let rest: Vec<_> = objects
             .into_iter()
             .map(|object| object.location)
@@ -833,9 +886,10 @@ async fn purge(
         {
             return Err(WriterError::NamespaceDeleting);
         }
-        // A sidecar needs no export, and one that a job wrote late is removed
-        // like any other, also once the prefix has settled.
-        let kept: Vec<_> = rest.iter().filter(|key| !sidecar(key, root)).collect();
+        // A sidecar or stale conditional-delete probe needs no export, and is
+        // removed like any other debris, also once the prefix has settled.
+        let ignorable = |key: &Path| sidecar(key, root) || stale_probes.contains(key);
+        let kept: Vec<_> = rest.iter().filter(|key| !ignorable(key)).collect();
         if verified.is_some_and(|keys| kept.iter().any(|key| settled || !keys.contains(key))) {
             return Err(WriterError::ExportInvalid);
         }
@@ -851,7 +905,7 @@ async fn purge(
         if !kept.is_empty()
             && last
                 .iter()
-                .filter(|key| !sidecar(key, root))
+                .filter(|key| !ignorable(key))
                 .eq(kept.iter().copied())
         {
             return Err(WriterError::NamespaceDeleting);
@@ -1271,6 +1325,75 @@ pub(crate) mod tests {
             let _ = std::fs::remove_dir_all(root);
             std::fs::remove_dir_all(export).unwrap();
         }
+
+        // Orphaned `.conditional-delete-probe-<pid>-<nanos>-<seq>` markers:
+        // fresh probes are protected (`NamespaceDeleting`), stale probes (> 2 * ttl)
+        // are ignored by export verification and cleaned up by `purge` and `create_in`,
+        // while non-matching foreign objects still fail with `ExportInvalid`.
+        let (config, root) = crate::lease::tests::created("export-stale-probe").await;
+        let (store, ns) = namespace_store(&config).unwrap();
+        let export = export_of(&root, &config.namespace.name);
+        let probe_rel = ".conditional-delete-probe-42-1000-0";
+        let probe_path = ns.clone().join(probe_rel);
+        store.put(&probe_path, "probe".into()).await.unwrap();
+        assert_eq!(
+            delete_in(&config, store.clone(), &ns, Some(&export), None)
+                .await
+                .unwrap_err(),
+            WriterError::NamespaceDeleting,
+            "fresh probe must be protected, not treated as ExportInvalid"
+        );
+        let probe_disk = root
+            .join("namespaces")
+            .join(&config.namespace.name)
+            .join(probe_rel);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&probe_disk)
+            .unwrap()
+            .set_modified(std::time::SystemTime::from(
+                fyrr_core::clock::now() - chrono::Duration::seconds(180),
+            ))
+            .unwrap();
+        // A non-matching name with the prefix must still fail export verification.
+        let bogus = ns.clone().join(".conditional-delete-probe-not-valid");
+        store.put(&bogus, "bogus".into()).await.unwrap();
+        assert_eq!(
+            delete_in(&config, store.clone(), &ns, Some(&export), None)
+                .await
+                .unwrap_err(),
+            WriterError::ExportInvalid
+        );
+        store.delete(&bogus).await.unwrap();
+        delete_in(&config, store.clone(), &ns, Some(&export), None)
+            .await
+            .unwrap();
+        let left: Vec<_> = store.list(Some(&ns)).try_collect().await.unwrap();
+        assert!(left.is_empty(), "stale probe must be purged: {left:?}");
+
+        // Stale probe left alone in an empty prefix does not block `create_in`,
+        // whereas a fresh probe still refuses creation.
+        store.put(&probe_path, "probe".into()).await.unwrap();
+        assert_eq!(
+            create_in(&config, store.as_ref(), &ns, config.namespace_settings())
+                .await
+                .unwrap_err(),
+            WriterError::NamespaceDeleting
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&probe_disk)
+            .unwrap()
+            .set_modified(std::time::SystemTime::from(
+                fyrr_core::clock::now() - chrono::Duration::seconds(180),
+            ))
+            .unwrap();
+        create_in(&config, store.as_ref(), &ns, config.namespace_settings())
+            .await
+            .unwrap();
+        assert!(store.head(&probe_path).await.is_err());
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::remove_dir_all(export).unwrap();
     }
 
     /// An export whose copy of an object differs from it in its last byte, or in

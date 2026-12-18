@@ -460,9 +460,8 @@ async fn prepare_destination(
             // marker directly under `root`; clean it once older than 2 × claim TTL (leaving
             // headroom for client/server clock skew above the probe's 15 s timeout), while
             // leaving fresh probes untouched.
-            let stale_probe = relative.starts_with(".conditional-delete-probe-")
-                && chrono::Duration::from_std(claim.ttl * 2)
-                    .is_ok_and(|age| object.last_modified + age < fyrr_core::clock::now());
+            let stale_probe =
+                super::namespace::stale_conditional_delete_probe(&object, root, claim.ttl);
             if !DEBRIS.iter().any(|dir| relative.starts_with(dir))
                 && !crate::sidecars::is_sidecar(&relative)
                 && !stale_probe
