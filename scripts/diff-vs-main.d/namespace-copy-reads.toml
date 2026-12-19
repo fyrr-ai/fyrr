@@ -149,7 +149,7 @@ match = '^write [0-5] \| request (?:GET|PUT) ok dataset\.lance/_indices/\{uuid\}
 why = "No bitmap pages for project, author or labels and no timestamp B-tree pages."
 
 [[expect]]
-match = '^write 0 \| requests by kind (?:GET dataset\.lance: 59 -> 43|HEAD dataset\.lance: 59 -> 39|PUT dataset\.lance: 53 -> 36)$'
+match = '^write 0 \| requests by kind (?:GET dataset\.lance: 57 -> 41|HEAD dataset\.lance: 59 -> 39|PUT dataset\.lance: 53 -> 36)$'
 why = "The initial publication builds four fewer indexes."
 
 [[expect]]
@@ -157,7 +157,7 @@ match = '^write [1-5] \| requests by kind PUT dataset\.lance: 23 -> 18$'
 why = "Each append skips five index files."
 
 [[expect]]
-match = '^(?:write 1 \| requests by kind GET dataset\.lance: 35 -> 31|write 2 \| requests by kind GET dataset\.lance: 41 -> 37|write 3 \| requests by kind GET dataset\.lance: 38 -> 34|write 4 \| requests by kind GET dataset\.lance: 39 -> 34|write 5 \| requests by kind GET dataset\.lance: 40 -> 36)$'
+match = '^(?:write 1 \| requests by kind GET dataset\.lance: 33 -> 29|write 2 \| requests by kind GET dataset\.lance: 39 -> 35|write 3 \| requests by kind GET dataset\.lance: 36 -> 32|write 4 \| requests by kind GET dataset\.lance: 37 -> 32|write 5 \| requests by kind GET dataset\.lance: 38 -> 34)$'
 why = "Appending skips lookup reads for the four omitted indexes."
 
 [[expect]]

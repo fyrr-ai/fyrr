@@ -164,7 +164,7 @@ pub(crate) async fn reconcile(
     let (roots, rows): (Vec<String>, Vec<_>) = selected.into_iter().unzip();
     Ok(Some((
         deleted(&envelope.source_id, &roots),
-        write_rows(config, rows).await?,
+        write_rows(config, rows, None).await?,
         false,
     )))
 }

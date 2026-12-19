@@ -65,6 +65,24 @@ why = "the eight plain writes of one publication are one Lance commit"
 match = '^(mixed: answer 7|stop the writer at the end) \| state\.history: \[(.*)"#2 \+9( rows=9 [^"]*)"(.*)"#5 \+8( rows=12 [^"]*)"\] -> \[\2"#2 \+2\3"\4"#5 \+[5-7]\5"\]$'
 why = "the eight plain writes are one Lance commit; the mixed run is one per write that reads what is stored and one per run of plain writes between them (+5 to +7 by arrival order), fewer than main's one per write (+8)"
 
+# Disjoint per-ID conditions and patches can share the steps on either
+# side of delete_where. Keep the two sets of rows and the filter separate.
+[[expect]]
+match = '^(mixed: answer 7|stop the writer at the end) \| state\.history: \[(.*)"#5 \+5( rows=12 deletions=0 [^"]*)"\] -> \[\2"#5 \+4\3"\]$'
+why = "The patch shares a data commit with the other disjoint changes after the filter. All publications and rows are unchanged."
+
+[[expect]]
+match = '^mixed: answer 0 \| request (GET ok|HEAD ok|HEAD not_found|PUT ok|LIST ok) dataset\.lance/(_versions(/((2[1-4]|\{hex\})\.manifest|latest_version_hint\.json))?|_transactions/22-\{uuid\}\.txn): (1 -> 0|2 -> [01]|3 -> 2|5 -> 4|8 -> 7|13 -> 11)$'
+why = "One fewer private Lance version, transaction and associated version checks."
+
+[[expect]]
+match = '^mixed: answer 0 \| request GET ok dataset\.lance/data/\{hex\}\.lance: (60 -> 63|37 -> 38)$'
+why = "The combined step changes which ranges the scans read. The total GET count falls on both stores."
+
+[[expect]]
+match = '^mixed: answer 0 \| requests by kind (GET dataset\.lance: (141 -> 140|105 -> 103)|HEAD dataset\.lance: (37 -> 31|17 -> 13)|LIST dataset\.lance: 8 -> 7|PUT dataset\.lance: (38 -> 35|33 -> 31))$'
+why = "The local and RustFS totals include the saved version and all data reads."
+
 [[expect]]
 match = '^the dead writer \| events\[0\]: "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest" -> "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest"$'
 why = "the same first version of the four writes' publication, at a lower number: the eight writes before it left fewer versions"
@@ -435,3 +453,23 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(eight: answer 0 \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 10 -> 9|stop the restarted writer \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 6 -> 5|mixed: answer 0 \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 11 -> 10)$'
 why = "The committer already read the same policy generation under this lease."
+
+[[expect]]
+match = '^(stop the restarted writer \| request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 9 -> 7|mixed: answer 0 \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 10 -> 8|requests by kind GET dataset\.lance: (141 -> 139|105 -> 103)))$'
+why = "The new segment's partition count shares its small index file across three reads."
+
+[[expect]]
+match = '^(?:eight|mixed): answer 0 \| request (?:(?:GET|HEAD|PUT) ok|HEAD not_found) dataset\.lance/_(?:versions/\d+\.manifest|transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
+why = "Only the version in the object key moves. The per-method totals are checked separately."
+
+[[expect]]
+match = '^(?:eight: answer 7|mixed: answer 7|stop the writer at the end) \| state\.history: \["#1 \+12 (rows=1 deletions=0 ".*) -> \["#1 \+8 \1$'
+why = "A first API publication uses six built-in index commits instead of ten. Later versions move back by four."
+
+[[expect]]
+match = '^(?:stop the restarted writer|mixed: answer 0) \| request (?:GET|PUT) ok dataset\.lance/_indices/\{uuid\}/(?:bitmap_page_lookup\.lance: (?:14 -> 8|21 -> 12|6 -> 3)|page_lookup\.lance: (?:4 -> 2|6 -> 3|2 -> 1)|page_data\.lance: 2 -> 1)$'
+why = "The four empty metadata fields need no bitmap or timestamp index pages."
+
+[[expect]]
+match = '^(?:stop the restarted writer \| requests by kind PUT dataset\.lance: 26 -> 21|mixed: answer 0 \| requests by kind (?:GET dataset\.lance: 138 -> 124|PUT dataset\.lance: 35 -> 30))$'
+why = "Each append writes five fewer index files and skips lookups in the omitted indexes."

@@ -185,8 +185,11 @@ $0.0000032.
 A sync or commit with work writes envelopes, Lance data and index files, a
 manifest and the head. A commit that appends a vector segment checks the
 format, metric and type of every live segment. The two opens share a single
-`GET` when Lance reads the whole immutable `index.idx` up to 64 KiB. Larger
-files and ranges keep their original reads. The writer reuses the
+`GET` when Lance reads the whole immutable `index.idx` up to 64 KiB.
+When the writer opens a new segment to count its partitions for publication,
+the three reads of that same small file share one separate `GET`. The bytes
+are discarded after that open. Larger files and ranges keep their original
+reads. The writer reuses the
 manifest it just published for the receipt when the manifest fits its cache.
 
 When a vector index exceeds 64 live segments, `writer serve` schedules a
@@ -228,6 +231,8 @@ When a caller already has several changes that can be published together,
 send them in [one request](http-api.md#write-documents). A batch shares the
 lease, publication and index updates. Its changes succeed or fail together.
 Avoid adding a wait for more rows when a change must be visible immediately.
+See [ready updates](investigations/write-latency.md#ready-updates) for
+requests per changed row with serial and concurrent senders.
 
 For retries of older revisions, use [conditions](http-api.md#write-documents)
 to skip changes that no longer apply. When every change in a group is skipped

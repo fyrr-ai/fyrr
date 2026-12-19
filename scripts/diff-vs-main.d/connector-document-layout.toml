@@ -173,5 +173,5 @@ match = '^commit [23] \| request GET ok dataset\.lance/_indices/\{uuid\}/auxilia
 why = "The same main binary reads the auxiliary index three or four times on append (#1098)."
 
 [[expect]]
-match = '^(?:commit 2 \| requests by kind GET dataset\.lance: (?:107 -> 108|108 -> 107)|commit 3 \| requests by kind GET dataset\.lance: (?:124 -> 125|125 -> 124))$'
+match = '^(?:commit 2 \| requests by kind GET dataset\.lance: (?:103 -> 104|104 -> 103)|commit 3 \| requests by kind GET dataset\.lance: (?:120 -> 121|121 -> 120))$'
 why = "The append total includes the single variable auxiliary index read (#1098)."

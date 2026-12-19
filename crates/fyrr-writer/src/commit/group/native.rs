@@ -240,6 +240,15 @@ impl<'a> ContentWork<'a> {
         // roots, and each envelope writes its own rows, as before.
         let mut roots = BTreeMap::<&str, Vec<String>>::new();
         let mut fragments = Vec::new();
+        // Lance keys the live store by its wrapper and resolved options.
+        // Ambient credentials are absent from that key.
+        let session = (config.namespace.settings.write_api.is_some()
+            && config.storage.access_key_id.is_some()
+            && matches!(
+                config.storage.backend(),
+                Some(fyrr_core::config::StorageBackend::S3 { .. })
+            ))
+        .then(|| ds.session());
         for run in crate::apply::StepState::runs(step) {
             lease.head().await?;
             let mut state = crate::apply::StepState::read(config, ds, run).await?;
@@ -275,7 +284,7 @@ impl<'a> ContentWork<'a> {
                     .entry(&envelope.source_id)
                     .or_default()
                     .extend(changed);
-                fragments.extend(crate::apply::write_rows(config, rows).await?);
+                fragments.extend(crate::apply::write_rows(config, rows, session.clone()).await?);
             }
         }
         roots.retain(|_, roots| !roots.is_empty());
@@ -442,8 +451,10 @@ impl<'a> ContentWork<'a> {
     }
 }
 
-/// The changes of a group: one for a connector group; for the API, one for
-/// each write that reads what is stored, and one for each run of the others.
+/// `content_groups` already separates writes to the same (source, root).
+/// A patch or condition by ID reads only its own roots, so it can share
+/// the step. A filter may observe or change any other root. Give it its
+/// own step between the writes it must see and those that must see it.
 fn api_steps<'a>(group: &'a [&'a PreparedEnvelope], api: bool) -> Vec<&'a [&'a PreparedEnvelope]> {
     if !api {
         return vec![group];
@@ -451,7 +462,7 @@ fn api_steps<'a>(group: &'a [&'a PreparedEnvelope], api: bool) -> Vec<&'a [&'a P
     let mut steps = Vec::new();
     let mut start = 0;
     for (at, envelope) in group.iter().enumerate() {
-        if !reads_stored(envelope) {
+        if matches!(&envelope.payload, EnvelopePayload::Content(p) if p.filter_writes.is_none()) {
             continue;
         }
         if start < at {
@@ -464,21 +475,6 @@ fn api_steps<'a>(group: &'a [&'a PreparedEnvelope], api: bool) -> Vec<&'a [&'a P
         steps.push(&group[start..]);
     }
     steps
-}
-
-/// Whether a write of the API reads what is stored when it is applied.
-fn reads_stored(envelope: &PreparedEnvelope) -> bool {
-    match &envelope.payload {
-        EnvelopePayload::Content(payload) => {
-            payload.filter_writes.is_some()
-                || payload.documents.iter().any(|document| {
-                    document.patch.is_some()
-                        || document.condition.is_some()
-                        || document.expected_prior_revision.is_some()
-                })
-        }
-        _ => true,
-    }
 }
 
 #[cfg(test)]
@@ -510,11 +506,9 @@ mod tests {
         envelope
     }
 
-    /// A write of the API that reads what is stored (a condition, an expected
-    /// prior revision, a filter write) is a change of its own; the writes
-    /// between such writes are one change; a connector group is one.
+    /// Only filter writes can reach outside the group's disjoint document IDs.
     #[test]
-    fn a_write_that_reads_what_is_stored_is_a_change_of_its_own() {
+    fn only_filters_need_their_own_step_in_a_disjoint_api_group() {
         let plain = content(|_| {});
         let condition = content(|payload| {
             payload.documents[0].condition = Some(
@@ -540,17 +534,15 @@ mod tests {
                 patch: None,
             }));
         });
-        let group = [
-            &plain, &plain, &condition, &plain, &prior, &prior, &plain, &plain, &filter,
-        ];
+        let group = [&plain, &condition, &prior, &filter, &condition, &plain];
         let lengths = |api| {
             api_steps(&group, api)
                 .iter()
                 .map(|step| step.len())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(lengths(true), [2, 1, 1, 1, 1, 2, 1]);
-        assert_eq!(lengths(false), [9]);
+        assert_eq!(lengths(true), [3, 1, 2]);
+        assert_eq!(lengths(false), [6]);
         assert_eq!(api_steps(&[&condition], true).len(), 1);
     }
 

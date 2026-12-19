@@ -189,3 +189,124 @@ After 1,000 single-row writes the served version had 27 fragments,
 With a 50,000-row request, the two refusal probes took a median 1,380 ms
 after scanning and 3,346 ms after binding (three samples each). Both
 measurements include transport and authorization.
+
+## Ready updates
+
+If the caller already has multiple independent changes, submit them together.
+Each request shares publication, lease and index work. This changes when the
+rows become visible together. Keep ordered changes separate and send an
+atomic change in one request. The [write API](../http-api.md#write-documents)
+and its retry rules are unchanged.
+
+Run with the Python client's dependencies installed. Use a fresh prefix per
+run. The script creates one under `FYRR_BENCH_S3_URI` for `--storage s3`.
+Remove the benchmark data afterwards.
+
+```sh
+export FYRR_FIXTURE_ID="ready-$$"
+scripts/s3-fixture start
+trap 'scripts/s3-fixture stop' EXIT
+eval "$(scripts/s3-fixture env)"
+for size in 1 10 20; do
+  scripts/bench-write --storage fixture --ready-updates 140 --rows-per-post "$size"
+done
+scripts/bench-write --storage fixture --ready-updates 160 --rows-per-post 1 --in-flight 8
+scripts/bench-write --storage fixture --ready-updates 160 --rows-per-post 80
+for size in 10 20 80 160 700; do
+  scripts/bench-write --storage fixture --ready-updates 700 --rows-per-post "$size"
+done
+```
+
+The same full test binary (`440e688bc`, two writer threads) seeded 1,000
+documents in each run. Each update replaced one distinct ID's text and
+128-dimensional vector. The write timer includes Python SDK batching and
+HTTP through the last response in each wave. A wave contains up to
+`--in-flight` requests. Before the next wave, a strong fetch checked every
+changed ID, text and revision. The revision covers the text, not the vector.
+Setup and verification are outside the write timer. The script also checks
+the final count of 1,000 outside the measurement window.
+
+Operations count storage wrapper calls from after warm-up through the last
+verification, including overlapping maintenance. Later background work is
+excluded. A wrapper call can cover multiple HTTP requests. Costs depend on
+request type, transfer and retries. The measurements describe this workload
+on a shared host. Separate runs overlapped and network latency varied.
+
+### RustFS
+
+The 140-change rows show medians of three serial runs per setting in varying
+order. All changed rows passed verification. GET, HEAD, LIST and PUT are writer
+operations per changed row. The last column counts reader GETs per changed
+row. Maintenance counts completed index merges and compactions.
+
+| Changes | Rows/POST | Write s | POST p50 ms | Merges / compactions | GET | HEAD | LIST | PUT | Reader GET |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 140 | 1 | 91.70 | 617 | 6 / 2 | 80.83 | 5.81 | 5.36 | 26.89 | 17.54 |
+| 140 | 10 | 2.46 | 170 | 0 / 0 | 4.68 | 0.50 | 0.50 | 2.60 | 3.55 |
+| 140 | 20 | 1.09 | 153 | 0 / 0 | 2.17 | 0.25 | 0.25 | 1.30 | 2.80 |
+
+With 160 updates, eight concurrent single-row requests per wave let the
+writer group publications itself. Across three runs per setting in varying
+order, the median write time was 10.55 s and the median writer count was
+4,416 operations. Two serial requests of 80 took 0.28 s and 156 operations.
+Including one strong fetch per change gave 13.87 s and 1.12 s respectively.
+In a separate check we held both processes open for another 65 s after the
+final count. Including that interval took the writer from 4,417 to 5,710
+operations for single rows and from 372 to 454 for batches of 80. The writer
+completed three index merges in each case and four vs one compaction.
+Maintenance can fall on either side of the last response.
+
+### Sustained updates on RustFS
+
+We varied the request size and concurrency for the same 700 changes. Each
+run verified 700 revisions and ended with 1,000 documents. The first two
+runs both crossed the index merge threshold. The p50 is per wave in ms.
+
+| Rows/POST | In flight | Write s | p50 | Merges / compactions | Writer ops | GET/row | HEAD/row | LIST/row | PUT/row | Reader GET/row |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 8 | 121.19 | 1,303 | 6 / 6 | 22,479 | 22.73 | 1.36 | 1.24 | 6.79 | 6.00 |
+| 10 | 1 | 25.64 | 315 | 3 / 1 | 8,452 | 8.27 | 0.58 | 0.54 | 2.69 | 3.56 |
+| 20 | 1 | 7.60 | 197 | 0 / 0 | 3,263 | 2.86 | 0.25 | 0.25 | 1.30 | 2.76 |
+| 80 | 1 | 1.38 | 153 | 0 / 0 | 724 | 0.57 | 0.06 | 0.06 | 0.33 | 2.21 |
+| 80 | 2 | 1.23 | 266 | 3 / 1 | 927 | 0.72 | 0.10 | 0.12 | 0.37 | 2.23 |
+| 80 | 4 | 0.77 | 295 | 3 / 2 | 770 | 0.61 | 0.08 | 0.10 | 0.30 | 2.19 |
+| 160 | 1 | 0.92 | 174 | 3 / 1 | 690 | 0.53 | 0.08 | 0.10 | 0.27 | 2.17 |
+| 700 | 1 | 0.35 | 350 | 3 / 1 | 347 | 0.26 | 0.05 | 0.07 | 0.12 | 2.08 |
+
+Prefer increasing the batch size first. Sending four requests of 80 at a
+time was faster than sending one at a time but used more operations. The
+SDK leaves concurrency to the caller. The concurrent runs used disjoint IDs.
+
+In a separate payload check with 1,024-dimensional vectors and about 4.2 kB
+of UTF-8 text per row, ten rows per POST took 27.93 s and 8,516 operations.
+Increasing to 160 took 1.92 s and 683 operations with the same three merges
+and one compaction. With 1,000 such rows the SDK's default 8 MiB bound
+produced two requests. All 1,000 revisions matched.
+
+### AWS S3
+
+In `eu-west-1` we compared both serial requests and concurrent single-row
+requests with batches. Each row is one run. All changed documents passed
+verification. No run below completed an index merge or compaction.
+
+| Changes | Rows/POST | In flight | Write s | With checks s | All writer ops | GET/row | HEAD/row | LIST/row | PUT/row | Reader GET/row |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 40 | 1 | 1 | 268.62 | 358.65 | 3,936 | 59.625 | 6.100 | 6.275 | 26.275 | 18.325 |
+| 40 | 20 | 1 | 10.69 | 18.44 | 279 | 3.500 | 0.625 | 1.250 | 1.475 | 2.925 |
+| 60 | 1 | 1 | 340.64 | 451.04 | 6,459 | 69.650 | 6.050 | 5.717 | 26.150 | 17.383 |
+| 60 | 10 | 1 | 29.24 | 43.69 | 597 | 5.233 | 0.750 | 1.167 | 2.717 | 3.633 |
+| 160 | 1 | 8 | 244.60 | 313.79 | 4,440 | 17.881 | 1.450 | 1.488 | 6.900 | 6.131 |
+| 160 | 80 | 1 | 10.13 | 32.32 | 254 | 0.800 | 0.119 | 0.281 | 0.356 | 2.238 |
+| 160 | 160 | 1 | 6.60 | 27.43 | 183 | 0.556 | 0.106 | 0.256 | 0.194 | 2.131 |
+
+Totals include three DELETE_STREAM, one LIST_DELIMITER and one LIST_OFFSET
+per run. At 40 changes the longest single-row POST took 33.1 s. The two
+larger requests took 4.84 and 5.85 s. These small samples measure throughput
+for ready changes. They cannot establish tail latency or a speedup for an
+individual request.
+
+The 40-change runs used the default 10 s read deadline. Two other trials
+(60 serial and 160 concurrent changes) stopped on a verification read with
+`408 deadline_exceeded`. We excluded those trials. The 60- and 160-change
+comparisons used a fresh namespace per run, a 60 s read deadline and a final
+strong count of 1,000 in each case.

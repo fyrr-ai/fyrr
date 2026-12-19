@@ -124,15 +124,15 @@ match = '^(?:seed|plain|infers|plain again|creates a namespace) \| request (?:GE
 why = "No bitmap pages for project, author or labels and no timestamp B-tree pages."
 
 [[expect]]
-match = '^seed \| requests by kind (?:GET dataset\.lance: 59 -> 43|HEAD dataset\.lance: 59 -> 39|PUT dataset\.lance: 53 -> 36)$'
+match = '^seed \| requests by kind (?:GET dataset\.lance: 57 -> 41|HEAD dataset\.lance: 59 -> 39|PUT dataset\.lance: 53 -> 36)$'
 why = "The initial publication builds four fewer indexes."
 
 [[expect]]
-match = '^creates a namespace \| requests by kind (?:GET namespaces: 67 -> 51|HEAD namespaces: 59 -> 39|PUT namespaces: 60 -> 43)$'
+match = '^creates a namespace \| requests by kind (?:GET namespaces: 65 -> 49|HEAD namespaces: 59 -> 39|PUT namespaces: 60 -> 43)$'
 why = "A new namespace builds four fewer indexes."
 
 [[expect]]
-match = '^(?:plain \| requests by kind GET dataset\.lance: 35 -> 31|plain again \| requests by kind GET dataset\.lance: 40 -> 35|plain(?: again)? \| requests by kind PUT dataset\.lance: 23 -> 18|infers \| requests by kind (?:GET dataset\.lance: 45 -> 41|PUT dataset\.lance: 26 -> 21))$'
+match = '^(?:plain \| requests by kind GET dataset\.lance: 33 -> 29|plain again \| requests by kind GET dataset\.lance: 38 -> 33|plain(?: again)? \| requests by kind PUT dataset\.lance: 23 -> 18|infers \| requests by kind (?:GET dataset\.lance: 43 -> 39|PUT dataset\.lance: 26 -> 21))$'
 why = "Each append skips metadata lookup reads and five page writes."
 
 [[expect]]
@@ -162,3 +162,11 @@ why = "The writer checks the live head and reuses the served manifest for the st
 [[expect]]
 match = '^((seed|plain) \| request GET ok policy/1-\{hex\}\.json: 3 -> 2|(infers|plain again) \| request GET ok policy/2-\{hex\}\.json: 3 -> 2|(seed|plain|plain again) \| requests by kind GET policy: 3 -> 2|infers \| requests by kind GET policy: 5 -> 4|creates a namespace \| (request GET ok namespaces/diff-created/policy/1-\{hex\}\.json: 3 -> 2|requests by kind GET namespaces: 68 -> 67))$'
 why = "The committer already read the same policy generation under this lease."
+
+[[expect]]
+match = '^((seed|plain|infers|plain again) \| request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: (3 -> 1|5 -> 3|6 -> 4|7 -> 5)|creates a namespace \| request GET ok namespaces/diff-created/dataset\.lance/_indices/\{uuid\}/index\.idx: 3 -> 1)$'
+why = "The new vector segment shares one download across the three opens for its partition count."
+
+[[expect]]
+match = '^((seed|plain|infers|plain again) \| requests by kind GET dataset\.lance: (59 -> 57|43 -> 41|35 -> 33|28 -> 26|45 -> 43|34 -> 32|40 -> 38|31 -> 29)|creates a namespace \| requests by kind GET namespaces: (67 -> 65|51 -> 49))$'
+why = "The total falls by the same two index reads on local storage and S3."

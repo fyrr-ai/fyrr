@@ -259,7 +259,7 @@ async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_o
 /// object, as measured, to the configured namespace or to another. A kind that
 /// is not here, a cursor or an envelope, is not asked for. The writes are exact;
 /// the reads are upper bounds, for the first of the writes that are counted, which
-/// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 38 other reads).
+/// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 36 other reads).
 /// `GET other` is the least of three writes: 57 before the identity and the
 /// served manifest were kept by digest, 54 before the prepare of a write took
 /// the digest of its staged file from what it wrote (#1095), 53 before a warm
@@ -267,12 +267,13 @@ async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_o
 /// (#1095), 52 before API batches bypassed staging, 50 before API documents
 /// reused the root index for record and URI lookups, 46 before the two segment
 /// checks shared a read and the receipt reused the published manifest, 42 before
+/// the new segment reused its bytes for the partition count, and 40 before
 /// the writer omitted the four empty connector metadata indexes.
 const API_WRITE_REQUESTS: [(&str, usize); 5] = [
     ("PUT head.json", 3),
     ("PUT other", 19),
     ("GET head.json", 3),
-    ("GET other", 38),
+    ("GET other", 36),
     ("HEAD other", 19),
 ];
 
