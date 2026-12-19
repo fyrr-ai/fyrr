@@ -9,6 +9,7 @@ use futures::{StreamExt, TryStreamExt};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope, chain_position};
+use fyrr_core::layout::NamespaceLayout;
 use fyrr_core::limits::{MAX_ENVELOPE_AGE, VERSION_GRACE};
 use fyrr_core::publication::{ContentManifest, ServingHead};
 use fyrr_storage::{namespace_store, optional_head, pinned};
@@ -331,7 +332,12 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
     for index in served.iter().flat_map(|manifest| &manifest.indexes) {
         *index_segments.entry(&index.name).or_default() += 1;
     }
-    let mut report = serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?});
+    // The Lance dataset and the version the head serves, for an operator's
+    // direct read of it (docs/guides/direct-lance-queries.md).
+    let lance_dataset =
+        NamespaceLayout::new(&config.storage.uri, &config.namespace.name).dataset_uri();
+    let lance_version = head.content.as_ref().map(|p| p.lance_version);
+    let mut report = serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"lance_dataset":lance_dataset,"lance_version":lance_version,"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?});
     if !unsynced.is_empty() {
         report["unsynced_sources"] = serde_json::json!(unsynced);
     }

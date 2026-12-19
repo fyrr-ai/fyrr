@@ -161,7 +161,7 @@ match = '^(?:write 1 \| requests by kind GET dataset\.lance: 33 -> 29|write 2 \|
 why = "Appending skips lookup reads for the four omitted indexes."
 
 [[expect]]
-match = '^stop the writer \| state\.(?:head\.content\.lance_version: 22 -> 18|status\.index_segments\.(?:attributes|author|project|updated_at)_idx: 5 -> -)$'
+match = '^stop the writer \| state\.(?:(?:head\.content|status)\.lance_version: 22 -> 18|status\.index_segments\.(?:attributes|author|project|updated_at)_idx: 5 -> -)$'
 why = "The writer keeps no index segments for proven-empty metadata."
 
 [[expect]]
@@ -181,8 +181,8 @@ match = '^copy \| report\[0\]: \{"bytes": \d+, ("copied": true, "credentials_not
 why = "The copy publishes twenty-five fewer files at a version four lower. Bytes and duration vary."
 
 [[expect]]
-match = '^status of the copy \| report\[0\]: (.*"index_segments": \{)"attributes_idx": 5, "author_idx": 5, ("fts_idx": 5, )"project_idx": 5, ("readers_idx": 5, "root_id_idx": 5, "source_id_idx": 5, "source_type_idx": 5, )"updated_at_idx": 5, ("vector_idx": 5.*) -> \1\2\3\4$'
-why = "Only the four omitted indexes disappear from the copy."
+match = '^status of the copy \| report\[0\]: (.*"index_segments": \{)"attributes_idx": 5, "author_idx": 5, ("fts_idx": 5, )"project_idx": 5, ("readers_idx": 5, "root_id_idx": 5, "source_id_idx": 5, "source_type_idx": 5, )"updated_at_idx": 5, ("vector_idx": 5.*"lance_version": )22(, .*) -> \1\2\3(?:\4)18\5$'
+why = "The copy omits four indexes and serves the same rows four versions earlier."
 
 [[expect]]
 match = '^verify the copy \| report\[0\]: \{"lance_version": 22, "rows": 6, "verified": true\} -> \{"lance_version": 18, "rows": 6, "verified": true\}$'

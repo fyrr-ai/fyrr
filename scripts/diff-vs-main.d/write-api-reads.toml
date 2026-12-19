@@ -136,11 +136,11 @@ match = '^(?:plain \| requests by kind GET dataset\.lance: 33 -> 29|plain again 
 why = "Each append skips metadata lookup reads and five page writes."
 
 [[expect]]
-match = '^status after a write \| (?:answer\.index_segments\.(?:attributes|author|project|updated_at)_idx: 2 -> -|request (?:GET|HEAD) ok dataset\.lance/_versions/(?:10\.manifest: 0 -> 2|14\.manifest: 2 -> 0))$'
+match = '^status after a write \| (?:answer\.lance_version: 14 -> 10|answer\.index_segments\.(?:attributes|author|project|updated_at)_idx: 2 -> -|request (?:GET|HEAD) ok dataset\.lance/_versions/(?:10\.manifest: 0 -> 2|14\.manifest: 2 -> 0))$'
 why = "Status reports the smaller inventory and reads a version four lower."
 
 [[expect]]
-match = '^stop the writer \| state\.(?:head\.content\.lance_version: 20 -> 16|status\.index_segments\.(?:attributes|author|project|updated_at)_idx: 4 -> -)$'
+match = '^stop the writer \| state\.(?:(?:head\.content|status)\.lance_version: 20 -> 16|status\.index_segments\.(?:attributes|author|project|updated_at)_idx: 4 -> -)$'
 why = "The writer keeps no index segments for proven-empty metadata."
 
 [[expect]]

@@ -134,11 +134,11 @@ match = '^(?:first|interrupted batch) \| state\.status\.index_segments\.(?:attri
 why = "Proven-empty metadata has no index segments."
 
 [[expect]]
-match = '^first \| state\.(?:head\.content\.lance_version: 12 -> 8|history: \["#1 v12 rows=1 files=19 deletions=0 "\] -> \["#1 v8 rows=1 files=14 deletions=0 "\])$'
+match = '^first \| state\.(?:(?:head\.content|status)\.lance_version: 12 -> 8|history: \["#1 v12 rows=1 files=19 deletions=0 "\] -> \["#1 v8 rows=1 files=14 deletions=0 "\])$'
 why = "The seed skips four index commits and five index files."
 
 [[expect]]
-match = '^(?:interrupted batch|stop observed writer) \| state\.(?:head\.content\.lance_version: 14 -> 10|history: \["#1 v12 rows=1 files=19 deletions=0 ", "#2 v14 rows=2 files=36 deletions=0 "\] -> \["#1 v8 rows=1 files=14 deletions=0 ", "#2 v10 rows=2 files=26 deletions=0 "\])$'
+match = '^(?:interrupted batch|stop observed writer) \| state\.(?:(?:head\.content|status)\.lance_version: 14 -> 10|history: \["#1 v12 rows=1 files=19 deletions=0 ", "#2 v14 rows=2 files=36 deletions=0 "\] -> \["#1 v8 rows=1 files=14 deletions=0 ", "#2 v10 rows=2 files=26 deletions=0 "\])$'
 why = "The same two rows survive the crash with five fewer files per indexed fragment."
 
 [[expect]]
