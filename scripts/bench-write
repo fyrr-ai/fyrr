@@ -68,7 +68,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I omits it
-from benchlib import Server, free_address, machine, percentile
+from benchlib import (
+    Diagnostics,
+    Server,
+    free_address,
+    machine,
+    peak_rss_mib,
+    percentile,
+    storage_config,
+)
 
 DIMENSIONS = 128
 # (rows per write, writes). The p99 of fewer than 100 writes is their maximum.
@@ -109,43 +117,6 @@ class Rows:
                 % (prefix, n, prefix, n, ",".join(vector))
             )
         return ('{{"upserts":[{}]}}'.format(",".join(encoded))).encode()
-
-
-class Diagnostics:
-    """Object-store operations of one process, counted by method."""
-
-    def __init__(self, path):
-        self.path = path
-        self.seen = 0
-
-    def take(self):
-        lines = self.path.read_text().splitlines() if self.path.exists() else []
-        fresh = collections.Counter(json.loads(line)["method"] for line in lines[self.seen :])
-        self.seen = len(lines)
-        return fresh
-
-
-def storage_config(kind, work):
-    if kind == "local":
-        return 'uri = "file://%s"\n' % (work / "storage")
-    if kind == "fixture":
-        env = os.environ
-        return (
-            'uri = "s3://{}/bench-{}"\nendpoint = "{}"\nallow_http = true\n'
-            'access_key_id = {{ env = "FYRR_TEST_S3_ACCESS_KEY_ID" }}\n'
-            'secret_access_key = {{ env = "FYRR_TEST_S3_SECRET_ACCESS_KEY" }}\n'.format(
-                env["FYRR_TEST_S3_BUCKET"],
-                work.name,
-                env["FYRR_TEST_S3_ENDPOINT"],
-            )
-        )
-    uri = os.environ["FYRR_BENCH_S3_URI"].rstrip("/")
-    region = os.environ.get("FYRR_BENCH_S3_REGION")
-    return 'uri = "{}/bench-{}"\n{}'.format(
-        uri,
-        work.name,
-        f'region = "{region}"\n' if region else "",
-    )
 
 
 class Provider:
@@ -190,14 +161,6 @@ class Provider:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
-def peak_rss_mib(pid):
-    """The highest resident memory of a process so far (`VmHWM`)."""
-    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-        if line.startswith("VmHWM:"):
-            return round(int(line.split()[1]) / 1024, 1)
-    return None
-
-
 def concurrent(args, binary):
     """Two cases of one large write beside others, each on a writer of its own.
 
@@ -230,7 +193,7 @@ def concurrent(args, binary):
             "[writer]\nthreads = %d\n"
             "[writer.serve.admin]\nlisten = '%s'\noperator_token = { env = 'FYRR_BENCH_OPERATOR' }\n"
             % (
-                storage_config(args.storage, work),
+                storage_config(args.storage, work / "storage", "bench-" + work.name),
                 provider.endpoint,
                 DIMENSIONS,
                 work / "embedding-cache",
@@ -506,7 +469,7 @@ def main():
         "[reader.http]\nlisten = '%s'\npublic_url = 'http://%s/mcp'\n"
         "%s"
         % (
-            storage_config(args.storage, work),
+            storage_config(args.storage, work / "storage", "bench-" + work.name),
             DIMENSIONS,
             writer_address,
             work / "mirror",

@@ -1,0 +1,1530 @@
+#!/usr/bin/env python3
+"""Measure search latency, throughput, memory and recall of one namespace on
+local storage, the S3 fixture or AWS S3 (#1658).
+
+The native `fyrr writer serve`, `fyrr writer maintain` and `fyrr reader serve`
+do the work; this script loads rows through the write API, drives the reader
+over HTTP and scores what it answers. Every number comes from those processes,
+from `/proc` or from the reader's `/metrics` and object-store diagnostics.
+
+  load     write `--rows` accepted rows in requests of `--write-rows`, then
+           `writer maintain` until it merges nothing more (at most 8 runs).
+           A source row is excluded, and recorded, when its text is over
+           16 KiB or holds a NUL (both refused by the write API), its ID is
+           repeated, or its vector is not finite or zero. In the same pass it
+           builds the exact reference: the 11 nearest accepted rows of every
+           query by cosine over the stored float16 values, normalized in
+           float32 (the 11th shows a tie at the cutoff).
+  measure  first reconcile the published row count (a strong `count`
+           aggregate) with the load. Then, per consistency (`cached`,
+           `strong`), three reader states, each in a process of its own:
+             first    an empty mirror: the time to `/readyz`, then
+                      `--first-queries` queries per lane one at a time, each
+                      with the storage requests made while it ran;
+             restart  a new process on the mirror the first one filled once
+                      it reported `warm_ready`: the same queries;
+             warm     the restarted process once it reports `warm_ready`:
+                      `--queries` per lane at a fixed `--rate`, then a ramp of
+                      rates (`--ramp`, `--step-seconds` each) that stops at
+                      the first step with an error, a timeout or under 95% of
+                      its rate answered.
+           Lanes: `bm25` (`retrieval: lexical`), `ann` (a supplied vector
+           alone) and `hybrid` (text and the supplied vector), top 10. Every
+           request is one raw sample in `samples.jsonl.gz`; `report.json` is
+           computed from the samples alone.
+  report   recompute `report.json` of a measured directory from its raw
+           samples and fail on any difference; print the tables.
+  cleanup  delete the namespace (`writer namespace delete`) and list the
+           prefix to show nothing is left.
+
+Open-loop latency counts from the time a request was due, so a reader that
+falls behind is not hidden by a client that waits. Throughput is answers per
+second of the phase. Peak RSS is the reader's `VmHWM`. Storage requests per
+query are the reader's object-store reads (`/metrics`) and its diagnostics by
+method (`FYRR_OBJECT_STORE_DIAGNOSTICS`) over the phase, divided by its queries;
+in the `first` state they include the warming that runs beside the queries.
+Recall@10 is of the `ann` lane against the exact reference on the same query
+IDs: nearest-neighbor agreement, not relevance.
+
+  # a dry run on the S3 fixture (no paid infrastructure)
+  export FYRR_FIXTURE_ID="bench-query-$$"
+  scripts/s3-fixture start; eval "$(scripts/s3-fixture env)"
+  scripts/bench-query load --work target/bq --storage fixture --rows 20000
+  scripts/bench-query measure --work target/bq --out target/bq-trial-1
+  scripts/bench-query report target/bq-trial-1
+  scripts/bench-query cleanup --work target/bq; scripts/s3-fixture stop
+
+  # MS MARCO v2.1 with its frozen 1024-dimension vectors on AWS S3
+  FYRR_BENCH_S3_URI=s3://BUCKET/fyrr-bench FYRR_BENCH_S3_REGION=eu-west-1 \\
+    scripts/bench-query load --work /data/bq --storage s3 --dataset msmarco \\
+    --source /data/msmarco --rows 10000000
+
+See docs/investigations/query-10m-s3.md for the runbook. `--self-test` checks
+the pure parts (encoding, exclusion, reference, percentiles, saturation and the
+report check). Needs python3 with numpy.
+"""
+
+import argparse
+import concurrent.futures
+import datetime
+import gzip
+import hashlib
+import http.client
+import itertools
+import json
+import os
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I omits it
+from benchlib import (
+    Diagnostics,
+    Server,
+    free_address,
+    machine,
+    peak_rss_mib,
+    percentile,
+    storage_config,
+    storage_counters,
+)
+
+SCHEMA = "fyrr-bench-query/1"
+NAMESPACE = "bench-query"
+K = 10
+LANES = ("bm25", "ann", "hybrid")
+CONSISTENCIES = ("cached", "strong")
+MAX_TEXT_BYTES = 16384  # a write API row's text, at most
+MAINTAIN_RUNS = 8
+MARKER = ".bench-query"  # written into every work directory the script creates
+HOLD_FRACTION = 0.95  # of a step's rate answered, for the step to hold
+DRIVER_BUSY = 0.8  # of one core used by this script: the driver may be the limit
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def log(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+# --- datasets ---------------------------------------------------------------
+
+
+class Synthetic:
+    """Clustered vectors and Zipf words from a seed, with two rows the write API
+    would refuse (a NUL, an oversized text), so that a dry run excludes some."""
+
+    name, revision = "synthetic", "seed-1729"
+
+    def __init__(self, dimensions, queries):
+        self.dimensions, self.query_count = dimensions, queries
+        rng = np.random.default_rng(1729)
+        self.centres = rng.standard_normal((64, dimensions), dtype=np.float32)
+        weights = 1.0 / np.arange(1, 2001)
+        self.cdf = np.cumsum(weights) / weights.sum()
+
+    def text(self, rng, words):
+        return " ".join(f"w{t}" for t in np.searchsorted(self.cdf, rng.random(words)))
+
+    def vector(self, rng):
+        return self.centres[rng.integers(0, 64)] + rng.standard_normal(self.dimensions)
+
+    def passages(self):
+        """(source position, ID, text, float16 vector), endlessly."""
+        for n in itertools.count():
+            rng = np.random.default_rng([1729, n])
+            text = self.text(rng, 24)
+            if n == 7:
+                text += "\0"
+            if n == 11:
+                text = "x" * (MAX_TEXT_BYTES + 1)
+            yield n, f"r{n}", text, self.vector(rng).astype(np.float16)
+
+    def queries(self):
+        rng = np.random.default_rng(4242)
+        return [
+            (f"q{n}", self.text(rng, 2), self.vector(rng).astype(np.float32))
+            for n in range(self.query_count)
+        ]
+
+    def describe(self):
+        return {"dataset": self.name, "revision": self.revision}
+
+
+class MsMarco:
+    """CohereLabs/msmarco-v2.1-embed-english-v3 as downloaded: the passages of
+    `passages_jsonl/*.json.gz` with the float16 vectors of the same row of
+    `passages_npy/*.npy`, in shard and row order, and the 1,677 queries of
+    `queries_jsonl/queries.jsonl.gz`."""
+
+    name = "CohereLabs/msmarco-v2.1-embed-english-v3"
+    dimensions = 1024
+
+    def __init__(self, source, revision, query_ids):
+        self.source, self.revision, self.query_ids = Path(source), revision, query_ids
+        self.shards = sorted((self.source / "passages_jsonl").glob("*.json.gz"))
+        if not self.shards:
+            raise SystemExit(f"no passages_jsonl/*.json.gz under {source}")
+        self.used = []
+
+    def passages(self):
+        for shard in self.shards:
+            matrix = np.load(
+                self.source / "passages_npy" / shard.name.replace(".json.gz", ".npy"),
+                mmap_mode="r",
+            )
+            if matrix.dtype != np.float16 or matrix.shape[1] != self.dimensions:
+                raise SystemExit(f"{shard.name}: {matrix.dtype} {matrix.shape}")
+            self.used.append({"shard": shard.name, "rows": int(matrix.shape[0])})
+            row = -1
+            with gzip.open(shard, "rt", encoding="utf-8") as lines:
+                for row, line in enumerate(lines):
+                    passage = json.loads(line)
+                    position = f"{shard.name}:{row}"
+                    yield position, passage["docid"], passage["segment"], matrix[row]
+            if row + 1 != matrix.shape[0]:
+                raise SystemExit(f"{shard.name}: {row + 1} lines, {len(matrix)} vectors")
+
+    def queries(self):
+        out = []
+        with gzip.open(self.source / "queries_jsonl" / "queries.jsonl.gz", "rt") as lines:
+            for line in lines:
+                query = json.loads(line)
+                out.append((query["_id"], query["text"], np.asarray(query["emb"], np.float32)))
+        if self.query_ids:
+            wanted = set(self.query_ids)
+            out = [q for q in out if q[0] in wanted]
+            if len(out) != len(wanted):
+                raise SystemExit(f"query IDs not in the dataset: {len(wanted) - len(out)}")
+        return out
+
+    def describe(self):
+        return {"dataset": self.name, "revision": self.revision, "shards_read": self.used}
+
+
+def exclusion(text, row_id, vector, seen):
+    """Why the write API refuses this row or the reference could not score it,
+    or None."""
+    if len(text.encode()) > MAX_TEXT_BYTES:
+        return "text_over_16_kib"
+    if "\0" in text:
+        return "text_nul"
+    if row_id in seen:
+        return "duplicate_id"
+    values = vector.astype(np.float32)
+    if not np.isfinite(values).all() or not values.any():
+        return "vector_not_finite_or_zero"
+    return None
+
+
+def accepted(passages, rows, chunk, excluded):
+    """Chunks of (IDs, texts, float16 matrix) of the first `rows` accepted
+    passages; each excluded one is appended to `excluded`."""
+    seen, ids, texts, vectors = set(), [], [], []
+    for position, row_id, text, vector in passages:
+        reason = exclusion(text, row_id, vector, seen)
+        if reason:
+            excluded.append({"position": position, "id": row_id, "reason": reason})
+            continue
+        seen.add(row_id)
+        ids.append(row_id)
+        texts.append(text)
+        vectors.append(vector)
+        if len(ids) == chunk or len(seen) == rows:
+            yield ids, texts, np.asarray(vectors, dtype=np.float16)
+            ids, texts, vectors = [], [], []
+        if len(seen) == rows:
+            return
+    raise SystemExit(f"the source has {len(seen)} acceptable rows, not {rows}")
+
+
+# Every float16 bit pattern as the shortest decimal that reads back to it.
+F16 = np.array(
+    [
+        np.format_float_positional(value, unique=True, trim="-") if np.isfinite(value) else "null"
+        for value in np.arange(65536, dtype=np.uint16).view(np.float16)
+    ],
+    dtype=object,
+)
+
+
+def body(ids, texts, vectors):
+    rows = [
+        '{{"id":{},"text":{},"vector":[{}]}}'.format(
+            json.dumps(i), json.dumps(t), ",".join(F16[v.view(np.uint16)].tolist())
+        )
+        for i, t, v in zip(ids, texts, vectors, strict=True)
+    ]
+    return ('{{"upserts":[{}]}}'.format(",".join(rows))).encode()
+
+
+class Reference:
+    """The `K + 1` nearest accepted rows of every query, by cosine over the
+    stored float16 values normalized in float32, updated chunk by chunk."""
+
+    def __init__(self, queries):
+        unit = np.asarray(queries, dtype=np.float32)
+        self.unit = unit / np.linalg.norm(unit, axis=1)[:, None]
+        self.scores = np.full((len(unit), K + 1), -np.inf, dtype=np.float32)
+        self.ids = np.full((len(unit), K + 1), None, dtype=object)
+
+    def update(self, ids, vectors):
+        rows = vectors.astype(np.float32)
+        rows /= np.linalg.norm(rows, axis=1)[:, None]
+        scores = self.unit @ rows.T  # queries x rows
+        top = min(K + 1, len(ids))
+        part = np.argpartition(-scores, top - 1, axis=1)[:, :top]
+        both = np.concatenate([self.scores, np.take_along_axis(scores, part, 1)], 1)
+        names = np.concatenate([self.ids, np.asarray(ids, dtype=object)[part]], 1)
+        # A stable sort keeps the earlier row first on an equal score.
+        keep = np.argsort(-both, axis=1, kind="stable")[:, : K + 1]
+        self.scores = np.take_along_axis(both, keep, 1)
+        self.ids = np.take_along_axis(names, keep, 1)
+
+    def result(self, query_ids):
+        return {
+            q: {"ids": list(self.ids[n]), "scores": [round(float(s), 6) for s in self.scores[n]]}
+            for n, q in enumerate(query_ids)
+        }
+
+
+# --- processes --------------------------------------------------------------
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def remove_inside(work, path):
+    """Delete `path` only inside a work directory this script created."""
+    if not (work / MARKER).is_file() or work.is_symlink():
+        raise SystemExit(f"refusing to delete in {work}: no {MARKER} marker")
+    target = Path(os.path.abspath(path))
+    if target == work or not target.is_relative_to(work) or target.is_symlink():
+        raise SystemExit(f"refusing to delete {target}")
+    shutil.rmtree(target, ignore_errors=True)
+
+
+def config_text(work, settings, reader_address, metrics_address):
+    """The deployment file of every process: the stored settings, with this
+    command's loopback addresses."""
+    extra = "".join(f"{k} = {v}\n" for k, v in settings["reader_settings"].items())
+    storage = storage_config(settings["storage"], work / "storage", settings["prefix"])
+    maintenance = ""
+    if settings.get("maintain_step"):
+        maintenance = f"[writer.maintenance]\nstep_max_duration = '{settings['maintain_step']}'\n"
+    return (
+        f'[namespace]\nname = "{NAMESPACE}"\n[storage]\n{storage}'
+        '[embedding]\nendpoint = "http://127.0.0.1:9/v1"\nmodel = "caller-supplied"\n'
+        f"dimensions = {settings['dimensions']}\n"
+        '[identity]\nhashing_key = { env = "FYRR_BENCH_HASHING_KEY" }\n'
+        'encryption_key = { env = "FYRR_BENCH_ENCRYPTION_KEY" }\n'
+        "[namespace.write_api]\nopen = true\n"
+        "[[identity.api_keys]]\nname = 'writer'\nkey = { env = 'FYRR_BENCH_WRITE_KEY' }\n"
+        "roles = ['write']\n"
+        "[[identity.api_keys]]\nname = 'reader'\nkey = { env = 'FYRR_BENCH_READ_KEY' }\n"
+        "readers = ['usr:bench']\n"
+        f"[writer]\nthreads = {settings['writer_threads']}\n{maintenance}"
+        f"[writer.serve.admin]\nlisten = '{settings['writer_address']}'\n"
+        "operator_token = { env = 'FYRR_BENCH_OPERATOR' }\n"
+        f"[reader]\nmirror_path = '{work / 'mirror'}'\n{extra}"
+        f"[reader.http]\nlisten = '{reader_address}'\npublic_url = 'http://{reader_address}/mcp'\n"
+        f"metrics_listen = '{metrics_address}'\n"
+        "user_requests_per_minute = 100000000\ngroup_requests_per_minute = 100000000\n"
+    )
+
+
+class Work:
+    """A work directory: its settings, secrets and the processes started on it."""
+
+    def __init__(self, path, binary):
+        self.path = Path(path).resolve()
+        if not (self.path / MARKER).is_file():
+            raise SystemExit(f"{self.path} is not a work directory of this script")
+        self.settings = json.loads((self.path / "settings.json").read_text())
+        self.binary = str(Path(binary or self.settings["binary"]).resolve())
+        self.env = dict(os.environ, VIRTUAL_ENV=str(ROOT / "connectors/.venv"))
+        self.env.update(json.loads((self.path / "secrets.json").read_text()))
+        self.env.pop("FYRR_OBJECT_STORE_DIAGNOSTICS", None)
+        self.reader_address, self.metrics_address = free_address(), free_address()
+        self.config = self.path / "fyrr.toml"
+        self.children = []
+        self.write_config()
+
+    def write_config(self):
+        self.config.write_text(
+            config_text(self.path, self.settings, self.reader_address, self.metrics_address)
+        )
+
+    def command(self, *argv):
+        return [self.binary, "--config", str(self.config), *argv]
+
+    def run(self, *argv):
+        done = subprocess.run(self.command(*argv), env=self.env, capture_output=True, text=True)
+        return done.returncode, done.stdout, done.stderr
+
+    def spawn(self, name, *argv, diagnostics=None):
+        env = dict(self.env)
+        if diagnostics:
+            env["FYRR_OBJECT_STORE_DIAGNOSTICS"] = str(diagnostics)
+        process = subprocess.Popen(
+            self.command(*argv),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=(self.path / (name + ".stderr")).open("w"),
+        )
+        self.children.append(process)
+        return process
+
+    def stop(self, process, timeout=900):
+        """SIGTERM, SIGKILL after `timeout`; the peak RSS before the signal."""
+        peak = None
+        if process.poll() is None:
+            peak = peak_rss_mib(process.pid)
+            process.terminate()
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        self.children.remove(process)
+        return peak
+
+    def stop_all(self):
+        for process in list(self.children):
+            self.stop(process)
+
+    def status(self):
+        code, out, err = self.run("writer", "status")
+        if code:
+            raise SystemExit("writer status failed: " + err[-2000:])
+        shape = json.loads(out)
+        return {"fragments": shape["fragments"], "index_segments": shape["index_segments"]}
+
+
+def binary_facts(binary):
+    digest = hashlib.sha256()
+    with open(binary, "rb") as file:
+        for block in iter(lambda: file.read(1 << 20), b""):
+            digest.update(block)
+    version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True)
+    return {"version": version.stdout.strip(), "binary_sha256": digest.hexdigest()}
+
+
+def commit():
+    out = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True
+    )
+    dirty = subprocess.run(
+        ["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"],
+        capture_output=True,
+        text=True,
+    )
+    return {"commit": out.stdout.strip(), "tree_clean": not dirty.stdout.strip()}
+
+
+def instance():
+    """The EC2 instance, from its metadata service (IMDSv2), or None elsewhere."""
+    try:
+        meta = http.client.HTTPConnection("169.254.169.254", 80, timeout=1)
+        meta.request(
+            "PUT", "/latest/api/token", headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"}
+        )
+        answer = meta.getresponse()
+        token = answer.read().decode()
+        if answer.status != 200:
+            return None
+        facts = {}
+        for key in ("instance-type", "placement/region", "placement/availability-zone", "ami-id"):
+            meta.request(
+                "GET", "/latest/meta-data/" + key, headers={"X-aws-ec2-metadata-token": token}
+            )
+            facts[key.rsplit("/", 1)[-1]] = meta.getresponse().read().decode()
+        return facts
+    except OSError:
+        return None
+
+
+def hardware():
+    return {**machine(), "ec2": instance()}
+
+
+def storage_facts(settings):
+    """The storage without the bucket name: kind, prefix and region."""
+    kind = settings["storage"]
+    facts = {"kind": kind, "prefix": settings["prefix"]}
+    if kind == "s3":
+        facts["region"] = os.environ.get("FYRR_BENCH_S3_REGION")
+        parts = os.environ["FYRR_BENCH_S3_URI"].rstrip("/").split("/", 3)
+        facts["uri"] = "/".join(["s3://<bucket>", *parts[3:], settings["prefix"]])
+    if kind == "fixture":
+        facts["note"] = "RustFS container of scripts/s3-fixture on the same host, not AWS"
+    return facts
+
+
+# --- load -------------------------------------------------------------------
+
+
+def maintain_run(work):
+    process = work.spawn("writer-maintain", "writer", "maintain")
+    started, peak = time.perf_counter(), 0.0
+    while process.poll() is None:
+        peak = max(peak, peak_rss_mib(process.pid) or 0)
+        time.sleep(1)
+    work.children.remove(process)
+    lines = (work.path / "writer-maintain.stderr").read_text().splitlines()
+    return {
+        "seconds": round(time.perf_counter() - started, 1),
+        "peak_rss_mib": peak,
+        "exit_code": process.returncode,
+        "merge_steps": [line for line in lines if "index_merge=" in line],
+    }
+
+
+def load(args):
+    if args.dataset == "msmarco":
+        if not (args.source and args.revision):
+            raise SystemExit("--dataset msmarco needs --source and --revision")
+        query_ids = None
+        if args.query_ids:
+            query_ids = Path(args.query_ids).read_text().split()
+        dataset = MsMarco(args.source, args.revision, query_ids)
+        dimensions = dataset.dimensions
+    else:
+        dataset = Synthetic(args.dimensions, args.queries)
+        dimensions = args.dimensions
+    path = Path(args.work).resolve()
+    path.mkdir(mode=0o700, parents=True)
+    (path / MARKER).write_text("created by scripts/bench-query\n")
+    keys = {
+        name: secrets.token_hex(32)
+        for name in ("FYRR_BENCH_HASHING_KEY", "FYRR_BENCH_ENCRYPTION_KEY")
+    }
+    keys["FYRR_BENCH_OPERATOR"] = secrets.token_hex(16)
+    for name in ("FYRR_BENCH_WRITE_KEY", "FYRR_BENCH_READ_KEY"):
+        keys[name] = "fyrr_key_" + secrets.token_hex(32)
+    (path / "secrets.json").write_text(json.dumps(keys))
+    (path / "secrets.json").chmod(0o600)
+    prefix = args.prefix or f"{NAMESPACE}-{secrets.token_hex(4)}"
+    settings = {
+        "binary": str(Path(args.binary).resolve()),
+        "storage": args.storage,
+        "prefix": prefix,
+        "dimensions": dimensions,
+        "writer_threads": args.writer_threads,
+        "maintain_step": args.maintain_step,
+        "writer_address": free_address(),
+        "reader_settings": {},
+    }
+    write_json(path / "settings.json", settings)
+    work = Work(path, None)
+    queries = dataset.queries()
+    reference = Reference([q[2] for q in queries])
+    excluded, batches = [], []
+    try:
+        code, _out, err = work.run("writer", "keys")
+        if code:
+            raise SystemExit("writer keys failed: " + err[-2000:])
+        writer = work.spawn("writer-serve", "writer", "serve", "--jobs", "1")
+        write = Server(settings["writer_address"])
+        endpoint = f"/v1/namespaces/{NAMESPACE}/documents"
+        key = keys["FYRR_BENCH_WRITE_KEY"]
+
+        def send(first, payload, rows):
+            """One request, repeated on a 503 or a refused connection: an
+            upsert of the same IDs is idempotent."""
+            begun = None
+            for _ in range(1200):
+                try:
+                    status, answer, _took = write.call("POST", endpoint, key, payload)
+                except OSError:
+                    time.sleep(0.5)
+                    continue
+                begun = begun or time.perf_counter()
+                if status != 503:
+                    break
+                time.sleep(1)
+            else:
+                raise SystemExit(f"write of row {first} never answered")
+            if status != 200 or answer.get("upserted") != rows:
+                raise SystemExit(f"write of row {first}: {status} {answer}")
+            return {
+                "first_row": first,
+                "rows": rows,
+                "answered_s": round(time.perf_counter() - begun, 2),
+                "writer_peak_rss_mib": peak_rss_mib(writer.pid),
+            }
+
+        started = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(args.write_clients) as pool:
+            pending, first = [], 0
+            for ids, texts, vectors in accepted(
+                dataset.passages(), args.rows, args.write_rows, excluded
+            ):
+                reference.update(ids, vectors)
+                pending.append(pool.submit(send, first, body(ids, texts, vectors), len(ids)))
+                first += len(ids)
+                while len(pending) >= 2 * args.write_clients:
+                    batches.append(pending.pop(0).result())
+                    log(f"wrote {batches[-1]['first_row'] + batches[-1]['rows']} rows")
+            for done in pending:
+                batches.append(done.result())
+        write_seconds = time.perf_counter() - started
+        serve_peak = work.stop(writer)
+        before = work.status()
+        runs = []
+        for _ in range(MAINTAIN_RUNS):
+            runs.append(maintain_run(work))
+            log(f"maintain: {runs[-1]}")
+            if runs[-1]["exit_code"] == 0 and not any(
+                "index_merge=done" in m for m in runs[-1]["merge_steps"]
+            ):
+                break
+    finally:
+        work.stop_all()
+    query_ids = [q[0] for q in queries]
+    with gzip.open(path / "queries.json.gz", "wt") as out:
+        json.dump([[q[0], q[1], q[2].tolist()] for q in queries], out)
+    with gzip.open(path / "reference.json.gz", "wt") as out:
+        json.dump(reference.result(query_ids), out)
+    reasons = {}
+    for row in excluded:
+        reasons[row["reason"]] = reasons.get(row["reason"], 0) + 1
+    result = {
+        "command": shlex.join(sys.argv),
+        "date": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+        **commit(),
+        **binary_facts(work.binary),
+        "hardware": hardware(),
+        "storage": storage_facts(settings),
+        "corpus": {
+            **dataset.describe(),
+            "rows": args.rows,
+            "dimensions": dimensions,
+            "excluded": len(excluded),
+            "excluded_by_reason": reasons,
+            "excluded_rows": excluded,
+            "queries": len(queries),
+            "text": "passage `segment`" if args.dataset == "msmarco" else "synthetic",
+        },
+        "write": {
+            "rows_per_request": args.write_rows,
+            "clients": args.write_clients,
+            "writer_threads": args.writer_threads,
+            "maintain_step": args.maintain_step or "5m (default)",
+            "requests": len(batches),
+            "seconds": round(write_seconds, 1),
+            "answered_s_max": max(b["answered_s"] for b in batches),
+            "writer_peak_rss_mib": serve_peak,
+            "batches": batches,
+        },
+        "status_before_maintain": before,
+        "maintain": runs,
+        "status_after_maintain": work.status(),
+    }
+    write_json(path / "load.json", result)
+    log(f"loaded {args.rows} rows, excluded {len(excluded)} {reasons}")
+
+
+# --- measure ----------------------------------------------------------------
+
+
+def request_body(lane, query, consistency):
+    _id, text, vector = query
+    out = {"limit": K, "output": "metadata", "consistency": consistency}
+    if lane == "bm25":
+        out.update(query=text, retrieval="lexical")
+    if lane in ("ann", "hybrid"):
+        out["vector"] = vector
+    if lane == "hybrid":
+        out["query"] = text
+    return json.dumps(out).encode()
+
+
+class Reader:
+    """One `reader serve` process and its counters."""
+
+    def __init__(self, work, name):
+        self.work, self.name = work, name
+        diagnostics = work.path / "diagnostics" / (name + ".jsonl")
+        diagnostics.parent.mkdir(mode=0o700, exist_ok=True)
+        diagnostics.unlink(missing_ok=True)
+        self.diagnostics = Diagnostics(diagnostics)
+        self.started = time.perf_counter()
+        self.process = work.spawn("reader-" + name, "reader", "serve", diagnostics=diagnostics)
+        self.server = Server(work.reader_address)
+        self.key = work.env["FYRR_BENCH_READ_KEY"]
+
+    def readiness(self, limit):
+        """The `/readyz` body once it answers 200; seconds since the start."""
+        deadline = time.perf_counter() + limit
+        while time.perf_counter() < deadline and self.process.poll() is None:
+            try:
+                status, state, _ = self.server.call("GET", "/readyz", self.key, timeout=30)
+                if status == 200:
+                    return state, time.perf_counter() - self.started
+            except OSError:
+                pass
+            time.sleep(0.1)
+        tail = (self.work.path / (f"reader-{self.name}.stderr")).read_text().splitlines()[-5:]
+        raise SystemExit(f"reader {self.name} not ready: {tail}")
+
+    def wait_warm(self, limit):
+        started = time.perf_counter()
+        while time.perf_counter() - started < limit:
+            state, _ = self.readiness(60)
+            if state.get("warm_ready"):
+                now = time.perf_counter()
+                return {
+                    "seconds": round(now - started, 2),  # after the serial queries
+                    "since_start_s": round(now - self.started, 2),
+                    "state": state,
+                }
+            if state.get("state") == "cold":
+                raise SystemExit(f"reader {self.name} is cold: its memory budget allows no warming")
+            stderr = self.work.path / (f"reader-{self.name}.stderr")
+            if "native_cache=degraded" in stderr.read_text(errors="replace"):
+                raise SystemExit(f"reader {self.name}: native cache below its need, it never warms")
+            time.sleep(1)
+        raise SystemExit(f"reader {self.name} not warm after {limit} s")
+
+    def counters(self):
+        out = storage_counters(self.work.metrics_address)
+        out["diagnostics_by_method"] = dict(self.diagnostics.take())
+        return out
+
+    def query(self, body, timeout):
+        try:
+            status, answer, took = self.server.call(
+                "POST", f"/v1/namespaces/{NAMESPACE}/query", self.key, body, timeout=timeout
+            )
+        except TimeoutError:
+            return "timeout", None, None
+        except OSError as error:
+            return "error:" + type(error).__name__, None, None
+        return status, answer, took
+
+
+def delta(before, after):
+    out = {k: after[k] - before[k] for k in after if k != "diagnostics_by_method"}
+    out["diagnostics_by_method"] = after["diagnostics_by_method"]  # taken since `before`
+    return out
+
+
+def sample(state, consistency, lane, phase, query, outcome, extra):
+    status, answer, took = outcome
+    entry = {"state": state, "consistency": consistency, "lane": lane, "phase": phase}
+    entry.update(extra)
+    entry.update(query_id=query[0], status=status)
+    if status == 200:
+        entry["service_ms"] = round(took * 1000, 3)
+        if phase != "ramp":
+            entry["hits"] = [hit["root_id"] for hit in answer["hits"]]
+        if answer.get("metadata", {}).get("degraded"):
+            entry["degraded"] = True
+    elif isinstance(answer, dict):
+        entry["error"] = answer.get("error")  # the code, never a message
+    return entry
+
+
+def serial(reader, state, consistency, lanes, queries, timeout, samples):
+    """Queries one at a time, the lanes in turn from a different one for each
+    query; each with the storage reads made while it ran."""
+    for n, query in enumerate(queries):
+        for lane in lanes[n % len(lanes) :] + lanes[: n % len(lanes)]:
+            before = reader.counters()
+            since = time.perf_counter() - reader.started
+            outcome = reader.query(request_body(lane, query, consistency), timeout)
+            extra = {"seq": len(samples), "since_start_s": round(since, 3)}
+            extra["storage"] = delta(before, reader.counters())
+            entry = sample(state, consistency, lane, "serial", query, outcome, extra)
+            if outcome[0] == 200:
+                entry["latency_ms"] = entry["service_ms"]
+            samples.append(entry)
+
+
+def open_loop(
+    reader, state, consistency, lane, phase, queries, rate, count, args, samples, step=None
+):
+    """`count` requests due at `rate` per second, at most `--max-in-flight` at
+    once. Latency counts from when a request was due."""
+    bodies = [request_body(lane, q, consistency) for q in queries]
+    before = reader.counters()
+    started, cpu = time.perf_counter(), time.process_time()
+    lock = threading.Lock()
+
+    def one(n):
+        due = started + n / rate
+        pause = due - time.perf_counter()
+        if pause > 0:
+            time.sleep(pause)
+        sent = time.perf_counter()
+        outcome = reader.query(bodies[n % len(bodies)], args.timeout)
+        done = time.perf_counter()
+        extra = {
+            "seq": n,
+            "due_s": round(due - started, 4),
+            "send_lag_ms": round((sent - due) * 1000, 3),
+        }
+        if step is not None:
+            extra["step_qps"] = step
+        entry = sample(state, consistency, lane, phase, queries[n % len(queries)], outcome, extra)
+        if outcome[0] == 200:
+            entry["latency_ms"] = round((done - due) * 1000, 3)
+        with lock:
+            samples.append(entry)
+
+    with concurrent.futures.ThreadPoolExecutor(args.max_in_flight) as pool:
+        for done in [pool.submit(one, n) for n in range(count)]:
+            done.result()
+    phase_record = {
+        "state": state,
+        "consistency": consistency,
+        "lane": lane,
+        "phase": phase,
+        "target_qps": rate,
+        "queries": count,
+        "seconds": round(time.perf_counter() - started, 3),
+        # The driver's own CPU: one core (the GIL) busy means it, not the
+        # reader, may limit the rate.
+        "driver_cpu_s": round(time.process_time() - cpu, 3),
+        "storage": delta(before, reader.counters()),
+        "reader_peak_rss_mib": peak_rss_mib(reader.process.pid),
+    }
+    if step is not None:
+        phase_record["step_qps"] = step
+    return phase_record
+
+
+def reconcile(work, rows, timeout):
+    """The published row count, by a strong `count` on a reader of its own."""
+    reader = Reader(work, "reconcile")
+    try:
+        reader.readiness(timeout)
+        body = {"aggregations": [{"op": "count"}], "consistency": "strong", "deadline_ms": 300000}
+        status, answer, _ = reader.server.call(
+            "POST",
+            f"/v1/namespaces/{NAMESPACE}/aggregate",
+            reader.key,
+            json.dumps(body).encode(),
+            timeout=330,
+        )
+    finally:
+        work.stop(reader.process)
+    if status != 200:
+        raise SystemExit(f"count failed: {status} {answer}")
+    published = answer["groups"][0]["values"][0]
+    if published != rows:
+        raise SystemExit(f"published {published} rows, loaded {rows}: not timed")
+    return {"published_rows": published, "loaded_rows": rows}
+
+
+def measure(args):
+    work = Work(args.work, args.binary)
+    loaded = json.loads((work.path / "load.json").read_text())
+    settings = work.settings
+    reader_settings = {}
+    if args.memory_max_mib:
+        reader_settings["memory_max_bytes"] = f"'{args.memory_max_mib}MiB'"
+    reader_settings["mirror_max_bytes"] = str(args.mirror_max_bytes)
+    for item in args.reader_setting:
+        name, _, value = item.partition("=")
+        tomllib.loads("x = " + value)  # a TOML value, or this fails
+        reader_settings[name.strip()] = value.strip()
+    settings["reader_settings"] = reader_settings
+    work.write_config()
+    out = Path(args.out).resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    with gzip.open(work.path / "queries.json.gz", "rt") as file:
+        queries = [(q[0], q[1], q[2]) for q in json.load(file)]
+    if args.queries:
+        queries = queries[: args.queries]
+    run = {
+        "schema": SCHEMA,
+        "trial": args.trial,
+        "date": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+        **commit(),
+        **binary_facts(work.binary),
+        "hardware": hardware(),
+        "storage": loaded["storage"],
+        "corpus": {k: v for k, v in loaded["corpus"].items() if k != "excluded_rows"},
+        "load": {
+            "date": loaded["date"],
+            "commit": loaded["commit"],
+            "binary_sha256": loaded["binary_sha256"],
+            "write_seconds": loaded["write"]["seconds"],
+            "status_after_maintain": loaded["status_after_maintain"],
+        },
+        "reader_settings": {
+            "[reader]": reader_settings,
+            "[reader.http]": {
+                "user_requests_per_minute": 100000000,
+                "group_requests_per_minute": 100000000,
+            },
+        },
+        "settings": {
+            k: getattr(args, k)
+            for k in (
+                "lanes",
+                "consistency",
+                "first_queries",
+                "rate",
+                "ramp",
+                "step_seconds",
+                "timeout",
+                "max_in_flight",
+            )
+        },
+        "query_ids": [q[0] for q in queries],
+        "commands": {
+            "load": loaded["command"],
+            "measure": shlex.join(sys.argv),
+            "report": f"scripts/bench-query report {shlex.quote(args.out)}",
+        },
+        "states": [],
+        "phases": [],
+    }
+    if run["binary_sha256"] != loaded["binary_sha256"]:
+        log("note: the binary differs from the one that loaded the namespace")
+    samples = []
+    try:
+        run["reconcile"] = reconcile(work, loaded["corpus"]["rows"], args.warm_limit)
+        lanes = list(args.lanes)
+        first_queries = queries[: args.first_queries]
+        for consistency in args.consistency:
+            remove_inside(work.path, work.path / "mirror")
+            for state in ("first", "restart"):
+                reader = Reader(work, f"{state}-{consistency}")
+                ready_state, ready = reader.readiness(args.warm_limit)
+                record = {
+                    "state": state,
+                    "consistency": consistency,
+                    "ready_s": round(ready, 3),
+                    "readyz": ready_state,
+                    "storage_at_ready": reader.counters(),
+                }
+                before = reader.counters()
+                serial(reader, state, consistency, lanes, first_queries, args.timeout, samples)
+                record["serial_storage"] = delta(before, reader.counters())
+                record["warm"] = reader.wait_warm(args.warm_limit)
+                record["peak_rss_mib_warm"] = peak_rss_mib(reader.process.pid)
+                log(
+                    "{} {}: ready {:.1f} s, warm after {} s".format(
+                        state, consistency, ready, record["warm"]["seconds"]
+                    )
+                )
+                run["states"].append(record)
+                if state == "first":
+                    record["peak_rss_mib"] = work.stop(reader.process)
+            # The restarted reader, now warm.
+            for lane in lanes:
+                run["phases"].append(
+                    open_loop(
+                        reader,
+                        "warm",
+                        consistency,
+                        lane,
+                        "fixed",
+                        queries,
+                        args.rate,
+                        len(queries),
+                        args,
+                        samples,
+                    )
+                )
+                log(f"warm {consistency} {lane} fixed done")
+            for lane in lanes:
+                for step in args.ramp:
+                    phase = open_loop(
+                        reader,
+                        "warm",
+                        consistency,
+                        lane,
+                        "ramp",
+                        queries,
+                        step,
+                        int(step * args.step_seconds),
+                        args,
+                        samples,
+                        step,
+                    )
+                    run["phases"].append(phase)
+                    held = step_holds(
+                        [
+                            s
+                            for s in samples
+                            if s.get("step_qps") == step
+                            and s["lane"] == lane
+                            and s["consistency"] == consistency
+                        ],
+                        phase,
+                    )
+                    log(
+                        "ramp {} {} {:g} qps: {}".format(
+                            consistency, lane, step, "holds" if held else "fails"
+                        )
+                    )
+                    if not held:
+                        break
+            record = run["states"][-1]
+            record["peak_rss_mib"] = work.stop(reader.process)
+    finally:
+        work.stop_all()
+        samples.sort(
+            key=lambda s: (
+                s["consistency"],
+                s["state"],
+                s["lane"],
+                s["phase"],
+                s.get("step_qps", 0),
+                s["seq"],
+            )
+        )
+        with gzip.open(out / "samples.jsonl.gz", "wt") as file:
+            for entry in samples:
+                file.write(json.dumps(entry, sort_keys=True) + "\n")
+        run["samples"] = len(samples)
+        write_json(out / "run.json", run)
+        with gzip.open(work.path / "reference.json.gz", "rt") as file:
+            reference = {q: r for q, r in json.load(file).items() if q in set(run["query_ids"])}
+        with gzip.open(out / "reference.json.gz", "wt") as file:
+            json.dump(reference, file, sort_keys=True)
+    report = summarize(run, samples, reference)
+    write_json(out / "report.json", report)
+    tables(report)
+
+
+# --- report -----------------------------------------------------------------
+
+
+def latency(values):
+    ordered = sorted(values)
+    if not ordered:
+        return {}
+    return {
+        "p50_ms": round(percentile(ordered, 0.50), 2),
+        "p90_ms": round(percentile(ordered, 0.90), 2),
+        "p99_ms": round(percentile(ordered, 0.99), 2),
+        "max_ms": round(ordered[-1], 2),
+    }
+
+
+def step_holds(step_samples, phase):
+    """A ramp step holds with no error, no timeout and at least 95% of its
+    due requests answered within the step's time."""
+    ok = sum(1 for s in step_samples if s["status"] == 200)
+    return ok == len(step_samples) and ok / phase["seconds"] >= HOLD_FRACTION * phase["target_qps"]
+
+
+def recall(entries, reference):
+    matched, total, low, zero = 0, 0, 0, 0
+    for entry in entries:
+        truth = set(reference[entry["query_id"]]["ids"][:K])
+        found = len(truth & set(entry["hits"]))
+        matched, total = matched + found, total + K
+        low += found < K // 2
+        zero += found == 0
+    if not total:
+        return None
+    return {
+        "matched": matched,
+        "of": total,
+        "recall_at_10": round(matched / total, 5),
+        "queries": len(entries),
+        "queries_below_5": low,
+        "queries_at_0": zero,
+    }
+
+
+def summarize(run, samples, reference):
+    """The report, from the run's facts, the raw samples and the reference."""
+    groups = {}
+    for entry in samples:
+        key = (
+            entry["consistency"],
+            entry["state"],
+            entry["lane"],
+            entry["phase"],
+            entry.get("step_qps"),
+        )
+        groups.setdefault(key, []).append(entry)
+    phases = {
+        (p["consistency"], p["state"], p["lane"], p["phase"], p.get("step_qps")): p
+        for p in run["phases"]
+    }
+    results, saturation = [], {}
+    for key in sorted(groups, key=lambda k: (k[0], k[1], k[2], k[3], k[4] or 0)):
+        consistency, state, lane, phase, step = key
+        entries = groups[key]
+        ok = [e for e in entries if e["status"] == 200]
+        line = {"consistency": consistency, "state": state, "lane": lane, "phase": phase}
+        if step is not None:
+            line["step_qps"] = step
+        line.update(
+            n=len(entries),
+            errors=sum(1 for e in entries if e["status"] not in (200, "timeout")),
+            timeouts=sum(1 for e in entries if e["status"] == "timeout"),
+            degraded=sum(1 for e in ok if e.get("degraded")),
+        )
+        line.update(latency([e["latency_ms"] for e in ok]))
+        record = phases.get(key)
+        if record:
+            line["achieved_qps"] = round(len(ok) / record["seconds"], 2)
+            line["reader_peak_rss_mib"] = record["reader_peak_rss_mib"]
+            line["send_lag_p99_ms"] = round(
+                percentile(sorted(e["send_lag_ms"] for e in entries), 0.99), 2
+            )
+            line["driver_busy"] = round(record["driver_cpu_s"] / record["seconds"], 2)
+            storage = record["storage"]
+        else:
+            storage = {}
+            for e in entries:
+                for name, value in e["storage"].items():
+                    if name == "diagnostics_by_method":
+                        for method, count in value.items():
+                            storage.setdefault(name, {})
+                            storage[name][method] = storage[name].get(method, 0) + count
+                    else:
+                        storage[name] = storage.get(name, 0) + value
+        line["per_query"] = {
+            "object_store_requests": round(
+                storage.get("object_store_requests_total", 0) / len(entries), 2
+            ),
+            "object_store_bytes": round(storage.get("object_store_bytes_total", 0) / len(entries)),
+            "mirror_hits": round(storage.get("mirror_hits_total", 0) / len(entries), 2),
+            "diagnostics_by_method": {
+                m: round(c / len(entries), 2)
+                for m, c in sorted(storage.get("diagnostics_by_method", {}).items())
+            },
+        }
+        if lane == "ann" and phase != "ramp":
+            line["recall"] = recall(ok, reference)
+        results.append(line)
+        if phase == "ramp":
+            held = step_holds(entries, record)
+            ladder = saturation.setdefault(f"{consistency}/{lane}", {"steps": []})
+            ladder["steps"].append(
+                {"step_qps": step, "holds": held, "driver_bound": line["driver_busy"] > DRIVER_BUSY}
+            )
+    for ladder in saturation.values():
+        holding = [s["step_qps"] for s in ladder["steps"] if s["holds"]]
+        failing = [s["step_qps"] for s in ladder["steps"] if not s["holds"]]
+        ladder["sustained_zero_error_qps"] = max(holding) if holding else None
+        ladder["first_failing_qps"] = min(failing) if failing else None
+        # A failing step whose driver was busy measured the driver: rerun it
+        # with more driver processes before reading it as the reader's limit.
+        ladder["saturated"] = bool(failing)
+        ladder["driver_bound"] = any(
+            s["driver_bound"] for s in ladder["steps"] if s["step_qps"] in failing
+        )
+    ties = sum(1 for r in reference.values() if r["scores"][K - 1] == r["scores"][K])
+    return {
+        "schema": SCHEMA,
+        "trial": run["trial"],
+        "date": run["date"],
+        "commit": run["commit"],
+        "tree_clean": run["tree_clean"],
+        "version": run["version"],
+        "binary_sha256": run["binary_sha256"],
+        "hardware": run["hardware"],
+        "storage": run["storage"],
+        "corpus": run["corpus"],
+        "reconcile": run.get("reconcile"),
+        "reader_settings": run["reader_settings"],
+        "samples": len(samples),
+        "reference_ties_at_cutoff": ties,
+        "states": [
+            {
+                k: s.get(k)
+                for k in ("consistency", "state", "ready_s", "peak_rss_mib", "peak_rss_mib_warm")
+            }
+            | {"warm_s": s["warm"]["seconds"]}
+            for s in run["states"]
+        ],
+        "results": results,
+        "saturation": saturation,
+        "commands": run["commands"],
+    }
+
+
+def differences(want, got, where=""):
+    """The paths at which two JSON values differ."""
+    if isinstance(want, dict) and isinstance(got, dict):
+        out = []
+        for key in sorted(set(want) | set(got), key=str):
+            out += differences(want.get(key), got.get(key), f"{where}.{key}")
+        return out
+    if isinstance(want, list) and isinstance(got, list) and len(want) == len(got):
+        return [
+            d
+            for n, (a, b) in enumerate(zip(want, got, strict=True))
+            for d in differences(a, b, f"{where}[{n}]")
+        ]
+    return [] if want == got else ["{}: report {!r}, samples {!r}".format(where or ".", want, got)]
+
+
+def check(directory):
+    """Recompute the report of a measured directory; the differences."""
+    directory = Path(directory)
+    run = json.loads((directory / "run.json").read_text())
+    with gzip.open(directory / "samples.jsonl.gz", "rt") as file:
+        samples = [json.loads(line) for line in file]
+    with gzip.open(directory / "reference.json.gz", "rt") as file:
+        reference = json.load(file)
+    report = json.loads((directory / "report.json").read_text())
+    recomputed = summarize(run, samples, reference)
+    return report, differences(report, recomputed)
+
+
+def tables(report):
+    head = (report["date"], report["trial"], report["storage"]["kind"], report["corpus"]["rows"])
+    log("\n{}, trial {}, {}, {} rows, commit {}".format(*head, report["commit"][:12]))
+    columns = "consistency state lane phase n p50 p90 p99 errors timeouts qps requests recall"
+    log("| " + " | ".join(columns.split()) + " |")
+    log("|" + " --- |" * len(columns.split()))
+    for r in report["results"]:
+        phase = r["phase"] + (" {:g}".format(r["step_qps"]) if "step_qps" in r else "")
+        cells = [r["consistency"], r["state"], r["lane"], phase, r["n"]]
+        cells += [r.get(k, "") for k in ("p50_ms", "p90_ms", "p99_ms", "errors", "timeouts")]
+        cells += [r.get("achieved_qps", ""), r["per_query"]["object_store_requests"]]
+        cells.append((r.get("recall") or {}).get("recall_at_10", ""))
+        log("| " + " | ".join(str(c) for c in cells) + " |")
+    for name, ladder in report["saturation"].items():
+        found = ladder["sustained_zero_error_qps"], ladder["first_failing_qps"]
+        found += (" (driver-bound)" if ladder["driver_bound"] else "",)
+        log("{}: sustained {} qps at zero errors, first failing step {}{}".format(name, *found))
+    for state in report["states"]:
+        facts = [state[k] for k in ("consistency", "state", "ready_s", "warm_s", "peak_rss_mib")]
+        log("{} {}: ready {} s, warm {} s, peak RSS {} MiB".format(*facts))
+
+
+# --- cleanup ----------------------------------------------------------------
+
+
+def cleanup(args):
+    work = Work(args.work, args.binary)
+    code, out, err = work.run("writer", "namespace", "delete", "--delete-data", NAMESPACE)
+    listed = work.run("writer", "namespace", "list", "--prefix", NAMESPACE)
+    record = {
+        "date": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+        "storage": storage_facts(work.settings),
+        "delete_exit": code,
+        "delete_output": out.strip() or err.strip()[-2000:],
+        "namespaces_left": json.loads(listed[1])["namespaces"]
+        if listed[0] == 0
+        else listed[2][-2000:],
+    }
+    print(json.dumps(record, indent=2))
+    if code or record["namespaces_left"]:
+        raise SystemExit("cleanup incomplete")
+    remove_inside(work.path, work.path / "mirror")
+
+
+# --- self-test --------------------------------------------------------------
+
+
+def self_test():
+    failures = []
+
+    def expect(condition, text):
+        if not condition:
+            failures.append(text)
+
+    # Every finite float16 reads back from its decimal to the same bits.
+    finite = np.arange(65536, dtype=np.uint16)
+    values = finite.view(np.float16)
+    mask = np.isfinite(values)
+    back = np.array([float(t) for t in F16[mask]], dtype=np.float32).astype(np.float16)
+    expect((back.view(np.uint16) == finite[mask]).all(), "a float16 decimal does not read back")
+    encoded = json.loads(body(["a"], ['say "hi"\n'], np.array([[0.5, -2.0]], np.float16)))
+    expect(
+        encoded == {"upserts": [{"id": "a", "text": 'say "hi"\n', "vector": [0.5, -2.0]}]},
+        f"body {encoded!r}",
+    )
+
+    # The synthetic source excludes its two refused rows and one repeated ID.
+    dataset = Synthetic(8, 4)
+    source = itertools.chain(
+        itertools.islice(dataset.passages(), 3),
+        [(99, "r1", "again", np.ones(8, np.float16))],
+        itertools.islice(dataset.passages(), 3, None),
+    )
+    excluded = []
+    rows = [i for ids, _t, _v in accepted(source, 20, 6, excluded) for i in ids]
+    expect(len(rows) == 20 and len(set(rows)) == 20, f"accepted {rows}")
+    expect(
+        [e["reason"] for e in excluded] == ["duplicate_id", "text_nul", "text_over_16_kib"],
+        f"excluded {excluded}",
+    )
+    zero = exclusion("t", "z", np.zeros(4, np.float16), set())
+    expect(zero == "vector_not_finite_or_zero", f"a zero vector is {zero}")
+
+    # The streamed reference equals one exact scan, in any chunking.
+    rng = np.random.default_rng(7)
+    stored = rng.standard_normal((500, 16)).astype(np.float16)
+    queries = rng.standard_normal((5, 16)).astype(np.float32)
+    ids = [f"d{n}" for n in range(500)]
+    unit = stored.astype(np.float32) / np.linalg.norm(stored.astype(np.float32), axis=1)[:, None]
+    exact = np.argsort(
+        -(queries / np.linalg.norm(queries, axis=1)[:, None]) @ unit.T, axis=1, kind="stable"
+    )[:, : K + 1]
+    for chunk in (7, 500):
+        reference = Reference(queries)
+        for first in range(0, 500, chunk):
+            reference.update(ids[first : first + chunk], stored[first : first + chunk])
+        got = [[int(i[1:]) for i in row] for row in reference.ids]
+        expect(got == exact.tolist(), f"the reference in chunks of {chunk} differs")
+
+    # Nearest-rank percentiles and the saturation rule.
+    expect(
+        latency(list(range(1, 101))) == {"p50_ms": 50, "p90_ms": 90, "p99_ms": 99, "max_ms": 100},
+        "percentiles",
+    )
+    step = {"seconds": 10.0, "target_qps": 10}
+    good = [{"status": 200}] * 100
+    expect(step_holds(good, step), "a full step does not hold")
+    expect(not step_holds(good[:94], step), "a step under 95% holds")
+    expect(not step_holds([*good[:99], {"status": "timeout"}], step), "a step with a timeout holds")
+
+    # A report recomputes from its samples, and a changed value is named.
+    reference = {"q0": {"ids": ["a", "b"] + [f"x{n}" for n in range(9)], "scores": [1.0] * 11}}
+    samples = [
+        {
+            "consistency": "cached",
+            "state": "warm",
+            "lane": "ann",
+            "phase": "fixed",
+            "seq": n,
+            "query_id": "q0",
+            "status": 200,
+            "latency_ms": float(n + 1),
+            "send_lag_ms": 0.0,
+            "hits": ["a", "z"],
+        }
+        for n in range(10)
+    ] + [
+        {
+            "consistency": "cached",
+            "state": "warm",
+            "lane": "ann",
+            "phase": "fixed",
+            "seq": 10,
+            "query_id": "q0",
+            "status": "timeout",
+            "send_lag_ms": 2.0,
+        }
+    ]
+    storage = {
+        "object_store_requests_total": 22,
+        "object_store_bytes_total": 0,
+        "mirror_hits_total": 11,
+        "diagnostics_by_method": {"GET": 11},
+    }
+    phase = {
+        "consistency": "cached",
+        "state": "warm",
+        "lane": "ann",
+        "phase": "fixed",
+        "target_qps": 1,
+        "seconds": 10.0,
+        "storage": storage,
+        "reader_peak_rss_mib": 1.0,
+        "driver_cpu_s": 9.0,
+    }
+    run = {
+        k: None
+        for k in (
+            "trial",
+            "date",
+            "commit",
+            "tree_clean",
+            "version",
+            "binary_sha256",
+            "hardware",
+            "storage",
+            "corpus",
+            "reader_settings",
+            "commands",
+        )
+    }
+    run.update(phases=[phase], states=[])
+    report = summarize(run, samples, reference)
+    line = report["results"][0]
+    expect(
+        line["p50_ms"] == 5 and line["timeouts"] == 1 and line["achieved_qps"] == 1.0,
+        f"summary {line}",
+    )
+    expect(line["send_lag_p99_ms"] == 2.0 and line["driver_busy"] == 0.9, f"driver {line}")
+    # A ramp: the step that times out ends the sustained rate, and a busy
+    # driver is named.
+    ramp = {"consistency": "cached", "state": "warm", "lane": "bm25", "phase": "ramp"}
+    steps = []
+    for qps, last in ((5, 200), (10, "timeout")):
+        steps += [
+            ramp
+            | {
+                "step_qps": qps,
+                "seq": n,
+                "query_id": "q0",
+                "status": 200,
+                "latency_ms": 1.0,
+                "send_lag_ms": 0.0,
+            }
+            for n in range(qps * 2 - 1)
+        ]
+        steps.append(
+            ramp
+            | {
+                "step_qps": qps,
+                "seq": 99,
+                "query_id": "q0",
+                "status": last,
+                "latency_ms": 1.0,
+                "send_lag_ms": 0.0,
+            }
+        )
+        run["phases"].append(
+            ramp
+            | {
+                "step_qps": qps,
+                "target_qps": qps,
+                "seconds": 2.0,
+                "storage": storage,
+                "reader_peak_rss_mib": 1.0,
+                "driver_cpu_s": 0.2 * qps,
+            }
+        )
+    ladder = summarize(run, steps, reference)["saturation"]["cached/bm25"]
+    expect(
+        (ladder["sustained_zero_error_qps"], ladder["first_failing_qps"], ladder["driver_bound"])
+        == (5, 10, True),
+        f"ramp {ladder}",
+    )
+    run["phases"] = run["phases"][:1]
+    expect(
+        line["recall"]["matched"] == 10 and line["recall"]["queries_below_5"] == 10,
+        "recall {}".format(line["recall"]),
+    )
+    expect(
+        line["per_query"]["object_store_requests"] == 2.0,
+        "requests per query {}".format(line["per_query"]),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        write_json(directory / "run.json", run)
+        write_json(directory / "report.json", report)
+        with gzip.open(directory / "samples.jsonl.gz", "wt") as file:
+            file.writelines(json.dumps(s) + "\n" for s in samples)
+        with gzip.open(directory / "reference.json.gz", "wt") as file:
+            json.dump(reference, file)
+        expect(check(directory)[1] == [], "an unchanged report differs")
+        report["results"][0]["p99_ms"] = 9
+        write_json(directory / "report.json", report)
+        found = check(directory)[1]
+        expect(
+            len(found) == 1 and found[0].startswith(".results[0].p99_ms"),
+            f"a changed p99 gives {found}",
+        )
+    for failure in failures:
+        print(f"self-test: {failure}")
+    print(f"self-test: {'FAILED' if failures else 'passed'}")
+    return not failures
+
+
+def rates(text):
+    return [float(r) for r in text.split(",") if r]
+
+
+def main():
+    if sys.argv[1:] == ["--self-test"]:
+        sys.exit(0 if self_test() else 1)
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    loading = sub.add_parser("load", help="write the namespace and the exact reference")
+    loading.add_argument("--work", required=True, help="a new directory for the run's state")
+    loading.add_argument("--binary", default=str(ROOT / "target/release/fyrr"))
+    loading.add_argument("--storage", choices=("local", "fixture", "s3"), default="local")
+    loading.add_argument("--prefix", help="key prefix in the bucket (default bench-query-<random>)")
+    loading.add_argument("--dataset", choices=("synthetic", "msmarco"), default="synthetic")
+    loading.add_argument("--source", help="msmarco: the downloaded dataset directory")
+    loading.add_argument("--revision", help="msmarco: the dataset revision it was downloaded at")
+    loading.add_argument("--query-ids", help="msmarco: a file of query IDs (default all 1,677)")
+    loading.add_argument("--rows", type=int, default=20000, help="accepted rows to write")
+    loading.add_argument("--dimensions", type=int, default=64, help="synthetic only")
+    loading.add_argument("--queries", type=int, default=50, help="synthetic only")
+    loading.add_argument("--write-rows", type=int, default=2000, help="rows per write request")
+    loading.add_argument("--write-clients", type=int, default=4, help="write requests at once")
+    loading.add_argument("--writer-threads", type=int, default=2, help="writer.threads")
+    loading.add_argument("--maintain-step", help="writer.maintenance.step_max_duration, e.g. 2h")
+    measuring = sub.add_parser("measure", help="time the three reader states")
+    measuring.add_argument("--work", required=True)
+    measuring.add_argument("--out", required=True, help="a new directory for the results")
+    measuring.add_argument("--trial", default="1")
+    measuring.add_argument("--binary", help="default: the binary that loaded")
+    measuring.add_argument("--lanes", nargs="+", choices=LANES, default=list(LANES))
+    measuring.add_argument(
+        "--consistency", nargs="+", choices=CONSISTENCIES, default=list(CONSISTENCIES)
+    )
+    measuring.add_argument("--queries", type=int, help="use the first N query IDs (default all)")
+    measuring.add_argument(
+        "--first-queries", type=int, default=10, help="per lane in the first and restart states"
+    )
+    measuring.add_argument(
+        "--rate", type=float, default=8, help="queries per second of the fixed-rate phase"
+    )
+    measuring.add_argument(
+        "--ramp", type=rates, default=rates("8,16,32,64,128,256"), help="rates of the ramp"
+    )
+    measuring.add_argument("--step-seconds", type=float, default=60)
+    measuring.add_argument("--timeout", type=float, default=15, help="client seconds per request")
+    measuring.add_argument("--max-in-flight", type=int, default=256)
+    measuring.add_argument(
+        "--warm-limit", type=float, default=3600, help="seconds to wait for /readyz or warm_ready"
+    )
+    measuring.add_argument("--memory-max-mib", type=int, help="reader.memory_max_bytes")
+    measuring.add_argument(
+        "--mirror-max-bytes", type=int, default=8 << 30, help="reader.mirror_max_bytes"
+    )
+    measuring.add_argument(
+        "--reader-setting",
+        action="append",
+        default=[],
+        metavar="KEY=TOML",
+        help="another [reader] setting",
+    )
+    reporting = sub.add_parser("report", help="recompute a report from its raw samples")
+    reporting.add_argument("directory", nargs="+")
+    cleaning = sub.add_parser("cleanup", help="delete the namespace")
+    cleaning.add_argument("--work", required=True)
+    cleaning.add_argument("--binary")
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    if args.command == "load":
+        load(args)
+    elif args.command == "measure":
+        measure(args)
+    elif args.command == "cleanup":
+        cleanup(args)
+    else:
+        failed = False
+        for directory in args.directory:
+            report, found = check(directory)
+            tables(report)
+            for line in found:
+                print(f"{directory}: {line}")
+            failed = failed or bool(found)
+        if failed:
+            raise SystemExit("the report differs from its raw samples")
+
+
+if __name__ == "__main__":
+    main()

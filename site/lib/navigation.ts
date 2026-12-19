@@ -118,6 +118,11 @@ export const navigation = [
         "Knobs for the curious. The defaults already sail."
       ],
       [
+        "investigations/query-10m-s3.md",
+        "Query benchmark at 10M rows on S3",
+        "The harness, result format and AWS runbook for query latency, throughput and memory at 10,000,000 rows."
+      ],
+      [
         "investigations/reader-memory-budget.md",
         "Reader memory investigation",
         "A controlled check of reader memory and retrieval behavior."
