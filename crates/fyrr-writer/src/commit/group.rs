@@ -966,6 +966,162 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A step deletes the stored rows of the documents it changes and names no
+    /// other in its delete: one that has no row of its keys in the dataset has
+    /// nothing to delete, so a step of new documents runs no delete scan. The
+    /// stored documents it replaces or deletes keep no old row, and each
+    /// document has one row after it.
+    #[tokio::test]
+    async fn a_step_deletes_only_the_stored_documents_it_changes() {
+        let (_, root) = crate::lease::tests::local_config("step-deletes");
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='step-deletes'\n\
+             [storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [identity]\nhashing_key={{env='PATH'}}\n\
+             [namespace.write_api]\nopen=true\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        crate::commit::create(&config).await.unwrap();
+        let api = fyrr_core::connector::API_SOURCE_ID;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let mut ids = 0..;
+        let mut change = |mut envelope: PreparedEnvelope, order| {
+            envelope.envelope_id = format!("env-{:032}", ids.next().unwrap());
+            if let EnvelopePayload::Content(payload) = &mut envelope.payload {
+                payload.documents[0].source_revision = Some(format!("rev-{order}"));
+                payload.documents[0].revision_order = Some(order);
+            }
+            envelope
+        };
+        // A replacement of revision `rev-{order}`.
+        let replace = async |root_id, text, order: u64| {
+            let row = staged_row(&config, api, root_id, text);
+            let mut columns = row.columns().to_vec();
+            let at = row.schema().index_of("source_revision").unwrap();
+            columns[at] = Arc::new(arrow_array::StringArray::from(vec![format!("rev-{order}")]));
+            let row = RecordBatch::try_new(row.schema(), columns).unwrap();
+            staged_envelope(&config, row).await.0
+        };
+        let delete = |root_id: &str| {
+            let mut envelope = crate::commit::direct::tests::envelope(&config);
+            if let EnvelopePayload::Content(payload) = &mut envelope.payload {
+                payload.documents[0].root_id = root_id.into();
+            }
+            envelope
+        };
+        let seed = vec![
+            change(replace("kept", "seed", 1).await, 1),
+            change(replace("gone", "seed", 1).await, 1),
+        ];
+        let mut outcome = Outcome::default();
+        commit_one(&config, false, &lease, seed, &mut outcome)
+            .await
+            .unwrap();
+        assert!(outcome.rejected.is_empty(), "{outcome:?}");
+        let step = vec![
+            change(replace("kept", "again", 2).await, 2),
+            change(replace("new", "new", 2).await, 2),
+            change(delete("gone"), 2),
+            change(delete("never"), 2),
+        ];
+        let head = lease.head().await.unwrap();
+        let published = fyrr_storage::pinned(&config, &head).await.unwrap();
+        let run: Vec<_> = step.iter().collect();
+        let mut state = crate::apply::StepState::read(&config, &published, &run)
+            .await
+            .unwrap();
+        let (mut rejected, mut written) = (Vec::new(), crate::apply::Written::default());
+        let mut deleted = Vec::new();
+        for envelope in &step {
+            let (changed, rows, _) = crate::apply::content(
+                &config,
+                &published,
+                envelope,
+                None,
+                &mut state,
+                2,
+                &mut rejected,
+                &mut written,
+            )
+            .await
+            .unwrap();
+            assert!(!rows.is_empty(), "{}", envelope.envelope_id);
+            deleted.extend(changed);
+        }
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert_eq!(
+            deleted,
+            ["kept", "gone"],
+            "only stored documents are deleted"
+        );
+
+        let rows = async |filter: &str| {
+            let head = lease.head().await.unwrap();
+            let published = fyrr_storage::pinned(&config, &head).await.unwrap();
+            let batch = published
+                .scan()
+                .project(&["root_id", "searchable_text", "metadata_json"])
+                .unwrap()
+                .filter(filter)
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let (roots, text) = (
+                crate::apply::strings(&batch, "root_id").unwrap(),
+                crate::apply::strings(&batch, "searchable_text").unwrap(),
+            );
+            let mut rows: Vec<_> = (0..batch.num_rows())
+                .map(|row| {
+                    (
+                        roots.value(row).to_owned(),
+                        text.is_valid(row).then(|| text.value(row).to_owned()),
+                        crate::apply::state(&batch, row).unwrap().deleted,
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        let one = |root: &str, text: Option<&str>, deleted| {
+            (root.to_owned(), text.map(str::to_owned), deleted)
+        };
+        commit_one(&config, false, &lease, step, &mut outcome)
+            .await
+            .unwrap();
+        assert!(outcome.rejected.is_empty(), "{outcome:?}");
+        // One row of each document: the replaced and the deleted one keep no
+        // old row, and each delete leaves its marker.
+        let after = rows("true").await;
+        assert_eq!(after.len(), 4, "{after:?}");
+        let (markers, live): (Vec<_>, Vec<_>) = after.into_iter().partition(|row| row.2);
+        assert_eq!(
+            live,
+            [
+                one("kept", Some("again"), false),
+                one("new", Some("new"), false)
+            ]
+        );
+        let markers: Vec<_> = markers.into_iter().map(|row| row.0).collect();
+        assert_eq!(markers, ["gone", "never"]);
+        // A marker is a stored row: the document written again replaces it.
+        let mut back = change(replace("never", "back", 3).await, 3);
+        back.sequence = 1;
+        commit_one(&config, false, &lease, vec![back], &mut outcome)
+            .await
+            .unwrap();
+        assert!(outcome.rejected.is_empty(), "{outcome:?}");
+        assert_eq!(
+            rows("root_id = 'never'").await,
+            [one("never", Some("back"), false)]
+        );
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Deferred `verify_files` on a warm commit preserves `main`'s connector
     /// and first-publication behavior:
     /// 1. A connector envelope with an old `table_schema_version.major` AND a
