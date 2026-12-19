@@ -132,3 +132,19 @@ why = "Each new vector segment takes two fewer reads to count its partitions. Th
 [[expect]]
 match = '^(setup: commit|commit initial|commit the change|commit after the crash|commit with the reply lost|commit taken over > the other commit) \| requests by kind GET dataset\.lance: (131 -> 129|96 -> 92|84 -> 82|93 -> 91|85 -> 83|83 -> 81)$'
 why = "The total falls by the same two reads per segment."
+
+[[expect]]
+match = '^commit the change \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 15 -> 9|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 4 -> 2|request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: 16 -> 9|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 2 -> 1|requests by kind GET dataset\.lance: 82 -> 64)$'
+why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"
+
+[[expect]]
+match = '^commit after the crash \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 17 -> 11|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 4 -> 2|request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: 17 -> 10|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 2 -> 1|requests by kind GET dataset\.lance: 91 -> 73)$'
+why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"
+
+[[expect]]
+match = '^commit with the reply lost \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 17 -> 11|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 4 -> 2|request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: 17 -> 10|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 2 -> 1|requests by kind GET dataset\.lance: 83 -> 65)$'
+why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"
+
+[[expect]]
+match = '^commit taken over > the other commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 17 -> 11|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 4 -> 2|request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: 17 -> 10|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 2 -> 1|requests by kind GET dataset\.lance: 81 -> 63)$'
+why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"

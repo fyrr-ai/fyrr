@@ -90,3 +90,11 @@ why = "A first connector publication uses two built-in index commits instead of 
 [[expect]]
 match = '^commit, read version gone \| (?:state\.(?:head\.content|status)\.lance_version: 25 -> 15|state\.history: \["#1 v19( [^"]*"), "#2 v21( [^"]*"), "#3 v23( [^"]*"), "#4 v25( [^"]*")\] -> \["#1 v9\1, "#2 v11\2, "#3 v13\3, "#4 v15\4\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )25(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)15(?P=pub))$'
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
+
+[[expect]]
+match = '^commit again \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 16 -> 10|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 4 -> 2|request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: 16 -> 9|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 2 -> 1|requests by kind GET dataset\.lance: 84 -> 66)$'
+why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"
+
+[[expect]]
+match = '^commit, read version gone \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 24 -> 12|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 6 -> 2|request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: 24 -> 10|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 3 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 3 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 3 -> 1|requests by kind GET dataset\.lance: 106 -> 70)$'
+why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"
