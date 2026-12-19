@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-19T12:03:52+00:00",
+  "storage": {
+    "kind": "fixture",
+    "prefix": "bench-query-beeba20b",
+    "note": "RustFS container of scripts/s3-fixture on the same host, not AWS"
+  },
+  "delete_exit": 0,
+  "delete_output": "{\"deleted\":true}",
+  "namespaces_left": []
+}
