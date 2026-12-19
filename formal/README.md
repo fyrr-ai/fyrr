@@ -1,6 +1,6 @@
 # Protocol checks
 
-Run `scripts/ci --step="formal verification"` to check all five TLA+ models.
+Run `scripts/ci --step="formal verification"` to check all seven TLA+ models.
 Quick and full CI run this step. On pull requests and merge groups it runs
 in `quick-checks`, once outside the prebuilt test shards. The runner downloads
 [Everystate](https://github.com/mattzcarey/everystate) into `target/tools/`
@@ -23,7 +23,7 @@ jq '.trace[] | {action, state}' target/formal/Publication.ignoreCAS.Durable.json
 ## Comparing Rust runs to the models
 
 The [case manifest](../scripts/ci-cases.json) names the traces required from
-six existing integration tests in both tiers. Each worker records fresh JSON
+seven integration tests in both tiers. Each worker records fresh JSON
 arrays in its own log directory. [The case runner](../scripts/ci-cases)
 passes them to `everystate conform` with the same model and configuration
 as the exhaustive check. This runs on the worker that owns the test, including
@@ -32,16 +32,19 @@ prebuilt shards. Cargo builds and ordinary test runs need no checker.
 | Trace | Observations from Rust |
 | --- | --- |
 | Publication | Lease takeover, the new manifest's writer and epoch, the stale holder's result and the surviving head. A separate CAS test replaces the lease directly and compares object versions. |
-| Recovery | A lost PUT response, another publication, a history cut and the HTTP outcome with and without a matching write key. The trace follows the accepted write of the group. |
+| Recovery | A lost PUT response, another publication, a history cut and both HTTP outcomes. The accepted write can have a receipt. The rejected write has none. |
+| BatchRecovery | Two skipped writes share a head update. The proxy loses the response. The trace records which receipts survive, both HTTP results and a retry after restart. One run mixes keyed and unkeyed writes. The other evicts only the first receipt. |
+| NamespaceCopy | Two CLI processes pause at their final claim renewals. The clock advances past the first claim's expiry. The second takes over, the first stops without publishing or changing the claim, and the second publishes and releases it. |
 | Revocation | Five MCP calls, including a failing call. The proxy observes the identity at admission and at output. The response must withhold the result after the change. |
 | Purge | The first CLI process pauses after removing the head. Another takes over and fails export verification. The trace checks the changed fence version, the first process's refusal, the empty prefix after recovery and the new incarnation. |
 | SyncReplay | The connector's logical positions, durable envelopes, published watermark and row readers through deletion, cursor loss and the return of the document. |
 
 The fixture supplies the order of operations. The observations constrain
 selected state variables. Unobserved variables can take any value allowed by
-the model. Only Purge permits hidden steps, up to eleven for the final
-takeover, entry check, waits, lists and two abstract batches. The trace
-cannot establish the order of storage requests inside that command.
+the model. Purge permits up to eleven hidden steps for the final takeover,
+entry check, waits, lists and two abstract batches. NamespaceCopy permits
+two for the second copy's renewal and head PUT. The traces cannot establish
+the order of storage requests inside those commands.
 
 CI rejects missing or truncated traces and requires every observation to
 match. It also changes the final outcome in a copy of each trace and requires
@@ -62,6 +65,8 @@ It cannot prove equivalence, cover every interleaving or establish progress.
 | --- | --- | --- |
 | [Publication](Publication.tla) | A superseded lease publishes, a confirmed write vanishes from the current history, a request publishes twice, or the writer replies or retries without evidence. | [LeaseGuard](../crates/fyrr-writer/src/lease.rs), [coordination tests](../crates/fyrr/tests/dense_path/coordination.rs) |
 | [Recovery](Recovery.tla) | The writer credits another holder's publication, repeats an uncertain write after history pruning, or ignores a retained receipt. | [Tried::published and group](../crates/fyrr-writer/src/commit/direct.rs), [lost HTTP answers](../crates/fyrr/tests/dense_path/write_api/lost_answers.rs) |
+| [BatchRecovery](BatchRecovery.tla) | A receipt confirms an unkeyed neighbour or an evicted write, recorded counts differ, or a retry can repeat a committed write. | [Tried::published](../crates/fyrr-writer/src/commit/direct.rs), [retry lookup](../crates/fyrr-writer/src/write_api/retry.rs), [HTTP batch tests](../crates/fyrr/tests/dense_path/write_api/lost_answers.rs) |
+| [NamespaceCopy](NamespaceCopy.tla) | An expired copy overwrites or releases its successor's claim, publishes after takeover, or replaces a creator's head. | [CopyClaimGuard and publish_copied_head](../crates/fyrr-writer/src/commit/copy.rs), [copy tests](../crates/fyrr/tests/dense_path/namespace_copy.rs) |
 | [Revocation](Revocation.tla) | A pinned request discloses a row or a row-dependent error after the reader has observed a revoke, a missing head or a replacement. | [authorization](../crates/fyrr-reader/src/search/authorization.rs), [delivery](../crates/fyrr-reader/src/serve/request.rs), [row revocation](../crates/fyrr/tests/dense_path/incremental/rights.rs), [tool results and errors](../crates/fyrr/tests/dense_path/tools.rs) |
 | [Purge](Purge.tla) | A cleanup releases its fence early, removes an object of the replacement or clears a newer fence. | [namespace lifecycle](../crates/fyrr-writer/src/commit/namespace.rs), [deletion tests](../crates/fyrr/tests/dense_path/namespace_delete.rs) |
 | [SyncReplay](SyncReplay.tla) | A cursor outruns durable data, recovery skips a change or stalls, content passes a pending revoke, or replay restores pre-delete access. | [cursor recovery](../crates/fyrr-writer/src/sync_lease.rs), [chain classification](../crates/fyrr-writer/src/commit/chain.rs), [watermarks](../crates/fyrr/tests/dense_path/incremental/watermark.rs), [replay tests](../crates/fyrr/tests/dense_path/incremental/replay.rs) |
@@ -73,10 +78,22 @@ It cannot prove equivalence, cover every interleaving or establish progress.
   identifies the lease and its lineage. CAS is atomic. Expiry permits a
   takeover. A delayed PUT can still land until the version changes. Only
   the observer sees the durable commit record across deletions.
-- **Recovery** follows one content write with a lost storage reply under a
-  later lease. Up to three sequences can exist. A receipt represents an
-  exact key and payload match. Mixed batches and receipt-only writes are
-  outside this model.
+- **Recovery** follows one accepted and one rejected request in a content
+  publication with a lost storage reply under a later lease. Up to three
+  sequences can exist. A receipt proves only the matching key and payload.
+- **BatchRecovery** covers the head-only case in one incarnation. Two
+  requests were skipped. Keys are issued at generation zero. Slot one may
+  instead hold another writer's response with different counts, a conflicting
+  payload or another key. The model groups unrelated successes up to the
+  16-receipt boundary and the two evictions. It classifies a client retry
+  of the first request before execution. Requeued requests still go through
+  normal validation.
+- **NamespaceCopy** starts after staging and the deletion fence check.
+  Two distinct holders race to renew the destination claim. A creator
+  admitted earlier can still publish. Claim updates and releases are
+  conditional on the holder's version. The model assumes a sent head PUT
+  settles within the reserved third of the lease lifetime. It abstracts
+  file transfer and debris cleanup, and does not model source permissions.
 - **Revocation** separates storage publication, observation, pin switch and
   delivery. One request checks its grant at admission and hand-off. The
   model covers identity, row policy and key revocation. Observation latency

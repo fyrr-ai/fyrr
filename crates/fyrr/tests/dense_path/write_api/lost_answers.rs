@@ -213,6 +213,129 @@ async fn identity_write_api_counts_what_its_own_publication_applied_on_storage()
     }
 }
 
+fn recovery_answer(reply: &(u16, Value)) -> &'static str {
+    match (reply.0, reply.1["error"].as_str()) {
+        (200, None) => "ok",
+        (503, Some("outcome_unknown")) => "unknown",
+        (409, Some("rejected")) => "rejected",
+        (409, Some("idempotency_key_invalid")) => "expired",
+        _ => "unexpected",
+    }
+}
+
+/// A batch of skipped writes publishes receipts without a new manifest.
+/// A surviving receipt says nothing about an unkeyed or evicted neighbour.
+async fn lost_receipts(mixed: bool) {
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let _spill = crate::common::park("api-memory");
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let (gate, hook) = RequestGate::rejecting(|request, body, after| {
+        after
+            && request.starts_with("PUT ")
+            && request.contains("/head.json")
+            && serde_json::from_slice::<Value>(body)
+                .is_ok_and(|head| head["writes"]["generation"].as_u64().unwrap_or(0) > 0)
+    });
+    let (proxy, _guard) = proxy_at_boundary(
+        "local-storage".into(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let gate = gate;
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    let ns = "dense-fixture";
+    let row = |id: &str| json!({"id":id,"text":id,"vector":vector(0,1024)});
+    let seed = json!({"upserts":[row("a"),row("b")]});
+    assert_eq!(writer.post(WRITE_KEY, ns, &seed).await.0, 200);
+    let skipped = |id: &str| {
+        json!({"upserts":[row(id)],
+            "conditions":{(id):{"field":"root_id","op":"eq","value":"missing"}}})
+    };
+    let mut a = skipped("a");
+    let mut b = skipped("b");
+    a["idempotency_key"] = write_key(&writer).await;
+    if !mixed {
+        b["idempotency_key"] = write_key(&writer).await;
+    }
+    let lease = held_lease(&config).await;
+    let before = objects(&config, "dataset.lance/data").len();
+    let mut trace = Vec::new();
+    let observe = async || {
+        let (head, manifest) = super::hosts::publication(&config).await;
+        assert_eq!(manifest.sequence, 1);
+        let window = head.writes.unwrap();
+        let retained = |request: &Value| {
+            request["idempotency_key"].as_str().is_some_and(|key| {
+                let hash = fyrr_core::limits::digest(key.as_bytes());
+                window.receipts.iter().any(|r| r.key == hash)
+            })
+        };
+        json!({"generation":window.generation,"a":retained(&a),"b":retained(&b)})
+    };
+    let (one, two, ()) = tokio::join!(
+        writer.post(ADMIN_KEY, ns, &a),
+        async {
+            staged(&config, before, 1).await;
+            writer.post(ADMIN_KEY, ns, &b).await
+        },
+        async {
+            enqueued(&writer, &config, before, 2).await;
+            lease.release().await.unwrap();
+            gate.entered_async().await;
+            let mut initial = observe().await;
+            initial["mixed"] = json!(mixed);
+            trace.push(json!({"state":initial}));
+            if !mixed {
+                // Fill the window up to the exact point where only B survives.
+                fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
+                let other = another(&config, &root, address, "other").await;
+                for _ in 1..fyrr_core::publication::WRITE_WINDOW {
+                    let miss = json!({"idempotency_key":write_key(&other).await,
+                            "delete_where":{"field":"root_id","op":"eq","value":"missing"}});
+                    assert_eq!(other.post(ADMIN_KEY, ns, &miss).await.0, 200);
+                }
+                trace.push(json!({"action":"EvictFirst","state":observe().await}));
+            }
+            gate.release();
+        }
+    );
+    let ok = (200, json!({"upserted":0,"deleted":0,"skipped":1}));
+    let unknown = (503, json!({"error":"outcome_unknown"}));
+    trace.push(json!({"action":"Resolve","state":{
+            "one":recovery_answer(&one),"two":recovery_answer(&two)}}));
+    assert_eq!(
+        (&one, &two),
+        if mixed {
+            (&ok, &unknown)
+        } else {
+            (&unknown, &ok)
+        }
+    );
+    let before_retry = observe().await;
+    drop(writer);
+    let restarted = another(&config, &root, address, "retry").await;
+    let retry = restarted.post(ADMIN_KEY, ns, &a).await;
+    let invalid = (409, json!({"error":"idempotency_key_invalid"}));
+    assert_eq!(retry, if mixed { ok } else { invalid });
+    let mut state = observe().await;
+    assert_eq!(state, before_retry, "a retry must not consume another slot");
+    state["retry"] = json!(recovery_answer(&retry));
+    trace.push(json!({"action":"Retry","state":state}));
+    record_trace(
+        if mixed {
+            "BatchRecovery.mixed"
+        } else {
+            "BatchRecovery.evicted"
+        },
+        json!(trace),
+    );
+}
+
 /// What happens between the head whose answer is lost and the next try.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Meanwhile {
@@ -334,12 +457,8 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
         between
     );
     if matches!(meanwhile, Meanwhile::Cut { .. }) {
-        let answer = match (one.0, one.1["error"].as_str()) {
-            (200, None) => "ok",
-            (503, Some("outcome_unknown")) => "unknown",
-            _ => "unexpected",
-        };
-        trace.push(json!({"action":"Resolve","state":{"answer":answer}}));
+        trace.push(json!({"action":"Resolve","state":{
+            "answer":recovery_answer(&one),"companion":recovery_answer(&two)}}));
         record_trace(
             if keyed {
                 "Recovery.keyed"
@@ -396,12 +515,16 @@ async fn identity_write_api_a_lost_answer_is_found_behind_another_publication_on
     lost_head(true, Meanwhile::Publication).await;
 }
 
-/// Only a retained receipt can answer after a history cut.
+/// Only a retained receipt can answer after a history cut. The same
+/// applies when the batch changed only the receipt window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real HTTP, CLI and local storage; scripts/ci"]
 async fn identity_write_api_a_lost_answer_out_of_the_history_is_unknown_on_storage() {
     for keyed in [false, true] {
         lost_head(true, Meanwhile::Cut { keyed }).await;
+    }
+    for mixed in [true, false] {
+        lost_receipts(mixed).await;
     }
 }
 
