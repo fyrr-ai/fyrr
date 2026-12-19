@@ -34,14 +34,14 @@ prebuilt shards. Cargo builds and ordinary test runs need no checker.
 | Publication | Lease takeover, the new manifest's writer and epoch, the stale holder's result and the surviving head. A separate CAS test replaces the lease directly and compares object versions. |
 | Recovery | A lost PUT response, another publication, a history cut and the HTTP outcome with and without a matching write key. The trace follows the accepted write of the group. |
 | Revocation | Five MCP calls, including a failing call. The proxy observes the identity at admission and at output. The response must withhold the result after the change. |
-| Purge | A failed export leaves the fence. The fixture removes the head, resumes deletion and creates the namespace again. The test compares the fence, remaining objects and incarnation. |
+| Purge | The first CLI process pauses after removing the head. Another takes over and fails export verification. The trace checks the changed fence version, the first process's refusal, the empty prefix after recovery and the new incarnation. |
 | SyncReplay | The connector's logical positions, durable envelopes, published watermark and row readers through deletion, cursor loss and the return of the document. |
 
 The fixture supplies the order of operations. The observations constrain
 selected state variables. Unobserved variables can take any value allowed by
-the model. Only Purge permits hidden steps, up to ten for the takeover, waits,
-lists and two abstract batches inside a CLI command. The trace cannot establish the
-order of storage requests inside that command.
+the model. Only Purge permits hidden steps, up to eleven for the final
+takeover, entry check, waits, lists and two abstract batches. The trace
+cannot establish the order of storage requests inside that command.
 
 CI rejects missing or truncated traces and requires every observation to
 match. It also changes the final outcome in a copy of each trace and requires
@@ -81,8 +81,12 @@ It cannot prove equivalence, cover every interleaving or establish progress.
   delivery. One request checks its grant at admission and hand-off. The
   model covers identity, row policy and key revocation. Observation latency
   and transport after hand-off are outside the check.
-- **Purge** starts with the fence of one cleanup run. A second run takes
-  the fence over and waits a lease interval again. Lease waits are events.
+- **Purge** numbers up to three runs by their successful fence writes.
+  Another run can take over between a write and the first check in `purge`.
+  Each run must present its own write token. Using the version read at
+  that check (`reread`) lets two runs delete under the same fence.
+  Each takeover restarts the lease wait. The model requires both the
+  token check and the wait before listing. Rust waits before checking.
   A batch can pause after its fence check; one checked against a replaced
   fence is sent or dropped before the new holder's wait ends, which stands
   for the half-interval deadline in `purge` and for a sent request settling
