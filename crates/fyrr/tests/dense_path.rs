@@ -354,6 +354,17 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     .expect("created manifest validates");
     manifest.validate().expect("manifest");
     head.validate().expect("published head");
+    // What an operator opens to read the served version directly.
+    let status = success(&config, &["writer", "status"]);
+    assert_eq!(status["lance_version"], manifest.lance_version);
+    assert_eq!(
+        status["lance_dataset"],
+        format!(
+            "{}/namespaces/{}/dataset.lance",
+            loaded.config.storage.uri.trim_end_matches('/'),
+            loaded.config.namespace.name
+        )
+    );
     success(&config, &["reader", "check"]);
     let search = success(
         &config,
