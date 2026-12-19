@@ -193,24 +193,23 @@ for the whole read. Partial or failed pulls publish no directory snapshot.
 
 Two byte bounds hold a directory, besides the counts above:
 
-- `identity.max_snapshot_bytes` bounds the directory snapshot. 16 MiB holds
-  about 50,000 Keycloak users without groups, or about 22,800 with five
-  group memberships each: about 335 bytes a user and 80 a membership. 100,000
-  users and 1,000,000 memberships take about 108 MiB.
-- `identity.max_state_bytes` bounds the encrypted SCIM state. 16 MiB holds
-  about 53,000 users with a user name and one e-mail address, or about 23,500
-  that also have a name, an external ID and one subject: about 320 and 710
-  bytes a user.
+- `identity.max_snapshot_bytes` bounds the directory snapshot: its users,
+  groups and memberships as written.
+- `identity.max_state_bytes` bounds the encrypted SCIM state: the users and
+  groups with the attributes the provider pushed.
 
-These sizes are computed from what is stored, not measured on a directory.
+How many users and memberships fit the default bounds is not yet measured:
+no committed results file records it. A user grows with each membership and
+each attribute it carries, so a directory with many memberships per user
+reaches the snapshot bound before the counts above.
 Keycloak stops a pull whose counts cannot fit before it reads the users
 (`directory_pull_limit`), and a pull, a snapshot file or a SCIM change over a
 bound publishes nothing. SCIM returns HTTP 413 without a `scimType` field.
 For a PATCH, the request body and the resulting resource each have a 1 MiB
 limit. A filtered edit can temporarily exceed that size if a later operation
 in the same PATCH reduces the result. All operations succeed or fail together.
-Every SCIM change seals and writes the whole state again, so a bound far
-above about 50 MiB makes each change slow and is not recommended. A SCIM
+Every SCIM change seals and writes the whole state again, so each change
+takes longer as the state grows toward a large bound. A SCIM
 directory needs both bounds: its snapshot grows with it. A bound lowered under
 what is stored refuses further SCIM changes until it is raised again; what is
 stored still reads, and other identity publications go on.

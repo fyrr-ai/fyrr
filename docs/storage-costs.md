@@ -27,7 +27,7 @@ copy until the next version check.
 | Idle or busy, nothing published | one `GET` of the serving head per `reader.version_check_interval` (30 s by default) |
 | Start on an empty mirror | at most 32 for a one-document connector namespace (CI bound, head reads not counted): the control artifacts, then each index and data file once |
 | Switch to a new publication | at most 30 for a one-document connector change (CI bound, head reads not counted): the new manifest and each file the publication adds or rewrites, plus three more reads of the head |
-| First dense query of a subject on a vector index merged by `writer maintain`, empty mirror | the two index files, one `GET` each, however many partitions the index has, when the mirror has free room for them (otherwise pages, as before); the query adds the data-file pages it reads (94 in all for a 6,000-row namespace, CI bound) |
+| First dense query of a subject on a vector index merged by `writer maintain`, empty mirror | the two index files, one `GET` each, however many partitions the index has, when the mirror has free room for them (otherwise pages, as before); the query adds the data-file pages it reads, which the CI bound does not count because they vary with the order of concurrent reads |
 | Restart on a warm mirror | the control artifacts and local verification of cached files (0 index downloads in the CI fixture) |
 | HTTP reader that declares API keys | one more `GET`, of `api-keys.json` in the storage root, at start, per `reader.version_check_interval`, on `SIGHUP`, and on a coalesced wakeup when the held copy goes stale (e.g. after a host freeze); none per default request while it is readable (CI bound) |
 | HTTP JSON request with `consistency: "strong"` | one `GET` of the serving head when it has not moved (CI bound), plus one coalesced `GET` of `api-keys.json` for an admitted API-key caller; the requests of a switch when the head has moved |
@@ -55,28 +55,13 @@ reader checks at least every 30 s:
 
 ### Cold and warm reads on AWS S3
 
-On December 19, 2026, we ran the full development binary at `1c11fac09`
-against S3 Standard in `eu-west-1` with SSE-S3. We wrote one batch per
-namespace using the 128-dimensional vectors and text from
-[`bench-write`](../scripts/bench-write), opened a reader with an empty
-1 GiB mirror and fetched the last row with `consistency: "strong"`. A
-loopback proxy forwarded the reader's requests to S3 over HTTPS and
-counted response bodies, including background warming. Each file below
-exceeded the default 2 MiB threshold without changing the reader.
-
-| Rows | File | Object bytes | Range GETs (206) | Range sizes in bytes | Total bytes including one full GET |
-| ---: | --- | ---: | ---: | --- | ---: |
-| 12,000 | Lance data | 4,759,341 | 4 | 2 × 4,096, 8,192, 69,421 | 4,845,146 |
-| 50,000 | Lance data | 19,829,530 | 7 | 4,096, 4 × 8,192, 66,330, 196,608 | 20,129,332 |
-| 50,000 | Inverted index | 2,287,232 | 1 | 67,200 | 2,354,432 |
-
-From startup through `warm_ready`, the reader downloaded each of these
-files in full once in addition to the ranges. The ranges added 1.5–2.9%
-of the object size. Warming overlapped the first fetch, so the table
-cannot attribute all of that traffic to the query. In each namespace,
-ten more strong fetches returned the same row with zero further data or
-index GETs. They still made 20 conditional GETs (304, zero body bytes)
-for the head and API keys. These are counts from one run per size.
+The bytes and requests of a cold read on AWS S3 are not yet measured: no run
+has committed a results file. A file above the 2 MiB threshold is read in
+ranges first and downloaded whole once more while the mirror warms, so a cold
+read of such a file costs its ranges on top of the file. To measure it, count
+the reader's storage traffic from its start through `warm_ready` and through
+a few strong fetches of one row, and commit the counts with the run's date,
+commit, storage and namespace size.
 
 A mirror smaller than the publication (`reader.mirror_max_bytes`) cannot keep
 every file, and searches that reach a file it does not hold read it from
@@ -90,9 +75,10 @@ each HTTP request reads one such page, including empty pages. Retries can
 add requests. A disjoint grant and query prefix needs no LIST. These counts
 exclude key checks and background version checks.
 
-On RustFS, the Python client exported exactly the following names. Each
-fixture used either one initial (`a`) or names spread evenly across 26
-initials. A missing prefix in a populated bucket returned no names.
+A listing of N matching names therefore takes N / 1,000 HTTP requests and
+S3 LISTs, rounded up, and at least one; the last page's lookahead tells the
+client that no page follows. These counts follow from the page size; they are
+not measured:
 
 | Matches | HTTP requests | S3 LIST requests |
 | ---: | ---: | ---: |
@@ -100,23 +86,15 @@ initials. A missing prefix in a populated bucket returned no names.
 | 10,000 | 10 | 10 |
 | 10,001 | 11 | 11 |
 
-On local storage the same runs took 11 requests each. A page inspects at
-most 1,000 directory entries plus one lookahead, including entries outside
-the prefix. Use the SDK page iterator to bound client memory. The sorted
+On local storage a page inspects at most 1,000 directory entries plus one
+lookahead, including entries outside the prefix, so a listing there can take
+more requests. Use the SDK page iterator to bound client memory. The sorted
 name iterator buffers all matching names.
 
-The previous client split oversized listings by initial. With 10,000
-names under `a` and one under `b`, that took 37 HTTP requests and 407 LISTs
-before S3 prefix filtering, or 56 LISTs with filtering. With 10,001 names
-under `a`, the split still failed. Cursors handle both distributions.
-
-On AWS S3 in `eu-west-1`, both 10,001-name exports took 11 HTTP
-requests and 11 LISTs. A counting proxy verified ten pages of 1,000
-prefixes followed by one page of one. In separate direct runs without
-the proxy, the Python client took 0.88 s for the single initial and
-0.91 s for the two initials. These are individual runs, not percentiles.
-The fixture used one published namespace and one placeholder object
-under each other name. Setup and cleanup are outside the counts.
+The previous client split oversized listings by initial, which took more
+requests, and failed with more than 10,000 names under one initial. Cursors
+handle both distributions. Request counts and times of a listing on AWS S3
+are not yet measured: no run has committed a results file.
 
 ## Probes and monitoring
 
@@ -151,8 +129,8 @@ nothing:
 | `PUT` | 0 |
 
 That is 3 `GET` or `HEAD` and 1 `LIST` per tick with sources (2 and 1
-without; measured on local storage over 20 idle ticks: 40 head `GET`, 20
-`HEAD` and 20 `LIST` with sources, 20, 20 and 20 without). The `HEAD` asks whether a commit
+without; CI bound: the test holds 20 idle ticks on local storage to these
+counts). The `HEAD` asks whether a commit
 was interrupted after it wrote a version the head never published. A
 service keeps the dataset it opened for the served version, so a tick under
 an unchanged head opens none and lists no versions. A process keeps the policy, identity and manifest it
@@ -188,7 +166,7 @@ envelope listing.
 
 | Per worker, estimated from the code | Requests |
 | --- | --- |
-| Each kind not due | 3 `GET` outside the history: the cursor, and the head before and after it; the policy once per worker (measured: 4 kinds, 14 `GET` with the manifest) |
+| Each kind not due | 3 `GET` outside the history: the cursor, and the head before and after it; the policy once per worker |
 | Each kind due, nothing changed | at least 3 `PUT` (lease take, cursor write, lease release), 1 `LIST`, about 9 `GET`; a members read and a listing (`reconcile`) make no `LIST`, read no retained envelope, and read the content cursor and the content that waits |
 | Publication manifests | the served one only, never an older one (measured: at most 4 manifest `GET`s per `writer sync` run at 4 and at 12 publications, CI bound) |
 | Envelopes of the source that wait | also 1 `GET` each, once by the content and permissions kinds of a pass; none of another source |
@@ -292,7 +270,7 @@ bound.
 
 | Publications | Per month | Writer (assumed) | Each reader (assumed) |
 | --- | --- | --- | --- |
-| one a day | 30 | $0.02 | under $0.01 |
+| one a day | 30 | $0.02 | $0.001 |
 | every 15 min | 2,880 | $1.44 | $0.12 |
 | every minute | 43,200 | $21.60 | $1.73 |
 
@@ -336,13 +314,13 @@ Other costs to add when they apply:
   scheduler pay a worker's requests at every run.
 - **Directory pulls:** Keycloak and snapshot directories are pulled every
   `identity.directory.sync_interval` (15 min). A pull holds the namespace
-  lease, so it writes at least the lease twice (about 5,800 `PUT` a month,
+  lease, so it writes at least the lease twice (5,760 `PUT` a month,
   $0.03, an estimate), plus the provider's own requests.
 - **Maintenance:** `writer maintenance` lists and reads the envelopes and
   dataset files it cleans up, and keeps the envelope listings short.
 - **Idle namespaces** are checked by `writer serve` with the write API at
   startup and once an hour. Each check of another namespace reads its head
-  (about 730 `GET` a month) and any uncached manifest or required policy.
+  (720 `GET` a month) and any uncached manifest or required policy.
   See [discovery costs](operations.md#namespaces-nobody-writes-to) for local
   directory batches and S3 pagination. Once per `writer.purge_window` minus
   an hour (or three days, if shorter) a maintenance run of each publishes.

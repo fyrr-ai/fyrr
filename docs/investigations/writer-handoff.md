@@ -38,24 +38,16 @@ spill storage.
 
 ## Measurements from the full prototype
 
-These results compare the combined prototype (including columnar application,
-embedding scope isolation and scheduling changes) with `95f49b6147`. They
-do not isolate the effect of this handoff.
+The comparison is of the combined prototype (including columnar application,
+embedding scope isolation and scheduling changes) with `95f49b6147`, so it
+does not isolate the effect of this handoff.
 
 Run `scripts/bench-write --binary PATH --storage local --writes 8` with the
-same build profile on each side. One run per build, 128 dimensions, one row
-per write, no maintenance during the measurement.
+same build profile on each side: 128 dimensions, one row per write, no
+maintenance during the measurement.
 
-| Requests per operation | Base | Prototype |
-| --- | ---: | ---: |
-| Writer GET | 56.75 | 54.75 |
-| Writer PUT | 32 | 31 |
-| Writer HEAD | 18.88 | 18.88 |
-| Reader GET | 22 | 22 |
+Not yet measured: the runs of both builds committed no results file, so the
+requests per operation and write latencies are not published here.
 
 The two storage budget tests cover warm writes with and without a condition.
-Both fail on the base binary at 29 other PUTs and pass at 28 with this change.
-
-Three more runs of 12 writes per build on a shared build host gave write p50
-ranges of 214–574 ms on base and 186–489 ms on the branch. Some runs included
-extra background requests. These samples do not establish a latency win.
+Both fail on the base binary and pass with this change.

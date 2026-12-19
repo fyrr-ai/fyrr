@@ -653,9 +653,9 @@ edits: `retreival` finds `retrieval` at 2 and under `"auto"`, not at 1.
   common word that the query spells right. A word near two terms counts for each,
   and a repeated term counts again, as in Lance's own fuzzy match.
 - A word the analyzer would change again is not a nearby word and takes none of
-  the 50 places: with a `language`, a stem that stemmer would shorten again (about
-  2 % of the words); with `ascii_folding` or the `icu` tokenizer, a word of a few
-  rare characters, such as `ℂ` or `⑴`.
+  the 50 places: with a `language`, a stem that stemmer would shorten again;
+  with `ascii_folding` or the `icu` tokenizer, a word of a few rare characters,
+  such as `ℂ` or `⑴`.
 - A query may hold at most 32 terms that take edits, a repeated one each time,
   counted over all `query_attributes`.
 
@@ -766,8 +766,8 @@ listing, which has no ranking to narrow, and with `sub_queries`.
 A phrase needs the positions of the tokens, which a namespace stores only when
 it is created with `fts_positions = true` in `[namespace]` (see
 [tuning](tuning.md#namespace)). A phrase on a namespace without them is `400
-invalid_argument`. Positions make the full-text index larger: the
-[measured growth](tuning.md#the-size-of-the-positions) is in the tuning guide.
+invalid_argument`. Positions make the full-text index larger; see
+[the size of the positions](tuning.md#the-size-of-the-positions) in the tuning guide.
 The phrase reads `searchable_text` only; an attribute's index has no positions.
 
 A stop word that the analyzer removes keeps its place, so it stands for any one
