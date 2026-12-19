@@ -432,23 +432,36 @@ on short pages. Neither backend walks the datasets. The writer sorts up to
 for the committer to take due work before continuing when the queue is full.
 HTTP and CLI listings still allow at most 10,000 matching names.
 
-The table shows one measured pass on local storage and on RustFS. Each
-deployment had one configured namespace. The other entries were empty
-directories or prefixes containing one marker object, so each cost one
-head `GET` and no writes. RustFS returned up to 1,000 prefixes per page.
+Each measured pass below had one configured namespace. The other entries
+were empty directories or prefixes containing one marker object. The
+writer checked the head of each other namespace once and made no writes
+to them. RustFS and AWS returned up to 1,000 prefixes per page.
 
-| Names | Local directory batches | RustFS LIST requests | Head GET requests on either backend |
-| ---: | ---: | ---: | ---: |
-| 2 | 1 | 1 | 1 |
-| 101 | 1 | 1 | 100 |
-| 10,000 | 1 | 10 | 9,999 |
-| 10,001 | 2 | 11 | 10,000 |
+| Names | Local directory batches | RustFS LISTs | AWS LISTs | Other head GETs per backend | AWS discovery per 30 days |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1 | 1 | 1 | 1 | $0.004 |
+| 101 | 1 | 1 | 1 | 100 | $0.032 |
+| 10,000 | 1 | 10 | 10 | 9,999 | $2.916 |
+| 10,001 | 2 | 11 | 11 | 10,000 | $2.920 |
+
+The [AWS run](https://github.com/fyrr-ai/fyrr/issues/108) used `1c11fac09`
+in `eu-west-1` on December 19, 2026. A separate pass through a counting
+proxy isolated discovery from the primary namespace's timer. The cost
+estimate uses [S3 Standard request prices](storage-costs.md), 720 hourly
+passes by one writer, and one GET per missing head (404). It excludes
+setup, the primary namespace, retries and any work due.
+
+In both large deployments, the first timer tick after namespace creation
+published the primary identity (one identity PUT and three head PUTs).
+With that identity already published, the full passes recorded zero
+writes across all namespaces. In a separate restart test, the writer
+was killed after checking 20 of 100 other heads. On restart it listed
+again and checked all 100, including those first 20.
 
 Add one `GET` per uncached served manifest and, when attributes or a changed
 policy require it, one per uncached policy. The manifest cache holds at most
 256 entries and 8 MiB. Short pages, loose objects and retries can increase
-S3 request counts. [AWS verification](https://github.com/fyrr-ai/fyrr/issues/108)
-remains separate from these RustFS measurements.
+S3 request counts.
 
 A listing failure logs `writer_service event=sweep_failed`. The next hourly
 pass or a restart starts at the beginning, checking current heads again.
