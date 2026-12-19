@@ -66,6 +66,52 @@ Stay within 50,000 rows and 256 MiB per body (less if
 `writer.commit.group_max_bytes` is lower), 1 MiB per row and 16 KiB of
 text per row. See the [write limits](https://github.com/fyrr-ai/fyrr/blob/main/docs/http-api.md#write-documents).
 
+## Send a finite set of ready upserts
+
+Use `upsertBatches` only when each request can commit independently.
+Pass rows that are ready now. A live stream that waits for the next change
+can hold up an earlier row. Keep changes that must be atomic in one `write`.
+When readers must see one change before another, wait for the first
+`write` to succeed before sending the next.
+
+These edits target a private namespace with an integer `version` attribute.
+Conditions need `admin` and `write`. Each request carries only the conditions
+for its IDs. The second edit of `a` starts a new request and is skipped if
+version 2 is already stored.
+
+```ts
+import { Client, upsertBatches } from "fyrr-client";
+
+const writer = new Client({
+  readerUrl: process.env.READER!, writerUrl: process.env.WRITER!,
+  apiKey: process.env.ADMIN_KEY!, timeoutMs: 630_000,
+});
+const ready = [
+  { id: "a", text: "new guide", version: 2, readers: ["usr:admin"] },
+  { id: "b", text: "plan", version: 1, readers: ["usr:admin"] },
+  { id: "a", text: "old guide", version: 1, readers: ["usr:admin"] },
+];
+let confirmed = 0;
+for (const request of upsertBatches(ready, {
+  maxRows: 1000, maxBytes: 8 * 1024 * 1024,
+  conditions: { a: { field: "version", op: "lt", value: { row: "version" } } },
+})) {
+  const result = await writer.write("edits", request);
+  const skipped = Number(result.skipped ?? 0);
+  confirmed += Number(result.upserted) + skipped;
+  console.log(confirmed, "processed,", skipped, "skipped in this request");
+}
+```
+
+The limits shown are the defaults. Set positive whole numbers up to 50,000
+rows and 256 MiB. The byte limit covers the UTF-8 JSON body with conditions.
+Lower it if the writer has a smaller limit. If you add an `idempotency_key`
+after batching, leave room for that field in each request.
+A row over 1 MiB or one that cannot fit alone raises `RangeError`.
+Earlier successful requests stay committed. If a response is lost or the
+writer returns `outcome_unknown`, the loop stops. Check whether that request applied
+before deciding where to resume.
+
 ## Methods
 
 | Method | Route | Served by |

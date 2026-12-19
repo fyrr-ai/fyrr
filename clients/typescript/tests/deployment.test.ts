@@ -7,6 +7,7 @@ import { after, before, test } from "node:test";
 import {
   Client,
   FyrrError,
+  upsertBatches,
   type AggregateRequest,
   type FetchRequest,
   type Filter,
@@ -179,11 +180,13 @@ test("a conditional write applies or skips", async () => {
   await client.write(namespace, { settings: { attributes: { version: "int" } } });
   const row = (text: string) => ({ id: "a", text, version: 1, vector: vector(1) });
   await client.write(namespace, { upserts: [row("one")] });
-  const stale: WriteRequest = {
-    ...await client.issueWriteKey(namespace),
-    upserts: [row("two")],
+  const update = { ...row("two"), version: 2 };
+  const [fresh, stale] = upsertBatches([{ ...update, version: 3 }, update], {
     conditions: { a: { field: "version", op: "lt", value: { row: "version" } } },
-  };
+  });
+  assert.ok(fresh && stale);
+  assert.equal((await client.write(namespace, fresh)).upserted, 1);
+  stale.idempotency_key = (await client.issueWriteKey(namespace)).idempotency_key;
   const receipt = await client.write(namespace, stale);
   assert.equal(receipt.skipped, 1);
   assert.deepEqual(await client.write(namespace, stale), receipt);

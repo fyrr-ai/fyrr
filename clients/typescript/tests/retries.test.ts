@@ -8,6 +8,7 @@ import { test, type TestContext } from "node:test";
 import {
   Client,
   FyrrError,
+  upsertBatches,
   type Transport,
   type TransportRequest,
   type TransportResponse,
@@ -177,6 +178,43 @@ test("a read is not retried after a certificate error", async (t) => {
     assert.equal(fake.seen.length, 1, code);
   }
   assert.deepEqual(waits, []);
+});
+
+test("upsertBatches bounds the body sent by write", async () => {
+  const a = { id: 'č"', text: "📦", vector: [1] };
+  const b = { id: "__proto__", text: "📦", vector: [2] };
+  const condition = { field: "version", op: "lt", value: 9007199254740993n } as const;
+  const conditions = { [a.id]: condition, [b.id]: condition };
+  const whole = { upserts: [a, b], conditions };
+  const first = { upserts: [a], conditions: { [a.id]: condition } };
+  const second = { upserts: [b], conditions: { [b.id]: condition } };
+  const fake = script(ok(), ok());
+  const writer = client(fake);
+  await writer.write("ns", whole);
+  await writer.write("ns", first);
+  const limit = Buffer.byteLength(fake.seen[0]!.body!);
+  const single = Buffer.byteLength(fake.seen[1]!.body!);
+
+  function* reused() {
+    const row = { id: "", text: "📦", vector: [0] };
+    for (const [i, id] of Object.keys(conditions).entries()) {
+      row.id = id;
+      row.vector[0] = i + 1;
+      yield row;
+    }
+  }
+
+  assert.deepEqual([...upsertBatches(reused(), { maxBytes: limit, conditions })], [whole]);
+  assert.deepEqual([...upsertBatches(reused(), { maxBytes: limit - 1, conditions })], [first, second]);
+  const c = { id: "constructor" };
+  assert.deepEqual([...upsertBatches([a, b, c], { maxRows: 2, conditions })], [whole, { upserts: [c] }]);
+  assert.deepEqual([...upsertBatches([])], []);
+  assert.throws(() => [...upsertBatches([c], { conditions: { constructor: undefined! } })], /condition/);
+  assert.throws(() => [...upsertBatches([a], { maxBytes: single - 1, conditions })], /maxBytes/);
+  assert.throws(() => [...upsertBatches([{ id: "a", data: "x".repeat(1024 ** 2) }])], /1 MiB/);
+  for (const options of [{ maxRows: 0 }, { maxBytes: 0 }, { maxRows: 50_001 }, { maxBytes: 256 * 1024 ** 2 + 1 }]) {
+    assert.throws(() => [...upsertBatches([], options)], RangeError);
+  }
 });
 
 /** The cases that the Python client tests too: `clients/retry-cases.json`. */
