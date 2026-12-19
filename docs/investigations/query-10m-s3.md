@@ -1,12 +1,242 @@
 # Query latency, throughput and memory at 10,000,000 rows on S3
 
-This page is the runbook and the result format for
-[#1658](https://github.com/fyrr-ai/fyrr/issues/1658). **Nothing at
-10,000,000 rows or on AWS S3 has been measured yet.** The paid run waits
-for the owner to agree on an AWS account and a cost ceiling. Until then,
-every 10M figure is "not yet measured". The only results committed here
-are a dry run on the RustFS fixture. That run shows the format. It is not
-a performance figure.
+This page publishes the results of
+[#1658](https://github.com/fyrr-ai/fyrr/issues/1658): BM25, ANN and hybrid
+search, top 10, over 10,000,000 MS MARCO passages on AWS S3, measured
+twice on 2026-12-19. The raw samples, the exact reference and both reports
+are committed in [`query-10m-s3/trial-1/`](query-10m-s3/trial-1/) and
+[`query-10m-s3/trial-2/`](query-10m-s3/trial-2/).
+`scripts/bench-query report` recomputes each `report.json` from those
+files, and `scripts/check-docs` compares every figure below with them. The
+sections after the results describe the harness, the result format and the
+runbook the run followed.
+
+## Setup
+
+- **Instance.** One EC2 `i4i.4xlarge` Spot instance in `eu-west-1c`
+  (Intel Xeon Platinum 8375C, 16 logical CPUs, 126,757 MiB of memory,
+  Linux 7.0.0-1021-aws) ran the writer, the reader and the driver.
+- **Storage.** An AWS S3 Standard bucket in `eu-west-1`, the instance's
+  region. `run.json` records the prefix and leaves the bucket name out.
+- **Build.** The release profile (fat LTO, one codegen unit) of `main` at
+  `273272169209`, reported as `fyrr 0.1.1 (full build)`, with a clean tree.
+  `run.json` records the binary's SHA-256.
+- **Corpus.** 10,000,000 accepted rows of
+  `CohereLabs/msmarco-v2.1-embed-english-v3` at revision
+  `e78737fe92ac1b783211b705c12207ca75fcc9b7`, read from shards `00`–`05`,
+  with their frozen 1,024-dimension `float16` vectors. 158 source rows were
+  excluded: 87 contain a NUL (`text_nul`) and 71 are over 16 KiB
+  (`text_over_16_kib`). The queries are all 1,677 of the dataset. The exact
+  reference has a tie at the cutoff for 3 of them.
+- **Load.** One load through the write API: 1,000 requests of 10,000 rows
+  from 8 clients, a writer with 16 threads, then `writer maintain` until a
+  run merged nothing. Both trials read this one namespace.
+- **Reconcile.** Before timing, the `strong` `count` of each trial equalled
+  the loaded rows: 10,000,000 in trial 1 and 10,000,000 in trial 2.
+- **Reader settings that differ from the default.** `run.json` records them
+  under `reader_settings`:
+
+  | Setting | Run | Default |
+  | --- | --- | --- |
+  | `reader.memory_max_bytes` | `98304MiB` | `2304MiB` |
+  | `reader.mirror_max_bytes` | `400000000000` | `8589934592` |
+  | `reader.filter_count_max_rows` | `10000000` | `1000000` |
+  | `reader.dedup_max_bytes` | `"4GiB"` | `128MiB` |
+  | `reader.http.user_requests_per_minute`, `group_requests_per_minute` | `100000000` | |
+
+  The mirror holds the whole namespace. The reconciling `count` inspects all
+  10,000,000 rows, more than the default `filter_count_max_rows` allows.
+  `scripts/bench-query` raises the two rate limits in every run so that they
+  stay out of the ramp. Probes, candidate depth and every other reader
+  setting are the defaults.
+- **Driver.** 10 serial queries per lane in `first` and `restart`, then
+  in `warm` all 1,677 queries per lane at 8 queries per second, then a ramp
+  of 8, 16, 32, 64, 128, 256 and 512 queries per second with 60 s steps.
+  The client timeout is 15 s and at most 256 requests are in flight. Trial 1
+  holds 160,902 samples and trial 2 holds 137,862; trial 2 has fewer because
+  its `strong` `ann` ramp stopped two steps earlier.
+
+## Latency, storage requests and recall
+
+Each row is one consistency, state and lane of one trial. `first` and
+`restart` send the first 10 queries one at a time; `warm` sends all 1,677
+at a fixed 8 queries per second, timed open loop. Latencies are in
+milliseconds over the answered queries; with 10 samples, p90 and p99 are
+the slowest answered query. Requests per query are object-store requests
+the reader made while the query ran; in `first` they include the warming
+that runs at the same time. recall@10 compares the `ann` lane's IDs with
+the exact 10 nearest rows of the same queries.
+
+| Consistency | State | Lane | Trial | n | Errors | p50 | p90 | p99 | Requests per query | recall@10 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cached` | `first` | `bm25` | 1 | 10 | 1 | 214.1 | 372.6 | 372.6 | 23.30 | – |
+| `cached` | `first` | `bm25` | 2 | 10 | 1 | 194.6 | 353.3 | 353.3 | 23.30 | – |
+| `cached` | `first` | `ann` | 1 | 10 | 1 | 402.3 | 715.3 | 715.3 | 267.70 | 94.44% |
+| `cached` | `first` | `ann` | 2 | 10 | 1 | 365.4 | 704.6 | 704.6 | 313.30 | 94.44% |
+| `cached` | `first` | `hybrid` | 1 | 10 | 0 | 333.6 | 613.3 | 3759.0 | 370.70 | – |
+| `cached` | `first` | `hybrid` | 2 | 10 | 0 | 326.2 | 568.0 | 1218.9 | 326.60 | – |
+| `cached` | `restart` | `bm25` | 1 | 10 | 0 | 28.0 | 108.9 | 6095.3 | 0.00 | – |
+| `cached` | `restart` | `bm25` | 2 | 10 | 0 | 32.8 | 109.1 | 6089.2 | 0.00 | – |
+| `cached` | `restart` | `ann` | 1 | 10 | 0 | 24.3 | 26.3 | 5734.8 | 0.00 | 94.00% |
+| `cached` | `restart` | `ann` | 2 | 10 | 0 | 25.1 | 28.8 | 5722.1 | 0.00 | 94.00% |
+| `cached` | `restart` | `hybrid` | 1 | 10 | 0 | 51.5 | 98.8 | 138.9 | 0.00 | – |
+| `cached` | `restart` | `hybrid` | 2 | 10 | 0 | 52.5 | 91.5 | 138.3 | 0.00 | – |
+| `cached` | `warm` | `bm25` | 1 | 1,677 | 0 | 11.7 | 32.0 | 63.5 | 0.01 | – |
+| `cached` | `warm` | `bm25` | 2 | 1,677 | 0 | 10.0 | 29.0 | 56.2 | 0.01 | – |
+| `cached` | `warm` | `ann` | 1 | 1,677 | 0 | 22.1 | 26.1 | 31.1 | 0.01 | 94.79% |
+| `cached` | `warm` | `ann` | 2 | 1,677 | 0 | 20.1 | 21.9 | 25.0 | 0.01 | 94.79% |
+| `cached` | `warm` | `hybrid` | 1 | 1,677 | 0 | 25.3 | 56.3 | 106.4 | 0.01 | – |
+| `cached` | `warm` | `hybrid` | 2 | 1,677 | 0 | 23.9 | 54.7 | 101.2 | 0.01 | – |
+| `strong` | `first` | `bm25` | 1 | 10 | 1 | 222.3 | 377.7 | 377.7 | 25.60 | – |
+| `strong` | `first` | `bm25` | 2 | 10 | 1 | 235.3 | 372.7 | 372.7 | 25.40 | – |
+| `strong` | `first` | `ann` | 1 | 10 | 1 | 433.9 | 744.5 | 744.5 | 273.30 | 94.44% |
+| `strong` | `first` | `ann` | 2 | 10 | 1 | 408.7 | 766.7 | 766.7 | 273.40 | 94.44% |
+| `strong` | `first` | `hybrid` | 1 | 10 | 0 | 378.9 | 635.7 | 4234.6 | 385.50 | – |
+| `strong` | `first` | `hybrid` | 2 | 10 | 0 | 360.5 | 632.5 | 3480.1 | 385.70 | – |
+| `strong` | `restart` | `bm25` | 1 | 10 | 0 | 47.5 | 148.9 | 6160.4 | 2.00 | – |
+| `strong` | `restart` | `bm25` | 2 | 10 | 0 | 45.8 | 153.6 | 6123.2 | 2.00 | – |
+| `strong` | `restart` | `ann` | 1 | 10 | 0 | 46.3 | 49.1 | 6878.6 | 2.00 | 94.00% |
+| `strong` | `restart` | `ann` | 2 | 10 | 0 | 43.4 | 45.8 | 6018.2 | 2.00 | 94.00% |
+| `strong` | `restart` | `hybrid` | 1 | 10 | 0 | 70.9 | 119.4 | 173.3 | 2.00 | – |
+| `strong` | `restart` | `hybrid` | 2 | 10 | 0 | 60.8 | 109.6 | 158.0 | 2.00 | – |
+| `strong` | `warm` | `bm25` | 1 | 1,677 | 0 | 32.6 | 54.0 | 86.8 | 2.00 | – |
+| `strong` | `warm` | `bm25` | 2 | 1,677 | 0 | 31.6 | 52.7 | 85.9 | 2.00 | – |
+| `strong` | `warm` | `ann` | 1 | 1,677 | 0 | 43.1 | 49.8 | 74.8 | 2.00 | 94.79% |
+| `strong` | `warm` | `ann` | 2 | 1,677 | 0 | 42.4 | 48.4 | 60.9 | 2.00 | 94.79% |
+| `strong` | `warm` | `hybrid` | 1 | 1,677 | 0 | 46.5 | 77.1 | 125.3 | 2.00 | – |
+| `strong` | `warm` | `hybrid` | 2 | 1,677 | 0 | 47.2 | 79.1 | 130.3 | 2.00 | – |
+
+In `warm`, the `ann` lane matched the same IDs in both trials and both
+consistencies: 15,897 of 16,770 with `cached` in trial 1 and 15,897 of
+16,770 with `strong` in trial 2. In each, 38 of the 1,677 queries matched
+fewer than 5 of their 10, and 1 matched none. This is nearest-neighbor
+agreement with the default probes and candidate depth, not relevance.
+
+## Saturation
+
+The ramp of each consistency and lane runs on the warm reader and stops at
+the first step with an error, a timeout or less than 95% of its rate
+answered. The table gives, per trial, the highest step that held, which is
+the sustained rate at zero errors, and the first step that failed.
+Latencies are in milliseconds and open loop, so they include queueing.
+Every error of the ramps is `503 busy`; no request timed out, and no step
+was `driver_bound`.
+
+| Consistency | Lane | Trial | Step (queries/s) | Held | Answered (queries/s) | Errors | Timeouts | p50 | p99 |
+| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `cached` | `bm25` | 1 | 128 | yes | 127.9 | 0 | 0 | 9.0 | 61.2 |
+| `cached` | `bm25` | 1 | 256 | no | 255.6 | 7 | 0 | 10.1 | 76.2 |
+| `cached` | `bm25` | 2 | 128 | yes | 127.9 | 0 | 0 | 8.8 | 59.0 |
+| `cached` | `bm25` | 2 | 256 | no | 255.6 | 10 | 0 | 10.4 | 78.0 |
+| `cached` | `ann` | 1 | 128 | yes | 127.9 | 0 | 0 | 24.9 | 31.0 |
+| `cached` | `ann` | 1 | 256 | no | 193.4 | 3,740 | 0 | 72.9 | 90.4 |
+| `cached` | `ann` | 2 | 128 | yes | 127.9 | 0 | 0 | 25.2 | 31.3 |
+| `cached` | `ann` | 2 | 256 | no | 193.3 | 3,746 | 0 | 73.4 | 91.0 |
+| `cached` | `hybrid` | 1 | 64 | yes | 63.9 | 0 | 0 | 27.2 | 130.3 |
+| `cached` | `hybrid` | 1 | 128 | no | 120.8 | 417 | 0 | 79.9 | 219.1 |
+| `cached` | `hybrid` | 2 | 64 | yes | 63.9 | 0 | 0 | 27.2 | 130.3 |
+| `cached` | `hybrid` | 2 | 128 | no | 120.9 | 410 | 0 | 77.6 | 216.3 |
+| `strong` | `bm25` | 1 | 128 | yes | 127.8 | 0 | 0 | 33.4 | 92.3 |
+| `strong` | `bm25` | 1 | 256 | no | 254.6 | 62 | 0 | 33.8 | 105.4 |
+| `strong` | `bm25` | 2 | 128 | yes | 127.8 | 0 | 0 | 33.1 | 90.8 |
+| `strong` | `bm25` | 2 | 256 | no | 253.6 | 123 | 0 | 36.3 | 113.9 |
+| `strong` | `ann` | 1 | 128 | yes | 127.9 | 0 | 0 | 47.7 | 88.1 |
+| `strong` | `ann` | 1 | 256 | no | 193.9 | 3,709 | 0 | 88.0 | 115.9 |
+| `strong` | `ann` | 2 | 32 | yes | 32.0 | 0 | 0 | 40.2 | 57.3 |
+| `strong` | `ann` | 2 | 64 | no | 63.9 | 2 | 0 | 41.5 | 92.7 |
+| `strong` | `hybrid` | 1 | 64 | yes | 63.9 | 0 | 0 | 47.2 | 155.2 |
+| `strong` | `hybrid` | 1 | 128 | no | 121.3 | 382 | 0 | 97.3 | 232.1 |
+| `strong` | `hybrid` | 2 | 64 | yes | 63.9 | 0 | 0 | 47.0 | 150.2 |
+| `strong` | `hybrid` | 2 | 128 | no | 121.2 | 390 | 0 | 95.5 | 236.5 |
+
+## Readiness and peak memory
+
+Each consistency starts two reader processes. `first` starts on an empty
+mirror. `restart` starts on the mirror `first` filled, and the `warm` rows
+above ran in the same `restart` process. Ready is the time to `/readyz`;
+warm is the further wait for `warm_ready` after the serial queries, both
+in seconds. Peak RSS is the process's `VmHWM` in MiB when it stopped, so
+the `restart` rows include the whole `warm` phase and its ramp.
+
+| Consistency | State | Trial | Ready | Warm | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `cached` | `first` | 1 | 0.6 | 40 | 2,762 |
+| `cached` | `first` | 2 | 0.8 | 40 | 2,712 |
+| `cached` | `restart` | 1 | 0.3 | 3 | 3,330 |
+| `cached` | `restart` | 2 | 0.3 | 3 | 3,327 |
+| `strong` | `first` | 1 | 0.8 | 39 | 2,727 |
+| `strong` | `first` | 2 | 0.8 | 40 | 2,720 |
+| `strong` | `restart` | 1 | 0.3 | 1 | 3,310 |
+| `strong` | `restart` | 2 | 0.3 | 2 | 3,318 |
+
+## What the two trials show
+
+- **Empty mirror.** In both trials and both consistencies, the first `bm25`
+  and the first `ann` query of the `first` process answered
+  `408 deadline_exceeded` at the default 10 s request deadline, while the
+  reader fetched its first files from S3. The queries after them answered
+  and read from S3 the requests per query in the table.
+- **Restart.** The first `bm25` and `ann` queries of the restarted process
+  are its slowest; they are the `restart` p99 of those lanes. Later queries
+  answer close to `warm` latency and, with `cached`, read nothing from S3.
+- **Storage requests.** A warm `cached` query reads no object: its 0.01
+  requests per query are the reader's periodic checks of the serving head
+  and `api-keys.json`, spread over the queries. A
+  `strong` query makes two `GET`s, the serving head and `api-keys.json`
+  ([storage costs](../storage-costs.md#reader)). Under the ramp, concurrent
+  `strong` queries share these reads, so the count per query falls as the
+  rate rises.
+- **Throughput.** In both trials and both consistencies, `bm25` and `ann`
+  held one ramp step more than `hybrid`, except `strong` `ann` of trial 2.
+  That ramp failed two steps lower than in trial 1, on 2 `503 busy`
+  answers; the samples do not show the cause.
+- **Memory.** Peak RSS stayed far below the 98,304 MiB budget the run set.
+
+## Reproduce
+
+The commands of each trial are in its `run.json` under `commands`. On an
+instance prepared as in the [runbook](#runbook-for-the-10m-aws-run):
+
+```sh
+export FYRR_BENCH_S3_URI=s3://BUCKET/fyrr-bench FYRR_BENCH_S3_REGION=eu-west-1
+PY="uv run --no-project --with numpy==2.3.5 python"
+$PY scripts/bench-query load --work /data/bq --binary target/release/fyrr \
+  --storage s3 --dataset msmarco --source /data/msmarco \
+  --revision e78737fe92ac1b783211b705c12207ca75fcc9b7 --rows 10000000 \
+  --write-rows 10000 --write-clients 8 --writer-threads 16 --maintain-step 2h
+for t in 1 2; do
+  $PY scripts/bench-query measure --work /data/bq \
+    --out docs/investigations/query-10m-s3/trial-$t --trial $t \
+    --memory-max-mib 98304 --mirror-max-bytes 400000000000 \
+    --reader-setting filter_count_max_rows=10000000 \
+    --reader-setting 'dedup_max_bytes="4GiB"' \
+    --first-queries 10 --rate 8 --ramp 8,16,32,64,128,256,512 --step-seconds 60
+done
+scripts/bench-query cleanup --work /data/bq > docs/investigations/query-10m-s3/cleanup.json
+```
+
+To recompute both reports from the committed raw files:
+
+```sh
+uv run --no-project --with numpy==2.3.5 python scripts/bench-query report \
+  docs/investigations/query-10m-s3/trial-1 docs/investigations/query-10m-s3/trial-2
+```
+
+## Cleanup
+
+- **Namespace.** [`query-10m-s3/cleanup.json`](query-10m-s3/cleanup.json)
+  records `bench-query cleanup`: `writer namespace delete` exited 0 and no
+  namespace was left.
+- **Bucket.** A follow-up check from the instance with `boto3` found 1
+  object left under the bucket, deleted it, and listed `Total Objects: 0`.
+- **Instance.** The instance was launched with
+  `InstanceInitiatedShutdownBehavior=terminate`, shut down after the run,
+  and stopped answering while AWS reported it terminating. It ran for about
+  8 h 40 min, about $5.20 of Spot compute.
+- **Left over.** The local AWS SSO session expired before the remaining
+  cleanup ran. The empty bucket, the security group, the key pair and the
+  IAM role with its instance profile cost nothing and still need one
+  deletion after the next login.
 
 ## What `scripts/bench-query` measures
 
@@ -115,18 +345,22 @@ storage requests per `strong` query (`GET`). These are not performance
 figures.
 
 Two earlier fixture runs on the same corpus showed something the
-10M run should watch for. A few seconds into a `strong` ramp step, every
+10M run watched for. A few seconds into a `strong` ramp step, every
 `strong` query waited for one common moment. Meanwhile the reader answered
 `503 busy`, which the ramp counted as errors. Queries resumed once the wait
 ended. The final run did not repeat it. `cached` queries never showed it.
 Those runs committed no results, so the length of the wait and the error
-counts are not yet measured.
+counts are not yet measured. In the 10M run, the only `strong` ramp that
+failed at a lower step than `cached` in the same lane and trial is
+trial 2's `ann` ([saturation](#saturation)).
 
 ## Runbook for the 10M AWS run
 
 The owner approves the account, the region (`eu-west-1`, as in #1652)
 and the cost ceiling below before step 1. Every resource carries the tag
-`fyrr-bench=1658`.
+`fyrr-bench=1658`. The run of 2026-12-19 followed these steps on an
+`i4i.4xlarge` Spot instance in `eu-west-1c` instead of an `r6id.4xlarge`,
+and with the two `--reader-setting` flags of step 7.
 
 1. **Budget.** Create an AWS Budgets cost budget for the tag, with
    alerts at 50% and 100% of the ceiling.
@@ -186,6 +420,8 @@ and the cost ceiling below before step 1. Every resource carries the tag
      $PY scripts/bench-query measure --work /data/bq \
        --out docs/investigations/query-10m-s3/trial-$t --trial $t \
        --memory-max-mib 98304 --mirror-max-bytes 400000000000 \
+       --reader-setting filter_count_max_rows=10000000 \
+       --reader-setting 'dedup_max_bytes="4GiB"' \
        --first-queries 10 --rate 8 --ramp 8,16,32,64,128,256,512 --step-seconds 60
    done
    scripts/bench-query report docs/investigations/query-10m-s3/trial-1 \
@@ -204,13 +440,15 @@ and the cost ceiling below before step 1. Every resource carries the tag
    ```
 
    Delete the security group, key pair and budget afterwards. Commit the
-   two trial directories and `cleanup.json`, and fill in this page from
-   each `report.json`. Add the per-query request cost to
+   two trial directories and `cleanup.json`, fill in this page from each
+   `report.json`, and add the per-query request cost to
    [storage costs](../storage-costs.md).
 
 ## Estimated AWS cost
 
-The estimate uses on-demand prices in `eu-west-1`. The rate for
+This estimate was made before the run, for the planned `r6id.4xlarge`; the
+run's Spot compute is in [cleanup](#cleanup). The estimate uses on-demand
+prices in `eu-west-1`. The rate for
 `r6id.4xlarge` is $1.344/h from third-party price lists. Check it
 against the AWS price page on the day. S3 request prices are those of
 [storage costs](../storage-costs.md). The duration is a guess: the time of
@@ -236,11 +474,13 @@ one load would add 6–12 instance hours, or $8–16.
 
 ## Not measured, and limits
 
-- **10M on AWS.** Every figure waits for the approval above.
 - **Billed requests.** The request counts are Fyrr's own counters and
   diagnostics. Retries inside Lance's native transport, and pagination,
-  can raise what AWS bills. The CloudWatch filter in step 2 cross-checks
-  the counts.
+  can raise what AWS bills. The CloudWatch filter of step 2 would
+  cross-check them; the run committed no CloudWatch count.
+- **One load, one instance type.** Both trials read one load on one
+  `i4i.4xlarge`. A second load, other instance types, other row counts and
+  the time of the load are not measured here.
 - **One host.** The driver runs on the reader's instance and takes up to
   one core. Read a step marked `driver_bound` as a limit of the driver.
 - **Reader defaults.** Probes and candidate depth stay at their defaults

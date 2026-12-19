@@ -55,13 +55,17 @@ reader checks at least every 30 s:
 
 ### Cold and warm reads on AWS S3
 
-The bytes and requests of a cold read on AWS S3 are not yet measured: no run
-has committed a results file. A file above the 2 MiB threshold is read in
-ranges first and downloaded whole once more while the mirror warms, so a cold
-read of such a file costs its ranges on top of the file. To measure it, count
-the reader's storage traffic from its start through `warm_ready` and through
-a few strong fetches of one row, and commit the counts with the run's date,
-commit, storage and namespace size.
+[Query benchmark at 10M rows on S3](investigations/query-10m-s3.md)
+counts the reader's requests per search over 10,000,000 rows on AWS S3. In
+its trial 1 with `cached` reads, a search on an empty mirror made from 23.30
+(`bm25`) to 370.70 (`hybrid`) requests on average, with the warming that ran
+beside it. After a restart on the filled mirror a search made 0.00, and on the
+warm reader 0.01: the periodic checks spread over the searches. A warm
+`strong` search made 2 `GET`s, about $0.80 per million searches. A file above
+the 2 MiB threshold is read in ranges first and downloaded whole once more
+while the mirror warms, so a cold read of such a file costs its ranges on top
+of the file. The bytes of a cold read, and listings and writes on AWS S3, are
+not yet measured.
 
 A mirror smaller than the publication (`reader.mirror_max_bytes`) cannot keep
 every file, and searches that reach a file it does not hold read it from

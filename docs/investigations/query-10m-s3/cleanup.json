@@ -1,0 +1,12 @@
+{
+  "date": "2026-12-19T22:51:56+00:00",
+  "storage": {
+    "kind": "s3",
+    "prefix": "bench-query-6da5e4d2",
+    "region": "eu-west-1",
+    "uri": "s3://<bucket>/fyrr-bench/bench-query-6da5e4d2"
+  },
+  "delete_exit": 0,
+  "delete_output": "{\"deleted\":true}",
+  "namespaces_left": []
+}

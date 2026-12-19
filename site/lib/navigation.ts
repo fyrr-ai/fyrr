@@ -120,7 +120,7 @@ export const navigation = [
       [
         "investigations/query-10m-s3.md",
         "Query benchmark at 10M rows on S3",
-        "The harness, result format and AWS runbook for query latency, throughput and memory at 10,000,000 rows."
+        "Query latency, throughput, memory and recall at 10,000,000 rows on AWS S3, with the harness and runbook."
       ],
       [
         "investigations/reader-memory-budget.md",

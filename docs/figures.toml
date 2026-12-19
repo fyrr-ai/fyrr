@@ -13,7 +13,9 @@
 #
 # [[figure]]: `text` occurs in `doc` with each `{}` replaced by one entry of
 # `values`, in order: a name, or `{ at = NAME, format = SPEC, scale = X }`
-# (Python format spec, default `,.0f`).
+# (Python format spec, default `,.0f`). With `row = SELECTOR`, each `at` is
+# instead a path under that selector in the results file, such as one row of
+# a results table.
 #
 # [[derived]]: a figure computed, not measured, such as a request count times
 # a list price. Like [[figure]], but each entry of `values` is an arithmetic
@@ -176,6 +178,9 @@ ebs_gb_month = 0.088
 s3_gb_month = 0.023
 nat_gb = 0.048
 metric_month = 0.30
+# The i4i.4xlarge Spot price per hour in eu-west-1c that the operator of the
+# run of 2026-12-19 reported.
+spot_hour = 0.60
 
 [[requirement]]
 doc = "README.md"
@@ -562,6 +567,35 @@ values = [{ expr = "(16 * 2**20 + 3_000_000 * (160 + 10 * 1)) / 2**20", format =
 # reads 3 times and lists once; a due sync kind makes 3 PUT, 1 LIST and 9 GET;
 # a wake of a source whose kinds are not due 8 GET.
 
+[[figure]]
+doc = "docs/storage-costs.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+text = "a search on an empty mirror made from {} (`bm25`) to {} (`hybrid`) requests on average"
+values = [
+  { at = "first_bm25_requests", format = ".2f" },
+  { at = "first_hybrid_requests", format = ".2f" },
+]
+
+[[figure]]
+doc = "docs/storage-costs.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+text = "After a restart on the filled mirror a search made {}, and on the warm reader {}:"
+values = [
+  { at = "restart_bm25_requests", format = ".2f" },
+  { at = "warm_cached_bm25_requests", format = ".2f" },
+]
+
+[[figure]]
+doc = "docs/storage-costs.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+text = "A warm `strong` search made {} `GET`s"
+values = ["warm_strong_bm25_requests"]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "`GET`s, about ${} per million searches."
+values = [{ expr = "2 * 1_000_000 * get", format = ".2f" }]
+
 [[derived]]
 doc = "docs/storage-costs.md"
 text = "| `1s` | {} | ${} |\n| `10s` | {} | ${} |\n| `30s` (default) | {} | ${} |"
@@ -932,6 +966,625 @@ texts = [
 doc = "docs/investigations/query-10m-s3.md"
 texts = ["Up to ~100 GB before cleanup"]
 
+# --- docs/investigations/query-10m-s3.md: the 10M run of #1658 --------------
+# Two trials on one load. The tables are one [[figure]] per row: `row` selects
+# the result in report.json and each value is a field under it.
+
+[results."docs/investigations/query-10m-s3/trial-1/report.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware.cpu"
+storage = "storage.uri"
+corpus = "corpus.rows"
+
+[results."docs/investigations/query-10m-s3/trial-1/report.json".values]
+ties = "reference_ties_at_cutoff"
+samples = "samples"
+first_bm25_requests = "results[consistency=cached,state=first,lane=bm25].per_query.object_store_requests"
+first_hybrid_requests = "results[consistency=cached,state=first,lane=hybrid].per_query.object_store_requests"
+restart_bm25_requests = "results[consistency=cached,state=restart,lane=bm25].per_query.object_store_requests"
+warm_cached_bm25_requests = "results[consistency=cached,state=warm,lane=bm25,phase=fixed].per_query.object_store_requests"
+warm_strong_bm25_requests = "results[consistency=strong,state=warm,lane=bm25,phase=fixed].per_query.object_store_requests"
+
+[results."docs/investigations/query-10m-s3/trial-2/report.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware.cpu"
+storage = "storage.uri"
+corpus = "corpus.rows"
+
+[results."docs/investigations/query-10m-s3/trial-2/report.json".values]
+samples = "samples"
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "hardware"
+text = "(Intel Xeon Platinum 8375C, {} logical CPUs, {} MiB of memory,"
+values = ["logical_cpus", "memory_mib"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "corpus"
+text = "- **Corpus.** {} accepted rows of"
+values = ["rows"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "corpus"
+text = "with their frozen {}-dimension `float16` vectors. {} source rows were excluded: {} contain a NUL (`text_nul`) and {} are over 16 KiB (`text_over_16_kib`). The queries are all {} of the dataset."
+values = ["dimensions", "excluded", "excluded_by_reason.text_nul", "excluded_by_reason.text_over_16_kib", "queries"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+text = "The exact reference has a tie at the cutoff for {} of them."
+values = ["ties"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "reconcile"
+text = "the loaded rows: {} in trial 1"
+values = ["published_rows"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "reconcile"
+text = "and {} in trial 2."
+values = ["published_rows"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+text = "Trial 1 holds {} samples"
+values = ["samples"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+text = "and trial 2 holds {};"
+values = ["samples"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=warm,lane=ann,phase=fixed].recall"
+text = "{} of {} with `cached` in trial 1"
+values = ["matched", "of"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,state=warm,lane=ann,phase=fixed].recall"
+text = "{} of {} with `strong` in trial 2."
+values = ["matched", "of"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=warm,lane=ann,phase=fixed].recall"
+text = "In each, {} of the {} queries matched fewer than 5 of their 10, and {} matched none."
+values = ["queries_below_5", "queries", "queries_at_0"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=warm,lane=bm25,phase=fixed]"
+text = "A warm `cached` query reads no object: its {} requests per query"
+values = [{ at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,lane=ann,step_qps=64.0]"
+text = "That ramp failed two steps lower than in trial 1, on {} `503 busy` answers;"
+values = ["errors"]
+
+# The run's Spot compute: about 8 h 40 min at the i4i.4xlarge Spot price in
+# eu-west-1c that the run's operator reported (no committed file records it).
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "It ran for about 8 h 40 min, about ${} of Spot compute."
+values = [{ expr = "(8 + 40 / 60) * spot_hour", format = ".2f" }]
+
+[[limit]]
+doc = "docs/investigations/query-10m-s3.md"
+texts = [
+  "at the default 10 s request deadline",
+  "| `reader.memory_max_bytes` | `98304MiB` | `2304MiB` |",
+  "| `reader.dedup_max_bytes` | `\"4GiB\"` | `128MiB` |",
+]
+
+[[example]]
+doc = "docs/investigations/query-10m-s3.md"
+texts = [
+  "with 60 s steps.",
+  "The client timeout is 15 s",
+  "--reader-setting 'dedup_max_bytes=\"4GiB\"'",
+  "far below the 98,304 MiB budget the run set",
+  "over 10,000,000 MS MARCO passages",
+]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=first,lane=bm25]"
+text = "| `cached` | `first` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,state=first,lane=bm25]"
+text = "| `cached` | `first` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=first,lane=ann]"
+text = "| `cached` | `first` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,state=first,lane=ann]"
+text = "| `cached` | `first` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=first,lane=hybrid]"
+text = "| `cached` | `first` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,state=first,lane=hybrid]"
+text = "| `cached` | `first` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=restart,lane=bm25]"
+text = "| `cached` | `restart` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,state=restart,lane=bm25]"
+text = "| `cached` | `restart` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=restart,lane=ann]"
+text = "| `cached` | `restart` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,state=restart,lane=ann]"
+text = "| `cached` | `restart` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=restart,lane=hybrid]"
+text = "| `cached` | `restart` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,state=restart,lane=hybrid]"
+text = "| `cached` | `restart` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=warm,lane=bm25,phase=fixed]"
+text = "| `cached` | `warm` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,state=warm,lane=bm25,phase=fixed]"
+text = "| `cached` | `warm` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=warm,lane=ann,phase=fixed]"
+text = "| `cached` | `warm` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,state=warm,lane=ann,phase=fixed]"
+text = "| `cached` | `warm` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,state=warm,lane=hybrid,phase=fixed]"
+text = "| `cached` | `warm` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,state=warm,lane=hybrid,phase=fixed]"
+text = "| `cached` | `warm` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,state=first,lane=bm25]"
+text = "| `strong` | `first` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,state=first,lane=bm25]"
+text = "| `strong` | `first` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,state=first,lane=ann]"
+text = "| `strong` | `first` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,state=first,lane=ann]"
+text = "| `strong` | `first` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,state=first,lane=hybrid]"
+text = "| `strong` | `first` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,state=first,lane=hybrid]"
+text = "| `strong` | `first` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,state=restart,lane=bm25]"
+text = "| `strong` | `restart` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,state=restart,lane=bm25]"
+text = "| `strong` | `restart` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,state=restart,lane=ann]"
+text = "| `strong` | `restart` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,state=restart,lane=ann]"
+text = "| `strong` | `restart` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,state=restart,lane=hybrid]"
+text = "| `strong` | `restart` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,state=restart,lane=hybrid]"
+text = "| `strong` | `restart` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,state=warm,lane=bm25,phase=fixed]"
+text = "| `strong` | `warm` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,state=warm,lane=bm25,phase=fixed]"
+text = "| `strong` | `warm` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,state=warm,lane=ann,phase=fixed]"
+text = "| `strong` | `warm` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,state=warm,lane=ann,phase=fixed]"
+text = "| `strong` | `warm` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,state=warm,lane=hybrid,phase=fixed]"
+text = "| `strong` | `warm` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,state=warm,lane=hybrid,phase=fixed]"
+text = "| `strong` | `warm` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,lane=bm25,step_qps=128.0]"
+text = "| `cached` | `bm25` | 1 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,lane=bm25,step_qps=256.0]"
+text = "| `cached` | `bm25` | 1 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,lane=bm25,step_qps=128.0]"
+text = "| `cached` | `bm25` | 2 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,lane=bm25,step_qps=256.0]"
+text = "| `cached` | `bm25` | 2 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,lane=ann,step_qps=128.0]"
+text = "| `cached` | `ann` | 1 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,lane=ann,step_qps=256.0]"
+text = "| `cached` | `ann` | 1 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,lane=ann,step_qps=128.0]"
+text = "| `cached` | `ann` | 2 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,lane=ann,step_qps=256.0]"
+text = "| `cached` | `ann` | 2 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,lane=hybrid,step_qps=64.0]"
+text = "| `cached` | `hybrid` | 1 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=cached,lane=hybrid,step_qps=128.0]"
+text = "| `cached` | `hybrid` | 1 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,lane=hybrid,step_qps=64.0]"
+text = "| `cached` | `hybrid` | 2 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=cached,lane=hybrid,step_qps=128.0]"
+text = "| `cached` | `hybrid` | 2 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,lane=bm25,step_qps=128.0]"
+text = "| `strong` | `bm25` | 1 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,lane=bm25,step_qps=256.0]"
+text = "| `strong` | `bm25` | 1 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,lane=bm25,step_qps=128.0]"
+text = "| `strong` | `bm25` | 2 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,lane=bm25,step_qps=256.0]"
+text = "| `strong` | `bm25` | 2 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,lane=ann,step_qps=128.0]"
+text = "| `strong` | `ann` | 1 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,lane=ann,step_qps=256.0]"
+text = "| `strong` | `ann` | 1 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,lane=ann,step_qps=32.0]"
+text = "| `strong` | `ann` | 2 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,lane=ann,step_qps=64.0]"
+text = "| `strong` | `ann` | 2 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,lane=hybrid,step_qps=64.0]"
+text = "| `strong` | `hybrid` | 1 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "results[consistency=strong,lane=hybrid,step_qps=128.0]"
+text = "| `strong` | `hybrid` | 1 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,lane=hybrid,step_qps=64.0]"
+text = "| `strong` | `hybrid` | 2 | {} | yes | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "results[consistency=strong,lane=hybrid,step_qps=128.0]"
+text = "| `strong` | `hybrid` | 2 | {} | no | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "states[consistency=cached,state=first]"
+text = "| `cached` | `first` | 1 | {} | {} | {} |"
+values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "states[consistency=cached,state=first]"
+text = "| `cached` | `first` | 2 | {} | {} | {} |"
+values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "states[consistency=cached,state=restart]"
+text = "| `cached` | `restart` | 1 | {} | {} | {} |"
+values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "states[consistency=cached,state=restart]"
+text = "| `cached` | `restart` | 2 | {} | {} | {} |"
+values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "states[consistency=strong,state=first]"
+text = "| `strong` | `first` | 1 | {} | {} | {} |"
+values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "states[consistency=strong,state=first]"
+text = "| `strong` | `first` | 2 | {} | {} | {} |"
+values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-1/report.json"
+row = "states[consistency=strong,state=restart]"
+text = "| `strong` | `restart` | 1 | {} | {} | {} |"
+values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-2/report.json"
+row = "states[consistency=strong,state=restart]"
+text = "| `strong` | `restart` | 2 | {} | {} | {} |"
+values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
+
 [[example]]
 doc = "docs/investigations/contract-load.md"
 texts = [
@@ -1006,6 +1659,10 @@ doc = "docs/investigations/writer-handoff.md"
 texts = [
   "Reserve at most 512 MiB of Arrow array memory per write service",
 ]
+
+[[example]]
+doc = "docs/investigations/million-row-query.md"
+texts = ["10,000,000 MS MARCO passages on AWS S3"]
 
 [[limit]]
 doc = "docs/investigations/million-row-query.md"
