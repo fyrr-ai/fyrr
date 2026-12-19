@@ -1341,9 +1341,8 @@ mod tests {
             "v1"
         );
 
-        // 5. Warm API commits reject tampered conditional envelopes BEFORE
-        // grouping and keep conflict keys across conditional boundaries,
-        // matching `main`'s Update transaction boundaries.
+        // 5. Warm API commits reject tampered envelopes before grouping and
+        // keep conflict keys across a refused conditional write.
         let mut api_config = config.clone();
         api_config.namespace.settings.write_api = Some(fyrr_core::config::WriteApiSettings {
             text_attribute: "text".into(),
@@ -1423,11 +1422,16 @@ mod tests {
             )
             .await
             .unwrap();
-        // `by` fails its expected_prior_revision check (refused, 0 rows written,
-        // no Update), while `bx1`, `bz`, and `bx2` stay in three separate Updates
-        // so `bz` and `bx2` are never merged across the conflict with `bx1`.
+        // A failed prior revision refuses only by. The first Update contains
+        // bx1 and bz together. The repeated root keeps bx2 in the next Update.
         assert_eq!(rej_b, vec![by.envelope_id.clone()]);
-        assert_eq!(work_b.lineage.transactions.len() - before_b, 3);
+        let updates = &work_b.lineage.transactions[before_b..];
+        assert_eq!(updates.len(), 2);
+        let last = work_b.dataset.as_ref().unwrap();
+        let first = last.checkout_version(updates[0].version).await.unwrap();
+        let live = format!("source_id = '{api}' AND root_id IN ('bx', 'bz')");
+        assert_eq!(first.count_rows(Some(live.clone())).await.unwrap(), 2);
+        assert_eq!(last.count_rows(Some(live)).await.unwrap(), 1);
 
         // 6. In-place overwrite on LocalFileSystem keeping identical inode,
         // byte length, and mtime (identical local ETag) is STILL refused as
