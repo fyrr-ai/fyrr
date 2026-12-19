@@ -248,20 +248,24 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Writes to distinct ids that one publication takes, with nothing that reads
-/// what is stored (no condition, patch or filter write), are one Lance commit:
+/// Writes to distinct ids that one publication takes, including conditions
+/// and patches by id, are one Lance commit:
 /// eight of them add as many Lance versions as one write does.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on_storage() {
     let _spill = crate::common::park("api-memory");
     use super::hosts::publication;
+    use super::incremental_source::row_readers;
     const WRITERS: usize = 8;
     // A maintenance step between the writes would be a publication of its own.
-    let (config, root, writer) = started("open = true\n[writer.serve]\nmaintenance = false").await;
+    let (config, root, writer) = started("[writer.serve]\nmaintenance = false").await;
     let one = (200, json!({"upserted": 1, "deleted": 0}));
-    let request =
-        |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    let request = |id: &str| {
+        json!({"upserts": [{
+            "id": id, "text": id, "readers": ["usr:x", "usr:ann"], "vector": vector(0, 1024)
+        }]})
+    };
     assert_eq!(
         writer
             .post(WRITE_KEY, "dense-fixture", &request("first"))
@@ -283,18 +287,36 @@ async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on
     let lease = held_lease(&config).await;
     let before = objects(&config, "dataset.lance/data").len();
     let posts = (0..WRITERS).map(|n| {
-        let body = request(&format!("held-{n}"));
+        let mut body = request(&format!("held-{n}"));
+        if n == 1 {
+            body["patches"] = json!([{"id": "first", "readers": ["usr:ann"]}]);
+            body["conditions"] =
+                json!({"first": {"field": "root_id", "op": "eq", "value": "first"}});
+        } else if n == 3 {
+            body["deletes"] = json!(["second"]);
+            body["conditions"] =
+                json!({"second": {"field": "root_id", "op": "eq", "value": "missing"}});
+        }
         let (config, writer) = (&config, &writer);
         async move {
             staged(config, before, n).await;
-            writer.post(WRITE_KEY, "dense-fixture", &body).await
+            writer.post(ADMIN_KEY, "dense-fixture", &body).await
         }
     });
     let (replies, ()) = tokio::join!(futures::future::join_all(posts), async {
         staged(&config, before, WRITERS).await;
         lease.release().await.unwrap();
     });
-    assert_eq!(replies, vec![one.clone(); WRITERS]);
+    let mut expected = vec![one; WRITERS];
+    expected[1] = (
+        200,
+        json!({"upserted": 1, "deleted": 0, "patched": 1, "skipped": 0}),
+    );
+    expected[3] = (200, json!({"upserted": 1, "deleted": 0, "skipped": 1}));
+    assert_eq!(replies, expected);
+    let persisted = stored(&config, "root_id IN ('first','second')").await;
+    assert_eq!(row_readers(&persisted, "first").len(), 1);
+    assert_eq!(row_readers(&persisted, "second").len(), 2);
     let (_, eight) = publication(&config).await;
     assert_eq!(eight.sequence, after.sequence + 1);
     assert_eq!(eight.lance_version - after.lance_version, one_write);

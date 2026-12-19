@@ -65,6 +65,24 @@ why = "the eight plain writes of one publication are one Lance commit"
 match = '^(mixed: answer 7|stop the writer at the end) \| state\.history: \[(.*)"#2 \+9( rows=9 [^"]*)"(.*)"#5 \+8( rows=12 [^"]*)"\] -> \[\2"#2 \+2\3"\4"#5 \+[5-7]\5"\]$'
 why = "the eight plain writes are one Lance commit; the mixed run is one per write that reads what is stored and one per run of plain writes between them (+5 to +7 by arrival order), fewer than main's one per write (+8)"
 
+# Disjoint per-ID conditions and patches can share the steps on either
+# side of delete_where. Keep the two sets of rows and the filter separate.
+[[expect]]
+match = '^(mixed: answer 7|stop the writer at the end) \| state\.history: \[(.*)"#5 \+5( rows=12 deletions=0 [^"]*)"\] -> \[\2"#5 \+4\3"\]$'
+why = "The patch shares a data commit with the other disjoint changes after the filter. All publications and rows are unchanged."
+
+[[expect]]
+match = '^mixed: answer 0 \| request (GET ok|HEAD ok|HEAD not_found|PUT ok|LIST ok) dataset\.lance/(_versions(/((2[1-4]|\{hex\})\.manifest|latest_version_hint\.json))?|_transactions/22-\{uuid\}\.txn): (1 -> 0|2 -> [01]|3 -> 2|5 -> 4|8 -> 7|13 -> 11)$'
+why = "One fewer private Lance version, transaction and associated version checks."
+
+[[expect]]
+match = '^mixed: answer 0 \| request GET ok dataset\.lance/data/\{hex\}\.lance: (60 -> 63|37 -> 38)$'
+why = "The combined step changes which ranges the scans read. The total GET count falls on both stores."
+
+[[expect]]
+match = '^mixed: answer 0 \| requests by kind (GET dataset\.lance: (141 -> 140|105 -> 103)|HEAD dataset\.lance: (37 -> 31|17 -> 13)|LIST dataset\.lance: 8 -> 7|PUT dataset\.lance: (38 -> 35|33 -> 31))$'
+why = "The local and RustFS totals include the saved version and all data reads."
+
 [[expect]]
 match = '^the dead writer \| events\[0\]: "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest" -> "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest"$'
 why = "the same first version of the four writes' publication, at a lower number: the eight writes before it left fewer versions"
