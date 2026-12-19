@@ -559,10 +559,18 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
         }
     };
     // Arguments that are no object stay, for rmcp to refuse the message.
+    // Remove rather than null out `/params/arguments`: rmcp rejects an explicit
+    // `"arguments": null`.
     let arguments = tree
-        .pointer_mut("/params/arguments")
-        .filter(|arguments| arguments.is_object())
-        .map(serde_json::Value::take);
+        .pointer_mut("/params")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|params| {
+            params
+                .get("arguments")
+                .is_some_and(serde_json::Value::is_object)
+                .then(|| params.remove("arguments"))
+                .flatten()
+        });
     let message = serde_json::from_value::<ClientJsonRpcMessage>(tree).ok();
     let parsed = match &message {
         Some(ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
