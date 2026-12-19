@@ -1,4 +1,4 @@
-import { defineDocs, defineConfig } from 'fumadocs-mdx/config';
+import { defineConfig } from 'fumadocs-mdx/config';
 
 const theme = {
   name: 'fyrr',
@@ -11,7 +11,6 @@ const theme = {
     { scope: ['constant.numeric', 'constant.language'], settings: { foreground: '#ff8f80' } },
   ],
 };
-export const docs = defineDocs({ dir: '.content' });
 export default defineConfig({ mdxOptions: {
   remarkImageOptions: false,
   rehypeCodeOptions: { themes: { light: theme, dark: theme } },

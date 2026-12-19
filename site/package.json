@@ -13,7 +13,7 @@
     "verify:compare": "node scripts/verify-compare.mjs",
     "render:banner": "node scripts/render-banner.mjs",
     "test:compare": "bun test scripts/compare.test.ts",
-    "content": "bun scripts/prepare.ts && fumadocs-mdx",
+    "content": "bun scripts/prepare.ts",
     "deploy": "bun scripts/check-compare.ts --publish && wrangler deploy",
     "deploy:preview": "bun scripts/check-compare.ts --publish && wrangler versions upload"
   },
