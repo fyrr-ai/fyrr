@@ -748,6 +748,9 @@ def self_check():
         except ValueError:
             continue
         raise AssertionError(f"limit_constants read {text!r}")
+    data = {"rows": [{"a": "x", "step": 2.0, "v": 1}, {"a": "x", "step": 4.0, "v": 2}]}
+    assert select(data, "rows[a=x,step=4.0].v") == 2
+    assert select(data, "rows[a=x].v") is None and select(data, "rows[b=None].v") is None
 
 
 def check_guarantees():
@@ -839,7 +842,8 @@ MARKUP = re.compile(r"<(style|script)\b.*?</\1>|<[^>]*>", re.S)
 
 
 def select(data, path):
-    """The value at `a.b[3].c[k=v]` in parsed JSON, or None."""
+    """The value at `a.b[3].c[k=v]` in parsed JSON, or None. `v` is compared with
+    the field as text, so `[step=64.0]` matches a number."""
     for name, index in re.findall(r"(\w+)(?:\[([^\]]*)\])?", path):
         data = data.get(name) if isinstance(data, dict) else None
         if index.isdigit():
@@ -849,7 +853,8 @@ def select(data, path):
             found = [
                 item
                 for item in data or []
-                if isinstance(item, dict) and all(item.get(k) == v for k, v in want.items())
+                if isinstance(item, dict)
+                and all(k in item and str(item[k]) == v for k, v in want.items())
             ]
             data = found[0] if len(found) == 1 else None
     return data
@@ -868,8 +873,12 @@ def line_of(text, offset):
     return text.count("\n", 0, offset) + 1
 
 
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def results_values(where, spec):
-    """Checks one results file's record; returns its named values or None."""
+    """Checks one results file's record; returns its data and named values, or None."""
     file = ROOT / where
     tracked = subprocess.run(
         ["git", "ls-files", "--error-unmatch", where],
@@ -905,7 +914,7 @@ def results_values(where, spec):
     values = {}
     for name, path in spec.get("values", {}).items():
         value = select(data, path)
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
+        if not is_number(value):
             fail(where, f"`{name}` at `{path}` is not a number")
             continue
         if path.endswith(".value"):
@@ -913,7 +922,7 @@ def results_values(where, spec):
             if not isinstance(samples, int) or samples <= 0:
                 fail(where, f"`{name}` at `{path}` records no sample count `n`")
         values[name] = value
-    return values
+    return data, values
 
 
 def check_stated(doc, pattern, expected, sources, covered):
@@ -953,13 +962,21 @@ def check_figures():
             if f"{doc}: cites {cited}, which is missing" not in errors:
                 fail(doc, f"cites {cited}, which is missing")
             continue
+        data, named = results[cited]
         names = registry["results"][cited].get("values", {})
+        row = figure.get("row")
         expected = []
         for entry in figure["values"]:
             entry = {"at": entry} if isinstance(entry, str) else entry
-            if entry["at"] not in names:
-                fail(FIGURES, f"`{entry['at']}` is not a value of {cited}")
-            value = results[cited].get(entry["at"])
+            if row is not None:
+                value = select(data, f"{row}.{entry['at']}")
+                if not is_number(value):
+                    fail(FIGURES, f"`{row}.{entry['at']}` is not a number in {cited}")
+                    continue
+            else:
+                if entry["at"] not in names:
+                    fail(FIGURES, f"`{entry['at']}` is not a value of {cited}")
+                value = named.get(entry["at"])
             if value is not None:
                 expected.append(format(value * entry.get("scale", 1), entry.get("format", ",.0f")))
         check_stated(doc, figure["text"], expected, [cited] * len(expected), covered)

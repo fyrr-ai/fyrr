@@ -223,8 +223,10 @@ for latency and recall and `--authorization` for process CPU time.
   embeddings and the cost of real query terms may differ.
 - **Object stores.** Local storage only: no network latency in any cold figure,
   no S3 request cost; the request counts are storage-layer counts.
-- **More rows.** 3,000,000 only. Nothing at 10,000,000 (#133) or above. One
-  size gives no slope and no size limit of a namespace (#194).
+- **More rows.** 3,000,000 only. 10,000,000 MS MARCO passages on AWS S3
+  are measured with another harness and corpus in
+  [query-10m-s3](query-10m-s3.md); nothing above. One size of this protocol
+  gives no slope and no size limit of a namespace (#194).
 - **Writes of other shapes.** Only 60 requests of 50,000 rows, each its own
   publication; coalesced commit groups, `dense_partition_rows` or
   `dense_rq_bits` other than the defaults, and re-partitioning.
