@@ -993,15 +993,17 @@ async fn a_source_command_reads_only_the_envelopes_of_its_source_on_storage() {
 }
 
 /// Reads of index files by a cold `writer commit` of one more text, the first after the
-/// commit that built the indexes (32 measured).
-const COLD_COMMIT_INDEX_READS: usize = 32;
+/// commit that built the indexes (30 measured).
+const COLD_COMMIT_INDEX_READS: usize = 30;
 
 /// More reads of index files by each later commit, as each of the 12 indexes gains a segment
-/// a commit (23 measured): the older segments of the scalar and full-text indexes, which their
-/// appends open, and one of each older vector segment, which Lance's commit reads to check that
-/// the index keeps one metric and type (`validate_committed_vector_segments`). An append that
-/// opened the older vector segments as well would read 28 more each commit.
-const COLD_COMMIT_INDEX_GROWTH: usize = 23;
+/// a commit (5 measured): one of each older vector segment, which Lance's commit reads to check
+/// that the index keeps one metric and type (`validate_committed_vector_segments`), and the
+/// lookup files of the older segments of a B-tree and three bitmap indexes, which the commit reads
+/// outside its appends. The appends open the newest segment of each index alone: one that opened
+/// the older segments of the scalar and full-text indexes as well, as Lance's unsplit append
+/// does, would read 18 more each commit, and one that opened the older vector segments 28 more.
+const COLD_COMMIT_INDEX_GROWTH: usize = 5;
 
 /// A commit in a new process appends to the vector index against its newest segment and opens
 /// no older one: of the vector segments' auxiliary files it reads the newest one's and the one it

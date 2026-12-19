@@ -477,3 +477,11 @@ why = "Each append writes five fewer index files and skips lookups in the omitte
 [[expect]]
 match = '^(?:eight: answer 7|mixed: answer 7|stop the writer at the end) \| state\.history: \["#1 \+8 (rows=1 deletions=0 ".*) -> \["#1 \+4 \1$'
 why = "A first API publication uses two built-in index commits instead of six. Later versions move back by four."
+
+[[expect]]
+match = '^stop the restarted writer \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 8 -> 6|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 2 -> 1)$'
+why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"
+
+[[expect]]
+match = '^mixed: answer 0 \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 12 -> 8|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 3 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 3 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 3 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 3 -> 1|requests by kind GET dataset\.lance: 124 -> 112)$'
+why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"

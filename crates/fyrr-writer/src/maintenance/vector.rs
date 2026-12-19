@@ -393,13 +393,15 @@ pub(super) async fn vector_step(
 /// (`encode_uncovered`), then appends to each index a segment over its unindexed fragments.
 ///
 /// This is Lance's append (`optimize_indices` with `OptimizeOptions::append()`) planned and
-/// committed the same way, with two differences. Its task for a vector index opens every segment
-/// of the index, to compare their type and metric, though it encodes against the newest live one
-/// only; here the task opens that one alone, and the segments that answer for no fragment go with
-/// the new segment, as they do in Lance's append. The type and the metric of a namespace's vector
-/// indexes are bound for its life, so its segments cannot differ in them. The planned tasks also
-/// run with bounded concurrency (`append_concurrency`) instead of one after another, scaling down
-/// to 1 on large writes so overlapping builds do not raise peak memory above a sequential append.
+/// committed the same way, with two differences. Its task for an index opens every segment of
+/// the index, one after another, to compare their types (and a vector index's metrics), though
+/// it builds against the newest one only (the newest live one for a vector index); here the task
+/// opens that one alone (`encoded_alone`), and the vector segments that answer for no fragment go
+/// with the new segment, as they do in Lance's append. The kind of an index and the metric of a
+/// namespace's vector indexes are bound for the life of the index, so its segments cannot differ
+/// in them. The planned tasks also run with bounded concurrency (`append_concurrency`) instead of
+/// one after another, scaling down to 1 on large writes so overlapping builds do not raise peak
+/// memory above a sequential append.
 pub(crate) async fn append_indexes(
     config: &Config,
     lease: &LeaseGuard,
@@ -476,6 +478,19 @@ fn is_inverted(segment: &IndexMetadata, is_vector: bool) -> bool {
             .is_none_or(|details| details.type_url.ends_with("InvertedIndexDetails"))
 }
 
+/// Whether `segment` is a full-text segment of the legacy format, which Lance's append rebuilds
+/// from the whole column (`requires_old_data`), replacing every segment: one without the
+/// `metadata.lance` that Lance's loader takes the current format by, or with no list of files to
+/// tell. Its `index_version` does not tell: current segments of some formats have 0 too.
+fn legacy_inverted(segment: &IndexMetadata, is_vector: bool) -> bool {
+    is_inverted(segment, is_vector)
+        && segment.files.as_ref().is_none_or(|files| {
+            !files
+                .iter()
+                .any(|file| file.path == lance_index::scalar::inverted::METADATA_FILE)
+        })
+}
+
 fn task_constraint(task: &OptimizeIndexTask, is_vector: bool) -> TaskConstraint {
     TaskConstraint {
         fields: task.reference.fields.clone(),
@@ -504,9 +519,9 @@ fn fragment_budgets(dataset: &Dataset) -> BTreeMap<u32, FragmentBudget> {
 ///
 /// An empty plan returns `1`. Any unknown fragment row count (`None` or missing
 /// fragment ID) falls back to `1` conservatively. Tasks that scan the whole
-/// table (`retrain`, initial definition-only training, or legacy
-/// `index_version == 0` inverted indexes whose `requires_old_data` triggers a
-/// full rebuild) are charged every manifest fragment; vector tasks charge
+/// table (`retrain`, initial definition-only training, or a legacy inverted
+/// index whose `requires_old_data` triggers a full rebuild) are charged every
+/// manifest fragment; vector tasks charge
 /// `vectors_held` when namespace settings are supplied so multi-vector list
 /// columns stay within the same memory budget.
 fn plan_concurrency<'a>(
@@ -526,7 +541,7 @@ fn plan_concurrency<'a>(
         let vcol = vector_col(&task.reference.name);
         let full_table = task.retrain
             || task.old_segments.iter().any(definition_only)
-            || (is_inverted(&task.reference, vcol.is_some()) && task.reference.index_version == 0);
+            || legacy_inverted(&task.reference, vcol.is_some());
         let work = if full_table {
             if let (Some(col), Some(settings)) = (vcol, settings) {
                 fragments.values().try_fold(0u64, |acc, frag| {
@@ -640,6 +655,7 @@ async fn append<'a>(
     let plan = plan_optimize_indices(dataset, &options).await?;
     let budgets = fragment_budgets(dataset);
     let fragments = fragment_rows(dataset);
+    let stable_row_ids = dataset.manifest().uses_stable_row_ids();
     let concurrency = plan_concurrency(&plan.tasks, &budgets, &vector_col, settings);
     let read: &Dataset = dataset;
     let tasks: Vec<_> = plan
@@ -648,7 +664,7 @@ async fn append<'a>(
         .map(|task| {
             let is_vector = vector_col(&task.reference.name).is_some();
             let constraint = task_constraint(&task, is_vector);
-            let (task, dormant) = encoded_alone(is_vector, task, &fragments);
+            let (task, dormant) = encoded_alone(is_vector, stable_row_ids, task, &fragments);
             (constraint, task, dormant)
         })
         .collect();
@@ -677,17 +693,39 @@ async fn append<'a>(
     reads::commit(dataset, merged, &options).await
 }
 
-/// A vector index's task with no segment to open but its reference, the newest segment that
-/// answers for a fragment, and the segments that answer for none, which the new segment replaces.
-/// Any other task is left as planned: a scalar index's, and a vector index's that Lance trains
-/// rather than appends to (a segment of only its definition, or no segment that answers for a
-/// fragment).
+/// A task with no segment to open but its reference, and the segments the new segment replaces
+/// without opening them.
+///
+/// A scalar or full-text index's append selects no old segment (`num_indices_to_merge` of 0) and
+/// builds against its newest segment, the planned reference, alone: the task Lance's split plan
+/// (`max_rows_per_task`) gives it, which replaces nothing. Left as planned: under stable row ids,
+/// where Lance folds the segments that still store row ids into the build, and an index with a
+/// legacy full-text segment (`legacy_inverted`), which Lance rebuilds whole, replacing every
+/// segment.
+///
+/// A vector index's task gets the newest segment that answers for a fragment as its reference,
+/// and the segments that answer for none are replaced. Left as planned: a vector index's task
+/// that Lance trains rather than appends to (a segment of only its definition, or no segment that
+/// answers for a fragment).
 fn encoded_alone(
     vector: bool,
+    stable_row_ids: bool,
     mut task: OptimizeIndexTask,
     fragments: &BTreeMap<u32, u64>,
 ) -> (OptimizeIndexTask, Vec<IndexMetadata>) {
-    if !vector || task.old_segments.iter().any(definition_only) {
+    if !vector {
+        if task.num_indices_to_merge == Some(0)
+            && !stable_row_ids
+            && !task
+                .old_segments
+                .iter()
+                .any(|segment| legacy_inverted(segment, false))
+        {
+            task.old_segments = Vec::new();
+        }
+        return (task, Vec::new());
+    }
+    if task.old_segments.iter().any(definition_only) {
         return (task, Vec::new());
     }
     // As Lance's `partition_dormant_vector_segments` on a table with no fragment reuse history.
@@ -772,6 +810,51 @@ async fn encode_uncovered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts the reads of each index segment's files, by `<uuid>/<file>` under `_indices/`.
+    #[derive(Debug)]
+    struct CountOpens(std::sync::Arc<std::sync::Mutex<BTreeMap<String, usize>>>);
+
+    impl lance::io::WrappingObjectStore for CountOpens {
+        fn wrap(
+            &self,
+            _storage_prefix: &str,
+            original: std::sync::Arc<dyn object_store::ObjectStore>,
+        ) -> std::sync::Arc<dyn object_store::ObjectStore> {
+            let counts = self.0.clone();
+            std::sync::Arc::new(fyrr_storage::hooked::Hooked::new(original).on_get(
+                move |inner, path, options| {
+                    let counts = counts.clone();
+                    async move {
+                        if let Some((_, file)) = path.as_ref().split_once("_indices/") {
+                            *counts.lock().unwrap().entry(file.to_owned()).or_default() += 1;
+                        }
+                        inner.get_opts(&path, options).await
+                    }
+                },
+            ))
+        }
+
+        fn wrap_paginated(
+            &self,
+            _storage_prefix: &str,
+            _original: std::sync::Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<std::sync::Arc<dyn object_store::list::PaginatedListStore>> {
+            None
+        }
+    }
+
+    /// The reads of each segment's `index.idx`, by segment.
+    fn index_file_reads(
+        counts: &std::sync::Mutex<BTreeMap<String, usize>>,
+    ) -> BTreeMap<String, usize> {
+        counts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(file, n)| Some((file.strip_suffix("/index.idx")?.to_owned(), *n)))
+            .collect()
+    }
 
     /// A segment of `vector_idx` built at `version`, answering for `fragments`.
     fn segment(version: u64, fragments: &[u32]) -> IndexMetadata {
@@ -982,17 +1065,39 @@ mod tests {
             empty,
             segment(6, &[3]),
         ];
-        let (task, dormant) = encoded_alone(true, planned(segments), &fragments);
+        let (task, dormant) = encoded_alone(true, false, planned(segments), &fragments);
         assert_eq!(task.reference.dataset_version, 5);
         assert!(task.old_segments.is_empty());
         assert_eq!(versions(&dormant), [2, 6]);
     }
 
-    /// A scalar index's task, one with a segment of only its definition (Lance trains it), and
-    /// one whose segments all answer for none (Lance rebuilds it) are left as planned.
+    /// A scalar or full-text index's task builds against its reference alone and replaces
+    /// nothing, as in Lance's split plan. Left as planned: such a task under stable row ids or
+    /// with a legacy full-text segment (no `metadata.lance`, as `segment` makes), a vector index's
+    /// with a segment of only its definition (Lance trains it), and one whose segments all answer
+    /// for none (Lance rebuilds it).
     #[test]
-    fn other_tasks_are_left_as_planned() {
+    fn a_scalar_task_opens_its_reference_alone_and_other_tasks_are_left_as_planned() {
         let fragments = BTreeMap::from([(0, 1), (4, 1)]);
+        let current = |version| IndexMetadata {
+            files: Some(vec![lance::table::format::IndexFile {
+                path: "metadata.lance".to_owned(),
+                size_bytes: 1,
+                file_metadata_size_bytes: None,
+            }]),
+            ..segment(version, &[0])
+        };
+        let scalar = planned(vec![current(1), current(2), current(3)]);
+        let (alone, dormant) = encoded_alone(false, false, scalar.clone(), &fragments);
+        assert!(alone.old_segments.is_empty());
+        assert!(dormant.is_empty());
+        assert_eq!(
+            OptimizeIndexTask {
+                old_segments: scalar.old_segments.clone(),
+                ..alone
+            },
+            scalar
+        );
         let live = || vec![segment(1, &[0]), segment(2, &[3])];
         let mut defined = live();
         defined.push(IndexMetadata {
@@ -1000,9 +1105,15 @@ mod tests {
             ..segment(3, &[])
         });
         let dead = vec![segment(1, &[2]), segment(2, &[3])];
-        for (vector, segments) in [(false, live()), (true, defined), (true, dead)] {
+        let legacy = vec![segment(1, &[0]), current(2)];
+        for (vector, stable, segments) in [
+            (false, true, scalar.old_segments.clone()),
+            (false, false, legacy),
+            (true, false, defined),
+            (true, false, dead),
+        ] {
             let task = planned(segments);
-            let (alone, dormant) = encoded_alone(vector, task.clone(), &fragments);
+            let (alone, dormant) = encoded_alone(vector, stable, task.clone(), &fragments);
             assert_eq!(alone, task);
             assert!(dormant.is_empty());
         }
@@ -1221,10 +1332,20 @@ mod tests {
         assert_eq!(plan_concurrency(&[retrain], &budgets, vector_col, None), 1);
         let mut legacy_fts = task_for(1);
         legacy_fts.reference.name = "fts_idx".to_owned();
-        legacy_fts.reference.index_version = 0;
         assert_eq!(
-            plan_concurrency(&[legacy_fts], &budgets, vector_col, None),
+            plan_concurrency(&[legacy_fts.clone()], &budgets, vector_col, None),
             1
+        );
+        // A current full-text segment, `index_version` 0 too, is charged its new rows only.
+        let mut current_fts = legacy_fts;
+        current_fts.reference.files = Some(vec![lance::table::format::IndexFile {
+            path: "metadata.lance".to_owned(),
+            size_bytes: 1,
+            file_metadata_size_bytes: None,
+        }]);
+        assert_eq!(
+            plan_concurrency(&[current_fts], &budgets, vector_col, None),
+            APPEND_CONCURRENCY
         );
 
         let parsed = fyrr_core::config::parse(
@@ -1250,7 +1371,10 @@ mod tests {
     /// Appending two FTS indexes (`fts_idx`, `title_fts_idx`), a same-column
     /// B-tree (`title_btree_idx`), and `vector_idx` on a 2-thread Tokio runtime
     /// classifies FTS and shared-column constraints accurately, keeps renewal
-    /// ticks responsive, and covers every live fragment in every index.
+    /// ticks responsive, and covers every live fragment in every index. Of
+    /// indexes of three segments, it builds against the newest segment alone,
+    /// reads no older segment of a scalar or full-text index, and a full-text
+    /// query and a filter find every row, the new ones too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_fts_and_same_column_indexes_preserve_renewal_and_cover_all_fragments() {
         use arrow_array::{
@@ -1327,7 +1451,27 @@ mod tests {
                 .await
                 .unwrap();
         }
-        dataset.append(make_rows(64, 128), None).await.unwrap();
+        let vector_col = |name: &str| (name == "vector_idx").then_some("vector");
+        for offset in [64, 96] {
+            dataset.append(make_rows(offset, 32), None).await.unwrap();
+            append(&mut dataset, vector_col, None).await.unwrap();
+        }
+        let (mut older, mut newest) = (BTreeSet::new(), BTreeSet::new());
+        let indices = dataset.load_indices().await.unwrap();
+        let vector = |segment: &IndexMetadata| segment.name == "vector_idx";
+        assert!(!indices.iter().any(|s| legacy_inverted(s, vector(s))));
+        for (_, name, _, _) in specs {
+            let segments = index_segments(&indices, name, &fragment_rows(&dataset));
+            assert_eq!(segments.len(), 3, "{name}: {segments:?}");
+            // Lance's commit of a vector segment reads the older ones to check them.
+            for (at, (segment, _)) in segments.iter().enumerate() {
+                let set = if at == 2 { &mut newest } else { &mut older };
+                if at == 2 || name != "vector_idx" {
+                    set.insert(segment.uuid.to_string());
+                }
+            }
+        }
+        dataset.append(make_rows(128, 128), None).await.unwrap();
 
         let plan = plan_optimize_indices(&dataset, &OptimizeOptions::append())
             .await
@@ -1369,13 +1513,17 @@ mod tests {
             }
         });
         ready_rx.await.unwrap();
-        append(
-            &mut dataset,
-            |name| (name == "vector_idx").then_some("vector"),
-            None,
-        )
-        .await
-        .unwrap();
+        // No index cache, so that every segment the append opens is read.
+        let reads = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let mut dataset = lance::dataset::builder::DatasetBuilder::from_uri(uri.as_str())
+            .with_session(Arc::new(lance::session::Session::new(0, 0, Arc::default())))
+            .load()
+            .await
+            .unwrap()
+            .with_object_store_wrappers([
+                Arc::new(CountOpens(reads.clone())) as Arc<dyn lance::io::WrappingObjectStore>
+            ]);
+        append(&mut dataset, vector_col, None).await.unwrap();
         done.store(true, Ordering::Release);
         let max_gap = probe.await.unwrap();
         assert!(
@@ -1393,6 +1541,32 @@ mod tests {
                 .collect();
             assert_eq!(covered, live, "{name} did not cover every live fragment");
         }
+        let read: BTreeSet<String> = reads
+            .lock()
+            .unwrap()
+            .keys()
+            .filter_map(|file| Some(file.split_once('/')?.0.to_owned()))
+            .collect();
+        assert!(newest.is_subset(&read), "{newest:?} {read:?}");
+        assert!(read.is_disjoint(&older), "older segments read: {read:?}");
+        let rows = dataset.count_rows(None).await.unwrap();
+        assert_eq!(rows, 256);
+        for (column, word) in [("title", "alpha"), ("searchable_text", "overlap")] {
+            let query = lance_index::scalar::FullTextSearchQuery::new(word.to_owned())
+                .with_column(column.to_owned())
+                .unwrap();
+            let mut scan = dataset.scan();
+            scan.full_text_search(query)
+                .unwrap()
+                .limit(Some(1_000), None)
+                .unwrap();
+            let found = scan.try_into_batch().await.unwrap();
+            assert_eq!(found.num_rows(), rows, "{column}");
+        }
+        for i in [0, 100, 255] {
+            let filter = format!("title = 'document title alpha beta gamma {i}'");
+            assert_eq!(dataset.count_rows(Some(filter)).await.unwrap(), 1, "{i}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1408,42 +1582,6 @@ mod tests {
         use arrow_buffer::NullBuffer;
         use arrow_schema::{DataType, Field, Schema};
         use std::sync::{Arc, Mutex};
-
-        #[derive(Debug)]
-        struct CountOpens(Arc<Mutex<BTreeMap<String, usize>>>);
-
-        impl lance::io::WrappingObjectStore for CountOpens {
-            fn wrap(
-                &self,
-                _storage_prefix: &str,
-                original: Arc<dyn object_store::ObjectStore>,
-            ) -> Arc<dyn object_store::ObjectStore> {
-                let counts = self.0.clone();
-                Arc::new(fyrr_storage::hooked::Hooked::new(original).on_get(
-                    move |inner, path, options| {
-                        let counts = counts.clone();
-                        async move {
-                            let s = path.as_ref();
-                            if let Some(rest) = s
-                                .split_once("_indices/")
-                                .and_then(|(_, r)| r.strip_suffix("/index.idx"))
-                            {
-                                *counts.lock().unwrap().entry(rest.to_owned()).or_default() += 1;
-                            }
-                            inner.get_opts(&path, options).await
-                        }
-                    },
-                ))
-            }
-
-            fn wrap_paginated(
-                &self,
-                _storage_prefix: &str,
-                _original: Arc<dyn object_store::list::PaginatedListStore>,
-            ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-                None
-            }
-        }
 
         let root = std::env::temp_dir().join(format!(
             "fyrr-vector-step-once-{}-{}",
@@ -1539,7 +1677,7 @@ mod tests {
         assert_eq!(result, ("copy", 0));
 
         // Every live segment's index file is opened at most once (never twice).
-        let baseline = opens.lock().unwrap().clone();
+        let baseline = index_file_reads(&opens);
         assert_eq!(
             baseline.len(),
             3,
@@ -1558,7 +1696,7 @@ mod tests {
             .open_vector_index("vector", &segments[0].0.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
-        let per_open = probe.lock().unwrap()[&segments[0].0.uuid.to_string()];
+        let per_open = index_file_reads(&probe)[&segments[0].0.uuid.to_string()];
         for (segment, _) in &segments {
             let uuid = segment.uuid.to_string();
             assert_eq!(
@@ -1574,7 +1712,7 @@ mod tests {
             let index = &segments[0].0;
             let count = partition_count(&single, "vector", index).await.unwrap();
             assert_eq!(count, reference.total_partitions());
-            assert_eq!(probe.lock().unwrap()[&index.uuid.to_string()], reads);
+            assert_eq!(index_file_reads(&probe)[&index.uuid.to_string()], reads);
         }
 
         // Verify stale-model detection preserves manifest order when an older
