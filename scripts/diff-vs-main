@@ -134,6 +134,13 @@ def normalized(value, key=""):
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return "{n}" if VOLATILE_KEYS.search(key) else value
     if isinstance(value, str):
+        if key == "lance_dataset":
+            # S3 uses the run directory's name as a prefix, also for copies.
+            value = re.sub(
+                r"^(s3://[^/]+/diff-)\d{8}T\d{6}-\d+-([^/]+)-(?:base|head)(?=-copy/|/)",
+                r"\1{run}-\2",
+                value,
+            )
         return text(value)
     return value
 
@@ -2341,6 +2348,18 @@ def self_test():
         failures.append(f"`want` judged {probe.unexpected}")
     if "self.check_exit(step, result)" not in inspect.getsource(Run.run_step):
         failures.append("run_step does not judge `want`")
+    # Status exposes the per-run S3 prefix. The copy and namespace must stay distinct.
+    base = "s3://bucket/diff-20261219T142911-12-write-api-reads-base"
+    head = "s3://bucket/diff-20261219T142924-34-write-api-reads-head"
+    path = "/namespaces/shop/dataset.lance"
+    served = normalized(base + path, "lance_dataset")
+    if served != normalized(head + path, "lance_dataset") or served in (
+        normalized(head + "-copy" + path, "lance_dataset"),
+        normalized(head + path.replace("shop", "other"), "lance_dataset"),
+        normalized(head.replace("bucket", "other") + path, "lance_dataset"),
+        normalized(head + path, "text"),
+    ):
+        failures.append("wrong S3 dataset location in status")
     # Only CLI steps select binaries. A request body can have a field called bin.
     plain = {"step": [{"http": {"body": {"bin": "reader"}}}]}
     reader = {"run": ["reader", "serve"], "bin": "reader"}
