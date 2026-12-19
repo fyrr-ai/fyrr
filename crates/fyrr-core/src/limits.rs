@@ -176,7 +176,7 @@ pub(crate) mod recall {
 
 /// Bounds of the namespace listing (not of connector documents).
 pub mod listing {
-    /// Namespaces one listing returns: more names than this match, and it fails.
+    /// Namespaces one unpaged listing returns: more names than this match, and it fails.
     pub const MAX_NAMESPACES: usize = 10_000;
 }
 

@@ -15,6 +15,8 @@ mod dataset;
 #[cfg(feature = "writer-support")]
 mod durability;
 mod hashing;
+mod listing;
+pub use listing::NamespacePageRequest;
 #[cfg(any(test, feature = "test-store"))]
 pub mod hooked;
 mod stores;

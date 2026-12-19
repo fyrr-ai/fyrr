@@ -267,8 +267,8 @@ minutes again; the first one then stops with `namespace_deleting` or
 
 `GET /v1/namespaces` answers `{"namespaces":["acme","acme-eu"]}`: the names
 under `<storage root>/namespaces/`, in name order. `prefix` (lowercase letters,
-digits and `-`, at most 63 characters) keeps the names that start with it. It
-is the only query member; anything else answers `400 invalid_argument`. The
+digits and `-`, at most 63 characters) keeps the names that start with it. Unknown
+or repeated query members answer `400 invalid_argument`. The
 route needs an API key with the `admin` or `list` role. A key limited by
 `namespace_prefix` lists the names that start with that prefix and no others,
 whatever `prefix` asks for. It reads no rows and opens no namespace, and it is
@@ -279,11 +279,53 @@ A name is listed while any object exists under it, so a namespace whose
 [deletion](cli.md#namespace-deletion-failures) has not finished is listed, and
 so is one that was never created but holds a stray object. On
 [local storage](configuration.md#local-storage) the directory of a deleted
-namespace can remain, empty, and its name is then still listed. One call is one
-delimited listing of `namespaces/`: 1 LIST request per 1,000 names in the
-storage root, and no other request. More than 10,000 matching names answer
-`400 too_many_namespaces` (`error: too_many_namespaces` on the command line);
-narrow `prefix`.
+namespace can remain, empty, and its name is then still listed. Disjoint key
+and query prefixes return an empty list without a storage listing. Otherwise
+one call makes one delimited listing. S3 receives the longer prefix appended
+directly to `namespaces/`, so `acme` matches both `acme` and `acme-west`.
+Each S3 page costs one LIST, even for an empty result. A page contains up to
+1,000 matching names and loose objects combined. No namespace data is fetched.
+If you restrict `s3:ListBucket` by [`s3:prefix`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/amazon-s3-policy-keys.html),
+allow the partial prefixes you intend to list. A policy matching only the
+exact directory prefix can reject a narrower listing.
+
+Without `page_size`, more than 10,000 matching names answer
+`400 too_many_namespaces` (`error: too_many_namespaces` on the command line).
+Narrow `prefix` or request pages.
+
+### Namespace pages
+
+Start with `GET /v1/namespaces?prefix=acme&page_size=1000`. A page contains
+at most `page_size` valid namespace names (1–1,000). If the response includes
+`next_cursor`, append `&cursor=<next_cursor>` to the **original** URL and
+repeat, even when `namespaces` is empty. Stop when `next_cursor` is absent.
+A cursor without a page size is invalid. The CLI equivalents are
+`--page-size` and `--cursor`. CLI and HTTP cursors are separate.
+
+A cursor is opaque and signed. Its lifetime is 15 minutes from the first
+page, including across reader restarts. Keep the same storage URI,
+hashing key, API key, granted prefix, requested prefix and page
+size. Authorization is checked on every page. An expired or mismatched
+cursor returns `409 stale_cursor`. Restart the export and discard partial
+results. A failed storage request returns `503 storage_unavailable` without
+advancing the cursor. Retry the same URL while the cursor is valid. If the
+backend keeps refusing a continuation, restart from the first page.
+
+Pages follow storage order. The server holds no listing session and opens
+no dataset. Pages do not form a snapshot.
+
+- S3 returns one delimited page per call. A loose object can occupy a slot.
+  Prefixes include the trailing slash, so `acme-west/` can precede `acme/`.
+  Concurrent creates and deletes can change later pages. A recreated name
+  carries no indication of which incarnation it represents.
+- Local storage reads up to 1,000 directory entries and one lookahead per
+  call in filesystem order. A selective prefix can give an empty intermediate
+  page. A changed directory identity or change time invalidates the cursor.
+  Use an unchanged directory for a complete export.
+
+Python and TypeScript page iterators stream in storage order. Their name
+iterators buffer the export and sort it. For a stable export, keep names
+unchanged until all pages have arrived.
 
 ```sh
 curl -H "Authorization: Bearer $FYRR_KEY" \
@@ -986,13 +1028,13 @@ wrong number of terms names `boosts`. A body that is not JSON names nothing.
 | `incompatible_index` | `503` | The published index does not match this reader. |
 | `deadline_exceeded` | `408` | The deadline passed, in the queue or while executing. |
 | `cancelled` | `499` | The request was cancelled; the caller has normally gone. |
-| `stale_cursor` | `409` | The `fetch` cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader. |
+| `stale_cursor` | `409` | A [namespace cursor](#namespace-pages) expired or no longer matches the request or directory. A `fetch` cursor expired, belongs to another subject or reader release, or refers to a different content version. |
 | `busy` | `503` | The reader reached a limit on concurrency, queue size, cancellations in flight or memory, or has no room for a new rate counter. If a single [aggregate](#aggregate) exceeds its memory allowance, narrow the request. |
 | `rate_limited` | `429` | A user, group or API key reached its request limit, or the rate limit for cancellation notices was reached. |
 | `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |
 | `embedding_provider_refused` | `424` | An `exact` or `retrieval: "vector"` query whose text the embedding provider refused (`400`, `401`, `403`, `404` or `422`): its endpoint, model or key in `[embedding]` is wrong, and the same request fails again until it is fixed. A default hybrid query answers from the lexical lane, with `degraded: ["dense"]`. |
 | `forbidden` | `403` | An API key lacks the role the route needs or may not act in this namespace. This code is not a tool error: only the HTTP boundary answers it. |
-| `too_many_namespaces` | `400` | The [namespace list](#listing-namespaces) matches more than 10,000 names. Only the HTTP boundary answers it. |
+| `too_many_namespaces` | `400` | The unpaged [namespace list](#listing-namespaces) matches more than 10,000 names. Only the HTTP boundary answers it. |
 
 Retry `503 busy` after temporary pressure subsides. The reader also returns
 `busy` when even one hit exceeds `reader.max_response_bytes` or a scan

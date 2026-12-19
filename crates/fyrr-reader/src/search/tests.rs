@@ -3210,6 +3210,7 @@ async fn synthetic_reader_in(
             control_backend: store.clone(),
             control_store: store.clone(),
             control_root: Path::default(),
+            listing: None,
             head_cache: HeadCache::new(&config),
             policy_cache: Default::default(),
             identity_cache: Default::default(),

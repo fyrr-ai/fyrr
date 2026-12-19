@@ -164,13 +164,19 @@ pub enum NamespaceAction {
         #[command(subcommand)]
         action: RecoveryAction,
     },
-    /// List the namespaces of the storage root, in name order: a name is listed
+    /// List namespaces in name order or page through storage order. A name is listed
     /// while any object exists under it, so a namespace whose deletion has not
     /// finished is listed.
     List {
         /// Only the namespaces whose name starts with this prefix.
         #[arg(long, value_parser = namespace_prefix)]
         prefix: Option<String>,
+        /// Return one page in storage order, with up to this many names.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        page_size: Option<u16>,
+        /// Continue a page with the same prefix and page size.
+        #[arg(long, requires = "page_size")]
+        cursor: Option<String>,
     },
 }
 
@@ -368,15 +374,36 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     },
             } => runtime_command(runtime, crate::recovery::accept_backup_rights(config)),
             WriterCommand::Namespace {
-                action: NamespaceAction::List { prefix },
+                action:
+                    NamespaceAction::List {
+                        prefix,
+                        page_size,
+                        cursor,
+                    },
             } => runtime_command(runtime, async {
-                let (store, root) = fyrr_storage::namespace_store(config)?;
-                let root = fyrr_storage::deployment_root(&root);
-                let prefixes: Vec<&str> = prefix.as_deref().into_iter().collect();
-                fyrr_storage::list_namespaces(store.as_ref(), &root, &prefixes)
-                    .await
-                    .map(|namespaces| serde_json::json!({"namespaces":namespaces}))
-                    .map_err(Into::into)
+                let opened = fyrr_storage::namespace_store_with_listing(config)?;
+                let root = fyrr_storage::deployment_root(&opened.root);
+                if let Some(size) = page_size {
+                    let page = fyrr_storage::NamespacePageRequest {
+                        size: *size,
+                        cursor: cursor.as_deref(),
+                        prefix: prefix.as_deref(),
+                        key: None,
+                        scope: None,
+                    }
+                    .read(config, &opened.listing, &root, || {})
+                    .await?;
+                    return Ok(serde_json::json!(page));
+                }
+                fyrr_storage::list_namespaces(
+                    opened.store.as_ref(),
+                    &root,
+                    prefix.as_deref().unwrap_or_default(),
+                    Some(&opened.listing),
+                )
+                .await
+                .map(|namespaces| serde_json::json!({"namespaces":namespaces}))
+                .map_err(Into::into)
             }),
             WriterCommand::Maintain => {
                 runtime_command(runtime, crate::maintenance::maintain(config))

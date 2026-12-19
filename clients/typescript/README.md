@@ -116,7 +116,7 @@ before deciding where to resume.
 
 | Method | Route | Served by |
 | --- | --- | --- |
-| `listNamespaces(prefix?)` | `GET /v1/namespaces` | reader |
+| `listNamespaces(prefix?, { pageSize, cursor }?)` | `GET /v1/namespaces` | reader |
 | `describeNamespace(namespace)` | `GET /v1/namespaces/{namespace}` | reader |
 | `deleteNamespace(namespace)` | `DELETE /v1/namespaces/{namespace}` | writer |
 | `query(namespace, request)` | `POST /v1/namespaces/{namespace}/query` | reader |
@@ -127,7 +127,8 @@ before deciding where to resume.
 | `patchNamespace(namespace, request)` | `PATCH /v1/namespaces/{namespace}` | writer |
 | `issueWriteKey(namespace)` | `POST /v1/namespaces/{namespace}/write-key` | writer |
 | `write(namespace, request)` | `POST /v1/namespaces/{namespace}/documents` | writer |
-| `iterNamespaces(prefix = "")` | `GET /v1/namespaces`, narrowing the prefix | reader |
+| `iterNamespacePages(prefix = "", { pageSize = 1000 })` | `GET /v1/namespaces`, in storage order | reader |
+| `iterNamespaces(prefix = "", { pageSize = 1000 })` | `GET /v1/namespaces`, sorted by name | reader |
 | `iterDocuments(namespace, { filter, pageSize = 1000, consistency })` | `query`, by the document key | reader |
 
 The key is stripped of surrounding whitespace, so one read from a file works;
@@ -243,12 +244,25 @@ narrows the scan. The filter can have up to 58 nodes in 15 levels. The iterator
 reserves six nodes and one level for the next page and rejects larger filters
 before reading the first page.
 
-`iterNamespaces` lists the names that start with `prefix` in name order. The
-API answers `too_many_namespaces` above 10,000 names; the helper then lists
-each first character instead. If one of those lists is still too long, the
-helper raises that error rather than return a list that may lack a name: the
-name equal to a prefix is listed by no narrower prefix. Give a longer `prefix`
-to list a part of the names.
+`iterNamespacePages` streams matching namespaces in storage order. It yields
+each page, even an empty one, and follows `next_cursor` until the server omits it.
+For name order, `iterNamespaces` collects all matching names and sorts them
+before yielding the first. Both iterators default to 1000 names per page.
+Upgrade readers before using either iterator. Complete the export within
+15 minutes of the first page. If the cursor becomes stale, discard the
+partial export and restart. Keep namespace names stable during the export.
+
+```ts
+for await (const page of client.iterNamespacePages("team-", { pageSize: 100 })) {
+  for (const name of page.namespaces) console.log(name);
+}
+```
+
+For one page, call `listNamespaces` with a `pageSize` from 1 to 1000. To continue,
+pass `next_cursor` as `cursor` with the same prefix and page size. Omit the prefix
+or pass `""` to list all names. A stale cursor raises `FyrrError` with status 409
+and code `stale_cursor`. Without a page size or cursor, `listNamespaces` returns
+the sorted list in one request or raises `too_many_namespaces` above 10,000 names.
 
 ## Tests
 

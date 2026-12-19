@@ -162,7 +162,12 @@ test("iterDocuments pages through every document", async () => {
   for (const filter of [{ not: deep }, { or: Array<Filter>(58).fill(leaf) }]) {
     await assert.rejects(scan(filter).next(), /pagination/);
   }
-  assert.deepEqual(await collect(client.iterNamespaces(namespace)), [namespace]);
+  const sibling = namespace + "-1";
+  await client.write(sibling, rows(1));
+  const pages = await collect(client.iterNamespacePages(namespace, { pageSize: 1 }));
+  assert.ok(pages.every((page) => page.namespaces.length <= 1));
+  assert.deepEqual(pages.flatMap((page) => page.namespaces).sort(), [namespace, sibling]);
+  assert.deepEqual(await collect(client.iterNamespaces(namespace, { pageSize: 1 })), [namespace, sibling]);
 });
 
 test("an error answer is raised with its status and code", async () => {

@@ -9,6 +9,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- [Namespace pages](docs/http-api.md#namespace-pages) let HTTP, CLI, Python
+  and TypeScript callers list more than 10,000 names under one prefix.
+  Upgrade readers before using the new SDK iterators.
 - `[reader] mcp_format = "compact"` (default `"structured"`) cuts MCP token
   overhead for LLM agents by omitting `outputSchema` from `tools/list` and
   `structuredContent` from tool replies, returning concise plain text (with
@@ -34,6 +37,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- [Namespace listings](docs/http-api.md#listing-namespaces) send the more
+  specific of the requested prefix and the API key's prefix to S3. Bucket
+  policies restricted to the exact `namespaces/` prefix must also permit
+  the partial prefixes that callers use.
 - A warm vector-only search for up to ten results can choose between 192
   and 256 probes by cosine similarity on a fully accessible one-bit cosine
   index. Approximate rankings can change. Set `reader.nprobes = 256` to

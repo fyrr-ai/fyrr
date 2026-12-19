@@ -144,8 +144,11 @@ pub struct Unindexed {
 /// What `GET /v1/namespaces` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NamespaceList {
-    /// Names in name order.
+    /// Names in name order for an unpaged listing, or in storage order for a page.
     pub namespaces: Vec<String>,
+    /// Repeat the prefix and page size with this cursor, even after an empty page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// One row of `upserts` or `patches`.

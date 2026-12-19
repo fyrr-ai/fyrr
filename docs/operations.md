@@ -432,7 +432,7 @@ keeps an open directory between batches of up to 10,000 names. S3 uses
 on short pages. Neither backend walks the datasets. The writer sorts up to
 10,000 names at a time plus the remainder of the last S3 page, and waits
 for the committer to take due work before continuing when the queue is full.
-HTTP and CLI listings still allow at most 10,000 matching names.
+Unpaged HTTP and CLI listings still allow at most 10,000 matching names.
 
 Each measured pass below had one configured namespace. The other entries
 were empty directories or prefixes containing one marker object. The

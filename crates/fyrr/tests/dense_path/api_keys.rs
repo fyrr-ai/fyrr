@@ -1268,7 +1268,7 @@ async fn a_namespace_report_needs_the_admin_or_list_role() {
 }
 
 /// What a caller is told with `token` on the listing route, for `query`.
-async fn listed_by(reader: &Reader, token: &str, query: &str) -> (u16, Value) {
+pub(super) async fn listed_by(reader: &Reader, token: &str, query: &str) -> (u16, Value) {
     let response = reader
         .client
         .get(format!("{}/v1/namespaces{query}", reader.base))
@@ -1280,6 +1280,24 @@ async fn listed_by(reader: &Reader, token: &str, query: &str) -> (u16, Value) {
         response.status().as_u16(),
         response.json().await.unwrap_or(Value::Null),
     )
+}
+
+pub(super) fn collect_page<'a>(
+    page: &'a Value,
+    names: &mut Vec<String>,
+    size: usize,
+) -> Option<&'a str> {
+    let batch = page["namespaces"].as_array().unwrap();
+    assert!(batch.len() <= size);
+    names.extend(batch.iter().map(|name| name.as_str().unwrap().to_owned()));
+    let cursor = page.get("next_cursor")?.as_str().unwrap();
+    assert!(
+        !cursor.is_empty()
+            && cursor
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+    );
+    Some(cursor)
 }
 
 #[tokio::test]
@@ -1348,7 +1366,18 @@ async fn namespaces_are_listed_within_the_prefix_of_the_key() {
     assert_eq!(reader.client.get(&url).send().await.unwrap().status(), 401);
     let head = reader.client.head(&url).bearer_auth(&lists.secret);
     assert_eq!(head.send().await.unwrap().status(), 200);
-    for query in ["?prefix=", "?prefix=A", "?other=1", "?prefix=a&prefix=b"] {
+    for query in [
+        "?prefix=",
+        "?prefix=A",
+        "?other=1",
+        "?prefix=a&prefix=b",
+        "?page_size=0",
+        "?page_size=1001",
+        "?page_size=x",
+        "?page_size=1&page_size=2",
+        "?page_size=1&cursor=",
+        "?page_size=1&cursor=%",
+    ] {
         assert_eq!(
             listed_by(&reader, &lists.secret, query).await,
             (400, json!({"error":"invalid_argument"})),
@@ -1357,6 +1386,88 @@ async fn namespaces_are_listed_within_the_prefix_of_the_key() {
     }
     let post = reader.client.post(&url).bearer_auth(&lists.secret);
     assert_eq!(post.send().await.unwrap().status(), 405);
+
+    let first = format!("?prefix={main}&page_size=1");
+    let (status, page) = listed_by(&reader, &lists.secret, &first).await;
+    assert_eq!(status, 200, "{page}");
+    let mut found = Vec::new();
+    let cursor = collect_page(&page, &mut found, 1).unwrap();
+    let next = format!("{first}&cursor={cursor}");
+    let stale = (409, json!({"error":"stale_cursor"}));
+    for (key, query) in [
+        (&lists.secret, format!("{next}A")),
+        (&scoped.secret, next.clone()),
+        (
+            &lists.secret,
+            format!("?prefix={main}-&page_size=1&cursor={cursor}"),
+        ),
+        (
+            &lists.secret,
+            format!("?prefix={main}&page_size=2&cursor={cursor}"),
+        ),
+    ] {
+        assert_eq!(listed_by(&reader, key, &query).await, stale);
+    }
+    assert_eq!(
+        listed_by(&reader, &lists.secret, &format!("?cursor={cursor}")).await,
+        (400, json!({"error":"invalid_argument"}))
+    );
+    assert_eq!(listed_by(&reader, &reads.secret, &next).await.0, 403);
+    assert_eq!(listed_by(&reader, &secret(99), &next).await.0, 401);
+    reader.stop().await;
+    reader = Reader::start_appended(&deployment.worker, &deployment.root, key_http).await;
+    let mut query = next.clone();
+    for _ in 0..8 {
+        let (status, page) = listed_by(&reader, &lists.secret, &query).await;
+        assert_eq!(status, 200, "{page}");
+        let Some(cursor) = collect_page(&page, &mut found, 1) else {
+            break;
+        };
+        query = format!("{first}&cursor={cursor}");
+    }
+    found.sort_unstable();
+    assert_eq!(found, every);
+
+    let dir = super::namespaces::storage_of(&deployment.worker).join("namespaces");
+    let mut expected = Vec::new();
+    for count in [0, 10_000, 10_001] {
+        for i in expected.len()..count {
+            let name = if i % 100 == 0 {
+                format!("export-{i}")
+            } else {
+                format!("export-hot-{i}")
+            };
+            std::fs::create_dir(dir.join(&name)).unwrap();
+            expected.push(name);
+        }
+        expected.sort_unstable();
+        let unpaged = listed_by(&reader, &lists.secret, "?prefix=export-").await;
+        if count <= 10_000 {
+            assert_eq!(unpaged, (200, json!({"namespaces":expected})));
+        } else {
+            assert_eq!(unpaged, (400, json!({"error":"too_many_namespaces"})));
+        }
+        let start = "?prefix=export-&page_size=1000";
+        let mut query = start.to_owned();
+        let mut found = Vec::new();
+        for _ in 0..16 {
+            let (status, page) = listed_by(&reader, &lists.secret, &query).await;
+            assert_eq!(status, 200, "{page}");
+            let Some(cursor) = collect_page(&page, &mut found, 1000) else {
+                break;
+            };
+            query = format!("{start}&cursor={cursor}");
+        }
+        found.sort_unstable();
+        assert_eq!(found, expected);
+    }
+    assert_eq!(listed_by(&reader, &lists.secret, &next).await, stale);
+    let (_, page) = listed_by(&reader, &lists.secret, "?page_size=1").await;
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let revoked = deployment.keys(&[&reads, &scoped]);
+    assert!(revoked.status.success(), "{}", report(&revoked));
+    let resume = format!("?page_size=1&cursor={cursor}");
+    assert_eq!(listed_by(&reader, &lists.secret, &resume).await.0, 401);
     reader.stop().await;
 }
 
