@@ -86,7 +86,7 @@ class Incremental(Connector):
                             source_revision=doc["revision"],
                             readers=doc.get("readers", ["grp:group"]),
                             metadata=Metadata(
-                                source_uri="test://" + doc["id"],
+                                source_uri=doc.get("uri", "test://" + doc["id"]),
                                 source_type="test.doc",
                                 author=doc.get("author"),
                                 title=doc.get("title"),

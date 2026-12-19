@@ -112,7 +112,7 @@ stop = "reader"
 snapshot = false
 
 [[expect]]
-match = '^commit \| (?:state\.head\.content\.lance_version: 20 -> 10|state\.history: \["#1 v20( [^"]*")\] -> \["#1 v10\1\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )20(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)10(?P=pub))$'
+match = '^commit \| (?:state\.(?:head\.content|status)\.lance_version: 20 -> 10|state\.history: \["#1 v20( [^"]*")\] -> \["#1 v10\1\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )20(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)10(?P=pub))$'
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
 
 [[expect]]
@@ -124,5 +124,5 @@ match = '^commit \| request (?:(?:GET|PUT) ok dataset\.lance/_versions/latest_ve
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
 
 [[expect]]
-match = '^commit \| requests by kind (?:GET dataset\.lance: 185 -> 145|HEAD dataset\.lance: 99 -> 50|PUT dataset\.lance: 91 -> 61)$'
+match = '^commit \| requests by kind (?:GET dataset\.lance: 183 -> 143|HEAD dataset\.lance: 99 -> 50|PUT dataset\.lance: 91 -> 61)$'
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."

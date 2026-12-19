@@ -68,7 +68,7 @@ match = '^setup: commit \| request (?:(?:GET|PUT) ok dataset\.lance/_versions/la
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
 
 [[expect]]
-match = '^setup: commit \| requests by kind (?:GET dataset\.lance: (?:135 -> 95|88 -> 58)|HEAD dataset\.lance: (?:93 -> 44|54 -> 25)|PUT dataset\.lance: (?:87 -> 57|68 -> 48)|LIST dataset\.lance: 21 -> 11)$'
+match = '^setup: commit \| requests by kind (?:GET dataset\.lance: (?:133 -> 93|86 -> 56)|HEAD dataset\.lance: (?:93 -> 44|54 -> 25)|PUT dataset\.lance: (?:87 -> 57|68 -> 48)|LIST dataset\.lance: 21 -> 11)$'
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
 
 [[expect]]
@@ -76,17 +76,17 @@ match = '^commit, read version gone \| events\[0\]: ("delete at before PUT names
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
 
 [[expect]]
-match = '^setup: commit \| (?:state\.head\.content\.lance_version: 19 -> 9|state\.history: \["#1 v19( [^"]*")\] -> \["#1 v9\1\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )19(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)9(?P=pub))$'
+match = '^setup: commit \| (?:state\.(?:head\.content|status)\.lance_version: 19 -> 9|state\.history: \["#1 v19( [^"]*")\] -> \["#1 v9\1\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )19(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)9(?P=pub))$'
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
 
 [[expect]]
-match = '^commit \| (?:state\.head\.content\.lance_version: 21 -> 11|state\.history: \["#1 v19( [^"]*"), "#2 v21( [^"]*")\] -> \["#1 v9\1, "#2 v11\2\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )21(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)11(?P=pub))$'
+match = '^commit \| (?:state\.(?:head\.content|status)\.lance_version: 21 -> 11|state\.history: \["#1 v19( [^"]*"), "#2 v21( [^"]*")\] -> \["#1 v9\1, "#2 v11\2\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )21(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)11(?P=pub))$'
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
 
 [[expect]]
-match = '^commit again \| (?:state\.head\.content\.lance_version: 23 -> 13|state\.history: \["#1 v19( [^"]*"), "#2 v21( [^"]*"), "#3 v23( [^"]*")\] -> \["#1 v9\1, "#2 v11\2, "#3 v13\3\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )23(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)13(?P=pub))$'
+match = '^commit again \| (?:state\.(?:head\.content|status)\.lance_version: 23 -> 13|state\.history: \["#1 v19( [^"]*"), "#2 v21( [^"]*"), "#3 v23( [^"]*")\] -> \["#1 v9\1, "#2 v11\2, "#3 v13\3\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )23(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)13(?P=pub))$'
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
 
 [[expect]]
-match = '^commit, read version gone \| (?:state\.head\.content\.lance_version: 25 -> 15|state\.history: \["#1 v19( [^"]*"), "#2 v21( [^"]*"), "#3 v23( [^"]*"), "#4 v25( [^"]*")\] -> \["#1 v9\1, "#2 v11\2, "#3 v13\3, "#4 v15\4\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )25(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)15(?P=pub))$'
+match = '^commit, read version gone \| (?:state\.(?:head\.content|status)\.lance_version: 25 -> 15|state\.history: \["#1 v19( [^"]*"), "#2 v21( [^"]*"), "#3 v23( [^"]*"), "#4 v25( [^"]*")\] -> \["#1 v9\1, "#2 v11\2, "#3 v13\3, "#4 v15\4\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )25(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)15(?P=pub))$'
 why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."

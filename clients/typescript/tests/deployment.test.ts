@@ -7,6 +7,7 @@ import { after, before, test } from "node:test";
 import {
   Client,
   FyrrError,
+  upsertBatches,
   type AggregateRequest,
   type FetchRequest,
   type Filter,
@@ -161,7 +162,12 @@ test("iterDocuments pages through every document", async () => {
   for (const filter of [{ not: deep }, { or: Array<Filter>(58).fill(leaf) }]) {
     await assert.rejects(scan(filter).next(), /pagination/);
   }
-  assert.deepEqual(await collect(client.iterNamespaces(namespace)), [namespace]);
+  const sibling = namespace + "-1";
+  await client.write(sibling, rows(1));
+  const pages = await collect(client.iterNamespacePages(namespace, { pageSize: 1 }));
+  assert.ok(pages.every((page) => page.namespaces.length <= 1));
+  assert.deepEqual(pages.flatMap((page) => page.namespaces).sort(), [namespace, sibling]);
+  assert.deepEqual(await collect(client.iterNamespaces(namespace, { pageSize: 1 })), [namespace, sibling]);
 });
 
 test("an error answer is raised with its status and code", async () => {
@@ -179,11 +185,13 @@ test("a conditional write applies or skips", async () => {
   await client.write(namespace, { settings: { attributes: { version: "int" } } });
   const row = (text: string) => ({ id: "a", text, version: 1, vector: vector(1) });
   await client.write(namespace, { upserts: [row("one")] });
-  const stale: WriteRequest = {
-    ...await client.issueWriteKey(namespace),
-    upserts: [row("two")],
+  const update = { ...row("two"), version: 2 };
+  const [fresh, stale] = upsertBatches([{ ...update, version: 3 }, update], {
     conditions: { a: { field: "version", op: "lt", value: { row: "version" } } },
-  };
+  });
+  assert.ok(fresh && stale);
+  assert.equal((await client.write(namespace, fresh)).upserted, 1);
+  stale.idempotency_key = (await client.issueWriteKey(namespace)).idempotency_key;
   const receipt = await client.write(namespace, stale);
   assert.equal(receipt.skipped, 1);
   assert.deepEqual(await client.write(namespace, stale), receipt);

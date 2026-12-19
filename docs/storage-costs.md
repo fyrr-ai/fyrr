@@ -82,6 +82,42 @@ A mirror smaller than the publication (`reader.mirror_max_bytes`) cannot keep
 every file, and searches that reach a file it does not hold read it from
 storage. Size the mirror to the namespace when searches are frequent.
 
+## Namespace listings
+
+The [listing API](http-api.md#namespace-pages) counts one logical listing
+in reader metrics. Each S3 page costs one LIST. With `page_size=1000`,
+each HTTP request reads one such page, including empty pages. Retries can
+add requests. A disjoint grant and query prefix needs no LIST. These counts
+exclude key checks and background version checks.
+
+On RustFS, the Python client exported exactly the following names. Each
+fixture used either one initial (`a`) or names spread evenly across 26
+initials. A missing prefix in a populated bucket returned no names.
+
+| Matches | HTTP requests | S3 LIST requests |
+| ---: | ---: | ---: |
+| 0 | 1 | 1 |
+| 10,000 | 10 | 10 |
+| 10,001 | 11 | 11 |
+
+On local storage the same runs took 11 requests each. A page inspects at
+most 1,000 directory entries plus one lookahead, including entries outside
+the prefix. Use the SDK page iterator to bound client memory. The sorted
+name iterator buffers all matching names.
+
+The previous client split oversized listings by initial. With 10,000
+names under `a` and one under `b`, that took 37 HTTP requests and 407 LISTs
+before S3 prefix filtering, or 56 LISTs with filtering. With 10,001 names
+under `a`, the split still failed. Cursors handle both distributions.
+
+On AWS S3 in `eu-west-1`, both 10,001-name exports took 11 HTTP
+requests and 11 LISTs. A counting proxy verified ten pages of 1,000
+prefixes followed by one page of one. In separate direct runs without
+the proxy, the Python client took 0.88 s for the single initial and
+0.91 s for the two initials. These are individual runs, not percentiles.
+The fixture used one published namespace and one placeholder object
+under each other name. Setup and cleanup are outside the counts.
+
 ## Probes and monitoring
 
 Use `GET /readyz` for reader readiness. Neither it nor a scrape of the
@@ -185,8 +221,11 @@ $0.0000032.
 A sync or commit with work writes envelopes, Lance data and index files, a
 manifest and the head. A commit that appends a vector segment checks the
 format, metric and type of every live segment. The two opens share a single
-`GET` when Lance reads the whole immutable `index.idx` up to 64 KiB. Larger
-files and ranges keep their original reads. The writer reuses the
+`GET` when Lance reads the whole immutable `index.idx` up to 64 KiB.
+When the writer opens a new segment to count its partitions for publication,
+the three reads of that same small file share one separate `GET`. The bytes
+are discarded after that open. Larger files and ranges keep their original
+reads. The writer reuses the
 manifest it just published for the receipt when the manifest fits its cache.
 
 When a vector index exceeds 64 live segments, `writer serve` schedules a
@@ -228,6 +267,8 @@ When a caller already has several changes that can be published together,
 send them in [one request](http-api.md#write-documents). A batch shares the
 lease, publication and index updates. Its changes succeed or fail together.
 Avoid adding a wait for more rows when a change must be visible immediately.
+See [ready updates](investigations/write-latency.md#ready-updates) for
+requests per changed row with serial and concurrent senders.
 
 For retries of older revisions, use [conditions](http-api.md#write-documents)
 to skip changes that no longer apply. When every change in a group is skipped

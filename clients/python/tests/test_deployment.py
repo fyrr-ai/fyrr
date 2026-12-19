@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Iterable
 
 import pytest
 
-from fyrr_client import AsyncClient, Client, FyrrError
+from fyrr_client import AsyncClient, Client, FyrrError, upsert_batches
 from fyrr_client.models import (
     AggregateRequest,
     FetchRequest,
@@ -172,7 +172,12 @@ def test_iter_documents_pages_through_every_document(deployment: Deployment) -> 
         for tree in invalid:
             with pytest.raises(ValueError, match="pagination"):
                 next(client.iter_documents(namespace, filter=tree, page_size=1))
-        assert list(client.iter_namespaces(namespace)) == [namespace]
+        sibling = namespace + "-1"
+        client.write(sibling, rows(1))
+        pages = list(client.iter_namespace_pages(namespace, page_size=1))
+        assert all(len(page["namespaces"]) <= 1 for page in pages)
+        assert sorted(name for page in pages for name in page["namespaces"]) == [namespace, sibling]
+        assert list(client.iter_namespaces(namespace, page_size=1)) == [namespace, sibling]
 
 
 def test_error_answers_raise_with_status_and_code(deployment: Deployment) -> None:
@@ -198,11 +203,13 @@ def test_a_conditional_write_applies_or_skips(deployment: Deployment) -> None:
             "upserts": [{"id": "a", "text": "one", "version": 1, "vector": [1.0] + [0.0] * 1023}]
         }
         client.write(namespace, first)
-        stale: WriteRequest = {
-            "idempotency_key": client.issue_write_key(namespace)["idempotency_key"],
-            "upserts": [{"id": "a", "text": "two", "version": 1, "vector": [1.0] + [0.0] * 1023}],
-            "conditions": {"a": {"field": "version", "op": "lt", "value": {"row": "version"}}},
-        }
+        update = {**first["upserts"][0], "text": "two", "version": 2}
+        fresh, stale = upsert_batches(
+            [{**update, "version": 3}, update],
+            conditions={"a": {"field": "version", "op": "lt", "value": {"row": "version"}}},
+        )
+        assert client.write(namespace, fresh)["upserted"] == 1
+        stale["idempotency_key"] = client.issue_write_key(namespace)["idempotency_key"]
         receipt = client.write(namespace, stale)
         assert receipt.get("skipped") == 1
         assert client.write(namespace, stale) == receipt

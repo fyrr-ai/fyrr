@@ -21,13 +21,19 @@ impl Served {
         reader: &crate::search::PreparedReader,
         api_keys: crate::head_cache::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
     ) -> Arc<admission::Admission> {
-        Arc::new(admission::Admission::new(
+        let mut admission = admission::Admission::new(
             reader.control_store.clone(),
             reader.namespace.control_root.clone(),
             reader.namespace.identity_cache.clone(),
             reader.namespace.head_cache.clone(),
             api_keys,
-        ))
+        );
+        admission.listing = reader
+            .namespace
+            .listing
+            .clone()
+            .map(|listing| (listing, reader.namespace.mirror.clone()));
+        Arc::new(admission)
     }
 }
 

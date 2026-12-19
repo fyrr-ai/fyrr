@@ -205,9 +205,9 @@ async fn requests_per_round(rounds: &[&[&str]], conditional: bool) -> Vec<Vec<St
 }
 
 /// Reads of index files by a write of one row: the segments of the last two
-/// publications (19 measured). Reading every older segment again would add
-/// about 20 for each publication since the segments were merged.
-const WRITE_INDEX_READS: usize = 20;
+/// publications without connector metadata indexes. Rereading older segments
+/// would grow the cost with every publication since the last merge.
+const WRITE_INDEX_READS: usize = 16;
 
 /// Reads of each vector segment by a commit that adds one: Lance's commit reads
 /// the type and the metric of every segment the index keeps from its file
@@ -259,19 +259,21 @@ async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_o
 /// object, as measured, to the configured namespace or to another. A kind that
 /// is not here, a cursor or an envelope, is not asked for. The writes are exact;
 /// the reads are upper bounds, for the first of the writes that are counted, which
-/// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 42 other reads).
+/// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 36 other reads).
 /// `GET other` is the least of three writes: 57 before the identity and the
 /// served manifest were kept by digest, 54 before the prepare of a write took
 /// the digest of its staged file from what it wrote (#1095), 53 before a warm
 /// commit stopped hashing each staged file a second time in `accept::refusal`
 /// (#1095), 52 before API batches bypassed staging, 50 before API documents
 /// reused the root index for record and URI lookups, 46 before the two segment
-/// checks shared a read and the receipt reused the published manifest.
+/// checks shared a read and the receipt reused the published manifest, 42 before
+/// the new segment reused its bytes for the partition count, and 40 before
+/// the writer omitted the four empty connector metadata indexes.
 const API_WRITE_REQUESTS: [(&str, usize); 5] = [
     ("PUT head.json", 3),
-    ("PUT other", 24),
+    ("PUT other", 19),
     ("GET head.json", 3),
-    ("GET other", 42),
+    ("GET other", 36),
     ("HEAD other", 19),
 ];
 

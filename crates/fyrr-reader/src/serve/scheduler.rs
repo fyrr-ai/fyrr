@@ -48,6 +48,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     let config = reader.namespace.config.clone();
     let http = reader.namespace.config.reader.http.is_some();
     let mcp_format = reader.namespace.config.reader.mcp_format;
+    let max_response_bytes = reader.namespace.config.reader.max_response_bytes;
     let instructions = reader
         .namespace
         .config
@@ -118,6 +119,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
         native_slots: observed_native_slots,
         http,
         mcp_format,
+        max_response_bytes,
         instructions,
         sender,
         cancellations: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),

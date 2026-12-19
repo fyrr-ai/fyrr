@@ -16,6 +16,7 @@ pub(super) struct Admission {
     /// with no copy younger than two intervals is refused without a read.
     api_keys: crate::head_cache::HeadCache<ApiKeysArtifact>,
     keys_root: Path,
+    pub(super) listing: Option<(fyrr_storage::NamespaceListing, crate::mirror::MirrorStore)>,
 }
 impl Admission {
     pub(super) fn new(
@@ -33,6 +34,7 @@ impl Admission {
             heads,
             api_keys,
             keys_root,
+            listing: None,
         }
     }
     /// Reads the published API keys now.
@@ -215,18 +217,48 @@ impl Admission {
         }
         Ok(grant.namespace_prefix.clone())
     }
-    /// The namespaces `subject` may list: those of the deployment that start
-    /// with `prefix` and with the `namespace_prefix` of its key, from one
-    /// delimited listing, which is all the storage this reads.
+    /// Recheck the grant after every listing, even on an empty page or error.
     pub(super) async fn namespaces(
         &self,
+        config: &Config,
         subject: &crate::auth::AuthenticatedSubject,
         prefix: Option<&str>,
-    ) -> Result<Vec<String>, ReaderError> {
+        page_size: Option<u16>,
+        cursor: Option<&str>,
+    ) -> Result<fyrr_core::http_api::NamespaceList, ReaderError> {
+        use fyrr_core::http_api::NamespaceList;
         let scope = self.scope(subject, LIST_ROLES).await?;
         let prefixes: Vec<&str> = prefix.into_iter().chain(scope.as_deref()).collect();
-        let listed =
-            fyrr_storage::list_namespaces(self.store.as_ref(), &self.keys_root, &prefixes).await;
+        let listed = if let Some(size) = page_size {
+            let (listing, mirror) = self.listing.as_ref().ok_or(StorageUnavailable)?;
+            fyrr_storage::NamespacePageRequest {
+                size,
+                cursor,
+                prefix,
+                key: Some(subject.api_key_hash().ok_or(Forbidden)?),
+                scope: scope.as_deref(),
+            }
+            .read(config, listing, &self.keys_root, || mirror.record_listing())
+            .await
+        } else if let Some(prefix) = fyrr_storage::common_namespace_prefix(&prefixes) {
+            let listing = self.listing.as_ref().map(|(listing, mirror)| {
+                if listing.is_s3() {
+                    mirror.record_listing();
+                }
+                listing
+            });
+            fyrr_storage::list_namespaces(self.store.as_ref(), &self.keys_root, prefix, listing)
+                .await
+                .map(|namespaces| NamespaceList {
+                    namespaces,
+                    next_cursor: None,
+                })
+        } else {
+            Ok(NamespaceList {
+                namespaces: Vec::new(),
+                next_cursor: None,
+            })
+        };
         if let Some(hash) = subject.api_key_hash() {
             let keys = self
                 .api_keys
@@ -240,7 +272,9 @@ impl Admission {
             if !grant.allows(LIST_ROLES, None) || !scope_covered {
                 return Err(AuthorizationUnavailable);
             }
-            if let Ok(names) = &listed
+            if let Ok(NamespaceList {
+                namespaces: names, ..
+            }) = &listed
                 && names
                     .iter()
                     .any(|name| !grant.allows(LIST_ROLES, Some(name)))
@@ -925,30 +959,38 @@ mod tests {
         publish(vec![list_grant(None)]).await;
         admission.refresh_api_keys().await.unwrap();
         assert_eq!(
-            admission.namespaces(&test.subject, None).await,
+            admission
+                .namespaces(&test.config, &test.subject, None, None, None)
+                .await,
             Err(TooManyNamespaces)
         );
 
         // Case 1: key is revoked while listing -> `AuthorizationUnavailable`.
         gated.store(true, std::sync::atomic::Ordering::SeqCst);
-        let (result, ()) = tokio::join!(admission.namespaces(&test.subject, None), async {
-            entered.notified().await;
-            publish(Vec::new()).await;
-            admission.refresh_api_keys().await.unwrap();
-            release.notify_one();
-        });
+        let (result, ()) = tokio::join!(
+            admission.namespaces(&test.config, &test.subject, None, None, None),
+            async {
+                entered.notified().await;
+                publish(Vec::new()).await;
+                admission.refresh_api_keys().await.unwrap();
+                release.notify_one();
+            }
+        );
         assert_eq!(result, Err(AuthorizationUnavailable));
 
         // Case 2: key's `namespace_prefix` is narrowed from `"a"` to `"acme"`
         // while listing with query prefix `"a"` -> `AuthorizationUnavailable`.
         publish(vec![list_grant(Some("a"))]).await;
         admission.refresh_api_keys().await.unwrap();
-        let (result, ()) = tokio::join!(admission.namespaces(&test.subject, Some("a")), async {
-            entered.notified().await;
-            publish(vec![list_grant(Some("acme"))]).await;
-            admission.refresh_api_keys().await.unwrap();
-            release.notify_one();
-        });
+        let (result, ()) = tokio::join!(
+            admission.namespaces(&test.config, &test.subject, Some("a"), None, None),
+            async {
+                entered.notified().await;
+                publish(vec![list_grant(Some("acme"))]).await;
+                admission.refresh_api_keys().await.unwrap();
+                release.notify_one();
+            }
+        );
         assert_eq!(result, Err(AuthorizationUnavailable));
     }
 

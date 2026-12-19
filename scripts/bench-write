@@ -30,7 +30,17 @@ with `400 vector_invalid` after every row before the last was bound.
   scripts/bench-write --storage fixture; scripts/s3-fixture stop
   FYRR_BENCH_S3_URI=s3://bucket/prefix scripts/bench-write --storage s3
   scripts/bench-write --writes 400 --max-seconds 1380   # a capped run of single-row writes
+  scripts/bench-write --ready-updates 140 --rows-per-post 10 --storage fixture
   scripts/bench-write --concurrent   # one large write beside others, see `concurrent`
+
+With --ready-updates, seed 1,000 documents and replace distinct rows using
+the checkout's Python SDK (requires httpx). Compare --rows-per-post 1 with
+10 or 20 on separate runs. --in-flight sets the number of requests per wave.
+Time each wave from batching to the last write response, then verify
+every revision with a strong fetch outside the write timer. Fail immediately
+on an unanswered write or a mismatch. Only this mode raises the test reader's
+per-user limit to 2,000/minute and gives strong verification reads 60 seconds
+to open a new publication on remote storage.
 
 The S3 modes use the fixture's or the environment's credentials (`s3` reads
 the AWS credential chain; `FYRR_BENCH_S3_REGION` overrides the region). Output
@@ -39,7 +49,9 @@ is one JSON document on stdout and a table on stderr.
 
 import argparse
 import collections
+import hashlib
 import http.server
+import itertools
 import json
 import math
 import os
@@ -52,10 +64,19 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I omits it
-from benchlib import Server, free_address, machine, percentile
+from benchlib import (
+    Diagnostics,
+    Server,
+    free_address,
+    machine,
+    peak_rss_mib,
+    percentile,
+    storage_config,
+)
 
 DIMENSIONS = 128
 # (rows per write, writes). The p99 of fewer than 100 writes is their maximum.
@@ -96,43 +117,6 @@ class Rows:
                 % (prefix, n, prefix, n, ",".join(vector))
             )
         return ('{{"upserts":[{}]}}'.format(",".join(encoded))).encode()
-
-
-class Diagnostics:
-    """Object-store operations of one process, counted by method."""
-
-    def __init__(self, path):
-        self.path = path
-        self.seen = 0
-
-    def take(self):
-        lines = self.path.read_text().splitlines() if self.path.exists() else []
-        fresh = collections.Counter(json.loads(line)["method"] for line in lines[self.seen :])
-        self.seen = len(lines)
-        return fresh
-
-
-def storage_config(kind, work):
-    if kind == "local":
-        return 'uri = "file://%s"\n' % (work / "storage")
-    if kind == "fixture":
-        env = os.environ
-        return (
-            'uri = "s3://{}/bench-{}"\nendpoint = "{}"\nallow_http = true\n'
-            'access_key_id = {{ env = "FYRR_TEST_S3_ACCESS_KEY_ID" }}\n'
-            'secret_access_key = {{ env = "FYRR_TEST_S3_SECRET_ACCESS_KEY" }}\n'.format(
-                env["FYRR_TEST_S3_BUCKET"],
-                work.name,
-                env["FYRR_TEST_S3_ENDPOINT"],
-            )
-        )
-    uri = os.environ["FYRR_BENCH_S3_URI"].rstrip("/")
-    region = os.environ.get("FYRR_BENCH_S3_REGION")
-    return 'uri = "{}/bench-{}"\n{}'.format(
-        uri,
-        work.name,
-        f'region = "{region}"\n' if region else "",
-    )
 
 
 class Provider:
@@ -177,14 +161,6 @@ class Provider:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
-def peak_rss_mib(pid):
-    """The highest resident memory of a process so far (`VmHWM`)."""
-    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-        if line.startswith("VmHWM:"):
-            return round(int(line.split()[1]) / 1024, 1)
-    return None
-
-
 def concurrent(args, binary):
     """Two cases of one large write beside others, each on a writer of its own.
 
@@ -217,7 +193,7 @@ def concurrent(args, binary):
             "[writer]\nthreads = %d\n"
             "[writer.serve.admin]\nlisten = '%s'\noperator_token = { env = 'FYRR_BENCH_OPERATOR' }\n"
             % (
-                storage_config(args.storage, work),
+                storage_config(args.storage, work / "storage", "bench-" + work.name),
                 provider.endpoint,
                 DIMENSIONS,
                 work / "embedding-cache",
@@ -344,6 +320,72 @@ def concurrent(args, binary):
     return result
 
 
+def ready_updates(client, rows, fetch, count, size, in_flight):
+    """Update distinct rows of the seeded table. Check every answer and revision."""
+    from fyrr_client import upsert_batches
+
+    changes = json.loads(rows.body("seed", count))["upserts"]
+    for i, row in enumerate(changes):
+        row["text"] = f"updated {i}"
+        row["vector"] = [float(x) for x in rows.vector(i + 1)]
+
+    def post(request):
+        result = client.write("bench-1", request)
+        if not request["upserts"] or result["upserted"] != len(request["upserts"]):
+            raise RuntimeError(f"unexpected write response: {result}")
+
+    writes, reads = [], []
+    batches = upsert_batches(changes, max_rows=size)
+    requests = 0
+    with ThreadPoolExecutor(in_flight) as pool:
+        while len(reads) < count:
+            start = time.perf_counter()
+            wave = list(itertools.islice(batches, in_flight))
+            if not wave:
+                raise RuntimeError("missing batch")
+            if in_flight == 1:
+                post(wave[0])
+            else:
+                list(pool.map(post, wave))
+            writes.append(time.perf_counter() - start)
+            requests += len(wave)
+            for row in itertools.chain.from_iterable(r["upserts"] for r in wave):
+                root = row["id"]
+                if root != f"seed-{len(reads)}":
+                    raise RuntimeError(f"unexpected ID {root}")
+                status, answer, took = fetch("bench-1", root)
+                reads.append(took)
+                if status != 200:
+                    raise RuntimeError(f"{root}: {status} {answer}")
+                (document,) = answer["documents"]
+                (record,) = document["records"]
+                data = json.dumps(
+                    ["_api", root, root + ":0", row["text"]],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                revision = "sha256:" + hashlib.sha256(data.encode()).hexdigest()
+                if (
+                    document["root_id"] != root
+                    or record["text"] != row["text"]
+                    or record["revision"] != revision
+                ):
+                    raise RuntimeError(f"wrong document or revision for {root}")
+    if len(reads) != count or next(batches, None) is not None:
+        raise RuntimeError("unexpected batch count")
+    return {
+        "writes": requests,
+        "in_flight": in_flight,
+        "waves": len(writes),
+        "verified_rows": len(reads),
+        "wave": summary(writes),
+        "read": summary(reads),
+        "write_seconds": round(sum(writes), 4),
+        "rows_per_write_second": round(count / sum(writes), 3),
+        "seconds_with_verification": round(sum(writes) + sum(reads), 4),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--binary", default=str(ROOT / "target/release/fyrr"))
@@ -357,9 +399,24 @@ def main():
     )
     parser.add_argument("--large-rows", type=int, default=50000, help="with --concurrent")
     parser.add_argument(
-        "--provider-delay", type=float, default=0.02, help="with --concurrent: seconds per embedding call"
+        "--provider-delay",
+        type=float,
+        default=0.02,
+        help="with --concurrent: seconds per embedding call",
+    )
+    parser.add_argument("--ready-updates", type=int, help="update 1 to 1000 distinct seeded rows")
+    parser.add_argument("--rows-per-post", type=int, help="group this many ready updates per write")
+    parser.add_argument(
+        "--in-flight", type=int, help="1 to 8 simultaneous ready writes (default 1)"
     )
     args = parser.parse_args()
+    if any(v is not None for v in (args.ready_updates, args.rows_per_post, args.in_flight)):
+        if args.in_flight is not None and not 1 <= args.in_flight <= 8:
+            parser.error("--in-flight must be in 1..8")
+        if not (1 <= (args.ready_updates or 0) <= 1000 and 1 <= (args.rows_per_post or 0) <= 1000):
+            parser.error("--ready-updates and --rows-per-post must both be in 1..1000")
+        if args.concurrent or args.writes is not None or args.max_seconds != math.inf:
+            parser.error("use ready updates without --concurrent, --writes or --max-seconds")
     # A SIGTERM unwinds through the `finally` blocks like any other exit.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if args.concurrent:
@@ -381,6 +438,11 @@ def main():
         print(json.dumps(report, indent=2))
         return
     plan = ((1, args.writes),) if args.writes else PLAN
+    if args.ready_updates:
+        sys.path.insert(0, str(ROOT / "clients/python/src"))
+        from fyrr_client import Client
+
+        plan = ((1, args.ready_updates),)
     binary = Path(args.binary).resolve()
 
     # Local storage refuses a path with a symlink in it, and `target` may be one.
@@ -405,13 +467,15 @@ def main():
         "[writer.serve.admin]\nlisten = '%s'\noperator_token = { env = 'FYRR_BENCH_OPERATOR' }\n"
         "[reader]\nmirror_path = '%s'\nmirror_max_bytes = 1073741824\n"
         "[reader.http]\nlisten = '%s'\npublic_url = 'http://%s/mcp'\n"
+        "%s"
         % (
-            storage_config(args.storage, work),
+            storage_config(args.storage, work / "storage", "bench-" + work.name),
             DIMENSIONS,
             writer_address,
             work / "mirror",
             reader_address,
             reader_address,
+            "user_requests_per_minute = 2000\n" if args.ready_updates else "",
         )
     )
     env = dict(
@@ -447,20 +511,20 @@ def main():
         write = Server(writer_address)
         rows = Rows()
         path = "/v1/namespaces/%s/documents"
-        # The namespaces exist, with one row each, before anything is timed.
+        # Seed the namespaces before timing anything.
         for ns, _ in plan:
             ns = "bench-%d" % ns
+            seed = rows.body("seed", 1000) if args.ready_updates else rows.body(ns + "-warm", 1)
             for _ in range(600):
                 try:
-                    status, answer, _t = write.call(
-                        "POST", path % ns, write_key, rows.body(ns + "-warm", 1)
-                    )
+                    status, answer, _t = write.call("POST", path % ns, write_key, seed)
                     break
                 except OSError:
                     time.sleep(0.1)
             else:
                 raise SystemExit("the writer did not come up")
-            assert status == 200, (status, answer)
+            if status != 200 or (args.ready_updates and answer["upserted"] != 1000):
+                raise RuntimeError(f"seeding {ns}: {status} {answer}")
         reader = run(["reader", "serve"], reader_log)
         read = Server(reader_address)
         for _ in range(600):
@@ -472,18 +536,17 @@ def main():
             time.sleep(0.1)
 
         def fetch(ns, root):
+            body = {"source_id": "_api", "root_id": root, "consistency": "strong"}
+            if args.ready_updates:
+                body["deadline_ms"] = 60_000
             return read.call(
-                "POST",
-                f"/v1/namespaces/{ns}/fetch",
-                read_key,
-                json.dumps(
-                    {"source_id": "_api", "root_id": root, "consistency": "strong"}
-                ).encode(),
+                "POST", f"/v1/namespaces/{ns}/fetch", read_key, json.dumps(body).encode()
             )
 
         # One strong read of every namespace opens it, outside the timing.
         for ns, _ in plan:
-            status, answer, _t = fetch("bench-%d" % ns, "bench-%d-warm-0" % ns)
+            root = "seed-0" if args.ready_updates else f"bench-{ns}-warm-0"
+            status, answer, _t = fetch(f"bench-{ns}", root)
             assert status == 200 and answer["documents"], (status, answer)
 
         writer_ops, reader_ops = Diagnostics(writer_log), Diagnostics(reader_log)
@@ -493,6 +556,44 @@ def main():
 
         def maintenance_runs():
             return serve_log.read_text().count("event=maintained")
+
+        if args.ready_updates:
+            before = len(serve_log.read_text())
+            with Client(
+                f"http://{reader_address}",
+                f"http://{writer_address}",
+                api_key=write_key,
+                timeout=630,
+                max_retries=0,
+            ) as client:
+                entry = ready_updates(
+                    client, rows, fetch, args.ready_updates, args.rows_per_post, args.in_flight or 1
+                )
+            # Count only through the last verification, including any overlapping
+            # maintenance. The final count below is outside this window.
+            events = serve_log.read_text()[before:]
+            entry["index_merges"] = events.count("index_merge=done")
+            entry["compactions"] = events.count("compaction=done")
+            if "event=maintenance_failed" in events:
+                raise RuntimeError("maintenance failed during updates")
+            for role, log in (("writer", writer_ops), ("reader", reader_ops)):
+                counts = log.take()
+                entry[role + "_ops"] = sum(counts.values())
+                entry[role + "_ops_per_row"] = {
+                    m: round(c / args.ready_updates, 4) for m, c in sorted(counts.items())
+                }
+            status, answer, _ = read.call(
+                "POST",
+                "/v1/namespaces/bench-1/aggregate",
+                read_key,
+                b'{"aggregations":[{"op":"count"}],"consistency":"strong","deadline_ms":60000}',
+            )
+            if status != 200 or answer["groups"][0]["values"] != [1000]:
+                raise RuntimeError(f"unexpected final count: {status} {answer}")
+            entry["final_rows"] = answer["groups"][0]["values"][0]
+            result[str(args.rows_per_post)] = entry
+            emit_report(args, binary, result)
+            return
 
         for batch, count in plan:
             maintained = maintenance_runs()
@@ -596,6 +697,10 @@ def main():
                     process.wait()
         shutil.rmtree(work, ignore_errors=True)
 
+    emit_report(args, binary, result)
+
+
+def emit_report(args, binary, result):
     version = subprocess.run(
         [str(binary), "--version"], capture_output=True, text=True, check=True
     ).stdout.strip()
@@ -613,6 +718,8 @@ def main():
         "batches": result,
     }
     print(json.dumps(report, indent=2))
+    if args.ready_updates:
+        return
     print(
         "%-8s %-6s %-26s %-26s %-26s"
         % ("rows", "writes", "write p50/p90/p99 ms", "read p50/p90/p99 ms", "total p50/p90/p99 ms"),

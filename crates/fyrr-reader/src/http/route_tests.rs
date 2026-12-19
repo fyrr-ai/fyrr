@@ -1,5 +1,6 @@
 use super::*;
 use ApiKeyRole::{Admin, List, Read};
+use fyrr_core::config::McpFormat;
 
 fn request(method: Method, path: &str) -> Request {
     Request::builder()
@@ -393,7 +394,7 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
             "aggregate" => JsonRoute::Aggregate.call(body.as_bytes(), &mut parts),
             "recall" => JsonRoute::Recall.call(body.as_bytes(), &mut parts),
             _ => {
-                let read = mcp_call(body.as_bytes());
+                let read = mcp_call(body.as_bytes(), McpFormat::Structured);
                 invalid = read.invalid;
                 read.parsed
             }
@@ -442,7 +443,7 @@ fn mcp_call_parses_a_tool_call_body_once() {
         let before = PARSES.with(std::cell::Cell::get);
         let McpRead {
             message, parsed, ..
-        } = mcp_call(body.as_bytes());
+        } = mcp_call(body.as_bytes(), McpFormat::Structured);
         assert_eq!(PARSES.with(std::cell::Cell::get) - before, parses, "{body}");
         assert_eq!(message.is_some() && matches!(parsed, Some(Ok(_))), served, "{body}: {parsed:?}");
     }
@@ -492,7 +493,7 @@ async fn a_refused_body_asks_for_main_s_deadline() {
         let arrived = tokio::time::Instant::now();
         let mut request = axum::http::Request::new(axum::body::Body::from(body.clone()));
         request.extensions_mut().insert(arrived);
-        let got = match read_call(request, None).await {
+        let got = match read_call(request, None, McpFormat::Structured).await {
             Ok(call) => (call.deadline - arrived).as_millis(),
             Err(response) => panic!("{body}: {}", response.status()),
         };
@@ -526,7 +527,7 @@ fn a_refused_call_is_forwarded_under_its_id() {
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"search","name":"fetch"}}}}"#
         );
-        let forwarded = mcp_call(body.as_bytes())
+        let forwarded = mcp_call(body.as_bytes(), McpFormat::Structured)
             .forward
             .expect("the call is forwarded");
         let forwarded: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
@@ -543,7 +544,7 @@ fn a_refused_call_is_forwarded_under_its_id() {
 fn a_message_that_repeats_its_own_member_is_read_as_before_until_authenticated() {
     use rmcp::model::ClientJsonRpcMessage;
     let body = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1},"x":1,"x":2}"#;
-    let read = mcp_call(body.as_bytes());
+    let read = mcp_call(body.as_bytes(), McpFormat::Structured);
     assert!(read.invalid, "{body}");
     assert!(cancellation_of(&read.message).is_some(), "{body}");
     let main = serde_json::from_slice::<ClientJsonRpcMessage>(body.as_bytes()).ok();
@@ -554,7 +555,7 @@ fn a_message_that_repeats_its_own_member_is_read_as_before_until_authenticated()
     );
     // The deadline a call asks for is read before authentication as on main.
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"a","deadline_ms":1}},"x":1,"x":2}"#;
-    let read = mcp_call(body.as_bytes());
+    let read = mcp_call(body.as_bytes(), McpFormat::Structured);
     assert!(read.invalid, "{body}");
     let deadline = read
         .parsed

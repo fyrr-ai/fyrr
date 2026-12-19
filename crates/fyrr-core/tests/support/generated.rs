@@ -156,7 +156,15 @@ fn openapi() -> Value {
     list["parameters"] = json!([{
         "name": "prefix", "in": "query", "required": false,
         "description": "Keeps the names that start with it.",
-        "schema": {"type": "string", "maxLength": 63, "pattern": "^[a-z0-9-]*$"},
+        "schema": {"type": "string", "maxLength": 63, "pattern": "^[a-z0-9-]+$"},
+    }, {
+        "name": "page_size", "in": "query", "required": false,
+        "description": "Return one bounded page in storage order. Omit for a sorted listing of up to 10,000 names.",
+        "schema": {"type": "integer", "minimum": 1, "maximum": 1000},
+    }, {
+        "name": "cursor", "in": "query", "required": false,
+        "description": "The previous next_cursor. Repeat page_size and prefix with the same API key.",
+        "schema": {"type": "string", "minLength": 1, "maxLength": 4096},
     }]);
     let mut prewarm = operation(
         "reader",
@@ -561,6 +569,10 @@ fn published_files(arrow: &Value) -> Vec<GeneratedFile> {
         GeneratedFile {
             path: "fixtures/mcp/tools-list.json".into(),
             contents: pretty(&tools_list()),
+        },
+        GeneratedFile {
+            path: "fixtures/mcp/tools-list-chatgpt.json".into(),
+            contents: pretty(&fyrr_core::mcp::chatgpt::tools_list()),
         },
         GeneratedFile {
             path: "fixtures/mcp/error-codes.json".into(),

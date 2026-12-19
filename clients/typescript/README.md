@@ -66,11 +66,57 @@ Stay within 50,000 rows and 256 MiB per body (less if
 `writer.commit.group_max_bytes` is lower), 1 MiB per row and 16 KiB of
 text per row. See the [write limits](https://github.com/fyrr-ai/fyrr/blob/main/docs/http-api.md#write-documents).
 
+## Send a finite set of ready upserts
+
+Use `upsertBatches` only when each request can commit independently.
+Pass rows that are ready now. A live stream that waits for the next change
+can hold up an earlier row. Keep changes that must be atomic in one `write`.
+When readers must see one change before another, wait for the first
+`write` to succeed before sending the next.
+
+These edits target a private namespace with an integer `version` attribute.
+Conditions need `admin` and `write`. Each request carries only the conditions
+for its IDs. The second edit of `a` starts a new request and is skipped if
+version 2 is already stored.
+
+```ts
+import { Client, upsertBatches } from "fyrr-client";
+
+const writer = new Client({
+  readerUrl: process.env.READER!, writerUrl: process.env.WRITER!,
+  apiKey: process.env.ADMIN_KEY!, timeoutMs: 630_000,
+});
+const ready = [
+  { id: "a", text: "new guide", version: 2, readers: ["usr:admin"] },
+  { id: "b", text: "plan", version: 1, readers: ["usr:admin"] },
+  { id: "a", text: "old guide", version: 1, readers: ["usr:admin"] },
+];
+let confirmed = 0;
+for (const request of upsertBatches(ready, {
+  maxRows: 1000, maxBytes: 8 * 1024 * 1024,
+  conditions: { a: { field: "version", op: "lt", value: { row: "version" } } },
+})) {
+  const result = await writer.write("edits", request);
+  const skipped = Number(result.skipped ?? 0);
+  confirmed += Number(result.upserted) + skipped;
+  console.log(confirmed, "processed,", skipped, "skipped in this request");
+}
+```
+
+The limits shown are the defaults. Set positive whole numbers up to 50,000
+rows and 256 MiB. The byte limit covers the UTF-8 JSON body with conditions.
+Lower it if the writer has a smaller limit. If you add an `idempotency_key`
+after batching, leave room for that field in each request.
+A row over 1 MiB or one that cannot fit alone raises `RangeError`.
+Earlier successful requests stay committed. If a response is lost or the
+writer returns `outcome_unknown`, the loop stops. Check whether that request applied
+before deciding where to resume.
+
 ## Methods
 
 | Method | Route | Served by |
 | --- | --- | --- |
-| `listNamespaces(prefix?)` | `GET /v1/namespaces` | reader |
+| `listNamespaces(prefix?, { pageSize, cursor }?)` | `GET /v1/namespaces` | reader |
 | `describeNamespace(namespace)` | `GET /v1/namespaces/{namespace}` | reader |
 | `deleteNamespace(namespace)` | `DELETE /v1/namespaces/{namespace}` | writer |
 | `query(namespace, request)` | `POST /v1/namespaces/{namespace}/query` | reader |
@@ -81,7 +127,8 @@ text per row. See the [write limits](https://github.com/fyrr-ai/fyrr/blob/main/d
 | `patchNamespace(namespace, request)` | `PATCH /v1/namespaces/{namespace}` | writer |
 | `issueWriteKey(namespace)` | `POST /v1/namespaces/{namespace}/write-key` | writer |
 | `write(namespace, request)` | `POST /v1/namespaces/{namespace}/documents` | writer |
-| `iterNamespaces(prefix = "")` | `GET /v1/namespaces`, narrowing the prefix | reader |
+| `iterNamespacePages(prefix = "", { pageSize = 1000 })` | `GET /v1/namespaces`, in storage order | reader |
+| `iterNamespaces(prefix = "", { pageSize = 1000 })` | `GET /v1/namespaces`, sorted by name | reader |
 | `iterDocuments(namespace, { filter, pageSize = 1000, consistency })` | `query`, by the document key | reader |
 
 The key is stripped of surrounding whitespace, so one read from a file works;
@@ -197,12 +244,25 @@ narrows the scan. The filter can have up to 58 nodes in 15 levels. The iterator
 reserves six nodes and one level for the next page and rejects larger filters
 before reading the first page.
 
-`iterNamespaces` lists the names that start with `prefix` in name order. The
-API answers `too_many_namespaces` above 10,000 names; the helper then lists
-each first character instead. If one of those lists is still too long, the
-helper raises that error rather than return a list that may lack a name: the
-name equal to a prefix is listed by no narrower prefix. Give a longer `prefix`
-to list a part of the names.
+`iterNamespacePages` streams matching namespaces in storage order. It yields
+each page, even an empty one, and follows `next_cursor` until the server omits it.
+For name order, `iterNamespaces` collects all matching names and sorts them
+before yielding the first. Both iterators default to 1000 names per page.
+Upgrade readers before using either iterator. Complete the export within
+15 minutes of the first page. If the cursor becomes stale, discard the
+partial export and restart. Keep namespace names stable during the export.
+
+```ts
+for await (const page of client.iterNamespacePages("team-", { pageSize: 100 })) {
+  for (const name of page.namespaces) console.log(name);
+}
+```
+
+For one page, call `listNamespaces` with a `pageSize` from 1 to 1000. To continue,
+pass `next_cursor` as `cursor` with the same prefix and page size. Omit the prefix
+or pass `""` to list all names. A stale cursor raises `FyrrError` with status 409
+and code `stale_cursor`. Without a page size or cursor, `listNamespaces` returns
+the sorted list in one request or raises `too_many_namespaces` above 10,000 names.
 
 ## Tests
 

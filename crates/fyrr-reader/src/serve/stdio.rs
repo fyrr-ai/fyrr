@@ -88,7 +88,8 @@ where
                     continue;
                 }
                 if let ClientRequest::CallToolRequest(call) = &request.request {
-                    let parsed = ToolCall::parse(
+                    let parsed = ToolCall::parse_in(
+                        self.mcp_format,
                         &call.params.name,
                         Value::Object(call.params.arguments.clone().unwrap_or_default()),
                     );

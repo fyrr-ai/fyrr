@@ -30,7 +30,9 @@ Serving many users over HTTP is in [HTTP login and users](http-users.md).
   readers cache them in `reader.mirror_path`. fyrr does not encrypt them
   itself; protect the bucket and the mirror host with your own access control
   and storage encryption (see [Encryption at rest](#encryption-at-rest)).
-  Anyone who can read the bucket can read every document.
+  Anyone who can read the bucket can read every document, also by querying
+  the Lance dataset directly, which checks no reader
+  ([querying the served version](operations.md#querying-the-served-version-with-duckdb)).
 - **Identity values are hashed, not encrypted.** Reader tokens and subject
   keys are stored as HMAC-SHA256 digests keyed by `identity.hashing_key`, so
   the artifacts do not list user or group names. This hides identities; it

@@ -26,6 +26,9 @@ Image and release tags in the docs are the workspace version.
 docs/guarantees.md: every row names an existing test, or says `No test yet`.
 docs/limits.md: one row per constant of crates/fyrr-core/src/limits.rs, with
 its value.
+docs/figures.toml: every performance figure of README.md and site/src/*.html
+equals its committed results file, which records the date, a commit in the
+history, hardware, storage, corpus size and sample counts.
 """
 
 import json
@@ -789,6 +792,147 @@ def check_limits():
             fail(where, f"`{name}`: table {documented[name]:g}, limits.rs {expected[name]:g}")
 
 
+# --- performance figures --------------------------------------------------------
+
+
+FIGURES = "docs/figures.toml"
+RECORDED = ("date", "commit", "hardware", "storage", "corpus")
+# A performance figure in the text of a headline page: a duration, a share, a
+# size or a price.
+FIGURE = re.compile(
+    r"\$\d|\b\d[\d,.]*\s?(?:ms|milliseconds|s|seconds|%|[KMG]i?B|bytes)(?!\w)", re.I
+)
+MARKUP = re.compile(r"<(style|script)\b.*?</\1>|<[^>]*>", re.S)
+
+
+def select(data, path):
+    """The value at `a.b[3].c[k=v]` in parsed JSON, or None."""
+    for name, index in re.findall(r"(\w+)(?:\[([^\]]*)\])?", path):
+        data = data.get(name) if isinstance(data, dict) else None
+        if index.isdigit():
+            data = data[int(index)] if isinstance(data, list) and int(index) < len(data) else None
+        elif index:
+            want = dict(pair.split("=", 1) for pair in index.split(","))
+            found = [
+                item
+                for item in data or []
+                if isinstance(item, dict) and all(item.get(k) == v for k, v in want.items())
+            ]
+            data = found[0] if len(found) == 1 else None
+    return data
+
+
+def figure_pattern(text):
+    """`text` as a regex: each `{}` captures a figure, any whitespace matches any."""
+    pieces = [
+        r"\s+".join(re.escape(word) for word in re.split(r"\s+", piece))
+        for piece in text.split("{}")
+    ]
+    return re.compile(r"([\d.,]+%?)".join(pieces))
+
+
+def line_of(text, offset):
+    return text.count("\n", 0, offset) + 1
+
+
+def results_values(where, spec):
+    """Checks one results file's record; returns its named values or None."""
+    file = ROOT / where
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", where], cwd=ROOT, capture_output=True, check=False
+    )
+    if not file.is_file() or tracked.returncode != 0:
+        fail(where, "the results file is missing or not committed")
+        return None
+    data = json.loads(file.read_text())
+    for field in RECORDED:
+        if field not in spec or select(data, spec[field]) in (None, ""):
+            fail(where, f"records no {field} at `{spec.get(field)}` ({FIGURES})")
+    commit = select(data, spec["commit"]) if "commit" in spec else None
+    if isinstance(commit, str) and commit:
+        ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            check=False,
+        )
+        if ancestor.returncode != 0:
+            shallow = subprocess.run(
+                ["git", "rev-parse", "--is-shallow-repository"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.strip()
+            hint = "; the clone is shallow, fetch the history" if shallow == "true" else ""
+            fail(where, f"commit {commit} is not in the history of HEAD{hint}")
+    values = {}
+    for name, path in spec.get("values", {}).items():
+        value = select(data, path)
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            fail(where, f"`{name}` at `{path}` is not a number")
+            continue
+        if path.endswith(".value"):
+            samples = select(data, path[: -len("value")] + "n")
+            if not isinstance(samples, int) or samples <= 0:
+                fail(where, f"`{name}` at `{path}` records no sample count `n`")
+        values[name] = value
+    return values
+
+
+def check_figures():
+    registry = tomllib.loads((ROOT / FIGURES).read_text())
+    results = {where: results_values(where, spec) for where, spec in registry["results"].items()}
+    covered = {}
+    for figure in registry["figure"]:
+        doc, cited = figure["doc"], figure["results"]
+        text = (ROOT / doc).read_text()
+        matches = list(figure_pattern(figure["text"]).finditer(text))
+        covered.setdefault(doc, []).extend(match.span() for match in matches)
+        if not matches:
+            fail(doc, f"`{figure['text']}` is not in the file ({FIGURES})")
+        if results.get(cited) is None:
+            if f"{doc}: cites {cited}, which is missing" not in errors:
+                fail(doc, f"cites {cited}, which is missing")
+            continue
+        names = registry["results"][cited].get("values", {})
+        expected = []
+        for entry in figure["values"]:
+            entry = {"at": entry} if isinstance(entry, str) else entry
+            if entry["at"] not in names:
+                fail(FIGURES, f"`{entry['at']}` is not a value of {cited}")
+            value = results[cited].get(entry["at"])
+            if value is not None:
+                expected.append(format(value * entry.get("scale", 1), entry.get("format", ",.0f")))
+        if len(expected) != figure["text"].count("{}"):
+            fail(FIGURES, f"`{figure['text']}` needs one number per `{{}}`")
+            continue
+        for match in matches:
+            for stated, want in dict.fromkeys(zip(match.groups(), expected, strict=True)):
+                if stated != want:
+                    fail(
+                        f"{doc}:{line_of(text, match.start())}",
+                        f"states {stated} where {cited} gives {want}",
+                    )
+    for requirement in registry["requirement"]:
+        doc = requirement["doc"]
+        matches = list(figure_pattern(requirement["text"]).finditer((ROOT / doc).read_text()))
+        if not matches:
+            fail(doc, f"`{requirement['text']}` is not in the file ({FIGURES})")
+        covered.setdefault(doc, []).extend(match.span() for match in matches)
+    for path in [ROOT / "README.md", *sorted((ROOT / "site/src").glob("*.html"))]:
+        where = str(path.relative_to(ROOT))
+        text = path.read_text()
+        hidden = [m.span() for m in MARKUP.finditer(text)]
+        spans = hidden + covered.get(where, [])
+        for match in FIGURE.finditer(text):
+            if not any(start <= match.start() < end for start, end in spans):
+                fail(
+                    f"{where}:{line_of(text, match.start())}",
+                    f"`{match.group()}` is a performance figure with no entry in {FIGURES}",
+                )
+
+
 # --- binaries -------------------------------------------------------------------
 
 
@@ -818,6 +962,7 @@ def main():
     check_release_tags()
     check_guarantees()
     check_limits()
+    check_figures()
     for error in errors:
         print(f"FAIL {error}")
     if errors:
@@ -826,15 +971,15 @@ def main():
     if static:
         print(
             f"ok: {', '.join(CONFIG_DOCS)}, docs/mcp-tools.md, docs/api-reference.md, "
-            "docs/guarantees.md, docs/limits.md, the README index and the release tags "
-            "match committed schemas, fixtures and sources"
+            "docs/guarantees.md, docs/limits.md, the README index, the release tags and "
+            "the performance figures match committed schemas, fixtures, sources and results"
         )
         print("n/e: CLI help, flag-boundary and example runtime checks (--static)")
     else:
         print(
             f"ok: docs/cli.md, {', '.join(CONFIG_DOCS)}, docs/mcp-tools.md, "
-            "docs/api-reference.md, docs/guarantees.md, docs/limits.md, the README index and the "
-            "release tags match the code"
+            "docs/api-reference.md, docs/guarantees.md, docs/limits.md, the README index, the "
+            "release tags and the performance figures match the code and committed results"
         )
     return 0
 

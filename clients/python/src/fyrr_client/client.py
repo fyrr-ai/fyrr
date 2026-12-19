@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import random
 import ssl
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+from copy import deepcopy
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, NamedTuple, cast
@@ -33,9 +35,11 @@ from .models import (
     RecallRequest,
     SearchHit,
     SearchOutput,
+    WriteCondition,
     WriteKey,
     WriteRequest,
     WriteResponse,
+    WriteRow,
 )
 
 # Longer than the 10 s default deadline of a read (`deadline_ms`), so the server
@@ -55,8 +59,6 @@ RETRY_STATUSES = frozenset({408, 429, *range(500, 600)})
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout)
 # A request that is wrong, not unlucky: a repeat fails the same way.
 PERMANENT = (httpx.UnsupportedProtocol, httpx.LocalProtocolError)
-# The first character of a namespace name, in name order.
-FIRST_CHARACTERS = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
 class FyrrError(Exception):
@@ -121,8 +123,17 @@ class _Base:
             raise ValueError(f"this client has no {service}_url")
         return _Request(method, base + path, body, params, retry, timeout, empty_accepted)
 
-    def _list(self, prefix: str | None) -> _Request:
-        params = {"prefix": prefix} if prefix else None
+    def _list(self, prefix: str | None, page_size: int | None, cursor: str | None) -> _Request:
+        params = {"prefix": prefix} if prefix else {}
+        if page_size is not None:
+            _checked_number("page_size", page_size, positive=True, whole=True)
+            if page_size > 1000:
+                raise ValueError("page_size must be at most 1000")
+            params["page_size"] = str(page_size)
+        if cursor is not None:
+            if page_size is None:
+                raise ValueError("cursor requires page_size")
+            params["cursor"] = cursor
         return self._request("reader", "GET", "/v1/namespaces", params=params)
 
     def _describe(self, namespace: str) -> _Request:
@@ -260,6 +271,72 @@ def _namespace_path(namespace: str) -> str:
     return f"/v1/namespaces/{quote(namespace, safe='')}"
 
 
+def _json_bytes(value: object) -> int:
+    # Match httpx's compact JSON without building a dummy HTTP request per row.
+    return len(
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    )
+
+
+def upsert_batches(
+    rows: Iterable[WriteRow],
+    *,
+    max_rows: int = 1000,
+    max_bytes: int = 8 * 1024 * 1024,
+    conditions: Mapping[str, WriteCondition] | None = None,
+) -> Iterator[WriteRequest]:
+    """Group ready upserts in order. Send each request separately and wait for its answer."""
+    _checked_number("max_rows", max_rows, positive=True, whole=True)
+    _checked_number("max_bytes", max_bytes, positive=True, whole=True)
+    if max_rows > 50_000 or max_bytes > 256 * 1024 * 1024:
+        raise ValueError("write limits are 50,000 rows and 256 MiB")
+
+    batch: WriteRequest = {"upserts": []}
+    seen: set[str] = set()
+    size = 0
+
+    def take() -> WriteRequest:
+        nonlocal batch
+        result, batch = batch, {"upserts": []}
+        seen.clear()
+        return result
+
+    for source in rows:
+        # An iterator can refill the same row, including its vector, on every step.
+        row = deepcopy(source)
+        key = row["id"]
+        condition = None
+        if conditions is not None and key in conditions:
+            condition = deepcopy(conditions[key])
+            if condition is None:
+                raise ValueError("an upsert condition cannot be null")
+        row_bytes = _json_bytes(row)
+        if row_bytes > 1024 * 1024:
+            raise ValueError("upsert row exceeds 1 MiB")
+
+        # Count the compact JSON delimiters once, without re-encoding earlier rows.
+        single = len('{"upserts":[]}') + row_bytes
+        combined = size + 1 + row_bytes
+        if condition is not None:
+            entry = _json_bytes({key: condition}) - 2  # omit the outer braces
+            header = len(',"conditions":{}')
+            single += header + entry
+            combined += (1 if "conditions" in batch else header) + entry
+        if single > max_bytes:
+            raise ValueError("one upsert with its condition exceeds max_bytes")
+        if seen and (key in seen or combined > max_bytes):
+            yield take()
+        size = combined if seen else single
+        batch["upserts"].append(row)
+        if condition is not None:
+            batch.setdefault("conditions", {})[key] = condition
+        seen.add(key)
+        if len(seen) == max_rows:
+            yield take()
+    if seen:
+        yield batch
+
+
 def _check_scan_filter(tree: Filter) -> None:
     # The next page adds an outer AND and a five-node key comparison.
     remaining = 64 - 6
@@ -383,28 +460,31 @@ class Client(_Base):
             time.sleep(delay)
             attempt += 1
 
-    def list_namespaces(self, prefix: str | None = None) -> NamespaceList:
-        """One call: the names that start with `prefix`, or `too_many_namespaces` above 10,000."""
-        return cast(NamespaceList, self._send(self._list(prefix)))
+    def list_namespaces(
+        self, prefix: str | None = None, *, page_size: int | None = None, cursor: str | None = None
+    ) -> NamespaceList:
+        """List up to 10,000 names in name order or request one page in storage order."""
+        return cast(NamespaceList, self._send(self._list(prefix, page_size, cursor)))
 
-    def iter_namespaces(self, prefix: str = "") -> Iterator[str]:
-        """Every name that starts with `prefix`, in name order.
+    def iter_namespace_pages(
+        self, prefix: str = "", *, page_size: int = 1000
+    ) -> Iterator[NamespaceList]:
+        """Stream pages in storage order, including empty pages, keeping one page at a time."""
+        cursor = None
+        while True:
+            page = self.list_namespaces(prefix, page_size=page_size, cursor=cursor)
+            cursor = page.get("next_cursor")
+            yield page
+            if cursor is None:
+                return
 
-        With more than 10,000 names the API refuses the listing, and the helper lists each first
-        character instead. A prefix that still matches more than 10,000 names raises the
-        server's `too_many_namespaces`: the name equal to that prefix could not be told from
-        its longer neighbours, so no complete list can be promised. Pass a longer `prefix`.
-        """
-        try:
-            names = self.list_namespaces(prefix)["namespaces"]
-        except FyrrError as error:
-            if error.code != "too_many_namespaces" or prefix:
-                raise
-        else:
-            yield from names
-            return
-        for first in FIRST_CHARACTERS:
-            yield from self.iter_namespaces(first)
+    def iter_namespaces(self, prefix: str = "", *, page_size: int = 1000) -> Iterator[str]:
+        """Buffer all matching names and yield them in name order."""
+        names: list[str] = []
+        for page in self.iter_namespace_pages(prefix, page_size=page_size):
+            names.extend(page["namespaces"])
+        names.sort()
+        yield from names
 
     def describe_namespace(self, namespace: str) -> NamespaceReport:
         return cast(NamespaceReport, self._send(self._describe(namespace)))
@@ -511,22 +591,34 @@ class AsyncClient(_Base):
             await asyncio.sleep(delay)
             attempt += 1
 
-    async def list_namespaces(self, prefix: str | None = None) -> NamespaceList:
-        return cast(NamespaceList, await self._send(self._list(prefix)))
+    async def list_namespaces(
+        self, prefix: str | None = None, *, page_size: int | None = None, cursor: str | None = None
+    ) -> NamespaceList:
+        """List up to 10,000 names in name order or request one page in storage order."""
+        return cast(NamespaceList, await self._send(self._list(prefix, page_size, cursor)))
 
-    async def iter_namespaces(self, prefix: str = "") -> AsyncIterator[str]:
-        try:
-            names = (await self.list_namespaces(prefix))["namespaces"]
-        except FyrrError as error:
-            if error.code != "too_many_namespaces" or prefix:
-                raise
-        else:
-            for name in names:
-                yield name
-            return
-        for first in FIRST_CHARACTERS:
-            async for name in self.iter_namespaces(first):
-                yield name
+    async def iter_namespace_pages(
+        self, prefix: str = "", *, page_size: int = 1000
+    ) -> AsyncIterator[NamespaceList]:
+        """Stream pages in storage order, including empty pages, keeping one page at a time."""
+        cursor = None
+        while True:
+            page = await self.list_namespaces(prefix, page_size=page_size, cursor=cursor)
+            cursor = page.get("next_cursor")
+            yield page
+            if cursor is None:
+                return
+
+    async def iter_namespaces(
+        self, prefix: str = "", *, page_size: int = 1000
+    ) -> AsyncIterator[str]:
+        """Buffer all matching names and yield them in name order."""
+        names: list[str] = []
+        async for page in self.iter_namespace_pages(prefix, page_size=page_size):
+            names.extend(page["namespaces"])
+        names.sort()
+        for name in names:
+            yield name
 
     async def describe_namespace(self, namespace: str) -> NamespaceReport:
         return cast(NamespaceReport, await self._send(self._describe(namespace)))

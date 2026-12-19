@@ -1697,7 +1697,7 @@ async fn identity_write_api_changes_the_schema_of_a_live_namespace_on_storage() 
         serde_json::to_value(&manifest.settings.namespace.attribute_indexes).unwrap(),
         json!({"note": {"index": false, "full_text": false, "ngram": true}})
     );
-    assert_eq!(manifest.schema_version.to_string(), "6.0");
+    assert_eq!(manifest.schema_version.to_string(), "6.1");
     let sequence = head.content.as_ref().unwrap().sequence;
 
     // A schema alone: a new attribute, the price index off and a text index on.

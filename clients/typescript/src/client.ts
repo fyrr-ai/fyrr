@@ -21,9 +21,11 @@ import type {
   RecallRequest,
   SearchHit,
   SearchOutput,
+  WriteCondition,
   WriteKey,
   WriteRequest,
   WriteResponse,
+  WriteRow,
 } from "./models.ts";
 
 // Longer than the 10 s default deadline of a read (`deadline_ms`), so the server answers
@@ -58,8 +60,6 @@ const PERMANENT_CODES = new Set([
 ]);
 // A certificate that does not verify does not verify the next time: TLS errors are permanent.
 const TLS_CODE = /^(ERR_TLS_|CERT_|UNABLE_TO_|DEPTH_ZERO_|SELF_SIGNED_|HOSTNAME_MISMATCH)/;
-// The first character of a namespace name, in name order.
-const FIRST_CHARACTERS = "0123456789abcdefghijklmnopqrstuvwxyz";
 
 /** An error answer: `{"error": "<code>"}` of the API. */
 export class FyrrError extends Error {
@@ -126,6 +126,16 @@ export interface TransportResponse {
  */
 export type Transport = (request: TransportRequest) => Promise<TransportResponse>;
 
+export interface IterNamespacesOptions {
+  /** Names per page, from 1 to 1000. Iterators default to 1000. */
+  pageSize?: number;
+}
+
+export interface ListNamespacesOptions extends IterNamespacesOptions {
+  /** The previous page's next_cursor. Repeat its prefix and pageSize. */
+  cursor?: string;
+}
+
 export interface IterDocumentsOptions {
   filter?: Filter;
   /** Documents per query, at most 1000. Default 1000. */
@@ -182,32 +192,42 @@ export class Client {
     this.#backoffMs = checkedNumber("backoffMs", options.backoffMs ?? 500, 0);
   }
 
-  /** One call: the names that start with `prefix`, or `too_many_namespaces` above 10,000. */
-  listNamespaces(prefix?: string): Promise<NamespaceList> {
-    const query = prefix ? `?${new URLSearchParams({ prefix })}` : "";
+  /** List up to 10,000 names in name order or request one page in storage order. */
+  async listNamespaces(prefix?: string, { pageSize, cursor }: ListNamespacesOptions = {}): Promise<NamespaceList> {
+    const params = new URLSearchParams();
+    if (prefix) params.set("prefix", prefix);
+    if (pageSize !== undefined) params.set("page_size", String(checkedNumber("pageSize", pageSize, 1, true, 1000)));
+    if (cursor !== undefined) {
+      if (pageSize === undefined) throw new TypeError("cursor requires pageSize");
+      params.set("cursor", cursor);
+    }
+    const query = params.size ? `?${params}` : "";
     return this.#send({ service: "reader", method: "GET", path: `/v1/namespaces${query}`, retry: "all" });
   }
 
-  /**
-   * Every name that starts with `prefix`, in name order.
-   *
-   * With more than 10,000 names the API refuses the listing, and the helper lists each first
-   * character instead. A prefix that still matches more than 10,000 names raises the server's
-   * `too_many_namespaces`: the name equal to that prefix could not be told from its longer
-   * neighbours, so no complete list can be promised. Pass a longer `prefix`.
-   */
-  async *iterNamespaces(prefix = ""): AsyncGenerator<string, void, undefined> {
-    let names: string[];
-    try {
-      names = (await this.listNamespaces(prefix)).namespaces;
-    } catch (error) {
-      if (!(error instanceof FyrrError) || error.code !== "too_many_namespaces" || prefix) throw error;
-      for (const first of FIRST_CHARACTERS) {
-        yield* this.iterNamespaces(first);
-      }
-      return;
+  /** Stream pages in storage order, including empty pages, keeping one page at a time. */
+  async *iterNamespacePages(
+    prefix = "",
+    { pageSize = 1000 }: IterNamespacesOptions = {},
+  ): AsyncGenerator<NamespaceList, void, undefined> {
+    let cursor: string | undefined;
+    do {
+      const page = await this.listNamespaces(prefix, { pageSize, cursor });
+      cursor = page.next_cursor ?? undefined;
+      yield page;
+    } while (cursor !== undefined);
+  }
+
+  /** Buffer all matching names and yield them in name order. */
+  async *iterNamespaces(
+    prefix = "",
+    options: IterNamespacesOptions = {},
+  ): AsyncGenerator<string, void, undefined> {
+    const names: string[] = [];
+    for await (const page of this.iterNamespacePages(prefix, options)) {
+      names.push(...page.namespaces);
     }
-    yield* names;
+    yield* names.sort();
   }
 
   describeNamespace(namespace: string): Promise<NamespaceReport> {
@@ -364,6 +384,64 @@ export class Client {
     const delay = Math.min(this.#backoffMs * 2 ** attempt, MAX_BACKOFF_MS);
     return delay / 2 + Math.random() * (delay / 2);
   }
+}
+
+/** Group ready upserts in order. Send each request separately and wait for its answer. */
+export function* upsertBatches(
+  rows: Iterable<WriteRow>,
+  { maxRows = 1000, maxBytes = 8 * 1024 * 1024, conditions }: {
+    maxRows?: number;
+    maxBytes?: number;
+    conditions?: WriteRequest["conditions"];
+  } = {},
+): Generator<WriteRequest> {
+  checkedNumber("maxRows", maxRows, 1, true, 50_000);
+  checkedNumber("maxBytes", maxBytes, 1, true, 256 * 1024 * 1024);
+
+  let upserts: WriteRow[] = [];
+  const seen = new Set<string>();
+  const filters = new Map<string, WriteCondition>();
+  let size = 0;
+
+  function take(): WriteRequest {
+    const result: WriteRequest = { upserts };
+    if (filters.size) result.conditions = Object.fromEntries(filters);
+    upserts = [];
+    seen.clear();
+    filters.clear();
+    return result;
+  }
+
+  for (const source of rows) {
+    // An iterator can refill the same row, including its vector, on every step.
+    const row = structuredClone(source);
+    const { id } = row;
+    let condition: WriteCondition | undefined;
+    if (conditions && Object.hasOwn(conditions, id)) {
+      condition = structuredClone(conditions[id]);
+      if (condition == null) throw new TypeError("an upsert condition cannot be null or undefined");
+    }
+    const rowBytes = Buffer.byteLength(JSON.stringify(row, serialize));
+    if (rowBytes > 1024 * 1024) throw new RangeError("upsert row exceeds 1 MiB");
+
+    // Count the compact JSON delimiters once, without re-encoding earlier rows.
+    let single = '{"upserts":[]}'.length + rowBytes;
+    let combined = size + 1 + rowBytes;
+    if (condition !== undefined) {
+      const entry = Buffer.byteLength(JSON.stringify({ [id]: condition }, serialize)) - 2; // omit braces
+      const header = ',"conditions":{}'.length;
+      single += header + entry;
+      combined += (filters.size ? 1 : header) + entry;
+    }
+    if (single > maxBytes) throw new RangeError("one upsert with its condition exceeds maxBytes");
+    if (seen.size && (seen.has(id) || combined > maxBytes)) yield take();
+    size = seen.size ? combined : single;
+    upserts.push(row);
+    if (condition !== undefined) filters.set(id, condition);
+    seen.add(id);
+    if (seen.size === maxRows) yield take();
+  }
+  if (seen.size) yield take();
 }
 
 function checkedUrl(name: string, value: string): string {

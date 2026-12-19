@@ -6,17 +6,17 @@ import asyncio
 import json
 import math
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 
-from fyrr_client import AsyncClient, Client, FyrrError
+from fyrr_client import AsyncClient, Client, FyrrError, upsert_batches
 from fyrr_client import client as client_module
-from fyrr_client.models import SearchHit, WriteRequest
+from fyrr_client.models import SearchHit, WriteCondition, WriteRequest, WriteRow
 
 READER, WRITER = "http://reader.test", "http://writer.test"
 
@@ -231,6 +231,48 @@ def outcome_of(flavour: str, script: Script, request: WriteRequest) -> str:
     return "ok"
 
 
+def test_upsert_batches_bound_the_body_sent_by_write() -> None:
+    a = {"id": 'č"', "text": "📦", "vector": [1]}
+    b = {"id": "b", "text": "📦", "vector": [2]}
+    condition: WriteCondition = {"field": "name", "op": "eq", "value": "á"}
+    conditions = {'č"': condition, "b": condition}
+    whole: WriteRequest = {"upserts": [a, b], "conditions": conditions}
+    first: WriteRequest = {"upserts": [a], "conditions": {'č"': condition}}
+    second: WriteRequest = {"upserts": [b], "conditions": {"b": condition}}
+    script = Script(ok(), ok())
+    with client(script) as writer:
+        writer.write("ns", whole)
+        writer.write("ns", first)
+    limit, single = (len(request.content) for request in script.requests)
+
+    def reused() -> Iterator[WriteRow]:
+        row: WriteRow = {"text": "📦", "vector": [0]}
+        for i, key in enumerate(conditions, 1):
+            row["id"] = key
+            row["vector"][0] = i
+            yield row
+
+    assert list(upsert_batches(reused(), max_bytes=limit, conditions=conditions)) == [whole]
+    assert list(upsert_batches(reused(), max_bytes=limit - 1, conditions=conditions)) == [
+        first,
+        second,
+    ]
+    assert list(upsert_batches([a, b, {"id": "c"}], max_rows=2, conditions=conditions)) == [
+        whole,
+        {"upserts": [{"id": "c"}]},
+    ]
+    assert not list(upsert_batches([]))
+    with pytest.raises(ValueError, match="condition"):
+        list(upsert_batches([b], conditions={"b": cast(Any, None)}))
+    with pytest.raises(ValueError, match="max_bytes"):
+        list(upsert_batches([a], max_bytes=single - 1, conditions=conditions))
+    with pytest.raises(ValueError, match="1 MiB"):
+        list(upsert_batches([{"id": "a", "data": "x" * 1024**2}]))
+    for count, size in [(0, 1), (1, 0), (50_001, 1), (1, 256 * 1024**2 + 1)]:
+        with pytest.raises(ValueError):
+            list(upsert_batches([], max_rows=count, max_bytes=size))
+
+
 def test_a_write_is_retried_as_the_shared_cases_say(slept: list[float]) -> None:
     """The cases that the TypeScript client tests too: `clients/retry-cases.json`."""
     shared = json.loads((Path(__file__).parents[2] / "retry-cases.json").read_text())
@@ -290,45 +332,66 @@ def test_a_missing_writer_url_is_refused() -> None:
         Client(READER, api_key="k").patch_namespace("ns", {"read_only": True})
 
 
-def listing_server(existing: list[str], limit: int) -> Callable[[httpx.Request], httpx.Response]:
-    """A server that lists names by prefix and refuses more than `limit` (10,000 in fyrr)."""
-
-    def server(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/v1/namespaces"  # the listing alone, no report
-        matching = [n for n in existing if n.startswith(request.url.params.get("prefix", ""))]
-        if len(matching) > limit:
-            return httpx.Response(400, json={"error": "too_many_namespaces"})
-        return httpx.Response(200, json={"namespaces": matching})
-
-    return server
+def _namespace_pages() -> Script:
+    return Script(
+        httpx.Response(200, json={"namespaces": ["a-1"], "next_cursor": "x_Y-1"}),
+        httpx.Response(200, json={"namespaces": [], "next_cursor": "two"}),
+        httpx.Response(200, json={"namespaces": ["a", "a0"]}),
+    )
 
 
-def test_iter_namespaces_lists_each_first_character_above_the_listing_limit() -> None:
-    existing = ["a1", "a2", "a3", "ab", "b", "c"]
-    transport = httpx.MockTransport(listing_server(existing, limit=4))
-    with Client(READER, api_key="k", transport=transport) as listing:
-        assert list(listing.iter_namespaces()) == existing
+def test_iter_namespaces_sorts_across_pages_and_skips_empty_pages() -> None:
+    script = _namespace_pages()
+    with client(script) as sync:
+        assert list(sync.iter_namespaces("a")) == ["a", "a-1", "a0"]
+    assert [str(r.url) for r in script.requests] == [
+        f"{READER}/v1/namespaces?prefix=a&page_size=1000{suffix}"
+        for suffix in ("", "&cursor=x_Y-1", "&cursor=two")
+    ]
 
 
-def test_iter_namespaces_raises_when_a_first_character_still_overflows() -> None:
-    # The name "a" would be listed by no narrower prefix: no complete list can be promised.
-    transport = httpx.MockTransport(listing_server(["a", "a1", "a2", "b"], limit=2))
-    with Client(READER, api_key="k", transport=transport) as listing:
-        with pytest.raises(FyrrError) as raised:
-            list(listing.iter_namespaces())
-        assert raised.value.code == "too_many_namespaces"
-        assert list(listing.iter_namespaces("a1")) == ["a1"]
+def test_namespace_pages_stream_until_a_stale_cursor() -> None:
+    script = Script(
+        httpx.Response(400, json={"error": "too_many_namespaces"}),
+        httpx.Response(200, json={"namespaces": [], "next_cursor": "more"}),
+        httpx.Response(409, json={"error": "stale_cursor"}),
+    )
+    with client(script) as sync:
+        with pytest.raises(FyrrError, match="too_many_namespaces"):
+            sync.list_namespaces()
+        pages = sync.iter_namespace_pages(page_size=1)
+        first = next(pages)
+        assert first["namespaces"] == []
+        assert len(script.requests) == 2
+        del first["next_cursor"]
+        with pytest.raises(FyrrError, match="409 stale_cursor"):
+            next(pages)
+        for size in (0, 1001):
+            with pytest.raises(ValueError, match="page_size"):
+                sync.list_namespaces(page_size=size)
+        with pytest.raises(ValueError, match="cursor requires page_size"):
+            sync.list_namespaces(cursor="more")
+    assert [r.url.query for r in script.requests] == [
+        b"",
+        b"page_size=1",
+        b"page_size=1&cursor=more",
+    ]
 
 
-def test_the_async_iter_namespaces_lists_and_raises_alike() -> None:
-    async def names(existing: list[str], limit: int) -> list[str]:
-        transport = httpx.MockTransport(listing_server(existing, limit))
-        async with AsyncClient(READER, api_key="k", transport=transport) as listing:
-            return [name async for name in listing.iter_namespaces()]
+def test_async_iter_namespaces_follows_the_same_cursors() -> None:
+    script = _namespace_pages()
 
-    assert asyncio.run(names(["a1", "b", "c"], limit=2)) == ["a1", "b", "c"]
-    with pytest.raises(FyrrError):
-        asyncio.run(names(["a", "a1", "a2", "b"], limit=2))
+    async def scenario() -> None:
+        async with AsyncClient(READER, api_key="k", transport=httpx.MockTransport(script)) as read:
+            names = [name async for name in read.iter_namespaces("a", page_size=2)]
+            assert names == ["a", "a-1", "a0"]
+
+    asyncio.run(scenario())
+    assert [r.url.query for r in script.requests] == [
+        b"prefix=a&page_size=2",
+        b"prefix=a&page_size=2&cursor=x_Y-1",
+        b"prefix=a&page_size=2&cursor=two",
+    ]
 
 
 def _scan_pages() -> Script:

@@ -430,7 +430,9 @@ WriteConditionNot = TypedDict("WriteConditionNot", {"not": "WriteCondition"})
 class NamespaceList(TypedDict):
     """What `GET /v1/namespaces` answers."""
     namespaces: list[str]
-    """Names in name order."""
+    """Names in name order for an unpaged listing, or in storage order for a page."""
+    next_cursor: NotRequired[str | None]
+    """Repeat the prefix and page size with this cursor, even after an empty page."""
 
 
 class NamespaceReport(TypedDict):

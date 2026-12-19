@@ -66,13 +66,17 @@ words and gets only what they are allowed to read.
 Connectors for local files, Google Drive, Notion, GitHub, Slack and Jira; a
 Python SDK lets you [write your own](docs/connectors/authoring.md).
 
-## 16 milliseconds. Among the best results.
+## 15 milliseconds. 95% recall@10.
 
-Fast enough for an agent to search at every step: a 16 ms median search, 25 ms
-at p95. Accurate enough to trust what comes back: a 90+ score on
-EnterpriseRAG-Bench, among the best of 43 systems tested. The
-[open comparison](https://fyrr.dev/compare) measures quality, latency, ingest
-and running cost against self-hosted alternatives, with its full protocol.
+Fast enough for an agent to search at every step: a repeated search answers in
+15 ms at the median and 18 ms at p95; a first ask, which waits for the
+embedding provider, in 263 ms. Accurate enough to trust what comes back: on
+EnterpriseRAG-Bench, 94.8% recall@10 over 235 questions. Measured on 20,000
+documents on local storage, 250 searches each, one client
+([results](site/data/compare-results.json), with the date, commit and
+hardware). The [open comparison](https://fyrr.dev/compare) measures quality,
+latency, ingest and running cost against self-hosted alternatives, with its
+full protocol.
 
 ## No database. Just a bucket.
 
@@ -161,7 +165,7 @@ The example's top hit is `notes/backup.md`, with the answer:
 | Get started | [Quickstart](docs/quickstart.md) · [Local cache with Docker Compose](docs/local-cache.md) · [How fyrr works](docs/architecture.md) |
 | Guides | [Test against local storage](docs/guides/testing.md) · [Vector search](docs/guides/vector-search.md) · [Full-text search](docs/guides/full-text-search.md) · [Hybrid search with fusion](docs/guides/hybrid-search.md) · [Permissions on written documents](docs/guides/permissions.md) · [Bulk loading](docs/guides/bulk-loading.md) |
 | Run it | [Security model](docs/security.md) · [HTTP login and users](docs/http-users.md) · [Deployment](docs/deployment.md) · [AWS Lambda (experimental)](docs/lambda.md) · [Operations](docs/operations.md) · [Storage request costs](docs/storage-costs.md) · [Software factories](docs/software-factory.md) · [Connect an agent](docs/connect.md) |
-| Reference | [Configuration](docs/configuration.md) · [Identity and access](docs/identity.md) · [Tuning](docs/tuning.md) · [Reader memory investigation](docs/investigations/reader-memory-budget.md) · [Reader query and fetch costs](docs/investigations/reader-query-and-fetch.md) · [Retrieval evaluation](docs/investigations/retrieval-evaluation.md) · [Write latency investigation](docs/investigations/write-latency.md) · [Bounded API batch handoff](docs/investigations/writer-handoff.md) · [Directory pulls and write latency](docs/investigations/directory-pull-ordering.md) · [Million-row query investigation](docs/investigations/million-row-query.md) · [Contract load investigation](docs/investigations/contract-load.md) · [Config for the process and for one namespace](docs/investigations/config-per-namespace.md) · [Reader and writer](docs/reader-writer.md) · [CLI](docs/cli.md) · [MCP tools](docs/mcp-tools.md) · [HTTP JSON API](docs/http-api.md) · [API reference](docs/api-reference.md) · [Guarantees](docs/guarantees.md) · [Limits](docs/limits.md) |
+| Reference | [Configuration](docs/configuration.md) · [Identity and access](docs/identity.md) · [Tuning](docs/tuning.md) · [Query benchmark at 10M rows on S3](docs/investigations/query-10m-s3.md) · [Reader memory investigation](docs/investigations/reader-memory-budget.md) · [Reader query and fetch costs](docs/investigations/reader-query-and-fetch.md) · [Retrieval evaluation](docs/investigations/retrieval-evaluation.md) · [Write latency investigation](docs/investigations/write-latency.md) · [Bounded API batch handoff](docs/investigations/writer-handoff.md) · [Directory pulls and write latency](docs/investigations/directory-pull-ordering.md) · [Million-row query investigation](docs/investigations/million-row-query.md) · [Contract load investigation](docs/investigations/contract-load.md) · [Config for the process and for one namespace](docs/investigations/config-per-namespace.md) · [Reader and writer](docs/reader-writer.md) · [CLI](docs/cli.md) · [MCP tools](docs/mcp-tools.md) · [HTTP JSON API](docs/http-api.md) · [API reference](docs/api-reference.md) · [Guarantees](docs/guarantees.md) · [Limits](docs/limits.md) |
 | Connectors | [Overview](docs/connectors/README.md) · [Local files](docs/connectors/local-files.md) · [Google Drive](docs/connectors/google-drive.md) · [Notion](docs/connectors/notion.md) · [GitHub](docs/connectors/github.md) · [Slack](docs/connectors/slack.md) · [Jira](docs/connectors/jira.md) · [Writing a provider](docs/connectors/authoring.md) |
 
 <!-- docs-index:end -->

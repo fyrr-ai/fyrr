@@ -1920,3 +1920,157 @@ mod largest_allocation {
         (value, largest)
     }
 }
+
+/// The ChatGPT profile lists exactly `search` and `fetch` with the arguments
+/// ChatGPT sends, and the results it reads validate against the advertised
+/// output schemas.
+#[test]
+fn chatgpt_tools_ids_and_results() {
+    use fyrr_core::mcp::chatgpt::{
+        self, Document, MAX_DOCUMENT_ID_BYTES, SearchResults, document_id, document_key,
+    };
+    let list = chatgpt::tools_list();
+    assert_eq!(
+        list,
+        common::read_json("fixtures/mcp/tools-list-chatgpt.json")
+    );
+    let tools = list["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["search", "fetch"]);
+    for (tool, argument) in tools.iter().zip(["query", "id"]) {
+        let input = &tool["inputSchema"];
+        assert_eq!(input["required"], json!([argument]), "{tool}");
+        assert_eq!(input["properties"][argument]["type"], "string", "{tool}");
+        assert_eq!(input["additionalProperties"], false, "{tool}");
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+    }
+    let schema = |name: &str| {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        jsonschema::validator_for(&tool["outputSchema"]).unwrap()
+    };
+
+    // An id names one document in one spelling, whatever its IDs hold.
+    let long = "ř".repeat(256);
+    for (source, root) in [
+        ("jira-eng", "ENG-1042"),
+        ("notes", "čtení/průkaz.md"),
+        ("a.b", "c.d/e?f=g#h"),
+        (long.as_str(), long.as_str()),
+    ] {
+        let id = document_id(source, root);
+        assert!(id.len() <= MAX_DOCUMENT_ID_BYTES, "{id}");
+        assert_eq!(document_key(&id), Some((source.into(), root.into())));
+        let input = chatgpt::fetch_input(json!({ "id": id })).unwrap();
+        assert_eq!(input.source_id.as_deref(), Some(source));
+        assert_eq!(input.root_id.as_deref(), Some(root));
+        assert!(input.validate().is_ok());
+    }
+    // Every malformed id, and arguments that are no id, are one refusal.
+    let too_long = document_id(&"x".repeat(513), "r");
+    for arguments in [
+        json!({}),
+        json!({"id": 5}),
+        json!({"id": ""}),
+        json!({"id": "bm90ZXM"}),
+        json!({"id": ".YS5tZA"}),
+        json!({"id": "bm90ZXM."}),
+        json!({"id": "bm90ZXM.YS5tZA.YQ"}),
+        json!({"id": "bm90ZXM=.YS5tZA"}),
+        json!({"id": "bm90ZXN.YS5tZA"}),
+        json!({"id": "bm90ZX+.YS5tZA"}),
+        json!({"id": "_w.YS5tZA"}),
+        json!({"id": too_long}),
+        json!({"id": document_id("notes", "a.md"), "uri": "x"}),
+    ] {
+        assert_eq!(
+            chatgpt::fetch_input(arguments.clone()),
+            Err(chatgpt::unknown_id()),
+            "{arguments}"
+        );
+    }
+
+    let search = chatgpt::search_input(json!({"query": "storage costs"})).unwrap();
+    assert_eq!(search.query.as_deref(), Some("storage costs"));
+    assert_eq!(search.output, Some(fyrr_core::mcp::OutputMode::Metadata));
+    assert!(QueryRequest::from(search).validate().is_ok());
+    for refused in [
+        json!({}),
+        json!({"query": 1}),
+        json!({"query": "x", "limit": 1}),
+    ] {
+        assert!(chatgpt::search_input(refused.clone()).is_err(), "{refused}");
+    }
+
+    // A title falls back to the root ID; only an http(s) source URI is a url.
+    let mut output: SearchOutput = serde_json::from_value(common::read_json(
+        "fixtures/mcp/examples/search-output.json",
+    ))
+    .unwrap();
+    let hit = output.hits[0].clone();
+    output.hits.clear();
+    for (title, uri, want_title, want_url) in [
+        (
+            Some("Costs"),
+            "https://example.test/a",
+            "Costs",
+            Some("https://example.test/a"),
+        ),
+        (
+            None,
+            "http://example.test/čt",
+            "r",
+            Some("http://example.test/%C4%8Dt"),
+        ),
+        (Some(" \n"), "test://r", "r", None),
+        (Some(""), "file:///home/r", "r", None),
+        (Some("Script"), "javascript:alert(1)", "Script", None),
+        (Some("Mail"), "mailto:a@example.test", "Mail", None),
+        (Some("Relative"), "/docs/r", "Relative", None),
+    ] {
+        output.hits.push(fyrr_core::mcp::SearchHit {
+            title: title.map(str::to_owned),
+            source_uri: uri.into(),
+            root_id: "r".into(),
+            ..hit.clone()
+        });
+        let results = SearchResults::from(&output);
+        let last = results.results.last().unwrap();
+        assert_eq!(last.title, want_title, "{uri}");
+        assert_eq!(last.url.as_deref(), want_url, "{uri}");
+        assert_eq!(last.id, document_id(&hit.source_id, "r"));
+    }
+    let results = serde_json::to_value(SearchResults::from(&output)).unwrap();
+    assert!(schema("search").is_valid(&results), "{results}");
+
+    // A document's records are one text; a page that goes on is truncated.
+    let mut fetched: FetchOutput =
+        serde_json::from_value(common::read_json("fixtures/mcp/examples/fetch-output.json"))
+            .unwrap();
+    let mut second = fetched.documents[0].records[0].clone();
+    second.text = "Žluťoučký kůň 😀".into();
+    fetched.documents[0].records.push(second);
+    let document = Document::of(fetched.clone()).unwrap();
+    assert_eq!(document.id, document_id("jira-eng", "ENG-1042"));
+    assert_eq!(
+        document.text,
+        "Readers must refuse an unknown major version before reading the body.Žluťoučký kůň 😀"
+    );
+    assert_eq!(
+        document.url.as_deref(),
+        Some("https://acme.atlassian.net/browse/ENG-1042")
+    );
+    assert!(!document.metadata.truncated);
+    let value = serde_json::to_value(&document).unwrap();
+    assert!(schema("fetch").is_valid(&value), "{value}");
+    for end in 0..document.text.len() {
+        let mut clipped = document.clone();
+        clipped.clip(end);
+        assert!(document.text.starts_with(&clipped.text));
+        assert!(clipped.text.len() <= end && end - clipped.text.len() < 4);
+        assert!(clipped.metadata.truncated);
+    }
+    fetched.next_cursor = Some("cursor".into());
+    assert!(Document::of(fetched.clone()).unwrap().metadata.truncated);
+    fetched.documents.clear();
+    assert_eq!(Document::of(fetched), None);
+}

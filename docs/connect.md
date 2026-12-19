@@ -2,7 +2,8 @@
 
 > **In short**
 >
-> - One command adds fyrr to Claude Code, Codex or any other MCP client.
+> - One command adds fyrr to Claude Code, Codex or any other MCP client;
+>   ChatGPT needs a reader set up for its connectors.
 > - The reader itself tells the agent what fyrr searches and asks it to
 >   search first, so nothing else needs installing.
 > - An optional Claude Code plugin adds its own reminder to every session.
@@ -26,6 +27,33 @@ codex mcp add fyrr --url https://fyrr.example.com/mcp
 
 If your administrator gives you an OAuth client ID, add `--client-id ID`
 (Claude Code) or `--oauth-client-id ID` (Codex).
+
+## ChatGPT
+
+ChatGPT's connectors (deep research, company knowledge and the Responses
+API) call only a `search` and a `fetch` of their own shape. Run a reader
+for them with
+[`mcp_format = "chatgpt"`](mcp-tools.md#chatgpt-connectors) and its own
+`public_url`, beside the reader your other agents use:
+
+```toml
+[reader]
+mcp_format = "chatgpt"
+
+[reader.http]
+listen = "0.0.0.0:8080"
+public_url = "https://chatgpt.fyrr.example.com/mcp"
+```
+
+ChatGPT reaches the reader over the internet, so `public_url` must be a
+public HTTPS address. In ChatGPT, add a connector with that URL as its MCP
+server and OAuth as its authentication; the reader points ChatGPT to the
+company login at `/.well-known/oauth-protected-resource`
+([HTTP login and users](http-users.md)), and each user reads only what their
+own account may read. A search result's `url` links to the
+document's source when that is an `http` or `https` address, for ChatGPT to
+cite. The Responses API can instead pass an
+[API key](identity.md#identityapi_keys) of the reader as the bearer token.
 
 ## A local reader
 

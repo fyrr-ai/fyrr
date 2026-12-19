@@ -94,7 +94,7 @@ bound; it is what applies when the request names none.
 | `limits::write::MAX_FILTER_WRITE_DOCUMENTS` | 10,000 | Documents one `delete_where` or `patch_where` may match; more, and the request is `409 rejected` and changes nothing. |
 | `limits::write::MAX_ROWS` | 50,000 | Upserts, patches and deletes of one write request, together; more is `413 too_many_rows`. |
 | `limits::recall::MAX_SAMPLES` | 100 | Stored vectors one `recall` request samples. |
-| `limits::listing::MAX_NAMESPACES` | 10,000 | Namespaces one listing returns; more match, and it fails with `too_many_namespaces`. |
+| `limits::listing::MAX_NAMESPACES` | 10,000 | Namespaces one unpaged listing returns; more match, and it fails with `too_many_namespaces`. |
 | `limits::schema::MAX_ATTRIBUTES` | 128 | Typed attributes a namespace can declare. |
 | `limits::schema::MAX_NAME_BYTES` | 128 | The name of a typed attribute. |
 | `limits::schema::MAX_VALUE_BYTES` | 4,096 | The value of a `string` attribute. |

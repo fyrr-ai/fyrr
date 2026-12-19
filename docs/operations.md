@@ -7,6 +7,8 @@
 >   response.
 > - How readers pick up new versions, what `fyrr writer maintain` does, and
 >   how to restore, retire or purge.
+> - How an operator queries the served version with DuckDB, around every
+>   permission check.
 > - What a release keeps compatible, which changes need a fresh namespace, and
 >   how to switch to one.
 
@@ -430,7 +432,7 @@ keeps an open directory between batches of up to 10,000 names. S3 uses
 on short pages. Neither backend walks the datasets. The writer sorts up to
 10,000 names at a time plus the remainder of the last S3 page, and waits
 for the committer to take due work before continuing when the queue is full.
-HTTP and CLI listings still allow at most 10,000 matching names.
+Unpaged HTTP and CLI listings still allow at most 10,000 matching names.
 
 Each measured pass below had one configured namespace. The other entries
 were empty directories or prefixes containing one marker object. The
@@ -730,6 +732,100 @@ until that source's or the directory's next read; if the source or the
 directory is gone for good, it keeps it for good. The gate keeps `rights_as_of` and `accepted_at`, and
 `writer status` shows them under `recovery`, so the choice stays visible.
 
+## Querying the served version with DuckDB
+
+> **Administrators and operators only.** A direct read of the
+> [Lance](architecture.md#terms) dataset goes around fyrr. It checks no
+> document's readers, so it returns every row of every caller, also those of
+> retired sources, and a revoked right changes nothing it returns. It reads the
+> newest Lance version, not the version the serving head pins, so it can see
+> rows that are not published yet, or never will be. It has no reader budget,
+> limit or audit. Its columns
+> include internal ones: `readers` and the `_fyrr` member of `metadata_json`
+> hold the keyed hashes of reader tokens, `connector_map` holds connector
+> metadata, and a deleted document leaves a state marker row. Give this access
+> only to those who may already read the bucket: anyone who can read it can read
+> every document ([trust boundaries](security.md#trust-boundaries)).
+
+Ad-hoc SQL, corpus audits, training-data exports and offline evaluations can
+read a namespace's rows with [DuckDB](https://duckdb.org) and its `lance`
+extension. `writer status` prints the dataset (`lance_dataset`) and the Lance
+version the serving head pins (`lance_version`, `null` before the first
+publication) of the namespace `namespace.name` names; for another namespace of
+the write API, run it with a copy of the file that names that one.
+
+```sh
+read -r dataset version < <(fyrr writer status | jq -r '[.lance_dataset, .lance_version] | @tsv')
+```
+
+The `lance` extension (DuckDB 1.5.5, `INSTALL lance` from the core repository)
+cannot pin a version: `AT (VERSION => …)` fails with `Catalog type does not
+support time travel`, and it always opens the newest version. That is the
+served one unless a commit or a maintenance step is writing, or a commit was
+interrupted: the newest version then holds rows the head does not serve, until
+the next commit discards them. The query below checks the newest version, from
+the names of the dataset's version manifests, before and after it reads, and
+fails with `-bail` unless both are the served one:
+
+```sh
+duckdb -bail <<SQL
+INSTALL lance;
+LOAD lance;
+-- Manifests are named N.manifest, or 18446744073709551615 - N.manifest.
+CREATE TEMP MACRO newest_lance_version() AS (
+  SELECT max(if(n > 9223372036854775807, 18446744073709551615 - n, n))
+  FROM (SELECT regexp_extract(file, '(\d+)\.manifest$', 1)::UBIGINT AS n
+        FROM glob('$dataset/_versions/*.manifest')));
+SELECT if(newest_lance_version() = $version, 'served', error('not the served version')) AS version_check;
+-- One row per published record: no state markers, no reader hashes.
+CREATE TEMP TABLE documents AS
+  SELECT * EXCLUDE (readers, metadata_json, connector_map)
+  FROM '$dataset'
+  WHERE NOT starts_with(source_id, '__fyrr_state_');
+SELECT if(newest_lance_version() = $version, 'served', error('not the served version')) AS version_check;
+SELECT category, count(*) AS documents, sum(stock) AS stock, round(avg(price), 2) AS avg_price
+FROM documents WHERE active GROUP BY ALL ORDER BY category;
+SELECT root_id, round(array_cosine_distance(vector, [1, 0, 0, 0, 0, 0, 0, 0]::FLOAT[8]), 4) AS distance
+FROM documents ORDER BY distance LIMIT 3;
+COPY documents TO 'documents.parquet' (FORMAT parquet);
+SQL
+```
+
+Here the namespace has the typed attributes `category`, `stock`, `price` and
+`active` and vectors of 8 dimensions; the table has one column per attribute,
+with its type. Read the table once and query it as often as needed: each read
+of `'$dataset'` opens the newest version again. A record is one row: an API
+document is one record, a connector document can be several, under one
+`source_id` and `root_id`.
+
+On S3 the `lance` extension reads with its own AWS client, which takes the
+standard `AWS_*` environment variables and ignores a DuckDB `CREATE SECRET`.
+The `glob` of the check reads through DuckDB's `httpfs`, which takes only a
+secret: build it from the same environment. For an S3-compatible service, add
+its endpoint to both, and allow plain HTTP for a development endpoint only:
+
+```sh
+export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=…
+export AWS_ENDPOINT_URL=http://127.0.0.1:9000 AWS_ALLOW_HTTP=true   # S3-compatible only
+```
+
+and put this before the macro:
+
+```sql
+CREATE SECRET (TYPE s3, PROVIDER credential_chain, CHAIN env,
+  ENDPOINT '127.0.0.1:9000', URL_STYLE 'path', USE_SSL false);  -- on AWS: CHAIN env alone
+```
+
+The recipe was tested with DuckDB 1.5.5 on local storage and on an
+S3-compatible service; the `lance` extension read the files of fyrr's pinned
+Lance release. Its `lance_vector_search` and `lance_fts` search fyrr's indexes
+but return state markers too and score by the index alone, not as fyrr ranks;
+use them, or `array_cosine_distance` as above, for offline comparisons, not as
+a stand-in for fyrr's search. To query one version for as long as an export
+or an evaluation takes, copy the namespace into a storage that no writer uses
+([Backup and copy](#backup-and-copy)) and query the copy: nothing writes or
+maintains it, so its newest version stays the one it copied.
+
 ## Retiring and purging sources
 
 ```sh
@@ -945,9 +1041,21 @@ scalar matches neither directly nor under `not`, except for explicit null
 checks. An empty list fails membership and matches its negation. The
 guarantees never apply to typed API attributes or access checks.
 
-The 6.0 writer builds all four indexes on the first commit and emits no
-guarantees. A writer that omits an index must publish a newer manifest
-minor so the 6.0 writer refuses to publish a successor without the proof.
+A new Write API namespace can omit these four indexes at its first
+publication. The writer checks each column in the existing verification
+scan of changed rows. A deletion alone establishes no guarantee. Later
+writes can keep a guarantee only if all changed live rows still satisfy
+it. Copies and restores take the guarantees of the selected version.
+The Write API cannot populate connector metadata, even in a version
+whose manifest was lost. Connector namespaces keep the indexes from the
+first publication so the first populated value is indexed on append.
+
+Upgrade readers to a build that supports these guarantees, then upgrade
+all writers before creating new Write API namespaces. Omission uses
+content manifest 6.1. A writer supporting only 6.0 refuses to publish a
+successor with `newer_release_required`. Rolling back that writer leaves
+these namespaces without a compatible writer. Existing fully indexed
+namespaces retain their inventory and manifest 6.0.
 
 **Not promised**: what one writer keeps for itself in its namespace. Any
 release may change it, and nothing else should read it:

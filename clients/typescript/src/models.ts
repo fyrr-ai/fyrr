@@ -540,8 +540,10 @@ export type WriteCondition = WriteConditionAnd | WriteConditionOr | WriteConditi
 
 /** What `GET /v1/namespaces` answers. */
 export interface NamespaceList {
-  /** Names in name order. */
+  /** Names in name order for an unpaged listing, or in storage order for a page. */
   namespaces: string[];
+  /** Repeat the prefix and page size with this cursor, even after an empty page. */
+  next_cursor?: string | null;
 }
 
 /**

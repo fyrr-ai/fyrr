@@ -122,7 +122,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I omits it
-from benchlib import Server, free_address, machine, percentile
+from benchlib import Server, free_address, machine, percentile, storage_counters
 
 CLUSTERS = 1000
 SPREAD = 1.0  # noise around a cluster centre, against centres of unit spread
@@ -327,28 +327,6 @@ def wait_ready(server, key, pid, limit=3600):
             pass
         time.sleep(0.1)
     return None
-
-
-STORAGE_METRICS = (
-    "fyrr_reader_object_store_requests_total",
-    "fyrr_reader_object_store_bytes_total",
-    "fyrr_reader_mirror_hits_total",
-)
-
-
-def storage_counters(address):
-    """What the reader has read from storage since it started, by its metrics."""
-    host, port = address.split(":")
-    connection = http.client.HTTPConnection(host, int(port), timeout=60)
-    connection.request("GET", "/metrics")
-    text = connection.getresponse().read().decode()
-    connection.close()
-    counters = dict.fromkeys(STORAGE_METRICS, 0)
-    for line in text.splitlines():
-        name = line.split("{")[0].split(" ")[0]
-        if name in counters:
-            counters[name] += float(line.rsplit(" ", 1)[1])
-    return {k.removeprefix("fyrr_reader_"): int(v) for k, v in counters.items()}
 
 
 def numeric(telemetry):
