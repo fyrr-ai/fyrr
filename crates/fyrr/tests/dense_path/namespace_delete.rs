@@ -458,15 +458,25 @@ async fn interrupted_delete_finishes_when_run_again_on_local_storage() {
         .unwrap()
         .incarnation;
     let fence = namespace.clone().join(".namespace-delete.json");
-    // A refused export leaves the fence behind; removing the head by hand is a
-    // deletion that stopped right after unpublishing the namespace.
     let missing = root.join("missing-export");
     let refused = delete_command(&commit, &["delete", "--export", missing.to_str().unwrap()]);
     assert!(!refused.status.success());
-    store
-        .delete(&namespace.clone().join("head.json"))
-        .await
-        .unwrap();
+    // Pause after storage removed the head, before purge checks ownership.
+    // A second command takes over in that gap, then fails export verification.
+    let (gate, hook) = boundary::RequestGate::new(|request, _, after| {
+        after && request.starts_with("DELETE ") && request.contains("/head.json")
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let (endpoint, _proxy) =
+        boundary::proxy_at_boundary("local-storage".into(), stop.clone(), hook);
+    let unpublish = gate;
+    let first = CommitProcess::spawn_command(
+        &boundary::proxied(&commit, &endpoint),
+        &["writer", "namespace", "delete", "--delete-data", &name],
+        stop,
+    );
+    unpublish.entered();
+    let blocked = fyrr_storage::optional_head(&config).await.unwrap();
     // A new head would be removed with the objects of the deletion.
     let created = delete_command(&commit, &["create"]);
     assert!(!created.status.success());
@@ -490,11 +500,28 @@ async fn interrupted_delete_finishes_when_run_again_on_local_storage() {
         "{}",
         report(&refused)
     );
+    let takeover = store.head(&fence).await.unwrap();
+    unpublish.release();
+    let result = first.finish_bounded();
+    let stopped = !result.status.success()
+        && String::from_utf8_lossy(&result.stderr).contains("namespace_deleting");
+    assert!(stopped, "{}", report(&result));
     let kept: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
-    let fenced =
-        |list: &[object_store::ObjectMeta]| usize::from(list.iter().any(|o| o.location == fence));
-    let blocked = fyrr_storage::optional_head(&config).await.unwrap();
-    assert_eq!(kept.len(), left.len());
+    let original = left.iter().find(|o| o.location == fence).unwrap();
+    assert_ne!(original.e_tag, takeover.e_tag);
+    let fenced = |list: &[object_store::ObjectMeta]| match list.iter().find(|o| o.location == fence)
+    {
+        None => 0,
+        Some(object) if object.e_tag == original.e_tag => 1,
+        Some(object) if object.e_tag == takeover.e_tag => 2,
+        Some(_) => panic!("unexpected deletion fence"),
+    };
+    assert_eq!(fenced(&kept), 2);
+    assert!(
+        kept.iter()
+            .filter(|o| o.location != fence)
+            .eq(left.iter().filter(|o| o.location != fence))
+    );
     // The namespace is listed while any object remains under it.
     let listed = |prefix: &str| {
         let output = delete_command(&commit, &["list", "--prefix", prefix]);
@@ -510,7 +537,9 @@ async fn interrupted_delete_finishes_when_run_again_on_local_storage() {
     );
     let mut trace = vec![
         json!({"state":{"fence":fenced(&left)}}),
-        json!({"action":"Unpublish","state":{"head":usize::from(blocked.is_some()),"fence":fenced(&kept)}}),
+        json!({"action":"Unpublish","state":{"head":usize::from(blocked.is_some()),"fence":fenced(&left)}}),
+        json!({"action":"Takeover","state":{"fence":fenced(std::slice::from_ref(&takeover))}}),
+        json!({"action":"EnterPurge","state":{"checked":1,"stopped":stopped,"fence":fenced(&kept)}}),
     ];
     for attempt in 0..2 {
         let resumed = delete_command(&commit, &["delete", "--delete-data", &name]);

@@ -26,9 +26,9 @@ if [[ ${1:-} == --conform ]]; then
       Recovery.unkeyed.json) steps=4; field=state.answer; fault='"ok"' ;;
       Revocation.*.json) steps=5; field=state.reply; fault='"row"' ;;
       Purge.json)
-        # Inside the resumed command: takeover, drain, list, two checks and
-        # batches, first empty listing, second wait and final listing.
-        hidden=10; steps=4; field=state.head; fault=1 ;;
+        # The final command takes over, enters purge, drains, lists, checks two
+        # batches, deletes them, sees an empty listing, waits and lists again.
+        hidden=11; steps=6; field=state.head; fault=1 ;;
       SyncReplay.json) steps=11; field=state.visible; fault=true ;;
       *) die "unknown trace: $name" ;;
     esac
@@ -107,6 +107,7 @@ counterexample Purge staleBatch ReplacementIntact
 counterexample Purge earlyRelease FenceLast
 counterexample Purge blindRelease NewFenceIntact
 counterexample Purge adopt ReplacementIntact
+counterexample Purge reread ReplacementIntact
 counterexample Purge noDeadline ReplacementIntact
 
 check_model SyncReplay

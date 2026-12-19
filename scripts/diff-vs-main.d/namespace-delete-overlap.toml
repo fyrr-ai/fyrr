@@ -24,6 +24,27 @@ snapshot = false
 [[step]]
 name = "read replacement"
 run = ["writer", "namespace", "create"]
+want = 0
+snapshot = false
+
+# Take over earlier, after unpublish but before the first purge check.
+# The failed export leaves the second fence in place. The first process
+# must reject it and leave recovery to a fresh command.
+[[step]]
+name = "takeover before purge"
+run = ["writer", "namespace", "delete", "--delete-data", "diff-fixture"]
+events = [
+  { method = "DELETE", path = '/head\.json$', phase = "after", do = "run", steps = [
+      { name = "failed export", run = ["writer", "namespace", "delete", "--export", "missing-export"], want = 1, snapshot = false }
+  ] }
+]
+want = 1
+snapshot = false
+
+[[step]]
+name = "resume after takeover"
+run = ["writer", "namespace", "delete", "--delete-data", "diff-fixture"]
+want = 0
 snapshot = false
 
 [[expect]]
