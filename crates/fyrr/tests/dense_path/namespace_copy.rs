@@ -404,6 +404,99 @@ async fn overlapping_destinations_are_refused_on_real_s3() {
     overlapping_destinations_are_refused(Backend::S3).await;
 }
 
+/// Pause both copies immediately before their final conditional renewal.
+/// The first has checked its local deadline but its PUT is still in flight.
+#[tokio::test]
+#[ignore = "real CLI copy takeover on local storage; scripts/ci"]
+async fn an_expired_copy_cannot_publish_after_takeover_on_local_storage() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (config, _root) = setup_sized(Backend::Local, 1);
+    success(&config, &["writer", "namespace", "create"]);
+    sync(&config);
+    success(&config, &["writer", "commit"]);
+    let to = elsewhere(&config, "takeover", None);
+    let prefix = storage_of(&to).join("namespaces/dense-fixture");
+    let claim = ".namespace-copy.json";
+    let pause = || {
+        let checked = AtomicBool::new(false);
+        let (gate, hook) = boundary::RequestGate::new(move |request, _, after| {
+            if after && request.starts_with("GET ") && request.contains("/.namespace-delete.json") {
+                checked.store(true, Ordering::SeqCst);
+            }
+            !after
+                && request.starts_with("PUT ")
+                && request.contains(claim)
+                && checked.load(Ordering::SeqCst)
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (endpoint, proxy) =
+            boundary::proxy_at_boundary("local-storage".into(), stop.clone(), hook);
+        let gate = gate;
+        let mut command = hosts::worker_command(&boundary::proxied(&config, &endpoint));
+        command
+            .args(["writer", "namespace", "copy", "--to-config"])
+            .arg(&to);
+        let process = hosts::CommitProcess::from_command(command, stop);
+        let renewal: Value = serde_json::from_slice(&gate.entered()).unwrap();
+        let held = stored(&to, claim);
+        assert_eq!(renewal["holder"], held["holder"]);
+        // On assertion failure, release the gate before joining its proxy.
+        (proxy, gate, process, held)
+    };
+    let (_old_proxy, old_gate, first, old) = pause();
+    refused(&copy(&config, &to), "namespace_deleting");
+    let mut trace = vec![
+        json!({"state":{"owner":1,"published":prefix.join("head.json").try_exists().unwrap()}}),
+    ];
+    fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
+    let expires: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(old["expires_at"].clone()).unwrap();
+    trace.push(json!({"action":"Expire","state":{"live":expires > fyrr_core::clock::now()}}));
+    let (_new_proxy, new_gate, second, new) = pause();
+    assert_ne!(old["holder"], new["holder"]);
+    let owner = || match std::fs::read(prefix.join(claim)) {
+        Ok(bytes) => {
+            let current: Value = serde_json::from_slice(&bytes).unwrap();
+            if current == old {
+                1
+            } else {
+                assert_eq!(current, new);
+                2
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("{e}"),
+    };
+    trace.push(json!({"action":"Takeover","state":{"owner":owner()}}));
+    old_gate.release();
+    let stale = first.finish_bounded();
+    refused(&stale, "lease_lost");
+    let held = owner();
+    let published = prefix.join("head.json").try_exists().unwrap();
+    assert_eq!(held, 2);
+    assert!(!published);
+    trace.push(
+        json!({"action":"Renew","state":{"owner":held,"checked":1,"stopped":!stale.status.success(),
+        "published":published}}),
+    );
+    new_gate.release();
+    let done = second.finish_bounded();
+    assert!(done.status.success(), "{}", report(&done));
+    let copied = serde_json::from_slice::<Value>(&done.stdout).unwrap()["copied"] == true;
+    let released = owner();
+    assert!(copied);
+    assert_eq!(released, 0);
+    assert_eq!(success(&to, &["writer", "verify"])["verified"], true);
+    trace.push(
+        json!({"action":"Release","state":{"owner":released,"author":if copied {2} else {0},
+        "published":prefix.join("head.json").try_exists().unwrap()}}),
+    );
+    record_trace("NamespaceCopy", json!(trace));
+}
+
 /// Reads `path` of the copy's namespace in the local storage of `config`.
 fn stored(config: &Path, path: &str) -> Value {
     let path = storage_of(config)

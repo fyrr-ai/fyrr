@@ -198,6 +198,7 @@
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_sync_worker_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 25},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_and_receipts_read_the_chain_no_more_than_main": {"tier": "full", "seconds": 14.8},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_without_envelopes_reads_the_chain_no_more_than_main": {"tier": "full", "seconds": 13.8},
+      "full:fyrr:test:integration/dense_path::namespace_copy::an_expired_copy_cannot_publish_after_takeover_on_local_storage": {"tier": "quick", "seconds": 1.5, "traces": ["NamespaceCopy"]},
       "full:fyrr:test:integration/dense_path::namespace_delete::interrupted_delete_finishes_when_run_again_on_local_storage": {"tier": "quick", "seconds": 9.375, "traces": ["Purge"]}
     }
   },
@@ -462,7 +463,7 @@
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_refuses_a_state_over_its_bound_on_storage": {"tier": "full", "seconds": 60},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_reads_each_stored_object_once_per_call_on_storage": {"tier": "full", "seconds": 30},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_a_user_s_deletion_leaves_a_group_without_members_on_storage": {"tier": "full", "seconds": 40},
-      "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_a_lost_answer_out_of_the_history_is_unknown_on_storage": {"tier": "quick", "seconds": 5.2, "traces": ["Recovery.keyed", "Recovery.unkeyed"]}
+      "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_a_lost_answer_out_of_the_history_is_unknown_on_storage": {"tier": "quick", "seconds": 10.0, "traces": ["Recovery.keyed", "Recovery.unkeyed", "BatchRecovery.mixed", "BatchRecovery.evicted"]}
     }
   },
   "local-github": {
