@@ -544,12 +544,14 @@ def load(args):
             upsert of the same IDs is idempotent."""
             begun = None
             for _ in range(1200):
+                sent = time.perf_counter()
                 try:
                     status, answer, _took = write.call("POST", endpoint, key, payload)
                 except OSError:
                     time.sleep(0.5)
                     continue
-                begun = begun or time.perf_counter()
+                # From the first attempt that reached the writer.
+                begun = begun or sent
                 if status != 503:
                     break
                 time.sleep(1)

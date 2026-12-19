@@ -289,8 +289,8 @@ fn queued_rows(config: &Config, dataset: &Dataset, batch: RecordBatch) -> Result
 /// A refusal of the envelope adds its ID to
 /// `rejected` and gives no rows; the documents it replaces and those its
 /// filters may write in place of a change are added to `written`. Returns the
-/// roots it changes, their new rows and whether it narrows who
-/// reads them.
+/// roots it changes that have stored rows, which the step deletes, their new
+/// rows and whether it narrows who reads them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn content(
     config: &Config,
@@ -438,7 +438,12 @@ pub(crate) async fn content(
                 continue;
             }
         }
-        changed.push(document.root_id.clone());
+        // `previous` holds every root that has a row of the same keys filter in
+        // `dataset`, which is what the step deletes from: a root without one
+        // has nothing to delete, and its scan is skipped.
+        if old.is_some() {
+            changed.push(document.root_id.clone());
+        }
         let mut next = old.cloned().unwrap_or_default();
         next.publication_sequence = sequence;
         next.revision_order = document.revision_order.or(next.revision_order);
