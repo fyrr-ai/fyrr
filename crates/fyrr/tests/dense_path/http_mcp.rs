@@ -1,6 +1,6 @@
 //! Pinned local issuer, real reader executable and storage: no model/API calls.
 use super::hosts::{host_command, worker_sync};
-use super::http_reader::{Issuer, Reader, fixture};
+use super::http_reader::{Issuer, Reader, fixture, fixture_with_documents};
 use super::*;
 use fyrr_core::directory::{DirectoryGroup, DirectorySnapshot};
 use std::{
@@ -701,6 +701,108 @@ fn publish_directory(commit: &Path, root: &Path, snapshot: &mut DirectorySnapsho
         .output()
         .unwrap();
     assert!(pull.status.success(), "{}", report(&pull));
+}
+/// `reader.mcp_format = "chatgpt"` over Streamable HTTP: a search finds what
+/// the caller may read with a url to cite, a fetch of its id returns the text,
+/// and the id fetched by another caller, an unknown id and a tampered one are
+/// refused alike, naming nothing of the document.
+#[tokio::test]
+#[ignore = "real HTTP MCP executable, pinned JWKS and local storage; scripts/ci"]
+async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage() {
+    use fyrr_core::mcp::chatgpt::{document_id, tools_list};
+    let (_, issuer_root) = setup();
+    let issuer = Issuer::new(&issuer_root).await;
+    let text = "Zálohy běží v noci 😀; obnova trvá hodinu.";
+    let mut cited = super::incremental_source::doc("cited", "r1", text);
+    cited["readers"] = json!(["usr:u0"]);
+    cited["title"] = json!("Příručka záloh");
+    cited["uri"] = json!("https://docs.example.test/zálohy?část=1");
+    let (worker, _, root, _) =
+        fixture_with_documents(&issuer.url, Backend::selected(), vec![cited]).await;
+    let query = "zálohy obnova";
+    root.embedding
+        .insert_both(query, root.embedding.vector(text));
+    std::fs::write(
+        &worker,
+        std::fs::read_to_string(&worker).unwrap().replace_exactly(
+            "[reader]",
+            "[reader]\nmcp_format = \"chatgpt\"",
+            1,
+        ),
+    )
+    .unwrap();
+    let reader = Reader::start(&worker, &root, &issuer, 1000, 1000).await;
+    let owner = issuer.token("subject-0", json!({}), json!({}));
+    let other = issuer.token("subject-1", json!({}), json!({}));
+    let listed: Value = reader
+        .rpc(&owner, 1, "tools/list", json!({}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["result"], tools_list());
+
+    let id = document_id("incremental", "cited");
+    let url = "https://docs.example.test/z%C3%A1lohy?%C4%8D%C3%A1st=1";
+    let found = reader
+        .call(&owner, 2, "search", json!({"query": query}))
+        .await;
+    assert_eq!(found["isError"], false, "{found}");
+    let results = &found["structuredContent"];
+    let copy: Value = serde_json::from_str(found["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(copy, *results);
+    let results = results["results"].as_array().unwrap();
+    assert!(results.contains(&json!({"id": id, "title": "Příručka záloh", "url": url})));
+    // The fixture's other documents have `test://` URIs: nothing to cite.
+    assert!(
+        results
+            .iter()
+            .all(|r| r["id"] == id || r.get("url").is_none())
+    );
+
+    let fetched = reader.call(&owner, 3, "fetch", json!({"id": id})).await;
+    assert_eq!(fetched["isError"], false, "{fetched}");
+    let document = &fetched["structuredContent"];
+    assert_eq!(
+        (
+            &document["id"],
+            &document["title"],
+            &document["text"],
+            &document["url"]
+        ),
+        (
+            &json!(id),
+            &json!("Příručka záloh"),
+            &json!(text),
+            &json!(url)
+        )
+    );
+    assert_eq!(document["metadata"]["source_id"], "incremental");
+    assert_eq!(document["metadata"]["root_id"], "cited");
+    assert_eq!(document["metadata"]["truncated"], false);
+
+    let refused = reader.call(&other, 4, "fetch", json!({"id": id})).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(refused["structuredContent"]["code"], "invalid_argument");
+    assert_eq!(refused["structuredContent"]["member"], "id");
+    for (token, id) in [
+        (&owner, document_id("incremental", "missing")),
+        (&owner, document_id("allowed", "cited")),
+        (&owner, format!("{id}x")),
+        (&owner, id.replacen('.', "", 1)),
+        (&other, "not an id".to_owned()),
+    ] {
+        assert_eq!(
+            reader.call(token, 5, "fetch", json!({"id": id})).await,
+            refused,
+            "{id}"
+        );
+    }
+    let theirs = reader
+        .call(&other, 6, "search", json!({"query": query}))
+        .await;
+    assert_eq!(theirs["isError"], false, "{theirs}");
+    assert!(!theirs.to_string().contains(&id), "{theirs}");
 }
 #[tokio::test]
 #[ignore = "real HTTP MCP executable, pinned JWKS and local storage; scripts/ci"]

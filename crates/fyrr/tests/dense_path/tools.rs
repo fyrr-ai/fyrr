@@ -441,6 +441,48 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         "{err_txt}"
     );
     drop(compact);
+    // The ChatGPT profile on stdio: an id from search fetches the document's
+    // first page of text, cut at a character; denied, unknown and malformed
+    // ids are refused alike.
+    use fyrr_core::mcp::chatgpt::{document_id, tools_list};
+    let chatgpt_cfg = root.join("chatgpt.toml");
+    let chatgpt_text = text.replace_exactly("[reader]", "[reader]\nmcp_format = \"chatgpt\"", 1);
+    std::fs::write(&chatgpt_cfg, chatgpt_text).unwrap();
+    let mut chatgpt = Mcp::open(&chatgpt_cfg);
+    chatgpt.send(json!({"jsonrpc":"2.0","id":"list-chatgpt","method":"tools/list","params":{}}));
+    assert_eq!(chatgpt.read()["result"], tools_list());
+    root.embedding
+        .insert_both("αβγδ exactneedle", root.embedding.vector("fixture query"));
+    let found = body(chatgpt.call("search", json!({"query":"αβγδ exactneedle"})));
+    let split = document_id("allowed", "split");
+    assert!(
+        found["results"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"id": split, "title": "split"})),
+        "{found}"
+    );
+    let document = body(chatgpt.call("fetch", json!({"id": split})));
+    let fetched = document["text"].as_str().unwrap();
+    assert!(!fetched.is_empty() && fetched.len() <= 64 * 1024);
+    assert!("αβγδ exactneedle ".repeat(10000).starts_with(fetched));
+    assert_eq!(document["metadata"]["truncated"], true);
+    assert!(document.get("url").is_none(), "{document}");
+    let visible = body(chatgpt.call("fetch", json!({"id": document_id("allowed", "restricted")})));
+    assert!(
+        !visible.to_string().contains("HIDDEN_LENGTH_AND_TEXT"),
+        "{visible}"
+    );
+    let refused = chatgpt.call("fetch", json!({"id": "x"}));
+    error(refused.clone(), "invalid_argument");
+    assert_eq!(refused["structuredContent"]["member"], "id");
+    for id in [
+        document_id("allowed", "denied"),
+        document_id("allowed", "missing"),
+    ] {
+        assert_eq!(chatgpt.call("fetch", json!({"id": id})), refused, "{id}");
+    }
+    drop(chatgpt);
     // Another admitted subject cannot reuse the authenticated cursor.
     let fresh_split = body(fresh.call("fetch", json!({"source_id":"allowed","root_id":"split"})));
     let other = root.join("other.toml");

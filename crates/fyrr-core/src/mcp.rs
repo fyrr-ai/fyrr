@@ -19,6 +19,7 @@ use crate::limits::mcp::*;
 use crate::version::SchemaVersion;
 
 mod aggregate;
+pub mod chatgpt;
 mod fetch;
 mod filter;
 mod flat;

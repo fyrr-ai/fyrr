@@ -1198,7 +1198,7 @@
         },
         "mcp_format": {
           "$ref": "#/$defs/McpFormat",
-          "description": "Wire format of MCP tool results: `structured` (default) sends\n`structuredContent` with its JSON text copy and `outputSchema` in\n`tools/list`; `compact` sends concise plain text without\n`structuredContent` or `outputSchema`.",
+          "description": "Wire format of MCP tool results: `structured` (default) sends\n`structuredContent` with its JSON text copy and `outputSchema` in\n`tools/list`; `compact` sends concise plain text without\n`structuredContent` or `outputSchema`; `chatgpt` offers only `search`\nand `fetch`, with the arguments and results ChatGPT connectors use.",
           "default": "structured"
         }
       },
@@ -1293,7 +1293,8 @@
       "type": "string",
       "enum": [
         "structured",
-        "compact"
+        "compact",
+        "chatgpt"
       ],
       "description": "Wire format of MCP tool definitions and results."
     },

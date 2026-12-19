@@ -166,6 +166,7 @@ impl McpService {
             native_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             http: true,
             mcp_format: fyrr_core::config::McpFormat::Structured,
+            max_response_bytes: None,
             instructions: None,
             sender,
             cancellations: Default::default(),
@@ -196,6 +197,8 @@ pub(crate) struct McpService {
     native_slots: Arc<tokio::sync::Semaphore>,
     http: bool,
     mcp_format: fyrr_core::config::McpFormat,
+    /// `reader.max_response_bytes`, which also bounds a ChatGPT `fetch`.
+    max_response_bytes: Option<usize>,
     instructions: Option<String>,
     sender: mpsc::Sender<Job>,
     cancellations: CancellationRegistry,
@@ -425,6 +428,7 @@ fn tool_results(answer: oneshot::Receiver<Result<Value>>) -> oneshot::Receiver<C
 #[cfg(test)]
 mod tests;
 
+mod chatgpt;
 pub(crate) mod compact;
 pub(crate) mod mcp;
 mod preparation;

@@ -104,6 +104,10 @@
       "shard": 1,
       "seconds": 46.5
     },
+    "full:fyrr:test:integration/dense_path::http_mcp::identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage": {
+      "shard": 3,
+      "seconds": 20.0
+    },
     "full:fyrr:test:integration/dense_path::http_mcp::identity_http_deadline_cancellation_busy_inflight_refusal_and_active_drain_on_storage": {
       "shard": 3,
       "seconds": 125.0

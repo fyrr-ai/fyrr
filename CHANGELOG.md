@@ -14,6 +14,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `structuredContent` from tool replies, returning concise plain text (with
   `reader.max_response_bytes` applied to compact `search` replies). Enabled by
   default in `examples/local-cache/cache.toml`.
+- `[reader] mcp_format = "chatgpt"` offers only the `search` and `fetch` that
+  ChatGPT's connectors (deep research, company knowledge, the Responses API)
+  call: `search` takes a `query` and returns results with an `id`, a `title`
+  and an http(s) `url` to cite; `fetch` takes that `id` and returns the
+  document's text and metadata. An id the caller may not read is refused like
+  a malformed one.
 - A [Docker Compose example](docs/local-cache.md) keeps a local
   folder of Markdown and text files searchable over MCP with a multilingual
   embedding model on the CPU. Its health check covers the model and

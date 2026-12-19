@@ -337,7 +337,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
         return error(StatusCode::PAYLOAD_TOO_LARGE, InvalidArgument);
     }
     if body {
-        let call = match read_call(request, tool).await {
+        let call = match read_call(request, tool, state.config.reader.mcp_format).await {
             Ok(call) => call,
             Err(response) => return response,
         };
@@ -412,7 +412,11 @@ struct Call {
 /// a body over `MAX_REQUEST_BYTES` and 408 for one slower than `IO_TIMEOUT` or
 /// a deadline already past.
 #[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
-async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Response> {
+async fn read_call(
+    request: Request,
+    tool: Option<JsonRoute>,
+    format: fyrr_core::config::McpFormat,
+) -> Result<Call, Response> {
     let (mut parts, body) = request.into_parts();
     let bytes =
         match tokio::time::timeout(IO_TIMEOUT, axum::body::to_bytes(body, MAX_REQUEST_BYTES)).await
@@ -430,7 +434,7 @@ async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Re
         let ms = deadline_ms(&parsed);
         (None, parsed, bytes, false, ms)
     } else {
-        let read = mcp_call(&bytes);
+        let read = mcp_call(&bytes, format);
         let bytes = read.forward.map_or(bytes, Into::into);
         (
             read.message,
@@ -503,7 +507,7 @@ struct McpRead {
 /// answered after it. rmcp keeps the last of repeated members, and a tool
 /// call that repeats one inside its params, at any depth, is refused as JSON
 /// routes are.
-fn mcp_call(bytes: &[u8]) -> McpRead {
+fn mcp_call(bytes: &[u8], format: fyrr_core::config::McpFormat) -> McpRead {
     use fyrr_core::mcp::NotUnique;
     use rmcp::model::{
         CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest,
@@ -515,7 +519,7 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
             // Until authentication a refused body is read as before: its
             // message, for the slot of a cancellation, and its call, for the
             // deadline.
-            let (message, before) = as_before(bytes);
+            let (message, before) = as_before(bytes, format);
             let deadline_ms = deadline_ms(&before);
             // A member of the message itself named twice, known or not, is
             // answered after authentication.
@@ -574,7 +578,8 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
     let message = serde_json::from_value::<ClientJsonRpcMessage>(tree).ok();
     let parsed = match &message {
         Some(ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
-            ClientRequest::CallToolRequest(call) => Some(crate::serve::ToolCall::parse(
+            ClientRequest::CallToolRequest(call) => Some(crate::serve::ToolCall::parse_in(
+                format,
                 &call.params.name,
                 arguments.unwrap_or_else(|| serde_json::Value::Object(Default::default())),
             )),
@@ -595,6 +600,7 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
 /// a repeated member was refused.
 fn as_before(
     bytes: &[u8],
+    format: fyrr_core::config::McpFormat,
 ) -> (
     Option<rmcp::model::ClientJsonRpcMessage>,
     Option<Result<crate::serve::ToolCall, Refused>>,
@@ -603,7 +609,8 @@ fn as_before(
     let message = full_parse(serde_json::from_slice::<ClientJsonRpcMessage>(bytes).ok());
     let parsed = match &message {
         Some(ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
-            ClientRequest::CallToolRequest(call) => Some(crate::serve::ToolCall::parse(
+            ClientRequest::CallToolRequest(call) => Some(crate::serve::ToolCall::parse_in(
+                format,
                 &call.params.name,
                 serde_json::Value::Object(call.params.arguments.clone().unwrap_or_default()),
             )),

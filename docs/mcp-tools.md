@@ -3,7 +3,8 @@
 > **In short**
 >
 > - `fyrr reader serve` exposes four read-only tools: `search`, `fetch`,
->   `list_filters` and `aggregate`.
+>   `list_filters` and `aggregate`, or, for ChatGPT, only `search` and
+>   `fetch` in the shape its connectors call ([ChatGPT connectors](#chatgpt-connectors)).
 > - This page lists their arguments, the error codes, the response metadata
 >   and the transport rules for stdio and Streamable HTTP.
 > - Read it when you connect an agent or another MCP client to fyrr.
@@ -63,7 +64,9 @@ replies and errors as concise plain text in `content[0].text` (dropping null
 fields, `record_id`/`revision` hashes, excerpt offsets, and zero telemetry so
 LLM agents spend fewer tokens). For `search`, `reader.max_response_bytes`
 bounds the compact reply directly. Callers that parse `structuredContent` or
-pass `fetch` windows should keep the default `structured` format.
+pass `fetch` windows should keep the default `structured` format. `"chatgpt"`
+replaces the four tools with the two that [ChatGPT connectors](#chatgpt-connectors)
+call.
 
 Over Streamable HTTP, a `tools/call` request in which an
 object inside its `params`, at any depth, names a member twice returns the
@@ -393,6 +396,42 @@ for fewer fields or measures. The tool never returns a subset of the groups.
 ```
 
 answers `{"groups": [{"key": [], "values": [12]}], "metadata": {...}}`.
+
+## ChatGPT connectors
+
+ChatGPT's connectors (deep research, company knowledge and MCP tools of the
+Responses API) call a `search` that takes only `query` and a `fetch` that
+takes only `id`. With [`reader.mcp_format = "chatgpt"`](reader-writer.md#reader)
+the reader offers these two tools and no others, over stdio and over
+Streamable HTTP with the same per-request authentication.
+`fixtures/mcp/tools-list-chatgpt.json` is its exact `tools/list` response,
+generated from the Rust types like the one above. Each reply carries
+`structuredContent` and the same JSON in `content[0].text`, but no
+`metadata`; errors are the structured errors [below](#errors).
+
+`search` takes `query` (1–4096 UTF-8 bytes) and runs the fyrr `search` of
+that query alone, with its default limit and no text per hit. It returns
+`{ "results": [{ "id", "title", "url" }] }`, one result per document in rank
+order. `id` names the document: the URL-safe base64 of `source_id` and of
+`root_id`, without padding, joined by a dot. `title` is the document's title,
+or its `root_id` when the title is absent or blank. `url` is the document's
+`source_uri` as a normalized URL when it is an `http` or `https` one, for
+ChatGPT to cite; it is absent otherwise.
+
+`fetch` takes `id` (1–1367 bytes) and looks the document up as the fyrr
+`fetch` of its `source_id` and `root_id` does, with the caller's permissions.
+It returns `{ "id", "title", "text", "url", "metadata" }`: `text` is the text
+of the document's records in order, from the first page of at most 64 KiB;
+`metadata` holds `source_id`, `root_id`, `source_type`, `source_uri`,
+`truncated` and, when present, `author`, `team`, `project`, `status`,
+`labels`, `created_at` and `updated_at`. With `reader.max_response_bytes`,
+the end of `text` is cut, at a character boundary, until the whole tool
+result fits. `truncated` is `true` when the document goes on past `text`.
+
+An `id` grants nothing. One that names a document the caller may not read,
+one that names no document, and one that does not decode all return the
+same `invalid_argument` error with `member` `id`, so a caller learns nothing of
+documents it may not read.
 
 ## Errors
 

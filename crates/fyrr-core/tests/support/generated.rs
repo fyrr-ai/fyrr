@@ -563,6 +563,10 @@ fn published_files(arrow: &Value) -> Vec<GeneratedFile> {
             contents: pretty(&tools_list()),
         },
         GeneratedFile {
+            path: "fixtures/mcp/tools-list-chatgpt.json".into(),
+            contents: pretty(&fyrr_core::mcp::chatgpt::tools_list()),
+        },
+        GeneratedFile {
             path: "fixtures/mcp/error-codes.json".into(),
             contents: pretty(&error_codes()),
         },
