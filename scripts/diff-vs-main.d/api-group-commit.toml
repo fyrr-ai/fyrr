@@ -473,3 +473,7 @@ why = "The four empty metadata fields need no bitmap or timestamp index pages."
 [[expect]]
 match = '^(?:stop the restarted writer \| requests by kind PUT dataset\.lance: 26 -> 21|mixed: answer 0 \| requests by kind (?:GET dataset\.lance: 138 -> 124|PUT dataset\.lance: 35 -> 30))$'
 why = "Each append writes five fewer index files and skips lookups in the omitted indexes."
+
+[[expect]]
+match = '^(?:eight: answer 7|mixed: answer 7|stop the writer at the end) \| state\.history: \["#1 \+8 (rows=1 deletions=0 ".*) -> \["#1 \+4 \1$'
+why = "A first API publication uses two built-in index commits instead of six. Later versions move back by four."

@@ -7,7 +7,7 @@ use fyrr_core::attributes::{AttributeIndexes, AttributeType, FilterIndex, stale_
 use fyrr_core::config::Config;
 use fyrr_core::publication::{CommitLineage, ContentManifest};
 use lance::Dataset;
-use lance::dataset::NewColumnTransform;
+use lance::dataset::{NewColumnTransform, transaction::Operation};
 use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
 use lance_index::scalar::inverted::DocumentGranularity;
@@ -84,6 +84,10 @@ pub(super) async fn build_indexes(
     );
     let scalar = ScalarIndexParams::default();
     let fts = fts_params(config)?;
+    let mut text = None;
+    let before = dataset.version().version;
+    let mut built = Vec::new();
+    let mut expected = std::collections::BTreeMap::new();
     for &(column, name, kind) in INDEXES {
         if (name == "fts_idx" && !fts_changed) || (name != "fts_idx" && !first) {
             continue;
@@ -98,16 +102,82 @@ pub(super) async fn build_indexes(
         {
             continue;
         }
+        if name == "fts_idx" {
+            text = Some((column, name, kind));
+            continue;
+        }
         let params: &dyn lance_index::IndexParams = match name {
             "vector_idx" => &vector,
-            "fts_idx" => &fts,
             _ => &scalar,
         };
+        let start = std::time::Instant::now();
+        let index = native_step(
+            lease,
+            dataset
+                .create_index_builder(&[column], kind, params)
+                .name(name.into())
+                .replace(false)
+                .execute_uncommitted(),
+            WriterError::IndexBuildFailed,
+        )
+        .await
+        .inspect_err(|_error| {
+            if stage_timings {
+                eprintln!("writer_stage stage={name} status=failed");
+            }
+        })?;
+        if index.dataset_version != before
+            || index.uuid.is_nil()
+            || index.name != name
+            || expected.values().any(|id| *id == index.uuid)
+            || expected.insert(name, index.uuid).is_some()
+        {
+            return Err(WriterError::IndexBuildFailed);
+        }
+        built.push(index);
+        stage(stage_timings, name, start);
+    }
+    // An overwrite has no segments to replace. Build the vector and
+    // scalar indexes against the same fragments and commit them together.
+    if !built.is_empty() {
+        let start = std::time::Instant::now();
+        let operation = Operation::CreateIndex {
+            new_indices: built,
+            removed_indices: Vec::new(),
+        };
+        super::lance_steps::commit_operation(
+            config,
+            dataset,
+            lease,
+            lineage,
+            operation,
+            WriterError::IndexBuildFailed,
+        )
+        .await?;
+        if before.checked_add(1) != Some(dataset.version().version) {
+            return Err(WriterError::ForeignLineage);
+        }
+        let committed = dataset.load_indices().await?;
+        for index in committed.iter() {
+            if expected.remove(index.name.as_str()) != Some(index.uuid)
+                || index.fragment_bitmap.as_ref() != Some(dataset.fragment_bitmap().as_ref())
+            {
+                return Err(WriterError::IndexBuildFailed);
+            }
+        }
+        if !expected.is_empty() {
+            return Err(WriterError::IndexBuildFailed);
+        }
+        stage(stage_timings, "index_commit", start);
+    }
+    // Keep the text rebuild independent, as on analyzer changes. Committing
+    // it last also avoids reopening the local manifest on the next write.
+    if let Some((column, name, kind)) = text {
         let start = std::time::Instant::now();
         let before = dataset.version().version;
         native_step(
             lease,
-            dataset.create_index(&[column], kind, Some(name.into()), params, true),
+            dataset.create_index(&[column], kind, Some(name.into()), &fts, true),
             WriterError::IndexBuildFailed,
         )
         .await

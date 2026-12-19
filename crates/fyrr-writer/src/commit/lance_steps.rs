@@ -23,7 +23,6 @@ pub(crate) async fn apply_staged(
         return Ok(());
     }
     lease.head().await?;
-    let before = dataset.version().version;
     let (updated_fragments, removed_fragment_ids) = if keys.is_empty() {
         (Vec::new(), Vec::new())
     } else {
@@ -63,6 +62,26 @@ pub(crate) async fn apply_staged(
         inserted_rows_filter: None,
         updated_fragment_offsets: None,
     };
+    commit_operation(
+        config,
+        dataset,
+        lease,
+        lineage,
+        operation,
+        WriterError::NativeUpdateFailed,
+    )
+    .await
+}
+
+pub(super) async fn commit_operation(
+    config: &Config,
+    dataset: &mut Dataset,
+    lease: &LeaseGuard,
+    lineage: &mut CommitLineage,
+    operation: Operation,
+    error: WriterError,
+) -> Result<()> {
+    let before = dataset.version().version;
     let read = Arc::new(dataset.clone());
     let e_tag = read.manifest_location().e_tag.clone();
     let params = e_tag.is_none().then(|| store_params(config)).transpose()?;
@@ -116,7 +135,7 @@ pub(crate) async fn apply_staged(
             )
             .await
         },
-        WriterError::NativeUpdateFailed,
+        error,
     )
     .await?;
     record_transaction(dataset, lineage, before).await

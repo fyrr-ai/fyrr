@@ -441,6 +441,28 @@ async fn identity_write_api_text_follows_the_namespace_analyzer_on_storage() {
     let (head, _) = super::hosts::publication(&config).await;
     let loaded = fyrr_core::config::load(&config).unwrap();
     let dataset = fyrr_storage::pinned(&loaded.config, &head).await.unwrap();
+    // One transaction installs all built-ins except the final text index.
+    let tx = dataset
+        .read_version_transaction(dataset.version().version - 1)
+        .await
+        .unwrap()
+        .transaction
+        .unwrap();
+    let lance::dataset::transaction::Operation::CreateIndex {
+        new_indices,
+        removed_indices,
+    } = tx.operation
+    else {
+        panic!("missing first index transaction");
+    };
+    assert!(removed_indices.is_empty());
+    assert_eq!(
+        new_indices.len() + 1,
+        dataset.load_indices().await.unwrap().len()
+    );
+    assert!(new_indices.iter().all(|index| index.name != "fts_idx"
+        && index.dataset_version == tx.read_version
+        && index.fragment_bitmap.as_ref() == Some(dataset.fragment_bitmap().as_ref())));
     let params = dataset
         .index_statistics("fts_idx")
         .await

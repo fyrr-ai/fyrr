@@ -144,3 +144,19 @@ why = "The same two rows survive the crash with five fewer files per indexed fra
 [[expect]]
 match = '^stop observed writer \| request (?:GET|PUT) ok dataset\.lance/_indices/\{uuid\}/(?:bitmap_page_lookup\.lance: (?:9 -> 6|6 -> 3)|page_lookup\.lance: (?:3 -> 2|2 -> 1)|page_data\.lance: 2 -> 1)$'
 why = "The earlier write skips the empty metadata indexes."
+
+[[expect]]
+match = '^stop observed writer \| events\[0\]: ("sleep at after PUT namespaces/diff-fixture/dataset\.lance/_versions/)9\.manifest" -> (?:\1)5\.manifest"$'
+why = "A first API publication uses two built-in index commits instead of six. Later versions move back by four."
+
+[[expect]]
+match = '^stop observed writer \| events\[1\]: ("crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/)11\.manifest" -> (?:\1)7\.manifest"$'
+why = "The third manifest after the seed still kills the writer after the first data commit of the waiting group."
+
+[[expect]]
+match = '^first \| (?:state\.(?:head\.content|status)\.lance_version: 8 -> 4|state\.history: \["#1 v8( [^"]*")\] -> \["#1 v4\1\])$'
+why = "A first API publication uses two built-in index commits instead of six. Later versions move back by four."
+
+[[expect]]
+match = '^(?:interrupted batch|stop observed writer) \| (?:state\.(?:head\.content|status)\.lance_version: 10 -> 6|state\.history: \["#1 v8( [^"]*"), "#2 v10( [^"]*")\] -> \["#1 v4\1, "#2 v6\2\])$'
+why = "A first API publication uses two built-in index commits instead of six. Later versions move back by four."

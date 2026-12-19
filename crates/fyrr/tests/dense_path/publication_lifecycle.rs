@@ -883,8 +883,8 @@ async fn a_write_reads_the_manifest_it_builds_on_at_most_twice_on_storage() {
     );
 }
 
-/// The indexes a first publication builds, one `writer_stage` line each.
-const INDEX_NAMES: [&str; 12] = [
+/// The index stages of a first publication.
+const INDEX_STAGES: [&str; 13] = [
     "vector_idx",
     "readers_idx",
     "record_id_idx",
@@ -896,6 +896,7 @@ const INDEX_NAMES: [&str; 12] = [
     "author_idx",
     "updated_at_idx",
     "attributes_idx",
+    "index_commit",
     "fts_idx",
 ];
 
@@ -915,7 +916,7 @@ const LATER_GROUP: [&str; 9] = [
 /// The stages of the group of a first publication: it adds the attribute
 /// columns and builds every index instead of appending to them.
 fn first_group() -> Vec<&'static str> {
-    let built = ["attribute_columns"].into_iter().chain(INDEX_NAMES);
+    let built = ["attribute_columns"].into_iter().chain(INDEX_STAGES);
     (LATER_GROUP[..6].iter().copied())
         .chain(built)
         .chain(LATER_GROUP[7..].iter().copied())

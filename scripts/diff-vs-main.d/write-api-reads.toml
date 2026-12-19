@@ -170,3 +170,23 @@ why = "The new vector segment shares one download across the three opens for its
 [[expect]]
 match = '^((seed|plain|infers|plain again) \| requests by kind GET dataset\.lance: (59 -> 57|43 -> 41|35 -> 33|28 -> 26|45 -> 43|34 -> 32|40 -> 38|31 -> 29)|creates a namespace \| requests by kind GET namespaces: (67 -> 65|51 -> 49))$'
 why = "The total falls by the same two index reads on local storage and S3."
+
+[[expect]]
+match = '^(?:seed|creates a namespace) \| request (?:GET ok|PUT ok|HEAD not_found|LIST ok) (?:namespaces/diff-created/)?dataset\.lance/_versions(?:/latest_version_hint\.json: 8 -> 4|/\{hex\}\.manifest: (?:15 -> 7|7 -> 3)|: 9 -> 5)$'
+why = "A first API publication uses two built-in index commits instead of six. Later versions move back by four."
+
+[[expect]]
+match = '^seed \| requests by kind (?:GET dataset\.lance: (?:41 -> 25|29 -> 17)|HEAD dataset\.lance: (?:39 -> 20|22 -> 11)|PUT dataset\.lance: (?:36 -> 24|28 -> 20)|LIST dataset\.lance: 10 -> 6)$'
+why = "A first API publication uses two built-in index commits instead of six. Later versions move back by four."
+
+[[expect]]
+match = '^creates a namespace \| requests by kind (?:GET namespaces: (?:49 -> 33|37 -> 25)|HEAD namespaces: (?:39 -> 20|22 -> 11)|PUT namespaces: (?:43 -> 31|35 -> 27)|LIST namespaces: 11 -> 7)$'
+why = "A first API publication uses two built-in index commits instead of six. Later versions move back by four."
+
+[[expect]]
+match = '^status after a write \| (?:answer\.lance_version: 10 -> 6|request (?:GET|HEAD) ok dataset\.lance/_versions/(?:10\.manifest: [12] -> 0|6\.manifest: 0 -> [12]))$'
+why = "Status reports the served version and opens the corresponding manifest. Method totals are checked separately."
+
+[[expect]]
+match = '^stop the writer \| (?:state\.(?:head\.content|status)\.lance_version: 16 -> 12|state\.history: \["#1 v8( [^"]*"), "#2 v10( [^"]*"), "#3 v11( [^"]*"), "#4 v13( [^"]*"), "#5 v15( [^"]*"), "#6 v16( [^"]*")\] -> \["#1 v4\1, "#2 v6\2, "#3 v7\3, "#4 v9\4, "#5 v11\5, "#6 v12\6\])$'
+why = "A first API publication uses two built-in index commits instead of six. Later versions move back by four."
