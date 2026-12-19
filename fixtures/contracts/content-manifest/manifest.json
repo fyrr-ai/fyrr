@@ -1,5 +1,5 @@
 {
-  "schema_version": "6.0",
+  "schema_version": "6.1",
   "namespace": "acme",
   "publication_id": "pub-000042",
   "sequence": 42,
@@ -108,6 +108,12 @@
   },
   "incarnation": "5f0e3a9c2b7d4e1f8a6c0d3b9e2f7a41",
   "stats": {
+    "empty_metadata": {
+      "author": true,
+      "project": true,
+      "updated_at": true,
+      "attributes": true
+    },
     "rows": 18402,
     "logical_bytes": 73912041,
     "first_published_at": "2026-09-01T08:15:00Z"

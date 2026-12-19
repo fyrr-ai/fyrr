@@ -11,6 +11,7 @@ pub(crate) struct PublishOptions<'a> {
     /// The envelopes it applies; the head names those it rejects.
     pub(crate) applied: &'a [&'a PreparedEnvelope],
     pub(crate) documents: Option<&'a DocumentLayout>,
+    pub(crate) empty_metadata: Option<&'a EmptyMetadata>,
     pub(crate) acl_changed: bool,
     pub(crate) maintenance_completed: bool,
     /// The options of the indexes that stand as they were built: the manifest
@@ -108,6 +109,7 @@ pub(crate) async fn write_manifest(
     let PublishOptions {
         applied,
         documents,
+        empty_metadata,
         acl_changed,
         maintenance_completed,
         carry,
@@ -255,9 +257,22 @@ pub(crate) async fn write_manifest(
             layout = Some(changed.clone());
         }
     }
+    let empty_metadata =
+        empty_metadata.or_else(|| prior.and_then(|m| m.stats.empty_metadata.as_ref()));
+    if let Some(proof) = empty_metadata {
+        // Never publish an unproven omission, even on a future API extension.
+        for &(column, name, _) in INDEXES {
+            if matches!(column, "author" | "project" | "updated_at" | "attributes")
+                && !proof.proves_empty(column)
+                && !indexes.iter().any(|index| index.name == name)
+            {
+                return Err(WriterError::IndexBuildFailed);
+            }
+        }
+    }
     let stats = PublicationStats {
         documents: layout,
-        empty_metadata: None,
+        empty_metadata: empty_metadata.cloned(),
         rows,
         logical_bytes,
         first_published_at: previous_manifest.map_or_else(fyrr_core::clock::now, |previous| {
@@ -334,7 +349,11 @@ pub(crate) async fn write_manifest(
         .collect();
     let longest_lists = longest_lists(config, before.map(|m| &m.longest_lists), &taken);
     let manifest = ContentManifest {
-        schema_version: MANIFEST_CONTRACT_VERSION,
+        schema_version: if empty_metadata.is_some() {
+            MANIFEST_CONTRACT_VERSION
+        } else {
+            INDEXED_MANIFEST_VERSION
+        },
         namespace: config.namespace.name.clone(),
         publication_id: publication_id.clone(),
         sequence,

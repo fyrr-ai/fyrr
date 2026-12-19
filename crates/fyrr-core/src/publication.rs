@@ -23,8 +23,10 @@ use crate::version::{Contract, SchemaVersion};
 
 /// The version of the history cut and heads without keyed writes.
 pub const PUBLICATION_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 2);
-/// The version of the content manifest.
-pub const MANIFEST_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
+/// Manifests with the original metadata index inventory.
+pub const INDEXED_MANIFEST_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
+/// Omitting metadata indexes requires a writer that preserves the proof.
+pub const MANIFEST_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(6, 1);
 /// The version of the policy artifact.
 pub(crate) const POLICY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(5, 0);
 

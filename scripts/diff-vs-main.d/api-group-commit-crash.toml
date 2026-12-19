@@ -68,7 +68,9 @@ run = ["writer", "serve", "--jobs", "1"]
 ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
 events = [
   { phase = "after", method = "PUT", path = "/_versions/", do = "sleep", seconds = 2.5 },
-  { phase = "after", method = "PUT", path = '/_versions/17\.manifest$', do = "crash" },
+  # The earlier write adds its data and index versions. Crash on the next
+  # data version regardless of how many versions the seed used.
+  { phase = "after", method = "PUT", path = '/_versions/\d+\.manifest$', nth = 3, do = "crash" },
 ]
 snapshot = false
 
@@ -114,3 +116,31 @@ why = "The committer already read the same policy generation under this lease."
 [[expect]]
 match = '^stop observed writer \| request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 14 -> 10$'
 why = "The two partition counts each use two fewer reads of the new segment."
+
+[[expect]]
+match = '^stop observed writer \| request (?:(?:GET|HEAD|PUT) ok|HEAD not_found) dataset\.lance/_(?:versions/\d+\.manifest|transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
+why = "The version in the object key moves when the first publication builds four fewer indexes."
+
+[[expect]]
+match = '^stop observed writer \| events\[0\]: ("sleep at after PUT namespaces/diff-fixture/dataset\.lance/_versions/)13\.manifest" -> (?:\1)9\.manifest"$'
+why = "The first data commit after the seed moves back four versions."
+
+[[expect]]
+match = '^stop observed writer \| events\[1\]: ("crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/)15\.manifest" -> (?:\1)11\.manifest"$'
+why = "The third manifest after the seed still kills the writer at the first data commit of the waiting group."
+
+[[expect]]
+match = '^(?:first|interrupted batch) \| state\.status\.index_segments\.(?:attributes|author|project|updated_at)_idx: [12] -> -$'
+why = "Proven-empty metadata has no index segments."
+
+[[expect]]
+match = '^first \| state\.(?:(?:head\.content|status)\.lance_version: 12 -> 8|history: \["#1 v12 rows=1 files=19 deletions=0 "\] -> \["#1 v8 rows=1 files=14 deletions=0 "\])$'
+why = "The seed skips four index commits and five index files."
+
+[[expect]]
+match = '^(?:interrupted batch|stop observed writer) \| state\.(?:(?:head\.content|status)\.lance_version: 14 -> 10|history: \["#1 v12 rows=1 files=19 deletions=0 ", "#2 v14 rows=2 files=36 deletions=0 "\] -> \["#1 v8 rows=1 files=14 deletions=0 ", "#2 v10 rows=2 files=26 deletions=0 "\])$'
+why = "The same two rows survive the crash with five fewer files per indexed fragment."
+
+[[expect]]
+match = '^stop observed writer \| request (?:GET|PUT) ok dataset\.lance/_indices/\{uuid\}/(?:bitmap_page_lookup\.lance: (?:9 -> 6|6 -> 3)|page_lookup\.lance: (?:3 -> 2|2 -> 1)|page_data\.lance: 2 -> 1)$'
+why = "The earlier write skips the empty metadata indexes."

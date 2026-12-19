@@ -1041,9 +1041,21 @@ scalar matches neither directly nor under `not`, except for explicit null
 checks. An empty list fails membership and matches its negation. The
 guarantees never apply to typed API attributes or access checks.
 
-The 6.0 writer builds all four indexes on the first commit and emits no
-guarantees. A writer that omits an index must publish a newer manifest
-minor so the 6.0 writer refuses to publish a successor without the proof.
+A new Write API namespace can omit these four indexes at its first
+publication. The writer checks each column in the existing verification
+scan of changed rows. A deletion alone establishes no guarantee. Later
+writes can keep a guarantee only if all changed live rows still satisfy
+it. Copies and restores take the guarantees of the selected version.
+The Write API cannot populate connector metadata, even in a version
+whose manifest was lost. Connector namespaces keep the indexes from the
+first publication so the first populated value is indexed on append.
+
+Upgrade readers to a build that supports these guarantees, then upgrade
+all writers before creating new Write API namespaces. Omission uses
+content manifest 6.1. A writer supporting only 6.0 refuses to publish a
+successor with `newer_release_required`. Rolling back that writer leaves
+these namespaces without a compatible writer. Existing fully indexed
+namespaces retain their inventory and manifest 6.0.
 
 **Not promised**: what one writer keeps for itself in its namespace. Any
 release may change it, and nothing else should read it:

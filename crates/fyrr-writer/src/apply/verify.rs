@@ -9,7 +9,7 @@ use arrow_array::Array;
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{DocumentIntent, EnvelopeDocument, EnvelopePayload, PreparedEnvelope};
-use fyrr_core::publication::DocumentLayout;
+use fyrr_core::publication::{DocumentLayout, EmptyMetadata};
 use fyrr_reader::embedding::digest;
 use lance::Dataset;
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +84,7 @@ pub(crate) struct Verified {
     pub applied: BTreeMap<String, Applied>,
     /// None when no live record was seen, including a delete-only change.
     pub documents: Option<DocumentLayout>,
+    pub empty_metadata: Option<EmptyMetadata>,
 }
 
 /// Before visibility, independently reread declared changed roots and check logical keys/state.
@@ -154,6 +155,23 @@ pub(crate) async fn verify_publication(
                 let sources = strings(&batch, "source_id")?;
                 let texts = strings(&batch, "searchable_text")?;
                 let revisions = strings(&batch, "source_revision")?;
+                let metadata = if config.namespace.settings.write_api.is_some() {
+                    let column = |name| {
+                        batch
+                            .column_by_name(name)
+                            .ok_or(WriterError::ChangedRowsInvalid)
+                    };
+                    let author = column("author")?;
+                    let project = column("project")?;
+                    let updated_at = column("updated_at")?;
+                    let attributes = column("attributes")?
+                        .as_any()
+                        .downcast_ref::<arrow_array::ListArray>()
+                        .ok_or(WriterError::ChangedRowsInvalid)?;
+                    Some((author, project, updated_at, attributes))
+                } else {
+                    None
+                };
                 for row in 0..batch.num_rows() {
                     let root = roots.value(row);
                     let record = record_ids.value(row);
@@ -191,6 +209,19 @@ pub(crate) async fn verify_publication(
                     }
                     // The same scan already sees every changed document in
                     // full. Writer state rows never participate in a query.
+                    if let Some((author, project, updated_at, attributes)) = metadata {
+                        let empty = verified.empty_metadata.get_or_insert(EmptyMetadata {
+                            author: true,
+                            project: true,
+                            updated_at: true,
+                            attributes: true,
+                        });
+                        empty.author &= author.is_null(row);
+                        empty.project &= project.is_null(row);
+                        empty.updated_at &= updated_at.is_null(row);
+                        empty.attributes &=
+                            attributes.is_valid(row) && attributes.value_length(row) == 0;
+                    }
                     let layout = verified.documents.get_or_insert_with(|| DocumentLayout {
                         one_record_per_document: true,
                         uri_is_root: true,
