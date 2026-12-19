@@ -185,8 +185,11 @@ $0.0000032.
 A sync or commit with work writes envelopes, Lance data and index files, a
 manifest and the head. A commit that appends a vector segment checks the
 format, metric and type of every live segment. The two opens share a single
-`GET` when Lance reads the whole immutable `index.idx` up to 64 KiB. Larger
-files and ranges keep their original reads. The writer reuses the
+`GET` when Lance reads the whole immutable `index.idx` up to 64 KiB.
+When the writer opens a new segment to count its partitions for publication,
+the three reads of that same small file share one separate `GET`. The bytes
+are discarded after that open. Larger files and ranges keep their original
+reads. The writer reuses the
 manifest it just published for the receipt when the manifest fits its cache.
 
 When a vector index exceeds 64 live segments, `writer serve` schedules a

@@ -1,6 +1,7 @@
 //! The vector index step: models, copies and encoding.
 
 mod reads;
+pub(crate) use reads::partition_count;
 
 use crate::{Result, WriterError};
 
@@ -1553,7 +1554,7 @@ mod tests {
             .with_object_store_wrappers([
                 Arc::new(CountOpens(probe.clone())) as Arc<dyn lance::io::WrappingObjectStore>
             ]);
-        single
+        let reference = single
             .open_vector_index("vector", &segments[0].0.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
@@ -1564,6 +1565,16 @@ mod tests {
                 baseline[&uuid], per_open,
                 "segment {uuid} opened more than once: {baseline:?} (per_open={per_open})"
             );
+        }
+
+        // For publication, share a small segment's bytes only within
+        // the open that counts its partitions. Reopen on the next call.
+        probe.lock().unwrap().clear();
+        for reads in 1..=2 {
+            let index = &segments[0].0;
+            let count = partition_count(&single, "vector", index).await.unwrap();
+            assert_eq!(count, reference.total_partitions());
+            assert_eq!(probe.lock().unwrap()[&index.uuid.to_string()], reads);
         }
 
         // Verify stale-model detection preserves manifest order when an older

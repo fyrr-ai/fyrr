@@ -110,3 +110,7 @@ snapshot_parts = ["history","settings","rows"]
 [[expect]]
 match = '^stop observed writer \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 10 -> 8$'
 why = "The committer already read the same policy generation under this lease."
+
+[[expect]]
+match = '^stop observed writer \| request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 14 -> 10$'
+why = "The two partition counts each use two fewer reads of the new segment."

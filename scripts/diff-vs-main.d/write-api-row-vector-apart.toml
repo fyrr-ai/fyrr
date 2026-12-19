@@ -108,3 +108,7 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^((vectors first, last and between|a row without a vector is embedded|patches of declared attributes) \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 3 -> 2|a patch of an attribute not declared before \| (request GET ok policy/2-\{hex\}\.json: 3 -> 2|requests by kind GET policy: 5 -> 4))$'
 why = "The committer already read the same policy generation under this lease."
+
+[[expect]]
+match = '^((vectors first, last and between|a row without a vector is embedded|patches of declared attributes|a patch of an attribute not declared before) \| request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: (3 -> 1|5 -> 3|6 -> 4))$'
+why = "One download of the small index file covers all three reads for its partition count."

@@ -37,8 +37,8 @@ use purge::purged;
 use purge::{PURGE_ROOTS, purge_denied};
 pub(crate) use restore::{restore, restore_missing_head};
 use text::text_step;
-pub(crate) use vector::append_indexes;
 use vector::vector_step;
+pub(crate) use vector::{append_indexes, partition_count};
 pub(crate) use verify::verify;
 
 #[cfg(test)]

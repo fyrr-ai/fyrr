@@ -124,3 +124,11 @@ why = "The writer keeps the immutable manifest from each successful publication 
 [[expect]]
 match = '^(commit initial \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 17 -> 13|requests by kind GET dataset\.lance: 100 -> 96)|commit the change \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 87 -> 84)|commit after the crash \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 96 -> 93)|commit with the reply lost \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 88 -> 85)|commit taken over > the other commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 86 -> 83))$'
 why = "Lance checks the format and the metric of each small vector segment with one download per index commit."
+
+[[expect]]
+match = '^(setup: commit|commit initial|commit the change|commit after the crash|commit with the reply lost|commit taken over > the other commit) \| request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: (3 -> 1|13 -> 9|9 -> 7)$'
+why = "Each new vector segment takes two fewer reads to count its partitions. The initial commit adds two segments."
+
+[[expect]]
+match = '^(setup: commit|commit initial|commit the change|commit after the crash|commit with the reply lost|commit taken over > the other commit) \| requests by kind GET dataset\.lance: (131 -> 129|96 -> 92|84 -> 82|93 -> 91|85 -> 83|83 -> 81)$'
+why = "The total falls by the same two reads per segment."
