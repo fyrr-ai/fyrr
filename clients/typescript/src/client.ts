@@ -21,9 +21,11 @@ import type {
   RecallRequest,
   SearchHit,
   SearchOutput,
+  WriteCondition,
   WriteKey,
   WriteRequest,
   WriteResponse,
+  WriteRow,
 } from "./models.ts";
 
 // Longer than the 10 s default deadline of a read (`deadline_ms`), so the server answers
@@ -382,6 +384,64 @@ export class Client {
     const delay = Math.min(this.#backoffMs * 2 ** attempt, MAX_BACKOFF_MS);
     return delay / 2 + Math.random() * (delay / 2);
   }
+}
+
+/** Group ready upserts in order. Send each request separately and wait for its answer. */
+export function* upsertBatches(
+  rows: Iterable<WriteRow>,
+  { maxRows = 1000, maxBytes = 8 * 1024 * 1024, conditions }: {
+    maxRows?: number;
+    maxBytes?: number;
+    conditions?: WriteRequest["conditions"];
+  } = {},
+): Generator<WriteRequest> {
+  checkedNumber("maxRows", maxRows, 1, true, 50_000);
+  checkedNumber("maxBytes", maxBytes, 1, true, 256 * 1024 * 1024);
+
+  let upserts: WriteRow[] = [];
+  const seen = new Set<string>();
+  const filters = new Map<string, WriteCondition>();
+  let size = 0;
+
+  function take(): WriteRequest {
+    const result: WriteRequest = { upserts };
+    if (filters.size) result.conditions = Object.fromEntries(filters);
+    upserts = [];
+    seen.clear();
+    filters.clear();
+    return result;
+  }
+
+  for (const source of rows) {
+    // An iterator can refill the same row, including its vector, on every step.
+    const row = structuredClone(source);
+    const { id } = row;
+    let condition: WriteCondition | undefined;
+    if (conditions && Object.hasOwn(conditions, id)) {
+      condition = structuredClone(conditions[id]);
+      if (condition == null) throw new TypeError("an upsert condition cannot be null or undefined");
+    }
+    const rowBytes = Buffer.byteLength(JSON.stringify(row, serialize));
+    if (rowBytes > 1024 * 1024) throw new RangeError("upsert row exceeds 1 MiB");
+
+    // Count the compact JSON delimiters once, without re-encoding earlier rows.
+    let single = '{"upserts":[]}'.length + rowBytes;
+    let combined = size + 1 + rowBytes;
+    if (condition !== undefined) {
+      const entry = Buffer.byteLength(JSON.stringify({ [id]: condition }, serialize)) - 2; // omit braces
+      const header = ',"conditions":{}'.length;
+      single += header + entry;
+      combined += (filters.size ? 1 : header) + entry;
+    }
+    if (single > maxBytes) throw new RangeError("one upsert with its condition exceeds maxBytes");
+    if (seen.size && (seen.has(id) || combined > maxBytes)) yield take();
+    size = seen.size ? combined : single;
+    upserts.push(row);
+    if (condition !== undefined) filters.set(id, condition);
+    seen.add(id);
+    if (seen.size === maxRows) yield take();
+  }
+  if (seen.size) yield take();
 }
 
 function checkedUrl(name: string, value: string): string {

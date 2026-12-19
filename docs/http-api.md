@@ -1167,6 +1167,13 @@ only while a request for it waits for its publication, so the namespaces that a
 process has written cost an idle process nothing; the configured namespace is
 looked at on every coalescing period.
 
+For a finite set of ready changes that can commit independently, Python's
+`upsert_batches` and TypeScript's `upsertBatches` build requests in input order.
+The defaults are 1,000 rows and 8 MiB per body. A repeated ID starts a new
+request. Send each request with `write` and check its result before continuing.
+Earlier requests stay committed if a later request fails. Keep changes that
+must appear together in a single `write`.
+
 The process that takes a request publishes it. The requests for a namespace that
 wait at once share one publication, in the order they came to the committer, up
 to 1,000,000 rows and `writer.commit.group_max_bytes`. While another process

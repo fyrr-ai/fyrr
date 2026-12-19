@@ -24,11 +24,15 @@ if [[ ${1:-} == --conform ]]; then
       Publication.cas.json) steps=6; field=action; fault='"Publish"' ;;
       Recovery.keyed.json) steps=4; field=state.answer; fault='"unknown"' ;;
       Recovery.unkeyed.json) steps=4; field=state.answer; fault='"ok"' ;;
+      BatchRecovery.mixed.json) steps=3; field=state.retry; fault='"new"' ;;
+      BatchRecovery.evicted.json) steps=4; field=state.retry; fault='"new"' ;;
+      # Inside the successful copy, the final renewal and the immutable head PUT.
+      NamespaceCopy.json) hidden=2; steps=5; field=state.author; fault=1 ;;
       Revocation.*.json) steps=5; field=state.reply; fault='"row"' ;;
       Purge.json)
-        # Inside the resumed command: takeover, drain, list, two checks and
-        # batches, first empty listing, second wait and final listing.
-        hidden=10; steps=4; field=state.head; fault=1 ;;
+        # The final command takes over, enters purge, drains, lists, checks two
+        # batches, deletes them, sees an empty listing, waits and lists again.
+        hidden=11; steps=6; field=state.head; fault=1 ;;
       SyncReplay.json) steps=11; field=state.visible; fault=true ;;
       *) die "unknown trace: $name" ;;
     esac
@@ -94,6 +98,22 @@ counterexample Publication forgetTaken NoFalseRefusal
 check_model Recovery
 counterexample Recovery gapIsMiss RetryNeedsProof
 counterexample Recovery sequenceOnly NoFalseSuccess
+counterexample Recovery shareReceipt SeparateAnswers
+
+check_model BatchRecovery
+counterexample BatchRecovery confirmMixed NoFalseAnswer
+counterexample BatchRecovery confirmSuffix NoFalseAnswer
+counterexample BatchRecovery ignoreCounts NoFalseAnswer
+counterexample BatchRecovery reuseReceipt NoDuplicate
+counterexample BatchRecovery reuseExpired NoDuplicate
+counterexample BatchRecovery rejectBoundary RetryEvidence
+
+check_model NamespaceCopy
+counterexample NamespaceCopy blindRenew ClaimIntact
+counterexample NamespaceCopy blindRelease ClaimIntact
+counterexample NamespaceCopy noDeadline NoStalePublication
+counterexample NamespaceCopy stealLive NoStalePublication
+counterexample NamespaceCopy overwriteHead CreatorIntact
 
 check_model Revocation
 counterexample Revocation skipRecheck NoDisclosure
@@ -107,6 +127,7 @@ counterexample Purge staleBatch ReplacementIntact
 counterexample Purge earlyRelease FenceLast
 counterexample Purge blindRelease NewFenceIntact
 counterexample Purge adopt ReplacementIntact
+counterexample Purge reread ReplacementIntact
 counterexample Purge noDeadline ReplacementIntact
 
 check_model SyncReplay

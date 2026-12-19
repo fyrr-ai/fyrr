@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import random
 import ssl
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+from copy import deepcopy
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, NamedTuple, cast
@@ -33,9 +35,11 @@ from .models import (
     RecallRequest,
     SearchHit,
     SearchOutput,
+    WriteCondition,
     WriteKey,
     WriteRequest,
     WriteResponse,
+    WriteRow,
 )
 
 # Longer than the 10 s default deadline of a read (`deadline_ms`), so the server
@@ -265,6 +269,72 @@ def _retry_after(response: httpx.Response) -> float | None:
 
 def _namespace_path(namespace: str) -> str:
     return f"/v1/namespaces/{quote(namespace, safe='')}"
+
+
+def _json_bytes(value: object) -> int:
+    # Match httpx's compact JSON without building a dummy HTTP request per row.
+    return len(
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    )
+
+
+def upsert_batches(
+    rows: Iterable[WriteRow],
+    *,
+    max_rows: int = 1000,
+    max_bytes: int = 8 * 1024 * 1024,
+    conditions: Mapping[str, WriteCondition] | None = None,
+) -> Iterator[WriteRequest]:
+    """Group ready upserts in order. Send each request separately and wait for its answer."""
+    _checked_number("max_rows", max_rows, positive=True, whole=True)
+    _checked_number("max_bytes", max_bytes, positive=True, whole=True)
+    if max_rows > 50_000 or max_bytes > 256 * 1024 * 1024:
+        raise ValueError("write limits are 50,000 rows and 256 MiB")
+
+    batch: WriteRequest = {"upserts": []}
+    seen: set[str] = set()
+    size = 0
+
+    def take() -> WriteRequest:
+        nonlocal batch
+        result, batch = batch, {"upserts": []}
+        seen.clear()
+        return result
+
+    for source in rows:
+        # An iterator can refill the same row, including its vector, on every step.
+        row = deepcopy(source)
+        key = row["id"]
+        condition = None
+        if conditions is not None and key in conditions:
+            condition = deepcopy(conditions[key])
+            if condition is None:
+                raise ValueError("an upsert condition cannot be null")
+        row_bytes = _json_bytes(row)
+        if row_bytes > 1024 * 1024:
+            raise ValueError("upsert row exceeds 1 MiB")
+
+        # Count the compact JSON delimiters once, without re-encoding earlier rows.
+        single = len('{"upserts":[]}') + row_bytes
+        combined = size + 1 + row_bytes
+        if condition is not None:
+            entry = _json_bytes({key: condition}) - 2  # omit the outer braces
+            header = len(',"conditions":{}')
+            single += header + entry
+            combined += (1 if "conditions" in batch else header) + entry
+        if single > max_bytes:
+            raise ValueError("one upsert with its condition exceeds max_bytes")
+        if seen and (key in seen or combined > max_bytes):
+            yield take()
+        size = combined if seen else single
+        batch["upserts"].append(row)
+        if condition is not None:
+            batch.setdefault("conditions", {})[key] = condition
+        seen.add(key)
+        if len(seen) == max_rows:
+            yield take()
+    if seen:
+        yield batch
 
 
 def _check_scan_filter(tree: Filter) -> None:

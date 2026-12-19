@@ -6,8 +6,8 @@
 >   batch is one request, published whole or refused whole.
 > - A row carries its own `vector` or is embedded by the provider. Rows with
 >   vectors need no embedding call, so a load costs only the writes.
-> - A write is keyed by the row `id`, so sending a batch again is safe, and a
->   `delete_where` with the new rows replaces a whole group in one request.
+> - Repeating a batch can overwrite a newer edit to the same `id`. Use a
+>   [write key](../http-api.md#retrying-a-write) to recover a lost reply.
 
 A bulk load is many writes. Each one is answered when the head that readers
 serve holds it. This guide loads 12 rows in three batches, repeats one,
@@ -88,11 +88,10 @@ curl -fsS "$READER/v1/namespaces/bulk/aggregate" \
 [2,4]
 ```
 
-## 4. Repeat a batch safely
+## 4. Repeat a batch with a single sender
 
-A request that ends in `503 outcome_unknown` or `503 unavailable` says nothing
-about its outcome: it may have been published. Because a row is keyed by its
-`id`, sending the batch again writes the same documents again:
+Here the first batch was confirmed and nobody else writes these IDs.
+Sending it again replaces the same documents and leaves the count at 12.
 
 ```sh
 jq -cs '{upserts: .}' "$rows/part-aa" |

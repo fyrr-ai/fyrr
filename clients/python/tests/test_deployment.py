@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Iterable
 
 import pytest
 
-from fyrr_client import AsyncClient, Client, FyrrError
+from fyrr_client import AsyncClient, Client, FyrrError, upsert_batches
 from fyrr_client.models import (
     AggregateRequest,
     FetchRequest,
@@ -203,11 +203,13 @@ def test_a_conditional_write_applies_or_skips(deployment: Deployment) -> None:
             "upserts": [{"id": "a", "text": "one", "version": 1, "vector": [1.0] + [0.0] * 1023}]
         }
         client.write(namespace, first)
-        stale: WriteRequest = {
-            "idempotency_key": client.issue_write_key(namespace)["idempotency_key"],
-            "upserts": [{"id": "a", "text": "two", "version": 1, "vector": [1.0] + [0.0] * 1023}],
-            "conditions": {"a": {"field": "version", "op": "lt", "value": {"row": "version"}}},
-        }
+        update = {**first["upserts"][0], "text": "two", "version": 2}
+        fresh, stale = upsert_batches(
+            [{**update, "version": 3}, update],
+            conditions={"a": {"field": "version", "op": "lt", "value": {"row": "version"}}},
+        )
+        assert client.write(namespace, fresh)["upserted"] == 1
+        stale["idempotency_key"] = client.issue_write_key(namespace)["idempotency_key"]
         receipt = client.write(namespace, stale)
         assert receipt.get("skipped") == 1
         assert client.write(namespace, stale) == receipt

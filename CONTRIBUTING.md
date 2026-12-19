@@ -108,8 +108,9 @@ scripts/check-docs --render        # rewrite the generated docs: API routes, REA
 scripts/ci --step="formal verification" # bounded protocol checks only
 ```
 
-The [TLA+ models](formal/README.md) cover publication, recovery, revocation,
-namespace deletion and sync replay. Both tiers run `scripts/check-formal`.
+The [TLA+ models](formal/README.md) cover publication, recovery of content
+and receipt-only batches, revocation, namespace deletion and copying, and
+sync replay. Both tiers run `scripts/check-formal`.
 It downloads the pinned native Everystate executable on first use.
 The Rust case workers separately check the traces named in `scripts/ci-cases.json`
 against the same models. Update the model and its Rust observations together

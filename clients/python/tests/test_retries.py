@@ -6,17 +6,17 @@ import asyncio
 import json
 import math
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 
-from fyrr_client import AsyncClient, Client, FyrrError
+from fyrr_client import AsyncClient, Client, FyrrError, upsert_batches
 from fyrr_client import client as client_module
-from fyrr_client.models import SearchHit, WriteRequest
+from fyrr_client.models import SearchHit, WriteCondition, WriteRequest, WriteRow
 
 READER, WRITER = "http://reader.test", "http://writer.test"
 
@@ -229,6 +229,48 @@ def outcome_of(flavour: str, script: Script, request: WriteRequest) -> str:
     except httpx.ConnectError as error:
         return "certificate" if "certificate" in str(error) else "connection refused"
     return "ok"
+
+
+def test_upsert_batches_bound_the_body_sent_by_write() -> None:
+    a = {"id": 'č"', "text": "📦", "vector": [1]}
+    b = {"id": "b", "text": "📦", "vector": [2]}
+    condition: WriteCondition = {"field": "name", "op": "eq", "value": "á"}
+    conditions = {'č"': condition, "b": condition}
+    whole: WriteRequest = {"upserts": [a, b], "conditions": conditions}
+    first: WriteRequest = {"upserts": [a], "conditions": {'č"': condition}}
+    second: WriteRequest = {"upserts": [b], "conditions": {"b": condition}}
+    script = Script(ok(), ok())
+    with client(script) as writer:
+        writer.write("ns", whole)
+        writer.write("ns", first)
+    limit, single = (len(request.content) for request in script.requests)
+
+    def reused() -> Iterator[WriteRow]:
+        row: WriteRow = {"text": "📦", "vector": [0]}
+        for i, key in enumerate(conditions, 1):
+            row["id"] = key
+            row["vector"][0] = i
+            yield row
+
+    assert list(upsert_batches(reused(), max_bytes=limit, conditions=conditions)) == [whole]
+    assert list(upsert_batches(reused(), max_bytes=limit - 1, conditions=conditions)) == [
+        first,
+        second,
+    ]
+    assert list(upsert_batches([a, b, {"id": "c"}], max_rows=2, conditions=conditions)) == [
+        whole,
+        {"upserts": [{"id": "c"}]},
+    ]
+    assert not list(upsert_batches([]))
+    with pytest.raises(ValueError, match="condition"):
+        list(upsert_batches([b], conditions={"b": cast(Any, None)}))
+    with pytest.raises(ValueError, match="max_bytes"):
+        list(upsert_batches([a], max_bytes=single - 1, conditions=conditions))
+    with pytest.raises(ValueError, match="1 MiB"):
+        list(upsert_batches([{"id": "a", "data": "x" * 1024**2}]))
+    for count, size in [(0, 1), (1, 0), (50_001, 1), (1, 256 * 1024**2 + 1)]:
+        with pytest.raises(ValueError):
+            list(upsert_batches([], max_rows=count, max_bytes=size))
 
 
 def test_a_write_is_retried_as_the_shared_cases_say(slept: list[float]) -> None:
