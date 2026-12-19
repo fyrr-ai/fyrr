@@ -1065,13 +1065,12 @@ async fn maintenance_lets_a_write_pass_between_two_tiers_of_text_on_storage() {
         address,
         pending,
     };
-    // Holds the first tier: the words of a partition, after another index was merged.
-    let log = fixture.root.join("service.stderr");
+    // Hold the first text tier after w0 was published. It can be the
+    // first merge when the namespace has no empty metadata indexes.
     let watch = Watch::also(u64::MAX, move |watch, request| {
-        let merges = || std::fs::read_to_string(&log).unwrap_or_default();
         if request.starts_with("PUT ")
             && request.contains("_tokens.lance")
-            && merges().contains("index_merge=done")
+            && watch.served(NAMESPACE) >= pending
             && !watch.held.swap(true, Ordering::SeqCst)
         {
             until(&watch.go);
