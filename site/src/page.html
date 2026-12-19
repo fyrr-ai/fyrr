@@ -52,11 +52,12 @@
   .pillars b { display: block; font-weight: 400; font-size: 22px; line-height: 28px; letter-spacing: -.02em; color: var(--fg); }
   .pillars .panel__body > span { display: block; margin-top: 14px; font-size: 15px; line-height: 22px; color: var(--fg-muted); }
 
-  /* performance: a search that answers in 16 ms, and the leaderboard as anonymous columns */
+  /* performance: figures checked against site/data/compare-results.json (docs/figures.toml) */
   .perf2 { align-items: stretch; }
   .cost3 { grid-column: 1 / -1; }
   .lat2 .rows { row-gap: 18px; margin-top: 8px; }
   .lat2 .bar { height: 16px; }
+  .perf2__note { margin-top: 20px; font-size: 12px; line-height: 16px; color: var(--fg-dim); }
   .cost3 .panel__body { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 24px 72px; }
   .cost3__text { display: flex; flex-direction: column; justify-content: space-between; gap: 16px; }
   .cost3__facts { margin: 0; }
@@ -91,13 +92,6 @@
   }
   .ranks2__head { margin-bottom: 24px; font-size: 20px; line-height: 28px; letter-spacing: -.02em; color: var(--fg); }
   .ranks2__head b { font-weight: 400; color: var(--yellow); }
-  .ranks2__cols { display: flex; align-items: flex-end; gap: 2px; height: 110px; }
-  .ranks2__cols i { position: relative; flex: 1; height: var(--h); background: repeating-conic-gradient(#3d3d3d 0 25%, transparent 0 50%) 0 0 / 4px 4px; }
-  .ranks2__cols i.is-fyrr { background: linear-gradient(0deg, var(--yellow) 70%, transparent 100%), repeating-conic-gradient(var(--yellow) 0 25%, transparent 0 50%) 0 0 / 4px 4px; }
-  .ranks2__cols i.is-fyrr span { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); padding: 2px 6px; background: var(--yellow); color: #000; font-size: 10px; line-height: 14px; font-style: normal; letter-spacing: .08em; text-transform: uppercase; }
-  .ranks2__axis { display: flex; justify-content: space-between; margin-top: 8px; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--fg-dim); }
-  .js .rv .ranks2__cols i { transform: scaleY(0); transform-origin: 50% 100%; }
-  .js .rv.is-in .ranks2__cols i { transform: none; transition: transform .8s cubic-bezier(.2, .7, .2, 1); }
 
   /* deploy your way */
   .ways b { display: block; font-weight: 400; font-size: 15px; line-height: 22px; color: var(--fg-muted); }
@@ -263,7 +257,7 @@
   <div class="wrap">
     <div class="head rv">
       <p class="eyebrow">Performance</p>
-      <h2 class="title">16 milliseconds.<br>Among the best results.</h2>
+      <h2 class="title">15 milliseconds.<br>95% recall@10.</h2>
       <p class="sub">Fast enough for an agent to search at every step. Accurate enough to trust what comes back.</p>
     </div>
     <div class="stage stage--wide rv">
@@ -272,20 +266,25 @@
         <figure class="panel lat2">
           <figcaption class="panel__bar"><span>Search latency</span><span>lower is better</span></figcaption>
           <div class="panel__body">
-            <p class="ranks2__head"><b>16 ms</b> median. Six searches in a blink.</p>
+            <p class="ranks2__head"><b>15 ms</b> median for a repeated search.</p>
             <div class="rows">
-              <span class="is-fyrr">fyrr median</span><div class="bar bar--fyrr"><i style="--w:16%"></i></div><b class="is-fyrr">16 ms</b>
-              <span class="is-fyrr">fyrr p95</span><div class="bar bar--fyrr"><i style="--w:25%"></i></div><b class="is-fyrr">25 ms</b>
-              <span>A blink of an eye</span><div class="bar"><i style="--w:100%"></i></div><b>100 ms</b>
+              <span class="is-fyrr">Repeated, median</span><div class="bar bar--fyrr"><i style="--w:5%"></i></div><b class="is-fyrr">15 ms</b>
+              <span class="is-fyrr">Repeated, p95</span><div class="bar bar--fyrr"><i style="--w:6%"></i></div><b class="is-fyrr">18 ms</b>
+              <span>First ask, median</span><div class="bar"><i style="--w:88%"></i></div><b>263 ms</b>
             </div>
+            <p class="perf2__note">A first ask waits for the embedding provider. 20,000 documents on local storage, 250 searches each, one client. <a href="/compare#provenance">Date, commit and hardware</a>.</p>
           </div>
         </figure>
-        <figure class="panel ranks2">
-          <figcaption class="panel__bar"><span>EnterpriseRAG-Bench</span><span>vs 43 systems</span></figcaption>
+        <figure class="panel lat2">
+          <figcaption class="panel__bar"><span>EnterpriseRAG-Bench</span><span>higher is better</span></figcaption>
           <div class="panel__body">
-            <p class="ranks2__head"><b>90+</b> score. Among the best tested.</p>
-            <div class="ranks2__cols" aria-label="Overall scores of 44 search systems, highest first; fyrr is near the top."><i style="--h:93.24%"></i><i style="--h:92.74%"></i><i class="is-fyrr" style="--h:92.7%" data-placeholder="quality"><span>fyrr</span></i><i style="--h:92.64%"></i><i style="--h:91.48%"></i><i style="--h:90.91%"></i><i style="--h:88.53%"></i><i style="--h:88.26%"></i><i style="--h:87.16%"></i><i style="--h:86.58%"></i><i style="--h:81.5%"></i><i style="--h:80.46%"></i><i style="--h:80.34%"></i><i style="--h:80.26%"></i><i style="--h:80.13%"></i><i style="--h:78.48%"></i><i style="--h:77.19%"></i><i style="--h:76.79%"></i><i style="--h:76.73%"></i><i style="--h:75.92%"></i><i style="--h:73.11%"></i><i style="--h:71.9%"></i><i style="--h:70.31%"></i><i style="--h:68.22%"></i><i style="--h:65.61%"></i><i style="--h:63.27%"></i><i style="--h:61.03%"></i><i style="--h:52.63%"></i><i style="--h:50.6%"></i><i style="--h:50.24%"></i><i style="--h:48.96%"></i><i style="--h:48.42%"></i><i style="--h:44.74%"></i><i style="--h:42.04%"></i><i style="--h:41.87%"></i><i style="--h:40.01%"></i><i style="--h:37.73%"></i><i style="--h:37.72%"></i><i style="--h:35.58%"></i><i style="--h:34.48%"></i><i style="--h:33.93%"></i><i style="--h:27.2%"></i><i style="--h:24.98%"></i><i style="--h:24.89%"></i></div>
-            <div class="ranks2__axis"><span>best</span><span>worst</span></div>
+            <p class="ranks2__head"><b>94.8%</b> recall@10. The right documents in the top ten.</p>
+            <div class="rows">
+              <span class="is-fyrr">fyrr</span><div class="bar bar--fyrr"><i style="--w:94.8%"></i></div><b class="is-fyrr">94.8%</b>
+              <span>Other A</span><div class="bar"><i style="--w:94.5%"></i></div><b>94.5%</b>
+              <span>Other B</span><div class="bar"><i style="--w:89.5%"></i></div><b>89.5%</b>
+            </div>
+            <p class="perf2__note">235 questions over 20,000 documents. <a href="/compare">Each system, its version and source</a>.</p>
           </div>
         </figure>
         <figure class="panel cost3">
@@ -297,16 +296,16 @@
                 <div><dt>Personal</dt><dd>fyrr runs as an MCP server on your laptop. No login.</dd></div>
                 <div><dt>Team</dt><dd>The same on each teammate&rsquo;s laptop, one shared index. No login.</dd></div>
                 <div><dt>Company</dt><dd>One shared fyrr server with company login.</dd></div>
-                <div><dt>Others</dt><dd>Two popular self-hosted alternatives, as they ship.</dd></div>
+                <div><dt>Others</dt><dd>Two self-hosted alternatives, as measured in the <a href="/compare">comparison</a>.</dd></div>
               </dl>
             </div>
             <div class="cost3__chart">
-              <div class="cost3__cols" aria-label="Always-on services besides storage: fyrr for one person 0, for a team 0, for a company 1; two popular self-hosted alternatives 10 and 15.">
+              <div class="cost3__cols" aria-label="Always-on services besides storage: fyrr for one person 0, for a team 0, for a company 1; two self-hosted alternatives, as measured in the comparison, 12 and 8.">
                 <div class="cost3__col is-fyrr"><b>0</b><span>fyrr <br>personal</span></div>
                 <div class="cost3__col is-fyrr"><b>0</b><span>fyrr <br>team</span></div>
                 <div class="cost3__col is-fyrr"><b>1</b><i style="--n:1"></i><span>fyrr <br>company</span></div>
-                <div class="cost3__col"><b>10</b><i style="--n:10"></i><span>Other <br>A</span></div>
-                <div class="cost3__col"><b>15</b><i style="--n:15"></i><span>Other <br>B</span></div>
+                <div class="cost3__col"><b>12</b><i style="--n:12"></i><span>Other <br>A</span></div>
+                <div class="cost3__col"><b>8</b><i style="--n:8"></i><span>Other <br>B</span></div>
               </div>
               <p class="cost3__unit">Always-on services besides storage</p>
             </div>

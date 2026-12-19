@@ -66,13 +66,17 @@ words and gets only what they are allowed to read.
 Connectors for local files, Google Drive, Notion, GitHub, Slack and Jira; a
 Python SDK lets you [write your own](docs/connectors/authoring.md).
 
-## 16 milliseconds. Among the best results.
+## 15 milliseconds. 95% recall@10.
 
-Fast enough for an agent to search at every step: a 16 ms median search, 25 ms
-at p95. Accurate enough to trust what comes back: a 90+ score on
-EnterpriseRAG-Bench, among the best of 43 systems tested. The
-[open comparison](https://fyrr.dev/compare) measures quality, latency, ingest
-and running cost against self-hosted alternatives, with its full protocol.
+Fast enough for an agent to search at every step: a repeated search answers in
+15 ms at the median and 18 ms at p95; a first ask, which waits for the
+embedding provider, in 263 ms. Accurate enough to trust what comes back: on
+EnterpriseRAG-Bench, 94.8% recall@10 over 235 questions. Measured on 20,000
+documents on local storage, 250 searches each, one client
+([results](site/data/compare-results.json), with the date, commit and
+hardware). The [open comparison](https://fyrr.dev/compare) measures quality,
+latency, ingest and running cost against self-hosted alternatives, with its
+full protocol.
 
 ## No database. Just a bucket.
 
