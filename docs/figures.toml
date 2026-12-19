@@ -1,0 +1,156 @@
+# Every published performance figure and the committed results file it comes
+# from. `scripts/check-docs` fails when a figure differs from its file, when the
+# file is missing, when the file does not record a field below, or when its
+# commit is not in the history.
+#
+# [results."PATH"]: where in the JSON file the run records its date, fyrr
+# commit, hardware, storage and corpus size, and its named values. A value at
+# `....value` must have a sibling `n`, the sample count.
+# Selectors: `a.b[3].c` indexes a list, `a[k=v,k2=v2]` picks its one element
+# with those fields.
+#
+# [[figure]]: `text` occurs in `doc` with each `{}` replaced by one entry of
+# `values`, in order: a name, or `{ at = NAME, format = SPEC, scale = X }`
+# (Python format spec, default `,.0f`). README.md and site/src/*.html may state
+# no other figure in ms, seconds, %, bytes or dollars, but for a
+# [[requirement]], which states a requirement, not a measurement.
+
+[results."site/data/compare-results.json"]
+date = "systems[id=fyrr,variant=default].date"
+commit = "systems[id=fyrr,variant=default].version.commit"
+hardware = "website.hardware.cpu_model"
+storage = "systems[id=fyrr,variant=default].footprint.monthly_cost_estimate.notes[5]"
+corpus = "benchmark.documents"
+
+[results."site/data/compare-results.json".values]
+documents = "benchmark.documents"
+repeat_p50 = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.value"
+repeat_p95 = "systems[id=fyrr,variant=default].metrics.warm_c1_p95_ms.value"
+searches = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.n"
+first_ask_p50 = "systems[id=fyrr,variant=default].metrics.first_ask_c1_p50_ms.value"
+recall = "systems[id=fyrr,variant=default].metrics.recall_at_10.value"
+questions = "systems[id=fyrr,variant=default].metrics.recall_at_10.n"
+other_a_recall = "systems[id=onyx,variant=default].metrics.recall_at_10.value"
+other_b_recall = "systems[id=pipeshub,variant=parallel-partitions].metrics.recall_at_10.value"
+services = "systems[id=fyrr,variant=default].metrics.service_count.value"
+other_a_services = "systems[id=onyx,variant=default].metrics.service_count.value"
+other_b_services = "systems[id=pipeshub,variant=parallel-partitions].metrics.service_count.value"
+
+[[figure]]
+doc = "README.md"
+results = "site/data/compare-results.json"
+text = "## {} milliseconds. {} recall@10."
+values = ["repeat_p50", { at = "recall", format = ".0%" }]
+
+[[figure]]
+doc = "README.md"
+results = "site/data/compare-results.json"
+text = "a repeated search answers in {} ms at the median and {} ms at p95; a first ask, which waits for the embedding provider, in {} ms."
+values = ["repeat_p50", "repeat_p95", "first_ask_p50"]
+
+[[figure]]
+doc = "README.md"
+results = "site/data/compare-results.json"
+text = "{} recall@10 over {} questions."
+values = [{ at = "recall", format = ".1%" }, "questions"]
+
+[[figure]]
+doc = "README.md"
+results = "site/data/compare-results.json"
+text = "Measured on {} documents on local storage, {} searches each"
+values = ["documents", "searches"]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = "{} milliseconds.<br>{} recall@10."
+values = ["repeat_p50", { at = "recall", format = ".0%" }]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = "<b>{} ms</b> median for a repeated search."
+values = ["repeat_p50"]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = '>Repeated, median</span><div class="bar bar--fyrr"><i style="--w:{}%"></i></div><b class="is-fyrr">{} ms</b>'
+values = [{ at = "repeat_p50", scale = 0.3333 }, "repeat_p50"]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = '>Repeated, p95</span><div class="bar bar--fyrr"><i style="--w:{}%"></i></div><b class="is-fyrr">{} ms</b>'
+values = [{ at = "repeat_p95", scale = 0.3333 }, "repeat_p95"]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = '>First ask, median</span><div class="bar"><i style="--w:{}%"></i></div><b>{} ms</b>'
+values = [{ at = "first_ask_p50", scale = 0.3333 }, "first_ask_p50"]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = "{} documents on local storage, {} searches each"
+values = ["documents", "searches"]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = "<b>{}</b> recall@10."
+values = [{ at = "recall", format = ".1%" }]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = '>fyrr</span><div class="bar bar--fyrr"><i style="--w:{}"></i></div><b class="is-fyrr">{}</b>'
+values = [{ at = "recall", format = ".1%" }, { at = "recall", format = ".1%" }]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = '>Other A</span><div class="bar"><i style="--w:{}"></i></div><b>{}</b>'
+values = [{ at = "other_a_recall", format = ".1%" }, { at = "other_a_recall", format = ".1%" }]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = '>Other B</span><div class="bar"><i style="--w:{}"></i></div><b>{}</b>'
+values = [{ at = "other_b_recall", format = ".1%" }, { at = "other_b_recall", format = ".1%" }]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = "{} questions over {} documents."
+values = ["questions", "documents"]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = "for a company {}; two self-hosted alternatives, as measured in the comparison, {} and {}."
+values = ["services", "other_a_services", "other_b_services"]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = '<b>{}</b><i style="--n:{}"></i><span>fyrr <br>company</span>'
+values = ["services", "services"]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = '<b>{}</b><i style="--n:{}"></i><span>Other <br>A</span>'
+values = ["other_a_services", "other_a_services"]
+
+[[figure]]
+doc = "site/src/page.html"
+results = "site/data/compare-results.json"
+text = '<b>{}</b><i style="--n:{}"></i><span>Other <br>B</span>'
+values = ["other_b_services", "other_b_services"]
+
+# A figure that states a requirement, not a measurement.
+[[requirement]]
+doc = "README.md"
+text = "about 10 GiB free"
