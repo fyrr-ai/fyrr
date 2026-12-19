@@ -397,6 +397,18 @@ pub(crate) async fn content(
             .filter(|d| d.patch.is_some() && d.intent != DocumentIntent::Delete)
             .map(|d| d.root_id.clone())
             .collect(),
+        // Only look further ahead for a request of unconditional API
+        // patches. A mixed request can skip most of its patches.
+        page_size: if api
+            && documents.len() > PATCH_PAGE
+            && documents
+                .iter()
+                .all(|d| d.intent == DocumentIntent::Patch && d.condition.is_none())
+        {
+            API_PATCH_PAGE
+        } else {
+            PATCH_PAGE
+        },
         next: 0,
         page: BTreeMap::new(),
     };
@@ -823,6 +835,9 @@ async fn matching(
 /// The roots that patches read, in the order of the documents, whose stored rows
 /// are read a page of roots at a time.
 const PATCH_PAGE: usize = 32;
+/// Leave 32 KiB per root on average in a 64 MiB step, enough for a full
+/// API text and a 3072-dimensional f32 vector with room for metadata.
+const API_PATCH_PAGE: usize = 2048;
 
 /// The stored rows of a root of the page held.
 enum Held {
@@ -833,13 +848,13 @@ enum Held {
     Alone,
 }
 
-/// The stored rows of the roots that patches read: one scan reads those of a page
-/// of [`PATCH_PAGE`] roots, in steps, unless they are more than the envelope can
-/// still hold.
+/// One scan reads a page of roots in steps. A page that does not fit
+/// falls back to smaller pages, then to reading each root separately.
 struct Patched<'a> {
     dataset: &'a Dataset,
     source: &'a str,
     roots: Vec<String>,
+    page_size: usize,
     /// Where the page after the one held starts.
     next: usize,
     /// The roots of the page held that were not taken yet.
@@ -855,10 +870,18 @@ impl Patched<'_> {
                 .map(|at| at + self.next)
                 .or_else(|| self.roots.iter().position(|r| r == root))
                 .ok_or(WriterError::ChangedRowsInvalid)?;
-            let end = (at + PATCH_PAGE).min(self.roots.len());
+            let mut end = (at + self.page_size).min(self.roots.len());
             // What the page held of roots that were not taken is let go first.
             self.page.clear();
             self.page = self.read(config, held, &self.roots[at..end]).await?;
+            if end - at > PATCH_PAGE && matches!(self.page.get(root), Some(Held::Alone)) {
+                // A large page did not fit. Keep the small pages for the rest
+                // of this envelope so one miss cannot force thousands of scans.
+                self.page.clear();
+                self.page_size = PATCH_PAGE;
+                end = at + PATCH_PAGE;
+                self.page = self.read(config, held, &self.roots[at..end]).await?;
+            }
             self.next = end;
         }
         match self.page.remove(root) {
@@ -904,6 +927,13 @@ impl Patched<'_> {
                 .as_u64()
                 .saturating_sub(held.1),
         );
+        // Limit speculative reads to one step's bytes. A small page
+        // still has the full remaining envelope budget.
+        let room = if roots.len() > PATCH_PAGE {
+            (room.0, room.1.min(STEP_BYTES))
+        } else {
+            room
+        };
         // The rows and bytes read, as `hold_rows` counts them: the overhead of
         // rows once.
         let mut read = (0u64, crate::apply::ROW_OVERHEAD_BYTES);
@@ -1335,7 +1365,7 @@ mod tests {
     /// is read: one page of stored rows at a time. Each root taken has its own rows.
     #[tokio::test]
     async fn a_page_of_patched_roots_is_let_go_before_the_next_is_read() {
-        let (config, storage) = crate::lease::tests::local_config("patch-pages");
+        let (mut config, storage) = crate::lease::tests::local_config("patch-pages");
         let schema = Arc::new(Schema::new(vec![
             Field::new("source_id", DataType::Utf8, false),
             Field::new("root_id", DataType::Utf8, false),
@@ -1366,6 +1396,7 @@ mod tests {
             dataset: &dataset,
             source: "s",
             roots: roots.clone(),
+            page_size: PATCH_PAGE,
             next: 0,
             page: BTreeMap::new(),
         };
@@ -1377,6 +1408,23 @@ mod tests {
             assert!(taken.iter().all(|id| id == Some(root.as_str())), "{root}");
         }
         assert_eq!(patched.page.len(), PATCH_PAGE - 1);
+        // The large read cannot fit, but each small page can. Leave
+        // exactly enough room for the first page's two rows per root.
+        patched.next = 0;
+        patched.page.clear();
+        patched.page_size = API_PATCH_PAGE;
+        let held = (fyrr_storage::group_max_rows() - 2 * PATCH_PAGE as u64, 0);
+        let rows = patched.rows(&config, held, &roots[0]).await.unwrap();
+        assert_eq!(rows.num_rows(), 2);
+        assert_eq!(patched.page_size, PATCH_PAGE);
+        assert!(patched.page.values().all(|h| matches!(h, Held::Read(_))));
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(1);
+        let rows = patched
+            .rows(&config, held, &roots[PATCH_PAGE])
+            .await
+            .unwrap();
+        assert_eq!(rows.num_rows(), 2);
+        assert!(patched.page.values().all(|h| matches!(h, Held::Alone)));
         std::fs::remove_dir_all(storage).unwrap();
     }
 
@@ -1443,6 +1491,7 @@ mod tests {
             dataset: &dataset,
             source: "s",
             roots: roots.clone(),
+            page_size: PATCH_PAGE,
             next: 0,
             page: BTreeMap::new(),
         };
@@ -1506,6 +1555,7 @@ mod tests {
             dataset: &dataset,
             source: "s",
             roots: roots.clone(),
+            page_size: PATCH_PAGE,
             next: 0,
             page: BTreeMap::new(),
         };
@@ -1645,6 +1695,7 @@ mod tests {
             dataset: &dataset,
             source: fyrr_core::connector::API_SOURCE_ID,
             roots: vec!["r0".into()],
+            page_size: PATCH_PAGE,
             next: 0,
             page: BTreeMap::new(),
         };
@@ -1656,6 +1707,7 @@ mod tests {
             dataset: &dataset,
             source: fyrr_core::connector::API_SOURCE_ID,
             roots: vec!["r0".into()],
+            page_size: PATCH_PAGE,
             next: 1,
             page: BTreeMap::from([("r0".into(), Held::Alone)]),
         };

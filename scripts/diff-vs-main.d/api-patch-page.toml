@@ -1,0 +1,89 @@
+# A single filter patches the first document past the old 32-root
+# boundary along with all the others. Compare the published rows, the
+# match count and the storage reads of the patch.
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = false
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write", "admin"]
+[writer]
+threads = 2
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "seed"
+http = { method = "POST", want = 200, path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { settings = { attributes = { price = "float" } }, upserts = [
+  { id = "r0", text = "sample 0", vector = { "$vector" = 0 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r1", text = "sample 1", vector = { "$vector" = 1 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r2", text = "sample 2", vector = { "$vector" = 2 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r3", text = "sample 3", vector = { "$vector" = 3 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r4", text = "sample 4", vector = { "$vector" = 4 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r5", text = "sample 5", vector = { "$vector" = 5 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r6", text = "sample 6", vector = { "$vector" = 6 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r7", text = "sample 7", vector = { "$vector" = 7 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r8", text = "sample 8", vector = { "$vector" = 8 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r9", text = "sample 9", vector = { "$vector" = 9 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r10", text = "sample 10", vector = { "$vector" = 10 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r11", text = "sample 11", vector = { "$vector" = 11 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r12", text = "sample 12", vector = { "$vector" = 12 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r13", text = "sample 13", vector = { "$vector" = 13 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r14", text = "sample 14", vector = { "$vector" = 14 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r15", text = "sample 15", vector = { "$vector" = 15 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r16", text = "sample 16", vector = { "$vector" = 16 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r17", text = "sample 17", vector = { "$vector" = 17 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r18", text = "sample 18", vector = { "$vector" = 18 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r19", text = "sample 19", vector = { "$vector" = 19 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r20", text = "sample 20", vector = { "$vector" = 20 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r21", text = "sample 21", vector = { "$vector" = 21 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r22", text = "sample 22", vector = { "$vector" = 22 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r23", text = "sample 23", vector = { "$vector" = 23 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r24", text = "sample 24", vector = { "$vector" = 24 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r25", text = "sample 25", vector = { "$vector" = 25 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r26", text = "sample 26", vector = { "$vector" = 26 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r27", text = "sample 27", vector = { "$vector" = 27 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r28", text = "sample 28", vector = { "$vector" = 28 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r29", text = "sample 29", vector = { "$vector" = 29 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r30", text = "sample 30", vector = { "$vector" = 30 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r31", text = "sample 31", vector = { "$vector" = 31 }, price = 1.0, readers = ["grp:allow"] },
+  { id = "r32", text = "sample 32", vector = { "$vector" = 32 }, price = 1.0, readers = ["grp:allow"] },
+ ] } }
+
+[[step]]
+name = "patch all"
+http = { method = "POST", want = 200, path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patch_where = { filter = { field = "price", op = "eq", value = 1.0 }, set = { price = 2.0, readers = ["usr:x"] } } } }
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+requests = false
+snapshot_parts = ["settings", "rows"]
+
+[[expect]]
+match = '^patch all \| request GET ok dataset\.lance/data/\{hex\}\.lance: (18|15) -> 14$'
+why = "Reading 33 patched rows together saves four local data reads or one S3 read."
+
+[[expect]]
+match = '^patch all \| requests by kind GET dataset\.lance: (54 -> 50|44 -> 43)$'
+why = "The GET total falls by the same number of data reads."
