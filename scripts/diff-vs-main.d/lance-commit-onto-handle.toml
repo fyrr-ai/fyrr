@@ -43,7 +43,9 @@ snapshot = false
 name = "commit, read version gone"
 host = "commit"
 run = ["writer", "commit"]
-events = [{ phase = "before", method = "PUT", path = "/_transactions/", nth = 1, do = "delete", target = '_versions/23\.manifest$' }]
+# The first built-in indexes occupy twelve versions or two. On the former
+# layout both paths exist, so take the later read version.
+events = [{ phase = "before", method = "PUT", path = "/_transactions/", nth = 1, do = "delete", target = '_versions/(13|23)\.manifest$', pick = "last" }]
 
 [[expect]]
 match = '^(setup: commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 1 -> 0|(commit|commit again|commit, read version gone) \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 3 -> 2)$'
@@ -52,3 +54,39 @@ why = "The writer keeps the immutable manifest from each successful publication 
 [[expect]]
 match = '^(commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 10 -> 8|requests by kind GET dataset\.lance: 64 -> 62)|commit again \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 89 -> 86)|commit, read version gone \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 14 -> 10|requests by kind GET dataset\.lance: 112 -> 108))$'
 why = "Lance checks the format and the metric of each small vector segment with one download per index commit."
+
+[[expect]]
+match = '^(?:setup: commit|change a file|commit|change another file|commit again|change a third file|commit, read version gone) \| request (?:(?:GET|HEAD|PUT) ok|HEAD not_found) dataset\.lance/_(?:versions/\d+\.manifest|transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
+why = "Only the version in the object key moves. The per-method totals are checked separately."
+
+[[expect]]
+match = '^(?:change another file|change a third file|commit(?: again|, read version gone)?) \| request (?:GET|PUT) ok dataset\.lance/_deletions/0-(?:(?:19|21|23)-\{hex\}\.arrow: 1 -> 0|(?:9|11|13)-\{hex\}\.arrow: 0 -> 1)$'
+why = "Only the version in the object key moves. The per-method totals are checked separately."
+
+[[expect]]
+match = '^setup: commit \| request (?:(?:GET|PUT) ok dataset\.lance/_versions/latest_version_hint\.json: 19 -> 9|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: (?:37 -> 17|18 -> 8)|LIST ok dataset\.lance/_versions: 20 -> 10)$'
+why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
+
+[[expect]]
+match = '^setup: commit \| requests by kind (?:GET dataset\.lance: (?:135 -> 95|88 -> 58)|HEAD dataset\.lance: (?:93 -> 44|54 -> 25)|PUT dataset\.lance: (?:87 -> 57|68 -> 48)|LIST dataset\.lance: 21 -> 11)$'
+why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
+
+[[expect]]
+match = '^commit, read version gone \| events\[0\]: ("delete at before PUT namespaces/diff-fixture/dataset\.lance/_transactions/)23(-\{uuid\}\.txn") -> (?:\1)13\2$'
+why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
+
+[[expect]]
+match = '^setup: commit \| (?:state\.head\.content\.lance_version: 19 -> 9|state\.history: \["#1 v19( [^"]*")\] -> \["#1 v9\1\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )19(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)9(?P=pub))$'
+why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
+
+[[expect]]
+match = '^commit \| (?:state\.head\.content\.lance_version: 21 -> 11|state\.history: \["#1 v19( [^"]*"), "#2 v21( [^"]*")\] -> \["#1 v9\1, "#2 v11\2\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )21(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)11(?P=pub))$'
+why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
+
+[[expect]]
+match = '^commit again \| (?:state\.head\.content\.lance_version: 23 -> 13|state\.history: \["#1 v19( [^"]*"), "#2 v21( [^"]*"), "#3 v23( [^"]*")\] -> \["#1 v9\1, "#2 v11\2, "#3 v13\3\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )23(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)13(?P=pub))$'
+why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
+
+[[expect]]
+match = '^commit, read version gone \| (?:state\.head\.content\.lance_version: 25 -> 15|state\.history: \["#1 v19( [^"]*"), "#2 v21( [^"]*"), "#3 v23( [^"]*"), "#4 v25( [^"]*")\] -> \["#1 v9\1, "#2 v11\2, "#3 v13\3, "#4 v15\4\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )25(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)15(?P=pub))$'
+why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."

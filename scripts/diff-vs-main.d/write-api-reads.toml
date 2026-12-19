@@ -154,3 +154,23 @@ why = "The writer checks the live head and reuses the served manifest for the st
 [[expect]]
 match = '^((seed|plain) \| request GET ok policy/1-\{hex\}\.json: 3 -> 2|(infers|plain again) \| request GET ok policy/2-\{hex\}\.json: 3 -> 2|(seed|plain|plain again) \| requests by kind GET policy: 3 -> 2|infers \| requests by kind GET policy: 5 -> 4|creates a namespace \| (request GET ok namespaces/diff-created/policy/1-\{hex\}\.json: 3 -> 2|requests by kind GET namespaces: 68 -> 67))$'
 why = "The committer already read the same policy generation under this lease."
+
+[[expect]]
+match = '^(?:seed|creates a namespace) \| request (?:GET ok|PUT ok|HEAD not_found|LIST ok) (?:namespaces/diff-created/)?dataset\.lance/_versions(?:/latest_version_hint\.json: 12 -> 4|/\{hex\}\.manifest: (?:23 -> 7|11 -> 3)|: 13 -> 5)$'
+why = "A first API publication uses two built-in index commits instead of ten. Later versions move back by eight."
+
+[[expect]]
+match = '^seed \| requests by kind (?:GET dataset\.lance: (?:59 -> 27|43 -> 19)|HEAD dataset\.lance: (?:59 -> 20|34 -> 11)|PUT dataset\.lance: (?:53 -> 29|41 -> 25)|LIST dataset\.lance: 14 -> 6)$'
+why = "A first API publication uses two built-in index commits instead of ten. Later versions move back by eight."
+
+[[expect]]
+match = '^creates a namespace \| requests by kind (?:GET namespaces: (?:67 -> 35|51 -> 27)|HEAD namespaces: (?:59 -> 20|34 -> 11)|PUT namespaces: (?:60 -> 36|48 -> 32)|LIST namespaces: 15 -> 7)$'
+why = "A first API publication uses two built-in index commits instead of ten. Later versions move back by eight."
+
+[[expect]]
+match = '^status after a write \| request (?:GET|HEAD) ok dataset\.lance/_versions/(?:14\.manifest: [12] -> 0|6\.manifest: 0 -> [12])$'
+why = "Only the version in the object key moves. The per-method totals are checked separately."
+
+[[expect]]
+match = '^stop the writer \| (?:state\.head\.content\.lance_version: 20 -> 12|state\.history: \["#1 v12( [^"]*"), "#2 v14( [^"]*"), "#3 v15( [^"]*"), "#4 v17( [^"]*"), "#5 v19( [^"]*"), "#6 v20( [^"]*")\] -> \["#1 v4\1, "#2 v6\2, "#3 v7\3, "#4 v9\4, "#5 v11\5, "#6 v12\6\])$'
+why = "A first API publication uses two built-in index commits instead of ten. Later versions move back by eight."

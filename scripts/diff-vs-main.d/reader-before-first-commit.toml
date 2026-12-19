@@ -110,3 +110,19 @@ snapshot = false
 name = "stop the reader"
 stop = "reader"
 snapshot = false
+
+[[expect]]
+match = '^commit \| (?:state\.head\.content\.lance_version: 20 -> 10|state\.history: \["#1 v20( [^"]*")\] -> \["#1 v10\1\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )20(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)10(?P=pub))$'
+why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
+
+[[expect]]
+match = '^commit \| request (?:(?:GET|HEAD|PUT) ok|HEAD not_found) dataset\.lance/_(?:versions/\d+\.manifest|transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
+why = "Only the version in the object key moves. The per-method totals are checked separately."
+
+[[expect]]
+match = '^commit \| request (?:(?:GET|PUT) ok dataset\.lance/_versions/latest_version_hint\.json: 20 -> 10|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 39 -> 19)$'
+why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
+
+[[expect]]
+match = '^commit \| requests by kind (?:GET dataset\.lance: 185 -> 145|HEAD dataset\.lance: 99 -> 50|PUT dataset\.lance: 91 -> 61)$'
+why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."

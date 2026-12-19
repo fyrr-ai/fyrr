@@ -68,7 +68,9 @@ run = ["writer", "serve", "--jobs", "1"]
 ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
 events = [
   { phase = "after", method = "PUT", path = "/_versions/", do = "sleep", seconds = 2.5 },
-  { phase = "after", method = "PUT", path = '/_versions/17\.manifest$', do = "crash" },
+  # The earlier write adds its data and index versions. Crash on the next
+  # data version regardless of how many versions the seed used.
+  { phase = "after", method = "PUT", path = '/_versions/\d+\.manifest$', nth = 3, do = "crash" },
 ]
 snapshot = false
 
@@ -110,3 +112,23 @@ snapshot_parts = ["history","settings","rows"]
 [[expect]]
 match = '^stop observed writer \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 10 -> 8$'
 why = "The committer already read the same policy generation under this lease."
+
+[[expect]]
+match = '^stop observed writer \| request (?:(?:GET|HEAD|PUT) ok|HEAD not_found) dataset\.lance/_(?:versions/\d+\.manifest|transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
+why = "Only the version in the object key moves. The per-method totals are checked separately."
+
+[[expect]]
+match = '^stop observed writer \| events\[0\]: ("sleep at after PUT namespaces/diff-fixture/dataset\.lance/_versions/)13\.manifest" -> (?:\1)5\.manifest"$'
+why = "A first API publication uses two built-in index commits instead of ten. Later versions move back by eight."
+
+[[expect]]
+match = '^stop observed writer \| events\[1\]: ("crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/)15\.manifest" -> (?:\1)7\.manifest"$'
+why = "The third manifest after the seed still kills the writer after the first data commit of the waiting group."
+
+[[expect]]
+match = '^first \| (?:state\.head\.content\.lance_version: 12 -> 4|state\.history: \["#1 v12( [^"]*")\] -> \["#1 v4\1\])$'
+why = "A first API publication uses two built-in index commits instead of ten. Later versions move back by eight."
+
+[[expect]]
+match = '^(?:interrupted batch|stop observed writer) \| (?:state\.head\.content\.lance_version: 14 -> 6|state\.history: \["#1 v12( [^"]*"), "#2 v14( [^"]*")\] -> \["#1 v4\1, "#2 v6\2\])$'
+why = "A first API publication uses two built-in index commits instead of ten. Later versions move back by eight."
