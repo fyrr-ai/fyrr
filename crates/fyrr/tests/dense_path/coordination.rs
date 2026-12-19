@@ -790,6 +790,77 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
         );
         assert_eq!(pages.lock().unwrap().len(), requests, "{query}");
     }
+    let args = [
+        "writer",
+        "namespace",
+        "list",
+        "--prefix",
+        "item-",
+        "--page-size",
+        "1000",
+    ];
+    pages.lock().unwrap().clear();
+    let first = command(&listing_config, &args);
+    let mut found = Vec::new();
+    let cursor = api_keys::collect_page(&first, &mut found, 1000).unwrap();
+    let sibling = root.join("sibling-list.toml");
+    std::fs::write(
+        &sibling,
+        std::fs::read_to_string(&listing_config)
+            .unwrap()
+            .replace_exactly("name = \"dense-fixture\"", "name = \"another-primary\"", 1),
+    )
+    .unwrap();
+    let second = command(&sibling, &[&args[..], &["--cursor", cursor]].concat());
+    assert!(api_keys::collect_page(&second, &mut found, 1000).is_none());
+    assert_eq!(found, names);
+    assert_eq!(*pages.lock().unwrap(), [false, true]);
+    let clock = root.join("listing-clock");
+    std::fs::write(&clock, "901000").unwrap();
+    let expired = host_command(&listing_config)
+        .args(args)
+        .args(["--cursor", cursor])
+        .env("FYRR_TEST_CLOCK_FILE", clock)
+        .output()
+        .unwrap();
+    assert!(
+        !expired.status.success()
+            && String::from_utf8_lossy(&expired.stderr).contains("stale_cursor")
+    );
+    assert_eq!(*pages.lock().unwrap(), [false, true]);
+    let query = "?prefix=item-&page_size=1000";
+    assert_eq!(
+        api_keys::listed_by(&reader, &scoped.secret, &format!("{query}&cursor={cursor}"))
+            .await
+            .0,
+        409
+    );
+
+    // Skip the loose key equal to the prefix. The next one fills an empty page.
+    for loose in ["item-1", "item-1-"] {
+        store
+            .put(&prefix.clone().join(loose), vec![1].into())
+            .await
+            .unwrap();
+    }
+    let mut query = "?page_size=1".to_owned();
+    found.clear();
+    pages.lock().unwrap().clear();
+    for i in 0..6 {
+        let (status, page) = api_keys::listed_by(&reader, &scoped.secret, &query).await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(pages.lock().unwrap().len(), i + 1);
+        let next = api_keys::collect_page(&page, &mut found, 1);
+        if i == 0 {
+            assert!(found.is_empty());
+        }
+        if i == 5 {
+            assert!(next.is_none());
+        } else {
+            query = format!("?page_size=1&cursor={}", next.unwrap());
+        }
+    }
+    assert_eq!(found, names[1000..]);
     reader.stop().await;
     drop(guard);
 }

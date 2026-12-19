@@ -172,7 +172,12 @@ def test_iter_documents_pages_through_every_document(deployment: Deployment) -> 
         for tree in invalid:
             with pytest.raises(ValueError, match="pagination"):
                 next(client.iter_documents(namespace, filter=tree, page_size=1))
-        assert list(client.iter_namespaces(namespace)) == [namespace]
+        sibling = namespace + "-1"
+        client.write(sibling, rows(1))
+        pages = list(client.iter_namespace_pages(namespace, page_size=1))
+        assert all(len(page["namespaces"]) <= 1 for page in pages)
+        assert sorted(name for page in pages for name in page["namespaces"]) == [namespace, sibling]
+        assert list(client.iter_namespaces(namespace, page_size=1)) == [namespace, sibling]
 
 
 def test_error_answers_raise_with_status_and_code(deployment: Deployment) -> None:

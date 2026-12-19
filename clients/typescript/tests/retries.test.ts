@@ -380,37 +380,45 @@ test("a transport of the caller's gets any timeout of at least 1 ms", async () =
   }
 });
 
-/** A server that lists names by prefix and refuses more than `limit` (10,000 in fyrr). */
-function listing(existing: string[], limit: number): { transport: Transport } {
-  const transport: Transport = async (request) => {
-    const url = new URL(request.url);
-    assert.equal(url.pathname, "/v1/namespaces"); // the listing alone, no report
-    const matching = existing.filter((name) => name.startsWith(url.searchParams.get("prefix") ?? ""));
-    return matching.length > limit ? json({ error: "too_many_namespaces" }, 400) : json({ namespaces: matching });
-  };
-  return { transport };
-}
-
 async function collect<T>(items: AsyncIterable<T>): Promise<T[]> {
   const all: T[] = [];
   for await (const item of items) all.push(item);
   return all;
 }
 
-test("iterNamespaces lists each first character above the listing limit", async () => {
-  const existing = ["a1", "a2", "a3", "ab", "b", "c"];
-  assert.deepEqual(await collect(client(listing(existing, 4)).iterNamespaces()), existing);
-  assert.deepEqual(await collect(client(listing(existing, 10)).iterNamespaces()), existing);
+test("iterNamespaces sorts across pages and skips empty pages", async () => {
+  const fake = script(
+    json({ namespaces: ["a-1"], next_cursor: "x_Y-1" }),
+    json({ namespaces: [], next_cursor: "two" }),
+    json({ namespaces: ["a", "a0"] }),
+  );
+  assert.deepEqual(await collect(client(fake).iterNamespaces("a")), ["a", "a-1", "a0"]);
+  assert.deepEqual(
+    fake.seen.map(({ url }) => url),
+    ["", "&cursor=x_Y-1", "&cursor=two"].map((suffix) => `${READER}/v1/namespaces?prefix=a&page_size=1000${suffix}`),
+  );
 });
 
-test("iterNamespaces raises when a first character still overflows", async () => {
-  // The name "a" would be listed by no narrower prefix: no complete list can be promised.
-  const c = client(listing(["a", "a1", "a2", "b"], 2));
-  await assert.rejects(
-    collect(c.iterNamespaces()),
-    (error: unknown) => error instanceof FyrrError && error.code === "too_many_namespaces",
+test("namespace pages stream until a stale cursor", async () => {
+  const fake = script(
+    json({ error: "too_many_namespaces" }, 400),
+    json({ namespaces: [], next_cursor: "more" }),
+    json({ error: "stale_cursor" }, 409),
   );
-  assert.deepEqual(await collect(c.iterNamespaces("a1")), ["a1"]);
+  const c = client(fake);
+  await assert.rejects(c.listNamespaces(), { code: "too_many_namespaces" });
+  const pages = c.iterNamespacePages("", { pageSize: 1 });
+  const first = await pages.next();
+  assert.ok(!first.done);
+  assert.deepEqual(first.value.namespaces, []);
+  assert.equal(fake.seen.length, 2);
+  delete first.value.next_cursor;
+  await assert.rejects(pages.next(), { status: 409, code: "stale_cursor" });
+  for (const pageSize of [0, 1.5, 1001]) {
+    await assert.rejects(c.listNamespaces("", { pageSize }), /pageSize/);
+  }
+  await assert.rejects(c.listNamespaces("", { cursor: "more" }), /cursor requires pageSize/);
+  assert.deepEqual(fake.seen.map(({ url }) => new URL(url).search), ["", "?page_size=1", "?page_size=1&cursor=more"]);
 });
 
 test("iterNamespaces raises other errors", async () => {

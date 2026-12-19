@@ -55,8 +55,6 @@ RETRY_STATUSES = frozenset({408, 429, *range(500, 600)})
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout)
 # A request that is wrong, not unlucky: a repeat fails the same way.
 PERMANENT = (httpx.UnsupportedProtocol, httpx.LocalProtocolError)
-# The first character of a namespace name, in name order.
-FIRST_CHARACTERS = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
 class FyrrError(Exception):
@@ -121,8 +119,17 @@ class _Base:
             raise ValueError(f"this client has no {service}_url")
         return _Request(method, base + path, body, params, retry, timeout, empty_accepted)
 
-    def _list(self, prefix: str | None) -> _Request:
-        params = {"prefix": prefix} if prefix else None
+    def _list(self, prefix: str | None, page_size: int | None, cursor: str | None) -> _Request:
+        params = {"prefix": prefix} if prefix else {}
+        if page_size is not None:
+            _checked_number("page_size", page_size, positive=True, whole=True)
+            if page_size > 1000:
+                raise ValueError("page_size must be at most 1000")
+            params["page_size"] = str(page_size)
+        if cursor is not None:
+            if page_size is None:
+                raise ValueError("cursor requires page_size")
+            params["cursor"] = cursor
         return self._request("reader", "GET", "/v1/namespaces", params=params)
 
     def _describe(self, namespace: str) -> _Request:
@@ -383,28 +390,31 @@ class Client(_Base):
             time.sleep(delay)
             attempt += 1
 
-    def list_namespaces(self, prefix: str | None = None) -> NamespaceList:
-        """One call: the names that start with `prefix`, or `too_many_namespaces` above 10,000."""
-        return cast(NamespaceList, self._send(self._list(prefix)))
+    def list_namespaces(
+        self, prefix: str | None = None, *, page_size: int | None = None, cursor: str | None = None
+    ) -> NamespaceList:
+        """List up to 10,000 names in name order or request one page in storage order."""
+        return cast(NamespaceList, self._send(self._list(prefix, page_size, cursor)))
 
-    def iter_namespaces(self, prefix: str = "") -> Iterator[str]:
-        """Every name that starts with `prefix`, in name order.
+    def iter_namespace_pages(
+        self, prefix: str = "", *, page_size: int = 1000
+    ) -> Iterator[NamespaceList]:
+        """Stream pages in storage order, including empty pages, keeping one page at a time."""
+        cursor = None
+        while True:
+            page = self.list_namespaces(prefix, page_size=page_size, cursor=cursor)
+            cursor = page.get("next_cursor")
+            yield page
+            if cursor is None:
+                return
 
-        With more than 10,000 names the API refuses the listing, and the helper lists each first
-        character instead. A prefix that still matches more than 10,000 names raises the
-        server's `too_many_namespaces`: the name equal to that prefix could not be told from
-        its longer neighbours, so no complete list can be promised. Pass a longer `prefix`.
-        """
-        try:
-            names = self.list_namespaces(prefix)["namespaces"]
-        except FyrrError as error:
-            if error.code != "too_many_namespaces" or prefix:
-                raise
-        else:
-            yield from names
-            return
-        for first in FIRST_CHARACTERS:
-            yield from self.iter_namespaces(first)
+    def iter_namespaces(self, prefix: str = "", *, page_size: int = 1000) -> Iterator[str]:
+        """Buffer all matching names and yield them in name order."""
+        names: list[str] = []
+        for page in self.iter_namespace_pages(prefix, page_size=page_size):
+            names.extend(page["namespaces"])
+        names.sort()
+        yield from names
 
     def describe_namespace(self, namespace: str) -> NamespaceReport:
         return cast(NamespaceReport, self._send(self._describe(namespace)))
@@ -511,22 +521,34 @@ class AsyncClient(_Base):
             await asyncio.sleep(delay)
             attempt += 1
 
-    async def list_namespaces(self, prefix: str | None = None) -> NamespaceList:
-        return cast(NamespaceList, await self._send(self._list(prefix)))
+    async def list_namespaces(
+        self, prefix: str | None = None, *, page_size: int | None = None, cursor: str | None = None
+    ) -> NamespaceList:
+        """List up to 10,000 names in name order or request one page in storage order."""
+        return cast(NamespaceList, await self._send(self._list(prefix, page_size, cursor)))
 
-    async def iter_namespaces(self, prefix: str = "") -> AsyncIterator[str]:
-        try:
-            names = (await self.list_namespaces(prefix))["namespaces"]
-        except FyrrError as error:
-            if error.code != "too_many_namespaces" or prefix:
-                raise
-        else:
-            for name in names:
-                yield name
-            return
-        for first in FIRST_CHARACTERS:
-            async for name in self.iter_namespaces(first):
-                yield name
+    async def iter_namespace_pages(
+        self, prefix: str = "", *, page_size: int = 1000
+    ) -> AsyncIterator[NamespaceList]:
+        """Stream pages in storage order, including empty pages, keeping one page at a time."""
+        cursor = None
+        while True:
+            page = await self.list_namespaces(prefix, page_size=page_size, cursor=cursor)
+            cursor = page.get("next_cursor")
+            yield page
+            if cursor is None:
+                return
+
+    async def iter_namespaces(
+        self, prefix: str = "", *, page_size: int = 1000
+    ) -> AsyncIterator[str]:
+        """Buffer all matching names and yield them in name order."""
+        names: list[str] = []
+        async for page in self.iter_namespace_pages(prefix, page_size=page_size):
+            names.extend(page["namespaces"])
+        names.sort()
+        for name in names:
+            yield name
 
     async def describe_namespace(self, namespace: str) -> NamespaceReport:
         return cast(NamespaceReport, await self._send(self._describe(namespace)))

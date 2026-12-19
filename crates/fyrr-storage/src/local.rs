@@ -256,6 +256,29 @@ fn is_symlink(entry: &rustix::fs::Stat) -> bool {
     rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::Symlink
 }
 
+fn namespace_entry<'a>(
+    dir: &rustix::fs::Dir,
+    entry: &'a rustix::fs::DirEntry,
+    prefix: &str,
+) -> std::io::Result<Option<&'a str>> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    let Ok(name) = entry.file_name().to_str() else {
+        return Ok(None);
+    };
+    if !name.starts_with(prefix) || !fyrr_core::config::is_namespace_name(name) {
+        return Ok(None);
+    }
+    match entry.file_type() {
+        FileType::Directory => Ok(Some(name)),
+        FileType::Unknown => match statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(is_directory(&stat).then_some(name)),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        },
+        _ => Ok(None),
+    }
+}
+
 fn is_directory(entry: &rustix::fs::Stat) -> bool {
     rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::Directory
 }
@@ -1356,6 +1379,72 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Reopen the directory at a Linux getdents cookie. A changed directory
+    /// invalidates the cookie. Inspect at most 1,000 entries and one lookahead
+    /// even for a prefix with no matches.
+    pub(super) async fn public_page(
+        &self,
+        prefix: String,
+        size: usize,
+        cursor: Option<super::listing::DirectoryPosition>,
+    ) -> Result<Option<super::listing::Page>> {
+        use super::listing::{DirectoryPosition, Position};
+        self.listing(move |store, abandoned| {
+            let path = store.root_path.join("namespaces");
+            let failed = |error| failure(&path, error);
+            let root = store.root_directory().map_err(failed)?;
+            let directory = match Self::descend(&root, "namespaces", false) {
+                Ok(directory) => directory,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Ok(cursor.is_none().then_some((Vec::new(), None)));
+                }
+                Err(error) => return Err(failed(error)),
+            };
+            let identity = || {
+                directory
+                    .file
+                    .metadata()
+                    .map(|m| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+                    .map_err(failed)
+            };
+            let stamp = identity()?;
+            let mut dir =
+                rustix::fs::Dir::read_from(&directory.file).map_err(|e| failed(e.into()))?;
+            if let Some(position) = &cursor {
+                if position.stamp != stamp {
+                    return Ok(None);
+                }
+                dir.seek(position.offset).map_err(|e| failed(e.into()))?;
+            }
+            let mut names = Vec::new();
+            let mut next = None;
+            for i in 1..=1000 {
+                stop_if(abandoned)?;
+                let Some(entry) = dir.read() else { break };
+                let entry = entry.map_err(|e| failed(e.into()))?;
+                if let Some(name) = namespace_entry(&dir, &entry, &prefix).map_err(failed)? {
+                    names.push(name.to_owned());
+                }
+                if names.len() == size || i == 1000 {
+                    if dir
+                        .read()
+                        .transpose()
+                        .map_err(|e| failed(e.into()))?
+                        .is_some()
+                    {
+                        next = Some(Position::Local(DirectoryPosition {
+                            stamp,
+                            offset: entry.offset(),
+                        }));
+                    }
+                    break;
+                }
+            }
+            Ok((identity()? == stamp).then_some((names, next)))
+        })
+        .await
+    }
+
     /// One level only, through the held root. Keep the directory position and
     /// one name of lookahead so a full last page costs no extra listing.
     #[cfg(feature = "writer-support")]
@@ -1363,7 +1452,7 @@ impl LocalStore {
         &self,
         cursor: Option<NamespaceCursor>,
     ) -> Result<(Vec<String>, Option<NamespaceCursor>)> {
-        use rustix::fs::{Dir, FileType};
+        use rustix::fs::Dir;
         self.listing(move |store, abandoned| {
             let path = store.root_path.join("namespaces");
             let failed = |error| failure(&path, error);
@@ -1390,24 +1479,9 @@ impl LocalStore {
             while let Some(entry) = dir.read() {
                 stop_if(abandoned)?;
                 let entry = entry.map_err(|error| failed(error.into()))?;
-                let Ok(name) = entry.file_name().to_str() else {
+                let Some(name) = namespace_entry(&dir, &entry, "").map_err(failed)? else {
                     continue;
                 };
-                if !fyrr_core::config::is_namespace_name(name) {
-                    continue;
-                }
-                match entry.file_type() {
-                    FileType::Directory => {}
-                    FileType::Unknown => {
-                        let fd = dir.fd().map_err(|error| failed(error.into()))?;
-                        match rustix::fs::statat(fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-                            Ok(stat) if is_directory(&stat) => {}
-                            Ok(_) | Err(rustix::io::Errno::NOENT) => continue,
-                            Err(error) => return Err(failed(error.into())),
-                        }
-                    }
-                    _ => continue,
-                }
                 if names.len() == fyrr_core::limits::listing::MAX_NAMESPACES {
                     return Ok((names, Some((dir, name.to_owned()))));
                 }

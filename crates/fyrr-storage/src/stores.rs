@@ -48,23 +48,33 @@ pub fn namespace_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), 
     Ok((opened.store, opened.root))
 }
 
-/// Keep a read-only listing handle to the same S3 client. A dyn ObjectStore
+/// Keep a listing handle to the same local root or S3 client. A dyn ObjectStore
 /// can list a directory but cannot pass a partial name to ListObjectsV2.
 #[derive(Debug)]
 pub struct NamespaceStore {
     pub store: Arc<dyn ObjectStore>,
     pub root: Path,
-    pub listing: Option<S3NamespaceListing>,
+    pub listing: NamespaceListing,
 }
 
 #[derive(Clone, Debug)]
-pub struct S3NamespaceListing {
-    store: BuiltStore,
+pub struct NamespaceListing(pub(super) ListingBackend);
+
+#[derive(Clone, Debug)]
+pub(super) enum ListingBackend {
+    Local(local::LocalStore),
+    S3(BuiltStore),
 }
 
-impl S3NamespaceListing {
-    pub(super) fn client(&self) -> &dyn object_store::list::PaginatedListStore {
-        &self.store.0
+impl NamespaceListing {
+    pub fn is_s3(&self) -> bool {
+        matches!(self.0, ListingBackend::S3(_))
+    }
+    pub(super) fn s3(&self) -> Option<&dyn object_store::list::PaginatedListStore> {
+        match &self.0 {
+            ListingBackend::S3(built) => Some(&built.0),
+            ListingBackend::Local(_) => None,
+        }
     }
 }
 
@@ -77,13 +87,14 @@ pub fn namespace_store_with_listing(config: &Config) -> Result<NamespaceStore, S
                 .clone()
                 .join("namespaces")
                 .join(config.namespace.name.as_str());
+            let listing = NamespaceListing(ListingBackend::Local(store.clone()));
             let store: Arc<dyn ObjectStore> = Arc::new(store);
             #[cfg(feature = "test-store")]
             let store = test_store::boundary::wrap(store);
             Ok(NamespaceStore {
                 store: diagnostics::wrap(store, true, &root),
                 root,
-                listing: None,
+                listing,
             })
         }
         Some(StorageBackend::S3 { .. }) => {
@@ -95,7 +106,7 @@ pub fn namespace_store_with_listing(config: &Config) -> Result<NamespaceStore, S
             Ok(NamespaceStore {
                 store: diagnostics::wrap(store, false, &root),
                 root,
-                listing: Some(S3NamespaceListing { store: built }),
+                listing: NamespaceListing(ListingBackend::S3(built)),
             })
         }
         None => Err(StorageError::StorageConfigurationInvalid),

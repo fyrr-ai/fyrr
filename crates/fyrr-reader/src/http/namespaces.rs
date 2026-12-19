@@ -28,9 +28,9 @@ impl Served {
             reader.namespace.head_cache.clone(),
             api_keys,
         );
-        admission.s3_listing = reader
+        admission.listing = reader
             .namespace
-            .s3_listing
+            .listing
             .clone()
             .map(|listing| (listing, reader.namespace.mirror.clone()));
         Arc::new(admission)

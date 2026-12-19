@@ -159,11 +159,11 @@ pub async fn list_namespaces(
     store: &dyn ObjectStore,
     root: &Path,
     prefix: &str,
-    s3: Option<&super::S3NamespaceListing>,
+    listing: Option<&super::NamespaceListing>,
 ) -> Result<Vec<String>, StorageError> {
     let path = root.clone().join("namespaces");
-    let names: Vec<_> = if let Some(s3) = s3 {
-        let listing = s3_names(s3.client(), &path, prefix);
+    let names: Vec<_> = if let Some(s3) = listing.and_then(super::NamespaceListing::s3) {
+        let listing = s3_names(s3, &path, prefix);
         super::diagnostics::observe("LIST_DELIMITER", &path, false, listing)
             .await
             .map_err(|_| StorageError::StorageUnavailable)?

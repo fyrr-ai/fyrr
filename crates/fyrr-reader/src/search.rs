@@ -91,7 +91,7 @@ pub(crate) struct NamespaceResources {
     /// For opens and version checks. Workers wrap the backend with their own counters.
     pub(crate) control_store: Arc<dyn object_store::ObjectStore>,
     pub(crate) control_root: Path,
-    pub(crate) s3_listing: Option<S3NamespaceListing>,
+    pub(crate) listing: Option<NamespaceListing>,
     pub(crate) head_cache: HeadCache,
     pub(crate) policy_cache: ArtifactCache<PolicyArtifact>,
     pub(crate) identity_cache: ArtifactCache<IndexedIdentity>,

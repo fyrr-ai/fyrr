@@ -88,8 +88,8 @@ text per row. See the [write limits](https://github.com/fyrr-ai/fyrr/blob/main/d
 
 ## Methods
 
-`AsyncClient` has the same methods as coroutines, and `iter_namespaces` and
-`iter_documents` as async iterators:
+`AsyncClient` provides `iter_namespace_pages`, `iter_namespaces` and `iter_documents`
+as async iterators. Its other methods are coroutines.
 
 ```python
 async with AsyncClient(reader_url, writer_url, api_key=key) as client:
@@ -99,7 +99,7 @@ async with AsyncClient(reader_url, writer_url, api_key=key) as client:
 
 | Method | Route | Served by |
 | --- | --- | --- |
-| `list_namespaces(prefix=None)` | `GET /v1/namespaces` | reader |
+| `list_namespaces(prefix=None, *, page_size=None, cursor=None)` | `GET /v1/namespaces` | reader |
 | `describe_namespace(namespace)` | `GET /v1/namespaces/{namespace}` | reader |
 | `delete_namespace(namespace)` | `DELETE /v1/namespaces/{namespace}` | writer |
 | `query(namespace, request)` | `POST /v1/namespaces/{namespace}/query` | reader |
@@ -110,7 +110,8 @@ async with AsyncClient(reader_url, writer_url, api_key=key) as client:
 | `patch_namespace(namespace, request)` | `PATCH /v1/namespaces/{namespace}` | writer |
 | `issue_write_key(namespace)` | `POST /v1/namespaces/{namespace}/write-key` | writer |
 | `write(namespace, request)` | `POST /v1/namespaces/{namespace}/documents` | writer |
-| `iter_namespaces(prefix="")` | `GET /v1/namespaces`, narrowing the prefix | reader |
+| `iter_namespace_pages(prefix="", *, page_size=1000)` | `GET /v1/namespaces`, in storage order | reader |
+| `iter_namespaces(prefix="", *, page_size=1000)` | `GET /v1/namespaces`, sorted by name | reader |
 | `iter_documents(namespace, filter=None, page_size=1000, consistency=None)` | `query`, by the document key | reader |
 
 The key is stripped of surrounding whitespace, so one read from a file works;
@@ -204,12 +205,25 @@ narrows the scan. The filter can have up to 58 nodes in 15 levels. The iterator
 reserves six nodes and one level for the next page and rejects larger filters
 before reading the first page.
 
-`iter_namespaces` lists the names that start with `prefix` in name order. The
-API answers `too_many_namespaces` above 10,000 names; the helper then lists
-each first character instead. If one of those lists is still too long, the
-helper raises that error rather than return a list that may lack a name: the
-name equal to a prefix is listed by no narrower prefix. Give a longer `prefix`
-to list a part of the names.
+`iter_namespace_pages` streams matching namespaces in storage order. It yields
+each page, even an empty one, and follows `next_cursor` until the server omits it.
+For name order, `iter_namespaces` collects all matching names and sorts them
+before yielding the first. Both iterators default to 1000 names per page.
+Upgrade readers before using either iterator. Complete the export within
+15 minutes of the first page. If the cursor becomes stale, discard the
+partial export and restart. Keep namespace names stable during the export.
+
+```python
+for page in client.iter_namespace_pages("team-", page_size=100):
+    for name in page["namespaces"]:
+        print(name)
+```
+
+For one page, call `list_namespaces` with a `page_size` from 1 to 1000. To continue,
+pass `next_cursor` as `cursor` with the same prefix and page size. Omit the prefix
+or pass `""` to list all names. A stale cursor raises `FyrrError` with status 409
+and code `stale_cursor`. Without a page size or cursor, `list_namespaces` returns
+the sorted list in one request or raises `too_many_namespaces` above 10,000 names.
 
 ## Tests
 

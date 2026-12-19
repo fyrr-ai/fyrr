@@ -1196,9 +1196,7 @@ async fn prewarm(State(state): State<Arc<HttpState>>, mut request: Request) -> R
         Err(code) => error(StatusCode::SERVICE_UNAVAILABLE, code),
     }
 }
-/// `GET /v1/namespaces[?prefix=P]`: the names of the namespaces that start with
-/// `P` and with the `namespace_prefix` of the caller's key, in name order. The
-/// boundary has admitted the caller; the only query member is `prefix`.
+/// Page size opts into backend order. A continuation repeats that size.
 async fn list_namespaces(State(state): State<Arc<HttpState>>, request: Request) -> Response {
     let Some(subject) = request
         .extensions()
@@ -1206,19 +1204,45 @@ async fn list_namespaces(State(state): State<Arc<HttpState>>, request: Request) 
     else {
         unreachable!("the HTTP boundary authenticates a listing before routing it");
     };
-    let prefix = match request
-        .uri()
-        .query()
-        .map(|query| query.strip_prefix("prefix="))
-    {
-        None => None,
-        Some(Some(prefix)) if is_namespace_prefix(prefix) => Some(prefix),
-        Some(_) => return error(StatusCode::BAD_REQUEST, InvalidArgument),
-    };
-    match state.admission.namespaces(subject, prefix).await {
-        Ok(namespaces) => {
-            axum::Json(fyrr_core::http_api::NamespaceList { namespaces }).into_response()
+    let invalid = || error(StatusCode::BAD_REQUEST, InvalidArgument);
+    let (mut prefix, mut size, mut cursor) = (None, None, None);
+    if let Some(query) = request.uri().query() {
+        for pair in query.split('&') {
+            match pair.split_once('=') {
+                Some(("prefix", value)) if prefix.is_none() && is_namespace_prefix(value) => {
+                    prefix = Some(value);
+                }
+                Some(("page_size", value))
+                    if size.is_none() && value.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    let Ok(n @ 1..=1000) = value.parse::<u16>() else {
+                        return invalid();
+                    };
+                    size = Some(n);
+                }
+                Some(("cursor", value))
+                    if cursor.is_none()
+                        && (1..=4096).contains(&value.len())
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
+                {
+                    cursor = Some(value);
+                }
+                _ => return invalid(),
+            }
         }
+    }
+    if cursor.is_some() && size.is_none() {
+        return invalid();
+    }
+    match state
+        .admission
+        .namespaces(&state.config, subject, prefix, size, cursor)
+        .await
+    {
+        Ok(page) => axum::Json(page).into_response(),
+        Err(StaleCursor) => error(StatusCode::CONFLICT, StaleCursor),
         Err(TooManyNamespaces) => error(StatusCode::BAD_REQUEST, TooManyNamespaces),
         Err(StorageUnavailable) => error(StatusCode::SERVICE_UNAVAILABLE, StorageUnavailable),
         // A key removed since the boundary admitted it.

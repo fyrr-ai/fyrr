@@ -49,7 +49,7 @@ impl<'a> Hasher<'a> {
 
     /// The MAC of `value` in `kind` under the hashing key, scoped to `scope`: a
     /// namespace name, or empty for what every namespace of a deployment shares.
-    fn mac(
+    pub(super) fn mac(
         &self,
         scope: &str,
         kind: &str,

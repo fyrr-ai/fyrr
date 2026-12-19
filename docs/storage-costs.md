@@ -58,24 +58,39 @@ storage. Size the mirror to the namespace when searches are frequent.
 
 ## Namespace listings
 
-The [listing API](http-api.md#listing-namespaces) counts one logical listing
-in reader metrics. S3 charges for each page. The Python and TypeScript
-iterators retry an oversized unfiltered listing once per possible initial
-character. Each prefix now reads just its own S3 pages.
+The [listing API](http-api.md#namespace-pages) counts one logical listing
+in reader metrics. Each S3 page costs one LIST. With `page_size=1000`,
+each HTTP request reads one such page, including empty pages. Retries can
+add requests. A disjoint grant and query prefix needs no LIST. These counts
+exclude key checks and background version checks.
 
-The table counts requests at the HTTP and S3 boundaries on RustFS. The
-fixture had 10,000 names starting with `a`, then added one starting with
-`b`, then another starting with `a`. The last export stopped at
-`too_many_namespaces` because more than 10,000 names shared one initial.
+On RustFS, the Python client exported exactly the following names. Each
+fixture used either one initial (`a`) or names spread evenly across 26
+initials. A missing prefix in a populated bucket returned no names.
 
-| Names | Python client calls | S3 LIST before prefix filtering at S3 | S3 LIST now |
-| ---: | ---: | ---: | ---: |
-| 10,000 | 1 | 10 | 10 |
-| 10,001 | 37 | 407 | 56 |
-| 10,002 | 12 | 132 | 32 |
+| Matches | HTTP requests | S3 LIST requests |
+| ---: | ---: | ---: |
+| 0 | 1 | 1 |
+| 10,000 | 10 | 10 |
+| 10,001 | 11 | 11 |
 
-At 10,001 names the first listing takes 11 pages, the `a` listing takes
-10 and the other 35 initials take one each, including empty listings.
+On local storage the same runs took 11 requests each. A page inspects at
+most 1,000 directory entries plus one lookahead, including entries outside
+the prefix. Use the SDK page iterator to bound client memory. The sorted
+name iterator buffers all matching names.
+
+The previous client split oversized listings by initial. With 10,000
+names under `a` and one under `b`, that took 37 HTTP requests and 407 LISTs
+before S3 prefix filtering, or 56 LISTs with filtering. With 10,001 names
+under `a`, the split still failed. Cursors handle both distributions.
+
+On AWS S3 in `eu-west-1`, both 10,001-name exports took 11 HTTP
+requests and 11 LISTs. A counting proxy verified ten pages of 1,000
+prefixes followed by one page of one. In separate direct runs without
+the proxy, the Python client took 0.88 s for the single initial and
+0.91 s for the two initials. These are individual runs, not percentiles.
+The fixture used one published namespace and one placeholder object
+under each other name. Setup and cleanup are outside the counts.
 
 ## Probes and monitoring
 

@@ -9,6 +9,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- [Namespace pages](docs/http-api.md#namespace-pages) let HTTP, CLI, Python
+  and TypeScript callers list more than 10,000 names under one prefix.
+  Upgrade readers before using the new SDK iterators.
 - `[reader] mcp_format = "compact"` (default `"structured"`) cuts MCP token
   overhead for LLM agents by omitting `outputSchema` from `tools/list` and
   `structuredContent` from tool replies, returning concise plain text (with
