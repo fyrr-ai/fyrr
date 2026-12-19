@@ -240,6 +240,15 @@ impl<'a> ContentWork<'a> {
         // roots, and each envelope writes its own rows, as before.
         let mut roots = BTreeMap::<&str, Vec<String>>::new();
         let mut fragments = Vec::new();
+        // Lance keys the live store by its wrapper and resolved options.
+        // Ambient credentials are absent from that key.
+        let session = (config.namespace.settings.write_api.is_some()
+            && config.storage.access_key_id.is_some()
+            && matches!(
+                config.storage.backend(),
+                Some(fyrr_core::config::StorageBackend::S3 { .. })
+            ))
+        .then(|| ds.session());
         for run in crate::apply::StepState::runs(step) {
             lease.head().await?;
             let mut state = crate::apply::StepState::read(config, ds, run).await?;
@@ -275,7 +284,7 @@ impl<'a> ContentWork<'a> {
                     .entry(&envelope.source_id)
                     .or_default()
                     .extend(changed);
-                fragments.extend(crate::apply::write_rows(config, rows).await?);
+                fragments.extend(crate::apply::write_rows(config, rows, session.clone()).await?);
             }
         }
         roots.retain(|_, roots| !roots.is_empty());
