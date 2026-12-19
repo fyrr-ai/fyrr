@@ -577,8 +577,7 @@ async fn conditions_met(
     previous: &BTreeMap<String, DocumentState>,
 ) -> Result<BTreeMap<usize, Option<bool>>> {
     let mut met = BTreeMap::new();
-    // Each page names a root once: a match is told apart by its root.
-    let mut pages: Vec<BTreeMap<&str, (usize, String)>> = Vec::new();
+    let mut tests = Vec::new();
     for (at, document) in documents.iter().enumerate() {
         let Some(condition) = &document.condition else {
             continue;
@@ -595,21 +594,10 @@ async fn conditions_met(
             met.insert(at, None);
             continue;
         };
-        let root = document.root_id.as_str();
-        match pages.last_mut() {
-            Some(page) if page.len() < CONDITION_PAGE && !page.contains_key(root) => {
-                page.insert(root, (at, test));
-            }
-            _ => pages.push(BTreeMap::from([(root, (at, test))])),
-        }
+        tests.push((document.root_id.as_str(), at, test));
     }
-    for page in pages {
+    for (page, conditions) in condition_pages(&tests) {
         let roots: Vec<String> = page.keys().map(|root| (*root).to_owned()).collect();
-        let conditions = page
-            .iter()
-            .map(|(root, (_, condition))| format!("(root_id = {} AND ({condition}))", sql(root)))
-            .collect::<Vec<_>>()
-            .join(" OR ");
         let mut scan = dataset.scan();
         scan.project(&["root_id"])
             .map_err(|_| WriterError::ChangedRowsInvalid)?
@@ -630,8 +618,43 @@ async fn conditions_met(
     Ok(met)
 }
 
-/// The changes whose conditions one scan tests.
+/// Keep the disjunction of distinct conditions short. A shared predicate
+/// needs just the root list that a stored-state scan already accepts.
 const CONDITION_PAGE: usize = 256;
+
+fn condition_pages<'a>(
+    tests: &'a [(&'a str, usize, String)],
+) -> impl Iterator<Item = (BTreeMap<&'a str, (usize, &'a str)>, String)> {
+    let common = tests
+        .first()
+        .map(|(_, _, test)| test)
+        .filter(|first| tests.len() > 1 && tests.iter().all(|(_, _, test)| test == *first));
+    let limit = if common.is_some() {
+        PAGE_ROOTS
+    } else {
+        CONDITION_PAGE
+    };
+    let mut pending = tests.iter().peekable();
+    std::iter::from_fn(move || {
+        pending.peek()?;
+        let mut page = BTreeMap::new();
+        // One answer per root per scan, even if a later change names it again.
+        while page.len() < limit {
+            let Some((root, at, test)) = pending.next_if(|(root, _, _)| !page.contains_key(root))
+            else {
+                break;
+            };
+            page.insert(*root, (*at, test.as_str()));
+        }
+        let conditions = common.cloned().unwrap_or_else(|| {
+            page.iter()
+                .map(|(root, (_, test))| format!("(root_id = {} AND ({test}))", sql(root)))
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        });
+        Some((page, conditions))
+    })
+}
 
 /// Expand filters against the current dataset. As in [`matching`], the outer
 /// error aborts the commit and the inner error refuses only this envelope.
@@ -1190,6 +1213,23 @@ mod tests {
             .iter()
             .map(|root| change(root, DocumentIntent::Replace, condition("lt", 300)))
             .collect();
+        let repeated: Vec<_> = roots
+            .iter()
+            .enumerate()
+            .map(|(at, root)| (root.as_str(), at, "version < 300".to_owned()))
+            .collect();
+        let mut pages = condition_pages(&repeated);
+        let (page, predicate) = pages.next().unwrap();
+        assert_eq!(page.len(), stored);
+        assert_eq!(predicate, "version < 300");
+        assert!(pages.next().is_none());
+        let previous = roots
+            .iter()
+            .map(|root| (root.clone(), DocumentState::default()))
+            .collect();
+        let shared = conditions_met(&config, &dataset, "s", &documents, &previous)
+            .await
+            .unwrap();
         // Named again: `r001` is not 2, `r002` is.
         documents.push(change("r001", DocumentIntent::Replace, condition("eq", 2)));
         documents.push(change("r002", DocumentIntent::Replace, condition("eq", 2)));
@@ -1203,15 +1243,12 @@ mod tests {
                 .unwrap(),
         );
         documents.push(unknown);
-        let previous = roots
-            .iter()
-            .map(|root| (root.clone(), DocumentState::default()))
-            .collect();
         let met = conditions_met(&config, &dataset, "s", &documents, &previous)
             .await
             .unwrap();
         for (at, root) in roots.iter().enumerate() {
             assert_eq!(met[&at], Some(at < 300), "{root}");
+            assert_eq!(shared[&at], met[&at], "{root}");
         }
         assert_eq!(
             (stored..documents.len())

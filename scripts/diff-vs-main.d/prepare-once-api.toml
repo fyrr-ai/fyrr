@@ -75,6 +75,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", header
 name = "delete where"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { delete_where = { field = "price", op = "eq", value = 6.0 } } }
 
+# The same condition sees a matching value, a null and a deleted document.
+[[step]]
+name = "shared delete condition"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { deletes = ["a", "first", "b"], conditions = { a = { field = "price", op = "lt", value = 5 }, first = { field = "price", op = "lt", value = 5 }, b = { field = "price", op = "lt", value = 5 } } } }
+
 [[step]]
 name = "stop the writer"
 stop = "writer"
