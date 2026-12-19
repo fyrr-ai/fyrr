@@ -6,7 +6,8 @@
 >   differ. Transfer between S3 and compute in the same region is not billed.
 >   Storage (GB-months) and transfer out of the region are not covered.
 > - Counts are per namespace and per process. They are measured on the local
->   store of the CI tests unless marked as an estimate. A month is 30 days.
+>   store of the CI tests unless another backend or an estimate is specified.
+>   A month is 30 days.
 
 | Request | Price per 1,000 |
 | --- | --- |
@@ -51,6 +52,31 @@ reader checks at least every 30 s:
 | `1s` | 2,592,000 | $1.04 |
 | `10s` | 259,200 | $0.10 |
 | `30s` (default) | 86,400 | $0.03 |
+
+### Cold and warm reads on AWS S3
+
+On December 19, 2026, we ran the full development binary at `1c11fac09`
+against S3 Standard in `eu-west-1` with SSE-S3. We wrote one batch per
+namespace using the 128-dimensional vectors and text from
+[`bench-write`](../scripts/bench-write), opened a reader with an empty
+1 GiB mirror and fetched the last row with `consistency: "strong"`. A
+loopback proxy forwarded the reader's requests to S3 over HTTPS and
+counted response bodies, including background warming. Each file below
+exceeded the default 2 MiB threshold without changing the reader.
+
+| Rows | File | Object bytes | Range GETs (206) | Range sizes in bytes | Total bytes including one full GET |
+| ---: | --- | ---: | ---: | --- | ---: |
+| 12,000 | Lance data | 4,759,341 | 4 | 2 × 4,096, 8,192, 69,421 | 4,845,146 |
+| 50,000 | Lance data | 19,829,530 | 7 | 4,096, 4 × 8,192, 66,330, 196,608 | 20,129,332 |
+| 50,000 | Inverted index | 2,287,232 | 1 | 67,200 | 2,354,432 |
+
+From startup through `warm_ready`, the reader downloaded each of these
+files in full once in addition to the ranges. The ranges added 1.5–2.9%
+of the object size. Warming overlapped the first fetch, so the table
+cannot attribute all of that traffic to the query. In each namespace,
+ten more strong fetches returned the same row with zero further data or
+index GETs. They still made 20 conditional GETs (304, zero body bytes)
+for the head and API keys. These are counts from one run per size.
 
 A mirror smaller than the publication (`reader.mirror_max_bytes`) cannot keep
 every file, and searches that reach a file it does not hold read it from

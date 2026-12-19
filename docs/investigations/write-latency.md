@@ -36,7 +36,7 @@ document with the machine, storage and versions.
 
 Measured with the release build of this change (`fyrr 0.1.1`, full build) on **local storage** (`file://`, an XFS volume), on a 12th Gen Intel Core
 i9-12900H (20 logical CPUs, 31 GiB), Linux 7.0.0-43. Two complete runs agree;
-the table is the second. The S3 fixture is measured below; real S3 is not.
+the table is the second. The RustFS and AWS measurements follow below.
 
 | Rows per write | Writes | `write` p50 / p90 / p99 (ms) | `read` p50 / p90 / p99 (ms) | `total` p50 / p90 / p99 (ms) |
 | ---: | ---: | --- | --- | --- |
@@ -138,12 +138,54 @@ counts; the percentiles of a new run are over answered writes only. The
   after its first 49,999 rows were bound in 354 ms, against 53,983 ms for the
   write.
 
-## Real S3: not measured
+## Result on AWS S3
 
-No credentials for a real S3 bucket are configured for this repository: the
-`real S3:` rows of `scripts/ci` run against the same RustFS fixture
-(`scripts/s3-fixture`, started by `scenario_setup` for `backend: s3`), and
-neither the repository nor the environment of this run holds AWS credentials.
-`scripts/bench-write --storage s3` is ready for it (`FYRR_BENCH_S3_URI` and the
-AWS credential chain) but has not been run, so there is no real-S3 number here.
-The fixture numbers above must not be read as one.
+On December 19, 2026, we ran the full `scripts/bench-write --storage s3`
+plan on one EC2 `m7i.xlarge` in `eu-west-1` with an S3 Standard bucket
+in the same region (SSE-S3). The reader and writer ran on the same host
+(Intel Xeon Platinum 8488C, 4 logical CPUs, 15,700 MiB RAM, Linux
+7.0.0-1021-aws). We used the full development build of Fyrr 0.1.1 at
+`1c11fac09`, with symbols stripped for transfer. The remote report's
+commit field was empty. We verified the packaged scripts against that
+revision and the executable against its stripped cached build.
+
+All 1,055 timed writes returned the expected row count and all 1,055
+strong fetches found the last row. There were no timed-out writes.
+The benchmark used the default deadlines and supplied vectors. The
+different builds, revisions and hardware limit comparisons with the
+older runs above.
+
+| Rows per write | Writes | Write p50 / p90 / p99 (ms) | Strong fetch p50 / p90 / p99 (ms) | Total p50 / p90 / p99 (ms) |
+| ---: | ---: | --- | --- | --- |
+| 1 | 1,000 | 1,616 / 1,935 / 7,678 | 456 / 566 / 627 | 2,080 / 2,463 / 8,076 |
+| 1,000 | 50 | 1,563 / 1,714 / 2,013 | 453 / 547 / 567 | 2,015 / 2,228 / 2,540 |
+| 50,000 | 5 | 13,550 / 13,826 / 13,826 | 544 / 575 / 575 | 14,110 / 14,369 / 14,369 |
+
+Each percentile comes from its own samples. For 50 and 5 writes the
+p99 is the maximum. All five 50,000-row writes took over 10 seconds.
+The longest single-row write took 8.49 seconds. The writer reported
+one maintenance run in the single-row phase and none in the other phases.
+
+Mean object-store operations from Fyrr diagnostics follow. Writer counts
+are per write and reader counts are per strong fetch.
+
+| Rows | Writer GET | HEAD | LIST | PUT | Multipart create / part / complete | Reader GET |
+| ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 1 | 79.89 | 5.95 | 5.43 | 25.92 | 0 / 0 / 0 | 15.64 |
+| 1,000 | 66.20 | 5.40 | 5.04 | 25.00 | 0 / 0 / 0 | 16.90 |
+| 50,000 | 77.00 | 5.20 | 5.20 | 27.00 | 1 / 5 / 1 | 36.20 |
+
+Using [S3 Standard prices](../storage-costs.md), the operations above
+cost an estimated **$0.21** across the 1,055 timed writes and fetches.
+This counts each GET or HEAD at $0.0004 per thousand and each PUT, LIST
+or multipart operation at $0.005 per thousand. It excludes setup,
+cleanup, compute, storage and transfer. Only part of the
+[S3 access logs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ServerLogs.html)
+arrived before cleanup. Pagination and retries can raise the actual
+request count.
+
+After 1,000 single-row writes the served version had 27 fragments,
+26 vector index segments and 27 segments in each of the other nine indexes.
+With a 50,000-row request, the two refusal probes took a median 1,380 ms
+after scanning and 3,346 ms after binding (three samples each). Both
+measurements include transport and authorization.
