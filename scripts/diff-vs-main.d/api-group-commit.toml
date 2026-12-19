@@ -453,3 +453,7 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(eight: answer 0 \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 10 -> 9|stop the restarted writer \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 6 -> 5|mixed: answer 0 \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 11 -> 10)$'
 why = "The committer already read the same policy generation under this lease."
+
+[[expect]]
+match = '^(stop the restarted writer \| request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 9 -> 7|mixed: answer 0 \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 10 -> 8|requests by kind GET dataset\.lance: (141 -> 139|105 -> 103)))$'
+why = "The new segment's partition count shares its small index file across three reads."

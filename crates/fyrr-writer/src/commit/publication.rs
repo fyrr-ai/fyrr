@@ -1,9 +1,7 @@
 use super::*;
 use fyrr_core::attributes::{AttributeIndexes, StringIndex, indexes_present, possible_indexes};
 use fyrr_core::limits::{Json, digest_json};
-use lance::index::DatasetIndexInternalExt;
 use lance::table::format::IndexMetadata;
-use lance_index::metrics::NoOpMetricsCollector;
 
 /// What a publication records besides its dataset, head and lineage. The default
 /// applies no envelope, changes no rights, completes no maintenance, carries the
@@ -170,13 +168,8 @@ pub(crate) async fn write_manifest(
                 // The segment's own IVF model: no other segment is opened and no
                 // statistics are serialized.
                 None => {
-                    let segment = dataset
-                        .open_vector_index(column, &index.uuid, &NoOpMetricsCollector)
-                        .await?;
-                    Some(
-                        u32::try_from(segment.total_partitions())
-                            .map_err(|_| WriterError::IndexBuildFailed)?,
-                    )
+                    let count = crate::maintenance::partition_count(dataset, column, index).await?;
+                    Some(u32::try_from(count).map_err(|_| WriterError::IndexBuildFailed)?)
                 }
             }
         } else {
