@@ -1128,9 +1128,8 @@ async fn refuses_a_newer_manifest(worker: &Path, commit: &Path) {
     let path = object_store::path::Path::from(format!("{ns}/{manifest}"));
     let current = stored(commit).await;
     let mut newer = current.clone();
-    let version = current["schema_version"].as_str().unwrap();
-    let (major, minor) = version.split_once('.').unwrap();
-    newer["schema_version"] = format!("{major}.{}", minor.parse::<u16>().unwrap() + 1).into();
+    let version = fyrr_core::publication::MANIFEST_CONTRACT_VERSION;
+    newer["schema_version"] = format!("{}.{}", version.major, version.minor + 1).into();
     let put = async |manifest: &Value| {
         let bytes = serde_json::to_vec(manifest).unwrap();
         store.put(&path, bytes.into()).await.unwrap();

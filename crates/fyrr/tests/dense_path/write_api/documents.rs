@@ -125,7 +125,17 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
         .map(|i| i.name.as_str())
         .collect::<Vec<_>>();
     assert!(indexes.contains(&"root_id_idx"));
-    assert!(indexes.contains(&"updated_at_idx"));
+    for column in ["author", "project", "updated_at", "attributes"] {
+        assert!(
+            manifest
+                .stats
+                .empty_metadata
+                .as_ref()
+                .unwrap()
+                .proves_empty(column)
+        );
+        assert!(!indexes.contains(&format!("{column}_idx").as_str()));
+    }
     assert!(!indexes.contains(&"source_uri_idx"));
     assert!(!indexes.contains(&"record_id_idx"));
 

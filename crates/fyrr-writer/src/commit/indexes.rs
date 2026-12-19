@@ -51,10 +51,11 @@ pub(super) async fn build_indexes(
     lease: &LeaseGuard,
     dataset: &mut Dataset,
     lineage: &mut CommitLineage,
-    first: bool,
+    empty_metadata: Option<&fyrr_core::publication::EmptyMetadata>,
     previous_manifest: Option<&ContentManifest>,
     stage_timings: bool,
 ) -> Result<()> {
+    let first = previous_manifest.is_none();
     if !first {
         let start = std::time::Instant::now();
         crate::maintenance::append_indexes(config, lease, dataset, lineage).await?;
@@ -85,6 +86,9 @@ pub(super) async fn build_indexes(
     let fts = fts_params(config)?;
     for &(column, name, kind) in INDEXES {
         if (name == "fts_idx" && !fts_changed) || (name != "fts_idx" && !first) {
+            continue;
+        }
+        if first && empty_metadata.is_some_and(|proof| proof.proves_empty(column)) {
             continue;
         }
         // A write API document is one record and its URI is its root ID.

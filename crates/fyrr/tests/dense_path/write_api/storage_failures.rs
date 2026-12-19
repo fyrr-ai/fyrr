@@ -469,6 +469,12 @@ async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<Str
             .unwrap();
         only_deletion_files_are_flagged(version.manifest());
         let native = version.load_indices().await.unwrap();
+        // Every version, including maintenance and restore, carries the proof.
+        let proof = manifest.stats.empty_metadata.as_ref().unwrap();
+        for column in ["author", "project", "updated_at", "attributes"] {
+            assert!(proof.proves_empty(column));
+            assert!(!native.iter().any(|i| i.name == format!("{column}_idx")));
+        }
         let described = super::hosts::described_indexes(&version).await;
         for index in &manifest.indexes {
             let prefix = format!("_indices/{}/", index.uuid);
@@ -602,6 +608,14 @@ async fn identity_write_api_records_the_index_files_that_storage_lists_on_storag
     let copy = super::namespaces::elsewhere(&config, "copy", None);
     super::namespaces::copied(&config, &copy);
     publish_keys(&copy);
+    assert_eq!(
+        super::hosts::publication(&copy)
+            .await
+            .1
+            .stats
+            .empty_metadata,
+        before.stats.empty_metadata
+    );
     for config in [&config, &copy] {
         assert_eq!(success(config, &["writer", "verify"])["verified"], true);
         let found = hits(config, "bare");

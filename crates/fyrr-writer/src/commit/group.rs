@@ -263,13 +263,27 @@ pub(crate) async fn commit_as(
         stage(stage_timings, "listings", listings_start);
     }
     rejected.sort();
+    // Only Write API namespaces have a fixed empty connector vocabulary.
+    // Connector publications retain their indexes for the first populated row.
+    let empty_metadata = match &previous_manifest {
+        None => counted.empty_metadata,
+        Some(previous) => previous.stats.empty_metadata.clone().map(|mut proof| {
+            if let Some(changed) = counted.empty_metadata {
+                proof.author &= changed.author;
+                proof.project &= changed.project;
+                proof.updated_at &= changed.updated_at;
+                proof.attributes &= changed.attributes;
+            }
+            proof
+        }),
+    };
     if needs_index_build(content_changed, previous_manifest.as_ref(), config) {
         build_indexes(
             config,
             lease,
             &mut dataset,
             &mut lineage,
-            head.content.is_none(),
+            empty_metadata.as_ref(),
             previous_manifest.as_ref(),
             stage_timings,
         )
@@ -316,6 +330,7 @@ pub(crate) async fn commit_as(
         PublishOptions {
             applied: &applied,
             documents: counted.documents.as_ref(),
+            empty_metadata: empty_metadata.as_ref(),
             acl_changed,
             checked: read_by.as_ref().zip(previous_manifest.as_ref()),
             ..PublishOptions::default()

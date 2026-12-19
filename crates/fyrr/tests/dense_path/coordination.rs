@@ -952,6 +952,8 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
             .unwrap();
         let minor = if path.ends_with("head.json") {
             <fyrr_core::publication::ServingHead as fyrr_core::Contract>::VERSION.minor
+        } else if current.get("lance_version").is_some() {
+            fyrr_core::publication::MANIFEST_CONTRACT_VERSION.minor
         } else {
             minor.parse().unwrap()
         };
