@@ -6,12 +6,21 @@ use arrow_buffer::ArrowNativeType;
 use fyrr_core::config::Config;
 use lance::dataset::WriteParams;
 use lance::dataset::fragment::write::FragmentCreateBuilder;
+use lance::session::Session;
 use lance::table::format::Fragment;
+use std::sync::Arc;
 
 /// Writes `rows` in [`Steps`]: the caller stages them as one change of the
 /// dataset, so what it rewrites is never refused for its size.
-pub(crate) async fn write_rows(config: &Config, rows: Vec<RecordBatch>) -> Result<Vec<Fragment>> {
-    let mut steps = Steps::default();
+pub(crate) async fn write_rows(
+    config: &Config,
+    rows: Vec<RecordBatch>,
+    session: Option<Arc<Session>>,
+) -> Result<Vec<Fragment>> {
+    let mut steps = Steps {
+        session,
+        ..Default::default()
+    };
     for row in rows {
         steps.push(config, row).await?;
     }
@@ -19,12 +28,17 @@ pub(crate) async fn write_rows(config: &Config, rows: Vec<RecordBatch>) -> Resul
 }
 
 /// Writes `rows` as data files, unbounded: the caller bounds what it holds.
-async fn write_fragments(config: &Config, rows: Vec<RecordBatch>) -> Result<Vec<Fragment>> {
+async fn write_fragments(
+    config: &Config,
+    rows: Vec<RecordBatch>,
+    session: Option<Arc<Session>>,
+) -> Result<Vec<Fragment>> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
     let params = WriteParams {
         store_params: Some(crate::prepare::store_params(config)?),
+        session,
         ..Default::default()
     };
     // Rows with attribute columns and rows without (a document's marker) are
@@ -225,6 +239,7 @@ pub(crate) fn in_steps(
 /// strings over [`COLUMN_BYTES`], or of one row that is over them alone: the rows of
 /// a step not yet written, and the fragments of those written.
 pub(crate) struct Steps {
+    pub(super) session: Option<Arc<Session>>,
     pub(super) rows: Vec<RecordBatch>,
     pub(super) held: (u64, u64),
     /// The bytes of each column of strings held, and their bound.
@@ -236,6 +251,7 @@ pub(crate) struct Steps {
 impl Default for Steps {
     fn default() -> Self {
         Self {
+            session: None,
             rows: Vec::new(),
             held: (0, 0),
             columns: Vec::new(),
@@ -283,7 +299,8 @@ impl Steps {
                 self.held = (0, 0);
                 self.columns.fill(0);
                 let full = std::mem::take(&mut self.rows);
-                self.fragments.extend(write_fragments(config, full).await?);
+                self.fragments
+                    .extend(write_fragments(config, full, self.session.clone()).await?);
             }
             self.held = (self.held.0 + 1, self.held.1.saturating_add(bytes));
             for (held, size) in self.columns.iter_mut().zip(&sizes) {
@@ -305,7 +322,7 @@ impl Steps {
     /// Writes the step held and gives the fragments of every step.
     pub(crate) async fn finish(mut self, config: &Config) -> Result<Vec<Fragment>> {
         self.fragments
-            .extend(write_fragments(config, self.rows).await?);
+            .extend(write_fragments(config, self.rows, self.session).await?);
         Ok(self.fragments)
     }
 }

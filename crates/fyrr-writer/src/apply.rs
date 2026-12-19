@@ -161,7 +161,7 @@ pub(crate) async fn initial_deletes(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    write_rows(config, rows).await
+    write_rows(config, rows, None).await
 }
 
 pub fn complete_read(envelope: &PreparedEnvelope) -> bool {
@@ -616,9 +616,26 @@ mod tests {
         // the rows of an API envelope do.
         config.writer.commit.group_max_bytes =
             fyrr_core::units::ByteSize::bytes(ROW_OVERHEAD_BYTES + 2 * one + one / 2);
-        let mut steps = Steps::default();
-        steps.push(&config, batch).await.unwrap();
-        let fragments = steps.finish(&config).await.unwrap();
+        // A live store in the supplied session serves every fragment,
+        // including the last partial step.
+        fyrr_storage::written::enable();
+        let uri = fyrr_storage::dataset_uri(&config);
+        let session = Arc::new(lance::session::Session::default());
+        let registry = session.store_registry();
+        let (_store, _) = lance::io::ObjectStore::from_uri_and_params(
+            registry.clone(),
+            &uri,
+            &crate::prepare::store_params(&config).unwrap(),
+        )
+        .await
+        .unwrap();
+        let before = registry.stats();
+        let fragments = write_rows(&config, vec![batch], Some(session))
+            .await
+            .unwrap();
+        let after = registry.stats();
+        assert!(after.hits >= before.hits + 3, "{before:?} -> {after:?}");
+        assert_eq!(after.misses, before.misses);
         let sizes: Vec<_> = fragments.iter().map(|f| f.physical_rows.unwrap()).collect();
         assert_eq!(
             sizes,
