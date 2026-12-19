@@ -11,13 +11,12 @@ publish rights. If a write loses the lease, the pull cannot publish over
 the new holder. A stop cancels the read and lets a publication finish.
 Manual commands, schema changes and maintenance still need their own lease.
 
-With the same 4 s membership delay on both builds, the configured
-namespace's HTTP write took 7.01–7.03 s on `4bb6d0c4a` and 0.19–0.21 s
-with the shared lease. The other namespace's write took 0.19–0.25 s
-across both builds. These were three trials per build on local storage
-with the two writes in `serve-directory-pull-writes`. The service made
-377 storage requests instead of 383, including four head writes instead
-of six. Both builds published the same directory and documents.
+To compare, run the two writes in `serve-directory-pull-writes` on local
+storage with the same 4 s membership delay on `4bb6d0c4a` and on a build with
+the shared lease, three trials per build, and time the configured namespace's
+write, the other namespace's write and the service's storage requests. Both
+builds must publish the same directory and documents. Not yet measured: the
+earlier trials committed no results file.
 
 ## What makes a write wait
 
@@ -31,25 +30,21 @@ One second after service readiness, run `writer commit` and then
 namespace. Then send both document writes from the scenario concurrently.
 Time each HTTP call from send to response.
 
-| Delay per request | Commit exit | Sync exit | Write to configured namespace | Write to other namespace |
-| --- | ---: | ---: | ---: | ---: |
-| None | 0 | 0 | 0.88 s | 0.92 s |
-| 4 s | 75 | 75 | 7.38 s | 0.63 s |
-
-Both writes returned 200 in both trials. With the delay, both CLI commands
-reported `committer_busy`. These are single trials with an artificial delay.
+Not yet measured: these single trials committed no results file. With the
+delay, both CLI commands exit 75 and report `committer_busy` while the
+configured namespace's write waits for the pull; without it, both exit 0.
+Both writes return 200 either way.
 
 Repeat with the pull alone. Time the interval between the successful head
-writes that acquire and release the lease. With no delay it took 102 ms.
-With the delay it took 8.075 s, of which the membership page took 4.000 s
-and the count took 4.001 s. The count follows the page to catch incomplete
-results. Running both together would lose the check after the page.
+writes that acquire and release the lease, and within it the membership page
+and the count. The count follows the page to catch incomplete results, so
+with a delay per request the pull holds the lease for at least two delays.
+Running both together would lose the check after the page.
 
-Different users already run concurrently. At 250 ms per request, one user
-took 0.583 s, sixteen took 0.616 s and seventeen took 1.088 s. Increasing
-concurrency would put more load on the provider without helping the
-one-user case. Measure page latency, count latency and retries against the
-actual provider before changing the read.
+Different users already run concurrently. Increasing concurrency would put more load
+on the provider without helping the one-user case. Measure page latency,
+count latency and retries against the actual provider before changing the
+read.
 
 ## Why comparing the snapshot is insufficient
 

@@ -25,7 +25,7 @@ Code that works on one namespace builds a whole `Config` for it, in one of two w
 
 A write request clones the file twice before its publication: `write_api.rs:466` and `write_api/execute.rs:199`. Its publication clones it again for each namespace in the round (`commit/direct.rs:551`).
 
-The time is not the cost. `with_settings` takes 0.2–0.3 µs (`docs/investigations/contract-load.md`). The cost is in reading and changing the code:
+The cost that matters is not run time: `with_settings` is a clone and an overlay, and its bench in `docs/investigations/contract-load.md` has not yet been measured with a committed result. The cost is in reading and changing the code:
 
 - A function that needs one namespace takes the whole file, so its signature does not say what it reads.
 - No type says which keys can differ between namespaces.

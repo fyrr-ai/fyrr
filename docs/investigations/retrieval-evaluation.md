@@ -25,11 +25,15 @@ requires the judged text in the returned window. Each hit's excerpt is fetched
 with its record, revision and codepoint offsets. Both responses must agree
 with the fixture text and its independently computed record revision.
 
-| Mode | Documents | nDCG@10 | Passage and revision | Ben's hits for Cobalt |
-| --- | ---: | ---: | ---: | ---: |
-| Lexical | 7/15 | 0.4667 | 5/15 | 0 |
-| Vector | 15/15 | 0.9016 | 13/15 | 10 |
-| Hybrid | 15/15 | 0.9508 | 13/15 | 10 |
+`scripts/eval-retrieval` asserts each case's rank and passage result per mode
+(`CASES`) and fails the run on any difference, so these totals follow from the
+fixture rather than from a measurement:
+
+| Mode | Documents | nDCG@10 | Passage and revision |
+| --- | ---: | ---: | ---: |
+| Lexical | 7/15 | 0.4667 | 5/15 |
+| Vector | 15/15 | 0.9016 | 13/15 |
+| Hybrid | 15/15 | 0.9508 | 13/15 |
 
 - The default analyzer finds only the 39-byte ASCII token. The 40-character
   SHA-1, 64 digits and twenty `ř` (40 UTF-8 bytes) all miss lexically. Hybrid
@@ -40,7 +44,8 @@ with the fixture text and its independently computed record revision.
 - Orchid finds the right document but its 80-character excerpt misses the
   shipping date. If the excerpt improves, review this expected miss.
 - Only Ann can read Cobalt. Ben's question has no accessible answer and is
-  counted separately. Unrelated hits are allowed. A denied hit in either
+  counted separately; the report gives the number of hits Ben's vector and
+  hybrid queries return. Unrelated hits are allowed. A denied hit in either
   evaluation or a nonempty direct fetch of Cobalt by Ben fails the run.
 
 ## Held-out vectors
@@ -55,8 +60,9 @@ The HTTP query has no ANN flag. This fixture uses the filtered path in
 1,200 eligible rows the warm scan fetches them all. The four-bit index
 rescores 300 (75 × 4). Only a strict subset of exactly 300 with no unindexed
 rows and a full exact control qualifies as ANN. A changed plan fails the
-check and suppresses the score. The four wide searches return 40/40 expected
-neighbors. The eight exact fallbacks include four deliberate cutoff ties.
+check and suppresses the score. The overlap of the four wide searches is
+reported, not asserted; it is not yet measured with a committed results file.
+The eight exact fallbacks include four deliberate cutoff ties.
 Four empty references also stay outside the score. ANN recall divides the
 sum of overlaps by the sum of expected counts, `min(10, eligible)` per
 query. A missing neighbor counts as a miss. Errors, short lists and zero

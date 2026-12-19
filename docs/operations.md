@@ -434,31 +434,26 @@ on short pages. Neither backend walks the datasets. The writer sorts up to
 for the committer to take due work before continuing when the queue is full.
 Unpaged HTTP and CLI listings still allow at most 10,000 matching names.
 
-Each measured pass below had one configured namespace. The other entries
-were empty directories or prefixes containing one marker object. The
-writer checked the head of each other namespace once and made no writes
-to them. RustFS and AWS returned up to 1,000 prefixes per page.
+The counts below are computed, not measured, for an hourly pass of one
+configured namespace among the given names, the others empty: one LIST per
+1,000 names on S3 (rounded up), one local directory batch per 10,000 names,
+and one head `GET` of each other namespace, 404 when it has none. The cost
+is that of 720 hourly passes of one writer at
+[S3 Standard request prices](storage-costs.md). It excludes setup, the
+primary namespace, retries and any work due. Request counts of a pass on
+RustFS or AWS S3 are not yet measured: no run has committed a results file.
 
-| Names | Local directory batches | RustFS LISTs | AWS LISTs | Other head GETs per backend | AWS discovery per 30 days |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 1 | 1 | 1 | 1 | $0.004 |
-| 101 | 1 | 1 | 1 | 100 | $0.032 |
-| 10,000 | 1 | 10 | 10 | 9,999 | $2.916 |
-| 10,001 | 2 | 11 | 11 | 10,000 | $2.920 |
+| Names | Local directory batches | S3 LISTs | Other head GETs | S3 discovery per 30 days |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 1 | 1 | 1 | $0.004 |
+| 101 | 1 | 1 | 100 | $0.032 |
+| 10,000 | 1 | 10 | 9,999 | $2.916 |
+| 10,001 | 2 | 11 | 10,000 | $2.920 |
 
-The [AWS run](https://github.com/fyrr-ai/fyrr/issues/108) used `1c11fac09`
-in `eu-west-1` on December 19, 2026. A separate pass through a counting
-proxy isolated discovery from the primary namespace's timer. The cost
-estimate uses [S3 Standard request prices](storage-costs.md), 720 hourly
-passes by one writer, and one GET per missing head (404). It excludes
-setup, the primary namespace, retries and any work due.
-
-In both large deployments, the first timer tick after namespace creation
-published the primary identity (one identity PUT and three head PUTs).
-With that identity already published, the full passes recorded zero
-writes across all namespaces. In a separate restart test, the writer
-was killed after checking 20 of 100 other heads. On restart it listed
-again and checked all 100, including those first 20.
+The first timer tick after the primary namespace is created publishes its
+identity. Once it is published, a pass writes to no namespace. A writer
+killed in the middle of a pass lists again on restart and checks every
+other head, including those it had checked.
 
 Add one `GET` per uncached served manifest and, when attributes or a changed
 policy require it, one per uncached policy. The manifest cache holds at most
@@ -643,13 +638,10 @@ is written and maintained can fail with `copy_incomplete` or
 object is read once and written once, so a copy costs its requests and, across
 regions, its transfer.
 
-Measured throughput: a namespace of 1,536 rows (4.3 MB of files, vectors of
-1,024 dimensions) copied in 0.28 to 0.31 s over four runs, 14 to 15 MB/s, by the
-native binary on local `file://` storage, source and destination on one XFS volume
-of a shared build host. The time includes the command's fixed costs, which dominate
-a copy this small, so it is a floor for local storage and says nothing about S3,
-where the object count and the round trip decide; measure a copy of your own
-namespace with the `bytes` and `seconds` it prints.
+The throughput of a copy is not yet measured: no run has committed a results
+file. Fixed costs of the command dominate a small copy, and on S3 the object
+count and the round trip decide; measure a copy of your own namespace with
+the `bytes` and `seconds` it prints.
 
 ### Recovering synchronized rights
 

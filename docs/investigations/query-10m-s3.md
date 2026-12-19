@@ -84,8 +84,7 @@ requires.
 complete run of the harness at commit `2057d1c34`. The binary was the
 **development** build (`fyrr 0.1.1 (full build)`). Storage was the
 RustFS container of `scripts/s3-fixture` on the same host
-(12th Gen Intel Core i9-12900H, 20 logical CPUs, 31 GiB, Linux
-7.0.0-44). Other checkouts were building on that host at the time.
+(12th Gen Intel Core i9-12900H, 20 logical CPUs, Linux 7.0.0-44). Other checkouts were building on that host at the time.
 
 The corpus was the first 3,990 passages of shard `00` of
 `CohereLabs/msmarco-v2.1-embed-english-v3` at
@@ -117,11 +116,11 @@ figures.
 
 Two earlier fixture runs on the same corpus showed something the
 10M run should watch for. A few seconds into a `strong` ramp step, every
-`strong` query waited for one common moment, about 3.75 s after the step
-began. Meanwhile the reader answered `503 busy`, which counted 22 and
-106 errors at 10 and 80 queries per second. Queries resumed at about 6 ms
-once the wait ended. The final run did not repeat it. `cached` queries
-never showed it.
+`strong` query waited for one common moment. Meanwhile the reader answered
+`503 busy`, which the ramp counted as errors. Queries resumed once the wait
+ended. The final run did not repeat it. `cached` queries never showed it.
+Those runs committed no results, so the length of the wait and the error
+counts are not yet measured.
 
 ## Runbook for the 10M AWS run
 
@@ -163,9 +162,8 @@ and the cost ceiling below before step 1. Every resource carries the tag
    ```
 
 6. **Load.** Run this once. It also builds the exact reference over all
-   1,677 queries. Use numpy from PyPI: the reference scan takes about
-   5 minutes with OpenBLAS, against about 2.5 hours with Ubuntu's
-   reference BLAS.
+   1,677 queries. Use numpy from PyPI: the reference scan runs on its
+   OpenBLAS, which is faster than Ubuntu's reference BLAS.
 
    ```sh
    export FYRR_BENCH_S3_URI=s3://BUCKET/fyrr-bench FYRR_BENCH_S3_REGION=eu-west-1
@@ -215,25 +213,24 @@ and the cost ceiling below before step 1. Every resource carries the tag
 The estimate uses on-demand prices in `eu-west-1`. The rate for
 `r6id.4xlarge` is $1.344/h from third-party price lists. Check it
 against the AWS price page on the day. S3 request prices are those of
-[storage costs](../storage-costs.md). The duration is an estimate. At
-3,000,000 × 128 the load took 64 minutes of writes and 36 minutes of
-merge with two writer threads ([million-row query](million-row-query.md)).
-That gives 6–12 hours for 10,000,000 × 1,024 on 16 threads.
+[storage costs](../storage-costs.md). The duration is a guess: the time of
+a load at this scale is not yet measured, so the table assumes 6–12 hours
+for 10,000,000 × 1,024 on 16 threads, and the ceiling below covers more.
 
 | Item | Basis | Estimate |
 | --- | --- | ---: |
 | EC2 `r6id.4xlarge` | 2 h setup, build and download; 6–12 h load and maintain; 3 h for two trials; 0.5 h cleanup: 12–18 h | $16–24 |
-| EBS gp3 root, 100 GiB | $0.088 per GB-month for 1 day | $0.30 |
+| EBS gp3 root, 100 GiB | $0.088 per GB-month for 1 day | $0.29 |
 | S3 storage | Up to ~100 GB before cleanup (20.5 GB of `float16` vectors, text, indexes and old versions) for 2 days at $0.023 per GB-month | $0.15 |
 | S3 writes | ~1,000 write requests at ~27 `PUT` and ~5 `LIST` each (#1652), with multipart parts and maintenance rewrites: ~100,000 at $0.005 per 1,000 | $0.50 |
 | S3 reads | Load polling, 10 mirror fills, and two `GET`s per `strong` query (~400,000 per trial): ~1,000,000 at $0.0004 per 1,000 | $0.40 |
 | Data transfer | S3 to EC2 in one region through the gateway endpoint, and inbound from Hugging Face | $0 |
-| CloudWatch request metrics (optional) | 16 metrics for 2 days | $0.50 |
+| CloudWatch request metrics (optional) | 16 metrics for 2 days at $0.30 per metric-month | $0.32 |
 | **Total** | | **~$18–26** |
 
 We recommend a ceiling of **$100**. It covers a second load, a slower
 merge, or a 3× overrun of instance time. A NAT gateway in the path would
-add $0.048 per GB processed, about $5–10 for this data, so the runbook
+add $0.048 per GB processed, $4.80 per 100 GB, so the runbook
 uses a gateway endpoint. Two independent loads instead of two trials on
 one load would add 6–12 instance hours, or $8–16.
 

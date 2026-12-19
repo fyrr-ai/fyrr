@@ -26,9 +26,11 @@ Image and release tags in the docs are the workspace version.
 docs/guarantees.md: every row names an existing test, or says `No test yet`.
 docs/limits.md: one row per constant of crates/fyrr-core/src/limits.rs, with
 its value.
-docs/figures.toml: every performance figure of README.md and site/src/*.html
-equals its committed results file, which records the date, a commit in the
-history, hardware, storage, corpus size and sample counts.
+docs/figures.toml: every performance figure of README.md, site/src/*.html and
+docs/**/*.md equals its committed results file, which records the date, a
+commit in the history, hardware, storage, corpus size and sample counts, or
+the arithmetic it is derived from; every other figure there is a registered
+limit, requirement or example.
 """
 
 import json
@@ -434,7 +436,10 @@ def check_chart_config(full):
         file.flush()
         check = run(full, "--config", file.name, "config", "check", "--no-env")
     if check.returncode != 0:
-        fail(CHART_VALUES, f"the config block fails config check --no-env ({check.returncode})")
+        fail(
+            CHART_VALUES,
+            f"the config block fails config check --no-env ({check.returncode})",
+        )
         print(check.stdout + check.stderr, file=sys.stderr)
 
 
@@ -612,7 +617,10 @@ def render_routes(spec):
 
 
 def markers(name):
-    return f"<!-- {name}:begin (scripts/check-docs --render) -->", f"<!-- {name}:end -->"
+    return (
+        f"<!-- {name}:begin (scripts/check-docs --render) -->",
+        f"<!-- {name}:end -->",
+    )
 
 
 def read_block(path, name):
@@ -638,7 +646,10 @@ def check_block(path, name, body, hint):
     if found is None:
         fail(path, f"the {name} markers are missing; {hint}")
     elif found != body.strip("\n"):
-        fail(path, f"the generated {name} block is out of date; run scripts/check-docs --render")
+        fail(
+            path,
+            f"the generated {name} block is out of date; run scripts/check-docs --render",
+        )
 
 
 def render_all():
@@ -650,7 +661,10 @@ def render_all():
 def check_api_reference():
     spec = json.loads((ROOT / "schemas/openapi.json").read_text())
     check_block(
-        "docs/api-reference.md", "routes", render_routes(spec), "see scripts/check-docs --render"
+        "docs/api-reference.md",
+        "routes",
+        render_routes(spec),
+        "see scripts/check-docs --render",
     )
 
 
@@ -668,7 +682,12 @@ def render_docs_index():
 
 
 def check_docs_index():
-    check_block("README.md", "docs-index", render_docs_index(), "see scripts/check-docs --render")
+    check_block(
+        "README.md",
+        "docs-index",
+        render_docs_index(),
+        "see scripts/check-docs --render",
+    )
 
 
 # The whole tag counts: `latest` or `0.1.1-rc.1` is not the workspace version.
@@ -690,14 +709,20 @@ def check_release_tags():
         ROOT / "CONTRIBUTING.md",
     ]:
         for found in stale_tags(page.read_text(), version):
-            fail(str(page.relative_to(ROOT)), f"release tag {found}, workspace version {version}")
+            fail(
+                str(page.relative_to(ROOT)),
+                f"release tag {found}, workspace version {version}",
+            )
 
 
 def self_check():
     """The checks above reject what they exist to reject."""
     image = "ghcr.io/fyrr-ai/fyrr-reader"
     assert (
-        stale_tags(f"{image}:0.1.1 fyrr-ai/fyrr/v0.1.1/x fyrr-image-0.1.1-linux-x86_64", "0.1.1")
+        stale_tags(
+            f"{image}:0.1.1 fyrr-ai/fyrr/v0.1.1/x fyrr-image-0.1.1-linux-x86_64",
+            "0.1.1",
+        )
         == []
     )
     for text in (
@@ -737,7 +762,10 @@ def check_guarantees():
                 continue
             tests = CODE.findall(held)
             if not tests:
-                fail(where, f"`{row['Statement'][:50]}...` names no test and is not `No test yet`")
+                fail(
+                    where,
+                    f"`{row['Statement'][:50]}...` names no test and is not `No test yet`",
+                )
             for test in tests:
                 path, _, name = test.partition("::")
                 file = ROOT / path
@@ -789,7 +817,10 @@ def check_limits():
         fail(where, f"`{name}` is in the table but not in limits.rs")
     for name in sorted(set(expected) & set(documented)):
         if expected[name] != documented[name]:
-            fail(where, f"`{name}`: table {documented[name]:g}, limits.rs {expected[name]:g}")
+            fail(
+                where,
+                f"`{name}`: table {documented[name]:g}, limits.rs {expected[name]:g}",
+            )
 
 
 # --- performance figures --------------------------------------------------------
@@ -797,7 +828,9 @@ def check_limits():
 
 FIGURES = "docs/figures.toml"
 RECORDED = ("date", "commit", "hardware", "storage", "corpus")
-# A performance figure in the text of a headline page: a duration, a share, a
+# Figures that are not measurements, by what they are (docs/figures.toml).
+EXEMPT = ("limit", "requirement", "example")
+# A performance figure in the text of a published page: a duration, a share, a
 # size or a price.
 FIGURE = re.compile(
     r"\$\d|\b\d[\d,.]*\s?(?:ms|milliseconds|s|seconds|%|[KMG]i?B|bytes)(?!\w)", re.I
@@ -839,7 +872,10 @@ def results_values(where, spec):
     """Checks one results file's record; returns its named values or None."""
     file = ROOT / where
     tracked = subprocess.run(
-        ["git", "ls-files", "--error-unmatch", where], cwd=ROOT, capture_output=True, check=False
+        ["git", "ls-files", "--error-unmatch", where],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
     )
     if not file.is_file() or tracked.returncode != 0:
         fail(where, "the results file is missing or not committed")
@@ -880,18 +916,40 @@ def results_values(where, spec):
     return values
 
 
+def check_stated(doc, pattern, expected, sources, covered):
+    """Each occurrence of `pattern` in `doc` states the numbers of `expected`,
+    which come from `sources`, one each."""
+    text = (ROOT / doc).read_text()
+    matches = list(figure_pattern(pattern).finditer(text))
+    covered.setdefault(doc, []).extend(match.span() for match in matches)
+    if not matches:
+        fail(doc, f"`{pattern}` is not in the file ({FIGURES})")
+    if len(expected) != pattern.count("{}"):
+        fail(FIGURES, f"`{pattern}` needs one number per `{{}}`")
+        return
+    for match in matches:
+        reported = set()
+        numbers = zip(match.groups(), expected, sources, strict=True)
+        for group, (stated, want, source) in enumerate(numbers, 1):
+            if stated != want and (stated, want) not in reported:
+                reported.add((stated, want))
+                fail(
+                    f"{doc}:{line_of(text, match.start(group))}",
+                    f"states {stated} where {source} gives {want}",
+                )
+
+
 def check_figures():
     registry = tomllib.loads((ROOT / FIGURES).read_text())
     results = {where: results_values(where, spec) for where, spec in registry["results"].items()}
     covered = {}
     for figure in registry["figure"]:
         doc, cited = figure["doc"], figure["results"]
-        text = (ROOT / doc).read_text()
-        matches = list(figure_pattern(figure["text"]).finditer(text))
-        covered.setdefault(doc, []).extend(match.span() for match in matches)
-        if not matches:
-            fail(doc, f"`{figure['text']}` is not in the file ({FIGURES})")
         if results.get(cited) is None:
+            covered.setdefault(doc, []).extend(
+                match.span()
+                for match in figure_pattern(figure["text"]).finditer((ROOT / doc).read_text())
+            )
             if f"{doc}: cites {cited}, which is missing" not in errors:
                 fail(doc, f"cites {cited}, which is missing")
             continue
@@ -904,26 +962,40 @@ def check_figures():
             value = results[cited].get(entry["at"])
             if value is not None:
                 expected.append(format(value * entry.get("scale", 1), entry.get("format", ",.0f")))
-        if len(expected) != figure["text"].count("{}"):
-            fail(FIGURES, f"`{figure['text']}` needs one number per `{{}}`")
-            continue
-        for match in matches:
-            for stated, want in dict.fromkeys(zip(match.groups(), expected, strict=True)):
-                if stated != want:
-                    fail(
-                        f"{doc}:{line_of(text, match.start())}",
-                        f"states {stated} where {cited} gives {want}",
-                    )
-    for requirement in registry["requirement"]:
-        doc = requirement["doc"]
-        matches = list(figure_pattern(requirement["text"]).finditer((ROOT / doc).read_text()))
-        if not matches:
-            fail(doc, f"`{requirement['text']}` is not in the file ({FIGURES})")
-        covered.setdefault(doc, []).extend(match.span() for match in matches)
-    for path in [ROOT / "README.md", *sorted((ROOT / "site/src").glob("*.html"))]:
+        check_stated(doc, figure["text"], expected, [cited] * len(expected), covered)
+    prices = registry.get("price", {})
+    for derived in registry.get("derived", []):
+        expected, sources = [], []
+        for entry in derived["values"]:
+            entry = {"expr": entry} if isinstance(entry, str) else entry
+            try:
+                value = eval(entry["expr"], {"__builtins__": {}}, dict(prices))
+            except (ArithmeticError, NameError, SyntaxError, TypeError) as error:
+                fail(FIGURES, f"`{entry['expr']}`: {error}")
+                continue
+            expected.append(format(value * entry.get("scale", 1), entry.get("format", ",.0f")))
+            sources.append(f"`{entry['expr']}`")
+        check_stated(derived["doc"], derived["text"], expected, sources, covered)
+    for kind in EXEMPT:
+        for entry in registry.get(kind, []):
+            doc = entry["doc"]
+            text = (ROOT / doc).read_text()
+            for phrase in entry["texts"]:
+                matches = list(figure_pattern(phrase).finditer(text))
+                if not matches:
+                    fail(doc, f"`{phrase}` is not in the file ({FIGURES}, {kind})")
+                if not FIGURE.search(phrase):
+                    fail(FIGURES, f"`{phrase}` states no figure ({kind})")
+                covered.setdefault(doc, []).extend(match.span() for match in matches)
+    pages = [
+        ROOT / "README.md",
+        *sorted((ROOT / "site/src").glob("*.html")),
+        *sorted((ROOT / "docs").rglob("*.md")),
+    ]
+    for path in pages:
         where = str(path.relative_to(ROOT))
         text = path.read_text()
-        hidden = [m.span() for m in MARKUP.finditer(text)]
+        hidden = [m.span() for m in MARKUP.finditer(text)] if not where.startswith("docs/") else []
         spans = hidden + covered.get(where, [])
         for match in FIGURE.finditer(text):
             if not any(start <= match.start() < end for start, end in spans):

@@ -85,19 +85,10 @@ segment:
 scripts/bench-fts-positions --binary target/release/fyrr
 ```
 
-Measured on one laptop-class machine (20 logical CPUs), local storage, with the
-CI build of commit `c63c373b` (the index size does not depend on the build
-profile), `writer.threads = 2`: 5,183 documents of 7.77 million characters.
-
-| `fts_positions` | Files | Index bytes | Of which postings | Growth |
-| --- | --- | --- | --- | --- |
-| `false` | 4 | 2,693,359 | 2,358,519 | 1.00 |
-| `true` | 4 | 5,081,021 | 4,746,108 | 1.89 |
-
-The positions about double the full-text index of this corpus: 2.39 MB more
-for 7.77 MB of text, 31% of the size of the text. The growth follows the
-number of token occurrences, so a corpus of longer documents grows alike; turn
-the setting on only for a namespace that needs phrase queries.
+The growth is not yet measured: no run of the script has committed a results
+file. The positions make the full-text index larger, and the growth follows the
+number of token occurrences; turn the setting on only for a namespace that needs
+phrase queries.
 
 ### `[namespace.attributes]`
 
@@ -142,9 +133,10 @@ sync its sources again ([operations](operations.md#upgrades)).
 By default a `string`, number, `datetime` or `uuid` attribute gets a B-tree index, a
 `bool` a bitmap index and an array a label-list index. A `bytes` attribute has
 no index: it is stored, and cannot be filtered or sorted by. A reader opens
-each index. Identical small files share a download. In the one-document
-fixture, 64 declared but unset attributes added 8 downloads on a cold open
-(CI budget of 16). Populated columns can have distinct index files.
+each index. Identical small files share a download: the storage request
+budget test holds 64 declared but unset attributes of a one-document namespace
+to 16 extra downloads on a cold open. Populated columns can have distinct index
+files.
 
 ### `[namespace.vectors]`
 
@@ -166,10 +158,10 @@ an image next to that of the text. Each is a nullable column of its own, with
 as the index of `vector` is: the namespace's `dense_metric`, `dense_element`,
 `dense_rq_bits` and `dense_partition_rows` apply to all of them. At most 16
 ([`MAX_VECTOR_ATTRIBUTES`](limits.md)) can be declared. A reader opens an
-attribute's index when it first searches it, which costs 2 storage requests (2.00
-measured with 16 attributes; the storage request budget test holds it), so the
-first search of every attribute costs 32, within the 37 requests of opening a
-namespace and answering its first search. Each index is also built and updated
+attribute's index when it first searches it, which the storage request budget
+test holds to 2 storage requests, so the first search of all 16 attributes
+costs at most 32, no more than that test's budget for opening a namespace and
+answering its first search. Each index is also built and updated
 with every publication. The name follows the rules of an attribute's, and no
 attribute, no built-in column and no `text_attribute` has it. The declaration is
 fixed for the life of the namespace (`409 namespace_settings_fixed`).
@@ -243,9 +235,7 @@ what that scan holds at once, and answers `busy` when it does not fit. Lance dec
 about 1 MiB of vectors, 64 to 1,024 of them (rows of a multi-vector attribute: as many as hold
 that many vectors at the longest list), one batch ahead, computes the distances of one batch
 on each compute thread, and keeps up to 2,400 rows in its top-k; the vectors count at the bytes
-of `dense_element`, and never more than the table holds. Batches of 1,024 rows of 128
-dimensions, one ahead, answered as fast as Lance's default ones decoded on every thread, or
-faster, on 3,000,000 rows; smaller ones were up to 60 % slower. A namespace with fewer vectors than Lance trains an
+of `dense_element`, and never more than the table holds. A namespace with fewer vectors than Lance trains an
 index from (a few hundred) is scanned. The partitions of the index are sized by
 the rows that hold vectors, not by the vectors in them.
 
@@ -750,68 +740,38 @@ larger and keep more selections on the exact scan. If the index returns fewer
 candidates than wanted, the request is answered by the exact scan. Rows the
 filter or the permissions exclude are never scored.
 
-##### Recall under a filter, measured
+##### Recall under a filter
 
 `scripts/bench-filtered-recall` drives the real `fyrr writer serve` and
 `fyrr reader serve` on local storage: 100,000 rows of 128-dimension
 (`f16`, `cosine`) vectors in 200 clusters, written in two requests (two
 vector index segments), default `nprobes`, `limit` 10. A filter keeps the rows
-below a bound of an integer attribute. `spread` values are an even sample of
-every cluster; `clustered` values are whole clusters, so the kept rows sit in
-a few partitions. Recall@10 is the share of the answer of the same request
-with `exact: true` that the default request returns, averaged over 200 queries
-that do not depend on the filter. Measured on one laptop-class machine (20
-logical CPUs, 31 GiB), local storage, not object storage, with Lance 15.0.0. "Before" is
-the reader that always rescores 300 rows here, at commit `a17c45e0`, on the same data,
-index and queries. The two readers ran in turns, twice on each of three index builds:
-two of seed 1729 and one of a held-out seed (4242). Within a build every recall
-repeated exactly. The table is the first build:
+below a bound of an integer attribute, at 100%, 50%, 10%, 1% and 0.1% of the
+rows. `spread` values are an even sample of every cluster; `clustered` values
+are whole clusters, so the kept rows sit in a few partitions. Recall@10 is the
+share of the answer of the same request with `exact: true` that the default
+request returns, averaged over queries that do not depend on the filter:
 
-| Filter keeps | Values | Recall@10 mean | Queries under 0.90 | Lowest | Rescored, mean | Rows read | Rows read by the exact request |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 100% | none | 0.989 | 3 of 200 | 0.70 | 316 | 592 | 100,093 |
-| 50% | spread | 1.000 | 0 | 1.00 | 300 | 707 | 100,090 |
-| 10% | spread | 1.000 | 0 | 1.00 | 76 | 16,933 | 16,933 |
-| 1% | spread | 1.000 | 0 | 1.00 | 76 | 2,216 | 2,216 |
-| 0.1% | spread | 1.000 | 0 | 1.00 | 76 | 2,834 | 2,834 |
-| 50% | clustered, before | 0.944 | 37 of 200 | 0.50 | 300 | 609 | 50,108 |
-| 50% | clustered | 0.990 | 2 of 200 | 0.80 | 1,187 | 3,755 | 50,108 |
-| 10% | clustered | 1.000 | 0 | 1.00 | 76 | 10,216 | 10,216 |
-| 1% | clustered | 1.000 | 0 | 1.00 | 76 | 1,077 | 1,077 |
-| 0.1% | clustered | 1.000 | 0 | 1.00 | 76 | 160 | 160 |
+```sh
+scripts/bench-filtered-recall --binary target/release/fyrr
+```
 
-Every other case gave the same recall and rescored rows in both readers, in all three
-builds. The clustered 50%, before and now:
+The recall under a filter is not yet measured: no run of the script has
+committed a results file. A query whose own cluster the filter excludes has its
+nearest rows far away and at nearly equal distance, which the compressed codes
+cannot order; such a query rescores the deeper pool of
+[dense search under a request filter](#dense-search-under-a-request-filter).
 
-| Build | Queries under 0.90 | Lowest | Recall@10 mean | Rows read | p95, now over before (two rounds) |
-| --- | --- | --- | --- | --- | --- |
-| Seed 1729, first | 37, 2 | 0.50, 0.80 | 0.944, 0.990 | 609, 3,755 | 1.56, 1.53 |
-| Seed 1729, second | 40, 2 | 0.50, 0.70 | 0.933, 0.990 | 606, 3,753 | 1.69, 1.05 |
-| Held-out 4242 | 40, 4 | 0.30, 0.80 | 0.929, 0.992 | 802, 4,043 | 0.74, 1.39 |
-
-The p95 ratios are of a noisy host with other builds running: over the cases that run the
-same code they moved between 0.3 and 2.3, so they show no more than a direction.
-
-Every case holds a mean of 0.90 or more. At 10% and below the request reads
-exactly what the exact request reads: the planner took the exact scan, which is
-exact by construction. Only the 50% filters use the vector index. There the tail
-under 0.90 came from the rescore pool, not from the probes: a query whose own cluster the
-filter excludes has its nearest rows far away and at nearly equal distance, and the compressed
-codes put them anywhere in the first thousand candidates. Those queries now rescore 1,200. The
-data has sharp clusters; on data without them flat distances may be
-common, and such queries pay for the deeper pool.
-
-"Rows read" is a diagnosis, not a counter of the reader: the median of the
-bytes the reader process read from files per request (`rchar` of
-`/proc/<pid>/io`), over the 256 bytes of one stored vector. It counts the
-stored vectors a request scored, a page at a time, so it overstates a small
-read; the compressed codes of the index are cached in memory and are not in it.
+"Rows read" in the script's output is a diagnosis, not a counter of the reader:
+the bytes the reader process read from files per request (`rchar` of
+`/proc/<pid>/io`), over the bytes of one stored vector. It counts the stored
+vectors a request scored, a page at a time, so it overstates a small read; the
+compressed codes of the index are cached in memory and are not in it.
 
 Memory sizing must include private prepared readers as well as shared caches.
 The preparation accounting allows each prepared reader 3 bytes per physical
 Lance row and 1 KiB per data file for the admission it builds or holds. Its two
-masks keep a roaring bitmap per fragment: measured, up to 2.7 bytes per row
-(two rows of every three) and 405 to 724 bytes per fragment. For `R` rows, `F`
+masks keep a roaring bitmap per fragment. For `R` rows, `F`
 data files and concurrency `C`, the cold-generation allowance is
 `32 MiB + (3 * R + 1024 * F) * (1 + C * (1 + reader_live))` bytes;
 `reader_live` is 0 or 1. At 20,000 rows in one file, each prepared reader adds
@@ -841,12 +801,9 @@ of the shared memory pool while the generation serves: the other namespaces
 of an HTTP reader, and the next generation of a publication handover, have
 that much less headroom.
 
-Measured on 3,000,000 rows of 128 dimensions with eight workers (93.6 MiB of
-vector index files, 447 MiB of all index files, 60 data files), the warm claim is 204 MiB and
-the native caches 1,040 MiB. The vector roots hold 3.3 MiB, and opening and
-walking them raised the resident set by 12 MiB (18 MiB with 60 unmerged
-segments). The default budget opens the namespace, and 16 concurrent dense
-clients peaked at 337 MiB of resident memory.
+The warm claim, the native caches and the resident memory of a large
+namespace under concurrent clients are not yet measured: no run has committed a
+results file.
 
 A `contains` or `phrase` condition claims memory for each of its full-text
 scans, because Lance keeps every match until a scan ends. Each match carries a
@@ -865,12 +822,9 @@ and the same cached grant. Budget for separate scans when an earlier filter
 narrows the input or the conditions differ. Each request keeps its own
 deadline and final authorization check.
 
-Measured on the heap of one scan:
-- A match held 157 bytes and about 8 per frequency slot: 650 bytes at 33 to 64
-  terms, 1,171 at 65.
-- A position held 4.4 bytes.
-- A phrase of 1,024 terms over one row of 8,192 terms held 35 MiB, and the
-  claim is 56 MiB.
+What one scan holds on the heap is not yet measured: no run has committed a
+results file. A phrase of 1,024 terms over one row in one index partition claims
+56 MiB at the default `max_unit_bytes`.
 
 The limit starts at one match per row of the selection, plus one. A string or
 a phrase matches a selected row once, so its scan holds at most that limit,
@@ -882,9 +836,9 @@ For example, a `contains` of every row of 300,000 single-element array rows in
 64 segments claims 65 MiB.
 
 At 3,000,000 rows, one index segment and the default budget, a one-term
-condition with no narrowing filter claims 502 MiB, so one such query runs at a
-time. With HTTP API keys the pool is 128 MiB smaller, and such a query is
-answered `busy` while a publication handover holds the next generation's claim.
+condition with no narrowing filter claims 502 MiB of the pool, which also holds
+the native caches and the generation's claims. With HTTP API keys the pool is
+128 MiB smaller.
 
 The shared authorization cache has a separate 128 MiB allowance. Before
 allocating the preparation pool, the reader also subtracts startup RSS and
@@ -909,18 +863,8 @@ handover. Increase the process/container limit with the reader budget, or lower
 I/O and provider waits overlap even on a two-core host; CPU count alone does not
 predict concurrent client demand. Keep the documented 1–16 bound.
 
-
-A separate idle sizing measurement on the preserved 20,000-document index
-(20,020 physical rows) compared fresh processes at concurrency 1/8/8/1, with live
-embeddings, two CPUs and the same frozen query vector. Each process had one
-template plus 2 or 16 prepared workers. Median RSS was 102,830,080 / 108,007,424 /
-107,204,608 / 102,801,408 bytes: the mean difference divided by fourteen extra
-workers was about **342,162 bytes (0.33 MiB) per prepared reader**. This measures
-idle incremental RSS on that index, including private metadata; it is not a peak
-request or handover bound. It is a fixed cost per prepared reader, not one per
-row: the 32 MiB base covers it for sixteen of them.
-Raw RSS/PSS/private samples are retained under
-`target/investigation/prepared-reader-cost/`.
+The idle resident memory each prepared reader adds is not yet measured: no run
+has committed a results file.
 
 ### Full-text partitions
 
@@ -951,10 +895,8 @@ What to expect:
   of it, at most two), and each request adds some CPU for repeated per-partition
   work. A host with one CPU gains nothing: Lance's compute pool then has one thread.
 - Each partition has its own token dictionary and document table, so the index
-  grows with the partition count. An earlier measurement of a rebuild into
-  four partitions (a smaller `LANCE_FTS_PARTITION_SIZE`) on another Lance
-  version found about 11 % more index bytes; it has not been measured on this
-  version. The reader's warm reservation scales with index bytes.
+  grows with the partition count; by how much is not yet measured. The
+  reader's warm reservation scales with index bytes.
 
 Maintenance merges an index whose files fit one step into one segment: 300 MB
 with the default [`step_max_duration`](reader-writer.md), about 3,900,000 rows
@@ -976,12 +918,6 @@ files whole. The scores are so the ones of an index of one segment after a run;
 writes after it count until the next one, as for a small index. Not so for a
 segment larger than that: one built for a new attribute index or analyzer over
 a large table, or one filled with rows longer than the mean. Its documents that
-are gone count until it shares a run. Measured on 200,000 rows of 24
-words, 200 queries of three words, limit 10: rewriting no full segment, after
-20 % of the rows were updated as whole fragments to texts of other word
-frequencies, the ten documents differ in 5 queries, the first one in 2, and the
-scores by 0.7 % in the median and 3.9 % at most; with half of every full segment
-gone, the ten differ in 14 and the first in 10. With the rewrites, documents,
-order and scores are the same in all 200, in both cases. Without any
-maintenance after the same updates, which is what a namespace serves until its
-next run, the ten differ in 9 and 19 queries.
+are gone count until it shares a run. How much the scores of such a segment
+differ from those of an index of one segment is not yet measured: no run has
+committed a results file.
