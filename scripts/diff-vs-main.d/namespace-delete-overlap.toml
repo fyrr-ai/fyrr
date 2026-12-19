@@ -14,7 +14,7 @@ snapshot = false
 name = "paused delete"
 run = ["writer", "namespace", "delete", "--delete-data", "diff-fixture"]
 events = [
-  { method = "GET", path = "namespace-delete", phase = "after", nth = 5, do = "run", steps = [
+  { method = "GET", path = "namespace-delete", phase = "after", nth = 4, do = "run", steps = [
       { name = "second delete", run = ["writer", "namespace", "delete", "--delete-data", "diff-fixture"], snapshot = false },
       { name = "reuse", run = ["writer", "namespace", "create"], snapshot = false }
   ] }
@@ -25,3 +25,11 @@ snapshot = false
 name = "read replacement"
 run = ["writer", "namespace", "create"]
 snapshot = false
+
+[[expect]]
+match = '^paused delete > second delete \| request(s by kind)? GET( ok)? \.namespace-delete\.json: 7 -> 5$'
+why = "take_over and purge reuse the fence version written by the caller instead of re-reading .namespace-delete.json"
+
+[[expect]]
+match = '^paused delete \| (messages\[0\]: "error: namespace_changed" -> "error: storage_unavailable"|request(s by kind)? GET( ok)? head\.json: 3 -> 2)$'
+why = "removing purge's initial fence re-read shifts the first-batch fence check from GET #5 to GET #4"
