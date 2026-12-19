@@ -228,6 +228,8 @@ When a caller already has several changes that can be published together,
 send them in [one request](http-api.md#write-documents). A batch shares the
 lease, publication and index updates. Its changes succeed or fail together.
 Avoid adding a wait for more rows when a change must be visible immediately.
+See [ready updates](investigations/write-latency.md#ready-updates) for
+requests per changed row with serial and concurrent senders.
 
 For retries of older revisions, use [conditions](http-api.md#write-documents)
 to skip changes that no longer apply. When every change in a group is skipped
