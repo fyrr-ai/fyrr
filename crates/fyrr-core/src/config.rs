@@ -818,7 +818,8 @@ pub struct ReaderConfig {
     /// Wire format of MCP tool results: `structured` (default) sends
     /// `structuredContent` with its JSON text copy and `outputSchema` in
     /// `tools/list`; `compact` sends concise plain text without
-    /// `structuredContent` or `outputSchema`.
+    /// `structuredContent` or `outputSchema`; `chatgpt` offers only `search`
+    /// and `fetch`, with the arguments and results ChatGPT connectors use.
     #[serde(default)]
     pub mcp_format: McpFormat,
 }
@@ -830,6 +831,7 @@ pub enum McpFormat {
     #[default]
     Structured,
     Compact,
+    Chatgpt,
 }
 
 impl ReaderConfig {

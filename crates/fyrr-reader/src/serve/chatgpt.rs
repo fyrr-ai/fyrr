@@ -1,0 +1,122 @@
+//! MCP results for `reader.mcp_format = "chatgpt"`: the answers of fyrr's
+//! `search` and `fetch` in the shape of `fyrr_core::mcp::chatgpt`.
+
+use fyrr_core::limits::{Json, json_len};
+use fyrr_core::mcp::chatgpt::{Document, SearchResults, unknown_id};
+use fyrr_core::mcp::{FetchOutput, SearchOutput};
+use rmcp::model::CallToolResult;
+use serde_json::Value;
+
+use super::mcp::tool_error;
+use crate::error::{ReaderError, Result};
+
+/// The result of the tool `tool` for the structured answer `answer`. A
+/// `fetch` that found no document is refused as a malformed id is; one whose
+/// result exceeds `max_bytes` loses the end of its text.
+pub(super) fn tool_result(
+    tool: &str,
+    answer: Result<Value>,
+    max_bytes: Option<usize>,
+) -> CallToolResult {
+    let value = match answer {
+        Ok(value) => value,
+        Err(code) => return tool_error(code, None),
+    };
+    let result = match tool {
+        "search" => serde_json::from_value::<SearchOutput>(value)
+            .ok()
+            .and_then(|output| serde_json::to_value(SearchResults::from(&output)).ok())
+            .map(CallToolResult::structured),
+        "fetch" => match serde_json::from_value::<FetchOutput>(value).map(Document::of) {
+            Ok(Some(document)) => fitted(document, max_bytes),
+            Ok(None) => {
+                return tool_error(ReaderError::InvalidArgument, unknown_id().member.as_ref());
+            }
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    result.unwrap_or_else(|| tool_error(ReaderError::StorageUnavailable, None))
+}
+
+/// The result of `document`, its text cut until the result as sent takes at
+/// most `max_bytes`: each pass keeps the share of the text that would fit if
+/// every byte of it cost what the text costs on average, at least one byte less.
+fn fitted(mut document: Document, max_bytes: Option<usize>) -> Option<CallToolResult> {
+    let sent = |document: &Document| -> Option<(CallToolResult, usize)> {
+        let mut result = CallToolResult::structured(serde_json::to_value(document).ok()?);
+        result.result_type = None;
+        let len = json_len(&result, Json::Compact);
+        Some((result, len))
+    };
+    let (mut result, mut len) = sent(&document)?;
+    let Some(max) = max_bytes.filter(|max| len > *max) else {
+        return Some(result);
+    };
+    let text = std::mem::take(&mut document.text);
+    let (_, fixed) = sent(&document)?;
+    document.text = text;
+    while len > max && !document.text.is_empty() {
+        let keep = document.text.len() * max.saturating_sub(fixed) / len.saturating_sub(fixed);
+        document.clip(keep.min(document.text.len() - 1));
+        (result, len) = sent(&document)?;
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fyrr_core::mcp::chatgpt::document_id;
+    use serde_json::json;
+
+    fn fetched(text: &str) -> Value {
+        json!({
+            "documents": [{
+                "source_id": "notes", "root_id": "a.md", "source_uri": "https://example.test/a",
+                "source_type": "local-files", "title": null, "author": null, "team": null,
+                "project": null, "status": null, "labels": [], "created_at": null,
+                "updated_at": null, "connector_map": null,
+                "records": [{"record_id": "r0", "revision": "v", "text": text}]
+            }],
+            "next_cursor": null, "document_changed": false, "window": null,
+            "metadata": {
+                "schema_version": "4.1", "publication_id": "p", "committed_at": "2026-12-18T12:00:00Z",
+                "degraded": [], "stale_version": false, "omitted_bytes": 0,
+                "telemetry": {"cache": "hot", "queue_wait_ms": 0, "unindexed_rows_scanned": 0,
+                              "s3_requests": 0, "s3_bytes": 0}
+            }
+        })
+    }
+
+    /// A result over `max_bytes` loses the end of its text at a character
+    /// boundary, sizes counted as sent, and says so in `truncated`.
+    #[test]
+    fn fetch_text_is_cut_at_a_character_to_the_byte_budget() {
+        let text = "Přílohy ž 😀 \"quoted\"\n".repeat(400);
+        let whole = tool_result("fetch", Ok(fetched(&text)), None);
+        let document = whole.structured_content.as_ref().unwrap();
+        assert_eq!(document["text"], text);
+        assert_eq!(document["metadata"]["truncated"], false);
+        assert_eq!(document["id"], document_id("notes", "a.md"));
+        assert_eq!(document["title"], "a.md");
+        for max in [4096, 5000, 6001, 20_000] {
+            let mut cut = tool_result("fetch", Ok(fetched(&text)), Some(max));
+            cut.result_type = None;
+            let len = json_len(&cut, Json::Compact);
+            assert!(len <= max && len + 200 > max, "{max}: {len}");
+            let document = cut.structured_content.unwrap();
+            let kept = document["text"].as_str().unwrap();
+            assert!(!kept.is_empty() && text.starts_with(kept), "{max}");
+            assert_eq!(document["metadata"]["truncated"], true);
+        }
+        let mut none = fetched("");
+        none["documents"] = json!([]);
+        let empty = tool_result("fetch", Ok(none), None);
+        assert_eq!(empty.is_error, Some(true));
+        assert_eq!(
+            empty,
+            tool_error(ReaderError::InvalidArgument, unknown_id().member.as_ref())
+        );
+    }
+}

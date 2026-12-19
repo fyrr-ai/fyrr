@@ -7,7 +7,9 @@ pub(super) fn format_error(
     member: Option<&Member>,
 ) -> CallToolResult {
     match format {
-        fyrr_core::config::McpFormat::Structured => tool_error(code, member),
+        fyrr_core::config::McpFormat::Structured | fyrr_core::config::McpFormat::Chatgpt => {
+            tool_error(code, member)
+        }
         fyrr_core::config::McpFormat::Compact => compact::tool_error(code, member),
     }
 }
@@ -40,6 +42,23 @@ impl ToolCall {
             "fetch" => Self::Fetch(decode(args)?),
             "list_filters" => Self::ListFilters(decode(args)?),
             "aggregate" => Self::Aggregate(Box::new(decode(args)?)),
+            _ => return Err(Refused::default()),
+        };
+        call.validated()
+    }
+    /// The call of the MCP tool `name` as `format` offers it, validated.
+    pub(crate) fn parse_in(
+        format: fyrr_core::config::McpFormat,
+        name: &str,
+        args: Value,
+    ) -> Result<Self, Refused> {
+        use fyrr_core::mcp::chatgpt;
+        if format != fyrr_core::config::McpFormat::Chatgpt {
+            return Self::parse(name, args);
+        }
+        let call = match name {
+            "search" => Self::Search(Box::new(QueryRequest::from(chatgpt::search_input(args)?))),
+            "fetch" => Self::Fetch(chatgpt::fetch_input(args)?),
             _ => return Err(Refused::default()),
         };
         call.validated()
@@ -144,9 +163,14 @@ impl ServerHandler for McpService {
             std::sync::LazyLock::new(|| {
                 serde_json::from_value(fyrr_core::mcp::tools_list_compact()).ok()
             });
+        static TOOLS_CHATGPT: std::sync::LazyLock<Option<ListToolsResult>> =
+            std::sync::LazyLock::new(|| {
+                serde_json::from_value(fyrr_core::mcp::chatgpt::tools_list()).ok()
+            });
         let tools: &Option<ListToolsResult> = match self.mcp_format {
             fyrr_core::config::McpFormat::Structured => &TOOLS,
             fyrr_core::config::McpFormat::Compact => &TOOLS_COMPACT,
+            fyrr_core::config::McpFormat::Chatgpt => &TOOLS_CHATGPT,
         };
         tools
             .clone()
@@ -168,7 +192,8 @@ impl ServerHandler for McpService {
         let arrived = prepared::<Instant>(&context.extensions).unwrap_or_else(Instant::now);
         let parsed = prepared::<Result<ToolCall, Refused>>(&context.extensions);
         let call = match parsed.unwrap_or_else(|| {
-            ToolCall::parse(
+            ToolCall::parse_in(
+                self.mcp_format,
                 &request.name,
                 Value::Object(request.arguments.unwrap_or_default()),
             )
@@ -216,7 +241,8 @@ impl ServerHandler for McpService {
         let timing = call.timing(arrived, admitted.token.clone());
         let access = subject.map_or(RequestAccess::Stdio, RequestAccess::Authenticated);
         let result = match self.mcp_format {
-            fyrr_core::config::McpFormat::Structured => {
+            format @ (fyrr_core::config::McpFormat::Structured
+            | fyrr_core::config::McpFormat::Chatgpt) => {
                 let answer = self
                     .run(call, access, timing, admitted.claims.clone(), false, |tx| {
                         Reply::Mcp(tx, id_bytes)
@@ -225,7 +251,11 @@ impl ServerHandler for McpService {
                 if let Err(code) = answer {
                     code.log_if_renamed(tool);
                 }
-                tool_result(answer)
+                if format == fyrr_core::config::McpFormat::Chatgpt {
+                    chatgpt::tool_result(tool, answer, self.max_response_bytes)
+                } else {
+                    tool_result(answer)
+                }
             }
             fyrr_core::config::McpFormat::Compact => {
                 let answer = self
