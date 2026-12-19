@@ -576,7 +576,7 @@ async fn coordination_foreign_native_commit_cannot_publish_head_on_real_s3() {
 async fn s3_conditional_writes_and_paginated_listing_are_visible() {
     use futures::{StreamExt, TryStreamExt};
     use object_store::{PutMode, PutOptions, UpdateVersion};
-    let (config, _root) = setup_on(Backend::S3);
+    let (config, root) = setup_sized(Backend::S3, 1);
     let loaded = fyrr_core::config::load(&config).unwrap();
     let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let key = namespace.clone().join("cas/head.json");
@@ -666,15 +666,15 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
     let endpoint = loaded.config.storage.endpoint.clone().unwrap();
     let (proxy, guard) =
         boundary::proxy_at_boundary(endpoint.clone(), Arc::new(AtomicBool::new(false)), hook);
-    let observed_config = config.with_file_name("listing-observed.toml");
+    let listing_config = config.with_file_name("listing-observed.toml");
     std::fs::write(
-        &observed_config,
+        &listing_config,
         std::fs::read_to_string(&config)
             .unwrap()
             .replace_exactly(&endpoint, &proxy, 1),
     )
     .unwrap();
-    let mut observed_config = fyrr_core::config::load(&observed_config).unwrap();
+    let mut observed_config = fyrr_core::config::load(&listing_config).unwrap();
     let (observed, _) = fyrr_storage::namespace_store(&observed_config.config).unwrap();
     let objects: Vec<_> = observed.list(Some(&prefix)).try_collect().await.unwrap();
     assert_eq!(
@@ -713,11 +713,19 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
     }
     pages.lock().unwrap().clear();
     let config = &mut observed_config.config;
-    config.storage.uri = format!(
+    let listing_uri = format!(
         "{}/namespaces/{}/listing",
         config.storage.uri.trim_end_matches('/'),
         config.namespace.name
     );
+    std::fs::write(
+        &listing_config,
+        std::fs::read_to_string(&listing_config)
+            .unwrap()
+            .replace_exactly(&config.storage.uri, &listing_uri, 1),
+    )
+    .unwrap();
+    config.storage.uri = listing_uri;
     let mut listing = fyrr_storage::sweep_namespace_pages(config).unwrap();
     let first = listing.try_next().await.unwrap().unwrap();
     assert!(!first.last);
@@ -735,6 +743,54 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
             .map(|i| format!("item-{i:04}"))
             .collect::<Vec<_>>()
     );
+    // A partial name must reach S3 as a literal prefix, not as a directory.
+    for (prefix, expected, requests) in [
+        ("item-", &names[..], vec![false, true]),
+        ("item-1", &names[1000..], vec![false]),
+        ("item-1000", &names[1000..1001], vec![false]),
+        ("missing", &names[..0], vec![false]),
+    ] {
+        pages.lock().unwrap().clear();
+        let output = command(
+            &listing_config,
+            &["writer", "namespace", "list", "--prefix", prefix],
+        );
+        assert_eq!(output["namespaces"], json!(expected), "{prefix}");
+        assert_eq!(*pages.lock().unwrap(), requests, "{prefix}");
+    }
+
+    // Observe the HTTP reader separately. The grant narrows a broader
+    // request before S3 sees it, and disjoint scopes need no LIST at all.
+    let scoped = api_key::Key {
+        extra: "roles=['list']\nnamespace_prefix='item-1'".into(),
+        ..api_key::Key::new("listing", "FYRR_TEST_LIST_KEY", 42, "")
+    };
+    let text = std::fs::read_to_string(&listing_config).unwrap() + &scoped.table();
+    std::fs::write(&listing_config, text).unwrap();
+    success(&listing_config, &["writer", "namespace", "create"]);
+    worker_sync(&listing_config, &["--full"]);
+    for cmd in ["commit", "keys"] {
+        let output = api_key::writer(&listing_config, &[&scoped])
+            .args(["writer", cmd])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", report(&output));
+    }
+    let mut reader = http_reader::Reader::start_http(&listing_config, &root).await;
+    for (query, expected, requests) in [
+        ("?prefix=item-", &names[1000..], 1),
+        ("?prefix=item-1001", &names[1001..1002], 1),
+        ("?prefix=item-0", &names[..0], 0),
+    ] {
+        pages.lock().unwrap().clear();
+        assert_eq!(
+            api_keys::listed_by(&reader, &scoped.secret, query).await,
+            (200, json!({"namespaces":expected})),
+            "{query}"
+        );
+        assert_eq!(pages.lock().unwrap().len(), requests, "{query}");
+    }
+    reader.stop().await;
     drop(guard);
 }
 

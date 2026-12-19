@@ -418,7 +418,6 @@ impl MultipartUpload for Upload {
             .await
     }
 }
-#[cfg(feature = "writer-support")]
 pub(super) async fn observe<T>(
     method: &'static str,
     path: &Path,

@@ -64,8 +64,7 @@ impl ObjectStore for MirrorStore {
         self.target().list_with_offset(prefix, offset)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        let counters = self.counters.read().expect("counter scope lock").clone();
-        self.record(&counters, Io::Request, 1);
+        self.record_listing();
         self.target().list_with_delimiter(prefix).await
     }
     async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> Result<()> {
@@ -347,6 +346,11 @@ impl MirrorStore {
                     .await
             }
         }
+    }
+    /// Count one logical listing, including when S3 takes several pages.
+    pub(crate) fn record_listing(&self) {
+        let counters = self.counters.read().expect("counter scope lock").clone();
+        self.record(&counters, Io::Request, 1);
     }
     /// This mirror reading through `original` under the Lance `store_prefix`.
     pub(super) fn wrapped(&self, store_prefix: &str, original: Arc<dyn ObjectStore>) -> Self {

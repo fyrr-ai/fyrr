@@ -44,6 +44,31 @@ pub(super) fn open_local(root: &std::path::Path) -> Result<local::LocalStore, St
 
 /// Namespace-scoped storage access. Only the writer calls mutating store methods.
 pub fn namespace_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), StorageError> {
+    let opened = namespace_store_with_listing(config)?;
+    Ok((opened.store, opened.root))
+}
+
+/// Keep a read-only listing handle to the same S3 client. A dyn ObjectStore
+/// can list a directory but cannot pass a partial name to ListObjectsV2.
+#[derive(Debug)]
+pub struct NamespaceStore {
+    pub store: Arc<dyn ObjectStore>,
+    pub root: Path,
+    pub listing: Option<S3NamespaceListing>,
+}
+
+#[derive(Clone, Debug)]
+pub struct S3NamespaceListing {
+    store: BuiltStore,
+}
+
+impl S3NamespaceListing {
+    pub(super) fn client(&self) -> &dyn object_store::list::PaginatedListStore {
+        &self.store.0
+    }
+}
+
+pub fn namespace_store_with_listing(config: &Config) -> Result<NamespaceStore, StorageError> {
     match config.storage.backend() {
         Some(StorageBackend::Local { root }) => {
             let store = open_local(&root)?;
@@ -55,20 +80,23 @@ pub fn namespace_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), 
             let store: Arc<dyn ObjectStore> = Arc::new(store);
             #[cfg(feature = "test-store")]
             let store = test_store::boundary::wrap(store);
-            Ok((diagnostics::wrap(store, true, &root), root))
+            Ok(NamespaceStore {
+                store: diagnostics::wrap(store, true, &root),
+                root,
+                listing: None,
+            })
         }
         Some(StorageBackend::S3 { .. }) => {
+            let (built, root) = s3_store(config)?;
             #[cfg(feature = "writer-support")]
-            let (store, root) = {
-                let (store, root, _) = s3_namespace_store(config)?;
-                (Arc::new(store) as Arc<dyn ObjectStore>, root)
-            };
+            let store: Arc<dyn ObjectStore> = Arc::new(built.0.clone());
             #[cfg(not(feature = "writer-support"))]
-            let (store, root) = {
-                let (built, root) = s3_store(config)?;
-                (built as Arc<dyn ObjectStore>, root)
-            };
-            Ok((diagnostics::wrap(store, false, &root), root))
+            let store: Arc<dyn ObjectStore> = built.clone();
+            Ok(NamespaceStore {
+                store: diagnostics::wrap(store, false, &root),
+                root,
+                listing: Some(S3NamespaceListing { store: built }),
+            })
         }
         None => Err(StorageError::StorageConfigurationInvalid),
     }

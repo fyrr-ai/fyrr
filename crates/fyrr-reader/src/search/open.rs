@@ -54,7 +54,11 @@ impl PreparedReader {
         mirror: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         let options = Self::storage_options(&config)?;
-        let (control_backend, control_root) = namespace_store(&config)?;
+        let NamespaceStore {
+            store: control_backend,
+            root: control_root,
+            listing: s3_listing,
+        } = namespace_store_with_listing(&config)?;
         let directory = match mirror {
             Some(directory) => directory,
             None => {
@@ -73,6 +77,7 @@ impl PreparedReader {
             mirror,
             control_backend,
             control_root,
+            s3_listing,
             admission_cache: Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(
                 authorization_bytes,
             ))),

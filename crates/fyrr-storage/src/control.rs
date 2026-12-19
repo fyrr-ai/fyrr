@@ -139,34 +139,90 @@ pub fn listed_as(e_tag: Option<&str>, object: &object_store::ObjectMeta) -> bool
 /// The object that holds a deployment's API keys, under [`deployment_root`].
 pub const API_KEYS_FILE: &str = "api-keys.json";
 
-/// The namespaces of the deployment stored under `root`, in name order, whose
-/// names start with every one of `prefixes`: one delimited listing of
-/// `namespaces/`, which an object store pages at 1,000 names per request. A name
-/// is listed while any object exists under it, so a namespace whose deletion
-/// has not finished is listed. More names than
+/// The longest prefix covers the intersection unless the prefixes conflict.
+pub fn common_namespace_prefix<'a>(prefixes: &[&'a str]) -> Option<&'a str> {
+    let longest = prefixes
+        .iter()
+        .copied()
+        .max_by_key(|p| p.len())
+        .unwrap_or("");
+    prefixes
+        .iter()
+        .all(|p| longest.starts_with(p))
+        .then_some(longest)
+}
+
+/// List matching names in name order. A namespace whose deletion has not
+/// finished is listed while any object remains under it. More matches than
 /// [`MAX_NAMESPACES`](fyrr_core::limits::listing::MAX_NAMESPACES) fail.
-// The public listing takes a wrapped dyn ObjectStore and filters the whole
-// level before applying the response limit. Only the writer sweep pages it.
 pub async fn list_namespaces(
     store: &dyn ObjectStore,
     root: &Path,
-    prefixes: &[&str],
+    prefix: &str,
+    s3: Option<&super::S3NamespaceListing>,
 ) -> Result<Vec<String>, StorageError> {
-    let listing = store
-        .list_with_delimiter(Some(&root.clone().join("namespaces")))
-        .await
-        .map_err(|_| StorageError::StorageUnavailable)?;
-    let names: Vec<String> = listing
-        .common_prefixes
-        .iter()
-        .filter_map(Path::filename)
-        .filter(|name| prefixes.iter().all(|prefix| name.starts_with(prefix)))
-        .map(str::to_owned)
-        .collect();
+    let path = root.clone().join("namespaces");
+    let names: Vec<_> = if let Some(s3) = s3 {
+        let listing = s3_names(s3.client(), &path, prefix);
+        super::diagnostics::observe("LIST_DELIMITER", &path, false, listing)
+            .await
+            .map_err(|_| StorageError::StorageUnavailable)?
+            .into_iter()
+            .collect()
+    } else {
+        store
+            .list_with_delimiter(Some(&path))
+            .await
+            .map_err(|_| StorageError::StorageUnavailable)?
+            .common_prefixes
+            .iter()
+            .filter_map(Path::filename)
+            .filter(|name| name.starts_with(prefix))
+            .map(str::to_owned)
+            .collect()
+    };
     if names.len() > fyrr_core::limits::listing::MAX_NAMESPACES {
         return Err(StorageError::TooManyNamespaces);
     }
     Ok(names)
+}
+
+/// Unlike list_with_delimiter, list_paginated does not append '/' after
+/// the partial name. Keep the same sorting and deduplication across pages.
+async fn s3_names(
+    store: &dyn object_store::list::PaginatedListStore,
+    path: &Path,
+    prefix: &str,
+) -> object_store::Result<std::collections::BTreeSet<String>> {
+    let directory = format!("{path}/");
+    let literal = format!("{directory}{prefix}");
+    let mut names = std::collections::BTreeSet::new();
+    let mut page_token = None;
+    loop {
+        let options = object_store::list::PaginatedListOptions {
+            delimiter: Some("/".into()),
+            page_token,
+            ..Default::default()
+        };
+        let page = store.list_paginated(Some(&literal), options).await?;
+        for child in page.result.common_prefixes {
+            if let Some(name) = child.as_ref().strip_prefix(&directory)
+                && !name.is_empty()
+                && !name.contains('/')
+                && name.starts_with(prefix)
+            {
+                names.insert(name.to_owned());
+                if names.len() > fyrr_core::limits::listing::MAX_NAMESPACES {
+                    return Ok(names);
+                }
+            }
+        }
+        // A short page (even one with only loose objects) need not be last.
+        page_token = page.page_token;
+        if page_token.is_none() {
+            return Ok(names);
+        }
+    }
 }
 
 /// One backend listing. Only the last page lets the writer reclaim cache

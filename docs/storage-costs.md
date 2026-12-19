@@ -56,6 +56,27 @@ A mirror smaller than the publication (`reader.mirror_max_bytes`) cannot keep
 every file, and searches that reach a file it does not hold read it from
 storage. Size the mirror to the namespace when searches are frequent.
 
+## Namespace listings
+
+The [listing API](http-api.md#listing-namespaces) counts one logical listing
+in reader metrics. S3 charges for each page. The Python and TypeScript
+iterators retry an oversized unfiltered listing once per possible initial
+character. Each prefix now reads just its own S3 pages.
+
+The table counts requests at the HTTP and S3 boundaries on RustFS. The
+fixture had 10,000 names starting with `a`, then added one starting with
+`b`, then another starting with `a`. The last export stopped at
+`too_many_namespaces` because more than 10,000 names shared one initial.
+
+| Names | Python client calls | S3 LIST before prefix filtering at S3 | S3 LIST now |
+| ---: | ---: | ---: | ---: |
+| 10,000 | 1 | 10 | 10 |
+| 10,001 | 37 | 407 | 56 |
+| 10,002 | 12 | 132 | 32 |
+
+At 10,001 names the first listing takes 11 pages, the `a` listing takes
+10 and the other 35 initials take one each, including empty listings.
+
 ## Probes and monitoring
 
 Use `GET /readyz` for reader readiness. Neither it nor a scrape of the

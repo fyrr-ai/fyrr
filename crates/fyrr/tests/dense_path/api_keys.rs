@@ -1268,7 +1268,7 @@ async fn a_namespace_report_needs_the_admin_or_list_role() {
 }
 
 /// What a caller is told with `token` on the listing route, for `query`.
-async fn listed_by(reader: &Reader, token: &str, query: &str) -> (u16, Value) {
+pub(super) async fn listed_by(reader: &Reader, token: &str, query: &str) -> (u16, Value) {
     let response = reader
         .client
         .get(format!("{}/v1/namespaces{query}", reader.base))

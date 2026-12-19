@@ -279,9 +279,17 @@ A name is listed while any object exists under it, so a namespace whose
 [deletion](cli.md#namespace-deletion-failures) has not finished is listed, and
 so is one that was never created but holds a stray object. On
 [local storage](configuration.md#local-storage) the directory of a deleted
-namespace can remain, empty, and its name is then still listed. One call is one
-delimited listing of `namespaces/`: 1 LIST request per 1,000 names in the
-storage root, and no other request. More than 10,000 matching names answer
+namespace can remain, empty, and its name is then still listed. Disjoint key
+and query prefixes return an empty list without a storage listing. Otherwise
+one call makes one delimited listing. S3 receives the longer prefix appended
+directly to `namespaces/`, so `acme` matches both `acme` and `acme-west`.
+Each S3 page costs one LIST, even for an empty result. A page contains up to
+1,000 matching names and loose objects combined. No namespace data is fetched.
+If you restrict `s3:ListBucket` by [`s3:prefix`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/amazon-s3-policy-keys.html),
+allow the partial prefixes you intend to list. A policy matching only the
+exact directory prefix can reject a narrower listing.
+
+More than 10,000 matching names answer
 `400 too_many_namespaces` (`error: too_many_namespaces` on the command line);
 narrow `prefix`.
 

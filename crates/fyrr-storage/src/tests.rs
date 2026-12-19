@@ -83,7 +83,12 @@ async fn namespaces_are_listed_in_name_order_within_every_prefix_up_to_the_limit
         .unwrap();
     let list = |prefixes: &'static [&'static str]| {
         let (store, root) = (&store, &root);
-        async move { list_namespaces(store, root, prefixes).await }
+        async move {
+            match common_namespace_prefix(prefixes) {
+                Some(prefix) => list_namespaces(store, root, prefix, None).await,
+                None => Ok(Vec::new()),
+            }
+        }
     };
     assert_eq!(
         list(&[]).await.unwrap(),

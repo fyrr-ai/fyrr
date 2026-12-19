@@ -370,13 +370,17 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             WriterCommand::Namespace {
                 action: NamespaceAction::List { prefix },
             } => runtime_command(runtime, async {
-                let (store, root) = fyrr_storage::namespace_store(config)?;
-                let root = fyrr_storage::deployment_root(&root);
-                let prefixes: Vec<&str> = prefix.as_deref().into_iter().collect();
-                fyrr_storage::list_namespaces(store.as_ref(), &root, &prefixes)
-                    .await
-                    .map(|namespaces| serde_json::json!({"namespaces":namespaces}))
-                    .map_err(Into::into)
+                let opened = fyrr_storage::namespace_store_with_listing(config)?;
+                let root = fyrr_storage::deployment_root(&opened.root);
+                fyrr_storage::list_namespaces(
+                    opened.store.as_ref(),
+                    &root,
+                    prefix.as_deref().unwrap_or_default(),
+                    opened.listing.as_ref(),
+                )
+                .await
+                .map(|namespaces| serde_json::json!({"namespaces":namespaces}))
+                .map_err(Into::into)
             }),
             WriterCommand::Maintain => {
                 runtime_command(runtime, crate::maintenance::maintain(config))

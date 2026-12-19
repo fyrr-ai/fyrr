@@ -16,6 +16,7 @@ pub(super) struct Admission {
     /// with no copy younger than two intervals is refused without a read.
     api_keys: crate::head_cache::HeadCache<ApiKeysArtifact>,
     keys_root: Path,
+    pub(super) s3_listing: Option<(fyrr_storage::S3NamespaceListing, crate::mirror::MirrorStore)>,
 }
 impl Admission {
     pub(super) fn new(
@@ -33,6 +34,7 @@ impl Admission {
             heads,
             api_keys,
             keys_root,
+            s3_listing: None,
         }
     }
     /// Reads the published API keys now.
@@ -225,8 +227,16 @@ impl Admission {
     ) -> Result<Vec<String>, ReaderError> {
         let scope = self.scope(subject, LIST_ROLES).await?;
         let prefixes: Vec<&str> = prefix.into_iter().chain(scope.as_deref()).collect();
-        let listed =
-            fyrr_storage::list_namespaces(self.store.as_ref(), &self.keys_root, &prefixes).await;
+        let listed = if let Some(prefix) = fyrr_storage::common_namespace_prefix(&prefixes) {
+            let listing = self.s3_listing.as_ref().map(|(listing, mirror)| {
+                mirror.record_listing();
+                listing
+            });
+            fyrr_storage::list_namespaces(self.store.as_ref(), &self.keys_root, prefix, listing)
+                .await
+        } else {
+            Ok(Vec::new())
+        };
         if let Some(hash) = subject.api_key_hash() {
             let keys = self
                 .api_keys
