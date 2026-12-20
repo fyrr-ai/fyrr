@@ -1250,6 +1250,10 @@
       "shard": 5,
       "seconds": 21.9
     },
+    "full:fyrr:test:integration/dense_path::incremental::replay::incremental_scan_grants_match_the_served_revision_on_storage": {
+      "shard": 3,
+      "seconds": 24.17
+    },
     "full:fyrr:test:integration/dense_path::incremental::rights::incremental_a_grant_removed_inside_one_read_publishes_the_removal_on_storage": {
       "shard": 3,
       "seconds": 11.1

@@ -69,6 +69,7 @@ class SourceContext(Generic[SettingsT, ScopeT]):
     limits: Limits
     #: Bounded callbacks over the pinned publication and durable pending envelopes.
     lookup_revisions: Callable[[list[str]], dict[str, str]] | None = None
+    #: Permission and member scans also see revisions retained after a content purge.
     next_revisions: Callable[[], list[tuple[str, str]]] | None = None
 
     def all_revisions(self, limit: int, error: Exception) -> dict[str, str]:

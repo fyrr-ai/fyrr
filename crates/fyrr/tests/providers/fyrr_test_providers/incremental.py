@@ -189,6 +189,8 @@ class Incremental(Connector):
 
     def permissions(self, cursor: str | None) -> Iterator[PermissionBatch]:
         data = self.data()
+        if "record_revisions" in data:
+            self.record_revisions(data)
         self.catch_revision_failure(data)
         if "permission_log" in data:
             # A source that keeps the log of its changes: a read yields what follows

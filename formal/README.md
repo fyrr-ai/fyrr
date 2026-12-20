@@ -1,6 +1,6 @@
 # Protocol checks
 
-Run `scripts/ci --step="formal verification"` to check all seven TLA+ models.
+Run `scripts/ci --step="formal verification"` to check all eight TLA+ models.
 Quick and full CI run this step. On pull requests and merge groups it runs
 in `quick-checks`, once outside the prebuilt test shards. The runner downloads
 [Everystate](https://github.com/mattzcarey/everystate) into `target/tools/`
@@ -23,7 +23,7 @@ jq '.trace[] | {action, state}' target/formal/Publication.ignoreCAS.Durable.json
 ## Comparing Rust runs to the models
 
 The [case manifest](../scripts/ci-cases.json) names the traces required from
-seven integration tests in both tiers. Each worker records fresh JSON
+eight integration tests in both tiers. Each worker records fresh JSON
 arrays in its own log directory. [The case runner](../scripts/ci-cases)
 passes them to `everystate conform` with the same model and configuration
 as the exhaustive check. This runs on the worker that owns the test, including
@@ -37,6 +37,7 @@ prebuilt shards. Cargo builds and ordinary test runs need no checker.
 | NamespaceCopy | Two CLI processes pause at their final claim renewals. The clock advances past the first claim's expiry. The second takes over, the first stops without publishing or changing the claim, and the second publishes and releases it. |
 | Revocation | Five MCP calls, including a failing call. The proxy observes the identity at admission and at output. The response must withhold the result after the change. |
 | Purge | The first CLI process pauses after removing the head. Another takes over and fails export verification. The trace checks the changed fence version, the first process's refusal, the empty prefix after recovery and the new incarnation. |
+| VerifiedAccess | Twelve observations of content, permission and maintenance operations, including a return to a previous revision. |
 | SyncReplay | The connector's logical positions, durable envelopes, published watermark and row readers through deletion, cursor loss and the return of the document. |
 
 The fixture supplies the order of operations. The observations constrain
@@ -69,6 +70,7 @@ It cannot prove equivalence, cover every interleaving or establish progress.
 | [NamespaceCopy](NamespaceCopy.tla) | An expired copy overwrites or releases its successor's claim, publishes after takeover, or replaces a creator's head. | [CopyClaimGuard and publish_copied_head](../crates/fyrr-writer/src/commit/copy.rs), [copy tests](../crates/fyrr/tests/dense_path/namespace_copy.rs) |
 | [Revocation](Revocation.tla) | A pinned request discloses a row or a row-dependent error after the reader has observed a revoke, a missing head or a replacement. | [authorization](../crates/fyrr-reader/src/search/authorization.rs), [delivery](../crates/fyrr-reader/src/serve/request.rs), [row revocation](../crates/fyrr/tests/dense_path/incremental/rights.rs), [tool results and errors](../crates/fyrr/tests/dense_path/tools.rs) |
 | [Purge](Purge.tla) | A cleanup releases its fence early, removes an object of the replacement or clears a newer fence. | [namespace lifecycle](../crates/fyrr-writer/src/commit/namespace.rs), [deletion tests](../crates/fyrr/tests/dense_path/namespace_delete.rs) |
+| [VerifiedAccess](VerifiedAccess.tla) | A permission check opens a different revision or a replacement inherits earlier readers. | [Row permissions](../crates/fyrr-writer/src/apply/row_state.rs), [writer trace](../crates/fyrr/tests/dense_path/incremental/replay.rs) |
 | [SyncReplay](SyncReplay.tla) | A cursor outruns durable data, recovery skips a change or stalls, content passes a pending revoke, or replay restores pre-delete access. | [cursor recovery](../crates/fyrr-writer/src/sync_lease.rs), [chain classification](../crates/fyrr-writer/src/commit/chain.rs), [watermarks](../crates/fyrr/tests/dense_path/incremental/watermark.rs), [replay tests](../crates/fyrr/tests/dense_path/incremental/replay.rs) |
 
 ## Assumptions
@@ -111,6 +113,16 @@ It cannot prove equivalence, cover every interleaving or establish progress.
   or a batch without that deadline (`noDeadline`), lets a delayed batch
   delete a replacement object. A request that storage applies later than
   half a lease interval after it was sent is outside the model.
+- **VerifiedAccess** models one document, two revisions and one reader.
+  Each complete check reports the matching revision or zero for no access.
+  Failed primary reads and disagreements leave the state unchanged. A
+  deletion clears the current proof. Maintenance can discard unreadable
+  text while retaining the revision for a fresh grant. The `losePurged`
+  fault drops that grant and prevents a matching refetch from restoring
+  access. The `keepPurgedGrant` fault restores a stale grant when an
+  earlier revision returns after a replacement. The model assumes distinct revisions
+  for different representations and a trustworthy credential binding.
+  It does not model provider APIs, network errors or account ownership.
 - **SyncReplay** follows three logical changes of one document and one
   cursor loss. A replayable source supplies outstanding changes again.
   One permissions chain can break and heal. A grant after deletion is fresh

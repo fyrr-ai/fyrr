@@ -562,6 +562,7 @@ impl Host {
             "kind": kind.as_str(),
             "cursor": cursor,
             "revisions": revisions,
+            "revision_proofs": true,
         }))
         .await?;
         match self.read_message().await? {

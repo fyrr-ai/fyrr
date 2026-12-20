@@ -540,7 +540,17 @@ async fn incremental_a_returned_document_purged_before_its_rights_is_read_again_
     record_trace("SyncReplay", json!(trace));
     assert_eq!(served(&run.rows().await, SYNCED), Some(Vec::new()));
     command(&run.commit, &["writer", "maintain"]);
-    run.permissions(named([SYNCED], "p1", &["grp:group"]));
+    // Permission scans need the purged revision for reauthorization. The
+    // content lookup must still miss, so the provider refetches the text.
+    run.input(json!({
+        "record_revisions":[SYNCED],
+        "permissions":[named([SYNCED], "p1", &["grp:group"])]
+    }));
+    run.run(&["permissions"], false);
+    let seen: Value =
+        serde_json::from_slice(&std::fs::read(run.root.join("revisions-seen.json")).unwrap())
+            .unwrap();
+    assert_eq!(seen, json!({"lookup":{}, "next":[[SYNCED,"r1"]]}));
     publish(&run.commit);
     assert_eq!(served(&run.rows().await, SYNCED), None);
     run.log = vec![json!([content(SYNCED, 5)])];
@@ -759,4 +769,62 @@ async fn incremental_a_listing_ends_the_rights_of_many_containers_on_storage() {
             "purged {purged}"
         );
     }
+}
+
+/// A grant may arrive on either side of the replacement it authorizes.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_scan_grants_match_the_served_revision_on_storage() {
+    let mut run = Run::new(true);
+    let mut trace = Vec::new();
+    for (action, revision, expected) in [
+        ("Content", 1, false),
+        ("Authorize", 1, true),
+        ("Content", 2, false),
+        ("Authorize", 1, false),
+        ("Authorize", 2, true),
+        ("Authorize", 0, false),
+        ("Maintain", 0, false),
+        ("Authorize", 2, false),
+        ("Content", 1, false),
+        ("Content", 2, false),
+        ("Authorize", 1, false),
+        ("Content", 1, true),
+    ] {
+        let mut state = if action == "Content" {
+            let mut change = content(SYNCED, 0);
+            change["revision"] = json!(format!("r{revision}"));
+            change["permission_revision"] = json!("fyrr:require-proof:v1");
+            run.content(json!([change]));
+            json!({})
+        } else if action == "Maintain" {
+            command(&run.commit, &["writer", "maintain"]);
+            json!({})
+        } else {
+            let readers: &[&str] = if revision == 0 { &[] } else { &["grp:group"] };
+            let key = format!("fyrr:proof:v1:r{revision}:acl");
+            run.permissions(named([SYNCED], &key, readers));
+            json!({"proof":revision})
+        };
+        if action != "Maintain" {
+            publish(&run.commit);
+        }
+        let readers = served(&run.rows().await, SYNCED);
+        if action == "Maintain" {
+            assert!(readers.is_none());
+            state["served"] = json!(0);
+        } else if action == "Content" {
+            let field = if readers.is_some() {
+                "served"
+            } else {
+                "purged"
+            };
+            state[field] = json!(revision);
+        }
+        let visible = readers.is_some_and(|tokens| !tokens.is_empty());
+        assert_eq!(visible, expected, "{action} {revision}");
+        state["visible"] = json!(visible);
+        trace.push(json!({"action":action,"state":state}));
+    }
+    record_trace("VerifiedAccess", json!(trace));
 }

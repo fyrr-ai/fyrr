@@ -37,6 +37,27 @@ pub struct PermissionState {
     pub containers: Vec<String>,
 }
 
+impl PermissionState {
+    // A scan can prove access to a pending replacement. Keep its grant for
+    // that exact revision without exposing the currently published text.
+    fn proof(&self) -> Option<&str> {
+        self.revision.as_deref()?.strip_prefix("fyrr:proof:v1:")
+    }
+
+    pub(super) fn proves(&self, revision: Option<&str>) -> bool {
+        self.proof()
+            .and_then(|proof| proof.rsplit_once(':'))
+            .is_some_and(|(bound, _)| Some(bound) == revision)
+    }
+
+    pub(super) fn readers_for(&self, revision: Option<&str>) -> &[String] {
+        if self.proof().is_some() && !self.proves(revision) {
+            return &[];
+        }
+        &self.readers
+    }
+}
+
 /// Row-local key in metadata_json: the hashed readers a section states for
 /// itself. A row without it takes its document's readers.
 pub(crate) const OWN_READERS: &str = "_fyrr_own_readers";
@@ -394,6 +415,12 @@ pub(crate) fn marker_row(
                 "state-{}",
                 &digest(root.as_bytes())[7..39]
             )])),
+            // Only a purged root still represents a document. Give its
+            // marker the first row's order so access scans can distinguish
+            // it from deletes and grants preceding the first content.
+            "record_order" if state.content_purged => {
+                Arc::new(arrow_array::UInt64Array::from(vec![0u64]))
+            }
             "source_revision" => Arc::new(StringArray::from(vec![
                 state.revision.clone().unwrap_or_default(),
             ])),

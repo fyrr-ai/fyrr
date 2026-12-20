@@ -1,0 +1,54 @@
+# A scan can read the upcoming replacement while the prior text is still
+# served. Only the revision it checked may become readable.
+[fixture]
+documents = 0
+publish = false
+
+[[step]]
+name = "old document"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["first document"], readers = [], permission_revision = "fyrr:require-proof:v1" }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish old"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "check replacement"
+input = { epoch = 2, permissions = [[{ id = "a", revision = "fyrr:proof:v1:r2:acl", readers = ["grp:allow"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "protect old"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "replacement"
+input = { epoch = 3, content = [[{ id = "a", revision = "r2", texts = ["second document"], readers = [], permission_revision = "fyrr:require-proof:v1" }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish checked"
+host = "commit"
+run = ["writer", "commit"]
+
+[[expect]]
+match = '^protect old \| state\.rows(: - -> \{\}|\.incremental/a: \["sha256:9ca66f0630486096485d932d6030a68c3fcfe702c57dd993ecd7302b2e864abc 75fee1fe7654"\] -> -)$'
+why = "The grant for r2 must not expose r1 while the replacement is pending."
+
+[[expect]]
+match = '^publish checked \| state\.rows(: \{\} -> -|\.incremental/a: - -> \["sha256:c8cc024decdff6c26dcd9bd51a76ea5e0f5e5c028633f040df0dd939e0e69735 8d4f47a650eb"\])$'
+why = "The reader can see r2 as soon as the checked content arrives."
+
+[[expect]]
+match = '^publish checked \| state\.objects: (\[.*"policy/2-\{hex\}\.json"), "policy/3-\{hex\}\.json"\] -> \1\]$'
+why = "Publishing the checked version no longer revokes a grant and needs no third policy."
+
+[[expect]]
+match = '^publish checked \| ((request GET ok policy/2-\{hex\}\.json|requests by kind GET policy): 4 -> 3|(request PUT ok policy/3-\{hex\}\.json|requests by kind PUT policy): 1 -> 0)$'
+why = "Keeping the checked grant saves a policy read and write."

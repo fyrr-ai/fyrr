@@ -116,7 +116,10 @@ pub(crate) async fn permissions(
                 let tokens = if sources.value(row) == marker_source {
                     Vec::new()
                 } else {
-                    effective_readers(own_readers(&rows, row)?.as_deref(), &permission.readers)
+                    effective_readers(
+                        own_readers(&rows, row)?.as_deref(),
+                        permission.readers_for(state.revision.as_deref()),
+                    )
                 };
                 steps
                     .push(config, with_state(&rows.slice(row, 1), state, &tokens)?)
