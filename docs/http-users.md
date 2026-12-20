@@ -223,7 +223,8 @@ accounts, [Asana profiles](connectors/asana.md#synchronized-access),
 [Airtable profiles](connectors/airtable.md#synchronized-access),
 [ClickUp profiles](connectors/clickup.md#synchronized-access),
 [Linear profiles](connectors/linear.md#synchronized-access),
-[monday.com profiles](connectors/monday.md#synchronized-access)
+[monday.com profiles](connectors/monday.md#synchronized-access),
+[YouTrack profiles](connectors/youtrack.md#synchronized-access)
 and [Confluence Cloud accounts](connectors/confluence.md#page-permissions)
 need explicit links in a directory snapshot. With HTTP users alone, use
 `permissions = "fixed"` for these providers.

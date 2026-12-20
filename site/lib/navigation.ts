@@ -273,6 +273,11 @@ export const navigation = [
         "Active items and selected text columns on one board."
       ],
       [
+        "connectors/youtrack.md",
+        "YouTrack",
+        "Unrestricted reported issues in one project."
+      ],
+      [
         "connectors/authoring.md",
         "Writing a provider",
         "Bring your own island."
