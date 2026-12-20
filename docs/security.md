@@ -102,8 +102,9 @@ Each source is either:
   [Asana](connectors/asana.md#synchronized-access),
   [Airtable](connectors/airtable.md#synchronized-access),
   [ClickUp](connectors/clickup.md#synchronized-access),
-  [Linear](connectors/linear.md#synchronized-access)
-  and [monday.com](connectors/monday.md#synchronized-access) report configured
+  [Linear](connectors/linear.md#synchronized-access),
+  [monday.com](connectors/monday.md#synchronized-access)
+  and [YouTrack](connectors/youtrack.md#synchronized-access) report configured
   readers who prove access to at least one matching document. The operator
   binds each reader to their own token. A failed personal check excludes
   that reader from a successful scan. [Confluence Cloud](connectors/confluence.md#page-permissions)
