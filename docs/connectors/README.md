@@ -25,7 +25,7 @@ environment and set `VIRTUAL_ENV`.
 
 | Source `type` | Reads | Permission modes | Page |
 | --- | --- | --- | --- |
-| `local-files` | UTF-8 text files under configured directories | `fixed` | [local-files](local-files.md) |
+| `local-files` | UTF-8 text and optional PDF and Office files | `fixed`, `sync` (Linux accounts) | [local-files](local-files.md) |
 | `google-drive` | Google Docs, Sheets and Slides exported to text | `sync`, `fixed` | [google-drive](google-drive.md) |
 | `notion` | pages and database rows under root pages | `sync` (personal access tokens), `fixed` | [notion](notion.md) |
 | `github` | issues, pull requests, branch prose; code opt-in | `sync` (private repositories), `fixed` | [github](github.md) |

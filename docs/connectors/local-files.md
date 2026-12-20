@@ -3,7 +3,8 @@
 > **In short**
 >
 > - Reads UTF-8 text files from directories on the writer host.
-> - Always a `fixed` connection; every listed reader token reads every file.
+> - Set `scope.include_documents = true` for [PDF and Office files](#pdf-and-office-files).
+> - Choose fixed readers or check selected Linux accounts against each file.
 
 To search your own Markdown and text files with a local embedding model,
 follow [Local cache with Docker Compose](../local-cache.md).
@@ -60,6 +61,76 @@ compatibility:
   non-Markdown files are emitted as a single section. Split sections normalize
   line endings to LF and trim outer whitespace.
 
+## PDF and Office files
+
+Install `fyrr-connectors[documents]` in the writer environment. Under
+`[sources.scope]`, set `include_documents = true` and make sure `include`
+matches the files you want, for example `["**/*.md", "**/*.docx", "**/*.pdf"]`.
+The connector recognizes PDF, DOCX, XLSX and PPTX extensions regardless of
+case. It reads the text layer of PDFs and the main story of Word documents.
+Each file produces a single text section.
+
+Both the file and its extracted text must fit `document_max_bytes`.
+A rejected or oversized file goes to quarantine. A successful extraction
+with no text removes any previous document, even when metadata is enabled.
+Files that hit the parser's 20-second timeout or the Linux CPU time
+limit go to quarantine. A worker startup failure or unexpected exit
+stops the sync for retry.
+
+Enabling extraction changes the revision of matching binary files. To remove
+them from the index, exclude them from the scope. Disabling extraction alone
+makes the connector try to read them as UTF-8 text.
+
+## Checking Linux file access
+
+Use `permissions = "sync"` to check a list of trusted local accounts. Set
+the [identity encryption key](README.md#shared-configuration), configure
+the sync intervals and omit `readers`.
+
+```toml
+[[sources]]
+id = "handbook"
+type = "local-files"
+permissions = "sync"
+
+[sources.intervals]
+permissions = "15m"
+members = "15m"
+
+[[sources.settings.profiles]]
+username = "alice"
+uid = 1001
+
+[sources.scope]
+paths = ["/srv/docs"]
+include = ["**/*.md"]
+```
+
+Use the login name and numeric UID on the writer host. Map this example
+to `usr:local-files:handbook:1001:alice` using an explicit identity link.
+Repeat the profile table for other accounts. An empty list grants no access.
+Missing accounts, a name or UID mismatch and UID zero cannot grant access.
+Remove links before reusing a name and UID or moving to a different host.
+
+The connector launches an isolated Python process for each account.
+It opens the absolute path from the filesystem root and reads the file as
+that account. The operating system checks directory traversal and file ACLs.
+Each parent directory must also be readable. Symlinks anywhere in the path
+are refused. The file revision must match both the writer's view and the
+account's read. A changed, removed, denied or quarantined file loses its
+grants after a successful permissions sync and commit. A denied directory
+during the writer's scan clears access for the source. A failed sync keeps
+the last published grants.
+
+An unprivileged writer can check its own local account. Other accounts need
+a writer already able to set the child UID, GID and supplementary groups.
+Keep the interpreter and its standard library trusted and accessible to the
+accounts being checked. The probe requires Linux with `/proc` and sealable memory files, checks that
+it has no effective capabilities and receives the selected file paths.
+A failed, malformed or timed-out probe grants that account nothing. Check the results
+before relying on the configuration. Each permission or member sync checks
+the selection twice, so use small scopes.
+
 ## Documents
 
 - Every regular file beneath a path that matches `include` and does not match
@@ -71,9 +142,9 @@ compatibility:
   new ID and deletes the old one. Appending a path keeps the IDs of the paths
   before it; reordering paths moves files under each other's IDs, with their
   own source URIs.
-- A file that is not valid UTF-8 or exceeds `document_max_bytes` is
-  quarantined; the last good revision stays visible.
-- Extraction replaces NUL and other C0 controls with spaces, preserving tabs,
+- An invalid UTF-8 text file or any file over `document_max_bytes` goes
+  to quarantine. With fixed readers the last good revision stays visible.
+- UTF-8 text extraction replaces NUL and other C0 controls with spaces, preserving tabs,
   LF and CR (when `markdown_sections = true`, split Markdown sections normalize
   line endings to LF and trim outer whitespace). Invalid UTF-8 and oversized
   files still follow the quarantine path. Content digests and embedding inputs
@@ -88,12 +159,13 @@ compatibility:
   `include`, began matching `exclude`, or became a symlink. The complete
   listing at `intervals.reconcile` catches any it missed.
 - An unreadable non-excluded directory, or an entry whose type cannot be read,
-  fails the sync pass with `source_unavailable` and deletes nothing.
+  fails the content sync with `source_unavailable` and deletes nothing.
 
 ## Limits
 
-- Text only: no PDF, Office or binary extraction.
-- No per-file permissions: every reader token holder reads every file.
+- Binary extraction is opt-in. The include and exclude patterns still apply.
+- With fixed readers, every configured token holder reads every file.
+- Synchronized access supports up to 256 accounts and 100,000 files.
 - The writer process must be able to read the directories; in the `fyrr`
   image mount them read-only.
 - With `row_error` set, changing `paths` needs room for the old and the new

@@ -58,7 +58,7 @@ def test_bundled_connectors_are_installed_providers() -> None:
         for entry in discovered["providers"]
         if entry["info"]["connection_types"] == ["fixed"]
     }
-    assert fixed_only == {"local-files"}
+    assert not fixed_only
     # Only Google Drive states a revision order (#915).
     ordered = {
         entry["entry_point"]

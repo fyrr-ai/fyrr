@@ -28,11 +28,13 @@ class Writer:
         exclude: list[str] | None = None,
         metadata: bool = False,
         markdown_sections: bool = False,
+        include_documents: bool = False,
     ) -> list[dict]:
         """One content sync; the changes it emitted."""
         view = self.view()
         pages = iter([list(view.items())])
         raw_scope: dict[str, object] = {"paths": [str(path) for path in paths]}
+        raw_scope["include_documents"] = include_documents
         if include is not None:
             raw_scope["include"] = include
         if exclude is not None:
@@ -721,3 +723,149 @@ def test_markdown_heading_sections(tmp_path: Path) -> None:
     assert changes["no_headings.md"]["sections"] == [{"text": "Just a paragraph.\nSecond line.\n"}]
     assert changes["empty.md"]["sections"] == [{"text": "   \n"}]
     assert changes["notes.txt"]["sections"] == [{"text": "# One\nBody\n## Two\nMore\n"}]
+
+
+def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
+    import sys
+
+    import pytest
+    from documents import pdf, word
+
+    writer = Writer()
+    (tmp_path / "input.DOCX").write_bytes(word("Žluťoučký 🦊"))
+    (tmp_path / "manual.pdf").write_bytes(pdf())
+    (tmp_path / "invalid.docx").write_bytes(b"bad")
+    (tmp_path / "large.docx").write_bytes(word("中" * (LIMITS.document_max_bytes // 3 + 1)))
+    (tmp_path / "plain.txt").write_text("Notes")
+    writer.sync([tmp_path])
+    writer.commit()
+    changes = writer.sync([tmp_path], include_documents=True)
+    by_name = {
+        row["metadata"]["source_uri"].split("/")[-1]: row["sections"][0]["text"] for row in changes
+    }
+    assert by_name == {
+        "input.DOCX": "Žluťoučký 🦊",
+        "manual.pdf": "Document number 42",
+        "invalid.docx": "\0",
+        "large.docx": "\0",
+    }
+    assert not writer.sync([tmp_path], include_documents=True)
+    writer.commit()
+
+    (tmp_path / "input.DOCX").write_bytes(word(""))
+    # A parser that cannot start must not turn a replacement into a delete or quarantine.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "executable", "/bin/false")
+        with pytest.raises(ValueError, match="document_worker_failed"):
+            writer.sync([tmp_path], include_documents=True)
+    assert not writer.pending
+    changes = writer.sync([tmp_path], include_documents=True)
+    assert [(row["op"], row["root_id"]) for row in changes] == [("delete", "input.DOCX")]
+    assert not writer.sync([tmp_path], include_documents=True)
+    assert "input.DOCX" not in writer.commit()
+
+
+def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch, tmp_path) -> None:
+    import sys
+
+    import pytest
+
+    if sys.platform != "linux":
+        pytest.skip("local access checks need Linux")
+    import os
+    import pwd
+    import tempfile
+
+    from documents import word
+
+    from fyrr_connectors import _local_probe, testkit
+    from fyrr_connectors.config import ConfigError
+
+    # Exercise an actual kernel open. Root CI runners drop to nobody in the probe.
+    account = pwd.getpwuid(os.geteuid()) if os.geteuid() else pwd.getpwnam("nobody")
+    profile = {"username": account.pw_name, "uid": account.pw_uid}
+    settings = {"profiles": [profile], "metadata": True, "markdown_sections": True}
+    with pytest.raises(ConfigError, match="duplicate user ID"):
+        LocalFilesSettings.parse({"profiles": [profile, profile]})
+    with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        base = Path(name)
+        base.chmod(0o755)
+        file = base / "Žluťoučký %.md"
+        file.write_text("# Notes\nFirst revision")
+        file.chmod(0o644)
+        (base / "invalid.txt").write_bytes(b"\xff")
+        scope = {"paths": [name]}
+
+        def run(kind, readers=()):
+            result = testkit.run_sync(
+                "local-files",
+                kind,
+                settings=settings,
+                scope=scope,
+                source_id="files",
+                permissions="sync",
+                readers=readers,
+            )
+            return result.documents[0]["body"]
+
+        user = f"local-files:files:{account.pw_uid}:{account.pw_name}"
+        assert run("members")["users"] == [{"id": user, "active": True}]
+        changes = run("content", readers=("grp:ignored",))["changes"]
+        assert all(
+            not c["readers"] and c["permission_revision"] == "fyrr:require-proof:v1"
+            for c in changes
+        )
+
+        def grants():
+            pages = iter([[(c["root_id"], c["source_revision"]) for c in changes]])
+            connector = LocalFiles(
+                SourceContext(
+                    source_id="files",
+                    permissions="sync",
+                    readers=("grp:ignored",),
+                    settings=LocalFilesSettings.parse(settings),
+                    scope=LocalFilesScope.parse(scope),
+                    limits=LIMITS,
+                    next_revisions=lambda: next(pages, []),
+                )
+            )
+            return {
+                d.root_id: (d.readers, d.permission_revision)
+                for part in connector.permissions(None)
+                for d in part.documents
+            }
+
+        file_rev = next(c["source_revision"] for c in changes if c["root_id"] == file.name)
+        first_grants = grants()
+        assert first_grants[file.name][0] == ("usr:" + user,)
+        assert first_grants[file.name][1].startswith(f"fyrr:proof:v1:{file_rev}:")
+        assert first_grants["invalid.txt"][0] == ()
+        none = {file.name: (), "invalid.txt": ()}
+        with monkeypatch.context() as patch:
+            script = tmp_path / "probe.py"
+            patch.setattr(_local_probe, "__file__", str(script))
+            script.write_text(r'import sys; sys.stdout.buffer.write(b"\xff\n")')
+            assert {k: v[0] for k, v in grants().items()} == none
+            # A probe must not be able to write more than one SHA-256 line per file.
+            script.write_text(f"import os; os.ftruncate(1, 66); print('{file_rev}')")
+            assert {k: v[0] for k, v in grants().items()} == none
+        # A reassigned name must fail even when the probe already runs as the old UID.
+        reassigned = pwd.struct_passwd((*account[:2], account.pw_uid + 1, *account[3:]))
+        with monkeypatch.context() as patch:
+            patch.setattr(pwd, "getpwnam", lambda name: reassigned)
+            assert {k: v[0] for k, v in grants().items()} == none
+        file.chmod(0)
+        assert {k: v[0] for k, v in grants().items()} == none
+        file.chmod(0o644)
+        file.write_text("# Notes\nSecond revision")
+        assert {k: v[0] for k, v in grants().items()} == none
+        file.unlink()
+        assert {k: v[0] for k, v in grants().items()} == none
+        doc = base / "office.docx"
+        doc.write_bytes(word("First edition"))
+        doc.chmod(0o644)
+        scope["include_documents"] = True
+        changes = run("content")["changes"]
+        assert grants()[doc.name][0] == ("usr:" + user,)
+        doc.write_bytes(b"broken")
+        assert grants()[doc.name][0] == ()

@@ -553,7 +553,7 @@ mod providers {
                 "missing field `fixture` required by the provider",
             ),
             (
-                "\n[[sources]]\nid = \"x\"\ntype = \"local-files\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n".to_owned(),
+                "\n[[sources]]\nid = \"x\"\ntype = \"sentinel-secret\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n".to_owned(),
                 "sources[0].permissions",
                 "the provider supports only these connection types: fixed",
             ),

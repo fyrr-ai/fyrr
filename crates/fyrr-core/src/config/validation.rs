@@ -847,15 +847,6 @@ fn sources(config: &Config, error: &mut impl FnMut(&str, String)) {
                 }
             }
             PermissionsMode::Sync => {
-                if FIXED_ONLY_PROVIDERS.contains(&source.provider.as_str()) {
-                    error(
-                        &at("permissions"),
-                        format!(
-                            "{} connections always use permissions = \"fixed\"",
-                            source.provider
-                        ),
-                    );
-                }
                 if !source.readers.is_empty() {
                     error(
                         &at("readers"),
