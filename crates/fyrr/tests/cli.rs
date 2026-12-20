@@ -496,6 +496,7 @@ mod providers {
             "github",
             "google-drive",
             "jira",
+            "jira-dc",
             "linear",
             "local-files",
             "monday",

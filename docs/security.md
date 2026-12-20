@@ -99,6 +99,7 @@ Each source is either:
   repository, a channel, a project) plus a full snapshot of the source's
   users and groups. Nested groups are expanded by the writer. Unknown state
   is denied. [Notion](connectors/notion.md#checking-each-readers-access),
+  [Jira Data Center](connectors/jira-dc.md#synchronized-access),
   [Asana](connectors/asana.md#synchronized-access),
   [Airtable](connectors/airtable.md#synchronized-access),
   [ClickUp](connectors/clickup.md#synchronized-access),

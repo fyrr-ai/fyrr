@@ -243,6 +243,11 @@ export const navigation = [
         "Tickets, comments and the epic from 2019."
       ],
       [
+        "connectors/jira-dc.md",
+        "Jira Data Center",
+        "Project issues without a security level."
+      ],
+      [
         "connectors/asana.md",
         "Asana",
         "Asana project tasks."

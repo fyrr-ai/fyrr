@@ -7,7 +7,7 @@ branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud reads pages.
 Airtable reads selected record fields.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
-YouTrack reads unrestricted project issues.
+YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
 
 from __future__ import annotations
@@ -94,6 +94,12 @@ def jira() -> dict[str, Any]:
     return _cloud_info(
         "jira", "Jira", "Jira Cloud issues and comments with project and security policy groups"
     )
+
+
+def jira_dc() -> dict[str, Any]:
+    return _cloud_info(
+        "jira-dc", "JiraDC", "Jira Data Center issues without security levels", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def linear() -> dict[str, Any]:

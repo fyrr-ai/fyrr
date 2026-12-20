@@ -1,0 +1,81 @@
+# Jira Data Center connector
+
+One source reads issues from a single Jira Data Center project through
+[REST API v2 search](https://docs.atlassian.com/software/jira/docs/api/REST/9.12.0/#api/2/search).
+For Jira Cloud use [jira](jira.md).
+
+## Setup
+
+Use a dedicated read-only account with Browse Projects permission. Store its
+[personal access token](https://confluence.atlassian.com/enterprise/using-personal-access-tokens-1026032365.html)
+in `FYRR_JIRA_DC_TOKEN`. Set the HTTPS origin and application context path
+separately. Use a trusted origin, as it receives every configured token.
+Omit `context_path` at the origin root. Otherwise use slash-prefixed segments
+of ASCII letters, digits, underscores or hyphens, with no trailing slash.
+Install the `jira-dc` extra as described in
+[shared configuration](README.md#shared-configuration).
+
+```toml
+[[sources]]
+id = "dc-issues"
+type = "jira-dc"
+permissions = "fixed"
+readers = ["grp:team"]
+
+[sources.settings]
+api_endpoint = "https://issues.example.org"
+context_path = "/jira"
+api_token = { env = "FYRR_JIRA_DC_TOKEN" }
+
+[sources.scope]
+project_id = 42
+```
+
+## Visibility and limits
+
+**Every fixed reader can read every indexed issue.** Select readers with
+permission to browse the entire project. Jira membership changes do not
+update these grants. The connector skips issues with a security level and
+requires an explicit null `security` field for included issues. A hidden or
+missing field fails the scan.
+
+Each `jira-dc-issue` document contains the issue key, summary and description.
+Metadata includes the issue link, numeric project ID, status and update time.
+The root ID `jira-dc:issue:<numeric-id>` survives a project key change.
+Comments, attachments and custom fields are excluded.
+
+The query uses the configured numeric project ID and sorts by issue key.
+Each page contains up to 50 issues. The 100,000 issue limit includes skipped
+issues. Search warnings, unexpected response fields, missing or changing
+totals, partial pages, duplicate IDs and project mismatches fail the scan.
+A deleted, moved or newly secured issue may stay visible until two complete
+scans agree on the remaining IDs and the writer publishes the deletion.
+
+## Synchronized access
+
+Set `permissions = "sync"`, remove `readers` and configure
+[identity and intervals](README.md#shared-configuration). Keep the service
+account token. Add up to 64 profiles with unique, stable user IDs and a
+separate personal token and environment variable for each account.
+
+```toml
+[[sources.settings.profiles]]
+user_id = "alice"
+api_token = { env = "FYRR_JIRA_DC_ALICE" }
+```
+
+Verify who owns the token and explicitly link `usr:profile:dc-issues:alice`
+to Alice in the directory. Assigning the wrong token can expose private
+issues. Sync members and permissions and commit after changing a binding.
+
+With profiles configured, permission and member runs read the project twice
+as the service account and each configured reader. Both passes must agree
+on grants. Each issue's rendered text and metadata must match across the
+service account, reader and published revision. A missing personal token
+or failed personal read, even on the last page, excludes that reader from
+the entire project for that pass. Only readers with at least one match
+appear in the member snapshot. A successful permission sync can revoke
+access before content deletion. An empty profile list grants nobody access.
+
+A service account read failure, conflicting grants or duplicate token values
+stop the run. Previously published grants can remain in effect.

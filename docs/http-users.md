@@ -217,9 +217,10 @@ paths = ["/srv/handbook"]
 
 `permissions = "sync"` sources link their accounts to canonical users by
 verified corporate e-mail: Google Drive (its Workspace domain), Slack and
-Jira do this without extra work (Slack and Jira use `verified_domains`
+Jira Cloud do this without extra work (Slack and Jira Cloud use `verified_domains`
 unless their `corporate_domains` is set). GitHub, Notion, local Linux
-accounts, [Asana profiles](connectors/asana.md#synchronized-access),
+accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access),
+[Asana profiles](connectors/asana.md#synchronized-access),
 [Airtable profiles](connectors/airtable.md#synchronized-access),
 [ClickUp profiles](connectors/clickup.md#synchronized-access),
 [Linear profiles](connectors/linear.md#synchronized-access),

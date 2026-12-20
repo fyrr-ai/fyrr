@@ -3,7 +3,8 @@
 > **In short**
 >
 > - The table links setup instructions for local files, Google Drive,
->   Notion, GitHub, Slack, Jira, Asana, Airtable, ClickUp, Linear, monday.com, YouTrack and Confluence Cloud.
+>   Notion, GitHub, Slack, Jira Cloud, Jira Data Center, Asana, Airtable,
+>   ClickUp, Linear, monday.com, YouTrack and Confluence Cloud.
 > - The rules every source shares, such as `sync` and `fixed` permissions,
 >   reconcile listings and [quarantine](../architecture.md#terms).
 > - For a source of your own, see [writing a provider](authoring.md).
@@ -17,9 +18,11 @@ discovers providers through the `fyrr.connectors` entry point group. Each
 isolated worker process starts its own host and runs the providers in it.
 The bundled providers ship in the `fyrr-connectors` package (a wheel that
 each release publishes; install the wheel of this release, not the package
-from the index) and in the `fyrr` image; each cloud provider needs its optional extra (`google-drive`,
-`notion`, `github`, `slack`, `jira`, `asana`, `airtable`, `clickup`, `linear`, `monday`, `youtrack`, `confluence`), which the image installs. Without the
-package, the commands that need providers stop with a message that says to
+from the index) and in the `fyrr` image. Each remote provider needs its
+optional extra (`google-drive`, `notion`, `github`, `slack`, `jira`, `jira-dc`,
+`asana`, `airtable`, `clickup`, `linear`, `monday`, `youtrack`, `confluence`),
+which the image installs. Without the package, commands that need providers
+stop with a message that says to
 install the release's wheel, with the extras you need, into a virtual
 environment and set `VIRTUAL_ENV`.
 
@@ -31,6 +34,7 @@ environment and set `VIRTUAL_ENV`.
 | `github` | issues, pull requests, branch prose; code opt-in | `sync` (private repositories), `fixed` | [github](github.md) |
 | `slack` | channel conversation windows and threads | `sync`, `fixed` | [slack](slack.md) |
 | `jira` | Jira Cloud issues with per-comment audiences | `sync`, `fixed` | [jira](jira.md) |
+| `jira-dc` | Issues without a security level in one Jira Data Center project | `fixed`, `sync` (reader credentials) | [jira-dc](jira-dc.md) |
 | `asana` | Tasks in one Asana project | `fixed`, `sync` (reader credentials) | [asana](asana.md) |
 | `airtable` | Selected fields from one Airtable table | `fixed`, `sync` (reader credentials) | [airtable](airtable.md) |
 | `clickup` | Tasks and subtasks in one ClickUp List | `fixed`, `sync` (reader credentials) | [clickup](clickup.md) |
@@ -40,10 +44,11 @@ environment and set `VIRTUAL_ENV`.
 | `confluence` | Confluence Cloud pages in selected spaces | `sync` (page checks), `fixed` | [confluence](confluence.md) |
 
 **Maturity.** `local-files` runs against real directories. The Google Drive,
-Notion, GitHub, Slack and Jira providers have been exercised only against
+Notion, GitHub, Slack and Jira Cloud providers have been exercised only against
 synthetic APIs in the SDK's tests and through the real writer on an S3
-fixture in CI, not yet against real workspaces. Asana, Airtable, ClickUp, Linear, monday.com, YouTrack and Confluence Cloud
-tests use loopback APIs with synthetic data.
+fixture in CI, not yet against real workspaces. Jira Data Center, Asana,
+Airtable, ClickUp, Linear, monday.com, YouTrack and Confluence Cloud tests
+use loopback APIs with synthetic data.
 
 Every provider page covers setup (credentials and API scopes), the
 `settings` and `scope` keys, what becomes a document, how permissions map
@@ -59,13 +64,13 @@ SDK supports; it need not match the one `fyrr` was built with.
 
 ## Shared configuration
 
-In a checkout, install a cloud provider's extra with
+In a checkout, install a remote provider's extra with
 `(cd connectors && uv sync --locked --extra slack)`, replacing `slack` with
 its source type. Rerun this after `scripts/doctor`, which syncs the
 environment without extras. The full image includes all bundled extras.
 A source's `settings.api_endpoint` can select a trusted proxy or test server;
 leave it at its default for the upstream API.
-Slack and Jira `settings.corporate_domains` default to
+Slack and Jira Cloud `settings.corporate_domains` default to
 `identity.directory.verified_domains`; only corporate e-mails in these domains
 link automatically to canonical users. Set `[]` to require explicit links.
 See [identity configuration](../identity.md).
@@ -96,6 +101,7 @@ Common rules for every source:
   `writer status` counts the quarantine.
 - A failed permission scan keeps the previous grants. For
   [Notion](notion.md#checking-each-readers-access),
+  [Jira Data Center](jira-dc.md#synchronized-access),
   [Asana](asana.md#synchronized-access),
   [Airtable](airtable.md#synchronized-access),
   [ClickUp](clickup.md#synchronized-access),

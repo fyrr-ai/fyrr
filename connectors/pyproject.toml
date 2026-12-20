@@ -23,6 +23,7 @@ notion = ["requests>=2.32,<3"]
 github = ["requests>=2.32,<3", "PyJWT[crypto]>=2.10,<3"]
 slack = ["requests>=2.32,<3"]
 jira = ["requests>=2.32,<3"]
+jira-dc = ["requests>=2.32,<3"]
 airtable = ["requests>=2.32,<3"]
 asana = ["requests>=2.32,<3"]
 clickup = ["requests>=2.32,<3"]
@@ -39,6 +40,7 @@ asana = "fyrr_connectors.bundled:asana"
 clickup = "fyrr_connectors.bundled:clickup"
 confluence = "fyrr_connectors.bundled:confluence"
 jira = "fyrr_connectors.bundled:jira"
+jira-dc = "fyrr_connectors.bundled:jira_dc"
 linear = "fyrr_connectors.bundled:linear"
 monday = "fyrr_connectors.bundled:monday"
 slack = "fyrr_connectors.bundled:slack"

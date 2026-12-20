@@ -1,0 +1,270 @@
+"""Jira Data Center through the installed entry point and loopback REST search."""
+
+from dataclasses import asdict
+from itertools import product
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from fake_http import JsonHandler, Serving
+
+from fyrr_connectors import runtime, testkit
+from fyrr_connectors.config import ConfigError
+from fyrr_connectors.jira_dc.config import Scope, Settings
+
+FIELDS = {
+    "summary": "Stav",
+    "description": "修正",
+    "security": None,
+    "project": {"id": "42"},
+    "status": {"name": "Nové"},
+    "updated": "2026-03-01T10:00:00.000+0100",
+}
+ISSUE = {"id": "7", "key": "DOCS-7", "fields": FIELDS}
+OTHER = {"id": "8", "key": "DOCS-8", "fields": FIELDS}
+SECURED = {**ISSUE, "fields": {**FIELDS, "security": {"id": "1"}}}
+SCOPE = {"project_id": 42}
+
+
+def pages(*issues):
+    if not issues:
+        return [{"startAt": 0, "maxResults": 50, "total": 0, "issues": []}]
+    return [
+        {"startAt": i, "maxResults": 1, "total": len(issues), "issues": [issue]}
+        for i, issue in enumerate(issues)
+    ]
+
+
+@pytest.fixture
+def jira(monkeypatch):
+    monkeypatch.setenv("FYRR_TEST_DC_TOKEN", "primary")
+    views = {"Bearer primary": pages(SECURED, OTHER)}
+    calls = []
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            auth = self.headers.get("Authorization")
+            calls.append(auth)
+            url = urlsplit(self.path)
+            params = parse_qs(url.query)
+            start = params.pop("startAt", [])
+            expected = {
+                "maxResults": ["50"],
+                "jql": ["project = 42 ORDER BY key ASC"],
+                "fields": ["summary,description,project,status,updated,security"],
+            }
+            results = views.get(auth, [])
+            if (
+                url.path != settings.get("context_path", "") + "/rest/api/2/search"
+                or params != expected
+                or len(start) != 1
+                or not start[0].isdigit()
+                or int(start[0]) >= len(results)
+            ):
+                return self.send_json(400, {})
+            self.send_json(200, results[int(start[0])])
+
+    with Serving(Handler) as server:
+        settings = {
+            "api_endpoint": server.endpoint,
+            "context_path": "/apps/jira",
+            "api_token": {"env": "FYRR_TEST_DC_TOKEN"},
+        }
+
+        def sync(kind):
+            return testkit.run_sync(
+                "jira-dc", kind, settings=settings, scope=SCOPE, readers=["grp:team"]
+            )
+
+        yield sync, views, settings, calls
+
+
+def test_project_issues_without_security_levels(jira):
+    sync, views, settings, _ = jira
+    views["Bearer primary"][1].update(
+        names={"summary": "Summary"}, schema={"summary": {"type": "string"}}
+    )
+    [issue] = sync("content").documents[0]["body"]["changes"]
+    assert issue["root_id"] == "jira-dc:issue:8"
+    assert issue["metadata"] == {
+        "source_uri": settings["api_endpoint"] + "/apps/jira/browse/DOCS-8",
+        "source_type": "jira-dc-issue",
+        "project": "42",
+        "title": "DOCS-8 Stav",
+        "status": "Nové",
+        "updated_at": "2026-03-01T09:00:00Z",
+        "labels": [],
+    }
+    assert issue["sections"][0]["text"] == "DOCS-8 Stav\n\n修正"
+    assert issue["readers"] == ["grp:team"]
+    del settings["context_path"]
+    views["Bearer primary"] = pages(SECURED)
+    listing = sync("reconcile").documents[-1]["body"]
+    assert listing["complete"] and listing["root_ids"] == []
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        {"startAt": 0},
+        {"startAt": True},
+        {"maxResults": 51},
+        {"maxResults": True},
+        {"total": 3},
+        {"total": None},
+        {"warningMessages": ["partial"]},
+        {"errorMessages": ["failed"]},
+        {"errors": {"project": "invalid"}},
+        {"nextPageToken": "more"},
+        {"names": []},
+        {"schema": "partial"},
+        {"issues": []},
+        {"issues": [OTHER, OTHER]},
+        {"issues": [ISSUE]},
+        {"issues": [{**OTHER, "id": "08"}]},
+        {"issues": [{**OTHER, "id": str(2**63)}]},
+        {"issues": [{**OTHER, "key": "../DOCS-8"}]},
+        {"issues": [{**OTHER, "fields": {k: v for k, v in FIELDS.items() if k != "security"}}]},
+        *[
+            {"issues": [{**OTHER, "fields": {**FIELDS, **change}}]}
+            for change in (
+                {"project": {"id": "43"}, "security": {"id": "1"}},
+                {"security": False},
+                {"security": {"id": True}},
+                {"summary": ""},
+                {"description": {}},
+                {"updated": "2026-03-01"},
+                {"updated": "0001-01-01T00:00:00+0100"},
+            )
+        ],
+    ],
+)
+def test_bad_search_result(jira, last):
+    sync, views, *_ = jira
+    views["Bearer primary"][1].update(last)
+    with pytest.raises(ValueError, match=r"^jira_dc_(issue|search)_invalid$"):
+        sync("reconcile")
+
+
+def test_project_settings(jira):
+    _, _, settings, _ = jira
+    for value in (True, 0, "42 OR project = 43", 2**63):
+        with pytest.raises(ConfigError, match="project_id"):
+            Scope.parse({"project_id": value})
+    for path in ("/jira\n", "//host", "/../jira", "/%2f", "/jira?x", "/jira/"):
+        with pytest.raises(ConfigError, match="context_path"):
+            Settings.parse({**settings, "context_path": path})
+    with pytest.raises(ConfigError, match="api_endpoint"):
+        Settings.parse({**settings, "api_endpoint": settings["api_endpoint"] + "\n"})
+
+
+def test_delegated_issues(jira, monkeypatch):
+    _, views, settings, calls = jira
+    profiles = []
+    for user in ("alice", "bob", "missing"):
+        env = "FYRR_TEST_DC_" + user.upper()
+        if user == "missing":
+            monkeypatch.delenv(env, raising=False)
+        else:
+            monkeypatch.setenv(env, user)
+        profiles.append({"user_id": user, "api_token": {"env": env}})
+    settings["profiles"] = profiles
+    source = {
+        "source_id": "docs",
+        "provider": "jira-dc",
+        "permissions": "sync",
+        "settings": settings,
+        "scope": SCOPE,
+        "limits": asdict(testkit.DEFAULT_LIMITS),
+    }
+    states = {
+        "same": pages(ISSUE),
+        "redacted": pages({**ISSUE, "fields": {**FIELDS, "description": None}}),
+        "offset": pages({**ISSUE, "fields": {**FIELDS, "updated": "2026-03-01T03:30:00-0530"}}),
+        "retimed": pages({**ISSUE, "fields": {**FIELDS, "updated": "2026-03-01T09:00:00.001Z"}}),
+        "secured": pages(SECURED),
+        "absent": pages(),
+        "partial": pages(ISSUE, OTHER),
+    }
+    states["partial"][1]["issues"] = []
+    revisions = {}
+    for state in ("same", "redacted"):
+        views["Bearer primary"] = states[state]
+        [content] = runtime.open_connector(source).content(None)
+        [row] = content.changes.to_pylist()
+        assert not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
+        revisions[state] = row["source_revision"]
+    assert revisions["same"] != revisions["redacted"]
+    assert calls == ["Bearer primary"] * 2
+
+    original = {"jira-dc:issue:7": revisions["same"]}
+    published_revisions = (*revisions.values(), "older")
+    revisions["offset"] = revisions["same"]
+
+    def scan(known=original):
+        chunks = iter([list(known.items())])
+        return runtime.open_connector(
+            source, revision_view=(lambda roots: known, lambda: next(chunks, []))
+        )
+
+    # Bob always sees the full issue. Alice's partial read must discard her first page.
+    views["Bearer bob"] = states["same"]
+    for primary, alice, published in product(
+        sorted(states.keys() - {"partial"}), states, published_revisions
+    ):
+        calls.clear()
+        views["Bearer primary"] = states[primary]
+        views["Bearer alice"] = states[alice]
+        [grant] = next(scan({"jira-dc:issue:7": published}).permissions(None)).documents
+        expected = tuple(
+            f"usr:profile:docs:{user}"
+            for user, state in (("alice", alice), ("bob", "same"))
+            if revisions.get(state) == published == revisions.get(primary)
+        )
+        assert grant.root_id == "jira-dc:issue:7"
+        assert grant.readers == expected
+        assert grant.permission_revision.startswith(f"fyrr:proof:v1:{published}:") == bool(expected)
+        assert (
+            calls
+            == (["Bearer primary"] + ["Bearer alice"] * len(states[alice]) + ["Bearer bob"]) * 2
+        )
+
+    views["Bearer primary"] = states["partial"]
+    with pytest.raises(ValueError, match="jira_dc_search_invalid"):
+        next(scan().permissions(None))
+    views["Bearer primary"] = states["same"]
+    views["Bearer alice"] = states["partial"]
+    assert [user.id for user in next(scan().members(None)).users] == ["profile:docs:bob"]
+    views["Bearer primary"] = states["secured"]
+    [change] = next(scan().content(None)).changes.to_pylist()
+    assert change["root_id"] == "jira-dc:issue:7" and change["op"] == "delete"
+
+    # A complete search may legitimately return just one of two published issues.
+    views["Bearer primary"] = pages(ISSUE, OTHER)
+    views["Bearer alice"] = pages(OTHER)
+    [content] = runtime.open_connector(source).content(None)
+    both = {row["root_id"]: row["source_revision"] for row in content.changes.to_pylist()}
+    grants = next(scan(both).permissions(None)).documents
+    assert {g.root_id: g.readers for g in grants} == {
+        "jira-dc:issue:7": ("usr:profile:docs:bob",),
+        "jira-dc:issue:8": ("usr:profile:docs:alice",),
+    }
+
+    calls.clear()
+    with monkeypatch.context() as patch:
+        patch.delitem(profiles[0], "api_token")
+        with pytest.raises(ConfigError, match="api_token"):
+            scan()
+    for shared in ("FYRR_TEST_DC_TOKEN", "FYRR_TEST_DC_BOB"):
+        with monkeypatch.context() as patch:
+            patch.setitem(profiles[0]["api_token"], "env", shared)
+            with pytest.raises(ConfigError, match="dedicated token"):
+                scan()
+    with monkeypatch.context() as patch:
+        patch.setenv("FYRR_TEST_DC_ALICE", "primary ")
+        with pytest.raises(ConfigError, match="dedicated token"):
+            next(scan().permissions(None))
+    for user, reason in (("alice", "duplicate user ID"), ("bob\n", "user_id")):
+        profiles[1]["user_id"] = user
+        with pytest.raises(ConfigError, match=reason):
+            scan()
+    assert not calls

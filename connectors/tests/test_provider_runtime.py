@@ -34,6 +34,7 @@ BUNDLED = [
     "github",
     "google-drive",
     "jira",
+    "jira-dc",
     "linear",
     "local-files",
     "monday",
