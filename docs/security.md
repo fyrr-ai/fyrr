@@ -99,8 +99,9 @@ Each source is either:
   repository, a channel, a project) plus a full snapshot of the source's
   users and groups. Nested groups are expanded by the writer. Unknown state
   is denied. [Notion](connectors/notion.md#checking-each-readers-access),
-  [Asana](connectors/asana.md#synchronized-access)
-  and [Airtable](connectors/airtable.md#synchronized-access) report configured
+  [Asana](connectors/asana.md#synchronized-access),
+  [Airtable](connectors/airtable.md#synchronized-access)
+  and [ClickUp](connectors/clickup.md#synchronized-access) report configured
   readers who prove access to at least one matching document. The operator
   binds each reader to their own token. A failed personal check excludes
   that reader from a successful scan. [Confluence Cloud](connectors/confluence.md#page-permissions)
