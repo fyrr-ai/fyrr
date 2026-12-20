@@ -1480,6 +1480,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- Snapshot connectors now compare update times in UTC. Readers in other time
+  zones can receive access to the same revision. Documents previously indexed
+  with a nonzero offset get a new revision once. For synchronized access, run
+  a content sync followed by a permissions sync to renew those grants.
 - A [SCIM](docs/identity.md#other-directory-providers) change that finds the
   namespace lease busy still returns `503` immediately. It now includes
   `Retry-After: 1`, as do responses to other transient failures. A read

@@ -160,9 +160,12 @@ class Delete:
 def _instant(field: str, value: datetime | None) -> datetime | None:
     if value is None:
         return None
-    if value.tzinfo is None:
+    if value.utcoffset() is None:
         raise ContractViolation(f"{field} must be timezone-aware")
-    return value.astimezone(UTC)
+    try:
+        return value.astimezone(UTC)
+    except OverflowError:
+        raise ContractViolation(f"{field} outside UTC range") from None
 
 
 def _row(change: Upsert | Delete) -> dict[str, Any]:

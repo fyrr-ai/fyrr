@@ -1,6 +1,7 @@
 """Bounded checks over the content, reconcile and permission iterators."""
 
 from dataclasses import replace
+from datetime import datetime, tzinfo
 from itertools import product
 
 import pytest
@@ -172,12 +173,20 @@ def test_permissions_revoke_missing_roots_even_before_content_deletion():
                 for root, revision in self._access_revisions().items()
             }
 
-    current = Document("a", "page", "https://example.org/a", "Title", "Text")
+    current = Document(
+        "a",
+        "page",
+        "https://example.org/a",
+        "Title",
+        "Text",
+        updated_at=datetime.fromisoformat("2026-03-01T04:30:00-05:30"),
+    )
+    published = replace(current, updated_at=datetime.fromisoformat("2026-03-01T10:00:00Z"))
     quarantined = Document("invalid", "page", "https://example.org/i", "Broken", "\0")
     large = Document("large", "page", "https://example.org/l", "Large", "x" * 4000)
     known = {
         "large": large.upsert((), 4096).source_revision,
-        "a": current.upsert((), 4096).source_revision,
+        "a": published.upsert((), 4096).source_revision,
         "b": "gone",
         "changed": "old",
         "invalid": quarantined.upsert((), 4096).source_revision,
@@ -209,6 +218,16 @@ def test_permissions_revoke_missing_roots_even_before_content_deletion():
     one, two = scan().members(None)
     assert one.snapshot_id == two.snapshot_id and not one.last and two.last and two.part == 1
     assert [u.id for u in [*one.users, *two.users]] == ["one", "two"]
+
+    current = replace(current, updated_at=datetime.fromisoformat("2026-03-01T11:00:00.001+01:00"))
+    assert not next(scan().permissions(None)).documents[0].readers
+
+    class UnknownOffset(tzinfo):
+        def utcoffset(self, dt):
+            return None
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        replace(current, updated_at=datetime(2026, 3, 1, tzinfo=UnknownOffset())).upsert((), 4096)
 
     # A custom renderer can supply grants without using _access_revisions().
     stale = {"a": Grant("other", ("usr:old",)), "new": Grant("v1", ("usr:new",))}

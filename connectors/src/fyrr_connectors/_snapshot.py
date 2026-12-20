@@ -9,7 +9,7 @@ from dataclasses import KW_ONLY, asdict, dataclass, replace
 from datetime import datetime
 from uuid import uuid4
 
-from .arrow import Delete, Metadata, Section, Upsert
+from .arrow import Delete, Metadata, Section, Upsert, _instant
 from .connector import (
     Connector,
     ContentBatch,
@@ -50,7 +50,8 @@ class Document:
             title=_fit(self.title),
             project=_fit(self.project) if self.project else None,
             status=_fit(self.status) if self.status else None,
-            updated_at=self.updated_at,
+            # Hash the instant Arrow publishes, independent of the reading account's zone.
+            updated_at=_instant("metadata.updated_at", self.updated_at),
         )
         text = self.title + "\n\n" + self.text if self.text else self.title
         digest = hashlib.sha256(
