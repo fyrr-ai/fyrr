@@ -149,8 +149,18 @@ def test_invalid_arrow_fields_are_refused_before_projection() -> None:
             },
             "timezone-aware",
         ),
+        (
+            {
+                "metadata": Metadata(
+                    source_uri="u",
+                    source_type="t",
+                    updated_at=datetime.fromisoformat("9999-12-31T23:59:59-01:00"),
+                )
+            },
+            "UTC range",
+        ),
     ],
-    ids=["empty-sections", "readers", "attributes", "root-id", "title", "timestamp"],
+    ids=["empty-sections", "readers", "attributes", "root-id", "title", "timestamp", "overflow"],
 )
 def test_semantic_violations_are_refused_without_values(change, message: str) -> None:
     valid = {
