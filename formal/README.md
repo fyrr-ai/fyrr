@@ -31,6 +31,14 @@ model. Reversing the flag must produce a mismatch on each trace. The SDK
 tests also enumerate failed, duplicated and reordered reads and restart
 after every durable batch.
 
+The [delegated access test](../connectors/tests/test_asana.py) checks
+the production permission iterator against an independent intersection
+of two readers' views with the primary and indexed document. Each of the
+three accounts can return the same document, a redaction, no document or
+a partial read on each pass. The 4,096 combinations cover reader isolation,
+disagreement between passes and the revision attached to each grant.
+These synthetic inputs do not verify a service's own access decisions.
+
 ## Comparing Rust runs to the models
 
 The [case manifest](../scripts/ci-cases.json) names the traces required from

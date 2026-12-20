@@ -1,0 +1,77 @@
+"""Intersect complete per-principal reads with the primary and indexed revisions."""
+
+from collections import defaultdict
+from dataclasses import replace
+from typing import Self
+
+from ._profiles import Principal
+from ._snapshot import Grant, SyncedSnapshot
+from .config import ConfigError, Secret
+from .connector import ScopeT, SettingsT
+
+
+class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
+    def _delegate(self, profile: Principal) -> Self:
+        primary = self.context.settings
+        # Never let a profile inherit the primary account's credentials.
+        data = {
+            key: value
+            for key, value in vars(primary).items()
+            if key != "profiles" and not isinstance(value, Secret)
+        }
+        data.update(vars(profile))
+        del data["user_id"]
+        settings = type(primary).parse(
+            {
+                key: {"env": val.env} if isinstance(val, Secret) else val
+                for key, val in data.items()
+                if val is not None
+            }
+        )
+        return type(self)(replace(self.context, settings=settings))
+
+    def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
+        delegate = self._delegate(profile)
+        limit = self.context.limits.document_max_bytes
+        # A failed page invalidates all results for this profile.
+        return {
+            doc.root_id
+            for doc in delegate._scan(set())
+            if doc.root_id in current
+            and doc.upsert((), limit).source_revision == current[doc.root_id]
+        }
+
+    def access(self) -> dict[str, Grant]:
+        profiles: list[Principal] = vars(self.context.settings)["profiles"]
+        if not profiles:
+            return {}
+        # Distinct environment references can still hold the same credential.
+        # HTTP recipients can ignore whitespace at the edges of a bearer token.
+        seen = {
+            value.reveal().strip()
+            for value in vars(self.context.settings).values()
+            if isinstance(value, Secret)
+        }
+        configured = []
+        for profile in profiles:
+            try:
+                tokens = {
+                    v.reveal().strip() for v in vars(profile).values() if isinstance(v, Secret)
+                }
+            except ConfigError:
+                continue
+            if seen & tokens:
+                raise ConfigError("settings.profiles", "use a dedicated token for each account")
+            seen.update(tokens)
+            configured.append(profile)
+        current = self._access_revisions()
+        grants: dict[str, list[str]] = defaultdict(list)
+        for profile in configured:
+            try:
+                visible = self._visible(profile, current)
+            except ValueError:
+                continue
+            reader = f"usr:profile:{self.context.source_id}:{profile.user_id}"
+            for root in visible:
+                grants[root].append(reader)
+        return {root: Grant(current[root], tuple(sorted(users))) for root, users in grants.items()}

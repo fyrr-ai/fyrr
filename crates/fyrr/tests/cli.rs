@@ -489,6 +489,7 @@ mod providers {
             stdout.starts_with("fyrr-connectors SDK 0.1.4 (this fyrr build loads SDK series 0.1)")
         );
         for bundled in [
+            "asana",
             "github",
             "google-drive",
             "jira",
