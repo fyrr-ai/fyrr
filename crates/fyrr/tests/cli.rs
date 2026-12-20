@@ -496,6 +496,7 @@ mod providers {
             "github",
             "google-drive",
             "jira",
+            "linear",
             "local-files",
             "notion",
             "slack",

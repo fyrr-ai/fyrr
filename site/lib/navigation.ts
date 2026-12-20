@@ -263,6 +263,11 @@ export const navigation = [
         "ClickUp tasks and subtasks in one List."
       ],
       [
+        "connectors/linear.md",
+        "Linear",
+        "Unarchived issues in selected teams."
+      ],
+      [
         "connectors/authoring.md",
         "Writing a provider",
         "Bring your own island."
