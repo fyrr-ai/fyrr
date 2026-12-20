@@ -45,12 +45,20 @@ def _parts(kind: str, data: bytes, limit: int) -> Iterator[str]:
 def main() -> None:
     if sys.platform.startswith("linux"):
         import resource
+        import signal
 
+        # A soft CPU limit reports SIGXCPU. A hard kill cannot be distinguished
+        # from a worker killed for reasons unrelated to this document.
+        signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         for kind, cap in ((resource.RLIMIT_AS, 768 << 20), (resource.RLIMIT_CPU, 15)):
-            for bound in resource.getrlimit(kind):
-                if bound != resource.RLIM_INFINITY:
-                    cap = min(cap, bound)
-            resource.setrlimit(kind, (cap, cap))
+            soft, hard = resource.getrlimit(kind)
+            if soft != resource.RLIM_INFINITY:
+                cap = min(cap, soft)
+            if kind == resource.RLIMIT_CPU and hard != resource.RLIM_INFINITY:
+                cap = min(cap, max(0, hard - 1))
+            ceiling = cap + 1 if kind == resource.RLIMIT_CPU and hard != 0 else cap
+            resource.setrlimit(kind, (cap, ceiling))
     limit = int(sys.argv[2])
     data = sys.stdin.buffer.read()
     try:

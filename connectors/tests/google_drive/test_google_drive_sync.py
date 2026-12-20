@@ -516,6 +516,33 @@ def _pdf() -> bytes:
     return data.getvalue()
 
 
+def test_upload_limits_quarantine_only_the_affected_document(drive: FakeDrive, index: Index):
+    import signal
+    import subprocess
+    import sys
+    from unittest.mock import patch
+
+    from fyrr_connectors.google_drive.config import MIME_TYPES
+
+    drive.put("slow", _word("Slow"), owner=ALICE, mime=MIME_TYPES["docx"])
+    drive.put("next", b"Keep indexing.", owner=ALICE)
+    with patch("fyrr_connectors._files.subprocess.run") as worker:
+        worker.return_value.returncode = 127
+        with pytest.raises(ValueError, match="document_worker_failed"):
+            index.sync(extensions=["docx", "gdoc"])
+        assert index.cursor is None
+        worker.side_effect = subprocess.TimeoutExpired("parser", 20)
+        changes = index.sync(extensions=["docx", "gdoc"])
+        assert changes["slow"]["sections"] == [{"text": "\0"}]
+        assert changes["next"]["sections"][0]["text"].endswith("Keep indexing.")
+        assert not index.sync(extensions=["docx", "gdoc"])
+        if sys.platform.startswith("linux"):
+            drive.put("cpu", _word("Slow"), owner=ALICE, mime=MIME_TYPES["docx"])
+            worker.side_effect = None
+            worker.return_value.returncode = -signal.SIGXCPU
+            assert index.sync(extensions=["docx", "gdoc"])["cpu"]["sections"] == [{"text": "\0"}]
+
+
 def test_uploaded_documents_only_when_selected(drive: FakeDrive):
     from fyrr_connectors.google_drive.config import MIME_TYPES
 
