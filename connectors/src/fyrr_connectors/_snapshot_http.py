@@ -37,8 +37,8 @@ class _Client:
         self.origin = origin
         self.pages = 0
 
-    def get(self, path, *, params):
-        return self.get_with_headers(path, params=params)[0]
+    def get(self, path, *, params, rate_limit_wait=None):
+        return self._request("GET", path, params=params, rate_limit_wait=rate_limit_wait)[0]
 
     def get_with_headers(self, path, *, params):
         return self._request("GET", path, params=params)
@@ -48,11 +48,18 @@ class _Client:
         return self._request("POST", path, json=json)[0]
 
     @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
-    def _request(self, method, path, *, _retry, **kwargs):
+    def _request(self, method, path, *, _retry, rate_limit_wait=None, **kwargs):
         self.pages += 1
         if self.pages > _http.MAX_PAGES or not path.startswith("/"):
             raise ValueError("invalid_page")
         with _http.response(self.session, method, self.origin + path, **kwargs) as response:
+            # Normalize missing Retry-After before applying the shared retry budget.
+            if (
+                response.status_code == 429
+                and rate_limit_wait
+                and "Retry-After" not in response.headers
+            ):
+                response.headers["Retry-After"] = str(rate_limit_wait(response.headers))
             data = _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
             if isinstance(data, _http.Retry):
                 return data

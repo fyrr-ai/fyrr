@@ -5,6 +5,7 @@ Local files read text, PDF and Office files; Google Drive exports Docs, Sheets a
 Slides; Notion reads pages and database rows; GitHub reads conversations and
 branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud reads pages.
+Airtable reads selected record fields.
 """
 
 from __future__ import annotations
@@ -58,6 +59,12 @@ def _cloud_info(
             "scope": config.Scope.json_schema(),
         },
     }
+
+
+def airtable() -> dict[str, Any]:
+    return _cloud_info(
+        "airtable", "Airtable", "Selected fields of Airtable records", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def asana() -> dict[str, Any]:

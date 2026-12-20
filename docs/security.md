@@ -98,8 +98,9 @@ Each source is either:
   rights as per-document readers and container grants (a shared drive, a
   repository, a channel, a project) plus a full snapshot of the source's
   users and groups. Nested groups are expanded by the writer. Unknown state
-  is denied. [Notion](connectors/notion.md#checking-each-readers-access)
-  and [Asana](connectors/asana.md#synchronized-access) report configured
+  is denied. [Notion](connectors/notion.md#checking-each-readers-access),
+  [Asana](connectors/asana.md#synchronized-access)
+  and [Airtable](connectors/airtable.md#synchronized-access) report configured
   readers who prove access to at least one matching document. The operator
   binds each reader to their own token. A failed personal check excludes
   that reader from a successful scan. [Confluence Cloud](connectors/confluence.md#page-permissions)

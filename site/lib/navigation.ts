@@ -253,6 +253,11 @@ export const navigation = [
         "Current pages in selected spaces."
       ],
       [
+        "connectors/airtable.md",
+        "Airtable",
+        "Selected fields of Airtable records."
+      ],
+      [
         "connectors/authoring.md",
         "Writing a provider",
         "Bring your own island."

@@ -27,6 +27,7 @@ from fyrr_connectors.validate import MAX_READERS
 
 SENTINEL = "SENTINEL-rt-0b52"
 BUNDLED = [
+    "airtable",
     "asana",
     "confluence",
     "github",
