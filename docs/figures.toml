@@ -223,6 +223,10 @@ texts = [
 ]
 
 [[limit]]
+doc = "docs/connectors/airtable.md"
+texts = ["30 seconds before retrying the same page."]
+
+[[limit]]
 doc = "docs/connectors/authoring.md"
 texts = [
   "(256) and 256 MiB (`writer.commit.group_max_bytes` where that is less)",
