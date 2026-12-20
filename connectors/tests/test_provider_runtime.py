@@ -36,6 +36,7 @@ BUNDLED = [
     "jira",
     "linear",
     "local-files",
+    "monday",
     "notion",
     "slack",
 ]

@@ -3,7 +3,7 @@
 > **In short**
 >
 > - The table links setup instructions for local files, Google Drive,
->   Notion, GitHub, Slack, Jira, Asana, Airtable, ClickUp, Linear and Confluence Cloud.
+>   Notion, GitHub, Slack, Jira, Asana, Airtable, ClickUp, Linear, monday.com and Confluence Cloud.
 > - The rules every source shares, such as `sync` and `fixed` permissions,
 >   reconcile listings and [quarantine](../architecture.md#terms).
 > - For a source of your own, see [writing a provider](authoring.md).
@@ -18,7 +18,7 @@ isolated worker process starts its own host and runs the providers in it.
 The bundled providers ship in the `fyrr-connectors` package (a wheel that
 each release publishes; install the wheel of this release, not the package
 from the index) and in the `fyrr` image; each cloud provider needs its optional extra (`google-drive`,
-`notion`, `github`, `slack`, `jira`, `asana`, `airtable`, `clickup`, `linear`, `confluence`), which the image installs. Without the
+`notion`, `github`, `slack`, `jira`, `asana`, `airtable`, `clickup`, `linear`, `monday`, `confluence`), which the image installs. Without the
 package, the commands that need providers stop with a message that says to
 install the release's wheel, with the extras you need, into a virtual
 environment and set `VIRTUAL_ENV`.
@@ -35,12 +35,13 @@ environment and set `VIRTUAL_ENV`.
 | `airtable` | Selected fields from one Airtable table | `fixed`, `sync` (reader credentials) | [airtable](airtable.md) |
 | `clickup` | Tasks and subtasks in one ClickUp List | `fixed`, `sync` (reader credentials) | [clickup](clickup.md) |
 | `linear` | Unarchived issues in selected Linear teams | `fixed`, `sync` (reader credentials) | [linear](linear.md) |
+| `monday` | Active items and selected text columns on one monday.com board | `fixed`, `sync` (reader credentials) | [monday](monday.md) |
 | `confluence` | Confluence Cloud pages in selected spaces | `sync` (page checks), `fixed` | [confluence](confluence.md) |
 
 **Maturity.** `local-files` runs against real directories. The Google Drive,
 Notion, GitHub, Slack and Jira providers have been exercised only against
 synthetic APIs in the SDK's tests and through the real writer on an S3
-fixture in CI, not yet against real workspaces. Asana, Airtable, ClickUp, Linear and Confluence Cloud
+fixture in CI, not yet against real workspaces. Asana, Airtable, ClickUp, Linear, monday.com and Confluence Cloud
 tests use loopback APIs with synthetic data.
 
 Every provider page covers setup (credentials and API scopes), the
@@ -96,8 +97,9 @@ Common rules for every source:
   [Notion](notion.md#checking-each-readers-access),
   [Asana](asana.md#synchronized-access),
   [Airtable](airtable.md#synchronized-access),
-  [ClickUp](clickup.md#synchronized-access) and
-  [Linear](linear.md#synchronized-access), a failed personal read excludes
+  [ClickUp](clickup.md#synchronized-access),
+  [Linear](linear.md#synchronized-access) and
+  [monday.com](monday.md#synchronized-access), a failed personal read excludes
   that reader from the result. A successful scan can revoke all grants.
 - Settings secrets are `{ env = "VAR" }` references, validated by the
   provider's schema (`fyrr config check`, `fyrr config schema`).

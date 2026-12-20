@@ -268,6 +268,11 @@ export const navigation = [
         "Unarchived issues in selected teams."
       ],
       [
+        "connectors/monday.md",
+        "monday.com",
+        "Active items and selected text columns on one board."
+      ],
+      [
         "connectors/authoring.md",
         "Writing a provider",
         "Bring your own island."
