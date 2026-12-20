@@ -248,6 +248,8 @@ def run(
     kind: str,
     cursor: str | None,
     revision_view: tuple[Any, Any] | None = None,
+    *,
+    revision_proofs: bool = False,
 ) -> Generator[tuple[str, Any]]:
     """Run one sync kind of one source (its JSON, or the JSON the host has parsed
     already); yields (header JSON, rows or None). Any provider failure becomes a
@@ -256,6 +258,14 @@ def run(
     try:
         sync_kind = SyncKind(kind)
         connector = open_connector(parsed, revision_view=revision_view)
+        if sync_kind == SyncKind.PERMISSIONS and parsed["permissions"] == "sync":
+            from ._snapshot import SyncedSnapshot
+
+            # An older writer would apply the new grant to the previous text.
+            if isinstance(connector, SyncedSnapshot) and (
+                not revision_proofs or revision_view is None
+            ):
+                raise ValueError("revision_proofs_required")
         start = cursor
         for batch in connector.run(sync_kind, cursor):
             header, rows = encode(parsed["source_id"], sync_kind, start, batch)

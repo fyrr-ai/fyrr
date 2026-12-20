@@ -46,7 +46,8 @@ The host sends ``ready`` first; the worker then sends one request at a time:
     batch (``H``, or ``B`` and ``A``), ``done``, ``failed`` or ``oversize``.
     While a ``next`` runs, the provider may call back: the host sends
     ``lookup_revisions`` or ``next_revisions`` and blocks for the worker's
-    ``revisions`` or ``error`` reply.
+    ``revisions`` or ``error`` reply. A worker that enforces grants bound to
+    content revisions advertises ``revision_proofs`` in the run request.
 
 Replies and failures are closed codes: no exception text and no
 provider-supplied value ever crosses the socket, only contract data. When the
@@ -301,7 +302,13 @@ class Host:
                 if self._callbacks
                 else None
             )
-            self._run = runtime.run(source, request["kind"], request["cursor"], view)
+            self._run = runtime.run(
+                source,
+                request["kind"],
+                request["cursor"],
+                view,
+                revision_proofs=request.get("revision_proofs") is True,
+            )
         except Exception:
             self._connection.send_json({"t": "failed"})
             return

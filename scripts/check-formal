@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exhaust the models or check observations from the Rust case runner.
+# Exhaust the models or check observations from the SDK and Rust case runners.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 # Several prebuilt case workers may need the first download at once.
@@ -33,6 +33,8 @@ if [[ ${1:-} == --conform ]]; then
         # The final command takes over, enters purge, drains, lists, checks two
         # batches, deletes them, sees an empty listing, waits and lists again.
         hidden=11; steps=6; field=state.head; fault=1 ;;
+      SourceScan.json) steps=5; field=state.complete; fault=false ;;
+      SourceScan.partial.json) steps=6; field=state.complete; fault=true ;;
       VerifiedAccess.json) steps=12; field=state.visible; fault=false ;;
       SyncReplay.json) steps=11; field=state.visible; fault=true ;;
       *) die "unknown trace: $name" ;;
@@ -64,9 +66,17 @@ cd "$ROOT/formal"
 
 check_model() {
   local model="$1" report="$out/$1.json"
-  jq -e --arg model "$model" '
-    any(.[].cases[]? | select(.tier == "quick") | .traces[]?; split(".")[0] == $model)
-  ' "$ROOT/scripts/ci-cases.json" >/dev/null || die "no quick Rust trace for $model"
+  if [[ "$model" == SourceScan ]]; then
+    mkdir -p "$out/traces"
+    local -a trace=("$ROOT/connectors/.venv/bin/python" "$ROOT/connectors/tests/test_snapshot.py")
+    "${trace[@]}" >"$out/traces/$model.json"
+    "${trace[@]}" --partial >"$out/traces/$model.partial.json"
+    "$ROOT/scripts/check-formal" --conform "$out/traces/$model.json" "$out/traces/$model.partial.json"
+  else
+    jq -e --arg model "$model" '
+      any(.[].cases[]? | select(.tier == "quick") | .traces[]?; split(".")[0] == $model)
+    ' "$ROOT/scripts/ci-cases.json" >/dev/null || die "no quick Rust trace for $model"
+  fi
   "$checker" -json -config "$model.cfg" "$model.tla" >"$report" || { cat "$report"; return 1; }
   jq -er --arg model "$model" '
     if .status == "ok" and .queue == 0 and .distinct > 1 then
@@ -138,6 +148,10 @@ counterexample SyncReplay trustOrphan NoGap
 counterexample SyncReplay ignoreRights RightsFirst PROPERTY
 counterexample SyncReplay keepGrant NoResurrection
 counterexample SyncReplay stall CaughtUp PROPERTY
+
+check_model SourceScan
+counterexample SourceScan firstOnly Confirmed
+counterexample SourceScan partial ExactRemoval
 
 check_model VerifiedAccess
 counterexample VerifiedAccess firstOnly ExactAccess
