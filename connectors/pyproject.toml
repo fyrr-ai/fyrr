@@ -13,6 +13,7 @@ dependencies = ["pyarrow>=17,<100"]
 # The provider test kit (fyrr_connectors.testkit) validates metadata and
 # config schemas with a JSON Schema validator.
 testkit = ["jsonschema>=4.23,<5"]
+documents = ["pypdf>=6.8,<8", "openpyxl>=3.1,<4", "defusedxml>=0.7,<1"]
 # The bundled Google Drive provider: delegated REST sessions and the
 # xlsx reader for exported Sheets. Other providers and the SDK do not need it.
 google-drive = ["google-auth>=2.40,<3", "requests>=2.32,<3", "openpyxl>=3.1,<4"]
@@ -37,7 +38,7 @@ dev = [
     "pytest==9.2.0",
     "ruff==0.17.6",
     "jsonschema>=4.23,<5",
-    "fyrr-connectors[google-drive,github]",
+    "fyrr-connectors[documents,google-drive,github]",
     "mypy==2.4.1",
     "types-openpyxl>=3.1,<4",
     "types-jsonschema>=4.23,<5",

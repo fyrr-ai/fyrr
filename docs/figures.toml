@@ -237,6 +237,7 @@ texts = ["Responses are capped at 16 MiB; 10,000 pages per feed"]
 [[limit]]
 doc = "docs/connectors/google-drive.md"
 texts = [
+  "it also limits address space to 768 MiB and CPU time to 15 seconds.",
   "one section per sheet in row groups of at most 16 KiB",
   "single header or row over 16 KiB is one section, which the writer cuts into 16 KiB records.",
   "Exports over Google's 10 MB limit",

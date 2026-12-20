@@ -187,12 +187,18 @@ class Client:
             params["pageToken"] = following
         raise ApiError(0, "pagination_limit")
 
-    def export(self, subject: str, file_id: str, mime_type: str) -> bytes:
-        return self._request(
-            subject,
-            f"files/{file_id}/export",
-            {"mimeType": mime_type},
-            lambda response: _http.read_body(
+    def download(self, subject: str, file_id: str, mime_type: str | None) -> bytes:
+        path = f"files/{file_id}"
+        params = {"alt": "media", "supportsAllDrives": "true"}
+        if mime_type is not None:
+            path += "/export"
+            params = {"mimeType": mime_type}
+
+        def complete(response: requests.Response) -> bytes:
+            if response.status_code != 200 or "Content-Range" in response.headers:
+                raise ApiError(response.status_code, "incomplete_download")
+            return _http.read_body(
                 response, EXPORT_MAX_BYTES, ApiError(403, "exportSizeLimitExceeded")
-            ),
-        )
+            )
+
+        return self._request(subject, path, params, complete)

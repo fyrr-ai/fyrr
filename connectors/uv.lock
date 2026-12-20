@@ -413,6 +413,15 @@ wheels = [
 ]
 
 [[package]]
+name = "defusedxml"
+version = "0.7.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/0f/d5/c66da9b79e5bdb124974bfe172b4daf3c984ebd9c2a06e2b8a4dc7331c72/defusedxml-0.7.1.tar.gz", hash = "sha256:1bb3032db185915b62d7c6209c5a8792be6a32ab2fedacc84e01b52c51aa3e69", size = 75520, upload-time = "2021-03-08T10:59:26.269Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/6c/aa3f2f849e01cb6a001cd8554a88d4c77c5c1a31c95bdf1cf9301e6d9ef4/defusedxml-0.7.1-py2.py3-none-any.whl", hash = "sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61", size = 25604, upload-time = "2021-03-08T10:59:24.45Z" },
+]
+
+[[package]]
 name = "et-xmlfile"
 version = "2.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -430,6 +439,11 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+documents = [
+    { name = "defusedxml" },
+    { name = "openpyxl" },
+    { name = "pypdf" },
+]
 github = [
     { name = "pyjwt", extra = ["crypto"] },
     { name = "requests" },
@@ -454,7 +468,7 @@ testkit = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "fyrr-connectors", extra = ["github", "google-drive"] },
+    { name = "fyrr-connectors", extra = ["documents", "github", "google-drive"] },
     { name = "jsonschema" },
     { name = "mypy" },
     { name = "pytest" },
@@ -466,22 +480,25 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "defusedxml", marker = "extra == 'documents'", specifier = ">=0.7,<1" },
     { name = "google-auth", marker = "extra == 'google-drive'", specifier = ">=2.40,<3" },
     { name = "jsonschema", marker = "extra == 'testkit'", specifier = ">=4.23,<5" },
+    { name = "openpyxl", marker = "extra == 'documents'", specifier = ">=3.1,<4" },
     { name = "openpyxl", marker = "extra == 'google-drive'", specifier = ">=3.1,<4" },
     { name = "pyarrow", specifier = ">=17,<100" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'github'", specifier = ">=2.10,<3" },
+    { name = "pypdf", marker = "extra == 'documents'", specifier = ">=6.8,<8" },
     { name = "requests", marker = "extra == 'github'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'google-drive'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'jira'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'notion'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "google-drive", "notion", "github", "slack", "jira"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "fyrr-connectors", extras = ["google-drive", "github"] },
+    { name = "fyrr-connectors", extras = ["documents", "google-drive", "github"] },
     { name = "jsonschema", specifier = ">=4.23,<5" },
     { name = "mypy", specifier = "==2.4.1" },
     { name = "pytest", specifier = "==9.2.0" },
@@ -881,6 +898,15 @@ wheels = [
 [package.optional-dependencies]
 crypto = [
     { name = "cryptography" },
+]
+
+[[package]]
+name = "pypdf"
+version = "7.4.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/34/eb/29d0fc2724ebf0d78be78e6d3f48b2eb3bb44440136b666a0becc2ce99b9/pypdf-7.4.2.tar.gz", hash = "sha256:f1051628b0743fbbb547b7d2a2cfac8a66dafd038605502b8a0f5fd815ce9f59", size = 7301874, upload-time = "2026-12-19T09:25:11.256Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/22/9e/d1dfa9f3fe72390050fff365c34137aab93f9d46771046fdd33ba0281ada/pypdf-7.4.2-py3-none-any.whl", hash = "sha256:50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7", size = 441183, upload-time = "2026-12-19T09:25:08.781Z" },
 ]
 
 [[package]]

@@ -1,0 +1,40 @@
+# The default scope must continue to export Google Docs and ignore uploads.
+storage = ["local"]
+
+[fixture]
+documents = 0
+
+[fixture.fake]
+script = "google_drive/fake_drive.py"
+env = { FYRR_TEST_GDRIVE_KEY = "service_account" }
+source = """
+[[sources]]
+id = "drive"
+type = "google-drive"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+service_account = { env = "FYRR_TEST_GDRIVE_KEY" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+owners = ["owner@example.test"]
+"""
+
+[[step]]
+name = "export native files"
+fake = [
+  { op = "user", args = { email = "owner@example.test" } },
+  { op = "put", args = { file_id = "native", owner = "owner@example.test", content = "Příliš žluťoučký kůň" } },
+  { op = "put", args = { file_id = "upload", owner = "owner@example.test", mime = "application/pdf" } },
+]
+run = ["writer", "sync", "drive", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish the native document"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "resume without edits"
+run = ["writer", "sync", "drive", "--kind", "content"]

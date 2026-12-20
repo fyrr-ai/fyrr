@@ -20,6 +20,7 @@ from functools import partial, wraps
 from typing import Any
 from urllib.parse import quote
 
+from .._files import file_text, require_documents
 from ..arrow import (
     Delete,
     Metadata,
@@ -44,7 +45,7 @@ from ..connector import (
 from . import acl
 from .bounds import Budget
 from .client import DIRECTORY, ApiError, Client
-from .config import MIME_TYPES, Scope, Settings
+from .config import MIME_TYPES, UPLOADS, Scope, Settings
 from .export import FORMATS, Unexportable, clean
 from .feeds import (
     FILE_FIELDS,
@@ -177,11 +178,35 @@ class GoogleDrive(Connector[Settings, Scope]):
     def _export(self, feed: Feed, file: dict[str, Any]) -> list[Section] | None:
         """The file's sections; `QUARANTINE` when it cannot be exported; None
         when it vanished since the change was read."""
-        export_type, parse, _, _ = FORMATS[file["mimeType"]]
+        limit = self.context.limits.document_max_bytes
+        title = clean(file.get("name", ""), limit)
         try:
-            data = self._client.export(feed.subject, file["id"], export_type)
-            limit = self.context.limits.document_max_bytes
-            return parse(data, limit, clean(file.get("name", ""), limit))
+            if ext := UPLOADS.get(file["mimeType"]):
+                data = self._client.download(feed.subject, file["id"], None)
+                if len(data) > limit:
+                    return QUARANTINE
+                current = self._client.get(
+                    feed.subject,
+                    f"files/{file['id']}",
+                    fields="id,version,mimeType,trashed",
+                    supportsAllDrives="true",
+                )
+                if current.get("trashed") is not False or any(
+                    current.get(k) != file[k] for k in ("id", "version", "mimeType")
+                ):
+                    raise ValueError("google_drive_file_changed")
+                body = file_text("." + ext, data, limit)
+                if not body.strip():
+                    return []
+                text = f"{title}\n\n{body}" if title else body
+                return (
+                    [Section(text=text)]
+                    if len(text.encode()) <= limit and "\0" not in text
+                    else QUARANTINE
+                )
+            export_type, parse, _, _ = FORMATS[file["mimeType"]]
+            data = self._client.download(feed.subject, file["id"], export_type)
+            return parse(data, limit, title)
         except Unexportable:
             return QUARANTINE
         except ApiError as error:
@@ -191,7 +216,12 @@ class GoogleDrive(Connector[Settings, Scope]):
             return QUARANTINE if error.status == 403 else None
 
     def _upsert(self, feed: Feed, file: dict[str, Any], sections: list[Section]) -> Upsert:
-        _, _, source_type, path = FORMATS[file["mimeType"]]
+        if ext := UPLOADS.get(file["mimeType"]):
+            source_type = "google-drive-" + ext
+            uri = f"https://drive.google.com/file/d/{file['id']}/view"
+        else:
+            _, _, source_type, path = FORMATS[file["mimeType"]]
+            uri = f"https://docs.google.com/{path}/d/{file['id']}/edit"
         people = [*file.get("owners", []), file.get("lastModifyingUser") or {}]
         author = next((who["emailAddress"] for who in people if who.get("emailAddress")), None)
         return Upsert(
@@ -199,7 +229,7 @@ class GoogleDrive(Connector[Settings, Scope]):
             source_revision=_revision(file),
             revision_order=_order(file),
             metadata=Metadata(
-                source_uri=f"https://docs.google.com/{path}/d/{file['id']}/edit",
+                source_uri=uri,
                 source_type=source_type,
                 title=clean(file.get("name", "")),
                 author=clean(author or ""),
@@ -278,6 +308,8 @@ class GoogleDrive(Connector[Settings, Scope]):
     @_run
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         feeds = self._open()
+        if self._mime_types.intersection(UPLOADS):
+            require_documents()
         limits = self.context.limits
         state = Cursor.decode(cursor)
         state.retain(feeds)

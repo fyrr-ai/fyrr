@@ -3,7 +3,8 @@
 > **In short**
 >
 > - Exports Google Docs, Sheets and Slides from My Drive and shared drives
->   through a service account with domain-wide delegation.
+>   through a service account with domain-wide delegation. Optionally reads
+>   uploaded PDF, DOCX, XLSX and PPTX files.
 > - Modes: `sync` (Drive permissions and the Directory become readers) and
 >   `fixed`.
 
@@ -49,6 +50,24 @@ owner's permission list is not reliably readable. Widening the scope of a
 source that already synced needs `fyrr writer sync --full`.
 
 ## Documents
+
+For uploaded files, install `fyrr-connectors[google-drive,documents]`
+and add the desired types to `extensions`, for example
+`["gdoc", "gsheet", "gslides", "pdf", "docx", "xlsx", "pptx"]`.
+The connector selects by MIME type, downloads [file content](https://developers.google.com/workspace/drive/api/guides/manage-downloads)
+and rechecks the ID, MIME type and version. Uploaded files retain the Drive
+file ID, use `google-drive-<extension>` as their type and follow the same
+source permission mode as native files.
+
+Uploaded files produce one text section per file. PDF extraction requires
+a text layer. DOCX extraction reads the main document and its tables.
+The parser runs in a separate process with a 20-second timeout. On Linux
+it also limits address space to 768 MiB and CPU time to 15 seconds.
+The download and extracted text must each fit `document_max_bytes`.
+An empty extraction removes any previously indexed text, even if the file
+still has a title. Unreadable or oversized documents and those exceeding
+the CPU or wall-clock limit go to quarantine. A worker startup failure or
+a file changing during download stops the pass so the next run can retry it.
 
 - One document per Google-native file in scope: [`root_id`](../architecture.md#terms) is the file ID,
   `source_type` is `google-doc`, `google-sheet` or `google-slides`, the
