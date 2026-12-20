@@ -102,7 +102,9 @@ Each source is either:
   and [Asana](connectors/asana.md#synchronized-access) report configured
   readers who prove access to at least one matching document. The operator
   binds each reader to their own token. A failed personal check excludes
-  that reader from a successful scan.
+  that reader from a successful scan. [Confluence Cloud](connectors/confluence.md#page-permissions)
+  checks effective page access for configured accounts. Only users with
+  access to at least one matching page appear in its member snapshot.
 - `permissions = "fixed"`: every document gets the configured `readers`; the
   connector makes no permission or member reads. `config check` warns that
   the operator owns the over-sharing risk.

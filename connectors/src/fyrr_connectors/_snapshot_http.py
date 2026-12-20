@@ -37,10 +37,23 @@ class _Client:
         self.origin = origin
         self.pages = 0
 
+    def get(self, path, *, params):
+        return self.get_with_headers(path, params=params)[0]
+
+    def get_with_headers(self, path, *, params):
+        return self._request("GET", path, params=params)
+
+    def post_read(self, path, *, json):
+        """Only for read-only operations safe to repeat after a lost response."""
+        return self._request("POST", path, json=json)[0]
+
     @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
-    def get(self, path, *, params, _retry):
+    def _request(self, method, path, *, _retry, **kwargs):
         self.pages += 1
         if self.pages > _http.MAX_PAGES or not path.startswith("/"):
             raise ValueError("invalid_page")
-        with _http.response(self.session, "GET", self.origin + path, params=params) as response:
-            return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
+        with _http.response(self.session, method, self.origin + path, **kwargs) as response:
+            data = _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
+            if isinstance(data, _http.Retry):
+                return data
+            return data, response.headers

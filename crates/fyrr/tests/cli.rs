@@ -490,6 +490,7 @@ mod providers {
         );
         for bundled in [
             "asana",
+            "confluence",
             "github",
             "google-drive",
             "jira",
