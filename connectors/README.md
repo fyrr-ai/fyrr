@@ -8,7 +8,7 @@ for content, permissions, members and reconciliation; content uses
 contract-exact Arrow batches built with `document_changes(...)`.
 
 The bundled providers are `local-files`, `google-drive`, `notion`, `github`,
-`slack`, `jira`, `asana`, `airtable`, `clickup`, `linear` and `confluence`. The cloud providers need their optional
+`slack`, `jira`, `asana`, `airtable`, `clickup`, `linear`, `monday` and `confluence`. The cloud providers need their optional
 extras of the same names (`fyrr-connectors[google-drive]`, …). The `testkit` extra
 validates a provider's metadata, configuration and batches against the
 schemas bundled in the wheel.

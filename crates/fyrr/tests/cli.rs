@@ -498,6 +498,7 @@ mod providers {
             "jira",
             "linear",
             "local-files",
+            "monday",
             "notion",
             "slack",
         ] {

@@ -6,7 +6,7 @@ Slides; Notion reads pages and database rows; GitHub reads conversations and
 branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud reads pages.
 Airtable reads selected record fields.
-ClickUp reads List tasks. Linear reads team issues.
+ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 """
 
 from __future__ import annotations
@@ -97,6 +97,12 @@ def jira() -> dict[str, Any]:
 
 def linear() -> dict[str, Any]:
     return _cloud_info("linear", "Linear", "Linear team issues", fixed_first=True) | {
+        "min_sdk_version": "0.1.4",
+    }
+
+
+def monday() -> dict[str, Any]:
+    return _cloud_info("monday", "Monday", "monday.com board items", fixed_first=True) | {
         "min_sdk_version": "0.1.4",
     }
 
