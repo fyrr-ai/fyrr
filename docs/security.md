@@ -100,6 +100,7 @@ Each source is either:
   users and groups. Nested groups are expanded by the writer. Unknown state
   is denied. [Notion](connectors/notion.md#checking-each-readers-access),
   [Jira Data Center](connectors/jira-dc.md#synchronized-access),
+  [Confluence Data Center](connectors/confluence-dc.md#synchronized-access),
   [Asana](connectors/asana.md#synchronized-access),
   [Airtable](connectors/airtable.md#synchronized-access),
   [ClickUp](connectors/clickup.md#synchronized-access),

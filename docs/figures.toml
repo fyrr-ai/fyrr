@@ -235,6 +235,10 @@ texts = [
 ]
 
 [[limit]]
+doc = "docs/connectors/confluence-dc.md"
+texts = ["16 MiB, the connector retries the same offset with half as many pages"]
+
+[[limit]]
 doc = "docs/connectors/github.md"
 texts = ["Responses are capped at 16 MiB; 10,000 pages per feed"]
 
