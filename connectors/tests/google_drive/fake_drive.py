@@ -390,7 +390,11 @@ class FakeDrive:
                 return 404, _error("notFound")
             page, following = self._page(listed, params)
             body = {"permissions": page}
-        elif path.endswith("/export"):
+        elif path.endswith("/export") or (
+            path.startswith("files/")
+            and params.get("alt") == "media"
+            and params.get("supportsAllDrives") == "true"
+        ):
             file = self.files.get(path.split("/")[1])
             if file is None or not self._visible(subject, file):
                 return 404, _error("notFound")

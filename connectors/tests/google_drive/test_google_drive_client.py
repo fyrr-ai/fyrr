@@ -102,10 +102,13 @@ def test_an_export_over_the_cap_is_refused_not_buffered(
     drive: FakeDrive, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     drive.put("doc", b"x" * 64, owner=ALICE)
-    assert _client().export(ALICE, "doc", "text/markdown") == b"x" * 64
+    assert _client().download(ALICE, "doc", "text/markdown") == b"x" * 64
+    drive.fail(lambda _, params: params.get("alt") == "media", 206)
+    with pytest.raises(ApiError, match="incomplete_download"):
+        _client().download(ALICE, "doc", None)
     monkeypatch.setattr(client, "EXPORT_MAX_BYTES", 63)
     with pytest.raises(ApiError) as caught:
-        _client().export(ALICE, "doc", "text/markdown")
+        _client().download(ALICE, "doc", "text/markdown")
     assert caught.value.reason == "exportSizeLimitExceeded" and not caught.value.transient
 
 

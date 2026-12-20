@@ -2,12 +2,20 @@
 
 from ..config import ConfigModel, Secret, secret, setting
 
-#: Scope extension -> the Google-native MIME type it selects.
-MIME_TYPES = {
+#: The default extension set stays limited to native Google files.
+NATIVE_TYPES = {
     "gdoc": "application/vnd.google-apps.document",
     "gsheet": "application/vnd.google-apps.spreadsheet",
     "gslides": "application/vnd.google-apps.presentation",
 }
+MIME_TYPES = {
+    **NATIVE_TYPES,
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+UPLOADS = {mime: ext for ext, mime in MIME_TYPES.items() if ext not in NATIVE_TYPES}
 ALL_DRIVES = "*"
 
 
@@ -48,7 +56,7 @@ class Scope(ConfigModel):
         default_factory=list,
     )
     extensions: list[str] = setting(
-        description="Google-native types to export: gdoc, gsheet, gslides",
-        default_factory=lambda: list(MIME_TYPES),
+        description="File types to read: gdoc, gsheet, gslides, pdf, docx, xlsx, pptx",
+        default_factory=lambda: list(NATIVE_TYPES),
         min_items=1,
     )

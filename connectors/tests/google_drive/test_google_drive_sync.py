@@ -231,7 +231,7 @@ def test_configurations_the_connector_cannot_serve_are_refused(
     with pytest.raises(ValueError, match="google_drive_owners_required"):
         index.sync(owners=[])
     with pytest.raises(ValueError, match="google_drive_extension_unknown"):
-        index.sync(extensions=["pdf"])
+        index.sync(extensions=["exe"])
     for kind in ("permissions", "members"):
         with pytest.raises(ValueError, match="google_drive_fixed_reads_no_permissions"):
             list(index.run(kind))
@@ -470,3 +470,74 @@ def test_a_quarantine_marker_does_not_replace_a_pending_delete(
         if root == "doc-a"
     ]
     assert sent[0] == ("doc-a", "delete"), sent
+
+
+def _word(text: str) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as doc:
+        doc.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>",
+        )
+        doc.writestr("word/comments.xml", "unrelated comment")
+    return buf.getvalue()
+
+
+def _pdf() -> bytes:
+    from io import BytesIO
+
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    pdf = PdfWriter()
+    page = pdf.add_blank_page(width=200, height=200)
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})}
+    )
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 12 Tf 10 50 Td (Document number 42) Tj ET")
+    page[NameObject("/Contents")] = stream
+    data = BytesIO()
+    pdf.write(data)
+    return data.getvalue()
+
+
+def test_uploaded_documents_only_when_selected(drive: FakeDrive):
+    from fyrr_connectors.google_drive.config import MIME_TYPES
+
+    drive.put("sheet", xlsx({"Team": [["Příliš", 42]]}), owner=ALICE, mime=MIME_TYPES["xlsx"])
+    drive.put("slides", pptx([["First"], ["東京"]]), owner=ALICE, mime=MIME_TYPES["pptx"])
+    drive.put("word", _word("Žluťoučký 🦊"), owner=ALICE, mime=MIME_TYPES["docx"])
+    drive.put("manual", _pdf(), owner=ALICE, mime=MIME_TYPES["pdf"])
+    drive.put("broken", b"bad", owner=ALICE, mime=MIME_TYPES["docx"])
+    assert Index().sync() == {}
+    index = Index()
+    types = ["xlsx", "pptx", "docx", "pdf"]
+    changes = index.sync(extensions=types)
+    assert "Příliš | 42" in changes["sheet"]["sections"][0]["text"]
+    assert "First\n\n東京" in changes["slides"]["sections"][0]["text"]
+    assert changes["word"]["sections"][0]["text"].endswith("Žluťoučký 🦊")
+    assert changes["manual"]["sections"][0]["text"].endswith("Document number 42")
+    assert changes["manual"]["metadata"]["source_type"] == "google-drive-pdf"
+    assert changes["broken"]["sections"] == [{"text": "\0"}]
+    assert not _exports(drive, "sheet")
+    assert not index.sync(extensions=types)
+    assert index.listing(extensions=types) == sorted(changes)
+
+    drive.after(
+        lambda _, params: params.get("alt") == "media",
+        lambda: drive.touch("manual", trashed=True),
+    )
+    with pytest.raises(ValueError, match="google_drive_file_changed"):
+        Index().sync(extensions=["pdf"])
