@@ -6,6 +6,16 @@ import subprocess
 import sys
 from importlib.util import find_spec
 
+from .config import ConfigModel, setting
+
+FORMATS = (".pdf", ".docx", ".xlsx", ".pptx")
+
+
+class FileScope(ConfigModel):
+    include_documents: bool = setting(
+        default=False, description="Also extract PDF, DOCX, XLSX and PPTX with the documents extra"
+    )
+
 
 def require_documents() -> None:
     if any(find_spec(lib) is None for lib in ("defusedxml", "openpyxl", "pypdf")):

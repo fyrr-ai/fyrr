@@ -1,7 +1,7 @@
 """The bundled providers: the v1 connectors register under the same
 entry point group and SDK as any external provider.
 
-Local files acquire UTF-8 documents; Google Drive exports Docs, Sheets and
+Local files read text, PDF and Office files; Google Drive exports Docs, Sheets and
 Slides; Notion reads pages and database rows; GitHub reads conversations and
 branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences.
@@ -20,8 +20,8 @@ def local_files() -> dict[str, Any]:
         name="local-files",
         connector=LocalFiles,
         min_sdk_version="0.1.0",
-        connection_types=("fixed",),
-        description="Local UTF-8 text files",
+        connection_types=("fixed", "sync"),
+        description="Local UTF-8 text files and optional documents",
         revision_orders=False,
     )
 

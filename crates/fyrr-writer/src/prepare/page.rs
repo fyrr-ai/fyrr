@@ -74,14 +74,26 @@ pub(super) async fn stage(
         let ContentChange::Write(Judged { change, .. }, _) = change else {
             continue;
         };
-        if source.provider == "local-files"
-            && (source.readers.is_empty()
-                || change.readers != source.readers
-                || change
-                    .sections
-                    .iter()
-                    .any(|s| s.readers.as_ref().is_some_and(|r| r != &source.readers)))
-            && change.op == ChangeOp::Upsert
+        if source.provider != "local-files" || change.op != ChangeOp::Upsert {
+            continue;
+        }
+        // Fixed files carry the configured readers. Synchronized files start
+        // closed and require a separate grant for this exact revision.
+        let invalid = match source.permissions {
+            PermissionsMode::Fixed => source.readers.is_empty() || change.readers != source.readers,
+            PermissionsMode::Sync => {
+                !change.readers.is_empty()
+                    || !change.containers.is_empty()
+                    || change.permission_revision.as_deref() != Some(crate::apply::REQUIRE_PROOF)
+            }
+        };
+        if invalid
+            || change.sections.iter().any(|section| {
+                section
+                    .readers
+                    .as_ref()
+                    .is_some_and(|readers| readers != &change.readers)
+            })
         {
             return Err(WriterError::LocalFilesReadersInvalid);
         }
@@ -869,30 +881,57 @@ mod tests {
         ))
         .unwrap()
         .config;
+        let dimensions = config.embedding.dimensions as usize;
         let change: DocumentChange = serde_json::from_value(serde_json::json!({
             "op": "upsert", "root_id": "doc", "source_revision": "r1",
             "metadata": {"source_uri": "u", "source_type": "t", "labels": []},
-            "readers": ["grp:other"],
-            "sections": [{"text": "text", "location": {"kind": "heading", "label": "a"}}],
+            "sections": [{"text": "text", "vector": vec![0.5_f32; dimensions]}],
         }))
         .unwrap();
         let mut cache =
             WriterEmbedding::open_shared(&config, "files", Arc::default(), Arc::default()).unwrap();
-        let changes = vec![ContentChange::Write(
-            Judged::new(&config, &config.sources[0], change),
-            None,
-        )];
-        let refused = stage(
-            &config,
-            &config.sources[0],
-            changes,
-            &None,
-            &mut cache,
-            false,
-            &[],
-        )
-        .await;
-        assert_eq!(refused.err(), Some(WriterError::LocalFilesReadersInvalid));
+        let fixed = &config.sources[0];
+        let mut sync = fixed.clone();
+        sync.permissions = PermissionsMode::Sync;
+        sync.readers.clear();
+        let mut other = change.clone();
+        other.readers.push("grp:other".into());
+        let mut guarded = change.clone();
+        guarded.permission_revision = Some("fyrr:require-proof:v1".into());
+        let mut section = guarded.clone();
+        section.sections[0].readers = Some(other.readers.clone());
+        let mut container = guarded.clone();
+        container.containers.push("space".into());
+        let mut direct = guarded.clone();
+        direct.readers.clone_from(&other.readers);
+        for (source, document, allowed) in [
+            (fixed, other, false),
+            (&sync, change, false),
+            (&sync, section, false),
+            (&sync, container, false),
+            (&sync, direct, false),
+            (&sync, guarded, true),
+        ] {
+            let changes = vec![ContentChange::Write(
+                Judged::new(&config, source, document),
+                None,
+            )];
+            let staged = stage(
+                &config,
+                source,
+                changes,
+                &None,
+                &mut cache,
+                source.permissions == PermissionsMode::Sync,
+                &[],
+            )
+            .await;
+            if allowed {
+                assert!(staged.unwrap().1.is_some());
+            } else {
+                assert_eq!(staged.err(), Some(WriterError::LocalFilesReadersInvalid));
+            }
+        }
         std::fs::remove_dir_all(storage).ok();
     }
 

@@ -313,7 +313,12 @@ def failing_info() -> dict:
 
 
 def secret_info() -> dict:
-    return provider_info(name="sentinel-secret", connector=SecretConnector, min_sdk_version="0.1.0")
+    return provider_info(
+        name="sentinel-secret",
+        connector=SecretConnector,
+        min_sdk_version="0.1.0",
+        connection_types=("fixed",),
+    )
 
 
 def future_sdk_info() -> dict:

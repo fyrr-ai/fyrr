@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import re
+import subprocess
+import sys
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
-from .arrow import Delete, Location, Metadata, Section, Upsert
-from .config import ConfigModel, setting
-from .connector import Connector, ContentBatch, ContentBatcher, ListingBatch
+from . import _local_probe
+from ._files import FORMATS, FileScope, file_text, require_documents
+from ._snapshot import MAX_ENTRIES, Grant, SyncedSnapshot
+from .arrow import Delete, Location, Metadata, Section, Upsert, rows_to_json
+from .config import ConfigError, ConfigModel, setting
+from .connector import ContentBatch, ContentBatcher, ListingBatch
 from .validate import MAX_METADATA_VALUE_BYTES
 
 # Extracted text keeps tabs and line boundaries; other C0 controls become spaces.
@@ -29,8 +35,15 @@ _ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _HEX = frozenset("0123456789abcdefABCDEF")
 
 
+class LocalProfile(ConfigModel):
+    username: str = setting(
+        description="Local login name", pattern=r"^[a-zA-Z_][a-zA-Z0-9._-]{0,63}$"
+    )
+    uid: int = setting(description="Matching non-root Unix user ID", minimum=1, maximum=4294967294)
+
+
 class LocalFilesSettings(ConfigModel):
-    """Optional metadata and Markdown section extraction for local files."""
+    """Local file metadata, Markdown sections and Linux access profiles."""
 
     metadata: bool = setting(
         description="Populate title and updated_at from file contents and mtime",
@@ -41,11 +54,21 @@ class LocalFilesSettings(ConfigModel):
         default=False,
     )
 
+    profiles: list[LocalProfile] = setting(
+        description="Local accounts to check for effective access in sync mode",
+        default_factory=list,
+        max_items=256,
+    )
 
-class LocalFilesScope(ConfigModel):
+    def __post_init__(self):
+        if len({profile.uid for profile in self.profiles}) != len(self.profiles):
+            raise ConfigError("settings.profiles", "duplicate user ID")
+
+
+class LocalFilesScope(FileScope):
     """Directory roots and relative include/exclude patterns for local files."""
 
-    paths: list[str] = setting(description="Text roots", min_items=1)
+    paths: list[str] = setting(description="Directory roots", min_items=1)
     include: list[str] = setting(description="Relative patterns", default_factory=lambda: ["**/*"])
     exclude: list[str] = setting(description="Relative patterns to skip", default_factory=list)
 
@@ -129,13 +152,6 @@ def _fit(value: str, max_bytes: int = MAX_METADATA_VALUE_BYTES) -> str | None:
     cut on a UTF-8 codepoint boundary and stripped, or None when empty."""
     spaced = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in value)
     return spaced.encode("utf-8")[:max_bytes].decode("utf-8", "ignore").strip() or None
-
-
-def _mtime(fd: int) -> datetime | None:
-    try:
-        return datetime.fromtimestamp(os.fstat(fd).st_mtime, tz=UTC)
-    except (OverflowError, OSError, ValueError):
-        return None
 
 
 def _decode_double_quoted(value: str) -> str | None:
@@ -360,7 +376,7 @@ def _walk(base: Path, skip_dir: Callable[[tuple[str, ...]], bool] | None = None)
         stack.extend(reversed(children))
 
 
-class LocalFiles(Connector[LocalFilesSettings, LocalFilesScope]):
+class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
     Settings = LocalFilesSettings
     Scope = LocalFilesScope
 
@@ -375,9 +391,6 @@ class LocalFiles(Connector[LocalFilesSettings, LocalFilesScope]):
         )
         for index, directory in enumerate(scope.paths):
             base = Path(directory)
-            if not base.is_dir():
-                raise ValueError("source_unavailable")
-
             walked = _walk(base) if skip_dir is None else _walk(base, skip_dir)
             for path in walked:
                 relative = path.relative_to(base)
@@ -392,8 +405,16 @@ class LocalFiles(Connector[LocalFilesSettings, LocalFilesScope]):
                 yield root, path
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        return self._content(cursor, skip_denied=False)
+
+    def _content(self, cursor: str | None, *, skip_denied: bool) -> Iterator[ContentBatch]:
+        if self.context.permissions not in ("fixed", "sync"):
+            raise ValueError("fixed_readers_required")
+        readers = self.context.readers if self.context.permissions == "fixed" else ()
         settings = self.context.settings
         assert isinstance(settings, LocalFilesSettings)
+        if self.context.scope.include_documents:
+            require_documents()
         width = min(256, self.context.limits.max_rows)
         batcher = ContentBatcher(self.context.limits, max_rows=width)
         batch_number = 0
@@ -449,50 +470,35 @@ class LocalFiles(Connector[LocalFilesSettings, LocalFilesScope]):
             )
             for root, path in page:
                 source_uri = path.absolute().as_uri()
-                fingerprint = hashlib.sha256()
-                # The URI is part of the revision: a root that moves to
-                # another path under the same ID is republished.
-                for token in [*sorted(self.context.readers), source_uri]:
-                    encoded = token.encode("utf-8")
-                    fingerprint.update(len(encoded).to_bytes(8, "big"))
-                    fingerprint.update(encoded)
-                data = bytearray()
-                oversized = False
+                extract = self.context.scope.include_documents and path.suffix.lower() in FORMATS
                 try:
-                    stream = path.open("rb")
-                except FileNotFoundError:
-                    # Gone since the walk listed it: deleted below like any other.
-                    continue
-                with stream:
-                    while piece := stream.read(65536):
-                        fingerprint.update(piece)
-                        if len(data) + len(piece) <= self.context.limits.document_max_bytes:
-                            data.extend(piece)
-                        else:
-                            oversized = True
-                    updated_at = _mtime(stream.fileno()) if settings.metadata else None
-                # Default settings keep the original raw-bytes revision formula;
-                # opt-in extraction hashes its mode and mtime so metadata and
-                # section changes always advance source_revision.
-                if settings.metadata or settings.markdown_sections:
-                    mtime_tag = (
-                        updated_at.isoformat(timespec="microseconds")
-                        if updated_at is not None
-                        else "none"
+                    revision, data, updated_at = _local_probe.read(
+                        path,
+                        self.context.limits.document_max_bytes,
+                        extract,
+                        settings.metadata,
+                        settings.markdown_sections,
+                        readers,
+                        sync=self.context.permissions == "sync",
                     )
-                    tag = (
-                        f"v1:meta={int(settings.metadata)}:"
-                        f"md={int(settings.markdown_sections)}:mtime={mtime_tag}"
-                    ).encode()
-                    fingerprint.update(len(tag).to_bytes(8, "big"))
-                    fingerprint.update(tag)
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    if skip_denied:
+                        continue
+                    raise
                 found.add(root)
-                revision = fingerprint.hexdigest()
                 if known.get(root) == revision:
                     continue
                 text: str | None
-                if oversized:
+                if data is None:
                     text = None
+                elif extract:
+                    text = file_text(path.name, data, self.context.limits.document_max_bytes)
+                    if not text:
+                        # Delete any old revision after a complete walk, like a missing file.
+                        found.remove(root)
+                        continue
                 else:
                     try:
                         # Normalize extracted text, never the bytes used for source revisions.
@@ -527,7 +533,10 @@ class LocalFiles(Connector[LocalFilesSettings, LocalFilesScope]):
                             updated_at=updated_at,
                         ),
                         sections=sections,
-                        readers=self.context.readers,
+                        readers=readers,
+                        permission_revision="fyrr:require-proof:v1"
+                        if self.context.permissions == "sync"
+                        else None,
                     )
                 )
         if self.context.next_revisions:
@@ -547,3 +556,110 @@ class LocalFiles(Connector[LocalFilesSettings, LocalFilesScope]):
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
         yield from self.listing_batches(cursor, (root for root, _ in self._files()), lambda: True)
+
+    def access(self) -> dict[str, Grant]:
+        settings = self.context.settings
+        if not settings.profiles:
+            return {}
+        if not sys.platform.startswith("linux"):
+            raise ValueError("local_permissions_require_linux")
+        import fcntl
+        import pwd
+
+        # Replay extraction and batch limits without the skip-unchanged filter.
+        # A quarantined replacement must never authorize the previous content.
+        scan = LocalFiles(replace(self.context, lookup_revisions=None, next_revisions=None))
+        files = []
+        current = {}
+        try:
+            for batch in scan._content(None, skip_denied=True):
+                for row in rows_to_json(batch.changes):
+                    root, revision = row["root_id"], row["source_revision"]
+                    if self.context.next_revisions and self._known.get(root) != revision:
+                        continue
+                    if any("\0" in section["text"] for section in row["sections"]):
+                        continue
+                    path = unquote(urlsplit(row["metadata"]["source_uri"]).path)
+                    files.append(
+                        (
+                            path,
+                            self.context.scope.include_documents
+                            and Path(path).suffix.lower() in FORMATS,
+                        )
+                    )
+                    current[root] = revision
+                    if len(files) > MAX_ENTRIES:
+                        raise ValueError("revision_limit")
+        except ValueError as error:
+            if isinstance(error.__cause__, PermissionError):
+                return {}
+            raise
+        if not files:
+            return {}
+        grants: dict[str, list[str]] = {}
+        code = Path(_local_probe.__file__).read_text()
+        for profile in settings.profiles:
+            try:
+                account = pwd.getpwnam(profile.username)
+            except KeyError:
+                continue
+            if (
+                account.pw_uid != profile.uid
+                or account.pw_name != profile.username
+                or not profile.uid
+            ):
+                continue
+            groups = os.getgrouplist(profile.username, account.pw_gid)
+            switch = os.geteuid() != profile.uid
+            # Drop credentials before exec. The probe verifies them, starts
+            # without site, inherited environment or writer descriptors and
+            # gets paths through stdin. Never send the expected revisions.
+            try:
+                # Limit stdout before switching users. A probe writes at most
+                # one hex SHA-256 digest and a newline per file.
+                size = 65 * len(files)
+                fd = os.memfd_create("local-probe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+                with os.fdopen(fd, "w+b", buffering=0) as output:
+                    os.ftruncate(fd, size)
+                    # Some standalone Python builds omit these Linux UAPI constants.
+                    fcntl.fcntl(
+                        fd, getattr(fcntl, "F_ADD_SEALS", 1033), getattr(fcntl, "F_SEAL_GROW", 4)
+                    )
+                    probe = subprocess.run(
+                        [sys.executable, "-I", "-S", "-c", code],
+                        user=profile.uid if switch else None,
+                        group=account.pw_gid if switch else None,
+                        extra_groups=groups if switch else None,
+                        cwd="/",
+                        env={},
+                        timeout=60,
+                        stdout=output,
+                        stderr=subprocess.DEVNULL,
+                        input=json.dumps(
+                            [
+                                profile.uid,
+                                account.pw_gid,
+                                groups,
+                                self.context.limits.document_max_bytes,
+                                settings.metadata,
+                                settings.markdown_sections,
+                                files,
+                            ]
+                        ).encode(),
+                    )
+                    data = os.pread(fd, size, 0).rstrip(b"\0")
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if probe.returncode or not data.isascii() or not data.endswith(b"\n"):
+                continue
+            revisions = data[:-1].decode("ascii").split("\n")
+            if len(revisions) != len(files) or any(
+                not re.fullmatch(r"[a-f0-9]{64}|-", line) for line in revisions
+            ):
+                continue
+            for (root, revision), observed in zip(current.items(), revisions, strict=True):
+                if observed == revision:
+                    grants.setdefault(root, []).append(
+                        f"usr:local-files:{self.context.source_id}:{profile.uid}:{profile.username}"
+                    )
+        return {root: Grant(current[root], tuple(sorted(users))) for root, users in grants.items()}

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from conftest import ALICE, BOB, LIMITS, SETTINGS, Index, pptx, xlsx
+from documents import pdf, word
 from fake_drive import FOLDER, SHEET, SLIDES, FakeDrive
 
 from fyrr_connectors import testkit
@@ -475,47 +476,6 @@ def test_a_quarantine_marker_does_not_replace_a_pending_delete(
     assert sent[0] == ("doc-a", "delete"), sent
 
 
-def _word(text: str) -> bytes:
-    import io
-    import zipfile
-
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as doc:
-        doc.writestr(
-            "word/document.xml",
-            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-            f"<w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>",
-        )
-        doc.writestr("word/comments.xml", "unrelated comment")
-    return buf.getvalue()
-
-
-def _pdf() -> bytes:
-    from io import BytesIO
-
-    from pypdf import PdfWriter
-    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
-
-    pdf = PdfWriter()
-    page = pdf.add_blank_page(width=200, height=200)
-    font = DictionaryObject(
-        {
-            NameObject("/Type"): NameObject("/Font"),
-            NameObject("/Subtype"): NameObject("/Type1"),
-            NameObject("/BaseFont"): NameObject("/Helvetica"),
-        }
-    )
-    page[NameObject("/Resources")] = DictionaryObject(
-        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})}
-    )
-    stream = DecodedStreamObject()
-    stream.set_data(b"BT /F1 12 Tf 10 50 Td (Document number 42) Tj ET")
-    page[NameObject("/Contents")] = stream
-    data = BytesIO()
-    pdf.write(data)
-    return data.getvalue()
-
-
 def test_upload_limits_quarantine_only_the_affected_document(drive: FakeDrive, index: Index):
     import signal
     import subprocess
@@ -524,7 +484,7 @@ def test_upload_limits_quarantine_only_the_affected_document(drive: FakeDrive, i
 
     from fyrr_connectors.google_drive.config import MIME_TYPES
 
-    drive.put("slow", _word("Slow"), owner=ALICE, mime=MIME_TYPES["docx"])
+    drive.put("slow", word("Slow"), owner=ALICE, mime=MIME_TYPES["docx"])
     drive.put("next", b"Keep indexing.", owner=ALICE)
     with patch("fyrr_connectors._files.subprocess.run") as worker:
         worker.return_value.returncode = 127
@@ -537,7 +497,7 @@ def test_upload_limits_quarantine_only_the_affected_document(drive: FakeDrive, i
         assert changes["next"]["sections"][0]["text"].endswith("Keep indexing.")
         assert not index.sync(extensions=["docx", "gdoc"])
         if sys.platform.startswith("linux"):
-            drive.put("cpu", _word("Slow"), owner=ALICE, mime=MIME_TYPES["docx"])
+            drive.put("cpu", word("Slow"), owner=ALICE, mime=MIME_TYPES["docx"])
             worker.side_effect = None
             worker.return_value.returncode = -signal.SIGXCPU
             assert index.sync(extensions=["docx", "gdoc"])["cpu"]["sections"] == [{"text": "\0"}]
@@ -548,8 +508,8 @@ def test_uploaded_documents_only_when_selected(drive: FakeDrive):
 
     drive.put("sheet", xlsx({"Team": [["Příliš", 42]]}), owner=ALICE, mime=MIME_TYPES["xlsx"])
     drive.put("slides", pptx([["First"], ["東京"]]), owner=ALICE, mime=MIME_TYPES["pptx"])
-    drive.put("word", _word("Žluťoučký 🦊"), owner=ALICE, mime=MIME_TYPES["docx"])
-    drive.put("manual", _pdf(), owner=ALICE, mime=MIME_TYPES["pdf"])
+    drive.put("word", word("Žluťoučký 🦊"), owner=ALICE, mime=MIME_TYPES["docx"])
+    drive.put("manual", pdf(), owner=ALICE, mime=MIME_TYPES["pdf"])
     drive.put("broken", b"bad", owner=ALICE, mime=MIME_TYPES["docx"])
     assert Index().sync() == {}
     index = Index()
@@ -565,7 +525,7 @@ def test_uploaded_documents_only_when_selected(drive: FakeDrive):
     assert not index.sync(extensions=types)
     assert index.listing(extensions=types) == sorted(changes)
 
-    drive.put("word", _word(""), owner=ALICE, mime=MIME_TYPES["docx"], name="Still named")
+    drive.put("word", word(""), owner=ALICE, mime=MIME_TYPES["docx"], name="Still named")
     assert index.sync(extensions=types)["word"]["op"] == "delete"
 
     drive.after(

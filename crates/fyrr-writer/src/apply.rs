@@ -9,6 +9,9 @@ mod staged;
 mod steps;
 mod verify;
 
+/// Content with this permission revision requires a grant for the same source revision.
+pub(crate) const REQUIRE_PROOF: &str = "fyrr:require-proof:v1";
+
 /// What the content of a publication wrote.
 #[derive(Debug, Default)]
 pub(crate) struct Written {

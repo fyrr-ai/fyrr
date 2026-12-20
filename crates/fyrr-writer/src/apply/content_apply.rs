@@ -1124,7 +1124,7 @@ fn row_permissions(
     // A scan without its own grants can retain only the permission
     // stream's proof of this exact replacement, in either publication order.
     if let Some(statement) = statement
-        && !(statement.revision.as_deref() == Some("fyrr:require-proof:v1")
+        && !(statement.revision.as_deref() == Some(REQUIRE_PROOF)
             && statement.readers.is_empty()
             && current.proves(next.revision.as_deref()))
     {
