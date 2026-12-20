@@ -20,12 +20,12 @@
   "dependencies": {
     "@tailwindcss/postcss": "^4.1.0",
     "cheerio": "^1.1.0",
-    "fumadocs-core": "16.20.2",
-    "fumadocs-mdx": "16.1.0",
-    "fumadocs-ui": "16.20.2",
-    "geist": "^1.9.2",
+    "fumadocs-core": "17.0.1",
+    "fumadocs-mdx": "16.1.4",
+    "fumadocs-ui": "17.0.1",
+    "geist": "^1.10.0",
     "mdast-util-to-string": "^4.0.0",
-    "next": "16.5.1",
+    "next": "16.5.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "remark-gfm": "^4.0.0",
@@ -37,14 +37,14 @@
   },
   "devDependencies": {
     "@types/mdx": "^2.0.13",
-    "@types/node": "^26.6.11",
-    "@types/react": "^19.3.3",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.2.0",
     "@types/subset-font": "2.3.0",
-    "playwright": "^1.65.2",
+    "playwright": "^1.66.0",
     "subset-font": "2.10.0",
     "typescript": "^7.0.2",
-    "wrangler": "4.172.1"
+    "wrangler": "4.175.0"
   },
   "overrides": {
     "ws": "8.23.0"
