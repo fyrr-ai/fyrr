@@ -27,6 +27,7 @@ airtable = ["requests>=2.32,<3"]
 asana = ["requests>=2.32,<3"]
 clickup = ["requests>=2.32,<3"]
 confluence = ["requests>=2.32,<3"]
+linear = ["requests>=2.32,<3"]
 
 # Bundled connectors register like any external provider.
 [project.entry-points."fyrr.connectors"]
@@ -36,6 +37,7 @@ asana = "fyrr_connectors.bundled:asana"
 clickup = "fyrr_connectors.bundled:clickup"
 confluence = "fyrr_connectors.bundled:confluence"
 jira = "fyrr_connectors.bundled:jira"
+linear = "fyrr_connectors.bundled:linear"
 slack = "fyrr_connectors.bundled:slack"
 google-drive = "fyrr_connectors.bundled:google_drive"
 github = "fyrr_connectors.bundled:github"

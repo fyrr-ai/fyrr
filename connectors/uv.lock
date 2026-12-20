@@ -468,6 +468,9 @@ google-drive = [
 jira = [
     { name = "requests" },
 ]
+linear = [
+    { name = "requests" },
+]
 notion = [
     { name = "requests" },
 ]
@@ -507,10 +510,11 @@ requires-dist = [
     { name = "requests", marker = "extra == 'github'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'google-drive'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'jira'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'linear'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'notion'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "airtable", "asana", "clickup", "confluence"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "airtable", "asana", "clickup", "confluence", "linear"]
 
 [package.metadata.requires-dev]
 dev = [
