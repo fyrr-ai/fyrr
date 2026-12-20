@@ -33,6 +33,7 @@ if [[ ${1:-} == --conform ]]; then
         # The final command takes over, enters purge, drains, lists, checks two
         # batches, deletes them, sees an empty listing, waits and lists again.
         hidden=11; steps=6; field=state.head; fault=1 ;;
+      VerifiedAccess.json) steps=12; field=state.visible; fault=false ;;
       SyncReplay.json) steps=11; field=state.visible; fault=true ;;
       *) die "unknown trace: $name" ;;
     esac
@@ -137,3 +138,11 @@ counterexample SyncReplay trustOrphan NoGap
 counterexample SyncReplay ignoreRights RightsFirst PROPERTY
 counterexample SyncReplay keepGrant NoResurrection
 counterexample SyncReplay stall CaughtUp PROPERTY
+
+check_model VerifiedAccess
+counterexample VerifiedAccess firstOnly ExactAccess
+counterexample VerifiedAccess ignoreVersion ExactAccess
+counterexample VerifiedAccess inherit ExactAccess
+counterexample VerifiedAccess keepDeleted ExactAccess
+counterexample VerifiedAccess losePurged ExactAccess
+counterexample VerifiedAccess keepPurgedGrant ExactAccess

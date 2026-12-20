@@ -85,9 +85,12 @@ The connector receives a `SourceContext`: `source_id`, `permissions`
 row limit and retention) and two optional callbacks:
 `lookup_revisions(root_ids)` returns the published or pending revision of
 each root (the SDK asks the worker 256 roots at a time) and `next_revisions()` pages every published and pending `(root_id, revision)`, so a resumed sync can
-skip what fyrr already has. `context.all_revisions(limit, error)` reads every
+skip what fyrr already has. During `permissions` and `members`, the paged
+view includes retained revisions of documents whose text maintenance
+purged. A lookup or content scan still treats that text as absent so the
+provider can fetch it again. `context.all_revisions(limit, error)` reads every
 page into one dict and raises `error` once it holds more than `limit` roots. They answer from the process that runs your
-connector, so call them while your `content` iterator is producing a batch
+connector, so call them while your sync iterator is producing a batch
 (from any thread), not between batches; a failed call raises
 `RuntimeError`.
 
@@ -185,9 +188,17 @@ Upsert(
   either: a document that returns needs a higher one or no order.
 - Under `permissions = "fixed"` the writer applies the configured readers;
   setting `context.readers` on an upsert is optional.
-  Under `permissions = "sync"` content carries no readers, containers or
-  `permission_revision`: the permission stream is the only source of
-  permission state.
+  Under `permissions = "sync"`, leave readers, containers and
+  `permission_revision` empty to inherit the last applied grants.
+  The bundled scan providers instead set `permission_revision` to
+  `fyrr:require-proof:v1` with no readers. A replacement then requires
+  a grant tagged `fyrr:proof:v1:<source_revision>:<readers_digest>`
+  for that version. The writer splits at the last colon. A proof for a
+  different revision never opens the current rows, even if it arrives
+  first. A replacement discards a mismatched proof even after maintenance
+  has purged the text. Returning to the earlier revision requires a fresh
+  grant. Reserve those two markers for this protocol. Deploy the matching
+  writer before enabling synchronized access on scan providers.
 - Text over `document_max_bytes` or invalid UTF-8 should be emitted as an
   invalid-document upsert (a single `"\0"` section, as the bundled
   providers do) so fyrr quarantines it, keeps the last good revision and

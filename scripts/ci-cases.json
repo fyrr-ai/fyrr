@@ -514,6 +514,7 @@
       "full:fyrr:test:integration/dense_path::incremental::": {"tier": "full", "seconds": 25.288}
     },
     "cases": {
+      "full:fyrr:test:integration/dense_path::incremental::replay::incremental_scan_grants_match_the_served_revision_on_storage": {"tier": "quick", "seconds": 24.17, "traces": ["VerifiedAccess"]},
       "full:fyrr:test:integration/dense_path::incremental::replay::incremental_a_returned_document_purged_before_its_rights_is_read_again_on_storage": {"tier": "quick", "seconds": 32.5, "traces": ["SyncReplay"]}
     }
   },

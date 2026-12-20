@@ -486,7 +486,7 @@ pub(crate) async fn content(
                 let kept = match &next.permission {
                     Some(permission) => effective_readers(
                         own_readers(&stored, row)?.as_deref(),
-                        &permission.readers,
+                        permission.readers_for(next.revision.as_deref()),
                     ),
                     None => tokens(&stored, row)?,
                 };
@@ -514,8 +514,15 @@ pub(crate) async fn content(
             && next
                 .permission
                 .as_ref()
-                .is_none_or(|p| p.readers.is_empty())
+                .is_none_or(|p| p.readers_for(next.revision.as_deref()).is_empty())
         {
+            // No rows reach the usual reader intersection below. Discard
+            // a mismatched grant here too, even if its revision later returns.
+            if let Some(permission) = &mut next.permission
+                && !permission.readers.is_empty()
+            {
+                *permission = PermissionState::default();
+            }
             next.content_purged = true;
             output.push(marker(&document.root_id, &next)?);
             continue;
@@ -1114,7 +1121,13 @@ fn row_permissions(
             containers: Vec::new(),
         })
     });
-    if let Some(statement) = statement {
+    // A scan without its own grants can retain only the permission
+    // stream's proof of this exact replacement, in either publication order.
+    if let Some(statement) = statement
+        && !(statement.revision.as_deref() == Some("fyrr:require-proof:v1")
+            && statement.readers.is_empty()
+            && current.proves(next.revision.as_deref()))
+    {
         let stated: HashSet<&str> = statement.readers.iter().map(String::as_str).collect();
         let prior = current.readers.len();
         current
@@ -1130,7 +1143,7 @@ fn row_permissions(
     }
     let tokens = effective_readers(
         super::row_state::section_readers(metadata)?.as_deref(),
-        &current.readers,
+        current.readers_for(next.revision.as_deref()),
     );
     if let Some(old_readers) = previous_readers.remove(&(
         document.root_id.clone(),

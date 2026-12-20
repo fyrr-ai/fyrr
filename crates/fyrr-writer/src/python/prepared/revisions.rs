@@ -171,7 +171,7 @@ impl PendingRevisions {
 }
 
 enum RootSelection<'a> {
-    PublishedFirst,
+    PublishedFirst { access: bool },
     Keys(&'a [String]),
 }
 
@@ -185,13 +185,25 @@ fn root_scan(
     scan.project(columns)
         .map_err(|_| WriterError::PublicationInvalid)?;
     let predicate = match selection {
-        RootSelection::PublishedFirst => format!(
-            concat!(
-                "source_id = {} AND (record_order = 0 OR ",
-                "(record_order IS NULL AND record_id = concat(root_id, ':0')))"
-            ),
-            fyrr_storage::sql(source)
-        ),
+        RootSelection::PublishedFirst { access } => {
+            let first = format!(
+                concat!(
+                    "source_id = {} AND (record_order = 0 OR ",
+                    "(record_order IS NULL AND record_id = concat(root_id, ':0')))"
+                ),
+                fyrr_storage::sql(source)
+            );
+            if access {
+                // A permission scan can reauthorize a purged revision. Content
+                // must still miss it and fetch the actual document again.
+                format!(
+                    "({first}) OR (source_id = {} AND record_order = 0)",
+                    fyrr_storage::sql(&crate::apply::state_source(source))
+                )
+            } else {
+                first
+            }
+        }
         RootSelection::Keys(roots) => crate::apply::rows_filter(source, roots),
     };
     scan.filter(&predicate)
@@ -363,12 +375,16 @@ pub(super) async fn source_counts(
 /// The published revisions of `source`, 256 roots a page. The scan is planned
 /// here, before the provider starts: a plan that fails ends the kind before
 /// anything of it is read or written.
-async fn published_pages(dataset: &lance::Dataset, source: &str) -> Result<RevisionStream> {
+async fn published_pages(
+    dataset: &lance::Dataset,
+    source: &str,
+    access: bool,
+) -> Result<RevisionStream> {
     let mut scan = root_scan(
         dataset,
         source,
         &["root_id", "source_revision"],
-        RootSelection::PublishedFirst,
+        RootSelection::PublishedFirst { access },
     )?;
     scan.batch_size(256);
     Ok(scan
@@ -398,7 +414,8 @@ impl Preparation<'_> {
     ) -> Result<RevisionStream> {
         let revision_paths = &pending.paths;
         let mut revision_batches: RevisionStream = if let Some(dataset) = dataset.clone() {
-            published_pages(&dataset, &self.source.id).await?
+            let access = matches!(self.kind, SyncKind::Permissions | SyncKind::Members);
+            published_pages(&dataset, &self.source.id, access).await?
         } else {
             futures::stream::empty().boxed()
         };
@@ -502,7 +519,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(published_pages(&dataset, "s").await.is_err());
+        assert!(published_pages(&dataset, "s", false).await.is_err());
         drop(dataset);
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -965,7 +982,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let mut stream = published_pages(&dataset, "s").await.unwrap();
+            let mut stream = published_pages(&dataset, "s", false).await.unwrap();
             let page = stream.next().await.unwrap();
             assert_eq!(
                 page.err(),
