@@ -27,7 +27,7 @@ def local_files() -> dict[str, Any]:
 
 
 def _cloud_info(
-    name, class_name, description, *, fixed=False, dependencies=("requests",), orders=False
+    name, class_name, description, *, fixed_first=False, dependencies=("requests",), orders=False
 ):
     # Configuration modules depend only on the SDK and standard library. Package
     # exports resolve the real connector only when a worker opens the source.
@@ -49,10 +49,8 @@ def _cloud_info(
         "name": name,
         "description": description,
         "min_sdk_version": "0.1.0",
-        "connection_types": ["fixed"] if fixed else ["sync", "fixed"],
-        "sync_kinds": ["content", "reconcile"]
-        if fixed
-        else ["content", "permissions", "members", "reconcile"],
+        "connection_types": ["fixed", "sync"] if fixed_first else ["sync", "fixed"],
+        "sync_kinds": ["content", "permissions", "members", "reconcile"],
         "revision_orders": orders,
         "connector": f"fyrr_connectors.{module}.connector:{class_name}",
         "config_schema": {
@@ -98,5 +96,5 @@ def notion() -> dict[str, Any]:
         "notion",
         "Notion",
         "Notion pages and database rows under the configured root pages",
-        fixed=True,
+        fixed_first=True,
     )

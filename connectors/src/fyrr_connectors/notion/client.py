@@ -69,7 +69,10 @@ class ApiError(_http.ApiError):
 
 def session(token: str) -> requests.Session:
     """A session of the integration. The tests replace this function."""
-    return _http.session({"Authorization": f"Bearer {token}", "Notion-Version": API_VERSION})
+    opened = _http.session({"Authorization": f"Bearer {token}", "Notion-Version": API_VERSION})
+    # Never substitute a .netrc login for the selected reader's token.
+    opened.auth = lambda request: request
+    return opened
 
 
 def _code(data: bytes) -> str:

@@ -1,9 +1,8 @@
 """The Notion connector: pages and database rows under the configured root
 pages as text.
 
-Notion's API does not expose who a page is shared with, so a connection is
-always `permissions = "fixed"`: every document carries the configured readers
-and no permission or member is read.
+Synced readers prove access by reading the same document under a personal
+token. Fixed connections keep their configured readers.
 
 Design, the reference review and the tenant items: docs/connectors/notion.md.
 """
@@ -11,13 +10,16 @@ Design, the reference review and the tenant items: docs/connectors/notion.md.
 from __future__ import annotations
 
 import hashlib
+import json
+from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .._snapshot import Grant, SyncedSnapshot
 from ..arrow import Delete, Metadata, Section, Upsert
-from ..connector import Connector, ContentBatch, ContentBatcher, ListingBatch
+from ..connector import ContentBatch, ContentBatcher, ListingBatch
 from ..validate import MAX_URI_BYTES
 from .changes import (
     MAX_WALKS,
@@ -32,7 +34,7 @@ from .changes import (
     settled,
 )
 from .client import ApiError, Client
-from .config import Scope, Settings
+from .config import Profile, Scope, Settings
 from .render import InvalidText, Oversized, Text, clean, title
 from .tree import Ref, Tree, ident, trashed
 
@@ -51,22 +53,42 @@ def _revision(page: Mapping[str, Any], mark: str) -> str:
     return hashlib.sha256(repr(parts).encode()).hexdigest()[:32]
 
 
-class Notion(Connector[Settings, Scope]):
+class Notion(SyncedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def _open(self) -> list[str]:
+    def _open(self, *, access: bool = False, profile: Profile | None = None) -> list[str]:
         """Connect and read every root page: the live roots, in their
-        configured order. A root that is gone or not shared fails the run, so
-        a wrong token or workspace never looks like an empty scope."""
+        configured order. A missing root fails content and reconcile. An
+        access check instead revokes the pages beneath that root."""
         settings, scope = self.context.settings, self.context.scope
         assert isinstance(settings, Settings) and isinstance(scope, Scope)
-        if self.context.permissions != "fixed":
-            raise ValueError("notion_permissions_fixed_only")
-        self._client = Client(settings.token.reveal(), settings.api_endpoint)
+        token = settings.token.reveal()
+        if profile:
+            personal = profile.token.reveal()
+            if token.strip() == personal.strip():
+                return []
+            token = personal
+        self._client = Client(token, settings.api_endpoint)
+        if profile:
+            me = self._client.get("users/me")
+            bot = me.get("bot")
+            owner = bot.get("owner") if isinstance(bot, dict) else None
+            user = (
+                owner.get("user")
+                if isinstance(owner, dict) and owner.get("type") == "user"
+                else None
+            )
+            if (
+                me.get("object") != "user"
+                or me.get("type") != "bot"
+                or not isinstance(user, dict)
+                or user.get("id") != profile.user_id
+            ):
+                return []
         self._tree = Tree(self._client)
         #: Published revisions as far as they were looked up, then as this run changes them.
-        self._known: dict[str, str | None] = {}
+        self._cached: dict[str, str | None] = {}
         self._examined: dict[str, str] = {}
         self._view = self.context.lookup_revisions is not None
         self._projects: dict[str, str | None] = {}
@@ -75,6 +97,8 @@ class Notion(Connector[Settings, Scope]):
         for root in dict.fromkeys(ident(root) for root in scope.root_pages):
             ref = self._tree.page(root)
             if ref is None or ref.page is None:
+                if access:
+                    continue
                 raise ValueError("notion_root_unreadable")
             self._projects[root] = title(ref.page)
             if not trashed(ref.page):
@@ -82,14 +106,58 @@ class Notion(Connector[Settings, Scope]):
         self._tree.roots = frozenset(live)
         return live
 
+    def _visible(self, profile: Profile | None = None) -> dict[str, str]:
+        """Render under this token with a fresh tree, including database rows."""
+        live = self._open(access=True, profile=profile)
+        self._root_revisions: dict[str, str] = {}
+        visited: set[str] = set()
+        visible = {}
+        batcher = ContentBatcher(self.context.limits)
+        for start in live:
+            for visit in self._tree.walk(Ref("page", start), visited=visited):
+                ref = visit.ref if visit.ref.page is not None else self._tree.page(visit.ref.id)
+                root = self._tree.scope(ref) if ref is not None else None
+                if ref is None or root is None:
+                    continue
+                change, visit.children = self._examine(ref, root, descend=True)
+                # A copy rendered before its original consumed the original's
+                # children. Check their scope and bodies like any other child.
+                if self._tree.copied:
+                    visit.children = [*visit.children, *self._tree.copied.values()]
+                    self._tree.copied.clear()
+                if (
+                    isinstance(change, Upsert)
+                    and change.sections != QUARANTINE
+                    and not batcher.oversized(batcher.encode(change))
+                ):
+                    visible[ref.id] = change.source_revision
+        return visible
+
+    def access(self) -> dict[str, Grant]:
+        profiles = self.context.settings.profiles
+        if not profiles:
+            return {}
+        primary = self._visible()
+        grants: dict[str, list[str]] = defaultdict(list)
+        for profile in profiles:
+            try:
+                visible = self._visible(profile)
+            except (ApiError, ValueError):
+                # Discard even earlier pages on an incomplete delegated read.
+                continue
+            for page_id, revision in visible.items():
+                if primary.get(page_id) == revision:
+                    grants[page_id].append(f"usr:notion:{profile.user_id}")
+        return {key: Grant(primary[key], tuple(sorted(users))) for key, users in grants.items()}
+
     def _lookup(self, pages: Sequence[str]) -> None:
         """Learn the published and pending revisions of `pages`."""
         lookup = self.context.lookup_revisions
-        unknown = [page for page in dict.fromkeys(pages) if page not in self._known]
+        unknown = [page for page in dict.fromkeys(pages) if page not in self._cached]
         if lookup is None or not unknown:
             return
         found = lookup(unknown)
-        self._known.update({page: found.get(page) for page in unknown})
+        self._cached.update({page: found.get(page) for page in unknown})
 
     def _author(self, page: Mapping[str, Any]) -> str | None:
         """The name of the page's creator; None when Notion will not tell."""
@@ -107,7 +175,7 @@ class Notion(Connector[Settings, Scope]):
         parent = page.get("parent")
         parent = parent if isinstance(parent, Mapping) else {}
         database = parent.get("database_id")
-        return Upsert(
+        change = Upsert(
             root_id=page_id,
             source_revision=revision,
             metadata=Metadata(
@@ -126,8 +194,21 @@ class Notion(Connector[Settings, Scope]):
                 },
             ),
             sections=sections,
-            readers=self.context.readers,
+            readers=self.context.readers if self.context.permissions == "fixed" else (),
         )
+        if self.context.permissions == "sync":
+            # The edit stamp can be identical for two readers seeing different
+            # blocks, or for two edits made during the same minute.
+            fields = asdict(change)
+            # Stabilization affects when to read, never who may read.
+            fields["source_revision"] = RENDER_FORMAT
+            body = json.dumps(fields, default=str, sort_keys=True).encode()
+            change = replace(
+                change,
+                source_revision=hashlib.sha256(body).hexdigest(),
+                permission_revision="fyrr:require-proof:v1",
+            )
+        return change
 
     def _examine(
         self, ref: Ref, root: str, descend: bool
@@ -138,7 +219,7 @@ class Notion(Connector[Settings, Scope]):
         earlier in this run; without the worker's revisions, for any trashed page."""
         page = ref.page
         assert page is not None and ref.at is not None
-        known = self._known.get(ref.id)
+        known = self._cached.get(ref.id)
         if trashed(page):
             removed = Delete(root_id=ref.id, source_revision=_revision(page, "trashed"))
             return (removed if known is not None or not self._view else None), []
@@ -150,7 +231,7 @@ class Notion(Connector[Settings, Scope]):
         self._examined[ref.id] = revision
         if ref.id in self._tree.roots:
             self._root_revisions[ref.id] = revision
-        current = known == revision
+        current = self.context.permissions == "fixed" and known == revision
         if current and not descend:
             return None, []
         limit = self.context.limits.document_max_bytes
@@ -177,7 +258,8 @@ class Notion(Connector[Settings, Scope]):
         except (Oversized, InvalidText):
             sections = QUARANTINE
         if sections:
-            return self._upsert(page, ref.id, root, revision, sections), children
+            change = self._upsert(page, ref.id, root, revision, sections)
+            return (None if known == change.source_revision else change), children
         # Nothing to index: a page without text is not published, an emptied one leaves.
         emptied = Delete(root_id=ref.id, source_revision=_revision(page, "empty"))
         return (emptied if known is not None else None), children
@@ -198,7 +280,7 @@ class Notion(Connector[Settings, Scope]):
         assert ref.page is not None and ref.at is not None
         # An unsettled row may have gained a descendant in the same minute.
         # Its published revision does not attest that its subtree is finished.
-        return settled(ref.page, ref.at) and self._known.get(ref.id) == _revision(
+        return settled(ref.page, ref.at) and self._cached.get(ref.id) == _revision(
             ref.page, "settled"
         )
 
@@ -237,6 +319,10 @@ class Notion(Connector[Settings, Scope]):
                 return
             encoded = batcher.encode(change)
             if batcher.oversized(encoded) and isinstance(change, Upsert):
+                if self.context.permissions == "sync":
+                    change = replace(change, source_revision="oversized:" + change.source_revision)
+                    if self._cached.get(change.root_id) == change.source_revision:
+                        return
                 encoded = batcher.encode(replace(change, sections=QUARANTINE))
             if batcher.oversized(encoded):
                 raise ValueError("notion_batch_limit")
@@ -246,7 +332,7 @@ class Notion(Connector[Settings, Scope]):
                 yield flush()
             batcher.add(encoded)
             handed[change.root_id] = change if isinstance(change, Delete) else None
-            self._known[change.root_id] = (
+            self._cached[change.root_id] = (
                 change.source_revision if isinstance(change, Upsert) else None
             )
 
@@ -286,9 +372,12 @@ class Notion(Connector[Settings, Scope]):
                 if (
                     not trashed(hint)
                     and (
-                        self._known.get(page_id) == _revision(hint, "settled")
-                        or self._root_revisions.get(page_id) == _revision(hint, "settled")
-                        or self._examined.get(page_id) == _revision(hint, "settled")
+                        self._examined.get(page_id) == _revision(hint, "settled")
+                        or (
+                            self.context.permissions == "fixed"
+                            and _revision(hint, "settled")
+                            in (self._cached.get(page_id), self._root_revisions.get(page_id))
+                        )
                     )
                     and page_id not in self._tree.ancestors
                     and page_id not in handed

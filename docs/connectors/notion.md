@@ -4,8 +4,8 @@
 >
 > - Reads the pages and database rows beneath configured root pages through an
 >   internal Notion integration.
-> - Always a `fixed` connection: the configured readers apply to every
->   document.
+> - Use `sync` to check what each personal access token can read, or
+>   `fixed` to grant the same readers every document.
 
 ## Setup
 
@@ -24,7 +24,7 @@ See [shared configuration](README.md#shared-configuration) for installing the
 [[sources]]
 id = "notion"
 type = "notion"
-permissions = "fixed"                    # the only mode
+permissions = "fixed"
 readers = ["grp:staff"]
 
 [sources.settings]
@@ -33,6 +33,60 @@ token = { env = "FYRR_NOTION_TOKEN" }
 [sources.scope]
 root_pages = ["11111111-2222-3333-4444-555555555555"]   # page IDs, dashes optional
 ```
+
+## Checking each reader's access
+
+Use a distinct [Notion personal access token](https://developers.notion.com/guides/connections-and-tokens/personal-access-tokens)
+with read access for each reader. These tokens inherit the creator's current
+access. Availability depends on the workspace plan, member type and policy.
+An OAuth connection can keep access separately from its installer. Never
+substitute a connection token for a personal token. The operator must verify
+the token type when provisioning the secret.
+
+With each personal token call [`GET /v1/users/me`](https://developers.notion.com/reference/get-self)
+and take the ID in `bot.owner.user.id`. Configure the
+[identity encryption key](README.md#shared-configuration) and map that
+person explicitly to `usr:notion:<user_id>` using the lowercase dashed ID.
+The writer makes no email-based links.
+
+```toml
+[[sources]]
+id = "handbook"
+type = "notion"
+permissions = "sync"
+
+[sources.intervals]
+permissions = "15m"
+members = "15m"
+
+[sources.settings]
+token = { env = "FYRR_NOTION_TOKEN" }
+
+[[sources.settings.profiles]]
+user_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+token = { env = "FYRR_NOTION_READER_TOKEN" }
+
+[sources.scope]
+root_pages = ["11111111-2222-3333-4444-555555555555"]
+```
+
+Repeat the profile table per reader. An empty list grants nobody access.
+With profiles, `api_endpoint` must use HTTPS except on loopback.
+Each permissions or members run checks the profile owner and reads the
+trees twice under the integration and each personal token. The reader
+needs access to the root, path and full page or row. Its rendered text and
+metadata must match the integration and the writer's revision. A hidden
+author or changed synced block can prevent a match. If the rendered page
+changes without an edit timestamp update, access can remain denied until
+the page or its ancestor is edited and content and permissions sync again.
+For N profiles, budget for 2 × (1 + N) tree scans per run. Running both
+members and permissions doubles that work.
+
+A missing page or root clears its grants on a successful permissions sync.
+A failed personal scan or an owner mismatch excludes the profile. A failed
+primary request or disagreement between scans aborts publication and can
+leave the previous grants in effect. After changing access, run content,
+members and permissions and commit the results.
 
 ## Documents
 
@@ -55,7 +109,7 @@ Authors use `created_by.name` when present, otherwise null.
   only their caption. A database row starts with a `properties` section
   (`Name: value` per non-empty typed property; relations are skipped). A page without text is not
   published.
-- Each run first reads every root: a root that answers 404 (not shared,
+- Content and reconcile first read every root: a root that answers 404 (not shared,
   deleted, wrong workspace) fails the run, so a wrong token never looks
   like an empty scope.
 - Incremental syncs use Notion's search as a change hint with a one-hour
@@ -70,7 +124,8 @@ Authors use `created_by.name` when present, otherwise null.
 
 - At most about three requests per second; 429, 409, 5xx and transport
   errors back off with jitter and `Retry-After` for six attempts, then the
-  run fails with the cursor unmoved. 401 and 403 fail the run except that a missing or unshared parent
+  primary run fails with the cursor unmoved. A personal token failure excludes
+  that reader. On the primary token, 401 and 403 fail the run except that a missing or unshared parent
   during an ancestry lookup places the page outside the configured roots.
 - Responses stop at 16 MiB, lists at 10,000 pages of up to 100 entries, each tree run at
   100,000 visited entries, parent walks at 100 levels; reaching a bound
