@@ -98,7 +98,9 @@ Each source is either:
   rights as per-document readers and container grants (a shared drive, a
   repository, a channel, a project) plus a full snapshot of the source's
   users and groups. Nested groups are expanded by the writer. Unknown state
-  is denied.
+  is denied. [Notion](connectors/notion.md#checking-each-readers-access)
+  reports only configured readers who prove access to at least one document.
+  A failed personal check excludes that reader from a successful scan.
 - `permissions = "fixed"`: every document gets the configured `readers`; the
   connector makes no permission or member reads. `config check` warns that
   the operator owns the over-sharing risk.

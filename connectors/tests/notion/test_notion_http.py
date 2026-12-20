@@ -6,6 +6,7 @@ and headers go over a socket.
 
 import threading
 from collections.abc import Iterator
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -13,8 +14,10 @@ import requests
 from fake_notion import FakeNotion, FakeServer, block, ident
 from notion_kit import Index, text
 
+from fyrr_connectors.config import ConfigError
 from fyrr_connectors.notion import client
 from fyrr_connectors.notion.client import ApiError
+from fyrr_connectors.notion.config import Settings
 
 
 @pytest.fixture
@@ -97,3 +100,142 @@ def test_a_parked_request_waits_for_its_release(server: FakeServer, remote: Inde
     sync.join(30)
     assert sorted(done[0]) == ["later", "plan"] and _call(server, "parked") == 0
     assert remote.sync() == {}
+
+
+def test_verified_personal_pages(
+    server: FakeServer, remote: Index, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    personal = FakeNotion()
+    personal.token = "synthetic-personal"
+    personal.user("ada", "Ada Example")
+    personal.page("root", title="Handbook")
+    other = FakeNotion()
+    other.token = "synthetic-other"
+    other.user("ada", "Ada Example")
+    other.page("root", title="Handbook")
+    for world in (server.world, personal, other):
+        for name in ("bonus", "plan"):
+            world.page(name, "root", blocks=[block("paragraph", "Příliš 🦊" * 300)])
+    personal.unshare("bonus")
+    other.unshare("plan")
+    owner = {"type": "user", "user": {"id": ident("ada")}}
+    original = server.api
+    owner_checks = []
+
+    def serve(method, path, arguments, headers):
+        if path == "/v1/users/me":
+            owner_checks.append(path)
+        if headers["Authorization"] == f"Bearer {other.token}":
+            account = {"type": "user", "user": {"id": ident("bob")}}
+            world = other
+        elif headers["Authorization"] == f"Bearer {personal.token}":
+            account = owner
+            world = personal
+        else:
+            return original(method, path, arguments, headers)
+        if path == "/v1/users/me":
+            return 200, {"object": "user", "type": "bot", "bot": {"owner": account}}, {}
+        return world.handle(method, path, arguments, headers)
+
+    monkeypatch.setattr(server, "api", serve)
+    monkeypatch.setenv("FYRR_PERSONAL", personal.token)
+    remote.settings["profiles"] = [{"user_id": ident("ada"), "token": {"env": "FYRR_PERSONAL"}}]
+    principal = "notion:" + ident("ada")
+    [ada] = remote.settings["profiles"]
+    bob = {"user_id": ident("bob"), "token": {"env": "FYRR_BOB"}}
+    for overrides, error in (
+        ({"profiles": [ada, {**bob, "user_id": ada["user_id"]}]}, "duplicate user ID"),
+        ({"profiles": [ada, {**bob, "token": ada["token"]}]}, "dedicated token"),
+        ({"profiles": [{**ada, "token": remote.settings["token"]}]}, "dedicated token"),
+        ({"api_endpoint": "http://example.org"}, "HTTPS origin"),
+    ):
+        with pytest.raises(ConfigError, match=error):
+            Settings.parse({**remote.settings, **overrides})
+
+    def grants():
+        return {
+            server.world.names[doc.root_id]: doc.readers
+            for batch in remote.run("permissions", permissions="sync")
+            for doc in batch.documents
+        }
+
+    def sync():
+        return {
+            k: v
+            for batch in remote.run(cursor=remote.cursor, permissions="sync")
+            for k, v in remote.apply(batch).items()
+        }
+
+    server.world.lead = timedelta(0)
+    plan = sync()["plan"]
+    assert not plan["readers"]
+    assert plan["permission_revision"] == "fyrr:require-proof:v1"
+    # Crossing the stabilization window does not change the rendered page.
+    server.world.lead = timedelta(minutes=10)
+    assert not sync()
+    assert grants() == {"plan": ("usr:" + principal,), "bonus": ()}
+    assert [u.id for batch in remote.run("members", permissions="sync") for u in batch.users] == [
+        principal
+    ]
+    with monkeypatch.context() as patch:
+        patch.setenv("FYRR_BOB", other.token)
+        patch.setitem(remote.settings, "profiles", [ada, bob])
+        assert grants() == {"plan": ("usr:" + principal,), "bonus": ("usr:notion:" + ident("bob"),)}
+    with monkeypatch.context() as patch:
+        owner_checks.clear()
+        for suffix in ("", " ", "\t"):
+            patch.setenv("FYRR_PERSONAL", server.world.token + suffix)
+            assert not any(grants().values())
+        assert not owner_checks
+    with monkeypatch.context() as patch:
+        patch.setitem(remote.limits, "max_bytes", 4096)
+        assert not grants()["plan"]
+        for world in (server.world, personal):
+            world.scribble("plan", [block("paragraph", "Updated 🦊" * 400)])
+        assert sync()["plan"]["sections"] == [{"text": "\0"}]
+        assert not sync()
+    assert not grants()["plan"]
+    assert text(sync()["plan"]).startswith("plan\n\nUpdated")
+    server.world.unshare("plan")
+    assert not grants()["plan"]
+    server.world.share("plan")
+    owner["user"] = {"id": ident("bob")}
+    assert not grants()["plan"]
+    owner["user"] = {"id": ident("ada")}
+    # Different visible text at exactly the same Notion edit stamp.
+    personal.scribble("plan", [block("paragraph", "Redacted")])
+    assert not grants()["plan"]
+    server.world.scribble("plan", [block("paragraph", "Redacted")])
+    assert not grants()["plan"]
+    assert text(sync()["plan"]).endswith("Redacted")
+    assert grants()["plan"] == ("usr:" + principal,)
+    for world in (server.world, personal):
+        world.scribble("root", [block("paragraph", "New introduction")])
+    assert text(sync()["root"]).endswith("New introduction")
+    assert grants()["root"] == ("usr:" + principal,)
+    personal.unshare("root")
+    assert not any(grants().values())
+    assert not any(batch.users for batch in remote.run("members", permissions="sync"))
+    personal.share("root")
+    # Rendering a copy first must not hide children of the original.
+    for world in (server.world, personal):
+        world.page(
+            "guide",
+            "root",
+            blocks=[
+                block("synced_block", synced_from="guide/original"),
+                block("synced_block", "", block("toggle", "Open", name="tg"), name="original"),
+            ],
+        )
+        world.page("nested", "guide", under="tg", blocks=[block("paragraph", "Nested")])
+        world.database("tasks", "root")
+        world.row("ticket", "tasks", title="Ticket")
+    assert {"nested", "ticket"} <= sync().keys()
+    visible = grants()
+    for name in ("guide", "nested", "ticket"):
+        assert visible[name] == ("usr:" + principal,)
+    monkeypatch.setenv("FYRR_PERSONAL", "rotated")
+    assert not any(grants().values())
+    monkeypatch.setenv("FYRR_TEST_NOTION_TOKEN", "rotated")
+    with pytest.raises(ApiError):
+        grants()

@@ -179,7 +179,7 @@ profile, and a change needs a fresh namespace ([upgrades](operations.md#upgrades
 
 A fixed connection makes no permission or member reads; `config check` warns
 that every listed reader may read every document. Providers that support
-only one mode (Notion and local files are always `fixed`) refuse the other.
+only one mode (local files are always `fixed`) refuse the other.
 The [connector pages](connectors/README.md) list each provider's `settings`
 and `scope`.
 

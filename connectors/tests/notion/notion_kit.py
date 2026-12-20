@@ -37,7 +37,7 @@ class Index:
             "source_id": "notion",
             "provider": "notion",
             "permissions": permissions,
-            "readers": READERS,
+            "readers": READERS if permissions == "fixed" else [],
             "settings": self.settings,
             "scope": {"root_pages": [ident(root) for root in self.roots]},
             "limits": self.limits,

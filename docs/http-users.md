@@ -218,10 +218,9 @@ paths = ["/srv/handbook"]
 `permissions = "sync"` sources link their accounts to canonical users by
 verified corporate e-mail: Google Drive (its Workspace domain), Slack and
 Jira do this without extra work (Slack and Jira use `verified_domains`
-unless their `corporate_domains` is set). Notion and local files are always
-`fixed`. GitHub reports no usable e-mail, so its
-accounts need explicit links in a directory snapshot; with HTTP users, use
-GitHub with `permissions = "fixed"`.
+unless their `corporate_domains` is set). Local files always use `fixed`.
+GitHub and Notion accounts need explicit links in a directory snapshot.
+With HTTP users alone, use `permissions = "fixed"` for both.
 
 ## 5. Connect an MCP client
 

@@ -695,6 +695,12 @@ fn cross_field_rules_are_enforced() {
         "[[sources]]\nid = \"a\"\ntype = \"notion\"\npermissions = \"fixed\"\nreaders = [\"grp:x\"]\n[sources.intervals]\nmembers = \"1h\"",
         "sources[0].intervals",
     );
+    let notion = parse(&format!(
+        "{}\n[[sources]]\nid='a'\ntype='notion'\n[sources.intervals]\npermissions='1h'",
+        encrypted()
+    ))
+    .unwrap();
+    assert!(errors(&notion).is_empty(), "{:?}", errors(&notion));
     assert_error(
         "[[sources]]\nid = \"a\"\ntype = \"local-files\"\n[sources.intervals]\npermissions = \"1h\"",
         "sources[0].permissions",

@@ -27,7 +27,7 @@ environment and set `VIRTUAL_ENV`.
 | --- | --- | --- | --- |
 | `local-files` | UTF-8 text files under configured directories | `fixed` | [local-files](local-files.md) |
 | `google-drive` | Google Docs, Sheets and Slides exported to text | `sync`, `fixed` | [google-drive](google-drive.md) |
-| `notion` | pages and database rows under root pages | `fixed` | [notion](notion.md) |
+| `notion` | pages and database rows under root pages | `sync` (personal access tokens), `fixed` | [notion](notion.md) |
 | `github` | issues, pull requests, branch prose; code opt-in | `sync` (private repositories), `fixed` | [github](github.md) |
 | `slack` | channel conversation windows and threads | `sync`, `fixed` | [slack](slack.md) |
 | `jira` | Jira Cloud issues with per-comment audiences | `sync`, `fixed` | [jira](jira.md) |
@@ -87,7 +87,9 @@ Common rules for every source:
   representation are quarantined: the last good revision stays visible and
   `writer status` counts the quarantine.
 - A provider failure, a partial permission read or a transport error fails
-  that sync pass; it never produces an empty permission set.
+  that sync pass. For [Notion](notion.md#checking-each-readers-access),
+  a failed personal read excludes that reader from the result. If no reader
+  can prove access, a successful sync clears all grants.
 - Settings secrets are `{ env = "VAR" }` references, validated by the
   provider's schema (`fyrr config check`, `fyrr config schema`).
 - `fyrr writer sync --dry-run` runs the provider and validates its output

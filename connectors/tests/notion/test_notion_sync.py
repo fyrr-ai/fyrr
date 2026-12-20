@@ -15,7 +15,7 @@ from fyrr_connectors.notion.client import ApiError
 
 GOLDEN = Path(__file__).parent / "golden"
 QUARANTINED = [{"text": "\0"}]
-#: Every call a Notion source may make: content, never a permission or a member list.
+#: Every call a fixed Notion source may make: content, never a permission or a member list.
 CONTENT_CALLS = re.compile(
     r"^/v1/(search|pages/[0-9a-f-]{36}|blocks/[0-9a-f-]{36}(/children)?|databases/[0-9a-f-]{36}"
     r"|data_sources/[0-9a-f-]{36}(/query)?)$"
@@ -108,10 +108,7 @@ def test_a_fixed_connection_admits_its_readers_and_reads_no_permissions(
     assert notion.requests and all(CONTENT_CALLS.match(path) for path in notion.paths())
     assert {method for method, _, _ in notion.requests} == {"GET", "POST"}
     assert notion.count("/users/") == 0
-    with pytest.raises(ValueError, match="notion_permissions_fixed_only"):
-        list(index.run(permissions="sync"))
-    with pytest.raises(AssertionError):
-        testkit.run_sync("notion", "permissions", settings=SETTINGS, scope=_scope())
+    assert not list(index.run("permissions")) and not list(index.run("members"))
 
 
 def test_bad_pages_are_quarantined_and_the_sync_goes_on(notion: FakeNotion, index: Index) -> None:
