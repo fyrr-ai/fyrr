@@ -26,7 +26,16 @@ from fyrr_connectors import (
 from fyrr_connectors.validate import MAX_READERS
 
 SENTINEL = "SENTINEL-rt-0b52"
-BUNDLED = ["asana", "github", "google-drive", "jira", "local-files", "notion", "slack"]
+BUNDLED = [
+    "asana",
+    "confluence",
+    "github",
+    "google-drive",
+    "jira",
+    "local-files",
+    "notion",
+    "slack",
+]
 LIMITS = {"max_rows": 100, "max_bytes": 1 << 20, "document_max_bytes": 1 << 16}
 
 

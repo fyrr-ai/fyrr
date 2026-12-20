@@ -248,6 +248,11 @@ export const navigation = [
         "Asana project tasks."
       ],
       [
+        "connectors/confluence.md",
+        "Confluence Cloud",
+        "Current pages in selected spaces."
+      ],
+      [
         "connectors/authoring.md",
         "Writing a provider",
         "Bring your own island."

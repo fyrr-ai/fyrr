@@ -442,6 +442,9 @@ dependencies = [
 asana = [
     { name = "requests" },
 ]
+confluence = [
+    { name = "requests" },
+]
 documents = [
     { name = "defusedxml" },
     { name = "openpyxl" },
@@ -492,13 +495,14 @@ requires-dist = [
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'github'", specifier = ">=2.10,<3" },
     { name = "pypdf", marker = "extra == 'documents'", specifier = ">=6.8,<8" },
     { name = "requests", marker = "extra == 'asana'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'confluence'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'github'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'google-drive'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'jira'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'notion'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "asana"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "asana", "confluence"]
 
 [package.metadata.requires-dev]
 dev = [

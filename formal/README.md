@@ -37,6 +37,10 @@ of two readers' views with the primary and indexed document. Each of the
 three accounts can return the same document, a redaction, no document or
 a partial read on each pass. The 4,096 combinations cover reader isolation,
 disagreement between passes and the revision attached to each grant.
+The [Confluence test](../connectors/tests/test_confluence.py) covers
+both permission outcomes on each pass for a matching, stale or missing
+indexed revision. It also checks the request limit before any permission
+call and skips checks for ineligible revisions.
 These synthetic inputs do not verify a service's own access decisions.
 
 ## Comparing Rust runs to the models
