@@ -23,10 +23,12 @@ notion = ["requests>=2.32,<3"]
 github = ["requests>=2.32,<3", "PyJWT[crypto]>=2.10,<3"]
 slack = ["requests>=2.32,<3"]
 jira = ["requests>=2.32,<3"]
+asana = ["requests>=2.32,<3"]
 
 # Bundled connectors register like any external provider.
 [project.entry-points."fyrr.connectors"]
 local-files = "fyrr_connectors.bundled:local_files"
+asana = "fyrr_connectors.bundled:asana"
 jira = "fyrr_connectors.bundled:jira"
 slack = "fyrr_connectors.bundled:slack"
 google-drive = "fyrr_connectors.bundled:google_drive"

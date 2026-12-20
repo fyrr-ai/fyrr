@@ -243,6 +243,11 @@ export const navigation = [
         "Tickets, comments and the epic from 2019."
       ],
       [
+        "connectors/asana.md",
+        "Asana",
+        "Asana project tasks."
+      ],
+      [
         "connectors/authoring.md",
         "Writing a provider",
         "Bring your own island."

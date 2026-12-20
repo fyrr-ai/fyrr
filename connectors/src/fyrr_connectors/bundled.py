@@ -4,7 +4,7 @@ entry point group and SDK as any external provider.
 Local files read text, PDF and Office files; Google Drive exports Docs, Sheets and
 Slides; Notion reads pages and database rows; GitHub reads conversations and
 branch files; Slack reads channel windows and threads; Jira reads issues with
-separate comment audiences.
+separate comment audiences. Asana reads project tasks.
 """
 
 from __future__ import annotations
@@ -57,6 +57,13 @@ def _cloud_info(
             "settings": config.Settings.json_schema(),
             "scope": config.Scope.json_schema(),
         },
+    }
+
+
+def asana() -> dict[str, Any]:
+    return _cloud_info("asana", "Asana", "Asana project tasks") | {
+        "min_sdk_version": "0.1.4",
+        "connection_types": ["fixed", "sync"],
     }
 
 

@@ -218,9 +218,10 @@ paths = ["/srv/handbook"]
 `permissions = "sync"` sources link their accounts to canonical users by
 verified corporate e-mail: Google Drive (its Workspace domain), Slack and
 Jira do this without extra work (Slack and Jira use `verified_domains`
-unless their `corporate_domains` is set). GitHub, Notion and local Linux
-accounts need explicit links in a directory snapshot. With HTTP users
-alone, use `permissions = "fixed"` for these three providers.
+unless their `corporate_domains` is set). GitHub, Notion, local Linux
+accounts and [Asana profiles](connectors/asana.md#synchronized-access)
+need explicit links in a directory snapshot. With HTTP users alone, use
+`permissions = "fixed"` for these four providers.
 
 ## 5. Connect an MCP client
 

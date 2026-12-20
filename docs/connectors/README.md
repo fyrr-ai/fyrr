@@ -2,8 +2,8 @@
 
 > **In short**
 >
-> - Six bundled providers: local files, Google Drive, Notion, GitHub, Slack
->   and Jira; the table links each one's page.
+> - The table links setup instructions for local files, Google Drive,
+>   Notion, GitHub, Slack, Jira and Asana.
 > - The rules every source shares, such as `sync` and `fixed` permissions,
 >   reconcile listings and [quarantine](../architecture.md#terms).
 > - For a source of your own, see [writing a provider](authoring.md).
@@ -18,7 +18,7 @@ isolated worker process starts its own host and runs the providers in it.
 The bundled providers ship in the `fyrr-connectors` package (a wheel that
 each release publishes; install the wheel of this release, not the package
 from the index) and in the `fyrr` image; each cloud provider needs its optional extra (`google-drive`,
-`notion`, `github`, `slack`, `jira`), which the image installs. Without the
+`notion`, `github`, `slack`, `jira`, `asana`), which the image installs. Without the
 package, the commands that need providers stop with a message that says to
 install the release's wheel, with the extras you need, into a virtual
 environment and set `VIRTUAL_ENV`.
@@ -31,11 +31,13 @@ environment and set `VIRTUAL_ENV`.
 | `github` | issues, pull requests, branch prose; code opt-in | `sync` (private repositories), `fixed` | [github](github.md) |
 | `slack` | channel conversation windows and threads | `sync`, `fixed` | [slack](slack.md) |
 | `jira` | Jira Cloud issues with per-comment audiences | `sync`, `fixed` | [jira](jira.md) |
+| `asana` | Tasks in one Asana project | `fixed`, `sync` (reader credentials) | [asana](asana.md) |
 
 **Maturity.** `local-files` runs against real directories. The Google Drive,
 Notion, GitHub, Slack and Jira providers have been exercised only against
 synthetic APIs in the SDK's tests and through the real writer on an S3
-fixture in CI, not yet against real workspaces.
+fixture in CI, not yet against real workspaces. Asana tests use a loopback
+API with synthetic tasks and reader credentials.
 
 Every provider page covers setup (credentials and API scopes), the
 `settings` and `scope` keys, what becomes a document, how permissions map
@@ -86,10 +88,10 @@ Common rules for every source:
 - Documents over `document_max_bytes`, invalid text or a malformed
   representation are quarantined: the last good revision stays visible and
   `writer status` counts the quarantine.
-- A provider failure, a partial permission read or a transport error fails
-  that sync pass. For [Notion](notion.md#checking-each-readers-access),
-  a failed personal read excludes that reader from the result. If no reader
-  can prove access, a successful sync clears all grants.
+- A failed permission scan keeps the previous grants. For
+  [Notion](notion.md#checking-each-readers-access) and
+  [Asana](asana.md#synchronized-access), a failed personal read excludes
+  that reader from the result. A successful scan can revoke all grants.
 - Settings secrets are `{ env = "VAR" }` references, validated by the
   provider's schema (`fyrr config check`, `fyrr config schema`).
 - `fyrr writer sync --dry-run` runs the provider and validates its output
