@@ -6,7 +6,7 @@ import { type Results, readResults, parseResults, runKey, assertPublishable, hea
 import { spawnSync } from 'node:child_process';
 import { docsMeta, navigation } from '../lib/navigation';
 import { trackShipFrames } from './ship-frames.mjs';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -868,7 +868,8 @@ test('import retains partial C8 measurements and refusals despite conservative r
 test('connector folder metadata lists the Connectors group in order, wherever the group sits', () => {
   const declared = navigation.find(([group]) => group === 'Connectors')![1].map(([file]) => file);
   const { connectors, root } = docsMeta();
-  assert.equal(connectors.pages.length, 8);
+  const files = readdirSync('../docs/connectors', { encoding: 'utf8', recursive: true }).filter(file => file.endsWith('.md'));
+  assert.deepEqual([...declared].sort(), files.map(file => `connectors/${file}`).sort());
   assert.deepEqual(connectors.pages.map(page => `connectors/${page === 'index' ? 'README' : page}.md`), declared);
   assert.equal(root.pages.filter(page => page === 'connectors').length, 1);
   const reordered = docsMeta([...navigation].reverse());
