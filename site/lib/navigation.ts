@@ -258,6 +258,11 @@ export const navigation = [
         "Selected fields of Airtable records."
       ],
       [
+        "connectors/clickup.md",
+        "ClickUp",
+        "ClickUp tasks and subtasks in one List."
+      ],
+      [
         "connectors/authoring.md",
         "Writing a provider",
         "Bring your own island."

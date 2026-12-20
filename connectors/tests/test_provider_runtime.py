@@ -29,6 +29,7 @@ SENTINEL = "SENTINEL-rt-0b52"
 BUNDLED = [
     "airtable",
     "asana",
+    "clickup",
     "confluence",
     "github",
     "google-drive",

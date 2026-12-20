@@ -445,6 +445,9 @@ airtable = [
 asana = [
     { name = "requests" },
 ]
+clickup = [
+    { name = "requests" },
+]
 confluence = [
     { name = "requests" },
 ]
@@ -499,6 +502,7 @@ requires-dist = [
     { name = "pypdf", marker = "extra == 'documents'", specifier = ">=6.8,<8" },
     { name = "requests", marker = "extra == 'airtable'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'asana'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'clickup'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'confluence'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'github'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'google-drive'", specifier = ">=2.32,<3" },
@@ -506,7 +510,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'notion'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "airtable", "asana", "confluence"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "airtable", "asana", "clickup", "confluence"]
 
 [package.metadata.requires-dev]
 dev = [
