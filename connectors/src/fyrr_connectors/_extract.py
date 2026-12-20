@@ -46,8 +46,11 @@ def main() -> None:
     if sys.platform.startswith("linux"):
         import resource
 
-        resource.setrlimit(resource.RLIMIT_AS, (768 << 20, 768 << 20))
-        resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
+        for kind, cap in ((resource.RLIMIT_AS, 768 << 20), (resource.RLIMIT_CPU, 15)):
+            for bound in resource.getrlimit(kind):
+                if bound != resource.RLIM_INFINITY:
+                    cap = min(cap, bound)
+            resource.setrlimit(kind, (cap, cap))
     limit = int(sys.argv[2])
     data = sys.stdin.buffer.read()
     try:
@@ -62,7 +65,7 @@ def main() -> None:
     except ImportError:
         raise
     except Exception:
-        sys.exit(2)
+        sys.exit(65)  # EX_DATAERR, distinct from interpreter startup errors
     sys.stdout.buffer.write(output)
 
 

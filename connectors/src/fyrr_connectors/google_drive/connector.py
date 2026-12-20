@@ -20,7 +20,7 @@ from functools import partial, wraps
 from typing import Any
 from urllib.parse import quote
 
-from .._files import file_text
+from .._files import file_text, require_documents
 from ..arrow import (
     Delete,
     Metadata,
@@ -196,6 +196,8 @@ class GoogleDrive(Connector[Settings, Scope]):
                 ):
                     raise ValueError("google_drive_file_changed")
                 body = file_text("." + ext, data, limit)
+                if not body.strip():
+                    return []
                 text = f"{title}\n\n{body}" if title else body
                 return (
                     [Section(text=text)]
@@ -306,6 +308,8 @@ class GoogleDrive(Connector[Settings, Scope]):
     @_run
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         feeds = self._open()
+        if self._mime_types.intersection(UPLOADS):
+            require_documents()
         limits = self.context.limits
         state = Cursor.decode(cursor)
         state.retain(feeds)

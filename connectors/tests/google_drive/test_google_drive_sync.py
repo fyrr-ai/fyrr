@@ -226,12 +226,15 @@ def test_an_expired_token_lists_the_feed_again(drive: FakeDrive, index: Index) -
 
 
 def test_configurations_the_connector_cannot_serve_are_refused(
-    drive: FakeDrive, index: Index
+    drive: FakeDrive, index: Index, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with pytest.raises(ValueError, match="google_drive_owners_required"):
         index.sync(owners=[])
     with pytest.raises(ValueError, match="google_drive_extension_unknown"):
         index.sync(extensions=["exe"])
+    monkeypatch.setattr("fyrr_connectors._files.find_spec", lambda name: None)
+    with pytest.raises(ImportError, match="documents"):
+        index.sync(extensions=["pdf"])
     for kind in ("permissions", "members"):
         with pytest.raises(ValueError, match="google_drive_fixed_reads_no_permissions"):
             list(index.run(kind))
@@ -534,6 +537,9 @@ def test_uploaded_documents_only_when_selected(drive: FakeDrive):
     assert not _exports(drive, "sheet")
     assert not index.sync(extensions=types)
     assert index.listing(extensions=types) == sorted(changes)
+
+    drive.put("word", _word(""), owner=ALICE, mime=MIME_TYPES["docx"], name="Still named")
+    assert index.sync(extensions=types)["word"]["op"] == "delete"
 
     drive.after(
         lambda _, params: params.get("alt") == "media",

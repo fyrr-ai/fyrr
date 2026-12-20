@@ -64,8 +64,10 @@ a text layer. DOCX extraction reads the main document and its tables.
 The parser runs in a separate process with a 20-second timeout. On Linux
 it also limits address space to 768 MiB and CPU time to 15 seconds.
 The download and extracted text must each fit `document_max_bytes`.
-Unreadable or oversized documents go to quarantine. A file that changes
-during the download aborts the pass so the next run can retry it.
+An empty extraction removes any previously indexed text, even if the file
+still has a title. Unreadable or oversized documents go to quarantine.
+If the worker fails or times out, or the file changes during download,
+the pass stops so the next run can retry it.
 
 - One document per Google-native file in scope: [`root_id`](../architecture.md#terms) is the file ID,
   `source_type` is `google-doc`, `google-sheet` or `google-slides`, the
