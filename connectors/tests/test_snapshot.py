@@ -1,0 +1,236 @@
+"""Bounded checks over the content, reconcile and permission iterators."""
+
+from dataclasses import replace
+from itertools import product
+
+import pytest
+
+from fyrr_connectors import NoConfig, SourceContext, testkit
+from fyrr_connectors._snapshot import Document, Snapshot
+
+
+class Scan(Snapshot):
+    def __init__(self, *walks, known=None, readers=("grp:docs",)):
+        self.walks = iter(walks)
+        known = known if known is not None else {"a": "old", "b": "old"}
+        pages = iter([list(known.items())])
+        super().__init__(
+            SourceContext(
+                source_id="docs",
+                permissions="fixed",
+                readers=readers,
+                settings=NoConfig(),
+                scope=NoConfig(),
+                limits=replace(testkit.DEFAULT_LIMITS, max_rows=1),
+                next_revisions=lambda: next(pages, []),
+                lookup_revisions=lambda roots: {key: known[key] for key in roots},
+            )
+        )
+
+    def documents(self):
+        for root in next(self.walks):
+            if root == "!":
+                raise ValueError("lost_page")
+            yield Document(root, "page", f"https://example.org/{root}", "Úvod", root)
+
+
+def test_only_confirmed_absence_can_delete(monkeypatch):
+    from fyrr_connectors import _snapshot
+
+    scan = Scan("a")
+    scan.context = replace(scan.context, permissions="sync")
+    with pytest.raises(ValueError, match="fixed_readers_required"):
+        list(scan.content(None))
+    missing = Scan("", "")
+    missing.context = replace(missing.context, lookup_revisions=None)
+    with pytest.raises(ValueError, match="revision_view_unavailable"):
+        list(missing.content(None))
+    with monkeypatch.context() as patch:
+        patch.setattr(_snapshot, "MAX_ENTRIES", 1)
+        with pytest.raises(ValueError, match="invalid_snapshot"):
+            list(Scan("ab", known={}).content(None))
+
+    # All subsets of two IDs, reorder, duplicate and failure before or after a page.
+    walks = ("", "a", "b", "ab", "ba", "aa", "!", "a!")
+    for first, second in product(walks, repeat=2):
+        confirmed = first in walks[:5] and second in walks[:5] and set(first) == set(second)
+        deleted: set[str] = set()
+        listed: list[str] = []
+        try:
+            for batch in Scan(first, second).content(None):
+                for row in batch.changes.to_pylist():
+                    if row["op"] == "delete":
+                        deleted.add(row["root_id"])
+        except ValueError:
+            assert not confirmed
+        assert deleted == (set("ab") - set(first) if confirmed else set())
+        try:
+            for part in Scan(first, second).listing(None):
+                listed.extend(part.root_ids)
+                assert part.complete == (confirmed and part.last)
+        except ValueError:
+            assert not confirmed
+        else:
+            assert confirmed and listed == sorted(set(first))
+
+
+def test_every_durable_prefix_replays_once_and_reader_changes_republish():
+    # Revision lookups can reorder live roots and omit a pending delete.
+    empty = Scan("", "", known={"a": "old", "b": "old", "c": "old"})
+    empty.context = replace(empty.context, lookup_revisions=lambda roots: {"c": "old", "a": "old"})
+    assert [b.changes.to_pylist()[0]["root_id"] for b in empty.content(None)] == ["a", "c"]
+
+    for walk in ("", "a", "b", "ab", "ba"):
+        original = list(Scan(walk, walk).content(None))
+        assert len(original) == 2
+        for cut in range(3):
+            known = {"a": "old", "b": "old"}
+            for batch in original[:cut]:
+                [row] = batch.changes.to_pylist()
+                if row["op"] == "delete":
+                    del known[row["root_id"]]
+                else:
+                    known[row["root_id"]] = row["source_revision"]
+            cursor = original[cut - 1].cursor if cut else None
+            replay = Scan(walk, walk, known=known).content(cursor)
+            assert [b.changes for b in replay] == [b.changes for b in original[cut:]]
+        changed = Scan(walk, known=known, readers=("grp:other",))
+        assert len(list(changed.content(cursor))) == len(walk)
+
+
+def test_quarantine_respects_utf8_document_and_arrow_batch_limits():
+    # The title is five bytes. Two separators and a four-byte body make eleven.
+    for size, expected in ((11, "Úvod\n\n🦊"), (10, "\0")):
+        scan = Scan("🦊", known={})
+        scan.context = replace(
+            scan.context, limits=replace(scan.context.limits, document_max_bytes=size)
+        )
+        [batch] = scan.content(None)
+        [row] = batch.changes.to_pylist()
+        assert row["sections"][0]["text"] == expected
+        if size == 11:
+            limit = batch.changes.get_total_buffer_size() - 1
+    scan = Scan("🦊", known={})
+    scan.context = replace(scan.context, limits=replace(scan.context.limits, max_bytes=limit))
+    [batch] = scan.content(None)
+    assert batch.changes.to_pylist()[0]["sections"][0]["text"] == "\0"
+
+
+if __name__ == "__main__":
+    # Record both reads and the two public outputs for Everystate conformance.
+    import json
+    import sys
+
+    walks = ("a", "a!" if "--partial" in sys.argv else "a")
+    trace: list[dict] = [{"state": {"pass": 1}}]
+
+    class Traced(Scan):
+        def documents(self):
+            if len(trace) > 1:
+                trace.append({"action": "Confirm"})
+            try:
+                for doc in super().documents():
+                    trace.append({"action": "Read", "state": {"seen": [doc.root_id]}})
+                    yield doc
+            except ValueError:
+                trace.append({"action": "Fail"})
+                raise
+
+    removed: list[str] = []
+    complete = False
+    try:
+        for batch in Traced(*walks).content(None):
+            removed.extend(
+                row["root_id"] for row in batch.changes.to_pylist() if row["op"] == "delete"
+            )
+    except ValueError as error:
+        if str(error) != "lost_page":
+            raise
+    try:
+        for listing in Scan(*walks).listing(None):
+            complete |= listing.complete
+    except ValueError as error:
+        if str(error) != "lost_page":
+            raise
+    trace.append({"action": "Finish", "state": {"removed": removed, "complete": complete}})
+    print(json.dumps(trace))
+
+
+def test_permissions_revoke_missing_roots_even_before_content_deletion():
+    from fyrr_connectors._snapshot import Grant, SyncedSnapshot
+
+    class Access(SyncedSnapshot):
+        def documents(self):
+            yield current
+            yield quarantined
+            yield large
+            yield Document("changed", "page", "https://example.org/c", "New", "Redacted")
+
+        def access(self):
+            return {
+                root: Grant(revision, ("usr:one", "usr:two"))
+                for root, revision in self._access_revisions().items()
+            }
+
+    current = Document("a", "page", "https://example.org/a", "Title", "Text")
+    quarantined = Document("invalid", "page", "https://example.org/i", "Broken", "\0")
+    large = Document("large", "page", "https://example.org/l", "Large", "x" * 4000)
+    known = {
+        "large": large.upsert((), 4096).source_revision,
+        "a": current.upsert((), 4096).source_revision,
+        "b": "gone",
+        "changed": "old",
+        "invalid": quarantined.upsert((), 4096).source_revision,
+    }
+
+    def scan():
+        context = Scan(known=known).context
+        # The text fits, but with metadata and the revision proof its Arrow row does not.
+        limits = replace(context.limits, max_bytes=4096, document_max_bytes=4096)
+        return Access(replace(context, permissions="sync", readers=(), limits=limits))
+
+    content = scan()
+    content.context = replace(content.context, next_revisions=None)
+    [row] = next(content.content(None)).changes.to_pylist()
+    assert row["permission_revision"] == "fyrr:require-proof:v1" and not row["readers"]
+    fixed = scan()
+    fixed.context = replace(fixed.context, permissions="fixed")
+    assert not list(fixed.permissions(None)) and not list(fixed.members(None))
+
+    parts = list(scan().permissions(None))
+    assert parts[0].documents[0].permission_revision.startswith(f"fyrr:proof:v1:{known['a']}:")
+    assert [(d.root_id, d.readers) for part in parts for d in part.documents] == [
+        ("a", ("usr:one", "usr:two")),
+        ("b", ()),
+        ("changed", ()),
+        ("invalid", ()),
+        ("large", ()),
+    ]
+    one, two = scan().members(None)
+    assert one.snapshot_id == two.snapshot_id and not one.last and two.last and two.part == 1
+    assert [u.id for u in [*one.users, *two.users]] == ["one", "two"]
+
+    # A custom renderer can supply grants without using _access_revisions().
+    stale = {"a": Grant("other", ("usr:old",)), "new": Grant("v1", ("usr:new",))}
+    custom = scan()
+    custom.access = lambda: stale
+    assert {
+        d.root_id: d.readers for p in custom.permissions(None) for d in p.documents
+    } == dict.fromkeys(known, ())
+    custom = scan()
+    custom.access = lambda: stale
+    assert not any(part.users for part in custom.members(None))
+    custom = scan()
+    custom.access = lambda: {"a": Grant("", ("usr:one",))}
+    with pytest.raises(ValueError, match="source_revision is empty"):
+        list(custom.permissions(None))
+    for readers, error in (
+        (("grp:wrong",), "invalid_permission_reader"),
+        (("usr:one", "usr:one"), "invalid_permission_readers"),
+        (("usr:one",), "unstable_permissions"),
+    ):
+        custom = scan()
+        passes = iter([{"a": Grant(known["a"], readers)}, {}])
+        custom.access = lambda passes=passes: next(passes)
+        with pytest.raises(ValueError, match=error):
+            list(custom.permissions(None))

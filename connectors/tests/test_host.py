@@ -15,6 +15,7 @@ import pytest
 import sample_provider
 
 from fyrr_connectors import Connector, ContentBatch, document_changes, host, provider_info, runtime
+from fyrr_connectors._snapshot import SyncedSnapshot
 
 LIMITS = {"max_rows": 100, "max_bytes": 1 << 20, "document_max_bytes": 1 << 16}
 FRAME = struct.Struct(">cI")
@@ -222,6 +223,36 @@ def test_a_lookup_is_asked_in_parts_the_worker_accepts(
     assert served.frame()[0] == b"B"
     assert asked == [256, 256, 88]
     assert SEEN["lookup"] == {f"r{i}": f"vr{i}" for i in range(600)}
+
+
+class Scanned(SyncedSnapshot):
+    def access(self):
+        return {}
+
+
+def test_scan_permissions_require_revision_proofs_from_the_writer(
+    served: Peer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = json.loads(use(monkeypatch, Scanned))
+    source = json.dumps({**config, "permissions": "sync"})
+    served.message()
+    request = {"t": "run", "source": source, "kind": "permissions", "cursor": None}
+    for flags in (
+        {"revisions": True},
+        {"revisions": True, "revision_proofs": "true"},
+        {"revisions": False, "revision_proofs": True},
+    ):
+        served.send({**request, **flags})
+        assert served.message() == {"t": "started"}
+        served.send({"t": "next"})
+        assert served.message() == {"t": "failed"}
+
+    served.send({**request, "revisions": True, "revision_proofs": True})
+    assert served.message() == {"t": "started"}
+    served.send({"t": "next"})
+    assert served.message() == {"t": "next_revisions"}
+    served.send({"t": "revisions", "items": []})
+    assert served.frame()[0] == b"H"
 
 
 def test_without_revisions_the_provider_has_no_callbacks(

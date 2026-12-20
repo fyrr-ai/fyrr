@@ -1,0 +1,239 @@
+"""Sources with bounded scans and no upstream change log."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Iterator
+from dataclasses import KW_ONLY, asdict, dataclass, replace
+from datetime import datetime
+from uuid import uuid4
+
+from .arrow import Delete, Metadata, Section, Upsert
+from .connector import (
+    Connector,
+    ContentBatch,
+    ContentBatcher,
+    DocumentPermission,
+    ListingBatch,
+    PermissionBatch,
+    PrincipalBatch,
+    ScopeT,
+    SettingsT,
+    SourceUser,
+    SyncKind,
+)
+from .consistency import consistent_read
+from .validate import MAX_ID_BYTES, MAX_REVISION_BYTES, check_readers, check_text
+
+MAX_ENTRIES = 100_000
+
+
+@dataclass(frozen=True)
+class Document:
+    root_id: str
+    source_type: str
+    source_uri: str
+    title: str
+    text: str
+    _: KW_ONLY
+    project: str | None = None
+    status: str | None = None
+    updated_at: datetime | None = None
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        from .local_files import _fit
+
+        metadata = Metadata(
+            source_uri=self.source_uri,
+            source_type=self.source_type,
+            title=_fit(self.title),
+            project=_fit(self.project) if self.project else None,
+            status=_fit(self.status) if self.status else None,
+            updated_at=self.updated_at,
+        )
+        text = self.title + "\n\n" + self.text if self.text else self.title
+        digest = hashlib.sha256(
+            json.dumps([asdict(metadata), sorted(readers)], default=str).encode()
+        )
+        body = text.encode()
+        digest.update(body)
+        if not text.strip() or "\0" in text or len(body) > limit:
+            text = "\0"
+        return Upsert(
+            root_id=self.root_id,
+            source_revision=digest.hexdigest(),
+            metadata=metadata,
+            sections=[Section(text=text)],
+            readers=readers,
+        )
+
+
+class Snapshot(Connector[SettingsT, ScopeT]):
+    """Every retry scans from the start against the writer's durable revisions."""
+
+    def documents(self) -> Iterator[Document]:
+        raise NotImplementedError
+
+    def _scan(self, seen: set[str]) -> Iterator[Document]:
+        if self.context.permissions != "fixed" and not (
+            self.context.permissions == "sync" and isinstance(self, SyncedSnapshot)
+        ):
+            raise ValueError("fixed_readers_required")
+        for doc in self.documents():
+            check_text("root_id", doc.root_id, MAX_ID_BYTES)
+            if doc.root_id in seen or len(seen) >= MAX_ENTRIES:
+                raise ValueError("invalid_snapshot")
+            seen.add(doc.root_id)
+            yield doc
+
+    def _roots(self) -> set[str]:
+        roots: set[str] = set()
+        for _ in self._scan(roots):
+            pass
+        return roots
+
+    def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
+        roots = consistent_read(self._roots, attempts=2, error="unstable_snapshot")
+        yield from self.listing_batches(cursor, sorted(roots), lambda: True)
+
+    def _document_change(self, doc: Document) -> Upsert:
+        readers = self.context.readers if self.context.permissions == "fixed" else ()
+        change = doc.upsert(readers, self.context.limits.document_max_bytes)
+        # A replacement must not inherit grants proved against the old text.
+        if self.context.permissions == "sync":
+            return replace(change, permission_revision="fyrr:require-proof:v1")
+        return change
+
+    def _changes(self) -> Iterator[Upsert | Delete]:
+        known = self.context.all_revisions(MAX_ENTRIES, ValueError("revision_limit"))
+        seen: set[str] = set()
+        for doc in self._scan(seen):
+            change = self._document_change(doc)
+            if known.get(doc.root_id) != change.source_revision:
+                yield change
+
+        # No deletion from a partial walk or from a shifting page boundary.
+        missing = sorted(known.keys() - seen)
+        if missing:
+            if self._roots() != seen:
+                raise ValueError("unstable_snapshot")
+            # A pending delete has no live revision.
+            lookup = self.context.lookup_revisions
+            if lookup is None:
+                raise ValueError("revision_view_unavailable")
+            live = lookup(missing)
+            for root in missing:
+                if root in live:
+                    yield Delete(root_id=root)
+
+    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        batcher = ContentBatcher(self.context.limits)
+        for change in self._changes():
+            row = batcher.encode(change)
+            if batcher.oversized(row) and isinstance(change, Upsert):
+                row = batcher.encode(replace(change, sections=[Section(text="\0")]))
+            if not batcher.fits(row):
+                yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
+            batcher.add(row)
+            if batcher.full:
+                yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
+        if batcher:
+            yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
+
+
+@dataclass(frozen=True)
+class Grant:
+    revision: str
+    readers: tuple[str, ...]
+
+
+class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
+    """Complete direct grants, separate from content and any fixed audience."""
+
+    def access(self) -> dict[str, Grant]:
+        """Return readers and the revision they actually saw for each root.
+
+        Use _access_revisions() for scan-based content. Custom renderers must
+        exclude quarantined documents and apply the same limits as content.
+        """
+        raise NotImplementedError
+
+    def _access_revisions(self) -> dict[str, str]:
+        # A newly eligible reader must not see an older (possibly redacted)
+        # version while the content sync is behind or a replacement is quarantined.
+        current = {}
+        batcher = ContentBatcher(self.context.limits)
+        for doc in self._scan(set()):
+            change = self._document_change(doc)
+            if change.sections[0].text == "\0":
+                continue
+            if not batcher.oversized(batcher.encode(change)):
+                current[doc.root_id] = change.source_revision
+        return current
+
+    def _checked_access(self) -> dict[str, Grant]:
+        result = self.access()
+        if len(result) > MAX_ENTRIES:
+            raise ValueError("invalid_snapshot")
+        checked = {}
+        for root, grant in result.items():
+            check_text("root_id", root, MAX_ID_BYTES)
+            check_text("source_revision", grant.revision, MAX_REVISION_BYTES)
+            if self.context.next_revisions is not None and self._known.get(root) != grant.revision:
+                continue
+            readers = grant.readers
+            check_readers("readers", readers)
+            if len(readers) != len(set(readers)):
+                raise ValueError("invalid_permission_readers")
+            for reader in readers:
+                if not reader.startswith("usr:"):
+                    raise ValueError("invalid_permission_reader")
+            checked[root] = grant
+        return checked
+
+    def _confirmed_access(self) -> dict[str, Grant]:
+        self._known = self.context.all_revisions(MAX_ENTRIES, ValueError("revision_limit"))
+        return consistent_read(self._checked_access, attempts=2, error="unstable_permissions")
+
+    def permissions(self, cursor: str | None) -> Iterator[PermissionBatch]:
+        if self.context.permissions == "fixed":
+            return
+        access = self._confirmed_access()
+
+        def grants() -> Iterator[DocumentPermission]:
+            # Missing from a complete scan means revoke, even before a content delete.
+            for root in sorted(self._known.keys() | access.keys()):
+                grant = access.get(root)
+                readers = grant.readers if grant else ()
+                revision = hashlib.sha256(json.dumps(readers).encode()).hexdigest()
+                # Permissions can publish before pending content. The writer
+                # must never apply a new reader's proof to the older rows.
+                if grant and readers:
+                    revision = f"fyrr:proof:v1:{grant.revision}:{revision}"
+                yield DocumentPermission(
+                    root_id=root, permission_revision=revision, readers=readers
+                )
+
+        end = uuid4().hex
+        yield from self.split_batches(
+            SyncKind.PERMISSIONS,
+            cursor,
+            grants(),
+            lambda rows, part, last: PermissionBatch(documents=rows, cursor=end),
+        )
+
+    def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:
+        if self.context.permissions == "fixed":
+            return
+        access = self._confirmed_access()
+        ids = sorted({token[4:] for grant in access.values() for token in grant.readers})
+        snapshot = uuid4().hex
+        yield from self.split_batches(
+            SyncKind.MEMBERS,
+            cursor,
+            (SourceUser(id=user, active=True) for user in ids),
+            lambda rows, part, last: PrincipalBatch(
+                snapshot_id=snapshot, part=part, last=last, users=rows, cursor=snapshot
+            ),
+        )
