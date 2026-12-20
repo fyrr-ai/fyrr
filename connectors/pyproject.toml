@@ -50,10 +50,10 @@ youtrack = "fyrr_connectors.bundled:youtrack"
 [dependency-groups]
 dev = [
     "pytest==9.2.0",
-    "ruff==0.17.6",
+    "ruff==0.17.8",
     "jsonschema>=4.23,<5",
     "fyrr-connectors[documents,google-drive,github]",
-    "mypy==2.4.1",
+    "mypy==2.5.0",
     "types-openpyxl>=3.1,<4",
     "types-jsonschema>=4.23,<5",
     "types-requests>=2.32,<3",
