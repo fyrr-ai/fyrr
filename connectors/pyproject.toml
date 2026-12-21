@@ -34,6 +34,7 @@ coda = ["requests>=2.32,<3"]
 confluence = ["requests>=2.32,<3"]
 confluence-dc = ["requests>=2.32,<3"]
 gitbook = ["requests>=2.32,<3"]
+gitlab = ["requests>=2.32,<3"]
 guru = ["requests>=2.32,<3"]
 hubspot = ["requests>=2.32,<3"]
 linear = ["requests>=2.32,<3"]
@@ -60,6 +61,7 @@ coda = "fyrr_connectors.bundled:coda"
 confluence = "fyrr_connectors.bundled:confluence"
 confluence-dc = "fyrr_connectors.bundled:confluence_dc"
 gitbook = "fyrr_connectors.bundled:gitbook"
+gitlab = "fyrr_connectors.bundled:gitlab"
 guru = "fyrr_connectors.bundled:guru"
 hubspot = "fyrr_connectors.bundled:hubspot"
 jira = "fyrr_connectors.bundled:jira"

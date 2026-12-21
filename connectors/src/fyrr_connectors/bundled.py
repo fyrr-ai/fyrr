@@ -10,6 +10,7 @@ BookStack reads published pages. HubSpot reads selected deal or company properti
 Trello reads visible board cards.
 Coda reads visible canvas pages.
 GitBook reads pages at the active space revision.
+GitLab reads project issues and merge requests.
 Azure DevOps reads selected work items, wiki pages or Git files.
 Bitbucket reads pull requests and comments.
 Guru reads collection cards.
@@ -142,6 +143,12 @@ def gitbook() -> dict[str, Any]:
     return _cloud_info(
         "gitbook", "GitBook", "Pages in one GitBook space at its active revision", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
+
+
+def gitlab() -> dict[str, Any]:
+    return _cloud_info("gitlab", "GitLab", "GitLab project issues and merge requests") | {
+        "min_sdk_version": "0.1.4",
+    }
 
 
 def guru() -> dict[str, Any]:

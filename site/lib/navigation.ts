@@ -268,6 +268,11 @@ export const navigation = [
         "Published documents in one collection."
       ],
       [
+        "connectors/gitlab.md",
+        "GitLab",
+        "Issues and merge requests in one project."
+      ],
+      [
         "connectors/airtable.md",
         "Airtable",
         "Selected fields of Airtable records."

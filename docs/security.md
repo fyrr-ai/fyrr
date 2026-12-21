@@ -129,6 +129,8 @@ Each source is either:
   all grants after two agreeing passes.
   [Zendesk Help Center](connectors/zendesk.md#synchronized-access) grants only
   the explicitly linked public principal for anonymously verified revisions.
+  [GitLab](connectors/gitlab.md#readers-and-visibility) grants matching revisions
+  to eligible members of a private project and excludes confidential and internal records.
   [Outline](connectors/outline.md#readers-and-visibility) uses the document's
   user list. Only active readers of matching revisions appear as members.
 - `permissions = "fixed"`: every document gets the configured `readers`; the
