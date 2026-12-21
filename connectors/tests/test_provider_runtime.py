@@ -38,6 +38,7 @@ BUNDLED = [
     "gitbook",
     "github",
     "google-drive",
+    "guru",
     "hubspot",
     "jira",
     "jira-dc",

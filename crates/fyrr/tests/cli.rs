@@ -500,6 +500,7 @@ mod providers {
             "gitbook",
             "github",
             "google-drive",
+            "guru",
             "hubspot",
             "jira",
             "jira-dc",
