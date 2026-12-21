@@ -26,6 +26,7 @@ jira = ["requests>=2.32,<3"]
 jira-dc = ["requests>=2.32,<3"]
 airtable = ["requests>=2.32,<3"]
 asana = ["requests>=2.32,<3"]
+azure-blob = ["requests>=2.32,<3"]
 azure-devops = ["requests>=2.32,<3"]
 bitbucket = ["requests>=2.32,<3"]
 bookstack = ["requests>=2.32,<3"]
@@ -60,6 +61,7 @@ zulip = ["requests>=2.32,<3"]
 local-files = "fyrr_connectors.bundled:local_files"
 airtable = "fyrr_connectors.bundled:airtable"
 asana = "fyrr_connectors.bundled:asana"
+azure-blob = "fyrr_connectors.bundled:azure_blob"
 azure-devops = "fyrr_connectors.bundled:azure_devops"
 bitbucket = "fyrr_connectors.bundled:bitbucket"
 bookstack = "fyrr_connectors.bundled:bookstack"

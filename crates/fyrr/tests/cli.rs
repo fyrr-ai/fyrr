@@ -491,6 +491,7 @@ mod providers {
         for bundled in [
             "airtable",
             "asana",
+            "azure-blob",
             "azure-devops",
             "bitbucket",
             "bookstack",

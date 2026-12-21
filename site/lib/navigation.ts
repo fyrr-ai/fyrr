@@ -313,6 +313,11 @@ export const navigation = [
         "Text and optional PDF and Office files under one object prefix."
       ],
       [
+        "connectors/azure-blob.md",
+        "Azure Blob Storage",
+        "Text and optional PDF and Office files under one container prefix."
+      ],
+      [
         "connectors/gitbook.md",
         "GitBook",
         "Pages in one space at its active revision."

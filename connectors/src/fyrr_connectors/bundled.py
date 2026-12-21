@@ -14,6 +14,7 @@ Dropbox reads files directly inside one folder.
 Google Cloud Storage reads objects under one prefix.
 GitBook reads pages at the active space revision.
 GitLab reads project issues and merge requests.
+Azure Blob Storage reads files under one container prefix.
 Azure DevOps reads selected work items, wiki pages or Git files.
 Bitbucket reads pull requests and comments.
 Guru reads collection cards.
@@ -94,6 +95,15 @@ def asana() -> dict[str, Any]:
         "min_sdk_version": "0.1.4",
         "connection_types": ["fixed", "sync"],
     }
+
+
+def azure_blob() -> dict[str, Any]:
+    return _cloud_info(
+        "azure-blob",
+        "AzureBlob",
+        "Text and optional documents under one Azure Blob prefix",
+        fixed_first=True,
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def azure_devops() -> dict[str, Any]:
