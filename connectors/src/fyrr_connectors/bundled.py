@@ -10,6 +10,7 @@ BookStack reads published pages. HubSpot reads selected deal or company properti
 Trello reads visible board cards.
 Coda reads visible canvas pages.
 GitBook reads pages at the active space revision.
+Azure DevOps reads selected work items, wiki pages or Git files.
 Bitbucket reads pull requests and comments.
 Guru reads collection cards.
 Miro reads text from board items.
@@ -82,6 +83,15 @@ def asana() -> dict[str, Any]:
         "min_sdk_version": "0.1.4",
         "connection_types": ["fixed", "sync"],
     }
+
+
+def azure_devops() -> dict[str, Any]:
+    return _cloud_info(
+        "azure-devops",
+        "AzureDevOps",
+        "Azure DevOps work items, wiki pages or Git files",
+        fixed_first=True,
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def bitbucket() -> dict[str, Any]:
