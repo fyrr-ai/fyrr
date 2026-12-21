@@ -30,6 +30,7 @@ SMB reads files in one encrypted share folder.
 Salesforce reads selected records and fields.
 Discord reads guild text channel messages.
 Zulip reads channel messages.
+IMAP reads messages from one mailbox.
 Intercom reads public Help Center articles.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
@@ -228,6 +229,12 @@ def guru() -> dict[str, Any]:
 def hubspot() -> dict[str, Any]:
     return _cloud_info(
         "hubspot", "HubSpot", "Selected properties of HubSpot deals or companies", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def imap() -> dict[str, Any]:
+    return _cloud_info(
+        "imap", "IMAP", "Messages in one IMAP mailbox", fixed_first=True, dependencies=()
     ) | {"min_sdk_version": "0.1.4"}
 
 

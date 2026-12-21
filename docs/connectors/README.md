@@ -5,7 +5,7 @@
 > - The table links setup instructions for local files, Google Drive,
 >   Notion, GitHub, Slack, Jira Cloud, Jira Data Center, Asana, Airtable,
 >   ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
->   Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, S3, SMB, Salesforce, Discord, Zulip, Intercom, HubSpot and Gmail.
+>   Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, S3, SMB, Salesforce, Discord, Zulip, IMAP, Intercom, HubSpot and Gmail.
 > - The rules every source shares, such as `sync` and `fixed` permissions,
 >   reconcile listings and [quarantine](../architecture.md#terms).
 > - For a source of your own, see [writing a provider](authoring.md).
@@ -19,10 +19,9 @@ discovers providers through the `fyrr.connectors` entry point group. Each
 isolated worker process starts its own host and runs the providers in it.
 The bundled providers ship in the `fyrr-connectors` package (a wheel that
 each release publishes; install the wheel of this release, not the package
-from the index) and in the `fyrr` image. Each remote provider needs its
-optional extra (`google-drive`, `notion`, `github`, `slack`, `jira`, `jira-dc`,
-`asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `zendesk`, `s3`, `smb`, `salesforce`, `discord`, `zulip`, `intercom`, `hubspot`, `gmail`, `linear`, `monday`, `youtrack`, `confluence`,
-`confluence-dc`, `outline`, `gitlab`), which the image installs. Without the package, commands
+from the index) and in the `fyrr` image. The image installs the remote provider extras (`google-drive`, `notion`, `github`, `slack`, `jira`, `jira-dc`,
+`asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `zendesk`, `s3`, `smb`, `salesforce`, `discord`, `zulip`, `intercom`, `hubspot`, `gmail`, `imap`, `linear`, `monday`, `youtrack`, `confluence`,
+`confluence-dc`, `outline`, `gitlab`). The `imap` extra adds no dependencies. Without the package, commands
 that need providers stop with a message that says to
 install the release's wheel, with the extras you need, into a virtual
 environment and set `VIRTUAL_ENV`.
@@ -66,6 +65,7 @@ environment and set `VIRTUAL_ENV`.
 | `intercom` | Public Help Center articles in one collection | `fixed`, `sync` (configured profiles, public articles only) | [intercom](intercom.md) |
 | `hubspot` | Selected properties of HubSpot deals or companies | `fixed`, `sync` (user-level tokens and beta record permissions) | [hubspot](hubspot.md) |
 | `gmail` | Messages with one label in one Gmail mailbox | `fixed`, `sync` (reader credentials for the same mailbox) | [gmail](gmail.md) |
+| `imap` | Subjects and inline bodies in one mailbox | `fixed`, `sync` (reader credentials) | [imap](imap.md) |
 | `linear` | Unarchived issues in selected Linear teams | `fixed`, `sync` (reader credentials) | [linear](linear.md) |
 | `monday` | Active items and selected text columns on one monday.com board | `fixed`, `sync` (reader credentials) | [monday](monday.md) |
 | `youtrack` | Unrestricted reported issues in one YouTrack project | `fixed`, `sync` (reader credentials) | [youtrack](youtrack.md) |
@@ -79,7 +79,7 @@ Notion, GitHub, Slack and Jira Cloud providers have been exercised only against
 synthetic APIs in the SDK's tests and through the real writer on an S3
 fixture in CI, not yet against real workspaces. Jira Data Center, Asana,
 Airtable, ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
-Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, S3, Salesforce, Discord, Zulip, Intercom, HubSpot and Gmail tests use loopback APIs with synthetic data.
+Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, S3, Salesforce, Discord, Zulip, IMAP, Intercom, HubSpot and Gmail tests use loopback APIs with synthetic data.
 SMB tests simulate protocol responses with synthetic data.
 
 Every provider page covers setup (credentials and API scopes), the
@@ -161,6 +161,7 @@ Common rules for every source:
   [SMB](smb.md#synchronized-access),
   [Salesforce](salesforce.md#synchronized-access),
   [Gmail](gmail.md#synchronized-access),
+  [IMAP](imap.md#synchronized-access),
   [Linear](linear.md#synchronized-access),
   [monday.com](monday.md#synchronized-access) and
   [YouTrack](youtrack.md#synchronized-access), a failed personal read excludes

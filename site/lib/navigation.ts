@@ -418,6 +418,11 @@ export const navigation = [
         "Messages with one label in one mailbox."
       ],
       [
+        "connectors/imap.md",
+        "IMAP",
+        "Subjects and inline bodies in one mailbox."
+      ],
+      [
         "connectors/linear.md",
         "Linear",
         "Unarchived issues in selected teams."

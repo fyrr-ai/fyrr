@@ -8,8 +8,8 @@ for content, permissions, members and reconciliation; content uses
 contract-exact Arrow batches built with `document_changes(...)`.
 
 The bundled providers are `local-files`, `google-drive`, `notion`, `github`,
-`slack`, `jira`, `jira-dc`, `asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `zendesk`, `s3`, `smb`, `salesforce`, `discord`, `zulip`, `intercom`, `hubspot`, `gmail`, `linear`, `monday`,
-`youtrack`, `confluence`, `confluence-dc`, `outline` and `gitlab`. The remote providers need
+`slack`, `jira`, `jira-dc`, `asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `zendesk`, `s3`, `smb`, `salesforce`, `discord`, `zulip`, `intercom`, `hubspot`, `gmail`, `imap`, `linear`, `monday`,
+`youtrack`, `confluence`, `confluence-dc`, `outline` and `gitlab`. IMAP uses the standard library. Other remote providers need
 their optional extras of the same names (`fyrr-connectors[google-drive]`, …). The
 `testkit` extra validates a provider's metadata, configuration and batches
 against the schemas bundled in the wheel.

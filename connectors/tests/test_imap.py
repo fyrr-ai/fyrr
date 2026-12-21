@@ -1,0 +1,336 @@
+"""IMAPS through the installed provider, a TLS server and Arrow."""
+
+import ssl
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
+from email import policy
+from email.message import EmailMessage
+from http.server import BaseHTTPRequestHandler
+from ipaddress import ip_address
+from itertools import product
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from fake_http import Serving
+
+from fyrr_connectors import runtime, testkit
+from fyrr_connectors.config import ConfigError
+from fyrr_connectors.imap.config import Scope
+
+
+@pytest.fixture(scope="module")
+def tls(tmp_path_factory):
+    path = tmp_path_factory.mktemp("imap") / "peer.pem"
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), False
+        )
+        .sign(key, hashes.SHA256())
+    )
+    pem = serialization.Encoding.PEM
+    path.write_bytes(cert.public_bytes(pem))
+    private = path.with_suffix(".key")
+    private.write_bytes(
+        key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(path, private)
+    return context, str(path)
+
+
+def _literal(before, raw, after=b"", seq=1):
+    return b"* %d FETCH (" % seq + before + b"BODY[] {%d}\r\n" % len(raw) + raw + after + b")\r\n"
+
+
+@pytest.fixture
+def mailbox(monkeypatch, tls):
+    context, ca = tls
+    monkeypatch.setenv("SSL_CERT_FILE", ca)
+    monkeypatch.setenv("FYRR_IMAP_PASSWORD", "test-token")
+    message = EmailMessage(policy=policy.SMTP)
+    message["Subject"] = "Přehled"
+    alternative = EmailMessage()
+    alternative.set_content("<p>other</p>", subtype="html")
+    alternative.add_alternative("a < b & 東京 🦊")
+    message.add_attachment("secret", filename="private.txt", disposition="inline")
+    message.add_attachment("private")
+    forwarded = EmailMessage()
+    forwarded.set_content("hidden")
+    message.add_attachment(forwarded, disposition="inline")
+    message.attach(alternative)
+    html = b"Content-Type: text/html\r\n\r\n<p>B &amp; C</p><script>hidden</script>"
+    responses = {
+        b"CAPABILITY": b"* CAPABILITY IMAP4rev1\r\n",
+        b'EXAMINE "Ops Team"': b"* 4 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n",
+        b"UID SEARCH ALL": b"* SEARCH 7 9 10 11\r\n",
+        b"UID FETCH 7 (UID FLAGS BODY.PEEK[])": _literal(b"UID 7 FLAGS () ", message.as_bytes()),
+        b"UID FETCH 9 (UID FLAGS BODY.PEEK[])": _literal(b"", html, b" FLAGS (\\Seen) UID 9", 2),
+        b"UID FETCH 10 (UID FLAGS BODY.PEEK[])": _literal(b"UID 10 FLAGS (\\Draft) ", html, seq=3),
+        b"UID FETCH 11 (UID FLAGS BODY.PEEK[])": _literal(
+            b"UID 11 FLAGS (\\Deleted) ", html, seq=4
+        ),
+        b"LOGOUT": b"* BYE closing\r\n",
+    }
+
+    primary = b'LOGIN ops "test-token"'
+    views = {primary: responses}
+
+    class Handler(BaseHTTPRequestHandler):
+        disable_nagle_algorithm = True
+
+        def setup(self):
+            self.request = context.wrap_socket(
+                self.request, server_side=True, do_handshake_on_connect=False
+            )
+            super().setup()
+
+        def handle(self):
+            try:
+                self.connection.do_handshake()
+            except ssl.SSLError:
+                return
+            self.wfile.write(b"* OK IMAP ready\r\n")
+            view = {key: responses[key] for key in (b"CAPABILITY", b"LOGOUT")}
+            while line := self.rfile.readline():
+                tag, _, command = line.rstrip().partition(b" ")
+                if command in views:
+                    view = views[command]
+                    self.wfile.write(tag + b" OK logged in\r\n")
+                    continue
+                if command not in view:
+                    self.wfile.write(tag + b" NO test-token\r\n")
+                    continue
+                self.wfile.write(view[command] + tag + b" OK done\r\n")
+                if command == b"LOGOUT" or b"{16777217}" in view[command]:
+                    return
+
+    with Serving(Handler) as server:
+        port = int(server.endpoint.rsplit(":", 1)[1])
+
+        settings = {
+            "host": "127.0.0.1",
+            "port": port,
+            "username": "ops",
+            "password": {"env": "FYRR_IMAP_PASSWORD"},
+        }
+        yield settings, views, responses
+
+
+SCOPE = {"mailbox": "Ops Team"}
+
+
+def test_read_only_folder(mailbox, monkeypatch):
+    settings, _, responses = mailbox
+    port = settings["port"]
+
+    def sync(kind):
+        return testkit.run_sync("imap", kind, settings=settings, scope=SCOPE, readers=["grp:ops"])
+
+    first, second = sync("content").documents[0]["body"]["changes"]
+    roots = [f"imap:ops@127.0.0.1:{port}:Ops%20Team:13:{uid}" for uid in (7, 9)]
+    assert [first["root_id"], second["root_id"]] == roots
+    assert first["readers"] == second["readers"] == ["grp:ops"]
+    assert first["metadata"] == {
+        "source_type": "imap-message",
+        "source_uri": f"imaps://127.0.0.1:{port}/Ops%20Team;UIDVALIDITY=13/;UID=7",
+        "title": "Přehled",
+        "labels": [],
+    }
+    assert first["sections"][0]["text"].strip() == "Přehled\n\na < b & 東京 🦊"
+    assert second["sections"][0]["text"] == "(No subject)\n\nB & C"
+    listing = sync("reconcile").documents[-1]["body"]
+    assert listing["complete"] and listing["root_ids"] == roots
+    responses[b'EXAMINE "Ops Team"'] = b"* 0 EXISTS\r\n* OK [UIDVALIDITY 14] epoch\r\n"
+    responses[b"UID SEARCH ALL"] = b"* SEARCH\r\n"
+    empty = sync("reconcile").documents[-1]["body"]
+    assert empty["complete"] and not empty["root_ids"]
+
+    with monkeypatch.context() as patch:
+        patch.delenv("SSL_CERT_FILE")
+        with pytest.raises(ValueError, match=r"^imap_read_failed$"):
+            sync("content")
+    for folder in ('bad"folder', "bad\\folder", "INBOX\r\nLOGOUT", ""):
+        with pytest.raises(ConfigError):
+            Scope.parse({"mailbox": folder})
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b"broken header\r\n\r\nbody", id="strict"),
+        pytest.param(b"Content-Transfer-Encoding: base64\r\n\r\n!!!!", id="base64"),
+        pytest.param(b"Content-Type: text/plain; charset=unknown\r\n\r\nhi", id="charset"),
+        pytest.param(b"\r\n\xff", id="eight-bit"),
+        pytest.param(
+            b"Content-Type: text/plain; charset=punycode\r\n\r\n" + b"9" * 22 + b"a", id="overflow"
+        ),
+        pytest.param(b"Content-Type: message/rfc822\r\n\r\n" * 1500, id="nested"),
+        pytest.param(b"Subject: =?unicode-escape?Q?=5Cud800?=\r\n\r\nhi", id="subject"),
+        pytest.param(
+            b"Content-Type: text/plain; charset=unicode-escape\r\n\r\n\\ud800", id="surrogate"
+        ),
+    ],
+)
+def test_malformed_message(mailbox, raw):
+    settings, _, responses = mailbox
+    responses[b"UID FETCH 7 (UID FLAGS BODY.PEEK[])"] = _literal(b"UID 7 FLAGS () ", raw)
+    content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
+    first, second = content.documents[0]["body"]["changes"]
+    assert first["root_id"] == f"imap:ops@127.0.0.1:{settings['port']}:Ops%20Team:13:7"
+    assert first["sections"] == [{"text": "\0"}]
+    assert second["sections"] == [{"text": "(No subject)\n\nB & C"}]
+    reconcile = testkit.run_sync("imap", "reconcile", settings=settings, scope=SCOPE)
+    listing = reconcile.documents[-1]["body"]
+    assert listing["complete"] and listing["root_ids"] == [first["root_id"], second["root_id"]]
+
+
+@pytest.mark.parametrize(
+    ("command", "response", "error"),
+    [
+        (b'EXAMINE "Ops Team"', b"* 4 EXISTS\r\n", "mailbox_invalid"),
+        (b'EXAMINE "Ops Team"', b"* 4 EXISTS\r\n* OK [UIDVALIDITY 0] epoch\r\n", "mailbox_invalid"),
+        (
+            b'EXAMINE "Ops Team"',
+            b"* 4 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n* OK [UIDNOTSTICKY] volatile\r\n",
+            "mailbox_invalid",
+        ),
+        (b"UID SEARCH ALL", b"* SEARCH 7 9 10 11\r\n* 5 EXISTS\r\n", "mailbox_changed"),
+        (
+            b"UID SEARCH ALL",
+            b"* SEARCH 7 9 10 11\r\n* OK [UIDVALIDITY 14] reset\r\n",
+            "mailbox_changed",
+        ),
+        (b"UID SEARCH ALL", b"* SEARCH 7 9 10 11\r\n* NO [ALERT] incomplete\r\n", "read_failed"),
+        (
+            b"UID FETCH 7 (UID FLAGS BODY.PEEK[])",
+            _literal(b"UID 7 FLAGS () ", b"x", seq=2),
+            "fetch_invalid",
+        ),
+        (b"UID SEARCH ALL", b"* SEARCH 7 9 10\r\n", "search_invalid"),
+        (b"UID SEARCH ALL", b"* SEARCH 7 9 9 11\r\n", "search_invalid"),
+        (b"UID SEARCH ALL", b"* SEARCH 7 9 10 11\r\n* 2 EXPUNGE\r\n", "mailbox_changed"),
+        (b"UID FETCH 7 (UID FLAGS BODY.PEEK[])", b"", "fetch_invalid"),
+        (
+            b"UID FETCH 7 (UID FLAGS BODY.PEEK[])",
+            _literal(b"UID 70 FLAGS () ", b"x"),
+            "fetch_invalid",
+        ),
+        (
+            b"UID FETCH 7 (UID FLAGS BODY.PEEK[])",
+            b"* 1 FETCH (BODY[] {16777217}\r\n",
+            "literal_limit",
+        ),
+    ],
+)
+def test_incomplete_listing(mailbox, command, response, error):
+    settings, _, responses = mailbox
+    responses[command] = response
+    with pytest.raises(ValueError, match=f"^imap_{error}$"):
+        testkit.run_sync("imap", "reconcile", settings=settings, scope=SCOPE)
+
+
+def test_delegated_mailbox(mailbox, monkeypatch):
+    settings, views, original = mailbox
+    profiles = []
+    for user in ("alice", "bob"):
+        env = "FYRR_IMAP_" + user.upper()
+        monkeypatch.setenv(env, user)
+        profiles.append({"user_id": user, "username": "ops", "password": {"env": env}})
+    settings["profiles"] = profiles
+    source = dict(
+        source_id="ops",
+        provider="imap",
+        settings=settings,
+        scope=SCOPE,
+        permissions="sync",
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+
+    def scan(known):
+        pages = iter([list(known.items())])
+        return runtime.open_connector(
+            source, revision_view=(lambda roots: known, lambda: next(pages, []))
+        )
+
+    primary, alice, bob = (
+        f'LOGIN ops "{password}"'.encode() for password in ("test-token", "alice", "bob")
+    )
+    select = b'EXAMINE "Ops Team"'
+    first = b"UID FETCH 7 (UID FLAGS BODY.PEEK[])"
+    last = b"UID FETCH 11 (UID FLAGS BODY.PEEK[])"
+    states = {
+        "full": original,
+        "changed": {**original, first: _literal(b"UID 7 FLAGS () ", b"Subject: Update\r\n\r\nNew")},
+        "malformed": {**original, first: _literal(b"UID 7 FLAGS () ", b"\r\n\xff")},
+        "partial": {**original, last: b""},
+        "reset": {**original, select: original[select].replace(b"13", b"14")},
+    }
+    revisions = {}
+    for version in ("full", "changed"):
+        views[primary] = states[version]
+        rows = next(scan({}).content(None)).changes.to_pylist()
+        assert all(
+            not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
+            for row in rows
+        )
+        revisions[version] = {r["root_id"]: r["source_revision"] for r in rows}
+    one, two = revisions["full"]
+    assert revisions["full"][one] != revisions["changed"][one]
+    assert revisions["full"][two] == revisions["changed"][two]
+
+    # Only the first message changes. A failed last FETCH invalidates both.
+    views[bob] = original
+    for indexed, current, personal in product(revisions, (*revisions, "malformed"), states):
+        views[primary], views[alice] = states[current], states[personal]
+        known = revisions[indexed]
+        grants = next(scan(known).permissions(None)).documents
+        assert [grant.root_id for grant in grants] == [one, two]
+        for grant in grants:
+            expected = tuple(
+                f"usr:profile:ops:{user}"
+                for user, view in (("alice", personal), ("bob", "full"))
+                if view not in ("partial", "reset")
+                and (grant.root_id == two or view == current == indexed)
+            )
+            assert grant.readers == expected
+            assert grant.permission_revision.startswith(
+                f"fyrr:proof:v1:{known[grant.root_id]}:"
+            ) == bool(expected)
+
+    known = revisions["full"]
+    views[primary] = {**states["malformed"], last: b""}
+    with pytest.raises(ValueError, match=r"^imap_fetch_invalid$"):
+        next(scan(known).permissions(None))
+    views[primary] = views[alice] = views[b'LOGIN other "alice"'] = original
+    profiles[0]["username"] = "other"
+    assert [u.id for u in next(scan(known).members(None)).users] == ["profile:ops:bob"]
+    views[primary] = states["reset"]
+    assert all(not g.readers for g in next(scan(known).permissions(None)).documents)
+    rows = next(scan(known).content(None)).changes.to_pylist()
+    assert [r["root_id"] for r in rows if r["op"] == "delete"] == [one, two]
+    assert [r["root_id"] for r in rows if r["op"] == "upsert"] == [
+        root.replace(":13:", ":14:") for root in known
+    ]
+    with monkeypatch.context() as patch:
+        patch.setenv("FYRR_IMAP_ALICE", "test-token")
+        with pytest.raises(ConfigError, match="dedicated token"):
+            next(scan(known).permissions(None))
+    with monkeypatch.context() as patch:
+        patch.setitem(profiles[0], "password", settings["password"])
+        with pytest.raises(ConfigError, match="dedicated password"):
+            scan(known)
+    profiles[0]["user_id"] = "bob"
+    with pytest.raises(ConfigError, match="duplicate user ID"):
+        scan(known)

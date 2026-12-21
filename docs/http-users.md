@@ -246,6 +246,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [S3 profiles](connectors/s3.md#synchronized-access),
 [SMB profiles](connectors/smb.md#synchronized-access),
 [Salesforce profiles](connectors/salesforce.md#synchronized-access),
+[IMAP profiles](connectors/imap.md#synchronized-access),
 [HubSpot profiles](connectors/hubspot.md#synchronized-access),
 [Gmail profiles](connectors/gmail.md#synchronized-access),
 [Linear profiles](connectors/linear.md#synchronized-access),

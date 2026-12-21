@@ -512,6 +512,7 @@ mod providers {
             "google-drive",
             "guru",
             "hubspot",
+            "imap",
             "intercom",
             "jira",
             "jira-dc",
