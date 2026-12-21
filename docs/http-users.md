@@ -230,6 +230,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [Coda profiles](connectors/coda.md#synchronized-access),
 [Dropbox profiles](connectors/dropbox.md#synchronized-access),
 [Google Cloud Storage profiles](connectors/gcs.md#synchronized-access),
+[Azure Blob Storage profiles](connectors/azure-blob.md#synchronized-access),
 [GitBook profiles](connectors/gitbook.md#synchronized-access),
 [Azure DevOps profiles](connectors/azure-devops.md#synchronized-access),
 [Bitbucket Cloud profiles](connectors/bitbucket.md#synchronized-access),
