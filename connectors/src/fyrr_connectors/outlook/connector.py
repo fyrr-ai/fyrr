@@ -1,0 +1,124 @@
+"""Outlook messages in one visible folder."""
+
+import hashlib
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from datetime import datetime
+from urllib.parse import quote, urlsplit
+
+from .._graph import pages
+from .._graph_access import GraphSnapshot
+from .._html import text
+from .._snapshot import Document
+from .._snapshot_http import client
+from ..arrow import Upsert
+from .config import MAIL_ID, Scope, Settings
+
+_PREFER = 'IdType="ImmutableId", outlook.body-content-type="text"'
+# PidTagSensitivity, PidTagAttributeHidden and PidLidPrivate.
+_SENSITIVITY = "Integer 0x0036"
+_HIDDEN = "Boolean 0x10F4"
+_PRIVATE = "Boolean {00062008-0000-0000-C000-000000000046} Id 0x8506"
+_PARAMS = {
+    "$select": "id,parentFolderId,isDraft,changeKey,subject,body,webLink,lastModifiedDateTime",
+    "$expand": "singleValueExtendedProperties($filter="
+    f"id eq '{_SENSITIVITY}' or id eq '{_HIDDEN}' or id eq '{_PRIVATE}')",
+    "$top": "25",
+}
+
+
+@dataclass(frozen=True)
+class _Message(Document):
+    change_key: str
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        row = super().upsert(readers, limit)
+        revision = hashlib.sha256((row.source_revision + self.change_key).encode()).hexdigest()
+        return replace(row, source_revision=revision)
+
+
+def _visible(item: dict) -> bool:
+    if not isinstance(item.get("isDraft"), bool):
+        raise ValueError("outlook_draft_invalid")
+    if item["isDraft"]:
+        return False
+    props = item.get("singleValueExtendedProperties")
+    if not isinstance(props, list) or "singleValueExtendedProperties@odata.nextLink" in item:
+        raise ValueError("outlook_visibility_invalid")
+    # An unset extended property has no entry in the expanded collection.
+    visible = True
+    for prop in props:
+        match prop:
+            case {"id": str(key), "value": str(value)} if "error" not in prop:
+                key, value = key.lower(), value.lower()
+            case _:
+                raise ValueError("outlook_visibility_invalid")
+        if key in (_SENSITIVITY.lower(), "integer 0x36") and value in ("0", "1", "2", "3"):
+            visible &= value == "0"
+        elif key in (_HIDDEN.lower(), _PRIVATE.lower()) and value in ("true", "false"):
+            visible &= value == "false"
+        else:
+            raise ValueError("outlook_visibility_invalid")
+    return visible
+
+
+def _message(item: dict, mailbox: str) -> Document:
+    match item:
+        case {
+            "id": str(identity),
+            "changeKey": str(key),
+            "subject": (str() | None) as subject,
+            "body": {"contentType": "text" | "html" as kind, "content": str(content)},
+            "webLink": str(link),
+            "lastModifiedDateTime": str(modified),
+        } if re.fullmatch(MAIL_ID, identity) and key.strip():
+            url = urlsplit(link)
+            if url.scheme != "https" or not url.hostname or url.username is not None:
+                raise ValueError("outlook_message_invalid")
+        case _:
+            raise ValueError("outlook_message_invalid")
+    try:
+        updated = datetime.fromisoformat(modified)
+    except ValueError:
+        raise ValueError("outlook_timestamp_invalid") from None
+    if updated.tzinfo is None:
+        raise ValueError("outlook_timestamp_invalid")
+    return _Message(
+        change_key=key,
+        root_id=f"outlook:{mailbox}:{identity}",
+        source_type="outlook-message",
+        source_uri=link,
+        title=subject if subject and subject.strip() else "(No subject)",
+        text=text(content) if kind == "html" else content,
+        updated_at=updated,
+    )
+
+
+class Outlook(GraphSnapshot[Scope]):
+    Settings = Settings
+    Scope = Scope
+
+    def documents(self) -> Iterator[Document]:
+        scope = self.context.scope
+        settings = self.context.settings
+        mailbox = scope.mailbox_id.lower()
+        path = f"/v1.0/users/{mailbox}/mailFolders/{quote(scope.folder_id, safe='')}"
+        with client(settings.api_endpoint, {**settings.headers(), "Prefer": _PREFER}) as api:
+            folder = api.get(path, params={"$select": "id,isHidden"})
+            if (
+                not isinstance(folder, dict)
+                or "error" in folder
+                or folder.get("id") != scope.folder_id
+                or not isinstance(folder.get("isHidden"), bool)
+            ):
+                raise ValueError("outlook_folder_invalid")
+            if folder["isHidden"]:
+                return
+            for item in pages(api, path + "/messages", params=_PARAMS):
+                if "error" in item or "@removed" in item:
+                    raise ValueError("outlook_message_invalid")
+                if item.get("parentFolderId") != scope.folder_id:
+                    raise ValueError("outlook_folder_mismatch")
+                if _visible(item):
+                    yield _message(item, mailbox)
