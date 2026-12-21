@@ -303,6 +303,11 @@ export const navigation = [
         "Pull requests and published comments in one repository."
       ],
       [
+        "connectors/guru.md",
+        "Guru",
+        "Published cards in one collection."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."

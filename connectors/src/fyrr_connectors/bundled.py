@@ -11,6 +11,7 @@ Trello reads visible board cards.
 Coda reads visible canvas pages.
 GitBook reads pages at the active space revision.
 Bitbucket reads pull requests and comments.
+Guru reads collection cards.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -126,6 +127,14 @@ def gitbook() -> dict[str, Any]:
     return _cloud_info(
         "gitbook", "GitBook", "Pages in one GitBook space at its active revision", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
+
+
+def guru() -> dict[str, Any]:
+    return _cloud_info(
+        "guru", "Guru", "Published cards in one Guru collection", fixed_first=True
+    ) | {
+        "min_sdk_version": "0.1.4",
+    }
 
 
 def hubspot() -> dict[str, Any]:
