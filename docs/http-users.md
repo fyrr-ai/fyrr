@@ -261,6 +261,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [monday.com profiles](connectors/monday.md#synchronized-access),
 [YouTrack profiles](connectors/youtrack.md#synchronized-access),
 [GitLab accounts](connectors/gitlab.md#readers-and-visibility),
+[Web public principal](connectors/web.md#synchronized-access),
 [Discourse public principal](connectors/discourse.md#synchronized-access),
 [MediaWiki public principal](connectors/mediawiki.md#synchronized-access),
 [RSS and Atom public principal](connectors/rss.md#synchronized-access),
