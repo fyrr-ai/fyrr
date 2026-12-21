@@ -124,6 +124,7 @@ Each source is either:
   [S3](connectors/s3.md#synchronized-access),
   [SMB](connectors/smb.md#synchronized-access),
   [Salesforce](connectors/salesforce.md#synchronized-access),
+  [Gmail](connectors/gmail.md#synchronized-access),
   [Linear](connectors/linear.md#synchronized-access),
   [monday.com](connectors/monday.md#synchronized-access)
   and [YouTrack](connectors/youtrack.md#synchronized-access) report configured

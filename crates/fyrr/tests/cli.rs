@@ -506,6 +506,7 @@ mod providers {
             "gitbook",
             "github",
             "gitlab",
+            "gmail",
             "google-drive",
             "guru",
             "hubspot",

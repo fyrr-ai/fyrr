@@ -403,6 +403,11 @@ export const navigation = [
         "Selected properties of deals or companies."
       ],
       [
+        "connectors/gmail.md",
+        "Gmail",
+        "Messages with one label in one mailbox."
+      ],
+      [
         "connectors/linear.md",
         "Linear",
         "Unarchived issues in selected teams."

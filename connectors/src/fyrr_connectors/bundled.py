@@ -13,6 +13,7 @@ Coda reads visible canvas pages.
 Dropbox and Nextcloud read files directly inside one folder.
 Google Cloud Storage reads objects under one prefix.
 GitBook reads pages at the active space revision.
+Gmail reads messages carrying one label in one mailbox.
 GitLab reads project issues and merge requests.
 Azure Blob Storage reads files under one container prefix.
 Azure DevOps reads selected work items, wiki pages or Git files.
@@ -191,6 +192,12 @@ def gitlab() -> dict[str, Any]:
     return _cloud_info("gitlab", "GitLab", "GitLab project issues and merge requests") | {
         "min_sdk_version": "0.1.4",
     }
+
+
+def gmail() -> dict[str, Any]:
+    return _cloud_info(
+        "gmail", "Gmail", "Messages with one label in one Gmail mailbox", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def guru() -> dict[str, Any]:
