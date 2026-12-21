@@ -480,6 +480,9 @@ documents = [
 dropbox = [
     { name = "requests" },
 ]
+gcs = [
+    { name = "requests" },
+]
 gitbook = [
     { name = "requests" },
 ]
@@ -587,6 +590,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'confluence-dc'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'discord'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'dropbox'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'gcs'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'gitbook'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'github'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'gitlab'", specifier = ">=2.32,<3" },
@@ -610,7 +614,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'zoom'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'zulip'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "dropbox", "gitbook", "gitlab", "guru", "hubspot", "intercom", "linear", "miro", "monday", "outline", "salesforce", "servicenow", "trello", "youtrack", "zendesk", "zoom", "zulip"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "dropbox", "gcs", "gitbook", "gitlab", "guru", "hubspot", "intercom", "linear", "miro", "monday", "outline", "salesforce", "servicenow", "trello", "youtrack", "zendesk", "zoom", "zulip"]
 
 [package.metadata.requires-dev]
 dev = [

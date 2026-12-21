@@ -36,6 +36,7 @@ confluence = ["requests>=2.32,<3"]
 confluence-dc = ["requests>=2.32,<3"]
 discord = ["requests>=2.32,<3"]
 dropbox = ["requests>=2.32,<3"]
+gcs = ["requests>=2.32,<3"]
 gitbook = ["requests>=2.32,<3"]
 gitlab = ["requests>=2.32,<3"]
 guru = ["requests>=2.32,<3"]
@@ -66,6 +67,7 @@ clickup = "fyrr_connectors.bundled:clickup"
 coda = "fyrr_connectors.bundled:coda"
 confluence = "fyrr_connectors.bundled:confluence"
 confluence-dc = "fyrr_connectors.bundled:confluence_dc"
+gcs = "fyrr_connectors.bundled:gcs"
 dropbox = "fyrr_connectors.bundled:dropbox"
 discord = "fyrr_connectors.bundled:discord"
 gitbook = "fyrr_connectors.bundled:gitbook"

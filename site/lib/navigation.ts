@@ -308,6 +308,11 @@ export const navigation = [
         "Text and optional documents in one folder."
       ],
       [
+        "connectors/gcs.md",
+        "Google Cloud Storage",
+        "Text and optional PDF and Office files under one object prefix."
+      ],
+      [
         "connectors/gitbook.md",
         "GitBook",
         "Pages in one space at its active revision."

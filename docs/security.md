@@ -109,6 +109,7 @@ Each source is either:
   [Trello](connectors/trello.md#synchronized-access),
   [Coda](connectors/coda.md#synchronized-access),
   [Dropbox](connectors/dropbox.md#synchronized-access),
+  [Google Cloud Storage](connectors/gcs.md#synchronized-access),
   [GitBook](connectors/gitbook.md#synchronized-access),
   [Azure DevOps](connectors/azure-devops.md#synchronized-access),
   [Bitbucket Cloud](connectors/bitbucket.md#synchronized-access),
