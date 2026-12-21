@@ -133,6 +133,8 @@ Each source is either:
   to eligible members of a private project and excludes confidential and internal records.
   [Discord](connectors/discord.md#synchronized-readers) checks guild membership,
   channel visibility and history access for each configured user.
+  [Zulip](connectors/zulip.md#channel-membership) grants matching messages
+  to active human subscribers of unarchived channels with full history.
   [Outline](connectors/outline.md#readers-and-visibility) uses the document's
   user list. Only active readers of matching revisions appear as members.
 - `permissions = "fixed"`: every document gets the configured `readers`; the

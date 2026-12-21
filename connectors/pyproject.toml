@@ -48,6 +48,7 @@ trello = ["requests>=2.32,<3"]
 youtrack = ["requests>=2.32,<3"]
 zendesk = ["requests>=2.32,<3"]
 zoom = ["requests>=2.32,<3"]
+zulip = ["requests>=2.32,<3"]
 
 # Bundled connectors register like any external provider.
 [project.entry-points."fyrr.connectors"]
@@ -82,6 +83,7 @@ trello = "fyrr_connectors.bundled:trello"
 youtrack = "fyrr_connectors.bundled:youtrack"
 zendesk = "fyrr_connectors.bundled:zendesk"
 zoom = "fyrr_connectors.bundled:zoom"
+zulip = "fyrr_connectors.bundled:zulip"
 
 [dependency-groups]
 dev = [

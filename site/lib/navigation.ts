@@ -348,6 +348,11 @@ export const navigation = [
         "Messages and replies in one guild text channel."
       ],
       [
+        "connectors/zulip.md",
+        "Zulip",
+        "Messages in one channel."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."
