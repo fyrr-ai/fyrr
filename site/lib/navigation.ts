@@ -303,6 +303,11 @@ export const navigation = [
         "Visible canvas pages in one document."
       ],
       [
+        "connectors/dropbox.md",
+        "Dropbox",
+        "Text and optional documents in one folder."
+      ],
+      [
         "connectors/gitbook.md",
         "GitBook",
         "Pages in one space at its active revision."

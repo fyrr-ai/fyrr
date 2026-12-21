@@ -5,7 +5,7 @@
 > - The table links setup instructions for local files, Google Drive,
 >   Notion, GitHub, Slack, Jira Cloud, Jira Data Center, Asana, Airtable,
 >   ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
->   Confluence Data Center, Outline, GitLab, BookStack, Box, Trello, Coda, GitBook, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, Salesforce, Discord, Zulip, Intercom and HubSpot.
+>   Confluence Data Center, Outline, GitLab, BookStack, Box, Trello, Coda, Dropbox, GitBook, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, Salesforce, Discord, Zulip, Intercom and HubSpot.
 > - The rules every source shares, such as `sync` and `fixed` permissions,
 >   reconcile listings and [quarantine](../architecture.md#terms).
 > - For a source of your own, see [writing a provider](authoring.md).
@@ -21,7 +21,7 @@ The bundled providers ship in the `fyrr-connectors` package (a wheel that
 each release publishes; install the wheel of this release, not the package
 from the index) and in the `fyrr` image. Each remote provider needs its
 optional extra (`google-drive`, `notion`, `github`, `slack`, `jira`, `jira-dc`,
-`asana`, `azure-devops`, `airtable`, `bookstack`, `box`, `clickup`, `trello`, `coda`, `gitbook`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `zendesk`, `salesforce`, `discord`, `zulip`, `intercom`, `hubspot`, `linear`, `monday`, `youtrack`, `confluence`,
+`asana`, `azure-devops`, `airtable`, `bookstack`, `box`, `clickup`, `trello`, `coda`, `dropbox`, `gitbook`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `zendesk`, `salesforce`, `discord`, `zulip`, `intercom`, `hubspot`, `linear`, `monday`, `youtrack`, `confluence`,
 `confluence-dc`, `outline`, `gitlab`), which the image installs. Without the package, commands
 that need providers stop with a message that says to
 install the release's wheel, with the extras you need, into a virtual
@@ -43,6 +43,7 @@ environment and set `VIRTUAL_ENV`.
 | `clickup` | Tasks and subtasks in one ClickUp List | `fixed`, `sync` (reader credentials) | [clickup](clickup.md) |
 | `trello` | Visible open cards on one Trello board | `fixed`, `sync` (reader credentials) | [trello](trello.md) |
 | `coda` | Visible canvas pages in one Coda document | `fixed`, `sync` (reader credentials) | [coda](coda.md) |
+| `dropbox` | Text and optional documents in one Dropbox folder | `fixed`, `sync` (reader credentials) | [dropbox](dropbox.md) |
 | `gitbook` | Pages in one GitBook space at its active revision | `fixed`, `sync` (reader credentials) | [gitbook](gitbook.md) |
 | `azure-devops` | Selected work items, wiki pages or Git files in one Azure DevOps project | `fixed`, `sync` (reader credentials) | [azure-devops](azure-devops.md) |
 | `bitbucket` | Pull requests and published comments in one Bitbucket Cloud repository | `fixed`, `sync` (reader credentials) | [bitbucket](bitbucket.md) |
@@ -69,7 +70,7 @@ Notion, GitHub, Slack and Jira Cloud providers have been exercised only against
 synthetic APIs in the SDK's tests and through the real writer on an S3
 fixture in CI, not yet against real workspaces. Jira Data Center, Asana,
 Airtable, ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
-Confluence Data Center, Outline, GitLab, BookStack, Box, Trello, Coda, GitBook, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, Salesforce, Discord, Zulip, Intercom and HubSpot tests use loopback APIs with synthetic data.
+Confluence Data Center, Outline, GitLab, BookStack, Box, Trello, Coda, Dropbox, GitBook, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, Salesforce, Discord, Zulip, Intercom and HubSpot tests use loopback APIs with synthetic data.
 
 Every provider page covers setup (credentials and API scopes), the
 `settings` and `scope` keys, what becomes a document, how permissions map
@@ -131,6 +132,7 @@ Common rules for every source:
   [ClickUp](clickup.md#synchronized-access),
   [Trello](trello.md#synchronized-access),
   [Coda](coda.md#synchronized-access),
+  [Dropbox](dropbox.md#synchronized-access),
   [GitBook](gitbook.md#synchronized-access),
   [Azure DevOps](azure-devops.md#synchronized-access),
   [Bitbucket Cloud](bitbucket.md#synchronized-access),

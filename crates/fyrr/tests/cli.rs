@@ -500,6 +500,7 @@ mod providers {
             "confluence",
             "confluence-dc",
             "discord",
+            "dropbox",
             "gitbook",
             "github",
             "gitlab",
