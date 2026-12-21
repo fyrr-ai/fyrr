@@ -54,6 +54,7 @@ miro = ["requests>=2.32,<3"]
 monday = ["requests>=2.32,<3"]
 nextcloud = ["requests>=2.32,<3"]
 onedrive = ["requests>=2.32,<3"]
+onenote = ["requests>=2.32,<3"]
 outline = ["requests>=2.32,<3"]
 postgresql = ["psycopg[binary]>=3.3.10,<4"]
 outlook = ["requests>=2.32,<3"]
@@ -117,6 +118,7 @@ github = "fyrr_connectors.bundled:github"
 nextcloud = "fyrr_connectors.bundled:nextcloud"
 notion = "fyrr_connectors.bundled:notion"
 onedrive = "fyrr_connectors.bundled:onedrive"
+onenote = "fyrr_connectors.bundled:onenote"
 outline = "fyrr_connectors.bundled:outline"
 outlook = "fyrr_connectors.bundled:outlook"
 outlook-calendar = "fyrr_connectors.bundled:outlook_calendar"

@@ -5,7 +5,7 @@
 > - The table links setup instructions for local files, Google Drive,
 >   Notion, GitHub, Slack, Jira Cloud, Jira Data Center, Asana, Airtable,
 >   ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
->   Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Microsoft Teams, SharePoint, Outlook Calendar, Outlook, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, SMB, Salesforce, Dynamics 365, Discord, Discourse, Zulip, PostgreSQL, IMAP, Intercom, HubSpot and Gmail.
+>   Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, OneNote, Microsoft Teams, SharePoint, Outlook Calendar, Outlook, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, SMB, Salesforce, Dynamics 365, Discord, Discourse, Zulip, PostgreSQL, IMAP, Intercom, HubSpot and Gmail.
 > - The rules every source shares, such as `sync` and `fixed` permissions,
 >   reconcile listings and [quarantine](../architecture.md#terms).
 > - For a source of your own, see [writing a provider](authoring.md).
@@ -20,7 +20,7 @@ isolated worker process starts its own host and runs the providers in it.
 The bundled providers ship in the `fyrr-connectors` package (a wheel that
 each release publishes; install the wheel of this release, not the package
 from the index) and in the `fyrr` image. The image installs the remote provider extras (`google-drive`, `notion`, `github`, `slack`, `jira`, `jira-dc`,
-`asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `teams`, `sharepoint`, `outlook-calendar`, `outlook`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `snowflake`, `zendesk`, `postgresql`, `s3`, `smb`, `salesforce`, `dynamics-365`, `discord`, `discourse`, `zulip`, `intercom`, `hubspot`, `gmail`, `imap`, `linear`, `monday`, `youtrack`, `confluence`,
+`asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `onenote`, `teams`, `sharepoint`, `outlook-calendar`, `outlook`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `snowflake`, `zendesk`, `postgresql`, `s3`, `smb`, `salesforce`, `dynamics-365`, `discord`, `discourse`, `zulip`, `intercom`, `hubspot`, `gmail`, `imap`, `linear`, `monday`, `youtrack`, `confluence`,
 `confluence-dc`, `outline`, `gitlab`). The `imap` extra adds no dependencies. Without the package, commands
 that need providers stop with a message that says to
 install the release's wheel, with the extras you need, into a virtual
@@ -40,6 +40,7 @@ environment and set `VIRTUAL_ENV`.
 | `bookstack` | Published pages in selected BookStack books | `fixed`, `sync` (reader credentials) | [bookstack](bookstack.md) |
 | `box` | Text and optional PDF and Office files in one Box folder | `fixed`, `sync` (reader credentials) | [box](box.md) |
 | `onedrive` | Text and optional PDF and Office files in one OneDrive folder | `fixed`, `sync` (delegated Graph tokens) | [onedrive](onedrive.md) |
+| `onenote` | Page titles and text in one OneNote section | `fixed`, `sync` (delegated Graph tokens) | [onenote](onenote.md) |
 | `teams` | Posts and replies in one Microsoft Teams channel | `fixed`, `sync` (delegated Graph tokens) | [teams](teams.md) |
 | `sharepoint` | Published modern pages and an optional library folder on one SharePoint site | `fixed`, `sync` (delegated Graph tokens) | [sharepoint](sharepoint.md) |
 | `outlook-calendar` | Normal-sensitivity events in one Outlook calendar and date range | `fixed`, `sync` (delegated Graph tokens) | [outlook-calendar](outlook-calendar.md) |
@@ -87,7 +88,7 @@ Notion, GitHub, Slack and Jira Cloud providers have been exercised only against
 synthetic APIs in the SDK's tests and through the real writer on an S3
 fixture in CI, not yet against real workspaces. Jira Data Center, Asana,
 Airtable, ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
-Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Outlook, Outlook Calendar, SharePoint, Microsoft Teams, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, Salesforce, Dynamics 365, Discord, Discourse, Zulip, IMAP, Intercom, HubSpot and Gmail tests use loopback APIs with synthetic data.
+Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Outlook, Outlook Calendar, SharePoint, Microsoft Teams, OneNote, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, Salesforce, Dynamics 365, Discord, Discourse, Zulip, IMAP, Intercom, HubSpot and Gmail tests use loopback APIs with synthetic data.
 SMB tests simulate protocol responses with synthetic data.
 PostgreSQL tests use synthetic query results at the driver boundary.
 
@@ -153,6 +154,7 @@ Common rules for every source:
   [Outlook Calendar](outlook-calendar.md#synchronized-access),
   [SharePoint](sharepoint.md#delegated-access-checks),
   [Microsoft Teams](teams.md#delegated-access-checks),
+  [OneNote](onenote.md#synchronized-access),
   [ClickUp](clickup.md#synchronized-access),
   [Trello](trello.md#synchronized-access),
   [Coda](coda.md#synchronized-access),

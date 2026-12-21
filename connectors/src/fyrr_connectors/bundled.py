@@ -7,6 +7,7 @@ branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud and Data Center read pages.
 Airtable reads selected record fields. Outline reads published documents.
 BookStack reads published pages. Box and OneDrive read files in one folder.
+OneNote reads pages in one section.
 SharePoint reads published pages and an optional library folder.
 Outlook Calendar reads events in one calendar window.
 Outlook reads messages in one mail folder.
@@ -301,6 +302,12 @@ def onedrive() -> dict[str, Any]:
         "Text and optional documents in one OneDrive folder",
         fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
+
+
+def onenote() -> dict[str, Any]:
+    return _cloud_info("onenote", "OneNote", "Pages in one OneNote section", fixed_first=True) | {
+        "min_sdk_version": "0.1.4",
+    }
 
 
 def outline() -> dict[str, Any]:

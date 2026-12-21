@@ -1,0 +1,112 @@
+"""OneNote section pages from Microsoft Graph."""
+
+import hashlib
+import re
+from collections.abc import Iterator
+from datetime import datetime
+from html.parser import HTMLParser
+from urllib.parse import quote
+
+from .. import _http
+from .._graph import pages
+from .._graph_access import GraphSnapshot
+from .._html import text
+from .._snapshot import Document
+from .._snapshot_http import client
+from ..validate import MAX_ID_BYTES
+from .config import ID, Scope, Settings
+
+_PARENT = {"$expand": "parentSection"}
+
+
+def _metadata(page, section: str) -> tuple[str, str, datetime]:
+    try:
+        if (
+            not isinstance(page, dict)
+            or page.keys() & {"error", "partial", "truncated"}
+            or page["parentSection"]["id"] != section
+        ):
+            raise ValueError
+        identity = page["id"]
+        title = page["title"]
+        modified = datetime.fromisoformat(page["lastModifiedDateTime"])
+        if not re.fullmatch(ID, identity) or not isinstance(title, str) or modified.tzinfo is None:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("onenote_page_invalid") from None
+    return identity, title, modified
+
+
+class _Page(HTMLParser):
+    # A comment or script in the head can contain a literal <body>.
+    start: tuple[int, int] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "body":
+            if self.start is not None:
+                raise ValueError("onenote_content_invalid")
+            self.start = self.getpos()
+
+
+def _body(raw: bytes, headers) -> str:
+    media = headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    if media not in ("text/html", "application/xhtml+xml") or "Content-Range" in headers:
+        raise ValueError("onenote_content_invalid")
+    # Graph returns a complete HTML document. Keep the title in metadata only once.
+    try:
+        html = raw.decode("utf-8-sig")
+        page = _Page()
+        page.feed(html)
+        page.close()
+    except (ValueError, AssertionError):
+        raise ValueError("onenote_content_invalid") from None
+    if not page.start or not re.search(r"</body>\s*</html>\s*\Z", html, re.I):
+        raise ValueError("onenote_content_invalid")
+    line, column = page.start
+    return text(html.split("\n", line - 1)[-1][column:])
+
+
+@_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
+def _download(api, path, *, _retry):
+    api.pages += 1
+    if api.pages > _http.MAX_PAGES:
+        raise ValueError("invalid_page")
+    with _http.response(api.session, "GET", api.origin + path) as response:
+        if response.status_code != 200:
+            return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
+        raw = _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
+        return _body(raw, response.headers)
+
+
+class OneNote(GraphSnapshot[Scope]):
+    Settings = Settings
+    Scope = Scope
+
+    def documents(self) -> Iterator[Document]:
+        owner = self.context.scope.owner_id
+        section = self.context.scope.section_id
+        base = f"/v1.0/users/{owner}/onenote"
+        path = f"{base}/sections/{quote(section, safe='')}/pages"
+        settings = self.context.settings
+        with client(settings.api_endpoint, settings.headers()) as api:
+            for page in pages(api, path, params=_PARENT):
+                identity, title, modified = _metadata(page, section)
+                detail = f"{base}/pages/{quote(identity, safe='')}"
+                body = _download(api, detail + "/content")
+                # The content endpoint is page-scoped. Reject a move or edit mid-read.
+                current = api.get(detail, params=_PARENT)
+                if _metadata(current, section) != (identity, title, modified):
+                    raise ValueError("onenote_page_changed")
+                root = f"onenote:page:{owner}:{identity}"
+                if len(root) > MAX_ID_BYTES:  # Both IDs are ASCII.
+                    digest = hashlib.sha256(identity.encode()).hexdigest()
+                    root = f"onenote:page:{owner}:sha256:{digest}"
+                yield Document(
+                    root,
+                    "onenote-page",
+                    api.origin + detail,
+                    title.strip() or "(Untitled)",
+                    body,
+                    project=section,
+                    updated_at=modified,
+                )

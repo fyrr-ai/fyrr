@@ -231,6 +231,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [SharePoint profiles](connectors/sharepoint.md#delegated-access-checks),
 [Outlook profiles](connectors/outlook.md#synchronized-access),
 [Outlook Calendar profiles](connectors/outlook-calendar.md#synchronized-access),
+[OneNote profiles](connectors/onenote.md#synchronized-access),
 [ClickUp profiles](connectors/clickup.md#synchronized-access),
 [Trello profiles](connectors/trello.md#synchronized-access),
 [Coda profiles](connectors/coda.md#synchronized-access),

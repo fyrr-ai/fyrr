@@ -313,6 +313,11 @@ export const navigation = [
         "Posts and replies in one channel with optional delegated Graph access checks."
       ],
       [
+        "connectors/onenote.md",
+        "OneNote",
+        "Pages in one section with optional delegated Graph access checks."
+      ],
+      [
         "connectors/clickup.md",
         "ClickUp",
         "ClickUp tasks and subtasks in one List."
