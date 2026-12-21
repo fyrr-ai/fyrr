@@ -531,6 +531,24 @@ Explicit exact searches bypass both partition routing and refinement.
 | `memory_max_bytes` | `2304MiB` | Memory budget for native caches, publication preparation and requests. Must exceed both 128 MiB and `dedup_max_bytes`. |
 | `dedup_max_bytes` | `128MiB` | Process-wide limit for [document deduplication](http-api.md#aggregate). At least 4 KiB, rounded down to whole 4 KiB pages. |
 
+#### Try jemalloc for the reader
+
+On Debian or Ubuntu with `libjemalloc2` installed, you can start a dynamically
+linked Linux reader with four jemalloc arenas. Run this from the checkout.
+
+```sh
+scripts/reader-jemalloc target/release/fyrr --config /etc/fyrr.toml
+```
+
+The script sets `LD_PRELOAD` and `MALLOC_CONF` for the reader process only.
+It refuses to override existing settings. Start the reader normally to revert.
+The release image does not include this script or jemalloc.
+
+To compare allocators, run `scripts/bench-query measure` on the same work
+directory twice, once with `--jemalloc`. Use a separate `--out` for each run.
+The benchmark checks the loaded library in `/proc`. Compare tail latency,
+rejected requests, peak RSS and cold storage reads at your target query rate.
+
 #### Measure reader startup and query embedding
 
 Run this from the checkout with Python 3, NumPy and a full build at

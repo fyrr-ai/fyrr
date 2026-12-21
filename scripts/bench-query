@@ -60,8 +60,8 @@ IDs: nearest-neighbor agreement, not relevance.
     --source /data/msmarco --rows 10000000
 
 See docs/investigations/query-10m-s3.md for the runbook. `--self-test` checks
-the pure parts (encoding, exclusion, reference, percentiles, saturation and the
-report check). Needs python3 with numpy.
+encoding, exclusion, reference, percentiles, saturation, reader launch
+options and the report check. Needs python3 with numpy.
 """
 
 import argparse
@@ -346,12 +346,13 @@ def config_text(work, settings, reader_address, metrics_address):
 class Work:
     """A work directory: its settings, secrets and the processes started on it."""
 
-    def __init__(self, path, binary):
+    def __init__(self, path, binary, *, jemalloc=False):
         self.path = Path(path).resolve()
         if not (self.path / MARKER).is_file():
             raise SystemExit(f"{self.path} is not a work directory of this script")
         self.settings = json.loads((self.path / "settings.json").read_text())
         self.binary = str(Path(binary or self.settings["binary"]).resolve())
+        self.jemalloc = jemalloc
         self.env = dict(os.environ, VIRTUAL_ENV=str(ROOT / "connectors/.venv"))
         self.env.update(json.loads((self.path / "secrets.json").read_text()))
         self.env.pop("FYRR_OBJECT_STORE_DIAGNOSTICS", None)
@@ -366,6 +367,13 @@ class Work:
         )
 
     def command(self, *argv):
+        if self.jemalloc and argv == ("reader", "serve"):
+            return [
+                str(ROOT / "scripts/reader-jemalloc"),
+                self.binary,
+                "--config",
+                str(self.config),
+            ]
         return [self.binary, "--config", str(self.config), *argv]
 
     def run(self, *argv):
@@ -657,6 +665,7 @@ class Reader:
 
     def __init__(self, work, name):
         self.work, self.name = work, name
+        self.check_allocator = work.jemalloc
         diagnostics = work.path / "diagnostics" / (name + ".jsonl")
         diagnostics.parent.mkdir(mode=0o700, exist_ok=True)
         diagnostics.unlink(missing_ok=True)
@@ -672,10 +681,17 @@ class Reader:
         while time.perf_counter() < deadline and self.process.poll() is None:
             try:
                 status, state, _ = self.server.call("GET", "/readyz", self.key, timeout=30)
-                if status == 200:
-                    return state, time.perf_counter() - self.started
             except OSError:
                 pass
+            else:
+                if status == 200:
+                    elapsed = time.perf_counter() - self.started
+                    if self.check_allocator:
+                        maps = Path(f"/proc/{self.process.pid}/maps").read_bytes()
+                        if b"/libjemalloc.so.2" not in maps:
+                            raise SystemExit(f"reader {self.name} did not load jemalloc")
+                        self.check_allocator = False
+                    return state, elapsed
             time.sleep(0.1)
         tail = (self.work.path / (f"reader-{self.name}.stderr")).read_text().splitlines()[-5:]
         raise SystemExit(f"reader {self.name} not ready: {tail}")
@@ -831,7 +847,7 @@ def reconcile(work, rows, timeout):
 
 
 def measure(args):
-    work = Work(args.work, args.binary)
+    work = Work(args.work, args.binary, jemalloc=args.jemalloc)
     loaded = json.loads((work.path / "load.json").read_text())
     settings = work.settings
     reader_settings = {}
@@ -895,6 +911,8 @@ def measure(args):
         "states": [],
         "phases": [],
     }
+    if work.jemalloc:
+        run["reader_settings"]["allocator"] = "jemalloc"
     if run["binary_sha256"] != loaded["binary_sha256"]:
         log("note: the binary differs from the one that loaded the namespace")
     samples = []
@@ -1422,6 +1440,31 @@ def self_test():
     )
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
+        (directory / MARKER).touch()
+        write_json(directory / "secrets.json", {})
+        write_json(
+            directory / "settings.json",
+            dict(
+                storage="local",
+                prefix="",
+                reader_settings={},
+                dimensions=8,
+                writer_threads=1,
+                writer_address="127.0.0.1:1",
+            ),
+        )
+        plain = Work(directory, sys.executable)
+        trial = Work(directory, sys.executable, jemalloc=True)
+        expect(
+            trial.command("writer", "serve") == plain.command("writer", "serve"), "writer changed"
+        )
+        command = trial.command("reader", "serve")
+        expect(command != plain.command("reader", "serve"), "reader launcher missing")
+        # A conflicting setting must stop the launch even on a host without jemalloc.
+        conflict = subprocess.run(
+            command, env=dict(trial.env, MALLOC_CONF="narenas:2"), capture_output=True
+        )
+        expect(conflict.returncode == 1 and b"MALLOC_CONF" in conflict.stderr, "allocator conflict")
         write_json(directory / "run.json", run)
         write_json(directory / "report.json", report)
         with gzip.open(directory / "samples.jsonl.gz", "wt") as file:
@@ -1472,6 +1515,9 @@ def main():
     measuring.add_argument("--out", required=True, help="a new directory for the results")
     measuring.add_argument("--trial", default="1")
     measuring.add_argument("--binary", help="default: the binary that loaded")
+    measuring.add_argument(
+        "--jemalloc", action="store_true", help="launch each reader with scripts/reader-jemalloc"
+    )
     measuring.add_argument("--lanes", nargs="+", choices=LANES, default=list(LANES))
     measuring.add_argument(
         "--consistency", nargs="+", choices=CONSISTENCIES, default=list(CONSISTENCIES)
