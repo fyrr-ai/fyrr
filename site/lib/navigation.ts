@@ -353,6 +353,11 @@ export const navigation = [
         "Messages in one channel."
       ],
       [
+        "connectors/intercom.md",
+        "Intercom",
+        "Public Help Center articles in one collection."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."

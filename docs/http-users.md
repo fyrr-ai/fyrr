@@ -243,6 +243,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [GitLab accounts](connectors/gitlab.md#readers-and-visibility),
 [Discord accounts](connectors/discord.md#synchronized-readers),
 [Zulip subscribers](connectors/zulip.md#channel-membership),
+[Intercom profiles](connectors/intercom.md#synchronized-access),
 [Outline accounts](connectors/outline.md#readers-and-visibility)
 and [Confluence Cloud accounts](connectors/confluence.md#page-permissions)
 need explicit links in a directory snapshot. With HTTP users alone, use

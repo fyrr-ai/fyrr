@@ -38,6 +38,7 @@ gitbook = ["requests>=2.32,<3"]
 gitlab = ["requests>=2.32,<3"]
 guru = ["requests>=2.32,<3"]
 hubspot = ["requests>=2.32,<3"]
+intercom = ["requests>=2.32,<3"]
 linear = ["requests>=2.32,<3"]
 miro = ["requests>=2.32,<3"]
 monday = ["requests>=2.32,<3"]
@@ -67,6 +68,7 @@ gitbook = "fyrr_connectors.bundled:gitbook"
 gitlab = "fyrr_connectors.bundled:gitlab"
 guru = "fyrr_connectors.bundled:guru"
 hubspot = "fyrr_connectors.bundled:hubspot"
+intercom = "fyrr_connectors.bundled:intercom"
 jira = "fyrr_connectors.bundled:jira"
 jira-dc = "fyrr_connectors.bundled:jira_dc"
 linear = "fyrr_connectors.bundled:linear"
