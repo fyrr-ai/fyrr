@@ -516,6 +516,7 @@ mod providers {
             "local-files",
             "miro",
             "monday",
+            "nextcloud",
             "notion",
             "outline",
             "s3",

@@ -10,7 +10,7 @@ BookStack reads published pages. Box reads files in one folder.
 HubSpot reads selected deal or company properties.
 Trello reads visible board cards.
 Coda reads visible canvas pages.
-Dropbox reads files directly inside one folder.
+Dropbox and Nextcloud read files directly inside one folder.
 Google Cloud Storage reads objects under one prefix.
 GitBook reads pages at the active space revision.
 GitLab reads project issues and merge requests.
@@ -330,6 +330,12 @@ def github() -> dict[str, Any]:
         "GitHub issues, PRs and branch prose; code opt-in, private synced permissions",
         dependencies=("requests", "jwt"),
     )
+
+
+def nextcloud() -> dict[str, Any]:
+    return _cloud_info(
+        "nextcloud", "Nextcloud", "Files in one Nextcloud WebDAV folder", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def notion() -> dict[str, Any]:

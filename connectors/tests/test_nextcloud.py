@@ -1,0 +1,411 @@
+"""Loopback Nextcloud WebDAV through the installed provider and Arrow contract."""
+
+import sys
+from base64 import b64encode
+from dataclasses import asdict
+from itertools import product
+from urllib.parse import quote
+from xml.etree import ElementTree as ET
+
+import pytest
+from documents import pdf, word
+from fake_http import JsonHandler, Serving
+
+from fyrr_connectors import runtime, testkit
+from fyrr_connectors.config import ConfigError
+from fyrr_connectors.nextcloud.config import Scope, Settings
+
+FOLDER = "Tým/Notes & plans"
+BASE = "/remote.php/dav/files/alice/" + quote(FOLDER) + "/"
+NAME = "Úvod #1?.MD"
+PATH = BASE + quote(NAME)
+BODY = "\ufeffPříručka 🐇".encode()
+ETAG = '"v1"'
+AUTH = "Basic " + b64encode(b"alice:synthetic").decode()
+
+
+def response(path, number, counts=None):
+    kind = extra = missing = ""
+    if counts is not None:
+        kind = "<d:collection/>"
+        extra = (
+            f"<nc:contained-file-count>{counts[0]}</nc:contained-file-count>"
+            f"<nc:contained-folder-count>{counts[1]}</nc:contained-folder-count>"
+        )
+    else:
+        missing = (
+            "<d:propstat><d:prop><nc:contained-file-count/><nc:contained-folder-count/>"
+            "</d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>"
+        )
+    return (
+        f"<d:response><d:href>{path}</d:href><d:propstat><d:prop>"
+        f"<d:resourcetype>{kind}</d:resourcetype><oc:id>{number:08}demo</oc:id>"
+        f"<oc:permissions>RG</oc:permissions><oc:size>{len(BODY)}</oc:size>"
+        f"<d:getetag>&quot;v1&quot;</d:getetag>{extra}</d:prop>"
+        f"<d:status>HTTP/1.1 200 OK</d:status></d:propstat>{missing}</d:response>"
+    )
+
+
+ROOT = response(BASE, 1, (2, 1))
+FILE = response(PATH, 2)
+CHILDREN = FILE + response(BASE + "skip.pdf", 3) + response(BASE + "sub.txt/", 4, (1, 0))
+
+
+@pytest.fixture
+def dav(monkeypatch):
+    monkeypatch.setenv("FYRR_TEST_NEXTCLOUD", "synthetic")
+    calls = []
+    listing: dict = {"status": 207, "entries": ROOT + CHILDREN, "headers": {}}
+    download: dict = {"status": 200, "body": BODY, "headers": {"ETag": ETAG}}
+
+    views = {}
+    settings = {
+        "username": "alice",
+        "app_password": {"env": "FYRR_TEST_NEXTCLOUD"},
+    }
+
+    class Handler(JsonHandler):
+        def view(self):
+            user = self.path.split("/")[4]
+            return user, views.get(user, (listing, download))
+
+        def do_PROPFIND(self):
+            calls.append((self.path, self.headers.get("Depth"), self.headers.get("Authorization")))
+            props = ET.fromstring(self.read_body()).find("{DAV:}prop")
+            if props is None or {child.tag for child in props} != {
+                "{DAV:}resourcetype",
+                "{DAV:}getetag",
+                "{http://owncloud.org/ns}permissions",
+                "{http://owncloud.org/ns}id",
+                "{http://owncloud.org/ns}size",
+                "{http://nextcloud.org/ns}contained-file-count",
+                "{http://nextcloud.org/ns}contained-folder-count",
+            }:
+                return self.send_json(400, {})
+            user, (page, _) = self.view()
+            xml = (
+                '<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" '
+                'xmlns:nc="http://nextcloud.org/ns">' + page["entries"] + "</d:multistatus>"
+            )
+            xml = xml.replace("/files/alice/", f"/files/{user}/")
+            self.send_json(
+                page["status"],
+                xml.encode(),
+                {"Content-Type": "application/xml", **page["headers"]},
+            )
+
+        def do_GET(self):
+            calls.append(
+                (self.path, self.headers.get("If-Match"), self.headers.get("Authorization"))
+            )
+            _, (_, file) = self.view()
+            self.send_json(**file)
+
+    with Serving(Handler) as server:
+        settings["api_endpoint"] = server.endpoint
+
+        def run(kind="content", documents=False):
+            result = testkit.run_sync(
+                "nextcloud",
+                kind,
+                settings=settings,
+                scope={"folder": FOLDER, "include_documents": documents},
+            )
+            return result.documents[-1]["body"] if result.documents else None
+
+        yield run, calls, listing, download, settings, views
+
+
+def test_direct_files_and_rename(dav):
+    run, calls, listing, _, settings, _ = dav
+    endpoint = settings["api_endpoint"]
+    [change] = run()["changes"]
+    assert calls == [(BASE, "1", AUTH), (PATH, ETAG, AUTH)]
+    assert change["readers"] == ["grp:testkit"]
+    assert change["root_id"] == "nextcloud:00000002demo"
+    assert change["metadata"] == {
+        "source_uri": endpoint + PATH,
+        "source_type": "nextcloud-file",
+        "project": FOLDER,
+        "title": NAME,
+        "labels": [],
+    }
+    assert change["sections"] == [{"text": NAME + "\n\nPříručka 🐇"}]
+    name = " Q1\u00a0plan%20👩‍💻.txt"
+    listing["entries"] = ROOT + CHILDREN.replace(PATH, BASE + quote(name)).replace(
+        "skip.pdf", quote("Screenshot 10.00.00\u202fAM.png")
+    )
+    [renamed] = run()["changes"]
+    assert renamed["root_id"] == change["root_id"]
+    assert renamed["source_revision"] != change["source_revision"]
+    assert renamed["metadata"]["title"] == name.strip()
+    assert renamed["metadata"]["source_uri"] == endpoint + BASE + quote(name)
+    assert calls[-1] == (BASE + quote(name), ETAG, AUTH)
+    listing["entries"] = response(BASE, 1, (0, 0))
+    empty = run("reconcile")
+    assert empty["complete"] and not empty["root_ids"]
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        pytest.param("", id="empty"),
+        pytest.param(CHILDREN, id="no-root"),
+        pytest.param(ROOT, id="no-children"),
+        pytest.param(ROOT + CHILDREN.replace(FILE, ""), id="partial"),
+        pytest.param(
+            ROOT.replace("<nc:contained-file-count>2</nc:contained-file-count>", "") + CHILDREN,
+            id="no-count",
+        ),
+        pytest.param(ROOT + CHILDREN.replace("00000002demo", "00000003demo"), id="duplicate-id"),
+        pytest.param(ROOT + CHILDREN.replace(PATH, BASE + "skip.pdf"), id="duplicate-path"),
+        pytest.param(
+            ROOT + CHILDREN.replace(PATH, "https://other.invalid" + PATH), id="off-origin"
+        ),
+        pytest.param(ROOT + CHILDREN.replace(PATH, BASE + "sub/file.md"), id="nested"),
+        pytest.param(ROOT + CHILDREN.replace(PATH, BASE + "%2e%2e%2ffile.md"), id="traversal"),
+        pytest.param(ROOT + CHILDREN.replace(PATH, BASE + "%252fother.txt"), id="double-escape"),
+        pytest.param(ROOT + CHILDREN.replace(PATH, BASE + "a%5Cb.md"), id="backslash"),
+        pytest.param(ROOT + CHILDREN.replace(PATH, BASE + "a%0Ab.md"), id="control"),
+        pytest.param(ROOT + CHILDREN.replace(PATH, BASE + "%ff.md"), id="utf8"),
+        pytest.param(ROOT + CHILDREN.replace(PATH, PATH + "?download=1"), id="query"),
+        pytest.param(
+            ROOT + CHILDREN.replace("<oc:permissions>RG", "<oc:permissions>R"), id="unreadable"
+        ),
+        pytest.param(ROOT + CHILDREN.replace("200 OK", "403 Forbidden"), id="forbidden"),
+        pytest.param(
+            ROOT + CHILDREN.replace("404 Not Found", "500 Server Error"), id="failed-property"
+        ),
+        pytest.param(
+            ROOT + CHILDREN.replace("<d:prop>", "<d:prop><oc:id>00000009demo</oc:id>", 1),
+            id="duplicate-property",
+        ),
+        pytest.param(ROOT + CHILDREN.replace("&quot;v1&quot;", "*"), id="wildcard"),
+        pytest.param(ROOT + CHILDREN.replace("<oc:size>", "<oc:size>-"), id="negative-size"),
+        pytest.param(ROOT + CHILDREN.replace("<d:collection/>", "<d:other/>"), id="type"),
+        pytest.param(ROOT + CHILDREN + "<d:error/>", id="error"),
+    ],
+)
+def test_bad_listing_never_downloads(dav, entries):
+    run, calls, listing, _, _, _ = dav
+    listing["entries"] = entries
+    with pytest.raises(ValueError, match=r"^nextcloud_"):
+        run("reconcile")
+    assert calls == [(BASE, "1", AUTH)]
+
+
+@pytest.mark.parametrize(
+    "status,headers",
+    [
+        (200, {}),
+        (307, {"Location": "/other"}),
+        (207, {"Content-Range": "bytes 0-5/20"}),
+        (207, {"Link": '</more>; rel="next"'}),
+    ],
+)
+def test_partial_or_wrong_status(dav, status, headers):
+    run, calls, listing, _, _, _ = dav
+    listing.update(status=status, headers=headers)
+    with pytest.raises(
+        ValueError, match=r"^(nextcloud_listing_invalid|nextcloud_partial_response|http_failure)$"
+    ):
+        run("reconcile")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"body": BODY[:-1]},
+        {"headers": {"ETag": '"v2"'}},
+        {"headers": {"ETag": ETAG, "Content-Range": "bytes 0-5/20"}},
+        {"headers": {"ETag": ETAG, "Content-Encoding": "unknown"}},
+        {"status": 302, "headers": {"Location": "/other", "ETag": ETAG}},
+        {"status": 412},
+        {"status": 206},
+    ],
+)
+def test_failed_download(dav, change):
+    run, calls, _, download, *_ = dav
+    download.update(change)
+    with pytest.raises(
+        ValueError, match=r"^(nextcloud_file_changed|nextcloud_partial_response|http_failure)$"
+    ):
+        run("reconcile")
+    assert len(calls) == 2
+
+
+def test_quarantine_keeps_identity(dav):
+    run, calls, listing, download, *_ = dav
+    download["body"] = b"\xff" * len(BODY)
+    [invalid] = run()["changes"]
+    calls.clear()
+    listing["entries"] = listing["entries"].replace(
+        f"<oc:size>{len(BODY)}", f"<oc:size>{testkit.DEFAULT_LIMITS.document_max_bytes + 1}"
+    )
+    [large] = run()["changes"]
+    assert large["root_id"] == invalid["root_id"]
+    assert large["sections"] == invalid["sections"] == [{"text": "\0"}]
+    assert calls == [(BASE, "1", AUTH)]
+
+
+def test_explicit_folder_and_user(monkeypatch):
+    for folder in ("", "/", " ", ".", "docs/", "a//b", "docs/../other", "%2e%2e", "a\\b"):
+        with pytest.raises(ConfigError, match="folder"):
+            Scope.parse({"folder": folder})
+    for username in ("", "..", "a:b", "a/b", "%2f", "a\n"):
+        with pytest.raises(ConfigError, match="username"):
+            Settings.parse(
+                {
+                    "username": username,
+                    "api_endpoint": "https://example.org",
+                    "app_password": {"env": "FYRR_TEST_NEXTCLOUD"},
+                }
+            )
+
+    monkeypatch.setenv("FYRR_TEST_NEXTCLOUD", "synthetic")
+    settings = {"username": "alice", "app_password": {"env": "FYRR_TEST_NEXTCLOUD"}}
+    for origin in (
+        "https://user@host",
+        "https://host/path",
+        "https://host\n",
+        "https://host?x",
+        "http://[::1]other",
+        "https://host%2fother",
+    ):
+        with pytest.raises(ConfigError, match="api_endpoint"):
+            Settings.parse(dict(settings, api_endpoint=origin))
+    with pytest.raises(ValueError, match="invalid_api_endpoint"):
+        testkit.run_sync(
+            "nextcloud",
+            "content",
+            settings=dict(settings, api_endpoint="http://example.invalid"),
+            scope={"folder": FOLDER},
+        )
+
+
+def test_documents(dav, monkeypatch):
+    run, calls, listing, download, settings, views = dav
+    for suffix, data, expected in (
+        ("PDF", pdf(), "Document number 42"),
+        ("docx", word("Čtení 東京"), "Čtení 東京"),
+        ("xlsx", b"invalid", "\0"),
+        ("pptx", b"invalid", "\0"),
+        ("docx", word(""), None),
+    ):
+        name = "test." + suffix
+        entry = response(BASE + name, 2).replace(f"<oc:size>{len(BODY)}", f"<oc:size>{len(data)}")
+        listing["entries"] = response(BASE, 1, (1, 0)) + entry
+        download["body"] = data
+        calls.clear()
+        assert run() is None
+        assert calls == [(BASE, "1", AUTH)]
+        result = run(documents=True)
+        if expected is None:
+            assert result is None
+        else:
+            [change] = result["changes"]
+            text = expected if expected == "\0" else name + "\n\n" + expected
+            assert change["sections"] == [{"text": text}]
+    monkeypatch.setattr(sys, "executable", "/bin/false")
+    with pytest.raises(RuntimeError, match="document_worker_failed"):
+        run(documents=True)
+    # A worker failure on a personal read must abort the run, not revoke a grant.
+    views["alice"] = (
+        dict(listing, entries=ROOT + CHILDREN.replace("skip.pdf", "skip.bin")),
+        dict(download, body=BODY),
+    )
+    monkeypatch.setenv("FYRR_TEST_BOB", "reader")
+    settings["profiles"] = [
+        {"user_id": "bob", "username": "bob", "app_password": {"env": "FYRR_TEST_BOB"}}
+    ]
+    with pytest.raises(RuntimeError, match="document_worker_failed"):
+        testkit.run_sync(
+            "nextcloud",
+            "permissions",
+            settings=settings,
+            scope={"folder": FOLDER, "include_documents": True},
+            permissions="sync",
+            readers=[],
+        )
+
+
+def test_shared_file_at_reader_path(dav, monkeypatch):
+    _, calls, listing, download, settings, views = dav
+    profiles = []
+    for user in ("bob", "eve"):
+        env = "FYRR_TEST_" + user.upper()
+        monkeypatch.setenv(env, user + "-secret")
+        profiles.append(dict(user_id=user, username=user, app_password={"env": env}))
+    settings["profiles"] = profiles
+    source = dict(
+        source_id="docs",
+        provider="nextcloud",
+        permissions="sync",
+        settings=settings,
+        scope={"folder": FOLDER},
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    states = {
+        "old": (listing, download),
+        "new": (
+            dict(listing, entries=listing["entries"].replace("v1", "v2")),
+            dict(download, headers={"ETag": '"v2"'}),
+        ),
+        "partial": (dict(listing, entries=ROOT + FILE), download),
+        "renamed": (
+            dict(listing, entries=listing["entries"].replace(PATH, BASE + "new.txt")),
+            download,
+        ),
+        "redacted": (listing, dict(download, body=b"x" * len(BODY))),
+        "different": (
+            dict(listing, entries=listing["entries"].replace("00000002", "00000009")),
+            download,
+        ),
+    }
+    revisions = {}
+    for version in ("old", "new"):
+        views["alice"] = states[version]
+        [row] = next(runtime.open_connector(source).content(None)).changes.to_pylist()
+        assert not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
+        revisions[version] = row["source_revision"]
+    assert revisions["old"] != revisions["new"]
+
+    def scan(indexed):
+        pages = iter([[("nextcloud:00000002demo", revisions[indexed])]])
+        return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
+
+    for indexed, primary, bob, eve in product(revisions, revisions, states, states):
+        views.update(alice=states[primary], bob=states[bob], eve=states[eve])
+        [grant] = next(scan(indexed).permissions(None)).documents
+        expected = tuple(
+            f"usr:profile:docs:{user}"
+            for user, state in (("bob", bob), ("eve", eve))
+            if state == primary == indexed
+        )
+        assert grant.readers == expected
+        proof = f"fyrr:proof:v1:{revisions[indexed]}:"
+        assert grant.permission_revision.startswith(proof) == bool(expected)
+    for path, _, auth in calls:
+        user = path.split("/")[4]
+        password = "synthetic" if user == "alice" else user + "-secret"
+        assert auth == "Basic " + b64encode(f"{user}:{password}".encode()).decode()
+    views.update(bob=states["new"], eve=states["partial"])
+    assert [user.id for user in next(scan("new").members(None)).users] == ["profile:docs:bob"]
+    views["alice"] = states["partial"]
+    with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
+        next(scan("new").permissions(None))
+    calls.clear()
+    monkeypatch.setenv("FYRR_TEST_BOB", "synthetic")
+    with pytest.raises(ConfigError, match="dedicated token"):
+        next(scan("new").permissions(None))
+    profiles[0]["app_password"] = settings["app_password"]
+    with pytest.raises(ConfigError, match="dedicated credentials"):
+        scan("new")
+    profiles[0]["username"] = "Alice"
+    with pytest.raises(ConfigError, match="duplicate Nextcloud account"):
+        scan("new")
+    profiles[0]["user_id"] = "eve"
+    with pytest.raises(ConfigError, match="duplicate user ID"):
+        scan("new")
+    assert not calls

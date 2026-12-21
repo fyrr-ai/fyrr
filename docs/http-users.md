@@ -229,6 +229,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [Trello profiles](connectors/trello.md#synchronized-access),
 [Coda profiles](connectors/coda.md#synchronized-access),
 [Dropbox profiles](connectors/dropbox.md#synchronized-access),
+[Nextcloud profiles](connectors/nextcloud.md#synchronized-access),
 [Google Cloud Storage profiles](connectors/gcs.md#synchronized-access),
 [Azure Blob Storage profiles](connectors/azure-blob.md#synchronized-access),
 [GitBook profiles](connectors/gitbook.md#synchronized-access),

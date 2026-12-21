@@ -46,6 +46,7 @@ intercom = ["requests>=2.32,<3"]
 linear = ["requests>=2.32,<3"]
 miro = ["requests>=2.32,<3"]
 monday = ["requests>=2.32,<3"]
+nextcloud = ["requests>=2.32,<3"]
 outline = ["requests>=2.32,<3"]
 s3 = ["requests>=2.32,<3", "botocore>=1.35,<2"]
 salesforce = ["requests>=2.32,<3"]
@@ -89,6 +90,7 @@ servicenow = "fyrr_connectors.bundled:servicenow"
 slack = "fyrr_connectors.bundled:slack"
 google-drive = "fyrr_connectors.bundled:google_drive"
 github = "fyrr_connectors.bundled:github"
+nextcloud = "fyrr_connectors.bundled:nextcloud"
 notion = "fyrr_connectors.bundled:notion"
 outline = "fyrr_connectors.bundled:outline"
 trello = "fyrr_connectors.bundled:trello"
