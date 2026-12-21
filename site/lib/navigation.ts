@@ -298,6 +298,11 @@ export const navigation = [
         "Pages in one space at its active revision."
       ],
       [
+        "connectors/azure-devops.md",
+        "Azure DevOps",
+        "Selected work items, wiki pages or Git files in one project."
+      ],
+      [
         "connectors/bitbucket.md",
         "Bitbucket Cloud",
         "Pull requests and published comments in one repository."

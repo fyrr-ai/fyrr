@@ -108,6 +108,7 @@ Each source is either:
   [Trello](connectors/trello.md#synchronized-access),
   [Coda](connectors/coda.md#synchronized-access),
   [GitBook](connectors/gitbook.md#synchronized-access),
+  [Azure DevOps](connectors/azure-devops.md#synchronized-access),
   [Bitbucket Cloud](connectors/bitbucket.md#synchronized-access),
   [Guru](connectors/guru.md#synchronized-access),
   [Miro](connectors/miro.md#synchronized-access),
