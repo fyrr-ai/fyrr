@@ -5,7 +5,7 @@
 > - The table links setup instructions for local files, Google Drive,
 >   Notion, GitHub, Slack, Jira Cloud, Jira Data Center, Asana, Airtable,
 >   ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
->   Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, S3, SMB, Salesforce, Discord, Zulip, Intercom, HubSpot and Gmail.
+>   Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, S3, SMB, Salesforce, Discord, Zulip, Intercom, HubSpot and Gmail.
 > - The rules every source shares, such as `sync` and `fixed` permissions,
 >   reconcile listings and [quarantine](../architecture.md#terms).
 > - For a source of your own, see [writing a provider](authoring.md).
@@ -21,7 +21,7 @@ The bundled providers ship in the `fyrr-connectors` package (a wheel that
 each release publishes; install the wheel of this release, not the package
 from the index) and in the `fyrr` image. Each remote provider needs its
 optional extra (`google-drive`, `notion`, `github`, `slack`, `jira`, `jira-dc`,
-`asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `zendesk`, `s3`, `smb`, `salesforce`, `discord`, `zulip`, `intercom`, `hubspot`, `gmail`, `linear`, `monday`, `youtrack`, `confluence`,
+`asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `zendesk`, `s3`, `smb`, `salesforce`, `discord`, `zulip`, `intercom`, `hubspot`, `gmail`, `linear`, `monday`, `youtrack`, `confluence`,
 `confluence-dc`, `outline`, `gitlab`), which the image installs. Without the package, commands
 that need providers stop with a message that says to
 install the release's wheel, with the extras you need, into a virtual
@@ -50,6 +50,7 @@ environment and set `VIRTUAL_ENV`.
 | `azure-blob` | Text and optional PDF and Office files under one Azure Blob container prefix | `fixed`, `sync` (reader credentials) | [azure-blob](azure-blob.md) |
 | `gitbook` | Pages in one GitBook space at its active revision | `fixed`, `sync` (reader credentials) | [gitbook](gitbook.md) |
 | `google-calendar` | Events on one Google calendar | `fixed`, `sync` (reader credentials) | [google-calendar](google-calendar.md) |
+| `google-chat` | Text messages in one named space with history enabled | `fixed`, `sync` (reader credentials) | [google-chat](google-chat.md) |
 | `azure-devops` | Selected work items, wiki pages or Git files in one Azure DevOps project | `fixed`, `sync` (reader credentials) | [azure-devops](azure-devops.md) |
 | `bitbucket` | Pull requests and published comments in one Bitbucket Cloud repository | `fixed`, `sync` (reader credentials) | [bitbucket](bitbucket.md) |
 | `guru` | Published cards in one Guru collection | `fixed`, `sync` (reader credentials) | [guru](guru.md) |
@@ -78,7 +79,7 @@ Notion, GitHub, Slack and Jira Cloud providers have been exercised only against
 synthetic APIs in the SDK's tests and through the real writer on an S3
 fixture in CI, not yet against real workspaces. Jira Data Center, Asana,
 Airtable, ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
-Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, S3, Salesforce, Discord, Zulip, Intercom, HubSpot and Gmail tests use loopback APIs with synthetic data.
+Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Zendesk, S3, Salesforce, Discord, Zulip, Intercom, HubSpot and Gmail tests use loopback APIs with synthetic data.
 SMB tests simulate protocol responses with synthetic data.
 
 Every provider page covers setup (credentials and API scopes), the
@@ -148,6 +149,7 @@ Common rules for every source:
   [Azure Blob Storage](azure-blob.md#synchronized-access),
   [GitBook](gitbook.md#synchronized-access),
   [Google Calendar](google-calendar.md#synchronized-access),
+  [Google Chat](google-chat.md#synchronized-access),
   [Azure DevOps](azure-devops.md#synchronized-access),
   [Bitbucket Cloud](bitbucket.md#synchronized-access),
   [Guru](guru.md#synchronized-access),

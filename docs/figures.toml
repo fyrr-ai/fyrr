@@ -308,6 +308,10 @@ doc = "docs/connectors/gitbook.md"
 texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
 
 [[limit]]
+doc = "docs/connectors/google-chat.md"
+texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
+
+[[limit]]
 doc = "docs/connectors/azure-devops.md"
 texts = ["400 bytes in UTF-8", "16 MiB per request. A scan allows up to 10,000 requests including retries."]
 

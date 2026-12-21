@@ -508,6 +508,7 @@ mod providers {
             "gitlab",
             "gmail",
             "google-calendar",
+            "google-chat",
             "google-drive",
             "guru",
             "hubspot",

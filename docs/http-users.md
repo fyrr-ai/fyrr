@@ -235,6 +235,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [Azure Blob Storage profiles](connectors/azure-blob.md#synchronized-access),
 [GitBook profiles](connectors/gitbook.md#synchronized-access),
 [Google Calendar profiles](connectors/google-calendar.md#synchronized-access),
+[Google Chat profiles](connectors/google-chat.md#synchronized-access),
 [Azure DevOps profiles](connectors/azure-devops.md#synchronized-access),
 [Bitbucket Cloud profiles](connectors/bitbucket.md#synchronized-access),
 [Guru profiles](connectors/guru.md#synchronized-access),
