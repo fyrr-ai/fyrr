@@ -249,6 +249,10 @@ doc = "docs/connectors/onedrive.md"
 texts = ["Files larger than 16 MiB or `document_max_bytes` skip download"]
 
 [[limit]]
+doc = "docs/connectors/onenote.md"
+texts = ["including downloads and retries, with a limit of 16 MiB per response."]
+
+[[limit]]
 doc = "docs/connectors/confluence-dc.md"
 texts = ["16 MiB, the connector retries the same offset with half as many pages"]
 

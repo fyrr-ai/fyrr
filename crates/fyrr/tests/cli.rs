@@ -525,6 +525,7 @@ mod providers {
             "nextcloud",
             "notion",
             "onedrive",
+            "onenote",
             "outline",
             "outlook",
             "outlook-calendar",

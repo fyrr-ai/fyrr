@@ -63,6 +63,7 @@ BUNDLED = [
     "nextcloud",
     "notion",
     "onedrive",
+    "onenote",
     "outline",
     "outlook",
     "outlook-calendar",
