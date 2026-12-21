@@ -323,6 +323,11 @@ export const navigation = [
         "Cloud recording transcripts for one host and date range."
       ],
       [
+        "connectors/servicenow.md",
+        "ServiceNow",
+        "Published knowledge articles or selected incidents and comments."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."

@@ -15,6 +15,7 @@ Bitbucket reads pull requests and comments.
 Guru reads collection cards.
 Miro reads text from board items.
 Zoom reads cloud recording transcripts.
+ServiceNow reads knowledge articles, incidents and comments.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -189,6 +190,12 @@ def outline() -> dict[str, Any]:
     return _cloud_info("outline", "Outline", "Published Outline documents") | {
         "min_sdk_version": "0.1.4",
     }
+
+
+def servicenow() -> dict[str, Any]:
+    return _cloud_info(
+        "servicenow", "ServiceNow", "Knowledge articles, incidents and comments", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def trello() -> dict[str, Any]:

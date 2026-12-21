@@ -1,0 +1,206 @@
+"""Published ServiceNow articles or selected incidents and customer comments."""
+
+import re
+from collections.abc import Iterator
+from datetime import UTC, date, datetime
+from typing import Self
+
+from .._delegated import DelegatedSnapshot
+from .._html import text
+from .._http import MAX_ENTRIES, entries
+from .._profiles import Principal
+from .._snapshot import Document
+from .._snapshot_http import client
+from .config import SYS_ID, Scope, Settings
+
+_LIMIT = 100
+_FIELDS = "sys_id,kb_knowledge_base,active,workflow_state,valid_to,short_description,text"
+
+
+def _article(row, origin: str, base: str, today: date) -> Document:
+    # ServiceNow can ignore an invalid clause of an encoded query.
+    try:
+        expiry = date.fromisoformat(row.get("valid_to"))
+    except (TypeError, ValueError):
+        raise ValueError("servicenow_visibility_invalid") from None
+    if (
+        row.get("kb_knowledge_base") != base
+        or row.get("active") != "true"
+        or row.get("workflow_state") != "published"
+        or row["valid_to"] != expiry.isoformat()
+        or expiry < today
+    ):
+        raise ValueError("servicenow_visibility_invalid")
+
+    identity, title, body = row["sys_id"], row.get("short_description"), row.get("text")
+    if not isinstance(title, str) or not title.strip() or not isinstance(body, str):
+        raise ValueError("servicenow_article_invalid")
+    return Document(
+        f"servicenow:{identity}",
+        "servicenow-article",
+        f"{origin}/kb_view.do?sys_kb_id={identity}",
+        title,
+        text(body),
+        project=base,
+        status="published",
+    )
+
+
+def _rows(client, table: str, query: str, fields: str) -> Iterator[dict]:
+    params = {
+        "sysparm_query": f"{query}^ORDERBYsys_id",
+        "sysparm_fields": fields,
+        "sysparm_exclude_reference_link": "true",
+        "sysparm_suppress_pagination_header": "true",
+        "sysparm_limit": _LIMIT,
+    }
+    offset = 0
+    total = None
+    previous = ""
+    while True:
+        params["sysparm_offset"] = offset
+        data, headers = client.get_with_headers(f"/api/now/table/{table}", params=params)
+        error = ValueError("servicenow_pagination_invalid")
+        count = headers.get("X-Total-Count", "")
+        if (
+            not isinstance(data, dict)
+            or data.keys() != {"result"}
+            or not re.fullmatch(r"[0-9]{1,6}", count)
+        ):
+            raise error
+        rows = entries(data.get("result"), error)
+        if total is None:
+            total = int(count)
+        # The limit applies before ACL checks. A short page cannot prove absence.
+        if (
+            total > MAX_ENTRIES
+            or int(count) != total
+            or len(rows) != min(_LIMIT, total - offset)
+            or "Link" in headers
+        ):
+            raise error
+        for row in rows:
+            if row.keys() & {"error", "errors", "partial", "warnings"}:
+                raise error
+            identity = row.get("sys_id")
+            if not isinstance(identity, str) or not SYS_ID.fullmatch(identity):
+                raise ValueError(
+                    f"servicenow_{'article' if table == 'kb_knowledge' else table}_invalid"
+                )
+            if identity <= previous:
+                raise error
+            previous = identity
+            yield row
+        offset += len(rows)
+        if offset == total:
+            return
+
+
+def _incidents(client, ids: list[str]) -> Iterator[Document]:
+    fields = "sys_id,number,short_description,description,state,comments"
+    for row in _rows(client, "incident", "sys_idIN" + ",".join(ids), fields):
+        identity = row["sys_id"]
+        match row:
+            case {
+                "number": str(number),
+                "short_description": str(title),
+                "description": str(body),
+                "state": str(state),
+                # Direct journal access alone does not establish field access.
+                "comments": str(),
+            } if identity in ids and number.strip() and title.strip() and state.strip():
+                link = f"{client.origin}/incident.do?sys_id={identity}"
+                yield Document(
+                    f"servicenow:incident:{identity}",
+                    "servicenow-incident",
+                    link,
+                    f"{number} {title}",
+                    body,
+                    project=identity,
+                    status=state,
+                )
+            case _:
+                raise ValueError("servicenow_incident_invalid")
+        query = f"element_id={identity}^name=incident^element=comments"
+        for entry in _rows(
+            client, "sys_journal_field", query, "sys_id,name,element_id,element,value"
+        ):
+            # Reject ignored query clauses before indexing any internal work note.
+            match entry:
+                case {
+                    "name": "incident",
+                    "element_id": str(parent),
+                    "element": "comments",
+                    "value": str(value),
+                } if parent == identity and value.strip():
+                    yield Document(
+                        f"servicenow:comment:{entry['sys_id']}",
+                        "servicenow-comment",
+                        link,
+                        f"{number} comment",
+                        value,
+                        project=identity,
+                    )
+                case _:
+                    raise ValueError("servicenow_comment_invalid")
+
+
+def _verify_article(api, identity: str, article: Document) -> None:
+    # Table ACLs alone cannot prove knowledge user criteria.
+    data = api.get(f"/api/sn_km_api/knowledge/articles/{identity}", params={})
+    result = data.get("result") if isinstance(data, dict) else None
+    if (
+        not isinstance(result, dict)
+        or len(data) != 1
+        or result.keys() & {"error", "errors", "partial", "warnings"}
+        or result.get("sys_id") != identity
+        or result.get("short_description") != article.title
+        or not isinstance(result.get("content"), str)
+        or text(result["content"]) != article.text
+    ):
+        raise ValueError("servicenow_knowledge_invalid")
+
+
+class ServiceNow(DelegatedSnapshot[Settings, Scope]):
+    Settings = Settings
+    Scope = Scope
+
+    _reader_id: str | None = None
+
+    def _delegate(self, profile: Principal) -> Self:
+        delegate = super()._delegate(profile)
+        delegate._reader_id = profile.user_id
+        return delegate
+
+    def documents(self) -> Iterator[Document]:
+        scope, settings = self.context.scope, self.context.settings
+        headers = {
+            "Authorization": f"Bearer {settings.access_token.reveal()}",
+            "Accept": "application/json",
+        }
+        with client(settings.api_endpoint, headers) as api:
+            if self.context.permissions == "sync" and (self._reader_id or settings.profiles):
+                # Distinct tokens can belong to the same integration account.
+                query = "sys_id=javascript:gs.getUserID()^active=true"
+                users = list(_rows(api, "sys_user", query, "sys_id,active"))
+                if len(users) != 1 or users[0].get("active") != "true":
+                    raise ValueError("servicenow_identity_invalid")
+                user = users[0]["sys_id"]
+                if (self._reader_id and user != self._reader_id) or any(
+                    user == profile.user_id for profile in settings.profiles
+                ):
+                    raise ValueError("servicenow_identity_invalid")
+            if scope.incident_ids is not None:
+                yield from _incidents(api, scope.incident_ids)
+                return
+            base = scope.knowledge_base_id
+            assert base is not None
+            today = datetime.now(UTC).date()
+            query = (
+                f"kb_knowledge_base={base}^active=true^workflow_state=published^valid_to>={today}"
+            )
+            for row in _rows(api, "kb_knowledge", query, _FIELDS):
+                article = _article(row, api.origin, base, today)
+                if self._reader_id:
+                    _verify_article(api, row["sys_id"], article)
+                yield article

@@ -49,6 +49,7 @@ BUNDLED = [
     "monday",
     "notion",
     "outline",
+    "servicenow",
     "slack",
     "trello",
     "youtrack",

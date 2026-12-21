@@ -113,6 +113,7 @@ Each source is either:
   [Guru](connectors/guru.md#synchronized-access),
   [Miro](connectors/miro.md#synchronized-access),
   [Zoom](connectors/zoom.md#synchronized-access),
+  [ServiceNow](connectors/servicenow.md#synchronized-access),
   [Linear](connectors/linear.md#synchronized-access),
   [monday.com](connectors/monday.md#synchronized-access)
   and [YouTrack](connectors/youtrack.md#synchronized-access) report configured
