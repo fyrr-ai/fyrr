@@ -1,0 +1,312 @@
+"""Signed S3 requests through the installed provider and a loopback server."""
+
+import hashlib
+import sys
+from dataclasses import asdict
+from itertools import product
+
+import pytest
+from documents import pdf, word
+from fake_http import JsonHandler, Serving
+
+from fyrr_connectors import runtime, testkit
+from fyrr_connectors.config import ConfigError
+from fyrr_connectors.s3.config import Scope, Settings
+
+SETTINGS = {
+    "access_key_id": {"env": "FYRR_TEST_S3_KEY"},
+    "secret_access_key": {"env": "FYRR_TEST_S3_SECRET"},
+    "session_token": {"env": "FYRR_TEST_S3_TOKEN"},
+    "region": "eu-central-1",
+}
+SCOPE = {"bucket": "example", "prefix": "Team +/"}
+LIST = "/example?list-type=2&prefix=Team%20%2B%2F"
+NEXT = LIST + "&continuation-token=c%2B%2F%3D"
+GET = "/example/Team%20%2B/sub/%C3%9Avod%20%23%3F%25.MD"
+BODY = "Žluťoučký 🦊".encode()
+START = """<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Name>example</Name><Prefix>Team +/</Prefix><KeyCount>1</KeyCount>"""
+FIRST = (
+    START
+    + """
+<IsTruncated>true</IsTruncated><NextContinuationToken>c+/=</NextContinuationToken>
+<Contents><Key>Team +/skip.pdf</Key><Size>0</Size><ETag>"other"</ETag></Contents>
+</ListBucketResult>"""
+)
+LAST = (
+    START
+    + f"""
+<ContinuationToken>c+/=</ContinuationToken><IsTruncated>false</IsTruncated>
+<Contents><Key>Team +/sub/Úvod #?%.MD</Key><Size>{len(BODY)}</Size><ETag>"abc-2"</ETag></Contents>
+</ListBucketResult>"""
+)
+
+
+@pytest.fixture
+def s3(monkeypatch):
+    for name in ("KEY", "SECRET", "TOKEN"):
+        monkeypatch.setenv("FYRR_TEST_S3_" + name, "synthetic-" + name)
+    calls = []
+    replies = {
+        LIST: (200, FIRST.encode(), {}),
+        NEXT: (200, LAST.encode(), {}),
+        GET: (200, BODY, {"ETag": '"abc-2"'}),
+    }
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            calls.append((self.path, self.headers))
+            key = self.headers["Authorization"].split("Credential=")[1].split("/")[0]
+            self.send_json(*replies.get((key, self.path), replies.get(self.path, (404, b"", {}))))
+
+    with Serving(Handler) as server:
+        settings = {**SETTINGS, "api_endpoint": server.endpoint}
+
+        def run(kind="content", *, documents=False):
+            return testkit.run_sync(
+                "s3",
+                kind,
+                settings=settings,
+                scope={**SCOPE, "include_documents": documents},
+            ).documents[-1]["body"]
+
+        yield run, replies, calls, settings
+
+
+def test_signed_scan(s3):
+    run, replies, calls, _ = s3
+    [change] = run()["changes"]
+    assert [path for path, _ in calls] == [LIST, NEXT, GET]
+    for path, headers in calls:
+        auth = headers["Authorization"]
+        assert auth.startswith("AWS4-HMAC-SHA256 Credential=synthetic-KEY/")
+        assert "/eu-central-1/s3/aws4_request" in auth
+        assert headers["X-Amz-Security-Token"] == "synthetic-TOKEN"
+        assert "synthetic-SECRET" not in str(headers)
+        if path == GET:
+            assert headers["If-Match"] == '"abc-2"' and "if-match" in auth
+    uri = "s3:/" + GET
+    assert change["root_id"] == "s3:" + hashlib.sha256(uri.encode()).hexdigest()
+    assert change["readers"] == ["grp:testkit"]
+    assert change["metadata"]["source_uri"] == uri
+    assert change["sections"] == [{"text": "Úvod #?%.MD\n\nŽluťoučký 🦊"}]
+    listing = run("reconcile")
+    assert listing["complete"] and listing["root_ids"] == [change["root_id"]]
+
+    replies[NEXT] = (200, LAST.replace(".MD", ".txt").encode(), {})
+    replies[GET.replace(".MD", ".txt")] = replies.pop(GET)
+    [moved] = run()["changes"]
+    assert moved["root_id"] != change["root_id"]
+    assert moved["metadata"]["source_uri"] == uri.replace(".MD", ".txt")
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("example", "elsewhere"),
+        ("Team +/", "Team -/"),
+        ("KeyCount>1", "KeyCount>0"),
+        ("Team +/sub", "Team +/../private"),
+        ("Team +/sub", "Team +/%2e%2e"),
+        ("Team +/sub", "Team +extra/sub"),
+        ("Team +/sub", "Team +/a"),
+        ("<Contents>", "<Error/><Contents>"),
+        ("<Contents>", '<NextContinuationToken xmlns="">hidden</NextContinuationToken><Contents>'),
+        ("<Contents>", "<EncodingType>url</EncodingType><Contents>"),
+        ("<Contents>", "<x>" * 64 + "</x>" * 64 + "<Contents>"),
+        ("<Key>", "<Key>Team +/a.txt</Key><Key>"),
+        ('"abc-2"', "*"),
+        ("<Size>", "<Size>-"),
+        ("c+/=", "wrong"),
+        ("false", "true"),
+        (
+            "false</IsTruncated>",
+            "true</IsTruncated><NextContinuationToken>c+/=</NextContinuationToken>",
+        ),
+        ("<Contents>", "<CommonPrefixes/><Contents>"),
+        ("<Contents>", '<Contents xmlns="">'),
+        ("<ListBucketResult", "<!DOCTYPE ListBucketResult><ListBucketResult"),
+        ("</ListBucketResult>", ""),
+    ],
+)
+def test_incomplete_listing(s3, old, new):
+    run, replies, calls, _ = s3
+    replies[NEXT] = (200, LAST.replace(old, new).encode(), {})
+    with pytest.raises(ValueError, match=r"^s3_"):
+        run("reconcile")
+    assert [path for path, _ in calls] == [LIST, NEXT]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        (200, BODY, {"ETag": '"other"'}),
+        (200, BODY[:-1], {"ETag": '"abc-2"'}),
+        (200, BODY, {"ETag": '"abc-2"', "Content-Range": "bytes 0-17/30"}),
+        (200, BODY, {"ETag": '"abc-2"', "Content-Encoding": "gzip"}),
+        (206, BODY, {"ETag": '"abc-2"'}),
+        (412, b"", {}),
+        (302, b"", {"Location": "/other"}),
+    ],
+)
+def test_incomplete_download(s3, reply):
+    run, replies, calls, _ = s3
+    replies[GET] = reply
+    with pytest.raises(ValueError, match=r"^(s3_object_changed|s3_partial_response|http_failure)$"):
+        run("reconcile")
+    assert [path for path, _ in calls] == [LIST, NEXT, GET]
+
+
+def test_quarantine(s3):
+    run, replies, calls, _ = s3
+    replies[GET] = (200, b"\xff" * len(BODY), {"ETag": '"abc-2"'})
+    [invalid] = run()["changes"]
+    assert invalid["sections"] == [{"text": "\0"}]
+    large = LAST.replace(
+        f"<Size>{len(BODY)}", f"<Size>{testkit.DEFAULT_LIMITS.document_max_bytes + 1}"
+    )
+    replies[NEXT] = (200, large.encode(), {})
+    calls.clear()
+    [oversized] = run()["changes"]
+    assert oversized["sections"] == invalid["sections"]
+    assert oversized["root_id"] == invalid["root_id"]
+    assert [path for path, _ in calls] == [LIST, NEXT]
+
+
+def test_scope_and_origin():
+    assert Settings.parse(SETTINGS).api_endpoint == "https://s3.eu-central-1.amazonaws.com"
+    for prefix in ("", "/", "/team/", "team//", "team/../", ".", " ", "team\\"):
+        with pytest.raises(ConfigError, match="prefix"):
+            Scope.parse({**SCOPE, "prefix": prefix})
+    with pytest.raises(ConfigError, match="bucket"):
+        Scope.parse({**SCOPE, "bucket": "example/other"})
+    with pytest.raises(ConfigError, match="region"):
+        Settings.parse({**SETTINGS, "region": "example.com/path"})
+
+    for origin in ("https://user@example.com", "https://example.com/path", "https://host\n"):
+        with pytest.raises(ConfigError, match="api_endpoint"):
+            Settings.parse({**SETTINGS, "api_endpoint": origin})
+    with pytest.raises(ValueError, match="invalid_api_endpoint"):
+        testkit.run_sync(
+            "s3",
+            "content",
+            settings={**SETTINGS, "api_endpoint": "http://example.invalid"},
+            scope=SCOPE,
+        )
+
+
+def test_documents(s3, monkeypatch):
+    run, replies, calls, _ = s3
+    for suffix, data, expected in (
+        ("PDF", pdf(), "Document number 42"),
+        ("docx", word("Příliš"), "Příliš"),
+        ("docx", word(""), None),
+        ("docx", b"bad", "\0"),
+    ):
+        path = "/example/Team%20%2B/skip." + suffix
+        page = FIRST.replace("skip.pdf", "skip." + suffix).replace(
+            "Size>0", "Size>" + str(len(data))
+        )
+        replies[LIST] = (200, page.encode(), {})
+        replies[path] = (200, data, {"ETag": '"other"'})
+        calls.clear()
+        [plain] = run()["changes"]
+        assert path not in [url for url, _ in calls]
+        *changes, tail = run(documents=True)["changes"]
+        assert tail == plain
+        if expected is None:
+            assert not changes
+        else:
+            [change] = changes
+            assert change["sections"][0]["text"].endswith(expected)
+    monkeypatch.setattr(sys, "executable", "/bin/false")
+    with pytest.raises(RuntimeError, match="document_worker_failed"):
+        run(documents=True)
+
+
+def test_reader_revisions(s3, monkeypatch):
+    _, replies, calls, settings = s3
+    profiles = []
+    for user in ("alice", "bob"):
+        env = "TEST_S3_" + user.upper()
+        monkeypatch.setenv(env, user)
+        monkeypatch.setenv(env + "_SECRET", user + "-secret")
+        profiles.append(
+            dict(
+                user_id=user, access_key_id={"env": env}, secret_access_key={"env": env + "_SECRET"}
+            )
+        )
+    source = dict(
+        source_id="docs",
+        provider="s3",
+        permissions="sync",
+        settings=dict(settings, profiles=profiles),
+        scope=SCOPE,
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    # A failed second page invalidates the first object for this reader.
+    replies[LIST] = (
+        200,
+        FIRST.replace("skip.pdf", "skip.txt").replace("Size>0", "Size>1").encode(),
+        {},
+    )
+    replies["/example/Team%20%2B/skip.txt"] = (200, b"x", {"ETag": '"other"'})
+
+    def view(account, version):
+        page = LAST.replace("abc-2", version)
+        replies[account, NEXT] = (200, page.encode() if version != "broken" else b"", {})
+        replies[account, GET] = (200, BODY, {"ETag": f'"{version}"'})
+
+    revisions = {}
+    primary = "synthetic-KEY"
+    for version in ("old", "new"):
+        view(primary, version)
+        rows = next(runtime.open_connector(source).content(None)).changes.to_pylist()
+        assert all(
+            not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
+            for row in rows
+        )
+        revisions[version] = {row["root_id"]: row["source_revision"] for row in rows}
+    one, two = revisions["old"]
+    assert revisions["old"][two] != revisions["new"][two]
+
+    def scan(indexed):
+        known = revisions[indexed]
+        pages = iter([list(known.items())])
+        return runtime.open_connector(
+            source, revision_view=(lambda roots: known, lambda: next(pages, []))
+        )
+
+    view("bob", "old")
+    for indexed, current, alice in product(revisions, revisions, ("old", "new", "broken")):
+        view(primary, current)
+        view("alice", alice)
+        [batch] = scan(indexed).permissions(None)
+        assert [grant.root_id for grant in batch.documents] == sorted((one, two))
+        for grant in batch.documents:
+            expected = tuple(
+                f"usr:profile:docs:{user}"
+                for user, version in (("alice", alice), ("bob", "old"))
+                if version != "broken" and (grant.root_id == one or indexed == current == version)
+            )
+            assert grant.readers == expected
+            proof = f"fyrr:proof:v1:{revisions[indexed][grant.root_id]}:"
+            assert grant.permission_revision.startswith(proof) == bool(expected)
+    assert [user.id for user in next(scan("new").members(None)).users] == ["profile:docs:bob"]
+    for _, headers in calls:
+        is_primary = "Credential=synthetic-KEY/" in headers["Authorization"]
+        assert ("X-Amz-Security-Token" in headers) == is_primary
+    view(primary, "broken")
+    with pytest.raises(ValueError, match="s3_xml_invalid"):
+        next(scan("new").permissions(None))
+    calls.clear()
+    monkeypatch.setenv("TEST_S3_ALICE", "synthetic-KEY")
+    with pytest.raises(ConfigError, match="dedicated token"):
+        next(scan("new").permissions(None))
+    profiles[0]["secret_access_key"] = SETTINGS["secret_access_key"]
+    with pytest.raises(ConfigError, match="dedicated credentials"):
+        scan("new")
+    profiles[0]["user_id"] = "bob"
+    with pytest.raises(ConfigError, match="duplicate user ID"):
+        scan("new")
+    assert not calls

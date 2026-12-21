@@ -46,6 +46,7 @@ linear = ["requests>=2.32,<3"]
 miro = ["requests>=2.32,<3"]
 monday = ["requests>=2.32,<3"]
 outline = ["requests>=2.32,<3"]
+s3 = ["requests>=2.32,<3", "botocore>=1.35,<2"]
 salesforce = ["requests>=2.32,<3"]
 servicenow = ["requests>=2.32,<3"]
 trello = ["requests>=2.32,<3"]
@@ -80,6 +81,7 @@ jira-dc = "fyrr_connectors.bundled:jira_dc"
 linear = "fyrr_connectors.bundled:linear"
 miro = "fyrr_connectors.bundled:miro"
 monday = "fyrr_connectors.bundled:monday"
+s3 = "fyrr_connectors.bundled:s3"
 salesforce = "fyrr_connectors.bundled:salesforce"
 servicenow = "fyrr_connectors.bundled:servicenow"
 slack = "fyrr_connectors.bundled:slack"
@@ -98,7 +100,7 @@ dev = [
     "pytest==9.2.0",
     "ruff==0.17.6",
     "jsonschema>=4.23,<5",
-    "fyrr-connectors[documents,google-drive,github]",
+    "fyrr-connectors[documents,google-drive,github,s3]",
     "mypy==2.4.1",
     "types-openpyxl>=3.1,<4",
     "types-jsonschema>=4.23,<5",
@@ -134,4 +136,9 @@ warn_redundant_casts = true
 [[tool.mypy.overrides]]
 # PyArrow publishes its runtime schema API without typing stubs.
 module = ["pyarrow", "pyarrow.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Botocore's request signing classes do not ship type annotations.
+module = ["botocore.*"]
 ignore_missing_imports = true

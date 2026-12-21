@@ -35,6 +35,7 @@ testkit = [
 
 [package.metadata]
 requires-dist = [
+    { name = "botocore", marker = "extra == 's3'", specifier = ">=1.35,<2" },
     { name = "defusedxml", marker = "extra == 'documents'", specifier = ">=0.7,<1" },
     { name = "google-auth", marker = "extra == 'google-drive'", specifier = ">=2.40,<3" },
     { name = "jsonschema", marker = "extra == 'testkit'", specifier = ">=4.23,<5" },
@@ -70,6 +71,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'monday'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'notion'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'outline'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 's3'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'salesforce'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'servicenow'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
@@ -79,11 +81,11 @@ requires-dist = [
     { name = "requests", marker = "extra == 'zoom'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'zulip'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "dropbox", "gcs", "gitbook", "gitlab", "guru", "hubspot", "intercom", "linear", "miro", "monday", "outline", "salesforce", "servicenow", "trello", "youtrack", "zendesk", "zoom", "zulip"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "dropbox", "gcs", "gitbook", "gitlab", "guru", "hubspot", "intercom", "linear", "miro", "monday", "outline", "s3", "salesforce", "servicenow", "trello", "youtrack", "zendesk", "zoom", "zulip"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "fyrr-connectors", extras = ["documents", "google-drive", "github"] },
+    { name = "fyrr-connectors", extras = ["documents", "google-drive", "github", "s3"] },
     { name = "jsonschema", specifier = ">=4.23,<5" },
     { name = "mypy", specifier = "==2.4.1" },
     { name = "pytest", specifier = "==9.2.0" },
