@@ -224,6 +224,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [Asana profiles](connectors/asana.md#synchronized-access),
 [Airtable profiles](connectors/airtable.md#synchronized-access),
 [BookStack profiles](connectors/bookstack.md#synchronized-access),
+[PostgreSQL profiles](connectors/postgresql.md#synchronized-access),
 [Box profiles](connectors/box.md#synchronized-access),
 [OneDrive profiles](connectors/onedrive.md#delegated-access-checks),
 [ClickUp profiles](connectors/clickup.md#synchronized-access),

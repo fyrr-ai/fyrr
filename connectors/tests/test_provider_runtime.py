@@ -64,6 +64,7 @@ BUNDLED = [
     "notion",
     "onedrive",
     "outline",
+    "postgresql",
     "s3",
     "salesforce",
     "servicenow",

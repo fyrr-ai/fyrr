@@ -526,6 +526,7 @@ mod providers {
             "notion",
             "onedrive",
             "outline",
+            "postgresql",
             "s3",
             "salesforce",
             "servicenow",

@@ -104,6 +104,7 @@ Each source is either:
   [Asana](connectors/asana.md#synchronized-access),
   [Airtable](connectors/airtable.md#synchronized-access),
   [BookStack](connectors/bookstack.md#synchronized-access),
+  [PostgreSQL](connectors/postgresql.md#synchronized-access),
   [Box](connectors/box.md#synchronized-access),
   [OneDrive](connectors/onedrive.md#delegated-access-checks),
   [ClickUp](connectors/clickup.md#synchronized-access),
@@ -133,7 +134,7 @@ Each source is either:
   [monday.com](connectors/monday.md#synchronized-access)
   and [YouTrack](connectors/youtrack.md#synchronized-access) report configured
   readers who prove access to at least one matching document. The operator
-  binds each reader to their own token. A failed personal check excludes
+  binds each reader to their own credentials. A failed personal check excludes
   that reader from a successful scan. [Confluence Cloud](connectors/confluence.md#page-permissions)
   checks effective page access for configured accounts. Only users with
   access to at least one matching page appear in its member snapshot.

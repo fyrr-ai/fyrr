@@ -26,6 +26,7 @@ Zoom reads cloud recording transcripts.
 ServiceNow reads knowledge articles, incidents and comments.
 Snowflake reads selected columns of one view.
 Zendesk reads public Help Center articles or tickets and public replies.
+PostgreSQL reads selected columns from one table or view.
 S3 reads files under one bucket prefix.
 SMB reads files in one encrypted share folder.
 Salesforce reads selected records and fields.
@@ -302,6 +303,16 @@ def outline() -> dict[str, Any]:
     return _cloud_info("outline", "Outline", "Published Outline documents") | {
         "min_sdk_version": "0.1.4",
     }
+
+
+def postgresql() -> dict[str, Any]:
+    return _cloud_info(
+        "postgresql",
+        "PostgreSQL",
+        "Selected columns from one PostgreSQL table or view",
+        fixed_first=True,
+        dependencies=("psycopg",),
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def s3() -> dict[str, Any]:
