@@ -786,6 +786,11 @@ impl PreparedReader {
                 let pin = self.generation.publication.mirror_pin.request();
                 let reservation = self.generation.reservation.clone();
                 let slot = self.current.execution_slot.clone();
+                let indexes = (unrestricted
+                    && self.generation_state == GenerationState::WarmReady
+                    && reservation.warm()
+                    && self.current.response_claim.is_none())
+                .then(|| self.generation.publication.indexes.clone());
                 let mut scan = tokio::task::JoinSet::new();
                 #[cfg(test)]
                 let hooks = self.test_hooks.clone();
@@ -800,7 +805,7 @@ impl PreparedReader {
                         &query,
                         &text,
                         None,
-                        LexicalTarget::Deferred(&source),
+                        LexicalTarget::Deferred(&source, indexes.as_deref().map(Vec::as_slice)),
                     )
                     .await
                 });
