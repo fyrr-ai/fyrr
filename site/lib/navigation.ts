@@ -308,6 +308,11 @@ export const navigation = [
         "Published cards in one collection."
       ],
       [
+        "connectors/miro.md",
+        "Miro",
+        "Text from items on one board."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."

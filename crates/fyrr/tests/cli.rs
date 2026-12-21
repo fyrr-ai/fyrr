@@ -506,6 +506,7 @@ mod providers {
             "jira-dc",
             "linear",
             "local-files",
+            "miro",
             "monday",
             "notion",
             "outline",
