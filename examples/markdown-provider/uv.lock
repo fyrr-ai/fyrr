@@ -82,12 +82,13 @@ requires-dist = [
     { name = "requests", marker = "extra == 'zendesk'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'zoom'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'zulip'", specifier = ">=2.32,<3" },
+    { name = "smbprotocol", marker = "extra == 'smb'", specifier = ">=1.15,<2" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "dropbox", "gcs", "gitbook", "gitlab", "guru", "hubspot", "intercom", "linear", "miro", "monday", "nextcloud", "outline", "s3", "salesforce", "servicenow", "trello", "youtrack", "zendesk", "zoom", "zulip"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "dropbox", "gcs", "gitbook", "gitlab", "guru", "hubspot", "intercom", "linear", "miro", "monday", "nextcloud", "outline", "s3", "salesforce", "servicenow", "smb", "trello", "youtrack", "zendesk", "zoom", "zulip"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "fyrr-connectors", extras = ["documents", "google-drive", "github", "s3"] },
+    { name = "fyrr-connectors", extras = ["documents", "google-drive", "github", "s3", "smb"] },
     { name = "jsonschema", specifier = ">=4.23,<5" },
     { name = "mypy", specifier = "==2.4.1" },
     { name = "pytest", specifier = "==9.2.0" },

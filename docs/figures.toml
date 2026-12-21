@@ -324,6 +324,13 @@ doc = "docs/connectors/s3.md"
 texts = ["`writer.document_max_bytes` or 16 MiB go there without a download."]
 
 [[limit]]
+doc = "docs/connectors/smb.md"
+texts = [
+  "`writer.document_max_bytes` or 16 MiB go to quarantine without reading",
+  "parser timeouts (20 seconds)",
+]
+
+[[limit]]
 doc = "docs/connectors/salesforce.md"
 texts = ["The response limit is 16 MiB per collection."]
 

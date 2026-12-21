@@ -121,6 +121,7 @@ Each source is either:
   [ServiceNow](connectors/servicenow.md#synchronized-access),
   [Zendesk tickets](connectors/zendesk.md#synchronized-access),
   [S3](connectors/s3.md#synchronized-access),
+  [SMB](connectors/smb.md#synchronized-access),
   [Salesforce](connectors/salesforce.md#synchronized-access),
   [Linear](connectors/linear.md#synchronized-access),
   [monday.com](connectors/monday.md#synchronized-access)
