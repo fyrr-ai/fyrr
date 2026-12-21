@@ -298,6 +298,11 @@ export const navigation = [
         "Messages in one mail folder with optional delegated Graph access checks."
       ],
       [
+        "connectors/outlook-calendar.md",
+        "Outlook Calendar",
+        "Events in one Outlook calendar within a fixed UTC window."
+      ],
+      [
         "connectors/clickup.md",
         "ClickUp",
         "ClickUp tasks and subtasks in one List."
