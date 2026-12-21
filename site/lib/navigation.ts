@@ -338,6 +338,11 @@ export const navigation = [
         "Events on one calendar."
       ],
       [
+        "connectors/google-chat.md",
+        "Google Chat",
+        "Text messages in one named space with history enabled."
+      ],
+      [
         "connectors/azure-devops.md",
         "Azure DevOps",
         "Selected work items, wiki pages or Git files in one project."

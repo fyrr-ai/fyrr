@@ -42,6 +42,7 @@ gitbook = ["requests>=2.32,<3"]
 gitlab = ["requests>=2.32,<3"]
 gmail = ["requests>=2.32,<3"]
 google-calendar = ["requests>=2.32,<3"]
+google-chat = ["requests>=2.32,<3"]
 guru = ["requests>=2.32,<3"]
 hubspot = ["requests>=2.32,<3"]
 intercom = ["requests>=2.32,<3"]
@@ -80,6 +81,7 @@ dropbox = "fyrr_connectors.bundled:dropbox"
 discord = "fyrr_connectors.bundled:discord"
 gitbook = "fyrr_connectors.bundled:gitbook"
 gitlab = "fyrr_connectors.bundled:gitlab"
+google-chat = "fyrr_connectors.bundled:google_chat"
 google-calendar = "fyrr_connectors.bundled:google_calendar"
 gmail = "fyrr_connectors.bundled:gmail"
 guru = "fyrr_connectors.bundled:guru"

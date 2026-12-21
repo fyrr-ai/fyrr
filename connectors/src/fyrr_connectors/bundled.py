@@ -13,6 +13,7 @@ Coda reads visible canvas pages.
 Dropbox and Nextcloud read files directly inside one folder.
 Google Cloud Storage reads objects under one prefix.
 GitBook reads pages at the active space revision.
+Google Chat reads messages in a named space with history enabled.
 Gmail reads messages carrying one label in one mailbox.
 GitLab reads project issues and merge requests.
 Azure Blob Storage reads files under one container prefix.
@@ -204,6 +205,15 @@ def gmail() -> dict[str, Any]:
 def google_calendar() -> dict[str, Any]:
     return _cloud_info(
         "google-calendar", "GoogleCalendar", "Events on one Google calendar", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def google_chat() -> dict[str, Any]:
+    return _cloud_info(
+        "google-chat",
+        "GoogleChat",
+        "Text messages in one named space with history enabled",
+        fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
 
 
