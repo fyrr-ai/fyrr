@@ -114,6 +114,7 @@ Each source is either:
   [Google Cloud Storage](connectors/gcs.md#synchronized-access),
   [Azure Blob Storage](connectors/azure-blob.md#synchronized-access),
   [GitBook](connectors/gitbook.md#synchronized-access),
+  [Google Calendar](connectors/google-calendar.md#synchronized-access),
   [Azure DevOps](connectors/azure-devops.md#synchronized-access),
   [Bitbucket Cloud](connectors/bitbucket.md#synchronized-access),
   [Guru](connectors/guru.md#synchronized-access),

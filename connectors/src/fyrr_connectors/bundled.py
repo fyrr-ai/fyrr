@@ -16,6 +16,7 @@ GitBook reads pages at the active space revision.
 Gmail reads messages carrying one label in one mailbox.
 GitLab reads project issues and merge requests.
 Azure Blob Storage reads files under one container prefix.
+Google Calendar reads events on one calendar.
 Azure DevOps reads selected work items, wiki pages or Git files.
 Bitbucket reads pull requests and comments.
 Guru reads collection cards.
@@ -197,6 +198,12 @@ def gitlab() -> dict[str, Any]:
 def gmail() -> dict[str, Any]:
     return _cloud_info(
         "gmail", "Gmail", "Messages with one label in one Gmail mailbox", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def google_calendar() -> dict[str, Any]:
+    return _cloud_info(
+        "google-calendar", "GoogleCalendar", "Events on one Google calendar", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
 
 
