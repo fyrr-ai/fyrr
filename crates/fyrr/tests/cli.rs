@@ -531,6 +531,7 @@ mod providers {
             "outlook",
             "outlook-calendar",
             "postgresql",
+            "rss",
             "s3",
             "salesforce",
             "servicenow",

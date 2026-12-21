@@ -263,6 +263,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [GitLab accounts](connectors/gitlab.md#readers-and-visibility),
 [Discourse public principal](connectors/discourse.md#synchronized-access),
 [MediaWiki public principal](connectors/mediawiki.md#synchronized-access),
+[RSS and Atom public principal](connectors/rss.md#synchronized-access),
 [Discord accounts](connectors/discord.md#synchronized-readers),
 [Zulip subscribers](connectors/zulip.md#channel-membership),
 [Intercom profiles](connectors/intercom.md#synchronized-access),

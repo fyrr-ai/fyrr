@@ -149,7 +149,8 @@ Each source is either:
   reads and record-level `VIEW`. An unavailable permission listing can revoke
   all grants after two agreeing passes.
   [Discourse](connectors/discourse.md#synchronized-access),
-  [MediaWiki](connectors/mediawiki.md#synchronized-access) and
+  [MediaWiki](connectors/mediawiki.md#synchronized-access),
+  [RSS and Atom](connectors/rss.md#synchronized-access) and
   [Zendesk Help Center](connectors/zendesk.md#synchronized-access) grant only
   the explicitly linked public principal for anonymously verified revisions.
   [GitLab](connectors/gitlab.md#readers-and-visibility) grants matching revisions
