@@ -60,6 +60,7 @@ outline = ["requests>=2.32,<3"]
 postgresql = ["psycopg[binary]>=3.3.10,<4"]
 outlook = ["requests>=2.32,<3"]
 outlook-calendar = ["requests>=2.32,<3"]
+rss = ["requests>=2.32,<3"]
 s3 = ["requests>=2.32,<3", "botocore>=1.35,<2"]
 salesforce = ["requests>=2.32,<3"]
 servicenow = ["requests>=2.32,<3"]
@@ -108,6 +109,7 @@ mediawiki = "fyrr_connectors.bundled:mediawiki"
 miro = "fyrr_connectors.bundled:miro"
 monday = "fyrr_connectors.bundled:monday"
 postgresql = "fyrr_connectors.bundled:postgresql"
+rss = "fyrr_connectors.bundled:rss"
 s3 = "fyrr_connectors.bundled:s3"
 salesforce = "fyrr_connectors.bundled:salesforce"
 servicenow = "fyrr_connectors.bundled:servicenow"

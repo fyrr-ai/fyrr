@@ -1,0 +1,146 @@
+"""Read the current feed window without visiting article or enclosure URLs."""
+
+from collections.abc import Iterator
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from http.cookiejar import DefaultCookiePolicy
+from urllib.parse import urljoin, urlsplit
+from xml.etree import ElementTree as ET
+
+from .. import _http
+from .._delegated import PublicSnapshot
+from .._html import text
+from .._snapshot import Document
+from .._snapshot_http import client
+from .._xml import parse
+from ..validate import MAX_URI_BYTES, check_text
+from .config import Scope, Settings
+
+_ATOM = "{http://www.w3.org/2005/Atom}"
+_ENCODED = "{http://purl.org/rss/1.0/modules/content/}encoded"
+_BASE = "{http://www.w3.org/XML/1998/namespace}base"
+
+
+def _atom_text(entry: ET.Element, field: str) -> str:
+    node = entry.find(_ATOM + field)
+    if node is None or "src" in node.attrib:
+        return ""
+    kind = node.get("type", "text")
+    if kind in ("text", "text/plain"):
+        return (node.text or "").strip()
+    if kind in ("html", "text/html"):
+        return text(node.text or "")
+    if kind == "xhtml":
+        # Drop XML namespaces and attributes so the HTML extractor recognizes blocks
+        # and skips script and style contents. The entry is used only once.
+        node.tail = None
+        for child in node.iter():
+            child.tag = child.tag.rsplit("}", 1)[-1]
+            child.attrib.clear()
+        return text(ET.tostring(node, encoding="unicode", short_empty_elements=False))
+    return ""
+
+
+def _atom_link(entry: ET.Element, base: str) -> str:
+    for node in entry.findall(_ATOM + "link"):
+        if node.get("rel", "alternate") == "alternate":
+            href = node.get("href")
+            if not href:
+                raise ValueError("rss_item_invalid")
+            base = urljoin(base, entry.get(_BASE, ""))
+            return urljoin(urljoin(base, node.get(_BASE, "")), href)
+    return ""
+
+
+def _document(item: ET.Element, feed: str, base: str) -> Document:
+    ids = item.findall("guid" if item.tag == "item" else _ATOM + "id")
+    if len(ids) > 1 or (ids and len(ids[0])):
+        raise ValueError("rss_item_invalid")
+    identity = (ids[0].text or "").strip() if ids else ""
+    if item.tag == _ATOM + "entry":
+        title = _atom_text(item, "title")
+        body = _atom_text(item, "content") or _atom_text(item, "summary")
+        date = item.findtext(_ATOM + "updated", "").strip()
+        link = _atom_link(item, base)
+    else:
+        link = item.findtext("link", "").strip()
+        identity = identity or link
+        title = item.findtext("title", "").strip()
+        body = text(item.findtext(_ENCODED, "")) or text(item.findtext("description", ""))
+        date = item.findtext("pubDate", "").strip()
+
+    if not identity or not (title or body):
+        raise ValueError("rss_item_invalid")
+    uri = link or feed
+    check_text("source_uri", uri, MAX_URI_BYTES)
+    try:
+        target = urlsplit(uri)
+        if (
+            target.scheme not in ("http", "https")
+            or not target.hostname
+            or target.username is not None
+        ):
+            raise ValueError
+        updated = None
+        if date:
+            updated = (
+                parsedate_to_datetime(date) if item.tag == "item" else datetime.fromisoformat(date)
+            )
+            if updated.tzinfo is None:
+                raise ValueError
+    except (ValueError, OverflowError):
+        raise ValueError("rss_item_invalid") from None
+    return Document(f"rss:{identity}", "rss-item", uri, title or identity, body, updated_at=updated)
+
+
+@_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
+def _download(session, url, *, _retry):
+    with _http.response(session, "GET", url) as response:
+        if response.status_code != 200:
+            return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
+        if "Content-Range" in response.headers:
+            raise ValueError("rss_feed_invalid")
+        return _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
+
+
+class RSS(PublicSnapshot[Settings, Scope]):
+    Settings = Settings
+    Scope = Scope
+
+    def documents(self) -> Iterator[Document]:
+        path = self.context.scope.feed_path
+        with client(self.context.settings.api_endpoint, {}) as api:
+            feed = api.origin + path
+            check_text("feed", feed, MAX_URI_BYTES)
+            api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
+            data = _download(api.session, feed)
+        root = parse(data, "rss")
+
+        if (
+            root.tag == "rss"
+            and root.get("version") == "2.0"
+            and len(root) == 1
+            and root[0].tag == "channel"
+        ):
+            container, tag, required = root[0], "item", ("title", "link", "description")
+        elif root.tag == _ATOM + "feed":
+            container, tag, required = (
+                root,
+                _ATOM + "entry",
+                (_ATOM + "title", _ATOM + "id", _ATOM + "updated"),
+            )
+        else:
+            raise ValueError("rss_feed_invalid")
+
+        items = container.findall(tag)
+        # A wrapper, misplaced item or wrong namespace must not turn a failed
+        # read into an empty window that deletes the previous documents.
+        if not items and any(container.find(key) is None for key in required):
+            raise ValueError("rss_feed_invalid")
+        count = sum(node.tag.rsplit("}", 1)[-1] in ("item", "entry") for node in container.iter())
+        if count != len(items):
+            raise ValueError("rss_feed_invalid")
+        base = urljoin(feed, root.get(_BASE, "")) if container is root else feed
+        check_text("feed_base", base, MAX_URI_BYTES)
+        for item in items:
+            yield _document(item, feed, base)

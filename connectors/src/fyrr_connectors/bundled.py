@@ -38,6 +38,7 @@ Salesforce reads selected records and fields.
 Dynamics 365 reads selected active Dataverse accounts.
 Discord reads guild text channel messages.
 Discourse reads public posts in selected topics.
+RSS reads the current items of one RSS or Atom feed.
 MediaWiki reads selected public pages.
 Zulip reads channel messages.
 IMAP reads messages from one mailbox.
@@ -345,6 +346,12 @@ def outlook_calendar() -> dict[str, Any]:
         "OutlookCalendar",
         "Events in one Outlook calendar within a fixed UTC window",
         fixed_first=True,
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def rss() -> dict[str, Any]:
+    return _cloud_info(
+        "rss", "RSS", "Current items in a public RSS or Atom feed", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
 
 

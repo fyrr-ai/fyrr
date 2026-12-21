@@ -448,6 +448,11 @@ export const navigation = [
         "Selected public pages by page ID."
       ],
       [
+        "connectors/rss.md",
+        "RSS and Atom",
+        "Current items in one public feed."
+      ],
+      [
         "connectors/zulip.md",
         "Zulip",
         "Messages in one channel."
