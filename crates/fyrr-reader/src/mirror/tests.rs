@@ -1063,12 +1063,15 @@ async fn warm_index_alias_rechecks_the_shared_blob() {
     let alias = store.resolve_blob(&store.prefix, second.as_ref()).unwrap();
     assert!(matches!(alias, std::borrow::Cow::Borrowed(_)));
     assert_ne!(alias.path, *alias.whole());
+    assert!(!mirror.has_verified_copy(&files[1].path));
     assert_eq!(
         store.get(&first).await.unwrap().bytes().await.unwrap(),
         "index"
     );
     let blob = alias.whole();
     let digest = store.open_verified_blob(blob).await.unwrap().unwrap().2;
+    assert!(mirror.has_verified_copy(&files[1].path));
+    assert!(!mirror.has_verified_copy("_indices/unknown/index.idx"));
     assert_eq!(store.get_range(&second, 1..4).await.unwrap(), "nde");
     assert_eq!(
         store.get_ranges(&second, &[0..2, 3..5]).await.unwrap(),
@@ -1082,12 +1085,14 @@ async fn warm_index_alias_rechecks_the_shared_blob() {
     std::fs::write(&replacement, b"wrong").unwrap();
     std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::rename(replacement, blob).unwrap();
+    assert!(!mirror.has_verified_copy(&files[1].path));
     assert!(store.open_verified_blob(blob).await.unwrap().is_none());
     assert_eq!(
         store.get(&first).await.unwrap().bytes().await.unwrap(),
         "index"
     );
     std::fs::set_permissions(blob, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!mirror.has_verified_copy(&files[1].path));
     assert!(store.get(&second).await.is_err());
     assert_eq!(mirror.totals().requests, 2);
     drop(lease);

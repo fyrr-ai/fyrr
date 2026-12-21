@@ -744,6 +744,30 @@ impl PreparedReader {
         .await
     }
 
+    // WarmReady describes the last completed warmup. If a local file has
+    // since disappeared or changed, a second pass could pay for it twice.
+    fn has_local_fts_index(&self) -> bool {
+        let Some(index) = self
+            .generation
+            .publication
+            .indexes
+            .iter()
+            .find(|index| index.name == Layout::FTS_INDEX)
+        else {
+            return false;
+        };
+        let Some(files) = &index.files else {
+            return false;
+        };
+        let prefix = format!("_indices/{}/", index.uuid);
+        index.base_id.is_none()
+            && !files.is_empty()
+            && files.iter().all(|file| {
+                self.mirror
+                    .has_verified_copy(&format!("{prefix}{}", file.path))
+            })
+    }
+
     async fn lexical_batch(
         &self,
         args: &QueryRequest,
@@ -786,6 +810,12 @@ impl PreparedReader {
                 let pin = self.generation.publication.mirror_pin.request();
                 let reservation = self.generation.reservation.clone();
                 let slot = self.current.execution_slot.clone();
+                let indexes = (unrestricted
+                    && self.generation_state == GenerationState::WarmReady
+                    && reservation.warm()
+                    && self.current.response_claim.is_none()
+                    && self.has_local_fts_index())
+                .then(|| self.generation.publication.indexes.clone());
                 let mut scan = tokio::task::JoinSet::new();
                 #[cfg(test)]
                 let hooks = self.test_hooks.clone();
@@ -800,7 +830,7 @@ impl PreparedReader {
                         &query,
                         &text,
                         None,
-                        LexicalTarget::Deferred(&source),
+                        LexicalTarget::Deferred(&source, indexes.as_deref().map(Vec::as_slice)),
                     )
                     .await
                 });

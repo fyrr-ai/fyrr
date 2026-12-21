@@ -20,7 +20,7 @@ pub(super) enum LexicalTarget<'a> {
     /// Match by root, keeping the complete lane for hybrid normalization.
     Hybrid(&'a str),
     /// A supplied vector can match the complete lane by row ID.
-    Deferred(&'a str),
+    Deferred(&'a str, Option<&'a [lance_table::format::IndexMetadata]>),
     /// A single-source, one-row-per-document lane with no other ranking inputs.
     Page {
         source: &'a str,
@@ -774,6 +774,159 @@ impl PreparedReader {
         .keys()
     }
 
+    fn check_lexical_hit(eligible: &RowAddrMask, id: u64, score: f32) -> Result<()> {
+        if !eligible.selected(id) {
+            return Err(AuthorizationUnavailable);
+        }
+        if !score.is_finite() {
+            return Err(StorageUnavailable);
+        }
+        Ok(())
+    }
+
+    /// Only the first window can use a speculative floor. A short page
+    /// needs a second search, so keep this off the cold path.
+    pub(super) async fn warm_matches(
+        dataset: &Dataset,
+        indexes: &[lance_table::format::IndexMetadata],
+        eligible: &RowAddrMask,
+        query: &str,
+        requested: usize,
+    ) -> Result<Option<Vec<(u64, f32)>>> {
+        use lance_index::prefilter::PreFilter;
+        use lance_index::scalar::inverted::{Scorer, query::try_collect_query_tokens};
+        let Some(field) = dataset.schema().field(TextMatch::TEXT) else {
+            return Ok(None);
+        };
+        let mut segments = indexes
+            .iter()
+            .filter(|i| i.name == Layout::FTS_INDEX || i.fields.contains(&field.id));
+        let Some(segment) = segments.next() else {
+            return Ok(None);
+        };
+        if segments.next().is_some()
+            || segment.name != Layout::FTS_INDEX
+            || segment.fields != [field.id]
+            || indexes
+                .iter()
+                .any(|i| i.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+            || dataset.manifest().uses_stable_row_ids()
+            || !segment.fragment_bitmap.as_ref().is_some_and(|ids| {
+                ids.len() == dataset.manifest().fragments.len() as u64
+                    && dataset.manifest().fragments.iter().all(|f| {
+                        f.deletion_file.is_none()
+                            && f.overlays.is_empty()
+                            && u32::try_from(f.id).is_ok_and(|id| ids.contains(id))
+                    })
+            })
+        {
+            return Ok(None);
+        }
+        let metadata = std::slice::from_ref(segment);
+        let opened = open_fts_segments(
+            dataset,
+            metadata,
+            Layout::FTS_INDEX,
+            TextMatch::TEXT,
+            StorageUnavailable,
+        )
+        .await
+        .map_err(|_| StorageUnavailable)?;
+        let index = &opened[0];
+        if !index.supports_wand_exactness_certificate()
+            || index.partition_count() != 1
+            || index.params().get_document_granularity().is_list_element()
+            || !index.deleted_fragments().is_empty()
+            || index.allowed_rows().is_some()
+        {
+            return Ok(None);
+        }
+        let tokens = try_collect_query_tokens(query, &mut index.tokenizer())
+            .map_err(|_| StorageUnavailable)?;
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let params = FtsSearchParams::new().with_limit(Some(requested));
+        let prepared = prepare_bm25_query(&opened, tokens, &params, None, None)
+            .await
+            .map_err(|_| StorageUnavailable)?;
+        let scorer = prepared.scorer();
+        let avg = scorer.avg_doc_length();
+        if !avg.is_finite() || avg <= 0.0 {
+            return Ok(None);
+        }
+        // Estimate the cutoff using distinct terms with enough postings
+        // to fill the window. Cap rare terms and low-weight queries to
+        // limit retries. No result depends on the accuracy of this guess.
+        let terms = prepared.tokens();
+        let mut seen = HashSet::new();
+        let mut weight = 0.0;
+        for i in 0..terms.len() {
+            let term = terms.get_token(i);
+            let idf = scorer.query_weight(term);
+            if !idf.is_finite() || idf < 0.0 {
+                return Ok(None);
+            }
+            if scorer.num_docs_containing_token(term) >= requested && seen.insert(term) {
+                weight += idf.min(3.0);
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let floor = (weight * (scorer.num_docs() as f32 / requested as f32).ln())
+            .sqrt()
+            .min(1.5 * weight);
+        if !floor.is_finite() || floor <= 0.0 {
+            return Ok(None);
+        }
+        // The coverage bitmap can omit retired fragments still in the postings.
+        // Keep Lance's complete deletion mask even for an unrestricted reader.
+        let filter = Arc::new(DatasetPreFilter::new(
+            Arc::new(dataset.clone()),
+            metadata,
+            None,
+        ));
+        filter
+            .wait_for_ready()
+            .await
+            .map_err(|_| StorageUnavailable)?;
+        let prepared = Arc::new(prepared);
+        let params = Arc::new(params);
+        let mut hits = index
+            .bm25_search_prepared_documents_with_score_floor(
+                prepared.clone(),
+                params.clone(),
+                Operator::Or,
+                filter.clone(),
+                Arc::new(NoOpMetricsCollector),
+                floor,
+            )
+            .await
+            .map_err(|_| StorageUnavailable)?;
+        // WAND can prune scores at or below the exclusive floor. Require
+        // the entire window, including the tie probe, strictly above it.
+        // Otherwise validate the partial result and retry without a floor.
+        if hits.len() != requested || !hits.iter().all(|hit| hit.score.0 > floor) {
+            for hit in &hits {
+                Self::check_lexical_hit(eligible, hit.row_id, hit.score.0)?;
+            }
+            hits = index
+                .bm25_search_prepared_documents(
+                    prepared,
+                    params,
+                    Operator::Or,
+                    filter,
+                    Arc::new(NoOpMetricsCollector),
+                )
+                .await
+                .map_err(|_| StorageUnavailable)?;
+        }
+        Ok(Some(
+            hits.into_iter()
+                .map(|hit| (hit.row_id, hit.score.0))
+                .collect(),
+        ))
+    }
+
     pub(super) async fn lexical_lane(
         dataset: &Dataset,
         (eligible, unrestricted): (&RowAddrMask, bool),
@@ -790,7 +943,7 @@ impl PreparedReader {
         let text_query = text.query(dataset, rights, query).await?;
         let limit = match target {
             LexicalTarget::Candidates(count) => count,
-            LexicalTarget::Page { .. } | LexicalTarget::Hybrid(_) | LexicalTarget::Deferred(_) => {
+            LexicalTarget::Page { .. } | LexicalTarget::Hybrid(_) | LexicalTarget::Deferred(..) => {
                 LEXICAL_CANDIDATES
             }
         };
@@ -814,40 +967,60 @@ impl PreparedReader {
             // A full page can contain only elements of one array. Keep each
             // row's best score and spend the rest of the window on unseen rows.
             let requested = window - rows.len();
-            let mut scan = dataset.scan();
-            scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
-            // The mask narrows top-k. Flat tail/overlay scoring of several attributes
-            // and of an array also needs SQL admission before collecting N, avgdl and
-            // term frequency.
-            if let Some(predicate) = predicate {
-                scan.filter(predicate).map_err(|_| IncompatibleIndex)?;
-            }
-            scan.prefilter(true).with_row_id();
-            if let Some(remaining) = Self::lexical_mask(eligible, unrestricted, &rows) {
-                scan.with_row_id_prefilter(remaining);
-            }
-            scan.full_text_search(
-                FullTextSearchQuery::new_query(text_query.clone()).limit(Some(requested as i64)),
-            )
-            .map_err(|_| IncompatibleIndex)?;
-            let batch = scan
-                .try_into_batch()
-                .await
-                .map_err(|_| Self::scan_failed(&scan))?;
-            let scores = column::<Float32Array>(&batch, "_score", SearchResultInvalid)?;
-            rows.reserve_exact(batch.num_rows());
-            for (id, score) in ids(&batch)?.values().iter().zip(scores.values()) {
-                if !eligible.selected(*id) {
-                    return Err(AuthorizationUnavailable);
+            let initial = if let LexicalTarget::Deferred(_, Some(indexes)) = target
+                && window == first
+                && unrestricted
+                && predicate.is_none()
+                && text.attributes.is_empty()
+                && !text.all_terms
+                && text.fuzzy.is_none()
+            {
+                Self::warm_matches(dataset, indexes, eligible, query, requested).await?
+            } else {
+                None
+            };
+            let start = rows.len();
+            if let Some(matches) = initial {
+                debug_assert!(rows.is_empty());
+                rows = matches;
+            } else {
+                let mut scan = dataset.scan();
+                scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
+                // The mask narrows top-k. Flat tail/overlay scoring of several attributes
+                // and of an array also needs SQL admission before collecting N, avgdl and
+                // term frequency.
+                if let Some(predicate) = predicate {
+                    scan.filter(predicate).map_err(|_| IncompatibleIndex)?;
                 }
-                if !score.is_finite() {
-                    return Err(StorageUnavailable);
+                scan.prefilter(true).with_row_id();
+                if let Some(remaining) = Self::lexical_mask(eligible, unrestricted, &rows) {
+                    scan.with_row_id_prefilter(remaining);
                 }
-                rows.push((*id, *score));
+                scan.full_text_search(
+                    FullTextSearchQuery::new_query(text_query.clone())
+                        .limit(Some(requested as i64)),
+                )
+                .map_err(|_| IncompatibleIndex)?;
+                let batch = scan
+                    .try_into_batch()
+                    .await
+                    .map_err(|_| Self::scan_failed(&scan))?;
+                let scores = column::<Float32Array>(&batch, "_score", SearchResultInvalid)?;
+                rows.extend(
+                    ids(&batch)?
+                        .values()
+                        .iter()
+                        .copied()
+                        .zip(scores.values().iter().copied()),
+                );
+            }
+            let returned = rows.len() - start;
+            for (id, score) in &rows[start..] {
+                Self::check_lexical_hit(eligible, *id, *score)?;
             }
             rows.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-            fetched += batch.num_rows() as u64;
-            let saturated = batch.num_rows() == requested;
+            fetched += returned as u64;
+            let saturated = returned == requested;
             let cutoff = rows.last().map(|row| row.1);
             let mut seen = HashSet::new();
             rows.retain(|row| seen.insert(row.0));
@@ -886,7 +1059,7 @@ impl PreparedReader {
                 }
                 LexicalTarget::Candidates(_)
                 | LexicalTarget::Hybrid(_)
-                | LexicalTarget::Deferred(_) => None,
+                | LexicalTarget::Deferred(..) => None,
             };
             if unresolved && window != fetch_bound {
                 // A plain tie without repeated rows needs no exclusion mask.
@@ -912,7 +1085,7 @@ impl PreparedReader {
             }
             // A tie across the lane cutoff needs roots to decide which
             // scores enter fusion. Otherwise score order alone suffices.
-            if let LexicalTarget::Deferred(source) = target
+            if let LexicalTarget::Deferred(source, _) = target
                 && rows.len() <= limit
             {
                 return Ok(LexicalLane::Hybrid(
@@ -963,7 +1136,7 @@ impl PreparedReader {
             let (columns, source): (&[&str], _) = match target {
                 LexicalTarget::Page { source, .. }
                 | LexicalTarget::Hybrid(source)
-                | LexicalTarget::Deferred(source) => (&["root_id", "_rowid"], Some(source)),
+                | LexicalTarget::Deferred(source, _) => (&["root_id", "_rowid"], Some(source)),
                 LexicalTarget::Candidates(_) => {
                     (&["source_id", "root_id", "record_id", "_rowid"], None)
                 }

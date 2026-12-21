@@ -190,6 +190,14 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
     let provider = Provider::open().await;
     let (config, root) = setup();
     let config = writer_config(&config, &root, &provider, 512, 100000, 32);
+    // The recall check needs a missed neighbor even with a filter. With
+    // only three partitions the filtered search can visit every allowed row.
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "[namespace]\n",
+        "[namespace]\ndense_partition_rows = 128\n",
+        1,
+    );
+    std::fs::write(&config, text).unwrap();
     success(&config, &["writer", "namespace", "create"]);
     let first = writer_sync(&config, &["writer", "sync"]);
     assert!(first.to_string().contains("paid_calls"));

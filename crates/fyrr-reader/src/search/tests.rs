@@ -469,7 +469,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
             query,
             &text,
             None,
-            LexicalTarget::Deferred("source"),
+            LexicalTarget::Deferred("source", None),
         )
         .await
         .unwrap();
@@ -560,6 +560,73 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
             }
         }
     }
+
+    let indexes = dataset.load_indices().await.unwrap();
+    let first = async |query: &str, mask: &RowAddrMask| {
+        PreparedReader::warm_matches(&dataset, &indexes, mask, query, LEXICAL_CANDIDATES + 1).await
+    };
+    // "beacon" alone has too few postings for an estimate. With "flood pad"
+    // only the 200 flood rows beat the estimate. A missing grant for any of
+    // them must fail even though this short window would be discarded.
+    assert!(first("beacon", &eligible).await.unwrap().is_none());
+    let denied = eligible
+        .clone()
+        .also_block([3_u64 << 32].into_iter().collect());
+    assert!(matches!(
+        first("flood pad", &denied).await,
+        Err(AuthorizationUnavailable)
+    ));
+    for query in ["pad", "flood pad", "beacon flood pad pad"] {
+        // Compare the first window itself. A tie can throw all its rows
+        // away before the lane asks the scanner for a larger window.
+        let mut actual = first(query, &eligible).await.unwrap().unwrap();
+        let mut scan = dataset.scan();
+        scan.project::<&str>(&[])
+            .unwrap()
+            .with_row_id()
+            .prefilter(true);
+        scan.full_text_search(
+            lance_index::scalar::FullTextSearchQuery::new(query.into())
+                .with_column("searchable_text".into())
+                .unwrap()
+                .limit(Some(201)),
+        )
+        .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let scores = column::<Float32Array>(&batch, "_score", SearchResultInvalid).unwrap();
+        let mut expected = ids(&batch)
+            .unwrap()
+            .values()
+            .iter()
+            .copied()
+            .zip(scores.values().iter().copied())
+            .collect::<Vec<_>>();
+        expected.sort_unstable_by_key(|r| r.0);
+        actual.sort_unstable_by_key(|r| r.0);
+        assert_eq!(actual, expected, "{query}");
+    }
+    // A strict boundary can defer keys. Compare every retained score
+    // and address from the short first pass plus its refill.
+    let search = async |warm: bool| {
+        let lane = PreparedReader::lexical_lane(
+            &dataset,
+            (&eligible, true),
+            None,
+            "flood pad",
+            &TextMatch::default(),
+            None,
+            LexicalTarget::Deferred("source", warm.then_some(indexes.as_slice())),
+        )
+        .await
+        .unwrap();
+        let super::query::LexicalLane::Hybrid(_, (mut hits, fetched, bound, widened)) = lane else {
+            panic!("expected deferred keys");
+        };
+        assert_eq!((hits.len(), fetched, bound, widened), (200, 201, 0, false));
+        hits.sort_unstable_by_key(|r| r.0);
+        hits
+    };
+    assert_eq!(search(true).await, search(false).await);
 
     // Three neighbors tie. Row 0 also matches the text and a lexical-only
     // hit beats the other two. Their roots run against their row IDs.

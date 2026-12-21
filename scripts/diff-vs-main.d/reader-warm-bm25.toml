@@ -1,0 +1,86 @@
+# More than one lexical window of equal scores. Keep one source and
+# grant every row so a warm supplied-vector hybrid can defer keys.
+[fixture]
+documents = 240
+sources = false
+reader_live = false
+nprobes = 64
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000079" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+[writer]
+threads = 1
+[[sources]]
+id = "allowed"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.scope]
+paths = ["sources"]
+"""
+
+[[step]]
+name = "create"
+run = ["writer", "namespace", "create"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "sync"
+run = ["writer", "sync", "allowed", "--full"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit"
+run = ["writer", "commit"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the key"
+run = ["writer", "keys"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "fill the mirror"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "resolve the tie beyond the first window"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "document", vector = { "$vector" = 0 }, exact = true, fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "repeat terms and keep the uncommon hit"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "document document 10", vector = { "$vector" = 0 }, exact = true, fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "no lexical hits"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "unmatched", vector = { "$vector" = 0 }, exact = true, fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
+
+[[expect]]
+match = '^commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9[1-7] -> 9[1-7]$'
+why = "Parallel writer index builds on identical main binaries made 91 to 97 local data-file GETs. Compare every reader request."
+
+[[expect]]
+match = '^commit \| requests by kind GET dataset\.lance: 13[0-6] -> 13[0-6]$'
+why = "The same setup reads changed the aggregate by the same amount, with 39 other GETs."

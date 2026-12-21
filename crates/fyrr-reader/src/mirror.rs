@@ -1360,6 +1360,25 @@ impl MirrorStore {
         let (cached, digest) = verified.get(path)?;
         (cached == fingerprint).then(|| digest.clone())
     }
+    /// A hint for plans that may read a file twice. Never fetch or rehash
+    /// it here. The actual read still verifies the descriptor it opens.
+    pub(crate) fn has_verified_copy(&self, relative: &str) -> bool {
+        let (Some((_, root)), Some(files)) = (self.shared.dataset_cache_key.get(), &self.files)
+        else {
+            return false;
+        };
+        let Some(blob) = files.by_path.get(&format!("{root}/{relative}")) else {
+            return false;
+        };
+        let path = blob.whole();
+        let Ok(Some(file)) = Self::file_fingerprint(path) else {
+            return false;
+        };
+        blob.expected.as_ref().is_some_and(|expected| {
+            file.size == expected.size
+                && self.cached_digest(path, &file).as_deref() == Some(expected.digest.as_str())
+        })
+    }
     /// The descriptor returned here is the descriptor whose fingerprint and
     /// page-tree digest were checked against `<stem>.checksum`.
     async fn open_verified_blob(
