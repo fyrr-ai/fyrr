@@ -383,6 +383,11 @@ export const navigation = [
         "Public Help Center articles or selected tickets and public replies."
       ],
       [
+        "connectors/postgresql.md",
+        "PostgreSQL",
+        "Selected columns from one table or view."
+      ],
+      [
         "connectors/s3.md",
         "S3",
         "Text and optional PDF and Office files under one bucket prefix."

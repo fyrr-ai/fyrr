@@ -1800,3 +1800,7 @@ texts = [
   "The reader's own `POST /recall` (10 samples taken from the stored rows, 100% subject)",
   "An even sample of 10% needs ten times the partitions, and one of 1% needs all of them,",
 ]
+
+[[limit]]
+doc = "docs/connectors/postgresql.md"
+texts = ["60 seconds", "16 MiB", "512 bytes"]
