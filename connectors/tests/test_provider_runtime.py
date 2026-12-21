@@ -56,6 +56,7 @@ BUNDLED = [
     "monday",
     "nextcloud",
     "notion",
+    "onedrive",
     "outline",
     "s3",
     "salesforce",

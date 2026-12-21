@@ -545,6 +545,9 @@ nextcloud = [
 notion = [
     { name = "requests" },
 ]
+onedrive = [
+    { name = "requests" },
+]
 outline = [
     { name = "requests" },
 ]
@@ -634,6 +637,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'monday'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'nextcloud'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'notion'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'onedrive'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'outline'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 's3'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'salesforce'", specifier = ">=2.32,<3" },
@@ -646,7 +650,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'zulip'", specifier = ">=2.32,<3" },
     { name = "smbprotocol", marker = "extra == 'smb'", specifier = ">=1.15,<2" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "dropbox", "gcs", "gitbook", "gitlab", "guru", "hubspot", "intercom", "linear", "miro", "monday", "nextcloud", "outline", "s3", "salesforce", "servicenow", "smb", "trello", "youtrack", "zendesk", "zoom", "zulip"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "dropbox", "gcs", "gitbook", "gitlab", "guru", "hubspot", "intercom", "linear", "miro", "monday", "nextcloud", "onedrive", "outline", "s3", "salesforce", "servicenow", "smb", "trello", "youtrack", "zendesk", "zoom", "zulip"]
 
 [package.metadata.requires-dev]
 dev = [

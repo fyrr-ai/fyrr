@@ -245,6 +245,10 @@ texts = [
 ]
 
 [[limit]]
+doc = "docs/connectors/onedrive.md"
+texts = ["Files larger than 16 MiB or `document_max_bytes` skip download"]
+
+[[limit]]
 doc = "docs/connectors/confluence-dc.md"
 texts = ["16 MiB, the connector retries the same offset with half as many pages"]
 
