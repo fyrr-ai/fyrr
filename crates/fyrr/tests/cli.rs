@@ -497,6 +497,7 @@ mod providers {
             "confluence-dc",
             "github",
             "google-drive",
+            "hubspot",
             "jira",
             "jira-dc",
             "linear",

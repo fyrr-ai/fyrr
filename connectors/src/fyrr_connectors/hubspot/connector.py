@@ -1,0 +1,173 @@
+"""Project one complete CRM batch onto the selected properties."""
+
+import re
+from collections.abc import Iterator
+
+from .._delegated import DelegatedSnapshot
+from .._http import entries
+from .._snapshot import Document, Grant
+from .._snapshot_http import client
+from .config import Scope, Settings
+
+_TYPE_IDS = {"deals": "0-3", "companies": "0-2"}
+
+
+def _has_errors(data) -> bool:
+    count = data.get("numErrors", 0)
+    return (
+        "error" in data
+        or "partial" in data
+        or data.get("errors", []) != []
+        or type(count) is not int
+        or count != 0
+        or data.get("warnings", []) != []
+    )
+
+
+def _record(record, scope: Scope) -> Document:
+    identity, properties = record.get("id"), record.get("properties")
+    if (
+        identity not in scope.record_ids
+        or record.get("archived") is not False
+        or record.get("archivedAt") is not None
+        or "status" in record
+        or _has_errors(record)
+        or not isinstance(properties, dict)
+        or properties.get("hs_object_id", identity) != identity
+    ):
+        raise ValueError("hubspot_record_invalid")
+
+    # HubSpot can return system properties even when not requested. An undefined
+    # property is absent, whereas an unset property is present with value null.
+    for name in scope.properties:
+        if name not in properties or not isinstance(properties[name], str | None):
+            raise ValueError("hubspot_property_invalid")
+    first, *rest = scope.properties
+    title = properties[first] or ""
+    lines = [f"{name}: {properties[name]}" for name in rest if properties[name]]
+
+    kind = scope.object_type
+    type_id = _TYPE_IDS[kind]
+    url = record.get("url")
+    if not isinstance(url, str) or not re.fullmatch(
+        rf"https://app(?:-[a-z]+[0-9]+)?\.hubspot\.com/contacts/[0-9]+/record/{type_id}/{identity}",
+        url,
+    ):
+        url = f"https://api.hubapi.com/crm/objects/2026-03/{kind}/{identity}"
+    return Document(
+        root_id=f"hubspot:{kind}:{identity}",
+        source_type="hubspot-record",
+        source_uri=url,
+        title=f"{first}: {title}" if title.strip() else identity,
+        text="\n".join(lines),
+        project=kind,
+    )
+
+
+def _viewers(api, kind: str, ids: list[str]) -> Iterator[tuple[str, list[str]]]:
+    params = {
+        "objectTypeId": _TYPE_IDS[kind],
+        "action": "VIEW",
+        "inputs": [{"id": key} for key in ids],
+        "limit": 1000,
+    }
+    error = ValueError("hubspot_permissions_invalid")
+    cursors: set[str] = set()
+    last = 0
+    while True:
+        page = api.post_read(
+            "/resource-permissions/2027-03-beta/permitted-users/search", json=params
+        )
+        if not isinstance(page, dict) or _has_errors(page):
+            raise error
+        users = entries(page.get("results"), error)
+        if len(users) > 1000 or (not users and ("paging" in page or cursors)):
+            raise error
+        for row in users:
+            user = row.get("userId")
+            objects = entries(row.get("objectIds"), error, str)
+            if (
+                not isinstance(user, str)
+                or not re.fullmatch(r"[1-9][0-9]{0,19}", user)
+                or int(user) <= last
+                or not objects
+                or len(objects) != len(set(objects))
+                or not set(objects).issubset(ids)
+                or _has_errors(row)
+            ):
+                raise error
+            last = int(user)
+            yield user, objects
+        if "paging" not in page:
+            return
+        paging = page["paging"]
+        nxt = paging.get("next") if isinstance(paging, dict) else None
+        after = nxt.get("after") if isinstance(nxt, dict) else None
+        if not isinstance(after, str) or not after.strip() or len(after) > 4096 or after in cursors:
+            raise error
+        cursors.add(after)
+        params["after"] = after
+
+
+class HubSpot(DelegatedSnapshot[Settings, Scope]):
+    Settings = Settings
+    Scope = Scope
+
+    def documents(self) -> Iterator[Document]:
+        scope = self.context.scope
+        settings = self.context.settings
+        with client(
+            settings.api_endpoint, {"Authorization": f"Bearer {settings.access_token.reveal()}"}
+        ) as api:
+            data = api.post_read(
+                f"/crm/objects/2026-03/{scope.object_type}/batch/read",
+                json={
+                    "inputs": [{"id": key} for key in scope.record_ids],
+                    "properties": scope.properties,
+                    "propertiesWithHistory": [],
+                },
+            )
+        if (
+            not isinstance(data, dict)
+            or data.get("status") != "COMPLETE"
+            or _has_errors(data)
+            or "paging" in data
+        ):
+            raise ValueError("hubspot_batch_invalid")
+        records = entries(data.get("results"), ValueError("hubspot_batch_invalid"))
+        # Batch results may arrive out of order. Validate the entire selection
+        # before yielding anything, even when the writer takes one row at a time.
+        if len(records) != len(scope.record_ids):
+            raise ValueError("hubspot_batch_invalid")
+        documents = {record.get("id"): _record(record, scope) for record in records}
+        if documents.keys() != set(scope.record_ids):
+            raise ValueError("hubspot_batch_invalid")
+        for key in scope.record_ids:
+            yield documents[key]
+
+    def access(self) -> dict[str, Grant]:
+        # A matching payload alone can reflect an app's access to the entire account.
+        matched = super().access()
+        if not matched:
+            return {}
+        settings, scope = self.context.settings, self.context.scope
+        allowed: dict[str, list[str]] = {}
+        try:
+            with client(
+                settings.api_endpoint, {"Authorization": f"Bearer {settings.access_token.reveal()}"}
+            ) as api:
+                for start in range(0, len(scope.record_ids), 20):
+                    ids = scope.record_ids[start : start + 20]
+                    for user, objects in _viewers(api, scope.object_type, ids):
+                        reader = f"usr:profile:{self.context.source_id}:{user}"
+                        for key in objects:
+                            root = f"hubspot:{scope.object_type}:{key}"
+                            if root in matched and reader in matched[root].readers:
+                                allowed.setdefault(root, []).append(reader)
+        except ValueError:
+            # Discard earlier pages as well. Two passes must agree before revocation.
+            return {}
+        return {
+            root: Grant(matched[root].revision, tuple(sorted(readers)))
+            for root, readers in allowed.items()
+        }

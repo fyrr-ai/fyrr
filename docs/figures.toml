@@ -262,6 +262,10 @@ doc = "docs/connectors/google-drive.md"
 texts = ["429, rate-limit 403s, 5xx and transport errors"]
 
 [[limit]]
+doc = "docs/connectors/hubspot.md"
+texts = ["The response limit is 16 MiB per batch."]
+
+[[limit]]
 doc = "docs/connectors/jira.md"
 texts = [
   "Long text is split into units of at most 16 KiB.",

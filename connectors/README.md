@@ -8,7 +8,7 @@ for content, permissions, members and reconciliation; content uses
 contract-exact Arrow batches built with `document_changes(...)`.
 
 The bundled providers are `local-files`, `google-drive`, `notion`, `github`,
-`slack`, `jira`, `jira-dc`, `asana`, `airtable`, `bookstack`, `clickup`, `linear`, `monday`,
+`slack`, `jira`, `jira-dc`, `asana`, `airtable`, `bookstack`, `clickup`, `hubspot`, `linear`, `monday`,
 `youtrack`, `confluence`, `confluence-dc` and `outline`. The remote providers need
 their optional extras of the same names (`fyrr-connectors[google-drive]`, …). The
 `testkit` extra validates a provider's metadata, configuration and batches
