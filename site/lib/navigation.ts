@@ -293,6 +293,11 @@ export const navigation = [
         "Visible canvas pages in one document."
       ],
       [
+        "connectors/gitbook.md",
+        "GitBook",
+        "Pages in one space at its active revision."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."

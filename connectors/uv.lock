@@ -465,6 +465,9 @@ documents = [
     { name = "openpyxl" },
     { name = "pypdf" },
 ]
+gitbook = [
+    { name = "requests" },
+]
 github = [
     { name = "pyjwt", extra = ["crypto"] },
     { name = "requests" },
@@ -537,6 +540,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'coda'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'confluence'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'confluence-dc'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'gitbook'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'github'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'google-drive'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'hubspot'", specifier = ">=2.32,<3" },
@@ -550,7 +554,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'trello'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'youtrack'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bookstack", "clickup", "coda", "confluence", "confluence-dc", "hubspot", "linear", "monday", "outline", "trello", "youtrack"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bookstack", "clickup", "coda", "confluence", "confluence-dc", "gitbook", "hubspot", "linear", "monday", "outline", "trello", "youtrack"]
 
 [package.metadata.requires-dev]
 dev = [

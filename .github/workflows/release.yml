@@ -151,9 +151,25 @@ jobs:
             --mount "type=bind,src=$dir/fyrr-$VERSION-$PLATFORM,dst=/release-fyrr,readonly" \
             "fyrr:$image_tag" writer providers)"
           printf '%s\n' "$providers"
-          for provider in local-files google-drive notion github slack jira jira-dc asana airtable bookstack clickup trello coda hubspot linear monday youtrack confluence confluence-dc outline; do
-            grep -qE "^${provider}[[:space:]].*[[:space:]]ok$" <<<"$providers"
-          done
+          # Check the image against the source package, so registering a
+          # connector does not change workflows and invalidate queue CI reuse.
+          uv run --no-project --python "$(cat connectors/.python-version)" python - "$providers" <<'PY'
+          import sys
+          import tomllib
+
+          with open("connectors/pyproject.toml", "rb") as source:
+              expected = tomllib.load(source)["project"]["entry-points"]["fyrr.connectors"]
+          if not expected:
+              sys.exit("No bundled providers declared")
+          installed = set()
+          for line in sys.argv[1].splitlines():
+              fields = line.split(maxsplit=6)
+              if len(fields) == 7 and fields[1] == "fyrr-connectors" and fields[6] == "ok":
+                  installed.add(fields[0])
+          missing = expected.keys() - installed
+          if missing:
+              sys.exit(f"Missing or unhealthy bundled providers: {', '.join(sorted(missing))}")
+          PY
 
       - name: Upload the logs
         if: always()
