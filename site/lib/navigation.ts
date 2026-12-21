@@ -308,6 +308,11 @@ export const navigation = [
         "Published modern pages and an optional document library folder."
       ],
       [
+        "connectors/teams.md",
+        "Microsoft Teams",
+        "Posts and replies in one channel with optional delegated Graph access checks."
+      ],
+      [
         "connectors/clickup.md",
         "ClickUp",
         "ClickUp tasks and subtasks in one List."

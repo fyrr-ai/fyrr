@@ -227,6 +227,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [PostgreSQL profiles](connectors/postgresql.md#synchronized-access),
 [Box profiles](connectors/box.md#synchronized-access),
 [OneDrive profiles](connectors/onedrive.md#delegated-access-checks),
+[Microsoft Teams profiles](connectors/teams.md#delegated-access-checks),
 [SharePoint profiles](connectors/sharepoint.md#delegated-access-checks),
 [Outlook profiles](connectors/outlook.md#synchronized-access),
 [Outlook Calendar profiles](connectors/outlook-calendar.md#synchronized-access),

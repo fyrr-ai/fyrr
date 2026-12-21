@@ -107,6 +107,7 @@ Each source is either:
   [PostgreSQL](connectors/postgresql.md#synchronized-access),
   [Box](connectors/box.md#synchronized-access),
   [OneDrive](connectors/onedrive.md#delegated-access-checks),
+  [Microsoft Teams](connectors/teams.md#delegated-access-checks),
   [SharePoint](connectors/sharepoint.md#delegated-access-checks),
   [Outlook](connectors/outlook.md#synchronized-access),
   [Outlook Calendar](connectors/outlook-calendar.md#synchronized-access),
