@@ -393,6 +393,11 @@ export const navigation = [
         "Selected records and fields of one object."
       ],
       [
+        "connectors/dynamics-365.md",
+        "Dynamics 365",
+        "Selected active Dataverse accounts."
+      ],
+      [
         "connectors/discord.md",
         "Discord",
         "Messages and replies in one guild text channel."

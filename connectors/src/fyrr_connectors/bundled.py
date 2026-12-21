@@ -28,6 +28,7 @@ Zendesk reads public Help Center articles or tickets and public replies.
 S3 reads files under one bucket prefix.
 SMB reads files in one encrypted share folder.
 Salesforce reads selected records and fields.
+Dynamics 365 reads selected active Dataverse accounts.
 Discord reads guild text channel messages.
 Zulip reads channel messages.
 IMAP reads messages from one mailbox.
@@ -176,6 +177,12 @@ def discord() -> dict[str, Any]:
 def dropbox() -> dict[str, Any]:
     return _cloud_info(
         "dropbox", "Dropbox", "Text and optional documents in one Dropbox folder", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def dynamics_365() -> dict[str, Any]:
+    return _cloud_info(
+        "dynamics-365", "Dynamics365", "Selected active Dataverse accounts", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
 
 

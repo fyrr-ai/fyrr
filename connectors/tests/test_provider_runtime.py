@@ -40,6 +40,7 @@ BUNDLED = [
     "confluence-dc",
     "discord",
     "dropbox",
+    "dynamics-365",
     "gcs",
     "gitbook",
     "github",

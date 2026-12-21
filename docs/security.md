@@ -127,6 +127,7 @@ Each source is either:
   [SMB](connectors/smb.md#synchronized-access),
   [Salesforce](connectors/salesforce.md#synchronized-access),
   [Gmail](connectors/gmail.md#synchronized-access),
+  [Dynamics 365](connectors/dynamics-365.md#synchronized-access),
   [Linear](connectors/linear.md#synchronized-access),
   [monday.com](connectors/monday.md#synchronized-access)
   and [YouTrack](connectors/youtrack.md#synchronized-access) report configured
