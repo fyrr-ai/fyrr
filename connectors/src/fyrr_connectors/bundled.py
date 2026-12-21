@@ -23,6 +23,7 @@ Zoom reads cloud recording transcripts.
 ServiceNow reads knowledge articles, incidents and comments.
 Zendesk reads public Help Center articles or tickets and public replies.
 S3 reads files under one bucket prefix.
+SMB reads files in one encrypted share folder.
 Salesforce reads selected records and fields.
 Discord reads guild text channel messages.
 Zulip reads channel messages.
@@ -255,6 +256,16 @@ def s3() -> dict[str, Any]:
         "Text and optional documents under one S3 bucket prefix",
         fixed_first=True,
         dependencies=("requests", "botocore"),
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def smb() -> dict[str, Any]:
+    return _cloud_info(
+        "smb",
+        "SMB",
+        "Text and optional documents in one encrypted SMB share folder",
+        fixed_first=True,
+        dependencies=("smbprotocol",),
     ) | {"min_sdk_version": "0.1.4"}
 
 

@@ -368,6 +368,11 @@ export const navigation = [
         "Text and optional PDF and Office files under one bucket prefix."
       ],
       [
+        "connectors/smb.md",
+        "SMB",
+        "Text and optional PDF and Office files in one encrypted share folder."
+      ],
+      [
         "connectors/salesforce.md",
         "Salesforce",
         "Selected records and fields of one object."

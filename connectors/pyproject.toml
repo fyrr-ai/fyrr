@@ -51,6 +51,7 @@ outline = ["requests>=2.32,<3"]
 s3 = ["requests>=2.32,<3", "botocore>=1.35,<2"]
 salesforce = ["requests>=2.32,<3"]
 servicenow = ["requests>=2.32,<3"]
+smb = ["smbprotocol>=1.15,<2"]
 trello = ["requests>=2.32,<3"]
 youtrack = ["requests>=2.32,<3"]
 zendesk = ["requests>=2.32,<3"]
@@ -88,6 +89,7 @@ s3 = "fyrr_connectors.bundled:s3"
 salesforce = "fyrr_connectors.bundled:salesforce"
 servicenow = "fyrr_connectors.bundled:servicenow"
 slack = "fyrr_connectors.bundled:slack"
+smb = "fyrr_connectors.bundled:smb"
 google-drive = "fyrr_connectors.bundled:google_drive"
 github = "fyrr_connectors.bundled:github"
 nextcloud = "fyrr_connectors.bundled:nextcloud"
@@ -104,7 +106,7 @@ dev = [
     "pytest==9.2.0",
     "ruff==0.17.6",
     "jsonschema>=4.23,<5",
-    "fyrr-connectors[documents,google-drive,github,s3]",
+    "fyrr-connectors[documents,google-drive,github,s3,smb]",
     "mypy==2.4.1",
     "types-openpyxl>=3.1,<4",
     "types-jsonschema>=4.23,<5",
@@ -145,4 +147,9 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 # Botocore's request signing classes do not ship type annotations.
 module = ["botocore.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# smbprotocol does not publish typing information.
+module = ["smbprotocol.*"]
 ignore_missing_imports = true

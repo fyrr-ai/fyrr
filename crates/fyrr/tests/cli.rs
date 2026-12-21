@@ -523,6 +523,7 @@ mod providers {
             "salesforce",
             "servicenow",
             "slack",
+            "smb",
             "trello",
             "youtrack",
             "zendesk",

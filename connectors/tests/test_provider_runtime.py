@@ -61,6 +61,7 @@ BUNDLED = [
     "salesforce",
     "servicenow",
     "slack",
+    "smb",
     "trello",
     "youtrack",
     "zendesk",
