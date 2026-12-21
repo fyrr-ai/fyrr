@@ -71,6 +71,7 @@ impl PreparedReader {
         };
         let mirror = MirrorStore::new(directory, config.reader.mirror_max_bytes)?;
         mirror.bind_dataset(&dataset_uri(&config))?;
+        let cache = AuthorizationCache::with_max_bytes(authorization_bytes);
         let namespace = Arc::new(NamespaceResources {
             budget,
             control_store: mirror.wrap("control", control_backend.clone()),
@@ -78,9 +79,10 @@ impl PreparedReader {
             control_backend,
             control_root,
             listing: Some(listing),
-            admission_cache: Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(
-                authorization_bytes,
-            ))),
+            vector_slot: Arc::downgrade(&cache.vectors),
+            vector_capacity: cache.max_bytes / 2,
+            vector_fill: Arc::default(),
+            admission_cache: Arc::new(std::sync::Mutex::new(cache)),
             policy_cache: Default::default(),
             identity_cache: Default::default(),
             head_cache: HeadCache::new(&config),

@@ -988,12 +988,12 @@ both recalls are `null`.
 
 It samples the built-in `vector` only; a [vector attribute](tuning.md#namespacevectors) has no recall report.
 
-A query may answer by an exact scan instead of the index, as one with a
-selective `filter` does, or one on a namespace without a vector index, or for a
-key that reads only rows the index does not cover yet. `approximate: false`
-means that at least one sample was answered by an exact scan: its recall
-compares two exact answers and measures no index. The answer names no document
-and returns no text or vector.
+A query can use an exact scan when the namespace has no vector index, the
+key can read only unindexed rows, or the request has a selective `filter`.
+A warm reader can also scan a [small grant](tuning.md#callers-who-read-few-rows)
+without a request filter. When `approximate: false`, at least one sample used
+an exact scan. Its recall compares two exact answers and measures no index.
+The answer names no document and returns no text or vector.
 
 The run holds one query slot and stops at the deadline with `408
 deadline_exceeded` and no partial answer. Each sample scans every selected

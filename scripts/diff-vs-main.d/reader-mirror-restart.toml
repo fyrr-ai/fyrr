@@ -4,9 +4,9 @@
 documents = 280
 # 560 rows from both sources give the vector walk more than one wave of partitions.
 namespace_settings = "dense_partition_rows = 32\n"
-# Both writers train independently. Probe all partitions so the candidate
-# count and scores compare the readers regardless of centroid initialization.
-nprobes = 64
+# The default probe floor covers every partition on both independently
+# trained indexes, and permits a warm reader to scan the grant directly.
+nprobes = "default"
 publish = false
 reader_live = false
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000079" }
@@ -46,6 +46,16 @@ bin = "reader"
 background = "reader"
 run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "score the warm grant without a request filter"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "score a different vector over the same warm grant"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 1 }, fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
 snapshot = false
 
 [[step]]
