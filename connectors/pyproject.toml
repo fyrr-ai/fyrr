@@ -50,6 +50,7 @@ hubspot = ["requests>=2.32,<3"]
 imap = []
 intercom = ["requests>=2.32,<3"]
 linear = ["requests>=2.32,<3"]
+mediawiki = ["requests>=2.32,<3"]
 miro = ["requests>=2.32,<3"]
 monday = ["requests>=2.32,<3"]
 nextcloud = ["requests>=2.32,<3"]
@@ -103,6 +104,7 @@ intercom = "fyrr_connectors.bundled:intercom"
 jira = "fyrr_connectors.bundled:jira"
 jira-dc = "fyrr_connectors.bundled:jira_dc"
 linear = "fyrr_connectors.bundled:linear"
+mediawiki = "fyrr_connectors.bundled:mediawiki"
 miro = "fyrr_connectors.bundled:miro"
 monday = "fyrr_connectors.bundled:monday"
 postgresql = "fyrr_connectors.bundled:postgresql"

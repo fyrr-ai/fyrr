@@ -38,6 +38,7 @@ Salesforce reads selected records and fields.
 Dynamics 365 reads selected active Dataverse accounts.
 Discord reads guild text channel messages.
 Discourse reads public posts in selected topics.
+MediaWiki reads selected public pages.
 Zulip reads channel messages.
 IMAP reads messages from one mailbox.
 Intercom reads public Help Center articles.
@@ -281,6 +282,12 @@ def linear() -> dict[str, Any]:
     return _cloud_info("linear", "Linear", "Linear team issues", fixed_first=True) | {
         "min_sdk_version": "0.1.4",
     }
+
+
+def mediawiki() -> dict[str, Any]:
+    return _cloud_info(
+        "mediawiki", "MediaWiki", "Selected public MediaWiki pages", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def miro() -> dict[str, Any]:

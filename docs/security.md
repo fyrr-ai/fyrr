@@ -148,7 +148,8 @@ Each source is either:
   [HubSpot](connectors/hubspot.md#synchronized-access) requires both user-level
   reads and record-level `VIEW`. An unavailable permission listing can revoke
   all grants after two agreeing passes.
-  [Discourse](connectors/discourse.md#synchronized-access) and
+  [Discourse](connectors/discourse.md#synchronized-access),
+  [MediaWiki](connectors/mediawiki.md#synchronized-access) and
   [Zendesk Help Center](connectors/zendesk.md#synchronized-access) grant only
   the explicitly linked public principal for anonymously verified revisions.
   [GitLab](connectors/gitlab.md#readers-and-visibility) grants matching revisions
