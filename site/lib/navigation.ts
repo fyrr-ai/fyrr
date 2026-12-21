@@ -263,6 +263,11 @@ export const navigation = [
         "Rendered pages in one space."
       ],
       [
+        "connectors/outline.md",
+        "Outline",
+        "Published documents in one collection."
+      ],
+      [
         "connectors/airtable.md",
         "Airtable",
         "Selected fields of Airtable records."

@@ -112,6 +112,8 @@ Each source is either:
   that reader from a successful scan. [Confluence Cloud](connectors/confluence.md#page-permissions)
   checks effective page access for configured accounts. Only users with
   access to at least one matching page appear in its member snapshot.
+  [Outline](connectors/outline.md#readers-and-visibility) uses the document's
+  user list. Only active readers of matching revisions appear as members.
 - `permissions = "fixed"`: every document gets the configured `readers`; the
   connector makes no permission or member reads. `config check` warns that
   the operator owns the over-sharing risk.

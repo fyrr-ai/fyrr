@@ -55,10 +55,11 @@ requires-dist = [
     { name = "requests", marker = "extra == 'linear'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'monday'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'notion'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'outline'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'youtrack'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "clickup", "confluence", "confluence-dc", "linear", "monday", "youtrack"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "clickup", "confluence", "confluence-dc", "linear", "monday", "outline", "youtrack"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -5,7 +5,7 @@ Local files read text, PDF and Office files; Google Drive exports Docs, Sheets a
 Slides; Notion reads pages and database rows; GitHub reads conversations and
 branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud and Data Center read pages.
-Airtable reads selected record fields.
+Airtable reads selected record fields. Outline reads published documents.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -119,6 +119,12 @@ def linear() -> dict[str, Any]:
 
 def monday() -> dict[str, Any]:
     return _cloud_info("monday", "Monday", "monday.com board items", fixed_first=True) | {
+        "min_sdk_version": "0.1.4",
+    }
+
+
+def outline() -> dict[str, Any]:
+    return _cloud_info("outline", "Outline", "Published Outline documents") | {
         "min_sdk_version": "0.1.4",
     }
 

@@ -31,6 +31,7 @@ confluence = ["requests>=2.32,<3"]
 confluence-dc = ["requests>=2.32,<3"]
 linear = ["requests>=2.32,<3"]
 monday = ["requests>=2.32,<3"]
+outline = ["requests>=2.32,<3"]
 youtrack = ["requests>=2.32,<3"]
 
 # Bundled connectors register like any external provider.
@@ -49,6 +50,7 @@ slack = "fyrr_connectors.bundled:slack"
 google-drive = "fyrr_connectors.bundled:google_drive"
 github = "fyrr_connectors.bundled:github"
 notion = "fyrr_connectors.bundled:notion"
+outline = "fyrr_connectors.bundled:outline"
 youtrack = "fyrr_connectors.bundled:youtrack"
 
 [dependency-groups]

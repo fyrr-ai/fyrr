@@ -502,6 +502,7 @@ mod providers {
             "local-files",
             "monday",
             "notion",
+            "outline",
             "slack",
             "youtrack",
         ] {

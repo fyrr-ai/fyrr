@@ -40,6 +40,7 @@ BUNDLED = [
     "local-files",
     "monday",
     "notion",
+    "outline",
     "slack",
     "youtrack",
 ]
