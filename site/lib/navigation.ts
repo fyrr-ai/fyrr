@@ -298,6 +298,11 @@ export const navigation = [
         "Pages in one space at its active revision."
       ],
       [
+        "connectors/bitbucket.md",
+        "Bitbucket Cloud",
+        "Pull requests and published comments in one repository."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."

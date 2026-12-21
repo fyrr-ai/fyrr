@@ -10,6 +10,7 @@ BookStack reads published pages. HubSpot reads selected deal or company properti
 Trello reads visible board cards.
 Coda reads visible canvas pages.
 GitBook reads pages at the active space revision.
+Bitbucket reads pull requests and comments.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -78,6 +79,12 @@ def asana() -> dict[str, Any]:
         "min_sdk_version": "0.1.4",
         "connection_types": ["fixed", "sync"],
     }
+
+
+def bitbucket() -> dict[str, Any]:
+    return _cloud_info(
+        "bitbucket", "Bitbucket", "Bitbucket Cloud pull requests and comments", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def bookstack() -> dict[str, Any]:

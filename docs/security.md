@@ -108,6 +108,7 @@ Each source is either:
   [Trello](connectors/trello.md#synchronized-access),
   [Coda](connectors/coda.md#synchronized-access),
   [GitBook](connectors/gitbook.md#synchronized-access),
+  [Bitbucket Cloud](connectors/bitbucket.md#synchronized-access),
   [Linear](connectors/linear.md#synchronized-access),
   [monday.com](connectors/monday.md#synchronized-access)
   and [YouTrack](connectors/youtrack.md#synchronized-access) report configured
