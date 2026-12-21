@@ -30,6 +30,7 @@ bookstack = ["requests>=2.32,<3"]
 clickup = ["requests>=2.32,<3"]
 confluence = ["requests>=2.32,<3"]
 confluence-dc = ["requests>=2.32,<3"]
+hubspot = ["requests>=2.32,<3"]
 linear = ["requests>=2.32,<3"]
 monday = ["requests>=2.32,<3"]
 outline = ["requests>=2.32,<3"]
@@ -44,6 +45,7 @@ bookstack = "fyrr_connectors.bundled:bookstack"
 clickup = "fyrr_connectors.bundled:clickup"
 confluence = "fyrr_connectors.bundled:confluence"
 confluence-dc = "fyrr_connectors.bundled:confluence_dc"
+hubspot = "fyrr_connectors.bundled:hubspot"
 jira = "fyrr_connectors.bundled:jira"
 jira-dc = "fyrr_connectors.bundled:jira_dc"
 linear = "fyrr_connectors.bundled:linear"

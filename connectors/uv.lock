@@ -471,6 +471,9 @@ google-drive = [
     { name = "openpyxl" },
     { name = "requests" },
 ]
+hubspot = [
+    { name = "requests" },
+]
 jira = [
     { name = "requests" },
 ]
@@ -529,6 +532,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'confluence-dc'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'github'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'google-drive'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'hubspot'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'jira'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'jira-dc'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'linear'", specifier = ">=2.32,<3" },
@@ -538,7 +542,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'youtrack'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bookstack", "clickup", "confluence", "confluence-dc", "linear", "monday", "outline", "youtrack"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bookstack", "clickup", "confluence", "confluence-dc", "hubspot", "linear", "monday", "outline", "youtrack"]
 
 [package.metadata.requires-dev]
 dev = [

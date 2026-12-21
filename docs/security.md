@@ -113,6 +113,9 @@ Each source is either:
   that reader from a successful scan. [Confluence Cloud](connectors/confluence.md#page-permissions)
   checks effective page access for configured accounts. Only users with
   access to at least one matching page appear in its member snapshot.
+  [HubSpot](connectors/hubspot.md#synchronized-access) requires both user-level
+  reads and record-level `VIEW`. An unavailable permission listing can revoke
+  all grants after two agreeing passes.
   [Outline](connectors/outline.md#readers-and-visibility) uses the document's
   user list. Only active readers of matching revisions appear as members.
 - `permissions = "fixed"`: every document gets the configured `readers`; the

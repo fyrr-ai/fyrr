@@ -5,7 +5,7 @@
 > - The table links setup instructions for local files, Google Drive,
 >   Notion, GitHub, Slack, Jira Cloud, Jira Data Center, Asana, Airtable,
 >   ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
->   Confluence Data Center, Outline and BookStack.
+>   Confluence Data Center, Outline, BookStack and HubSpot.
 > - The rules every source shares, such as `sync` and `fixed` permissions,
 >   reconcile listings and [quarantine](../architecture.md#terms).
 > - For a source of your own, see [writing a provider](authoring.md).
@@ -21,7 +21,7 @@ The bundled providers ship in the `fyrr-connectors` package (a wheel that
 each release publishes; install the wheel of this release, not the package
 from the index) and in the `fyrr` image. Each remote provider needs its
 optional extra (`google-drive`, `notion`, `github`, `slack`, `jira`, `jira-dc`,
-`asana`, `airtable`, `bookstack`, `clickup`, `linear`, `monday`, `youtrack`, `confluence`,
+`asana`, `airtable`, `bookstack`, `clickup`, `hubspot`, `linear`, `monday`, `youtrack`, `confluence`,
 `confluence-dc`, `outline`), which the image installs. Without the package, commands
 that need providers stop with a message that says to
 install the release's wheel, with the extras you need, into a virtual
@@ -40,6 +40,7 @@ environment and set `VIRTUAL_ENV`.
 | `airtable` | Selected fields from one Airtable table | `fixed`, `sync` (reader credentials) | [airtable](airtable.md) |
 | `bookstack` | Published pages in selected BookStack books | `fixed`, `sync` (reader credentials) | [bookstack](bookstack.md) |
 | `clickup` | Tasks and subtasks in one ClickUp List | `fixed`, `sync` (reader credentials) | [clickup](clickup.md) |
+| `hubspot` | Selected properties of HubSpot deals or companies | `fixed`, `sync` (user-level tokens and beta record permissions) | [hubspot](hubspot.md) |
 | `linear` | Unarchived issues in selected Linear teams | `fixed`, `sync` (reader credentials) | [linear](linear.md) |
 | `monday` | Active items and selected text columns on one monday.com board | `fixed`, `sync` (reader credentials) | [monday](monday.md) |
 | `youtrack` | Unrestricted reported issues in one YouTrack project | `fixed`, `sync` (reader credentials) | [youtrack](youtrack.md) |
@@ -52,7 +53,7 @@ Notion, GitHub, Slack and Jira Cloud providers have been exercised only against
 synthetic APIs in the SDK's tests and through the real writer on an S3
 fixture in CI, not yet against real workspaces. Jira Data Center, Asana,
 Airtable, ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
-Confluence Data Center, Outline and BookStack tests use loopback APIs with synthetic data.
+Confluence Data Center, Outline, BookStack and HubSpot tests use loopback APIs with synthetic data.
 
 Every provider page covers setup (credentials and API scopes), the
 `settings` and `scope` keys, what becomes a document, how permissions map
@@ -115,6 +116,8 @@ Common rules for every source:
   [monday.com](monday.md#synchronized-access) and
   [YouTrack](youtrack.md#synchronized-access), a failed personal read excludes
   that reader from the result. A successful scan can revoke all grants.
+  [HubSpot](hubspot.md#synchronized-access) also requires a record-level
+  permission check. Two failed permission listings can revoke all grants.
 - Settings secrets are `{ env = "VAR" }` references, validated by the
   provider's schema (`fyrr config check`, `fyrr config schema`).
 - `fyrr writer sync --dry-run` runs the provider and validates its output
