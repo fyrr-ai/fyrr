@@ -12,6 +12,7 @@ Coda reads visible canvas pages.
 GitBook reads pages at the active space revision.
 Bitbucket reads pull requests and comments.
 Guru reads collection cards.
+Miro reads text from board items.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -157,6 +158,12 @@ def jira_dc() -> dict[str, Any]:
 
 def linear() -> dict[str, Any]:
     return _cloud_info("linear", "Linear", "Linear team issues", fixed_first=True) | {
+        "min_sdk_version": "0.1.4",
+    }
+
+
+def miro() -> dict[str, Any]:
+    return _cloud_info("miro", "Miro", "Text from items on one Miro board", fixed_first=True) | {
         "min_sdk_version": "0.1.4",
     }
 
