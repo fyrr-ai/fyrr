@@ -11,6 +11,7 @@ SharePoint reads published pages and an optional library folder.
 Outlook Calendar reads events in one calendar window.
 Outlook reads messages in one mail folder.
 HubSpot reads selected deal or company properties.
+Microsoft Teams reads posts and replies in one channel.
 Trello reads visible board cards.
 Coda reads visible canvas pages.
 Dropbox and Nextcloud read files directly inside one folder.
@@ -377,6 +378,12 @@ def servicenow() -> dict[str, Any]:
 def snowflake() -> dict[str, Any]:
     return _cloud_info(
         "snowflake", "Snowflake", "Selected columns of one Snowflake view", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def teams() -> dict[str, Any]:
+    return _cloud_info(
+        "teams", "Teams", "Posts and replies in one Microsoft Teams channel", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
 
 

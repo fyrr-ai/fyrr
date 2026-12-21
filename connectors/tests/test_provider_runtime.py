@@ -74,6 +74,7 @@ BUNDLED = [
     "slack",
     "smb",
     "snowflake",
+    "teams",
     "trello",
     "youtrack",
     "zendesk",
