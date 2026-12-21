@@ -5,7 +5,7 @@
 > - The table links setup instructions for local files, Google Drive,
 >   Notion, GitHub, Slack, Jira Cloud, Jira Data Center, Asana, Airtable,
 >   ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
->   Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, OneNote, Microsoft Teams, SharePoint, Outlook Calendar, Outlook, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, SMB, Salesforce, Dynamics 365, Discord, Discourse, Zulip, PostgreSQL, IMAP, Intercom, HubSpot and Gmail.
+>   Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, OneNote, Microsoft Teams, SharePoint, Outlook Calendar, Outlook, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, SMB, Salesforce, Dynamics 365, Discord, Discourse, MediaWiki, Zulip, PostgreSQL, IMAP, Intercom, HubSpot and Gmail.
 > - The rules every source shares, such as `sync` and `fixed` permissions,
 >   reconcile listings and [quarantine](../architecture.md#terms).
 > - For a source of your own, see [writing a provider](authoring.md).
@@ -20,7 +20,7 @@ isolated worker process starts its own host and runs the providers in it.
 The bundled providers ship in the `fyrr-connectors` package (a wheel that
 each release publishes; install the wheel of this release, not the package
 from the index) and in the `fyrr` image. The image installs the remote provider extras (`google-drive`, `notion`, `github`, `slack`, `jira`, `jira-dc`,
-`asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `onenote`, `teams`, `sharepoint`, `outlook-calendar`, `outlook`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `snowflake`, `zendesk`, `postgresql`, `s3`, `smb`, `salesforce`, `dynamics-365`, `discord`, `discourse`, `zulip`, `intercom`, `hubspot`, `gmail`, `imap`, `linear`, `monday`, `youtrack`, `confluence`,
+`asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `onenote`, `teams`, `sharepoint`, `outlook-calendar`, `outlook`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `snowflake`, `zendesk`, `postgresql`, `s3`, `smb`, `salesforce`, `dynamics-365`, `discord`, `discourse`, `mediawiki`, `zulip`, `intercom`, `hubspot`, `gmail`, `imap`, `linear`, `monday`, `youtrack`, `confluence`,
 `confluence-dc`, `outline`, `gitlab`). The `imap` extra adds no dependencies. Without the package, commands
 that need providers stop with a message that says to
 install the release's wheel, with the extras you need, into a virtual
@@ -70,6 +70,7 @@ environment and set `VIRTUAL_ENV`.
 | `dynamics-365` | Selected active Dataverse accounts | `fixed`, `sync` (personal access tokens) | [dynamics-365](dynamics-365.md) |
 | `discord` | Messages and replies in one guild text channel | `sync` (channel history permissions), `fixed` | [discord](discord.md) |
 | `discourse` | Public posts in selected topics | `fixed`, `sync` (anonymous access) | [discourse](discourse.md) |
+| `mediawiki` | Selected public MediaWiki or Wikipedia pages | `fixed`, `sync` (anonymous access) | [mediawiki](mediawiki.md) |
 | `zulip` | Messages in one Zulip channel | `sync` (subscribers with full history), `fixed` | [zulip](zulip.md) |
 | `intercom` | Public Help Center articles in one collection | `fixed`, `sync` (configured profiles, public articles only) | [intercom](intercom.md) |
 | `hubspot` | Selected properties of HubSpot deals or companies | `fixed`, `sync` (user-level tokens and beta record permissions) | [hubspot](hubspot.md) |
@@ -88,7 +89,7 @@ Notion, GitHub, Slack and Jira Cloud providers have been exercised only against
 synthetic APIs in the SDK's tests and through the real writer on an S3
 fixture in CI, not yet against real workspaces. Jira Data Center, Asana,
 Airtable, ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
-Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Outlook, Outlook Calendar, SharePoint, Microsoft Teams, OneNote, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, Salesforce, Dynamics 365, Discord, Discourse, Zulip, IMAP, Intercom, HubSpot and Gmail tests use loopback APIs with synthetic data.
+Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Outlook, Outlook Calendar, SharePoint, Microsoft Teams, OneNote, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, Salesforce, Dynamics 365, Discord, Discourse, MediaWiki, Zulip, IMAP, Intercom, HubSpot and Gmail tests use loopback APIs with synthetic data.
 SMB tests simulate protocol responses with synthetic data.
 PostgreSQL tests use synthetic query results at the driver boundary.
 
@@ -186,7 +187,8 @@ Common rules for every source:
   that reader from the result. A successful scan can revoke all grants.
   [HubSpot](hubspot.md#synchronized-access) also requires a record-level
   permission check. Two failed permission listings can revoke all grants.
-  [Discourse](discourse.md#synchronized-access) and
+  [Discourse](discourse.md#synchronized-access),
+  [MediaWiki](mediawiki.md#synchronized-access) and
   [Zendesk Help Center](zendesk.md#synchronized-access) grant a public
   principal access to matching revisions. Two failed anonymous reads can
   revoke all public grants.

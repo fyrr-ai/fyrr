@@ -58,6 +58,7 @@ BUNDLED = [
     "jira-dc",
     "linear",
     "local-files",
+    "mediawiki",
     "miro",
     "monday",
     "nextcloud",

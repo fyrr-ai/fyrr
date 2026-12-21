@@ -443,6 +443,11 @@ export const navigation = [
         "Public posts in selected topics."
       ],
       [
+        "connectors/mediawiki.md",
+        "MediaWiki and Wikipedia",
+        "Selected public pages by page ID."
+      ],
+      [
         "connectors/zulip.md",
         "Zulip",
         "Messages in one channel."
