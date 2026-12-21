@@ -228,6 +228,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [ClickUp profiles](connectors/clickup.md#synchronized-access),
 [Trello profiles](connectors/trello.md#synchronized-access),
 [Coda profiles](connectors/coda.md#synchronized-access),
+[Dropbox profiles](connectors/dropbox.md#synchronized-access),
 [GitBook profiles](connectors/gitbook.md#synchronized-access),
 [Azure DevOps profiles](connectors/azure-devops.md#synchronized-access),
 [Bitbucket Cloud profiles](connectors/bitbucket.md#synchronized-access),

@@ -280,6 +280,10 @@ doc = "docs/connectors/coda.md"
 texts = ["16 MiB per response and per page of line text."]
 
 [[limit]]
+doc = "docs/connectors/dropbox.md"
+texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
+
+[[limit]]
 doc = "docs/connectors/gitbook.md"
 texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
 

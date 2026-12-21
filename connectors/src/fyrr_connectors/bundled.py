@@ -10,6 +10,7 @@ BookStack reads published pages. Box reads files in one folder.
 HubSpot reads selected deal or company properties.
 Trello reads visible board cards.
 Coda reads visible canvas pages.
+Dropbox reads files directly inside one folder.
 GitBook reads pages at the active space revision.
 GitLab reads project issues and merge requests.
 Azure DevOps reads selected work items, wiki pages or Git files.
@@ -153,6 +154,12 @@ def discord() -> dict[str, Any]:
     return _cloud_info("discord", "Discord", "Messages in one Discord guild text channel") | {
         "min_sdk_version": "0.1.4",
     }
+
+
+def dropbox() -> dict[str, Any]:
+    return _cloud_info(
+        "dropbox", "Dropbox", "Text and optional documents in one Dropbox folder", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def gitbook() -> dict[str, Any]:

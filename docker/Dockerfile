@@ -48,7 +48,7 @@ FROM ${BINARIES} AS binaries
 
 # The connector SDK wheel and its pinned runtime requirements (uv.lock, with
 # hashes): the SDK's own and those of the bundled providers that are built
-# (documents, google-drive, notion, github, slack, jira, jira-dc, asana, azure-devops, airtable, bookstack, box, clickup, trello, coda, gitbook, bitbucket, guru, miro, zoom, servicenow, zendesk, salesforce, discord, zulip, intercom, hubspot, linear, monday, youtrack, confluence, confluence-dc, outline and gitlab extras).
+# (documents, google-drive, notion, github, slack, jira, jira-dc, asana, azure-devops, airtable, bookstack, box, clickup, trello, coda, dropbox, gitbook, bitbucket, guru, miro, zoom, servicenow, zendesk, salesforce, discord, zulip, intercom, hubspot, linear, monday, youtrack, confluence, confluence-dc, outline and gitlab extras).
 # The testkit extra and dev tools stay out.
 # The SDK is pure Python: the runtime's slim base builds it, and a builder pulls
 # no second Python image.
@@ -60,7 +60,7 @@ ENV UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
 COPY connectors /src/connectors
 RUN uv build --wheel --out-dir /dist /src/connectors \
     && uv export --project /src/connectors --frozen --no-dev --no-emit-project \
-        --extra documents --extra google-drive --extra notion --extra github --extra slack --extra jira --extra jira-dc --extra asana --extra azure-devops --extra airtable --extra bookstack --extra box --extra clickup --extra trello --extra coda --extra gitbook --extra bitbucket --extra guru --extra miro --extra zoom --extra servicenow --extra zendesk --extra salesforce --extra discord --extra zulip --extra intercom --extra hubspot --extra linear --extra monday --extra youtrack --extra confluence --extra confluence-dc --extra outline --extra gitlab \
+        --extra documents --extra google-drive --extra notion --extra github --extra slack --extra jira --extra jira-dc --extra asana --extra azure-devops --extra airtable --extra bookstack --extra box --extra clickup --extra trello --extra coda --extra dropbox --extra gitbook --extra bitbucket --extra guru --extra miro --extra zoom --extra servicenow --extra zendesk --extra salesforce --extra discord --extra zulip --extra intercom --extra hubspot --extra linear --extra monday --extra youtrack --extra confluence --extra confluence-dc --extra outline --extra gitlab \
         --format requirements-txt --output-file /dist/requirements.txt
 
 FROM ${READER_IMAGE} AS fyrr-reader
