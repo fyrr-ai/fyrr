@@ -293,6 +293,11 @@ export const navigation = [
         "Files in one folder with optional delegated Graph access checks."
       ],
       [
+        "connectors/outlook.md",
+        "Outlook",
+        "Messages in one mail folder with optional delegated Graph access checks."
+      ],
+      [
         "connectors/clickup.md",
         "ClickUp",
         "ClickUp tasks and subtasks in one List."

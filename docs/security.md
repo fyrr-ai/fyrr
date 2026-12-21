@@ -107,6 +107,7 @@ Each source is either:
   [PostgreSQL](connectors/postgresql.md#synchronized-access),
   [Box](connectors/box.md#synchronized-access),
   [OneDrive](connectors/onedrive.md#delegated-access-checks),
+  [Outlook](connectors/outlook.md#synchronized-access),
   [ClickUp](connectors/clickup.md#synchronized-access),
   [Trello](connectors/trello.md#synchronized-access),
   [Coda](connectors/coda.md#synchronized-access),

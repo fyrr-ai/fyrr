@@ -7,6 +7,7 @@ branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud and Data Center read pages.
 Airtable reads selected record fields. Outline reads published documents.
 BookStack reads published pages. Box and OneDrive read files in one folder.
+Outlook reads messages in one mail folder.
 HubSpot reads selected deal or company properties.
 Trello reads visible board cards.
 Coda reads visible canvas pages.
@@ -312,6 +313,12 @@ def postgresql() -> dict[str, Any]:
         "Selected columns from one PostgreSQL table or view",
         fixed_first=True,
         dependencies=("psycopg",),
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def outlook() -> dict[str, Any]:
+    return _cloud_info(
+        "outlook", "Outlook", "Messages in one Outlook mail folder", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
 
 
