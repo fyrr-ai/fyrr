@@ -1214,10 +1214,20 @@ impl PreparedReader {
                 && self.namespace.config.automatic_vector_probes();
             return Some(plan);
         }
+        self.filtered_plan(maps, eligible, shortlist)
+    }
+
+    fn filtered_plan(
+        &self,
+        maps: &[PartitionMap],
+        eligible: usize,
+        shortlist: usize,
+    ) -> Option<ProbePlan> {
+        let published = self.published();
         ProbePlan::filtered(
             maps,
             eligible as u64,
-            nprobes,
+            self.namespace.config.vector_nprobes(),
             shortlist,
             published.embedding().dimensions,
             published.settings().dense_element,
@@ -1225,8 +1235,7 @@ impl PreparedReader {
         )
     }
 
-    /// The nearest rows by the built-in vector, and whether the vector index found the rows: not an
-    /// exact scan, which a selective filter or a missing index brings about.
+    /// The nearest rows by the built-in vector, and whether the vector index found them.
     pub(crate) async fn dense_traced(
         &self,
         vector: &[f32],
@@ -1257,6 +1266,55 @@ impl PreparedReader {
             exact,
             page.map_or(Rescore::Window, |p| p.rescore),
         );
+        // A sparse grant can cost less to scan than to probe even without
+        // a request filter. Keep cold reads, tuned walks and batches on
+        // their original paths. A batch has reserved only its rescore pool.
+        if let Some(plan) = &probes
+            && self.current.filter.is_none()
+            && self.current.response_claim.is_none()
+            && self.generation_state == GenerationState::WarmReady
+            && self.generation.reservation.warm()
+            && self.namespace.config.automatic_vector_probes()
+            && !self.unrestricted()
+            && exact_scan_bound(eligible as u64).is_ok()
+            && let Some(maps) = admission.maps.as_deref()
+            && self.filtered_plan(maps, eligible, plan.shortlist).is_none()
+            && self.can_replay_vectors()
+            && self.grant_scan_fits(eligible)?
+        {
+            let start = Instant::now();
+            let settings = self.published().settings();
+            let (batches, replay) = self.grant_vectors(eligible).await?;
+            let mut rows = self
+                .score_batches(
+                    batches,
+                    None,
+                    embedding::query_array(vector, settings.dense_element),
+                    embedding::distance_type(settings.dense_metric),
+                    start,
+                    replay,
+                )
+                .await?
+                .rows;
+            let wanted = k.min(eligible);
+            if rows.len() != eligible {
+                return Err(SearchResultInvalid);
+            }
+            let cutoff = rows
+                .select_nth_unstable_by(wanted - 1, |a, b| a.1.total_cmp(&b.1))
+                .1
+                .1;
+            rows.retain(|(_, distance)| distance.total_cmp(&cutoff).is_le());
+            // A tie beyond the key budget needs the usual bounded walk.
+            if rows.len() <= k * RESCORE_MAXIMUM {
+                let lane = self.dense_lane(rows, wanted, page).await?;
+                Self::stage_time(telemetry, "dense_refinement", start);
+                telemetry.dense_candidates_fetched += eligible as u64;
+                telemetry.unindexed_rows_scanned +=
+                    selected_unindexed(&admission.unindexed, self.selected_rows());
+                return Ok((lane, false));
+            }
+        }
         let has_index = self
             .generation
             .publication
@@ -1502,13 +1560,45 @@ impl PreparedReader {
                 .map_err(|_| StorageUnavailable)
         }))
         .await?;
-        // All scans share one scoring window.
+        self.score_batches(
+            futures::stream::select_all(streams).map_err(|_| StorageUnavailable),
+            score_only,
+            key,
+            metric,
+            sparse_start,
+            None,
+        )
+        .await
+    }
+
+    async fn score_batches(
+        &self,
+        batches: impl futures::Stream<Item = Result<RecordBatch>> + Unpin,
+        score_only: Option<&RowAddrMask>,
+        key: arrow_array::ArrayRef,
+        metric: lance_linalg::distance::DistanceType,
+        sparse_start: Instant,
+        replay: Option<Arc<filtered_vectors::Replay>>,
+    ) -> Result<SparseScores> {
+        // Only replay uses already resident batches. Share compute threads
+        // with active and queued requests. Keep decoded scans at two batches.
+        let width = if replay.is_some() {
+            let demand = self
+                .current
+                .execution_slot
+                .as_ref()
+                .map_or(1, |s| s.demand().0);
+            (lance_core::utils::tokio::get_num_compute_intensive_cpus() / demand)
+                .clamp(1, MAX_SPARSE_WORKERS)
+        } else {
+            2
+        };
         let mut read_us = 0;
-        let mut batches = futures::stream::select_all(streams)
-            .map_err(|_| StorageUnavailable)
+        let mut batches = batches
             .map_ok(|batch| {
                 read_us = micros(sparse_start.elapsed());
                 let key = key.clone();
+                let pin = replay.clone();
                 async move {
                     let batch = if let Some(mask) = score_only {
                         let keep = arrow_array::BooleanArray::from_iter(
@@ -1523,20 +1613,43 @@ impl PreparedReader {
                         batch
                     };
                     let start = Instant::now();
-                    let batch =
-                        lance_index::vector::flat::compute_distance(key, metric, "vector", batch)
-                            .await
-                            .map_err(|_| StorageUnavailable)?;
-                    Ok((batch, micros(start.elapsed())))
+                    let (rows, distances) = if let Some(pin) = pin {
+                        // Replay is pure CPU work. Keep the claim in the
+                        // work item even if the request is cancelled.
+                        lance_core::utils::tokio::spawn_cpu(move || {
+                            let _pin = pin;
+                            let vectors = column::<arrow_array::FixedSizeListArray>(
+                                &batch,
+                                "vector",
+                                SearchResultInvalid,
+                            )?;
+                            if vectors.null_count() != 0 {
+                                return Err(SearchResultInvalid);
+                            }
+                            let distances = metric
+                                .batch(key.as_ref(), vectors)
+                                .map_err(|_| StorageUnavailable)?;
+                            Ok((ids(&batch)?.clone(), distances))
+                        })
+                        .await?
+                    } else {
+                        let batch = lance_index::vector::flat::compute_distance(
+                            key, metric, "vector", batch,
+                        )
+                        .await
+                        .map_err(|_| StorageUnavailable)?;
+                        let distances =
+                            column::<Float32Array>(&batch, "_distance", SearchResultInvalid)?;
+                        (ids(&batch)?.clone(), distances.clone())
+                    };
+                    Ok((rows, distances, micros(start.elapsed())))
                 }
             })
-            .try_buffered(2);
+            .try_buffered(width);
         let mut ranked = Vec::new();
         let mut score_us = 0;
-        while let Some((batch, elapsed)) = batches.try_next().await? {
+        while let Some((row_ids, distances, elapsed)) = batches.try_next().await? {
             score_us += elapsed;
-            let row_ids = ids(&batch)?;
-            let distances = column::<Float32Array>(&batch, "_distance", SearchResultInvalid)?;
             ranked.extend(
                 row_ids
                     .values()

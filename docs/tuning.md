@@ -657,6 +657,16 @@ before rolling out changes. The example values are illustrative.
 
 #### Callers who read few rows
 
+With automatic probes, a warm reader can score every vector the caller
+may read when the estimated scan costs less than probing the index. This
+also works without a request filter for a single query with at most
+100,000 eligible rows whose vectors the reader estimates will fit in the
+cache. The first query can take longer while the reader
+loads those vectors from its local mirror. Later queries can reuse the
+vectors within the authorization cache budget. Each query checks the
+current publication and permissions. Large ties can still require the
+index walk below.
+
 A caller's rows are spread over many partitions, so the `nprobes` nearest
 partitions that hold any of them may hold only a few. The dense lane therefore
 keeps searching partitions in order of distance, skipping those without a row

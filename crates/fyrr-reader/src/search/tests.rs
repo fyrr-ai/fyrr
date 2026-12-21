@@ -1856,29 +1856,150 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
     assert_eq!(widened_t.dense_tie_bound_hits, 1);
     assert!(widened.iter().all(|id| *id < 300));
 
-    // Without an early stop, all 512 rows tie at squared distance
-    // 1.5625. The first 300 must trigger a second pass.
+    // With fixed probes and no early stop, all 512 rows tie at squared
+    // distance 1.5625. The first 300 must trigger a second pass.
+    Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
+        .reader
+        .nprobes = Some(256);
+    let tied = axis(2, -0.75, None);
+    let page = Some(dense::DensePage {
+        key_source: Some("s"),
+        rescore: dense::Rescore::Hybrid,
+        defer_standalone: None,
+    });
+    let mut telemetry = Telemetry::default();
+    let (lane, indexed) = reader
+        .dense_traced(&tied, 75, false, page, &mut telemetry)
+        .await
+        .unwrap();
+    assert!(indexed);
+    let expected = lane.keys().unwrap();
+    assert_eq!(expected.len(), 75);
+    assert_eq!(telemetry.dense_candidates_fetched, 300 + 512);
+    assert_eq!(telemetry.dense_tie_bound_hits, 0);
+    // Automatic routing must resolve the tie by logical key on a busy
+    // slot, with no free cache bytes, on the first fill and on replay.
     Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
         .reader
         .nprobes = None;
+    let (vectors, budget) = {
+        let cache = reader.namespace.admission_cache.lock().unwrap();
+        (cache.vectors.clone(), cache.budget.clone())
+    };
+    // Neither a partially warm mirror nor a grant that can never fit
+    // should start a scan. Temporary pressure below must not change routes.
+    for cold in [true, false] {
+        let mut probe = reader.request();
+        if cold {
+            probe.generation_state = GenerationState::Serving;
+        } else {
+            // The vectors, IDs and two batches fit, but the masks do not.
+            Arc::make_mut(&mut probe.namespace).vector_capacity = 512 * (8 * 4 + 8) + 2 * 1024;
+        }
+        let (_, indexed) = probe
+            .dense_traced(&tied, 75, false, page, &mut Telemetry::default())
+            .await
+            .unwrap();
+        assert!(indexed, "cold {cold}");
+        assert!(vectors.try_read().unwrap().is_none());
+    }
+    let before = searched();
+    for pass in 0..4 {
+        let _busy = (pass == 0).then(|| vectors.try_write().unwrap());
+        let _full = (pass == 1).then(|| {
+            budget
+                .try_acquire_many(budget.available_permits().try_into().unwrap())
+                .unwrap()
+        });
+        let mut telemetry = Telemetry::default();
+        let (lane, indexed) = reader
+            .dense_traced(&tied, 75, false, page, &mut telemetry)
+            .await
+            .unwrap();
+        assert!(!indexed, "pass {pass}");
+        assert_eq!(telemetry.dense_candidates_fetched, 512);
+        if pass != 0 {
+            assert_eq!(vectors.try_read().unwrap().is_some(), pass >= 2);
+        }
+        let hit = |r: &Candidate| (r.row_id, r.score.to_bits());
+        assert!(
+            lane.keys()
+                .unwrap()
+                .iter()
+                .map(hit)
+                .eq(expected.iter().map(hit))
+        );
+    }
+    assert_eq!(searched(), before);
+
+    // Pause the first read after a batch. Joining must not expose that
+    // batch before the complete mask is checked, or start a second scan.
+    for cancel in [true, false] {
+        *vectors.try_write().unwrap() = None;
+        let (mut owner, _) = reader.grant_vectors(512).await.unwrap();
+        let first = owner.try_next().await.unwrap().unwrap();
+        let mut joined = Box::pin(reader.grant_vectors(512));
+        assert!(futures::poll!(&mut joined).is_pending());
+        let mut abandoned = Box::pin(reader.grant_vectors(512));
+        assert!(futures::poll!(&mut abandoned).is_pending());
+        drop(abandoned);
+        // A new publication or a new grant must proceed even while this
+        // caller keeps the original scan paused. Equal row values are not
+        // evidence of the same grant.
+        let mut other = reader.request();
+        if cancel {
+            other.manifest = Arc::new((*reader.manifest).clone());
+        } else {
+            other.admit_synthetic_rows((**reader.selected_rows()).clone());
+        }
+        let (independent, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), other.grant_vectors(512))
+                .await
+                .unwrap()
+                .unwrap();
+        drop(independent);
+        if !cancel {
+            while owner.try_next().await.unwrap().is_some() {}
+        }
+        drop(owner);
+        let (batches, _) = joined.await.unwrap();
+        let batches: Vec<_> = batches.try_collect().await.unwrap();
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            512
+        );
+        assert_eq!(Arc::ptr_eq(first.column(0), batches[0].column(0)), !cancel);
+    }
+
+    // Cancelling a fill leaves the active slot empty. Its successor must
+    // remain joinable and must not displace the other cached grant.
+    let saved = vectors.try_read().unwrap().as_ref().unwrap().batches[0].clone();
+    let mut other = reader.request();
+    other.admit_synthetic_rows(RowAddrMask::from_allowed((512..1024).collect()));
+    let (owner, _) = other.grant_vectors(512).await.unwrap();
+    let mut retry = Box::pin(other.grant_vectors(512));
+    assert!(futures::poll!(&mut retry).is_pending());
+    drop(owner);
+    let (mut filling, _) = retry.await.unwrap();
+    let mut late = Box::pin(other.grant_vectors(512));
+    assert!(futures::poll!(&mut late).is_pending());
+    while filling.try_next().await.unwrap().is_some() {}
+    drop(late.await.unwrap());
+    let (mut original, _) = reader.grant_vectors(512).await.unwrap();
+    let replay = original.try_next().await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(saved.column(0), replay.column(0)));
+    drop(original);
+
+    // With a smaller window the tie exceeds the key budget. Keep the
+    // bounded index walk and its unresolved-tie signal.
     let mut telemetry = Telemetry::default();
-    let (lane, _) = reader
-        .dense_traced(
-            &axis(2, -0.75, None),
-            75,
-            false,
-            Some(dense::DensePage {
-                key_source: Some("s"),
-                rescore: dense::Rescore::Hybrid,
-                defer_standalone: None,
-            }),
-            &mut telemetry,
-        )
+    let (lane, indexed) = reader
+        .dense_traced(&tied, 10, false, page, &mut telemetry)
         .await
         .unwrap();
-    assert_eq!(lane.keys().unwrap().len(), 75);
-    assert_eq!(telemetry.dense_candidates_fetched, 300 + 512);
-    assert_eq!(telemetry.dense_tie_bound_hits, 0);
+    assert!(indexed);
+    assert_eq!(lane.keys().unwrap().len(), 10);
+    assert_eq!(telemetry.dense_tie_bound_hits, 1);
 }
 
 #[test]
@@ -3253,6 +3374,7 @@ async fn synthetic_reader_in(
         NativeSession::acquire(preparation_budget.clone(), (0, 0), 0, None, "").unwrap();
     let query_embeddings = embedding::QueryEmbeddings::new(&config.embedding, pool).unwrap();
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let cache = AuthorizationCache::default();
     PreparedReader {
         test_hooks: Arc::default(),
         current: RequestState::default(),
@@ -3281,7 +3403,10 @@ async fn synthetic_reader_in(
             head_cache: HeadCache::new(&config),
             policy_cache: Default::default(),
             identity_cache: Default::default(),
-            admission_cache: Arc::default(),
+            vector_slot: Arc::downgrade(&cache.vectors),
+            vector_capacity: cache.max_bytes / 2,
+            vector_fill: Arc::default(),
+            admission_cache: Arc::new(std::sync::Mutex::new(cache)),
         }),
         dataset,
         manifest,

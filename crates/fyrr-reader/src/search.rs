@@ -96,6 +96,10 @@ pub(crate) struct NamespaceResources {
     pub(crate) policy_cache: ArtifactCache<PolicyArtifact>,
     pub(crate) identity_cache: ArtifactCache<IndexedIdentity>,
     pub(crate) admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
+    // Replay the active selection without competing with subject admission.
+    vector_slot: std::sync::Weak<tokio::sync::RwLock<Option<filtered_vectors::Vectors>>>,
+    vector_capacity: usize,
+    vector_fill: Arc<std::sync::Mutex<Option<filtered_vectors::GrantFill>>>,
 }
 
 /// A scalar filter can be replayed as SQL. A text match can only be
