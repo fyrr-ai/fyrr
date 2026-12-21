@@ -541,6 +541,7 @@ mod providers {
             "snowflake",
             "teams",
             "trello",
+            "web",
             "youtrack",
             "zendesk",
             "zoom",

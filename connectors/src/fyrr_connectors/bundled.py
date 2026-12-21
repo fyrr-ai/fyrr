@@ -38,6 +38,7 @@ Salesforce reads selected records and fields.
 Dynamics 365 reads selected active Dataverse accounts.
 Discord reads guild text channel messages.
 Discourse reads public posts in selected topics.
+Web reads selected public HTML pages.
 RSS reads the current items of one RSS or Atom feed.
 MediaWiki reads selected public pages.
 Zulip reads channel messages.
@@ -413,6 +414,12 @@ def trello() -> dict[str, Any]:
         "trello", "Trello", "Visible cards on one Trello board", fixed_first=True
     ) | {
         "min_sdk_version": "0.1.4",
+    }
+
+
+def web() -> dict[str, Any]:
+    return _cloud_info("web", "Web", "Selected public HTML pages on one site", fixed_first=True) | {
+        "min_sdk_version": "0.1.4"
     }
 
 

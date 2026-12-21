@@ -1,0 +1,250 @@
+"""Anonymous page snapshots through the installed Web provider."""
+
+from dataclasses import asdict
+from itertools import product
+
+import pytest
+from fake_http import Answer, JsonHandler, Serving
+
+from fyrr_connectors import SDK_VERSION, ConfigError, runtime, testkit
+from fyrr_connectors.web.config import Scope, Settings
+
+
+@pytest.fixture
+def site():
+    calls = []
+    replies: dict[str, Answer | list[Answer]] = {}
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            auth = ("Authorization", "Proxy-Authorization", "Cookie")
+            calls.append(
+                (self.path, self.headers["User-Agent"], any(h in self.headers for h in auth))
+            )
+            reply = replies.get(self.path, (404, b"", {}))
+            status, body, headers = reply.pop(0) if isinstance(reply, list) else reply
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+    with Serving(Handler) as server:
+
+        def run(*paths, kind="content"):
+            return testkit.run_sync(
+                "web",
+                kind,
+                settings={"api_endpoint": server.endpoint},
+                scope={"paths": list(paths)},
+                readers=["grp:research"],
+            )
+
+        yield run, replies, calls, server.endpoint
+
+
+def test_selected_pages(site, monkeypatch):
+    monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda url: ("user", "password"))
+    monkeypatch.setattr(
+        "requests.sessions.get_environ_proxies", lambda *a, **k: pytest.fail("proxy")
+    )
+    run, replies, calls, origin = site
+    page = """<html><head><meta charset="utf-8"><title> Čas &amp; 東京 </title>
+        <base href="https://elsewhere.example/"><style>hidden</style></head>
+        <body><h1>Úvod</h1><p>🦊 <a href="/more">A&amp;B</a></p>
+        <script>hidden</script><noscript>hidden</noscript><template>hidden</template>
+        <div hidden><div>hidden</div>still hidden</div><img hidden src="/logo">
+        <p aria-hidden="TRUE">hidden</p><p style="color:red; DISPLAY: none!important">hidden</p>
+        <span data-nosnippet>hidden</span><div style="visibility:hidden">hidden</div>
+        <div hidden/>hidden</div><iframe>hidden</iframe>
+        <svg><title>hidden</title></svg><svg/><p>End</p></body></html>"""
+    # Split the first UTF-8 character across the transport's 64 KiB reads.
+    body = page.encode()
+    padding = (64 << 10) - 1 - body.index("Č".encode())
+    replies["/"] = (
+        200,
+        b" " * padding + body,
+        {"Content-Type": 'Text/HTML; Charset="UTF-8"', "Set-Cookie": "id=1; Path=/"},
+    )
+    path = "/docs/%C4%8Das/"
+    replies[path] = (
+        200,
+        b'<meta name="robots" content="nofollow, max-image-preview:none"><p>Notes</p>',
+        {"Content-Type": "text/html"},
+    )
+    result = run("/", "/docs/čas/")
+    first, second = result.documents[0]["body"]["changes"]
+    assert first["root_id"] == "web:/"
+    assert first["readers"] == ["grp:research"]
+    assert first["metadata"] == {
+        "title": "Čas & 東京",
+        "source_uri": origin + "/",
+        "source_type": "web-page",
+        "labels": [],
+    }
+    assert first["sections"][0]["text"] == "Čas & 東京\n\nÚvod\n🦊 A&B\nEnd"
+    assert second["metadata"]["source_uri"] == origin + path
+    assert second["sections"][0]["text"] == "/docs/čas/\n\nNotes"
+    assert calls == [(p, f"FyrrBot/{SDK_VERSION}", False) for p in ("/", path)]
+
+
+def test_robots_exclude_pages_from_content_and_listing(site):
+    run, replies, _, _ = site
+    html = {"Content-Type": "text/html"}
+    replies["/a"] = (200, b"private", {**html, "X-Robots-Tag": "index, FyrrBot: NoIndex"})
+    replies["/b"] = (200, b'private<meta name="ROBOTS" content="none">', html)
+    replies["/c"] = (200, b'<meta name="fyrrbot" content="follow, nosnippet">private', html)
+    replies["/d"] = (200, b"<p>public</p>", html)
+    replies["/e"] = (200, b"private", {**html, "x-robots-tag": "max-snippet: 0"})
+    replies["/f"] = (200, b'<meta name="robots" content="noarchive">private', html)
+    paths = list(replies)
+    (change,) = run(*paths).documents[0]["body"]["changes"]
+    assert change["root_id"] == "web:/d"
+    listing = run(*paths, kind="reconcile").documents[-1]["body"]
+    assert listing["complete"] and listing["root_ids"] == ["web:/d"]
+
+
+def test_invalid_page_aborts_listing(site):
+    run, replies, calls, _ = site
+    html = {"Content-Type": "text/html"}
+    for answer, error in [
+        ((302, b"", {"Location": "/other"}), "http_failure"),
+        ((307, b"", {"Location": "//127.0.0.1:1/other"}), "http_failure"),
+        ((404, b"", {}), "http_failure"),
+        ((206, b"page", html), "http_failure"),
+        ((200, b"page", {**html, "Content-Range": "bytes 0-3/8"}), "web_page_invalid"),
+        ((200, b"page", {**html, "Content-Encoding": "unknown"}), "web_page_invalid"),
+        ((200, b"a\0b", html), "web_page_invalid"),
+        ((200, b"page", {"Content-Type": "text/htmlx"}), "web_content_type_invalid"),
+        ((200, b"page", {"Content-Type": "text/html; charset=latin1"}), "web_content_type_invalid"),
+        ((200, b'<meta charset="latin1">page', html), "web_charset_invalid"),
+        (
+            (
+                200,
+                b'<meta http-equiv="Content-Type" content="text/html; charset=utf-16">page',
+                html,
+            ),
+            "web_content_type_invalid",
+        ),
+        ((200, b"\xff", html), "web_charset_invalid"),
+        ((200, b"hi<div hidden>text", html), "web_page_invalid"),
+        ((200, b"hi<template/>hidden", html), "web_page_invalid"),
+        ((200, b"hi<div hidden/>hidden", html), "web_page_invalid"),
+        ((200, b"<title>Title</title>", html), "web_page_invalid"),
+    ]:
+        replies["/"] = answer
+        with pytest.raises(ValueError, match=f"^{error}$"):
+            run("/", kind="reconcile")
+    assert all(path == "/" for path, _, _ in calls)
+
+
+def test_one_origin_and_unique_absolute_paths():
+    Settings.parse({"api_endpoint": "https://docs.example.org:8443"})
+    for origin in (
+        "http://example.org",
+        "http://127.0.0.1",
+        "https://docs.localhost",
+        "https://example.org:0",
+        "https://user@example.org",
+        "https://example.org/",
+        "https://example.org:65536",
+        "https://example.org\n",
+        "https://example.org?x",
+        "https://example.org#x",
+        "https://example.org\\other",
+        "https://127.0.0.1",
+    ):
+        with pytest.raises(ConfigError, match="api_endpoint"):
+            Settings.parse({"api_endpoint": origin})
+    Scope.parse({"paths": ["/a" + "č" * 253]})
+    for paths in (
+        [],
+        ["/", "/"],
+        [f"/{n}" for n in range(257)],
+        ["https://other.example"],
+        ["//other.example"],
+        ["/\\other"],
+        ["/%2e%2e/page"],
+        ["/a/../b"],
+        ["/."],
+        ["/?x"],
+        ["/#x"],
+        ["/\n"],
+        ["/" + "č" * 254],
+    ):
+        with pytest.raises(ConfigError, match="paths"):
+            Scope.parse({"paths": paths})
+
+
+def test_public_revisions(site):
+    _, replies, calls, origin = site
+    html = {"Content-Type": "text/html"}
+    views = {
+        "original": (200, b"One", html),
+        "edited": (200, b"Two", html),
+        "excluded": (200, b"One", {**html, "X-Robots-Tag": "noindex"}),
+        "failed": (403, b"", {}),
+        "malformed": (200, b"One<div hidden>", html),
+    }
+    replies["/"] = (200, b"Home", html)
+
+    def source(known, *states):
+        replies["/page"] = [views[state] for state in states]
+        chunks = iter([list(known.items())])
+        return runtime.open_connector(
+            {
+                "source_id": "docs",
+                "provider": "web",
+                "permissions": "sync",
+                "settings": {"api_endpoint": origin},
+                "scope": {"paths": ["/", "/page"]},
+                "limits": asdict(testkit.DEFAULT_LIMITS),
+            },
+            revision_view=(
+                lambda roots: {key: known[key] for key in roots},
+                lambda: next(chunks, []),
+            ),
+        )
+
+    home, page = "web:/", "web:/page"
+    indexed = {}
+    for state in ("original", "edited"):
+        rows = next(source({}, state).content(None)).changes.to_pylist()
+        assert all(
+            not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
+            for row in rows
+        )
+        indexed[state] = {row["root_id"]: row["source_revision"] for row in rows}
+
+    def visible(view, published):
+        if view in ("failed", "malformed"):
+            return set()
+        return {home, page} if view == published else {home}
+
+    for published, left, right in product(indexed, views, views):
+        known = indexed[published]
+        scan = source(known, left, right)
+        expected = visible(left, published)
+        if expected != visible(right, published):
+            with pytest.raises(ValueError, match="unstable_permissions"):
+                next(scan.permissions(None))
+        else:
+            grants = next(scan.permissions(None)).documents
+            assert [grant.root_id for grant in grants] == [home, page]
+            for grant in grants:
+                allowed = grant.root_id in expected
+                assert grant.readers == (("usr:public:docs",) if allowed else ())
+                proof = f"fyrr:proof:v1:{known[grant.root_id]}:"
+                assert grant.permission_revision.startswith(proof) == allowed
+        assert not replies["/page"]
+
+    known = indexed["original"]
+    for state, users in (("original", ["public:docs"]), ("failed", [])):
+        members = next(source(known, state, state).members(None))
+        assert [user.id for user in members.users] == users
+    assert not any(auth for _, _, auth in calls)
+    with pytest.raises(ValueError, match="unstable_snapshot"):
+        next(source(known, "excluded", "original").content(None))
+    [change] = next(source(known, "excluded", "excluded").content(None)).changes.to_pylist()
+    assert (change["op"], change["root_id"]) == ("delete", page)

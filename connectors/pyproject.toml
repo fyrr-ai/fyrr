@@ -69,6 +69,7 @@ smb = ["smbprotocol>=1.15,<2"]
 snowflake = ["requests>=2.32,<3"]
 teams = ["requests>=2.32,<3"]
 trello = ["requests>=2.32,<3"]
+web = ["requests>=2.32,<3"]
 youtrack = ["requests>=2.32,<3"]
 zendesk = ["requests>=2.32,<3"]
 zoom = ["requests>=2.32,<3"]
@@ -128,6 +129,7 @@ outlook = "fyrr_connectors.bundled:outlook"
 outlook-calendar = "fyrr_connectors.bundled:outlook_calendar"
 teams = "fyrr_connectors.bundled:teams"
 trello = "fyrr_connectors.bundled:trello"
+web = "fyrr_connectors.bundled:web"
 youtrack = "fyrr_connectors.bundled:youtrack"
 zendesk = "fyrr_connectors.bundled:zendesk"
 zoom = "fyrr_connectors.bundled:zoom"

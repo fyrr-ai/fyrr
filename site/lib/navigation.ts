@@ -453,6 +453,11 @@ export const navigation = [
         "Current items in one public feed."
       ],
       [
+        "connectors/web.md",
+        "Web",
+        "Selected public HTML pages on one site."
+      ],
+      [
         "connectors/zulip.md",
         "Zulip",
         "Messages in one channel."
