@@ -105,6 +105,7 @@ Each source is either:
   [Airtable](connectors/airtable.md#synchronized-access),
   [BookStack](connectors/bookstack.md#synchronized-access),
   [ClickUp](connectors/clickup.md#synchronized-access),
+  [Trello](connectors/trello.md#synchronized-access),
   [Linear](connectors/linear.md#synchronized-access),
   [monday.com](connectors/monday.md#synchronized-access)
   and [YouTrack](connectors/youtrack.md#synchronized-access) report configured

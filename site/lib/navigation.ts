@@ -283,6 +283,11 @@ export const navigation = [
         "ClickUp tasks and subtasks in one List."
       ],
       [
+        "connectors/trello.md",
+        "Trello",
+        "Visible open cards on one board."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."

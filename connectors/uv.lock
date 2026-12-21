@@ -498,6 +498,9 @@ slack = [
 testkit = [
     { name = "jsonschema" },
 ]
+trello = [
+    { name = "requests" },
+]
 youtrack = [
     { name = "requests" },
 ]
@@ -540,9 +543,10 @@ requires-dist = [
     { name = "requests", marker = "extra == 'notion'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'outline'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'trello'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'youtrack'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bookstack", "clickup", "confluence", "confluence-dc", "hubspot", "linear", "monday", "outline", "youtrack"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bookstack", "clickup", "confluence", "confluence-dc", "hubspot", "linear", "monday", "outline", "trello", "youtrack"]
 
 [package.metadata.requires-dev]
 dev = [
