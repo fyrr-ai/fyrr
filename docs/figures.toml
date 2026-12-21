@@ -247,6 +247,10 @@ doc = "docs/connectors/github.md"
 texts = ["Responses are capped at 16 MiB; 10,000 pages per feed"]
 
 [[limit]]
+doc = "docs/connectors/discord.md"
+texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
+
+[[limit]]
 doc = "docs/connectors/google-drive.md"
 texts = [
   "it also limits address space to 768 MiB and CPU time to 15 seconds.",

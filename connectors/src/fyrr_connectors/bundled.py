@@ -19,6 +19,7 @@ Zoom reads cloud recording transcripts.
 ServiceNow reads knowledge articles, incidents and comments.
 Zendesk reads public Help Center articles or tickets and public replies.
 Salesforce reads selected records and fields.
+Discord reads guild text channel messages.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -137,6 +138,12 @@ def confluence_dc() -> dict[str, Any]:
         "Confluence Data Center pages in one space",
         fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
+
+
+def discord() -> dict[str, Any]:
+    return _cloud_info("discord", "Discord", "Messages in one Discord guild text channel") | {
+        "min_sdk_version": "0.1.4",
+    }
 
 
 def gitbook() -> dict[str, Any]:
