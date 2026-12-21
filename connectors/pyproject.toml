@@ -45,6 +45,7 @@ google-calendar = ["requests>=2.32,<3"]
 google-chat = ["requests>=2.32,<3"]
 guru = ["requests>=2.32,<3"]
 hubspot = ["requests>=2.32,<3"]
+imap = []
 intercom = ["requests>=2.32,<3"]
 linear = ["requests>=2.32,<3"]
 miro = ["requests>=2.32,<3"]
@@ -86,6 +87,7 @@ google-calendar = "fyrr_connectors.bundled:google_calendar"
 gmail = "fyrr_connectors.bundled:gmail"
 guru = "fyrr_connectors.bundled:guru"
 hubspot = "fyrr_connectors.bundled:hubspot"
+imap = "fyrr_connectors.bundled:imap"
 intercom = "fyrr_connectors.bundled:intercom"
 jira = "fyrr_connectors.bundled:jira"
 jira-dc = "fyrr_connectors.bundled:jira_dc"

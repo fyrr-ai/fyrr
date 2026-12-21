@@ -135,6 +135,8 @@ Each source is either:
   that reader from a successful scan. [Confluence Cloud](connectors/confluence.md#page-permissions)
   checks effective page access for configured accounts. Only users with
   access to at least one matching page appear in its member snapshot.
+  [IMAP](connectors/imap.md#synchronized-access) requires a separate password
+  per reader for the same login and a complete read of matching revisions.
   [HubSpot](connectors/hubspot.md#synchronized-access) requires both user-level
   reads and record-level `VIEW`. An unavailable permission listing can revoke
   all grants after two agreeing passes.

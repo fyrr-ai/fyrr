@@ -1,0 +1,174 @@
+"""Read one IMAP mailbox over verified TLS without changing message flags."""
+
+import imaplib
+import re
+import ssl
+from collections.abc import Iterator
+from email import policy
+from email.message import MIMEPart
+from email.parser import BytesParser
+from urllib.parse import quote
+
+from .._delegated import DelegatedSnapshot
+from .._html import text
+from .._snapshot import MAX_ENTRIES, Document
+from .config import Scope, Settings
+
+
+class _Session(imaplib.IMAP4_SSL):
+    expect_body = False
+
+    def checked(self, result):
+        # imaplib drops untagged warnings when it starts the next command.
+        if {"NO", "BAD"} & self.untagged_responses.keys():
+            raise ValueError("imap_read_failed")
+        return result
+
+    def read(self, size: int) -> bytes:
+        # imaplib calls read for literals before returning the FETCH result.
+        if not self.expect_body or size > 16 << 20:
+            # There is no command boundary to log out at with an unread literal.
+            self.state = "LOGOUT"
+            self.shutdown()
+            raise ValueError("imap_literal_limit")
+        self.expect_body = False
+        return super().read(size)
+
+
+def _number(value: bytes) -> bool:
+    return bool(re.fullmatch(rb"[1-9][0-9]{0,9}", value)) and int(value) <= 0xFFFFFFFF
+
+
+def _uids(client, count: int) -> list[bytes]:
+    match client.checked(client.uid("SEARCH", None, "ALL")):
+        case "OK", [bytes(result)]:
+            ids = result.split(b" ") if result else []
+            if len(ids) == count and len(set(ids)) == count and all(map(_number, ids)):
+                return sorted(ids, key=int)
+    raise ValueError("imap_search_invalid")
+
+
+def _fetch(client, uid: bytes, sequence: int) -> bytes | None:
+    client.expect_body = True
+    match client.checked(client.uid("FETCH", uid, "(UID FLAGS BODY.PEEK[])")):
+        case "OK", [(bytes(header), bytes(raw)), bytes(tail)]:
+            pass
+        case _:
+            raise ValueError("imap_fetch_invalid")
+    # Servers can put UID and FLAGS before or after the body literal.
+    marker = b"BODY[] {" + str(len(raw)).encode() + b"}"
+    if not header.upper().endswith((b" " + marker, b"(" + marker)):
+        raise ValueError("imap_fetch_invalid")
+    fields = header[: -len(marker)].rstrip() + tail
+    identity = b"UID " + uid
+    flags = rb"FLAGS \(([^()]*)\)"
+    attrs = identity + b" " + flags + b"|" + flags + b" " + identity
+    found = re.fullmatch(rb"([1-9][0-9]*) \( *(?:" + attrs + rb")\)", fields, re.I)
+    if not found or found[1] != str(sequence).encode():
+        raise ValueError("imap_fetch_invalid")
+    values = found[2] if found[2] is not None else found[3]
+    if {b"\\draft", b"\\deleted"}.intersection(values.lower().split()):
+        return None
+    return raw
+
+
+def _body(part: MIMEPart) -> tuple[str, str] | None:
+    if (
+        len(part.get_all("Content-Type", [])) > 1
+        or part.get_filename() is not None
+        or len(part.get_all("Content-Disposition", [])) > 1
+        or part.get_content_disposition() not in (None, "inline")
+    ):
+        return None
+    kind = part.get_content_type()
+    if kind.startswith("multipart/"):
+        fallback = None
+        for child in part.iter_parts():
+            body = _body(child)
+            if body:
+                if kind != "multipart/alternative" or body[0] == "text/plain":
+                    return body
+                fallback = body
+        return fallback
+    if kind in ("text/plain", "text/html"):
+        value = part.get_content(errors="strict")
+        return kind, text(value) if kind == "text/html" else value
+    return None
+
+
+def _render(raw: bytes) -> tuple[str, str]:
+    # Only a complete, verified FETCH can become a quarantined document.
+    try:
+        message = BytesParser(policy=policy.strict).parsebytes(raw)
+        title = str(message.get("Subject", "")).strip() or "(No subject)"
+        body = _body(message)
+        content = body[1] if body else ""
+        # Some codecs can produce lone surrogates even with strict decoding.
+        title.encode("utf-8")
+        content.encode("utf-8")
+        return title, content
+    except (MemoryError, OSError, ImportError):
+        raise
+    except Exception:
+        # MIME parsers and message-selected codecs have no common error type.
+        return "(No subject)", "\0"
+
+
+class IMAP(DelegatedSnapshot[Settings, Scope]):
+    Settings = Settings
+    Scope = Scope
+
+    def documents(self) -> Iterator[Document]:
+        settings = self.context.settings
+        password = settings.password.reveal()
+        mailbox = self.context.scope.mailbox
+        if any(
+            c in value
+            for value in (settings.host, settings.username, password, mailbox)
+            for c in "\r\n\0"
+        ):
+            raise ValueError("imap_login_invalid")
+        try:
+            with _Session(
+                settings.host, settings.port, ssl_context=ssl.create_default_context(), timeout=30
+            ) as client:
+                client.login(settings.username, password)
+                yield from self._mailbox(client, mailbox)
+        except (imaplib.IMAP4.error, OSError, UnicodeError, LookupError):
+            raise ValueError("imap_read_failed") from None
+
+    def _mailbox(self, client, mailbox: str) -> Iterator[Document]:
+        selected = client.checked(client.select(f'"{mailbox}"', readonly=True))
+        match selected, client.response("UIDVALIDITY"):
+            case ("OK", [bytes(count)]), (_, [bytes(epoch)]) if _number(epoch):
+                if (
+                    not count.isdigit()
+                    or int(count) > MAX_ENTRIES
+                    or "UIDNOTSTICKY" in client.untagged_responses
+                ):
+                    raise ValueError("imap_mailbox_invalid")
+            case _:
+                raise ValueError("imap_mailbox_invalid")
+        client.response("EXISTS")  # Any further count is a concurrent update.
+        settings = self.context.settings
+        host = f"{settings.host.lower()}:{settings.port}"
+        folder = quote(mailbox, safe="")
+        ids = _uids(client, int(count))
+        for sequence, uid in enumerate(ids, 1):
+            raw = _fetch(client, uid, sequence)
+            if raw is None:
+                continue
+            title, content = _render(raw)
+            yield Document(
+                root_id=f"imap:{settings.username}@{host}:{folder}:{epoch.decode()}:{uid.decode()}",
+                source_type="imap-message",
+                source_uri=f"imaps://{host}/{folder};UIDVALIDITY={epoch.decode()}/;UID={uid.decode()}",
+                title=title,
+                text=content,
+            )
+        if (
+            _uids(client, int(count)) != ids
+            or {"EXISTS", "EXPUNGE", "FETCH", "UIDVALIDITY", "UIDNOTSTICKY"}
+            & client.untagged_responses.keys()
+        ):
+            raise ValueError("imap_mailbox_changed")

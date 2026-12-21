@@ -355,6 +355,10 @@ doc = "docs/connectors/hubspot.md"
 texts = ["The response limit is 16 MiB per batch."]
 
 [[limit]]
+doc = "docs/connectors/imap.md"
+texts = ["a message above 16 MiB including attachments"]
+
+[[limit]]
 doc = "docs/connectors/jira.md"
 texts = [
   "Long text is split into units of at most 16 KiB.",
