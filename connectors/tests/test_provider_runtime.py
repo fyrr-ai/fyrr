@@ -34,6 +34,7 @@ BUNDLED = [
     "coda",
     "confluence",
     "confluence-dc",
+    "gitbook",
     "github",
     "google-drive",
     "hubspot",

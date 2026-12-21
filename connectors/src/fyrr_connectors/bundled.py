@@ -9,6 +9,7 @@ Airtable reads selected record fields. Outline reads published documents.
 BookStack reads published pages. HubSpot reads selected deal or company properties.
 Trello reads visible board cards.
 Coda reads visible canvas pages.
+GitBook reads pages at the active space revision.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -111,6 +112,12 @@ def confluence_dc() -> dict[str, Any]:
         "ConfluenceDC",
         "Confluence Data Center pages in one space",
         fixed_first=True,
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def gitbook() -> dict[str, Any]:
+    return _cloud_info(
+        "gitbook", "GitBook", "Pages in one GitBook space at its active revision", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
 
 
