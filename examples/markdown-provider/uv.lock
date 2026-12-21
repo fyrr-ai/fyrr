@@ -45,6 +45,7 @@ requires-dist = [
     { name = "pypdf", marker = "extra == 'documents'", specifier = ">=6.8,<8" },
     { name = "requests", marker = "extra == 'airtable'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'asana'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'bitbucket'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'bookstack'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'clickup'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'coda'", specifier = ">=2.32,<3" },
@@ -64,7 +65,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'trello'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'youtrack'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bookstack", "clickup", "coda", "confluence", "confluence-dc", "gitbook", "hubspot", "linear", "monday", "outline", "trello", "youtrack"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bitbucket", "bookstack", "clickup", "coda", "confluence", "confluence-dc", "gitbook", "hubspot", "linear", "monday", "outline", "trello", "youtrack"]
 
 [package.metadata.requires-dev]
 dev = [
