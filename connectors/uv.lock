@@ -445,6 +445,9 @@ airtable = [
 asana = [
     { name = "requests" },
 ]
+bookstack = [
+    { name = "requests" },
+]
 clickup = [
     { name = "requests" },
 ]
@@ -520,6 +523,7 @@ requires-dist = [
     { name = "pypdf", marker = "extra == 'documents'", specifier = ">=6.8,<8" },
     { name = "requests", marker = "extra == 'airtable'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'asana'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'bookstack'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'clickup'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'confluence'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'confluence-dc'", specifier = ">=2.32,<3" },
@@ -534,7 +538,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'youtrack'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "clickup", "confluence", "confluence-dc", "linear", "monday", "outline", "youtrack"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bookstack", "clickup", "confluence", "confluence-dc", "linear", "monday", "outline", "youtrack"]
 
 [package.metadata.requires-dev]
 dev = [

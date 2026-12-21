@@ -103,6 +103,7 @@ Each source is either:
   [Confluence Data Center](connectors/confluence-dc.md#synchronized-access),
   [Asana](connectors/asana.md#synchronized-access),
   [Airtable](connectors/airtable.md#synchronized-access),
+  [BookStack](connectors/bookstack.md#synchronized-access),
   [ClickUp](connectors/clickup.md#synchronized-access),
   [Linear](connectors/linear.md#synchronized-access),
   [monday.com](connectors/monday.md#synchronized-access)
