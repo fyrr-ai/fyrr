@@ -29,6 +29,7 @@ asana = ["requests>=2.32,<3"]
 azure-devops = ["requests>=2.32,<3"]
 bitbucket = ["requests>=2.32,<3"]
 bookstack = ["requests>=2.32,<3"]
+box = ["requests>=2.32,<3"]
 clickup = ["requests>=2.32,<3"]
 coda = ["requests>=2.32,<3"]
 confluence = ["requests>=2.32,<3"]
@@ -59,6 +60,7 @@ asana = "fyrr_connectors.bundled:asana"
 azure-devops = "fyrr_connectors.bundled:azure_devops"
 bitbucket = "fyrr_connectors.bundled:bitbucket"
 bookstack = "fyrr_connectors.bundled:bookstack"
+box = "fyrr_connectors.bundled:box"
 clickup = "fyrr_connectors.bundled:clickup"
 coda = "fyrr_connectors.bundled:coda"
 confluence = "fyrr_connectors.bundled:confluence"

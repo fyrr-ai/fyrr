@@ -104,6 +104,7 @@ Each source is either:
   [Asana](connectors/asana.md#synchronized-access),
   [Airtable](connectors/airtable.md#synchronized-access),
   [BookStack](connectors/bookstack.md#synchronized-access),
+  [Box](connectors/box.md#synchronized-access),
   [ClickUp](connectors/clickup.md#synchronized-access),
   [Trello](connectors/trello.md#synchronized-access),
   [Coda](connectors/coda.md#synchronized-access),
