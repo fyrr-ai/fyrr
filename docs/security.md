@@ -122,6 +122,7 @@ Each source is either:
   [Miro](connectors/miro.md#synchronized-access),
   [Zoom](connectors/zoom.md#synchronized-access),
   [ServiceNow](connectors/servicenow.md#synchronized-access),
+  [Snowflake](connectors/snowflake.md#synchronized-access),
   [Zendesk tickets](connectors/zendesk.md#synchronized-access),
   [S3](connectors/s3.md#synchronized-access),
   [SMB](connectors/smb.md#synchronized-access),

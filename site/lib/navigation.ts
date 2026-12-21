@@ -373,6 +373,11 @@ export const navigation = [
         "Published knowledge articles or selected incidents and comments."
       ],
       [
+        "connectors/snowflake.md",
+        "Snowflake",
+        "Selected columns of one Snowflake view."
+      ],
+      [
         "connectors/zendesk.md",
         "Zendesk",
         "Public Help Center articles or selected tickets and public replies."

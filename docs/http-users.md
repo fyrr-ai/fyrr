@@ -242,6 +242,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [Miro profiles](connectors/miro.md#synchronized-access),
 [Zoom profiles](connectors/zoom.md#synchronized-access),
 [ServiceNow profiles](connectors/servicenow.md#synchronized-access),
+[Snowflake profiles](connectors/snowflake.md#synchronized-access),
 [Zendesk profiles and public principal](connectors/zendesk.md#synchronized-access),
 [S3 profiles](connectors/s3.md#synchronized-access),
 [SMB profiles](connectors/smb.md#synchronized-access),
