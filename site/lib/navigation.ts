@@ -333,6 +333,11 @@ export const navigation = [
         "Public Help Center articles or selected tickets and public replies."
       ],
       [
+        "connectors/salesforce.md",
+        "Salesforce",
+        "Selected records and fields of one object."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."

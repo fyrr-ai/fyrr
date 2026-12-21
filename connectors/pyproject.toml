@@ -40,6 +40,7 @@ linear = ["requests>=2.32,<3"]
 miro = ["requests>=2.32,<3"]
 monday = ["requests>=2.32,<3"]
 outline = ["requests>=2.32,<3"]
+salesforce = ["requests>=2.32,<3"]
 servicenow = ["requests>=2.32,<3"]
 trello = ["requests>=2.32,<3"]
 youtrack = ["requests>=2.32,<3"]
@@ -66,6 +67,7 @@ jira-dc = "fyrr_connectors.bundled:jira_dc"
 linear = "fyrr_connectors.bundled:linear"
 miro = "fyrr_connectors.bundled:miro"
 monday = "fyrr_connectors.bundled:monday"
+salesforce = "fyrr_connectors.bundled:salesforce"
 servicenow = "fyrr_connectors.bundled:servicenow"
 slack = "fyrr_connectors.bundled:slack"
 google-drive = "fyrr_connectors.bundled:google_drive"

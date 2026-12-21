@@ -115,6 +115,7 @@ Each source is either:
   [Zoom](connectors/zoom.md#synchronized-access),
   [ServiceNow](connectors/servicenow.md#synchronized-access),
   [Zendesk tickets](connectors/zendesk.md#synchronized-access),
+  [Salesforce](connectors/salesforce.md#synchronized-access),
   [Linear](connectors/linear.md#synchronized-access),
   [monday.com](connectors/monday.md#synchronized-access)
   and [YouTrack](connectors/youtrack.md#synchronized-access) report configured

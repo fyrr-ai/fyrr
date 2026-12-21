@@ -17,6 +17,7 @@ Miro reads text from board items.
 Zoom reads cloud recording transcripts.
 ServiceNow reads knowledge articles, incidents and comments.
 Zendesk reads public Help Center articles or tickets and public replies.
+Salesforce reads selected records and fields.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -191,6 +192,12 @@ def outline() -> dict[str, Any]:
     return _cloud_info("outline", "Outline", "Published Outline documents") | {
         "min_sdk_version": "0.1.4",
     }
+
+
+def salesforce() -> dict[str, Any]:
+    return _cloud_info(
+        "salesforce", "Salesforce", "Selected Salesforce records and fields", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def servicenow() -> dict[str, Any]:

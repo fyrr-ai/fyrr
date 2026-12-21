@@ -235,6 +235,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [Zoom profiles](connectors/zoom.md#synchronized-access),
 [ServiceNow profiles](connectors/servicenow.md#synchronized-access),
 [Zendesk profiles and public principal](connectors/zendesk.md#synchronized-access),
+[Salesforce profiles](connectors/salesforce.md#synchronized-access),
 [HubSpot profiles](connectors/hubspot.md#synchronized-access),
 [Linear profiles](connectors/linear.md#synchronized-access),
 [monday.com profiles](connectors/monday.md#synchronized-access),
