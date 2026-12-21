@@ -258,6 +258,11 @@ export const navigation = [
         "Current pages in selected spaces."
       ],
       [
+        "connectors/confluence-dc.md",
+        "Confluence Data Center",
+        "Rendered pages in one space."
+      ],
+      [
         "connectors/airtable.md",
         "Airtable",
         "Selected fields of Airtable records."

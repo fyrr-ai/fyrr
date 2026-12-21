@@ -9,7 +9,7 @@ contract-exact Arrow batches built with `document_changes(...)`.
 
 The bundled providers are `local-files`, `google-drive`, `notion`, `github`,
 `slack`, `jira`, `jira-dc`, `asana`, `airtable`, `clickup`, `linear`, `monday`,
-`youtrack` and `confluence`. The remote providers need their optional
+`youtrack`, `confluence` and `confluence-dc`. The remote providers need their optional
 extras of the same names (`fyrr-connectors[google-drive]`, …). The `testkit` extra
 validates a provider's metadata, configuration and batches against the
 schemas bundled in the wheel.

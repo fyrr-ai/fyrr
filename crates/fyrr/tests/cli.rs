@@ -493,6 +493,7 @@ mod providers {
             "asana",
             "clickup",
             "confluence",
+            "confluence-dc",
             "github",
             "google-drive",
             "jira",

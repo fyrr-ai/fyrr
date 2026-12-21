@@ -4,7 +4,8 @@
 >
 > - The table links setup instructions for local files, Google Drive,
 >   Notion, GitHub, Slack, Jira Cloud, Jira Data Center, Asana, Airtable,
->   ClickUp, Linear, monday.com, YouTrack and Confluence Cloud.
+>   ClickUp, Linear, monday.com, YouTrack, Confluence Cloud and
+>   Confluence Data Center.
 > - The rules every source shares, such as `sync` and `fixed` permissions,
 >   reconcile listings and [quarantine](../architecture.md#terms).
 > - For a source of your own, see [writing a provider](authoring.md).
@@ -20,9 +21,9 @@ The bundled providers ship in the `fyrr-connectors` package (a wheel that
 each release publishes; install the wheel of this release, not the package
 from the index) and in the `fyrr` image. Each remote provider needs its
 optional extra (`google-drive`, `notion`, `github`, `slack`, `jira`, `jira-dc`,
-`asana`, `airtable`, `clickup`, `linear`, `monday`, `youtrack`, `confluence`),
-which the image installs. Without the package, commands that need providers
-stop with a message that says to
+`asana`, `airtable`, `clickup`, `linear`, `monday`, `youtrack`, `confluence`,
+`confluence-dc`), which the image installs. Without the package, commands
+that need providers stop with a message that says to
 install the release's wheel, with the extras you need, into a virtual
 environment and set `VIRTUAL_ENV`.
 
@@ -42,13 +43,14 @@ environment and set `VIRTUAL_ENV`.
 | `monday` | Active items and selected text columns on one monday.com board | `fixed`, `sync` (reader credentials) | [monday](monday.md) |
 | `youtrack` | Unrestricted reported issues in one YouTrack project | `fixed`, `sync` (reader credentials) | [youtrack](youtrack.md) |
 | `confluence` | Confluence Cloud pages in selected spaces | `sync` (page checks), `fixed` | [confluence](confluence.md) |
+| `confluence-dc` | Rendered current pages in one Confluence Data Center space | `fixed`, `sync` (reader credentials) | [confluence-dc](confluence-dc.md) |
 
 **Maturity.** `local-files` runs against real directories. The Google Drive,
 Notion, GitHub, Slack and Jira Cloud providers have been exercised only against
 synthetic APIs in the SDK's tests and through the real writer on an S3
 fixture in CI, not yet against real workspaces. Jira Data Center, Asana,
-Airtable, ClickUp, Linear, monday.com, YouTrack and Confluence Cloud tests
-use loopback APIs with synthetic data.
+Airtable, ClickUp, Linear, monday.com, YouTrack, Confluence Cloud and
+Confluence Data Center tests use loopback APIs with synthetic data.
 
 Every provider page covers setup (credentials and API scopes), the
 `settings` and `scope` keys, what becomes a document, how permissions map
@@ -102,6 +104,7 @@ Common rules for every source:
 - A failed permission scan keeps the previous grants. For
   [Notion](notion.md#checking-each-readers-access),
   [Jira Data Center](jira-dc.md#synchronized-access),
+  [Confluence Data Center](confluence-dc.md#synchronized-access),
   [Asana](asana.md#synchronized-access),
   [Airtable](airtable.md#synchronized-access),
   [ClickUp](clickup.md#synchronized-access),
