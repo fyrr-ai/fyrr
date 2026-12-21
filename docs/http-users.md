@@ -223,6 +223,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [Confluence Data Center profiles](connectors/confluence-dc.md#synchronized-access),
 [Asana profiles](connectors/asana.md#synchronized-access),
 [Airtable profiles](connectors/airtable.md#synchronized-access),
+[BookStack profiles](connectors/bookstack.md#synchronized-access),
 [ClickUp profiles](connectors/clickup.md#synchronized-access),
 [Linear profiles](connectors/linear.md#synchronized-access),
 [monday.com profiles](connectors/monday.md#synchronized-access),

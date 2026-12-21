@@ -76,10 +76,14 @@ class _Article(HTMLParser):
 
 def text(html: str) -> str:
     parser = _Article()
-    parser.feed(html)
-    parser.close()
+    # Keep the root in the listing but never prove access to a partial render.
+    try:
+        parser.feed(html)
+        parser.close()
+    except (ValueError, AssertionError):
+        return "\0"
     if parser.hidden:
-        raise ValueError("unclosed_html_element")
+        return "\0"
     return "\n".join(
         line.rstrip() for line in parser.out.getvalue().splitlines() if line.strip()
     ).strip()

@@ -6,10 +6,10 @@ from datetime import UTC, datetime
 from urllib.parse import parse_qs
 
 from .._delegated import DelegatedSnapshot
+from .._html import text
 from .._http import entries
 from .._snapshot import Document
 from .._snapshot_http import client
-from ._html import text
 from .config import Scope, Settings
 
 
@@ -34,17 +34,12 @@ def _document(page, site: str, space: str) -> Document:
         updated = updated.astimezone(UTC)
     except (KeyError, TypeError, ValueError, OverflowError):
         raise ValueError("confluence_dc_page_invalid") from None
-    try:
-        body = text(rendered["value"])
-    except (ValueError, AssertionError):
-        # Keep the root in the listing but never prove access to a partial render.
-        body = "\0"
     return Document(
         f"confluence-dc:page:{identity}",
         "confluence-dc-page",
         f"{site}/pages/viewpage.action?pageId={identity}",
         title,
-        body,
+        text(rendered["value"]),
         project=space,
         status="current",
         updated_at=updated,

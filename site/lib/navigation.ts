@@ -273,6 +273,11 @@ export const navigation = [
         "Selected fields of Airtable records."
       ],
       [
+        "connectors/bookstack.md",
+        "BookStack",
+        "Published pages in selected books."
+      ],
+      [
         "connectors/clickup.md",
         "ClickUp",
         "ClickUp tasks and subtasks in one List."

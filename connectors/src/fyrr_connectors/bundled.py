@@ -6,6 +6,7 @@ Slides; Notion reads pages and database rows; GitHub reads conversations and
 branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud and Data Center read pages.
 Airtable reads selected record fields. Outline reads published documents.
+BookStack reads published pages.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -74,6 +75,12 @@ def asana() -> dict[str, Any]:
         "min_sdk_version": "0.1.4",
         "connection_types": ["fixed", "sync"],
     }
+
+
+def bookstack() -> dict[str, Any]:
+    return _cloud_info(
+        "bookstack", "BookStack", "Published pages in selected BookStack books", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def clickup() -> dict[str, Any]:
