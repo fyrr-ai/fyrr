@@ -41,6 +41,7 @@ monday = ["requests>=2.32,<3"]
 outline = ["requests>=2.32,<3"]
 trello = ["requests>=2.32,<3"]
 youtrack = ["requests>=2.32,<3"]
+zoom = ["requests>=2.32,<3"]
 
 # Bundled connectors register like any external provider.
 [project.entry-points."fyrr.connectors"]
@@ -68,6 +69,7 @@ notion = "fyrr_connectors.bundled:notion"
 outline = "fyrr_connectors.bundled:outline"
 trello = "fyrr_connectors.bundled:trello"
 youtrack = "fyrr_connectors.bundled:youtrack"
+zoom = "fyrr_connectors.bundled:zoom"
 
 [dependency-groups]
 dev = [

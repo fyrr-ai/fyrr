@@ -13,6 +13,7 @@ GitBook reads pages at the active space revision.
 Bitbucket reads pull requests and comments.
 Guru reads collection cards.
 Miro reads text from board items.
+Zoom reads cloud recording transcripts.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -192,6 +193,12 @@ def youtrack() -> dict[str, Any]:
     return _cloud_info(
         "youtrack", "YouTrack", "Unrestricted YouTrack project issues", fixed_first=True
     ) | {
+        "min_sdk_version": "0.1.4",
+    }
+
+
+def zoom() -> dict[str, Any]:
+    return _cloud_info("zoom", "Zoom", "Zoom cloud recording transcripts", fixed_first=True) | {
         "min_sdk_version": "0.1.4",
     }
 
