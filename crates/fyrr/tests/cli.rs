@@ -517,6 +517,7 @@ mod providers {
             "monday",
             "notion",
             "outline",
+            "s3",
             "salesforce",
             "servicenow",
             "slack",

@@ -353,6 +353,11 @@ export const navigation = [
         "Public Help Center articles or selected tickets and public replies."
       ],
       [
+        "connectors/s3.md",
+        "S3",
+        "Text and optional PDF and Office files under one bucket prefix."
+      ],
+      [
         "connectors/salesforce.md",
         "Salesforce",
         "Selected records and fields of one object."

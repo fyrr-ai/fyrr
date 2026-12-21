@@ -21,6 +21,7 @@ Miro reads text from board items.
 Zoom reads cloud recording transcripts.
 ServiceNow reads knowledge articles, incidents and comments.
 Zendesk reads public Help Center articles or tickets and public replies.
+S3 reads files under one bucket prefix.
 Salesforce reads selected records and fields.
 Discord reads guild text channel messages.
 Zulip reads channel messages.
@@ -235,6 +236,16 @@ def outline() -> dict[str, Any]:
     return _cloud_info("outline", "Outline", "Published Outline documents") | {
         "min_sdk_version": "0.1.4",
     }
+
+
+def s3() -> dict[str, Any]:
+    return _cloud_info(
+        "s3",
+        "S3",
+        "Text and optional documents under one S3 bucket prefix",
+        fixed_first=True,
+        dependencies=("requests", "botocore"),
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def salesforce() -> dict[str, Any]:
