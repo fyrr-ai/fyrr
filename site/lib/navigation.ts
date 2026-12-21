@@ -288,6 +288,11 @@ export const navigation = [
         "Text and optional PDF and Office files in one folder."
       ],
       [
+        "connectors/onedrive.md",
+        "OneDrive",
+        "Files in one folder with optional delegated Graph access checks."
+      ],
+      [
         "connectors/clickup.md",
         "ClickUp",
         "ClickUp tasks and subtasks in one List."

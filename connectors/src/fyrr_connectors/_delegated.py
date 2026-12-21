@@ -41,6 +41,9 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
             and doc.upsert((), limit).source_revision == current[doc.root_id]
         }
 
+    def _reader(self, profile: Principal) -> str:
+        return f"usr:profile:{self.context.source_id}:{profile.user_id}"
+
     def access(self) -> dict[str, Grant]:
         profiles: list[Principal] = vars(self.context.settings)["profiles"]
         if not profiles:
@@ -71,7 +74,7 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
                 visible = self._visible(profile, current)
             except ValueError:
                 continue
-            reader = f"usr:profile:{self.context.source_id}:{profile.user_id}"
+            reader = self._reader(profile)
             for root in visible:
                 grants[root].append(reader)
         return {root: Grant(current[root], tuple(sorted(users))) for root, users in grants.items()}

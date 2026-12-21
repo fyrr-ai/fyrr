@@ -1,0 +1,237 @@
+"""OneDrive folder membership and version checks through loopback Microsoft Graph."""
+
+import sys
+from urllib.parse import urlsplit
+
+import pytest
+from documents import pdf, word
+from fake_http import JsonHandler, Serving, WorldAdapter
+
+from fyrr_connectors import _http, testkit
+from fyrr_connectors.config import ConfigError
+from fyrr_connectors.onedrive.config import Scope
+
+SCOPE = {"drive_id": "b!docs", "folder_id": "folder"}
+BASE = "/v1.0/drives/b!docs/items"
+CHILDREN = f"{BASE}/folder/children"
+ITEM = f"{BASE}/01ABC"
+CONTENT = f"{ITEM}/content"
+BODY = "\ufeff# Úvod 東京".encode()
+FILE = {
+    "id": "01ABC",
+    "name": "Příručka.MD",
+    "file": {},
+    "parentReference": {"driveId": "b!docs", "id": "folder"},
+    "size": len(BODY),
+    "eTag": '"v1"',
+    "webUrl": "https://contoso.sharepoint.com/docs/guide.md",
+    "lastModifiedDateTime": "2026-03-01T10:00:00Z",
+}
+
+
+@pytest.fixture
+def graph(monkeypatch):
+    monkeypatch.setenv("FYRR_TEST_ONEDRIVE", "synthetic")
+    calls = []
+    responses = {ITEM: FILE, CONTENT: BODY, CHILDREN: {"value": [FILE]}}
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            calls.append(path)
+            if self.headers.get("Authorization") != "Bearer synthetic":
+                return self.send_json(401, {})
+            if path not in responses:
+                return self.send_json(404, {})
+            if isinstance(responses[path], str):
+                return self.send_json(
+                    302, b"", {"Location": responses[path], "Set-Cookie": "sid=test"}
+                )
+            self.send_json(200, responses[path])
+
+    with Serving(Handler) as server:
+
+        def run(kind="content", scope=SCOPE):
+            return testkit.run_sync(
+                "onedrive",
+                kind,
+                permissions="fixed",
+                settings={
+                    "api_endpoint": server.endpoint,
+                    "access_token": {"env": "FYRR_TEST_ONEDRIVE"},
+                },
+                scope=scope,
+            )
+
+        yield run, responses, calls
+
+
+def test_direct_files(graph):
+    run, responses, calls = graph
+    responses[CHILDREN] = {
+        "value": [
+            {"folder": {}, "name": "subfolder.txt"},
+            {"package": {}},
+            {**FILE, "remoteItem": {}},
+            {**FILE, "deleted": {}},
+            {**FILE, "name": "notes.txt.pdf"},
+            FILE,
+        ]
+    }
+    [file] = run().documents[0]["body"]["changes"]
+    assert calls == [CHILDREN, CONTENT, ITEM]
+    assert file["root_id"] == "onedrive:b!docs:01ABC"
+    assert file["readers"] == ["grp:testkit"]
+    assert file["sections"][0]["text"] == "Příručka.MD\n\n# Úvod 東京"
+    assert file["metadata"] == {
+        "source_type": "onedrive-file",
+        "source_uri": FILE["webUrl"],
+        "title": FILE["name"],
+        "project": "folder",
+        "updated_at": FILE["lastModifiedDateTime"],
+        "labels": [],
+    }
+    renamed = {**FILE, "name": "new.txt", "eTag": '"v2"'}
+    responses[CHILDREN] = {"value": [renamed]}
+    responses[ITEM] = renamed
+    listing = run("reconcile").documents[-1]["body"]
+    assert listing["complete"] and listing["root_ids"] == [file["root_id"]]
+
+    # OneDrive Personal can return uppercase hex on creation and lowercase on lookup.
+    drive = "0123456789abcdef"
+    personal = {**FILE, "parentReference": {"driveId": drive, "id": "folder"}}
+    responses.update(
+        {
+            CHILDREN.replace("b!docs", drive): {"value": [personal]},
+            ITEM.replace("b!docs", drive): personal,
+            CONTENT.replace("b!docs", drive): BODY,
+        }
+    )
+    [item] = run(scope={**SCOPE, "drive_id": drive.upper()}).documents[0]["body"]["changes"]
+    assert item["root_id"] == f"onedrive:{drive}:01ABC"
+
+
+def test_invalid_text_and_oversized_files_are_quarantined(graph):
+    run, responses, calls = graph
+    for size in (1, testkit.DEFAULT_LIMITS.document_max_bytes + 1):
+        calls.clear()
+        item = {**FILE, "size": size}
+        responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: b"\xff"})
+        [file] = run().documents[0]["body"]["changes"]
+        assert file["sections"][0]["text"] == "\0"
+        assert (CONTENT in calls) == (size == 1)
+
+
+def test_reject_incomplete_scan(graph):
+    run, responses, calls = graph
+    for change in (
+        {"id": "../other"},
+        {"parentReference": {"driveId": "other", "id": "folder"}},
+        {"parentReference": {"driveId": "b!DOCS", "id": "folder"}},
+        {"file": None},
+        {"size": True},
+        {"size": -1},
+        {"eTag": ""},
+        {"webUrl": "http://example.org"},
+        {"lastModifiedDateTime": "invalid"},
+    ):
+        responses[CHILDREN] = {"value": [{**FILE, **change}]}
+        with pytest.raises(ValueError, match=r"^onedrive_(item|metadata)_invalid$"):
+            run()
+    assert CONTENT not in calls
+    responses[CHILDREN] = {"value": [FILE]}
+    after_download: dict
+    for after_download in (
+        {"id": "another"},
+        {"parentReference": {"driveId": "b!docs", "id": "private"}},
+        {"eTag": '"v2"'},
+        {"size": 1},
+        {"remoteItem": {}},
+    ):
+        responses[ITEM] = {**FILE, **after_download}
+        with pytest.raises(ValueError, match=r"^onedrive_(item_invalid|file_changed)$"):
+            run("reconcile")
+    responses[ITEM] = FILE
+    responses[CONTENT] = BODY[:-1]
+    with pytest.raises(ValueError, match=r"^onedrive_size_mismatch$"):
+        run()
+
+
+def test_explicit_folder():
+    for field, value in (
+        ("drive_id", "a/b"),
+        ("drive_id", "drive\n"),
+        ("folder_id", "folder\n"),
+        ("folder_id", "root"),
+        ("folder_id", "../other"),
+    ):
+        with pytest.raises(ConfigError, match=field):
+            Scope.parse({**SCOPE, field: value})
+
+
+def test_document_extraction(graph, monkeypatch):
+    run, responses, calls = graph
+    scope = dict(SCOPE, include_documents=True)
+    for name, data, expected in (
+        ("guide.DOCX", word("Čtení 東京"), "guide.DOCX\n\nČtení 東京"),
+        ("manual.pdf", pdf(), "manual.pdf\n\nDocument number 42"),
+        ("bad.xlsx", b"invalid", "\0"),
+        ("bad.pptx", b"invalid", "\0"),
+    ):
+        item = dict(FILE, name=name, size=len(data))
+        responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: data})
+        calls.clear()
+        assert not run().documents and calls == [CHILDREN]
+        [row] = run(scope=scope).documents[0]["body"]["changes"]
+        assert row["sections"] == [{"text": expected}]
+    for name, data in (("blank.txt", b" \n"), ("empty.docx", word(""))):
+        item = dict(FILE, name=name, size=len(data))
+        responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: data})
+        listing = run("reconcile", scope).documents[-1]["body"]
+        assert listing["complete"] and not listing.get("root_ids")
+    monkeypatch.setattr(sys, "executable", "/bin/false")
+    with pytest.raises(ValueError, match="document_worker_failed"):
+        run(scope=scope)
+
+
+def test_anonymous_download_redirect(graph, monkeypatch, tmp_path):
+    run, responses, _ = graph
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine dl.sharepoint.com login ignored password unrelated")
+    monkeypatch.setenv("NETRC", str(netrc))
+    requests = []
+    original = _http.session
+    signed = "https://dl.sharepoint.com/download?sig=test"
+
+    def answer(request):
+        requests.append(request)
+        return (302, b"", {"Location": signed}) if again else (200, BODY, {})
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        return opened
+
+    monkeypatch.setattr(_http, "session", session)
+    again = False
+    for target in (
+        "https://dl.sharepoint.com.invalid/path",
+        "https://user@dl.sharepoint.com/path",
+        "http://dl.sharepoint.com/path",
+        "https://dl.files.1drv.com\\@other.invalid/path",
+        "https://dl.my.microsoftpersonalcontent.com/path",
+    ):
+        responses[CONTENT] = target
+        with pytest.raises(ValueError, match="invalid_download_redirect"):
+            run()
+    for host in ("dl.sharepoint.com", "dl.files.1drv.com", "my.microsoftpersonalcontent.com"):
+        responses[CONTENT] = signed.replace("dl.sharepoint.com", host)
+        run()
+        [request] = requests
+        assert request.url == responses[CONTENT]
+        assert "Authorization" not in request.headers and "Cookie" not in request.headers
+        requests.clear()
+    again = True
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
+    assert len(requests) == 1

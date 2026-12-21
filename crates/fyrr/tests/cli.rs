@@ -518,6 +518,7 @@ mod providers {
             "monday",
             "nextcloud",
             "notion",
+            "onedrive",
             "outline",
             "s3",
             "salesforce",

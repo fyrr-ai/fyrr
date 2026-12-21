@@ -105,6 +105,7 @@ Each source is either:
   [Airtable](connectors/airtable.md#synchronized-access),
   [BookStack](connectors/bookstack.md#synchronized-access),
   [Box](connectors/box.md#synchronized-access),
+  [OneDrive](connectors/onedrive.md#delegated-access-checks),
   [ClickUp](connectors/clickup.md#synchronized-access),
   [Trello](connectors/trello.md#synchronized-access),
   [Coda](connectors/coda.md#synchronized-access),
