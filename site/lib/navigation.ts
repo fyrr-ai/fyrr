@@ -403,6 +403,11 @@ export const navigation = [
         "Messages and replies in one guild text channel."
       ],
       [
+        "connectors/discourse.md",
+        "Discourse",
+        "Public posts in selected topics."
+      ],
+      [
         "connectors/zulip.md",
         "Zulip",
         "Messages in one channel."
