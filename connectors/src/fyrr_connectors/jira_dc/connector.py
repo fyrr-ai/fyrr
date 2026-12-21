@@ -1,0 +1,129 @@
+"""Jira Data Center issue search using a fixed project selector."""
+
+import re
+from collections.abc import Iterator
+from datetime import UTC, datetime
+
+from .._delegated import DelegatedSnapshot
+from .._http import MAX_ENTRIES, entries
+from .._snapshot import Document
+from .._snapshot_http import client
+from .config import Scope, Settings
+
+_PAGE_FIELDS = {
+    "expand",
+    "names",
+    "schema",
+    "startAt",
+    "maxResults",
+    "total",
+    "issues",
+    "warningMessages",
+    "errorMessages",
+    "errors",
+}
+
+
+def _valid_id(value) -> bool:
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None
+        and int(value) < 2**63
+    )
+
+
+def _document(item, site: str, project: str) -> Document | None:
+    try:
+        fields = item["fields"]
+        if fields["project"]["id"] != project:
+            raise ValueError
+        security = fields["security"]
+        if security is not None:
+            if not isinstance(security, dict) or not _valid_id(security.get("id")):
+                raise ValueError
+            return None
+        title, body = fields["summary"], fields["description"]
+        key, status = item["key"], fields["status"]["name"]
+        updated = datetime.fromisoformat(fields["updated"])
+        if (
+            not re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", key)
+            or not isinstance(title, str)
+            or not title.strip()
+            or not isinstance(body, str | None)
+            or not isinstance(status, str)
+            or not status.strip()
+            or updated.tzinfo is None
+        ):
+            raise ValueError
+        # A profile's UTC offset must not change the document revision.
+        updated = updated.astimezone(UTC)
+    except (TypeError, KeyError, ValueError, OverflowError):
+        raise ValueError("jira_dc_issue_invalid") from None
+    return Document(
+        f"jira-dc:issue:{item['id']}",
+        "jira-dc-issue",
+        f"{site}/browse/{key}",
+        f"{key} {title}",
+        body or "",
+        project=project,
+        status=status,
+        updated_at=updated,
+    )
+
+
+class JiraDC(DelegatedSnapshot[Settings, Scope]):
+    Settings = Settings
+    Scope = Scope
+
+    def documents(self) -> Iterator[Document]:
+        settings = self.context.settings
+        project = str(self.context.scope.project_id)
+        params = {
+            "jql": f"project = {project} ORDER BY key ASC",
+            "fields": "summary,description,project,status,updated,security",
+            "maxResults": 50,
+        }
+        seen: set[str] = set()
+        total = None
+        error = ValueError("jira_dc_search_invalid")
+        headers = {
+            "Authorization": f"Bearer {settings.api_token.reveal()}",
+            "Accept": "application/json",
+        }
+        with client(settings.api_endpoint, headers) as api:
+            site = api.origin + settings.context_path
+            while True:
+                data = api.get(
+                    settings.context_path + "/rest/api/2/search",
+                    params={**params, "startAt": len(seen)},
+                )
+                if not isinstance(data, dict) or data.keys() - _PAGE_FIELDS:
+                    raise error
+                issues = entries(data.get("issues"), error)
+                size, limit = data.get("total"), data.get("maxResults")
+                if (
+                    not isinstance(data.get("names", {}), dict)
+                    or not isinstance(data.get("schema", {}), dict)
+                    or type(data.get("startAt")) is not int
+                    or data["startAt"] != len(seen)
+                    or type(limit) is not int
+                    or not 1 <= limit <= 50
+                    or type(size) is not int
+                    or not 0 <= size <= MAX_ENTRIES
+                    or (total is not None and total != size)
+                    or len(issues) != min(limit, size - len(seen))
+                    or data.get("warningMessages", []) != []
+                    or data.get("errorMessages", []) != []
+                    or data.get("errors", {}) != {}
+                ):
+                    raise error
+                total = size
+                for item in issues:
+                    identity = item.get("id")
+                    if not _valid_id(identity) or identity in seen:
+                        raise error
+                    seen.add(identity)
+                    if doc := _document(item, site, project):
+                        yield doc
+                if len(seen) == total:
+                    return
