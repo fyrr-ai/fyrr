@@ -30,6 +30,7 @@ SMB reads files in one encrypted share folder.
 Salesforce reads selected records and fields.
 Dynamics 365 reads selected active Dataverse accounts.
 Discord reads guild text channel messages.
+Discourse reads public posts in selected topics.
 Zulip reads channel messages.
 IMAP reads messages from one mailbox.
 Intercom reads public Help Center articles.
@@ -172,6 +173,12 @@ def discord() -> dict[str, Any]:
     return _cloud_info("discord", "Discord", "Messages in one Discord guild text channel") | {
         "min_sdk_version": "0.1.4",
     }
+
+
+def discourse() -> dict[str, Any]:
+    return _cloud_info(
+        "discourse", "Discourse", "Public posts in selected Discourse topics", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def dropbox() -> dict[str, Any]:

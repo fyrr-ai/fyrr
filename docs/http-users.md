@@ -254,6 +254,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [monday.com profiles](connectors/monday.md#synchronized-access),
 [YouTrack profiles](connectors/youtrack.md#synchronized-access),
 [GitLab accounts](connectors/gitlab.md#readers-and-visibility),
+[Discourse public principal](connectors/discourse.md#synchronized-access),
 [Discord accounts](connectors/discord.md#synchronized-readers),
 [Zulip subscribers](connectors/zulip.md#channel-membership),
 [Intercom profiles](connectors/intercom.md#synchronized-access),

@@ -4,7 +4,7 @@ import re
 from collections.abc import Iterator
 from datetime import datetime
 
-from .._delegated import DelegatedSnapshot
+from .._delegated import DelegatedSnapshot, anonymous_access
 from .._html import text
 from .._http import MAX_ENTRIES, entries
 from .._snapshot import Document, Grant
@@ -207,13 +207,7 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
     def access(self) -> dict[str, Grant]:
         if self.context.scope.ticket_ids is not None:
             return super().access()
-        # A login page or a failed anonymous read proves no public access.
-        try:
-            visible = self._access_revisions()
-        except ValueError:
-            return {}
-        readers = (f"usr:public:{self.context.source_id}",)
-        return {root: Grant(revision, readers) for root, revision in visible.items()}
+        return anonymous_access(self)
 
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope

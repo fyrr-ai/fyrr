@@ -36,6 +36,7 @@ coda = ["requests>=2.32,<3"]
 confluence = ["requests>=2.32,<3"]
 confluence-dc = ["requests>=2.32,<3"]
 discord = ["requests>=2.32,<3"]
+discourse = ["requests>=2.32,<3"]
 dropbox = ["requests>=2.32,<3"]
 dynamics-365 = ["requests>=2.32,<3"]
 gcs = ["requests>=2.32,<3"]
@@ -81,6 +82,7 @@ confluence-dc = "fyrr_connectors.bundled:confluence_dc"
 gcs = "fyrr_connectors.bundled:gcs"
 dropbox = "fyrr_connectors.bundled:dropbox"
 discord = "fyrr_connectors.bundled:discord"
+discourse = "fyrr_connectors.bundled:discourse"
 dynamics-365 = "fyrr_connectors.bundled:dynamics_365"
 gitbook = "fyrr_connectors.bundled:gitbook"
 gitlab = "fyrr_connectors.bundled:gitlab"

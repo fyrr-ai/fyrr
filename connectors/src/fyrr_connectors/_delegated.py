@@ -10,6 +10,23 @@ from .config import ConfigError, Secret
 from .connector import ScopeT, SettingsT
 
 
+class PublicSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
+    """The source exposes one identity, an anonymous visitor."""
+
+    def access(self) -> dict[str, Grant]:
+        return anonymous_access(self)
+
+
+def anonymous_access(source: SyncedSnapshot) -> dict[str, Grant]:
+    # A login page or a failed anonymous read proves no public access.
+    try:
+        visible = source._access_revisions()
+    except ValueError:
+        return {}
+    readers = (f"usr:public:{source.context.source_id}",)
+    return {root: Grant(revision, readers) for root, revision in visible.items()}
+
+
 class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
     def _delegate(self, profile: Principal) -> Self:
         primary = self.context.settings

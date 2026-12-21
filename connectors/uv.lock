@@ -489,6 +489,9 @@ confluence-dc = [
 discord = [
     { name = "requests" },
 ]
+discourse = [
+    { name = "requests" },
+]
 documents = [
     { name = "defusedxml" },
     { name = "openpyxl" },
@@ -633,6 +636,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'confluence'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'confluence-dc'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'discord'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'discourse'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'dropbox'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'dynamics-365'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'gcs'", specifier = ">=2.32,<3" },
@@ -666,7 +670,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'zulip'", specifier = ">=2.32,<3" },
     { name = "smbprotocol", marker = "extra == 'smb'", specifier = ">=1.15,<2" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "dropbox", "dynamics-365", "gcs", "gitbook", "gitlab", "gmail", "google-calendar", "google-chat", "guru", "hubspot", "imap", "intercom", "linear", "miro", "monday", "nextcloud", "onedrive", "outline", "s3", "salesforce", "servicenow", "smb", "trello", "youtrack", "zendesk", "zoom", "zulip"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "discourse", "dropbox", "dynamics-365", "gcs", "gitbook", "gitlab", "gmail", "google-calendar", "google-chat", "guru", "hubspot", "imap", "intercom", "linear", "miro", "monday", "nextcloud", "onedrive", "outline", "s3", "salesforce", "servicenow", "smb", "trello", "youtrack", "zendesk", "zoom", "zulip"]
 
 [package.metadata.requires-dev]
 dev = [
