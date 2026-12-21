@@ -1,0 +1,272 @@
+"""One Coda doc through the installed provider, local HTTP and Arrow."""
+
+from dataclasses import asdict
+from itertools import product
+
+import pytest
+from fake_http import JsonHandler, Serving
+
+from fyrr_connectors import runtime, testkit
+from fyrr_connectors.coda.config import Scope
+from fyrr_connectors.config import ConfigError
+
+PAGES = "/apis/v1/docs/Ab-C_1/pages"
+CONTENT = PAGES + "/canvas-A/content"
+MORE_PAGES = PAGES + "?pageToken=p%2B1"
+MORE_LINES = CONTENT + "?pageToken=l%2F2"
+ORIGIN = "https://coda.io"
+PRIMARY = "Bearer test-token"
+SCOPE = {"doc_id": "Ab-C_1"}
+
+
+def page(key, **extra):
+    return {
+        "id": f"canvas-{key}",
+        "type": "page",
+        "name": f"Guide {key}",
+        "href": f"{ORIGIN}{PAGES}/canvas-{key}",
+        "browserLink": f"{ORIGIN}/d/_dAb-C_1/Guide_s{key}",
+        "isHidden": False,
+        "isEffectivelyHidden": False,
+        "contentType": "canvas",
+        "children": [],
+        **extra,
+    }
+
+
+def line(key, text, fmt="plainText"):
+    return {
+        "id": f"cl-{key}",
+        "type": "line",
+        "itemContent": {"style": "paragraph", "format": fmt, "content": text},
+    }
+
+
+@pytest.fixture
+def coda(monkeypatch):
+    monkeypatch.setenv("FYRR_CODA_TOKEN", "test-token")
+    responses = {
+        PAGES: {
+            "items": [
+                page("A", subtitle="Příručka", updatedAt="2026-01-02T03:04:05Z"),
+                page("B", isHidden=True, isEffectivelyHidden=True),
+                page("C", isEffectivelyHidden=True),
+                page("D", contentType="embed"),
+                page("E", contentType="syncPage"),
+            ],
+            "nextPageToken": "p+1",
+            "nextPageLink": ORIGIN + MORE_PAGES,
+        },
+        MORE_PAGES: {"items": [page("F")]},
+        CONTENT: {
+            "href": ORIGIN + CONTENT,
+            "items": [line(1, "Žlutý")],
+            "nextPageToken": "l/2",
+        },
+        MORE_LINES: {"href": ORIGIN + MORE_LINES, "items": [line(2, ""), line(3, "東京")]},
+        PAGES + "/canvas-F/content": {
+            "href": "https://docs.superhuman.com" + PAGES + "/canvas-F/content",
+            "items": [],
+        },
+    }
+    views = {PRIMARY: responses}
+    calls = []
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            auth = self.headers.get("Authorization")
+            calls.append((auth, self.path))
+            if auth not in views or self.headers.get("X-Coda-Doc-Version") != "latest":
+                return self.send_json(401, {})
+            if self.path not in views[auth]:
+                return self.send_json(404, {})
+            self.send_json(200, views[auth][self.path])
+
+    with Serving(Handler) as server:
+        settings = {"api_endpoint": server.endpoint, "api_token": {"env": "FYRR_CODA_TOKEN"}}
+        yield settings, views, calls
+
+
+def fixed(settings, kind):
+    return testkit.run_sync(
+        "coda", kind, settings=settings, scope=SCOPE, readers=["grp:docs"]
+    ).documents[0]["body"]
+
+
+def test_visible_canvases(coda):
+    settings, _, calls = coda
+    guide, empty = fixed(settings, "content")["changes"]
+    assert calls == [
+        (PRIMARY, path)
+        for path in [PAGES, CONTENT, MORE_LINES, MORE_PAGES, PAGES + "/canvas-F/content"]
+    ]
+    assert guide["root_id"] == "coda:Ab-C_1:canvas-A"
+    assert guide["readers"] == ["grp:docs"]
+    assert guide["sections"][0]["text"] == "Guide A\n\nPříručka\n\nŽlutý\n\n東京"
+    assert guide["metadata"] == {
+        "source_uri": "https://coda.io/d/_dAb-C_1/Guide_sA",
+        "source_type": "coda-page",
+        "title": "Guide A",
+        "project": "Ab-C_1",
+        "labels": [],
+        "updated_at": "2026-01-02T03:04:05Z",
+    }
+    assert empty["sections"][0]["text"] == "Guide F"
+    listing = fixed(settings, "reconcile")
+    assert listing["complete"] and listing["root_ids"] == [guide["root_id"], "coda:Ab-C_1:canvas-F"]
+
+
+@pytest.mark.parametrize(
+    ("path", "changes", "error"),
+    [
+        (PAGES, {"href": ORIGIN + "/apis/v1/docs/other/pages"}, "scope_mismatch"),
+        (PAGES, {"items": [page("A", href=ORIGIN + PAGES + "/canvas-X")]}, "scope_mismatch"),
+        (PAGES, {"items": [page("A", browserLink=ORIGIN + "/d/_dOther/X_sA")]}, "page_invalid"),
+        (PAGES, {"items": [page("A", isHidden=0)]}, "page_invalid"),
+        (PAGES, {"items": [page("A", isEffectivelyHidden=None)]}, "page_invalid"),
+        (PAGES, {"items": [page("A", contentType="unknown")]}, "page_invalid"),
+        (PAGES, {"items": [page("A", updatedAt="2026-01-02")]}, "timestamp_invalid"),
+        (PAGES, {"items": [page("../other")]}, "id_invalid"),
+        (MORE_PAGES, {"items": [page("C")]}, "id_invalid"),
+        (CONTENT, {"href": ORIGIN + PAGES + "/canvas-X/content"}, "scope_mismatch"),
+        (CONTENT, {"items": [line(1, None)]}, "line_invalid"),
+        (CONTENT, {"items": [{"id": "cl-1", "type": "line"}]}, "line_invalid"),
+        (CONTENT, {"items": [line(1, "text") | {"type": "table"}]}, "line_invalid"),
+        (MORE_LINES, {"items": [line(1, "overlap")]}, "id_invalid"),
+        (MORE_LINES, {"nextPageToken": "l/2"}, "pagination_invalid"),
+        (MORE_PAGES, {"nextPageLink": ORIGIN + MORE_PAGES}, "pagination_invalid"),
+        (PAGES, {"nextPageLink": ORIGIN + PAGES + "?pageToken=x"}, "pagination_invalid"),
+        (CONTENT, {"nextPageToken": ""}, "pagination_invalid"),
+        (MORE_LINES, {"items": []}, "pagination_invalid"),
+        (MORE_PAGES, {"partial": True}, "pagination_invalid"),
+        (MORE_LINES, {"errors": ["denied"]}, "pagination_invalid"),
+        (CONTENT, {"items": [line(1, "text") | {"truncated": True}]}, "pagination_invalid"),
+        (MORE_PAGES, {"truncated": True}, "pagination_invalid"),
+        (PAGES, {"items": [page("A", isHidden=True)]}, "page_invalid"),
+        (CONTENT, {"items": [line(1, "text", "html")]}, "line_invalid"),
+    ],
+)
+def test_incomplete_scan_cannot_reconcile(coda, path, changes, error):
+    settings, views, _ = coda
+    views[PRIMARY][path].update(changes)
+    with pytest.raises(ValueError, match=f"^coda_{error}$"):
+        fixed(settings, "reconcile")
+
+
+def test_doc_id_is_one_path_segment():
+    for doc in ("one/pages/../two", "one\n"):
+        with pytest.raises(ConfigError, match="doc_id"):
+            Scope.parse({"doc_id": doc})
+
+
+def test_delegated_canvases(coda, monkeypatch):
+    settings, views, calls = coda
+    profiles = []
+    for user in ("alice", "bob"):
+        env = "FYRR_CODA_" + user.upper()
+        monkeypatch.setenv(env, user)
+        profiles.append({"user_id": user, "api_token": {"env": env}})
+    settings["profiles"] = profiles
+    source = {
+        "source_id": "docs",
+        "provider": "coda",
+        "permissions": "sync",
+        "settings": settings,
+        "scope": SCOPE,
+        "limits": asdict(testkit.DEFAULT_LIMITS),
+    }
+
+    def scan(known):
+        chunks = iter([list(known.items())])
+        return runtime.open_connector(
+            source, revision_view=(lambda roots: known, lambda: next(chunks, []))
+        )
+
+    full = views[PRIMARY]
+    first = full[PAGES]["items"][0]
+    states = {
+        "full": full,
+        "redacted": {**full, MORE_LINES: {"href": ORIGIN + MORE_LINES, "items": [line(2, "…")]}},
+        "hidden": {
+            **full,
+            PAGES: {**full[PAGES], "items": [{**first, "isEffectivelyHidden": True}]},
+        },
+        "partial": {**full, MORE_PAGES: {**full[MORE_PAGES], "truncated": True}},
+    }
+    a, f = "coda:Ab-C_1:canvas-A", "coda:Ab-C_1:canvas-F"
+    revisions = {}
+    for state in ("full", "redacted"):
+        views[PRIMARY] = states[state]
+        rows = next(scan({}).content(None)).changes.to_pylist()
+        assert all(
+            not r["readers"] and r["permission_revision"] == "fyrr:require-proof:v1" for r in rows
+        )
+        revisions[state] = {r["root_id"]: r["source_revision"] for r in rows}
+    assert revisions["full"][a] != revisions["redacted"][a]
+    assert {auth for auth, _ in calls} == {PRIMARY}
+    known = revisions["full"]
+    revisions["stale"] = {a: "old", f: "old"}
+    views["Bearer bob"] = full
+    # Page A varies with the view. F is identical in every complete scan.
+    for primary, alice, published in product(("full", "redacted", "hidden"), states, revisions):
+        views[PRIMARY], views["Bearer alice"] = states[primary], states[alice]
+        grants = next(scan(revisions[published]).permissions(None)).documents
+        assert [g.root_id for g in grants] == [a, f]
+        for grant in grants:
+            expected = tuple(
+                f"usr:profile:docs:{user}"
+                for user, personal in (("alice", alice), ("bob", "full"))
+                if personal != "partial"
+                and published != "stale"
+                and (grant.root_id == f or personal == primary == published)
+            )
+            assert grant.readers == expected
+            revision = revisions[published][grant.root_id]
+            assert grant.permission_revision.startswith(f"fyrr:proof:v1:{revision}:") == bool(
+                expected
+            )
+
+    views[PRIMARY] = states["partial"]
+    with pytest.raises(ValueError, match="coda_pagination_invalid"):
+        next(scan(known).permissions(None))
+    views[PRIMARY], views["Bearer alice"] = full, states["partial"]
+    assert [u.id for u in next(scan(known).members(None)).users] == ["profile:docs:bob"]
+    assert not next(scan({}).permissions(None)).documents
+    views[PRIMARY] = states["hidden"]
+    [change] = next(scan(known).content(None)).changes.to_pylist()
+    assert change["op"] == "delete" and change["root_id"] == a
+    views[PRIMARY] = views["Bearer alice"] = full
+    for value in (None, "bad token"):
+        with monkeypatch.context() as patch:
+            if value is None:
+                patch.delenv("FYRR_CODA_ALICE")
+            else:
+                patch.setenv("FYRR_CODA_ALICE", value)
+            calls.clear()
+            assert [u.id for u in next(scan(known).members(None)).users] == ["profile:docs:bob"]
+            assert {auth for auth, _ in calls} == {PRIMARY, "Bearer bob"}
+    profiles.clear()
+    assert [g.readers for g in next(scan(known).permissions(None)).documents] == [(), ()]
+
+
+def test_profile_bindings(coda, monkeypatch):
+    settings, _, calls = coda
+    monkeypatch.setenv("FYRR_CODA_ALICE", "test-token ")
+    alice = {"user_id": "alice", "api_token": {"env": "FYRR_CODA_ALICE"}}
+    settings["profiles"] = [alice]
+
+    def permissions():
+        return testkit.run_sync(
+            "coda", "permissions", settings=settings, scope=SCOPE, permissions="sync"
+        )
+
+    with pytest.raises(ConfigError, match="dedicated token"):
+        permissions()
+    monkeypatch.setenv("FYRR_CODA_ALICE", "alice")
+    settings["profiles"] = [alice, {**alice, "api_token": {"env": "FYRR_CODA_BOB"}}]
+    with pytest.raises(ConfigError, match="duplicate user ID"):
+        permissions()
+    settings["profiles"] = [{**alice, "api_token": settings["api_token"]}]
+    with pytest.raises(ConfigError, match="dedicated token"):
+        permissions()
+    assert not calls
