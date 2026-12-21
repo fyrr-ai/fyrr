@@ -498,6 +498,7 @@ mod providers {
             "coda",
             "confluence",
             "confluence-dc",
+            "discord",
             "gitbook",
             "github",
             "gitlab",

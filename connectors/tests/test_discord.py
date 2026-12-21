@@ -1,0 +1,252 @@
+"""Discord channel scans through the installed provider and a loopback API."""
+
+from dataclasses import asdict
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from fake_http import JsonHandler, Serving
+
+from fyrr_connectors import runtime, testkit
+from fyrr_connectors.config import ConfigError
+from fyrr_connectors.discord.config import Scope
+
+PATH = "/api/v10/channels/456"
+CHANNEL = {"id": "456", "guild_id": "123", "type": 0}
+POST = {
+    "id": "103",
+    "channel_id": "456",
+    "type": 0,
+    "content": "Přehled 修正 🦊",
+    "timestamp": "2026-03-01T10:00:00Z",
+    "edited_timestamp": None,
+}
+REPLY = {
+    **POST,
+    "id": "9",
+    "type": 19,
+    "content": "OK",
+    "edited_timestamp": "2026-03-02T10:00:00+00:00",
+    "referenced_message": {"content": "outside scope"},
+}
+
+
+@pytest.fixture
+def discord(monkeypatch):
+    monkeypatch.setenv("FYRR_DISCORD_TOKEN", "test-token")
+    responses = {
+        PATH: CHANNEL,
+        "/api/v10/applications/@me": {"flags": 1 << 19},
+        None: [
+            POST,
+            {**POST, "id": "102", "flags": 1 << 6},
+            {**POST, "id": "101", "type": 6},
+            {**POST, "id": "100", "content": "", "attachments": [{"filename": "image.jpg"}]},
+        ],
+        "100": [REPLY],
+        "9": [],
+    }
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            if self.headers.get("Authorization") != "Bot test-token" or not self.headers.get(
+                "User-Agent", ""
+            ).startswith("DiscordBot ("):
+                return self.send_json(401, {})
+            url = urlsplit(self.path)
+            key: str | None = url.path
+            if key == f"{PATH}/messages":
+                query = parse_qs(url.query, keep_blank_values=True)
+                if query.pop("limit", None) != ["100"] or query.keys() - {"before"}:
+                    return self.send_json(400, {})
+                key = query.get("before", [None])[0]
+            if key not in responses:
+                return self.send_json(404, {})
+            result = responses[key]
+            self.send_json(200, next(result) if hasattr(result, "__next__") else result)
+
+    with Serving(Handler) as server:
+
+        def sync(kind, user_ids=None, known=None):
+            settings = {"bot_token": {"env": "FYRR_DISCORD_TOKEN"}, "api_endpoint": server.endpoint}
+            scope = {"guild_id": "123", "channel_id": "456", "user_ids": user_ids or []}
+            if known is not None:
+                chunks = iter([list(known.items())])
+                source = dict(
+                    source_id="chat",
+                    provider="discord",
+                    permissions="sync",
+                    settings=settings,
+                    scope=scope,
+                    limits=asdict(testkit.DEFAULT_LIMITS),
+                )
+                return runtime.open_connector(
+                    source, revision_view=(lambda roots: known, lambda: next(chunks, []))
+                ).run(kind, None)
+            return testkit.run_sync(
+                "discord",
+                kind,
+                settings=settings,
+                scope=scope,
+                permissions="fixed" if user_ids is None else "sync",
+                readers=["grp:ops"] if user_ids is None else [],
+            )
+
+        yield sync, responses
+
+
+def test_discord_scope():
+    scope = {"guild_id": "123", "channel_id": "456"}
+    for invalid in (
+        {"guild_id": str(1 << 64)},
+        {"channel_id": "456\n"},
+        {"user_ids": ["12", "12"]},
+        {"user_ids": ["\N{FULLWIDTH DIGIT ONE}"]},
+        {"user_ids": [str(1 << 64)]},
+        {"user_ids": [str(i + 1) for i in range(65)]},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse({**scope, **invalid})
+
+
+def test_channel_messages(discord):
+    sync, _ = discord
+    first, reply = sync("content").documents[0]["body"]["changes"]
+    roots = ["discord:123:456:103", "discord:123:456:9"]
+    assert [first["root_id"], reply["root_id"]] == roots
+    assert first["readers"] == reply["readers"] == ["grp:ops"]
+    assert first["sections"][0]["text"] == "Discord message 103\n\nPřehled 修正 🦊"
+    assert first["metadata"]["updated_at"] == POST["timestamp"]
+    assert reply["sections"][0]["text"] == "Discord message 9\n\nOK"
+    assert reply["metadata"] == {
+        "source_type": "discord-message",
+        "source_uri": "https://discord.com/channels/123/456/9",
+        "title": "Discord message 9",
+        "project": "456",
+        "updated_at": "2026-03-02T10:00:00Z",
+        "labels": [],
+    }
+    listing = sync("reconcile").documents[-1]["body"]
+    assert listing["complete"] and listing["root_ids"] == roots
+
+
+@pytest.mark.parametrize(
+    ("key", "response", "error"),
+    [
+        (PATH, {**CHANNEL, "type": 1}, "scope_mismatch"),
+        (PATH, {**CHANNEL, "type": 11}, "scope_mismatch"),
+        (PATH, {**CHANNEL, "guild_id": "999"}, "scope_mismatch"),
+        (PATH, {**CHANNEL, "id": "999"}, "scope_mismatch"),
+        ("100", [{**REPLY, "channel_id": "999"}], "scope_mismatch"),
+        ("100", [{**REPLY, "guild_id": "999"}], "scope_mismatch"),
+        ("100", [{**REPLY, "id": "100"}], "page_invalid"),
+        ("100", [{**REPLY, "id": "\N{FULLWIDTH DIGIT NINE}"}], "id_invalid"),
+        ("100", {"message": "error"}, "page_invalid"),
+        ("100", [{**REPLY, "content": None}], "message_invalid"),
+        ("100", [{**REPLY, "edited_timestamp": "2026-03-01"}], "timestamp_invalid"),
+        ("/api/v10/applications/@me", {"flags": 0}, "message_content_required"),
+    ],
+)
+def test_incomplete_listing_fails(discord, key, response, error):
+    sync, responses = discord
+    responses[key] = response
+    with pytest.raises(ValueError, match=f"^discord_{error}$"):
+        sync("reconcile")
+
+
+def test_effective_channel_history(discord):
+    sync, responses = discord
+    guild = "/api/v10/guilds/123"
+    view, history = str(1 << 10), str(1 << 16)
+    responses[guild] = {
+        "id": "123",
+        "owner_id": "11",
+        "nsfw_level": 0,
+        "roles": [
+            {"id": role, "permissions": mask}
+            for role, mask in [("123", view), ("21", history), ("22", "0"), ("23", "8")]
+        ],
+    }
+    responses[PATH] = {
+        **CHANNEL,
+        "nsfw": False,
+        "permission_overwrites": [
+            {"type": 0, "id": "123", "allow": "0", "deny": view},
+            {"type": 0, "id": "21", "allow": "0", "deny": view},
+            {"type": 0, "id": "22", "allow": view, "deny": "0"},
+            {"type": 1, "id": "3", "allow": "0", "deny": history},
+            {"type": 1, "id": "4", "allow": view, "deny": "0"},
+        ],
+    }
+    ids = [str(n) for n in range(1, 16)]
+    for user in ids:
+        roles = {"1": ["21"], "2": ["22"], "4": ["21"], "10": ["23"], "11": []}
+        responses[guild + "/members/" + user] = {
+            "user": {"id": user, "bot": user == "5", "system": user == "13"},
+            "roles": roles.get(user, ["21", "22"]),
+            "pending": user == "6",
+            "flags": 16 if user == "7" else 0,
+        }
+    del responses[guild + "/members/8"]  # A departed member returns 404.
+
+    del responses[guild + "/members/14"]["pending"]
+    del responses[guild + "/members/15"]["flags"]
+    rows = sync("content", ids).documents[0]["body"]["changes"]
+    assert all(
+        not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1" for row in rows
+    )
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+
+    def grants():
+        [batch] = sync("permissions", ids, known)
+        assert [grant.root_id for grant in batch.documents] == sorted(known)
+        for grant in batch.documents:
+            if grant.readers:
+                assert grant.permission_revision.startswith(
+                    f"fyrr:proof:v1:{known[grant.root_id]}:"
+                )
+        return [grant.readers for grant in batch.documents]
+
+    [members] = sync("members", ids, known)
+    users = members.users
+    expected = ["10", "11", "12", "4", "9"]
+    assert [u.id.rsplit(":", 1)[-1] for u in users] == expected
+    assert all(
+        u.active and u.id.startswith("discord:127.0.0.1:") and ":123:" in u.id for u in users
+    )
+    readers = tuple("usr:" + u.id for u in users)
+    assert grants() == [readers, readers]
+
+    # Revoke the changed message without losing the unchanged reply.
+    responses[None][0] = {**POST, "content": "redacted"}
+    assert grants() == [(), readers]
+    responses[None][0] = POST
+    member = guild + "/members/9"
+    original = responses.pop(member)
+    assert grants() == [readers[:-1]] * 2
+    responses[member] = iter([original, {**original, "pending": True}])
+    with pytest.raises(ValueError, match="unstable_permissions"):
+        grants()
+    responses[member] = original
+    responses["100"] = iter([[REPLY], {}])
+    with pytest.raises(ValueError, match="discord_page_invalid"):
+        grants()
+    responses["100"] = [REPLY]
+    assert grants() == [readers, readers]
+
+    responses[PATH]["nsfw"] = True
+    assert grants() == [(), ()]
+    responses[PATH]["nsfw"] = False
+    responses[guild]["nsfw_level"] = 1
+    assert grants() == [(), ()]
+    responses[guild]["nsfw_level"] = 0
+    responses[guild + "/members/1"]["roles"] = ["123"]
+    with pytest.raises(ValueError, match="discord_permission_invalid"):
+        grants()
+    responses[guild + "/members/1"]["roles"] = ["21"]
+    responses[PATH]["permission_overwrites"][0]["allow"] = view
+    with pytest.raises(ValueError, match="discord_permission_invalid"):
+        grants()
+    responses[PATH]["permission_overwrites"][0]["allow"] = "0"
+    responses[PATH]["permission_overwrites"][0]["deny"] = "-1"
+    with pytest.raises(ValueError, match="discord_permission_invalid"):
+        grants()

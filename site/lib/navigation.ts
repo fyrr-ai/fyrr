@@ -343,6 +343,11 @@ export const navigation = [
         "Selected records and fields of one object."
       ],
       [
+        "connectors/discord.md",
+        "Discord",
+        "Messages and replies in one guild text channel."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."
