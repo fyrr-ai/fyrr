@@ -519,6 +519,9 @@ trello = [
 youtrack = [
     { name = "requests" },
 ]
+zoom = [
+    { name = "requests" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -565,8 +568,9 @@ requires-dist = [
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'trello'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'youtrack'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'zoom'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bitbucket", "bookstack", "clickup", "coda", "confluence", "confluence-dc", "gitbook", "guru", "hubspot", "linear", "miro", "monday", "outline", "trello", "youtrack"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "bitbucket", "bookstack", "clickup", "coda", "confluence", "confluence-dc", "gitbook", "guru", "hubspot", "linear", "miro", "monday", "outline", "trello", "youtrack", "zoom"]
 
 [package.metadata.requires-dev]
 dev = [

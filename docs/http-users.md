@@ -231,6 +231,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [Bitbucket Cloud profiles](connectors/bitbucket.md#synchronized-access),
 [Guru profiles](connectors/guru.md#synchronized-access),
 [Miro profiles](connectors/miro.md#synchronized-access),
+[Zoom profiles](connectors/zoom.md#synchronized-access),
 [HubSpot profiles](connectors/hubspot.md#synchronized-access),
 [Linear profiles](connectors/linear.md#synchronized-access),
 [monday.com profiles](connectors/monday.md#synchronized-access),

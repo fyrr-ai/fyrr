@@ -313,6 +313,11 @@ export const navigation = [
         "Text from items on one board."
       ],
       [
+        "connectors/zoom.md",
+        "Zoom",
+        "Cloud recording transcripts for one host and date range."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."
