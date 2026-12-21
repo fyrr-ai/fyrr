@@ -527,6 +527,7 @@ mod providers {
             "onedrive",
             "outline",
             "outlook",
+            "outlook-calendar",
             "postgresql",
             "s3",
             "salesforce",

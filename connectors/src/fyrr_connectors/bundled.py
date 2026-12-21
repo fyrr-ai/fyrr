@@ -7,6 +7,7 @@ branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud and Data Center read pages.
 Airtable reads selected record fields. Outline reads published documents.
 BookStack reads published pages. Box and OneDrive read files in one folder.
+Outlook Calendar reads events in one calendar window.
 Outlook reads messages in one mail folder.
 HubSpot reads selected deal or company properties.
 Trello reads visible board cards.
@@ -319,6 +320,15 @@ def postgresql() -> dict[str, Any]:
 def outlook() -> dict[str, Any]:
     return _cloud_info(
         "outlook", "Outlook", "Messages in one Outlook mail folder", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def outlook_calendar() -> dict[str, Any]:
+    return _cloud_info(
+        "outlook-calendar",
+        "OutlookCalendar",
+        "Events in one Outlook calendar within a fixed UTC window",
+        fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
 
 

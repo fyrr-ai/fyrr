@@ -57,6 +57,7 @@ onedrive = ["requests>=2.32,<3"]
 outline = ["requests>=2.32,<3"]
 postgresql = ["psycopg[binary]>=3.3.10,<4"]
 outlook = ["requests>=2.32,<3"]
+outlook-calendar = ["requests>=2.32,<3"]
 s3 = ["requests>=2.32,<3", "botocore>=1.35,<2"]
 salesforce = ["requests>=2.32,<3"]
 servicenow = ["requests>=2.32,<3"]
@@ -115,6 +116,7 @@ notion = "fyrr_connectors.bundled:notion"
 onedrive = "fyrr_connectors.bundled:onedrive"
 outline = "fyrr_connectors.bundled:outline"
 outlook = "fyrr_connectors.bundled:outlook"
+outlook-calendar = "fyrr_connectors.bundled:outlook_calendar"
 trello = "fyrr_connectors.bundled:trello"
 youtrack = "fyrr_connectors.bundled:youtrack"
 zendesk = "fyrr_connectors.bundled:zendesk"

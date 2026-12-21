@@ -108,6 +108,7 @@ Each source is either:
   [Box](connectors/box.md#synchronized-access),
   [OneDrive](connectors/onedrive.md#delegated-access-checks),
   [Outlook](connectors/outlook.md#synchronized-access),
+  [Outlook Calendar](connectors/outlook-calendar.md#synchronized-access),
   [ClickUp](connectors/clickup.md#synchronized-access),
   [Trello](connectors/trello.md#synchronized-access),
   [Coda](connectors/coda.md#synchronized-access),
