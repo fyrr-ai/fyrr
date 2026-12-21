@@ -240,6 +240,7 @@ accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access)
 [Linear profiles](connectors/linear.md#synchronized-access),
 [monday.com profiles](connectors/monday.md#synchronized-access),
 [YouTrack profiles](connectors/youtrack.md#synchronized-access),
+[GitLab accounts](connectors/gitlab.md#readers-and-visibility),
 [Outline accounts](connectors/outline.md#readers-and-visibility)
 and [Confluence Cloud accounts](connectors/confluence.md#page-permissions)
 need explicit links in a directory snapshot. With HTTP users alone, use

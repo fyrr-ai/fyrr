@@ -500,6 +500,7 @@ mod providers {
             "confluence-dc",
             "gitbook",
             "github",
+            "gitlab",
             "google-drive",
             "guru",
             "hubspot",
