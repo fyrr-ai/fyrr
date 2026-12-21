@@ -532,6 +532,7 @@ mod providers {
             "s3",
             "salesforce",
             "servicenow",
+            "sharepoint",
             "slack",
             "smb",
             "snowflake",

@@ -7,6 +7,7 @@ branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud and Data Center read pages.
 Airtable reads selected record fields. Outline reads published documents.
 BookStack reads published pages. Box and OneDrive read files in one folder.
+SharePoint reads published pages and an optional library folder.
 Outlook Calendar reads events in one calendar window.
 Outlook reads messages in one mail folder.
 HubSpot reads selected deal or company properties.
@@ -339,6 +340,15 @@ def s3() -> dict[str, Any]:
         "Text and optional documents under one S3 bucket prefix",
         fixed_first=True,
         dependencies=("requests", "botocore"),
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def sharepoint() -> dict[str, Any]:
+    return _cloud_info(
+        "sharepoint",
+        "SharePoint",
+        "Published pages and an optional library folder on one SharePoint site",
+        fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
 
 

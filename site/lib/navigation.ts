@@ -303,6 +303,11 @@ export const navigation = [
         "Events in one Outlook calendar within a fixed UTC window."
       ],
       [
+        "connectors/sharepoint.md",
+        "SharePoint",
+        "Published modern pages and an optional document library folder."
+      ],
+      [
         "connectors/clickup.md",
         "ClickUp",
         "ClickUp tasks and subtasks in one List."
