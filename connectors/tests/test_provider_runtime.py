@@ -53,6 +53,7 @@ BUNDLED = [
     "slack",
     "trello",
     "youtrack",
+    "zendesk",
     "zoom",
 ]
 LIMITS = {"max_rows": 100, "max_bytes": 1 << 20, "document_max_bytes": 1 << 16}

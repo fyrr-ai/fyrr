@@ -328,6 +328,11 @@ export const navigation = [
         "Published knowledge articles or selected incidents and comments."
       ],
       [
+        "connectors/zendesk.md",
+        "Zendesk",
+        "Public Help Center articles or selected tickets and public replies."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."

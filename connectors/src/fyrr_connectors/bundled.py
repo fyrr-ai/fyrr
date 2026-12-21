@@ -16,6 +16,7 @@ Guru reads collection cards.
 Miro reads text from board items.
 Zoom reads cloud recording transcripts.
 ServiceNow reads knowledge articles, incidents and comments.
+Zendesk reads public Help Center articles or tickets and public replies.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -212,6 +213,15 @@ def youtrack() -> dict[str, Any]:
     ) | {
         "min_sdk_version": "0.1.4",
     }
+
+
+def zendesk() -> dict[str, Any]:
+    return _cloud_info(
+        "zendesk",
+        "Zendesk",
+        "Public Help Center articles or tickets and public replies",
+        fixed_first=True,
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def zoom() -> dict[str, Any]:

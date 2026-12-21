@@ -1,0 +1,61 @@
+"""One public Help Center locale and sections, or specific support tickets."""
+
+from .._profiles import Principal, profiles
+from ..config import ConfigError, ConfigModel, Secret, secret, setting
+
+
+class Profile(Principal):
+    access_token: Secret = secret(description="Reader's Zendesk OAuth access token")
+
+
+class Settings(ConfigModel):
+    profiles: list[Profile] = profiles()
+    api_endpoint: str = setting(
+        description="Brand-specific Zendesk HTTPS origin without a path",
+        pattern=r"^https?://[^/?#@\s]+$",
+    )
+    access_token: Secret | None = secret(
+        description="Agent OAuth token with tickets:read for ticket sources",
+        required=False,
+    )
+
+    def __post_init__(self):
+        if self.api_endpoint != self.api_endpoint.strip():
+            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
+        if len({p.user_id for p in self.profiles}) != len(self.profiles):
+            raise ConfigError("settings.profiles", "duplicate user ID")
+        tokens = {self.access_token, *(p.access_token for p in self.profiles)}
+        if len(tokens) != 1 + len(self.profiles):
+            raise ConfigError("settings.profiles", "use a dedicated token for each account")
+
+
+class Scope(ConfigModel):
+    locale: str | None = setting(
+        default=None,
+        description="Lowercase Help Center locale, e.g. en-us",
+        pattern="^[a-z]{2,3}(-[a-z0-9]{2,8}){0,3}$",
+    )
+    section_ids: list[int] | None = setting(
+        description="Unique numeric Help Center section IDs",
+        default=None,
+        min_items=1,
+        max_items=64,
+    )
+    ticket_ids: list[int] | None = setting(
+        description="Unique Support ticket IDs instead of Help Center sections",
+        default=None,
+        min_items=1,
+        max_items=64,
+    )
+
+    def __post_init__(self):
+        if self.ticket_ids is not None:
+            if self.locale is not None or self.section_ids is not None:
+                raise ConfigError("scope.ticket_ids", "cannot combine tickets and Help Center")
+            name, ids = "ticket_ids", self.ticket_ids
+        else:
+            if self.locale is None or self.section_ids is None:
+                raise ConfigError("scope", "set locale and section_ids or set ticket_ids")
+            name, ids = "section_ids", self.section_ids
+        if len(set(ids)) != len(ids) or not all(0 < i < 1 << 63 for i in ids):
+            raise ConfigError(f"scope.{name}", "must be unique positive 64-bit IDs")
