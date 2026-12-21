@@ -333,6 +333,11 @@ export const navigation = [
         "Pages in one space at its active revision."
       ],
       [
+        "connectors/google-calendar.md",
+        "Google Calendar",
+        "Events on one calendar."
+      ],
+      [
         "connectors/azure-devops.md",
         "Azure DevOps",
         "Selected work items, wiki pages or Git files in one project."

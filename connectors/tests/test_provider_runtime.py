@@ -45,6 +45,7 @@ BUNDLED = [
     "github",
     "gitlab",
     "gmail",
+    "google-calendar",
     "google-drive",
     "guru",
     "hubspot",
