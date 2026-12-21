@@ -288,6 +288,11 @@ export const navigation = [
         "Visible open cards on one board."
       ],
       [
+        "connectors/coda.md",
+        "Coda",
+        "Visible canvas pages in one document."
+      ],
+      [
         "connectors/hubspot.md",
         "HubSpot",
         "Selected properties of deals or companies."

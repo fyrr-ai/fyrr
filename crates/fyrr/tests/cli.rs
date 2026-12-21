@@ -493,6 +493,7 @@ mod providers {
             "asana",
             "bookstack",
             "clickup",
+            "coda",
             "confluence",
             "confluence-dc",
             "github",

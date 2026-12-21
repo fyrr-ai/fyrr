@@ -31,6 +31,7 @@ BUNDLED = [
     "asana",
     "bookstack",
     "clickup",
+    "coda",
     "confluence",
     "confluence-dc",
     "github",

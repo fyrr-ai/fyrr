@@ -262,6 +262,10 @@ doc = "docs/connectors/google-drive.md"
 texts = ["429, rate-limit 403s, 5xx and transport errors"]
 
 [[limit]]
+doc = "docs/connectors/coda.md"
+texts = ["16 MiB per response and per page of line text."]
+
+[[limit]]
 doc = "docs/connectors/hubspot.md"
 texts = ["The response limit is 16 MiB per batch."]
 

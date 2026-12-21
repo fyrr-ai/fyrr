@@ -8,6 +8,7 @@ separate comment audiences. Asana reads project tasks. Confluence Cloud and Data
 Airtable reads selected record fields. Outline reads published documents.
 BookStack reads published pages. HubSpot reads selected deal or company properties.
 Trello reads visible board cards.
+Coda reads visible canvas pages.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -88,6 +89,12 @@ def clickup() -> dict[str, Any]:
     return _cloud_info("clickup", "ClickUp", "ClickUp List tasks", fixed_first=True) | {
         "min_sdk_version": "0.1.4",
     }
+
+
+def coda() -> dict[str, Any]:
+    return _cloud_info(
+        "coda", "Coda", "Visible canvas pages in one Coda document", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
 
 
 def confluence() -> dict[str, Any]:
