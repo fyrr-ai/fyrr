@@ -1,0 +1,296 @@
+"""SharePoint pages and library files through the installed provider and loopback Graph."""
+
+from dataclasses import asdict
+from itertools import product
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from documents import word
+from fake_http import JsonHandler, Serving
+
+from fyrr_connectors import runtime, testkit
+from fyrr_connectors.config import ConfigError
+from fyrr_connectors.sharepoint.config import Scope
+
+SITE = (
+    "contoso.sharepoint.com,11111111-1111-4111-8111-111111111111,"
+    "22222222-2222-4222-8222-222222222222"
+)
+ID = "33333333-3333-4333-8333-333333333333"
+SITE_PATH = f"/v1.0/sites/{SITE}"
+URL = "https://contoso.sharepoint.com/sites/docs"
+BASE = SITE_PATH + "/pages"
+LIST = BASE + "/microsoft.graph.sitePage"
+DETAIL = f"{BASE}/{ID}/microsoft.graph.sitePage"
+PAGE: dict = {"id": ID, "publishingState": {"level": "published", "versionId": "2.0"}}
+TEXT = {
+    "@odata.type": "#microsoft.graph.textWebPart",
+    "innerHtml": "<p>na<b>sta</b>vení &amp; 東京</p>",
+}
+OTHER = {"@odata.type": "#microsoft.graph.standardWebPart", "innerHtml": "private"}
+SIDE = {"@odata.type": "#oneDrive.textWebPart", "innerHtml": "<p>Více</p>"}
+
+DRIVES = SITE_PATH + "/drives"
+LIBRARY = {"drive_id": "b!docs", "folder_id": "folder"}
+DRIVE = {"id": "b!docs", "driveType": "documentLibrary"}
+USERS = {
+    "alice": "44444444-4444-4444-8444-444444444444",
+    "bob": "55555555-5555-4555-8555-555555555555",
+}
+ITEM = "/v1.0/drives/b!docs/items/01ABC"
+CHILDREN = "/v1.0/drives/b!docs/items/folder/children"
+
+
+@pytest.fixture
+def graph(monkeypatch):
+    monkeypatch.setenv("FYRR_TEST_SHAREPOINT", "synthetic")
+    calls = []
+    responses: dict = {SITE_PATH: {"id": SITE, "webUrl": URL}}
+    views = {}
+    profiles = []
+    for token, uid in USERS.items():
+        env = "FYRR_TEST_" + token.upper()
+        monkeypatch.setenv(env, token)
+        views[token] = {}
+        profiles.append({"user_id": uid, "access_token": {"env": env}})
+    responses[DETAIL] = {
+        **PAGE,
+        "title": "Příručka",
+        "webUrl": URL + "/SitePages/Home.aspx",
+        "lastModifiedDateTime": "2026-03-01T10:00:00Z",
+        "parentReference": {"siteId": SITE},
+        "canvasLayout": {
+            "horizontalSections": [{"columns": [{"webparts": [TEXT, OTHER]}]}],
+            "verticalSection": {"webParts": [SIDE]},
+        },
+    }
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            calls.append((url.path, query))
+            token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            if token not in views and token != "synthetic":
+                return self.send_json(401, {})
+            if url.path in views.get(token, {}):
+                return self.send_json(200, views[token][url.path])
+            if url.path == LIST and "$skiptoken" in query:
+                return self.send_json(200, {"value": [PAGE]})
+            if url.path in responses:
+                return self.send_json(200, responses[url.path])
+            self.send_json(404, {})
+
+    with Serving(Handler) as server:
+        responses[LIST] = {
+            "value": [],
+            "@odata.nextLink": server.endpoint + LIST + "?$skiptoken=a%2Bb",
+        }
+
+        settings = {
+            "api_endpoint": server.endpoint,
+            "access_token": {"env": "FYRR_TEST_SHAREPOINT"},
+        }
+
+        def run(kind, library=None):
+            scope = {"site_id": SITE}
+            if library is not None:
+                scope["library"] = library
+            return testkit.run_sync(
+                "sharepoint",
+                kind,
+                permissions="fixed",
+                settings=settings,
+                scope=scope,
+            )
+
+        source = dict(
+            provider="sharepoint",
+            source_id="docs",
+            permissions="sync",
+            settings=dict(settings, profiles=profiles),
+            scope={"site_id": SITE, "library": LIBRARY},
+            limits=asdict(testkit.DEFAULT_LIMITS),
+        )
+        yield SimpleNamespace(run=run, responses=responses, calls=calls, views=views, source=source)
+
+
+def test_published_pages(graph):
+    detail = graph.responses[DETAIL]
+    graph.responses[LIST]["value"] = [
+        {"id": str(i) + ID[1:], "publishingState": {"level": level, "versionId": version}}
+        for i, (level, version) in enumerate(
+            [("draft", "1.0"), ("checkout", "2.0"), ("published", "1.2")]
+        )
+    ]
+    [page] = graph.run("content").documents[0]["body"]["changes"]
+    assert graph.calls == [
+        (SITE_PATH, {"$select": ["id,webUrl"]}),
+        (LIST, {"$select": ["id,publishingState"]}),
+        (LIST, {"$skiptoken": ["a+b"]}),
+        (DETAIL, {"$expand": ["canvasLayout"]}),
+    ]
+    assert page["root_id"] == f"sharepoint:{SITE}:page:{ID}"
+    assert page["readers"] == ["grp:testkit"]
+    assert page["sections"][0]["text"] == "Příručka\n\nnastavení & 東京\n\nVíce"
+    assert page["metadata"] == {
+        "source_type": "sharepoint-page",
+        "source_uri": detail["webUrl"],
+        "title": detail["title"],
+        "project": SITE,
+        "status": "published",
+        "updated_at": detail["lastModifiedDateTime"],
+        "labels": [],
+    }
+    listing = graph.run("reconcile").documents[-1]["body"]
+    assert listing["complete"] and listing["root_ids"] == [page["root_id"]]
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"webUrl": URL + "-other/SitePages/Home.aspx"}, "page_invalid"),
+        ({"webUrl": URL + "/%2e%2e/private/Home.aspx"}, "page_invalid"),
+        ({"error": {}}, "state_invalid"),
+        ({"publishingState": None}, "state_invalid"),
+        ({"publishingState": {"level": "published"}}, "state_invalid"),
+        ({"publishingState": {"level": "draft", "versionId": "2.0"}}, "page_changed"),
+        ({"publishingState": {**PAGE["publishingState"], "checkedOutBy": {}}}, "page_changed"),
+        ({"publishingState": {"level": "published", "versionId": "3.0"}}, "page_changed"),
+        ({"id": "4" + ID[1:]}, "page_changed"),
+        ({"webUrl": "https://other.sharepoint.com/sites/docs/SitePages/Home.aspx"}, "page_invalid"),
+        ({"parentReference": {"siteId": "other"}}, "page_invalid"),
+        ({"canvasLayout": {"horizontalSections": [{}]}}, "canvas_invalid"),
+        (
+            {
+                "canvasLayout": {
+                    "horizontalSections": [],
+                    "horizontalSections@odata.nextLink": "more",
+                }
+            },
+            "canvas_invalid",
+        ),
+    ],
+)
+def test_reject_incomplete_scan(graph, change, error):
+    graph.responses[DETAIL].update(change)
+    with pytest.raises(ValueError, match=f"^sharepoint_{error}$"):
+        graph.run("reconcile")
+
+
+def test_explicit_site(graph):
+    site = graph.responses[SITE_PATH]
+    site["id"] = SITE.replace("2222", "3333")
+    with pytest.raises(ValueError, match="sharepoint_site_invalid"):
+        graph.run("reconcile")
+    assert [path for path, _ in graph.calls] == [SITE_PATH]
+    site["id"] = SITE
+    graph.responses[LIST]["value"] = [{"id": ID, "publishingState": {"level": "draft"}}]
+    with pytest.raises(ValueError, match="sharepoint_id_invalid"):
+        graph.run("reconcile")
+    for site in ("root", ID, "https://" + SITE, SITE + "/pages", SITE + "?query"):
+        with pytest.raises(ConfigError, match=r"scope\.site_id"):
+            Scope.parse({"site_id": site})
+
+
+def library_files():
+    content = "Tým 🦊".encode()
+    file = {
+        "id": "01ABC",
+        "name": "Notes.md",
+        "file": {},
+        "parentReference": {"driveId": "b!docs", "id": "folder"},
+        "size": len(content),
+        "eTag": '"v1"',
+        "webUrl": URL + "/Notes.md",
+        "lastModifiedDateTime": "2026-03-01T10:00:00Z",
+    }
+    return {
+        DRIVES: {"value": [{"id": "other"}, DRIVE]},
+        CHILDREN: {"value": [file]},
+        ITEM: file,
+        ITEM + "/content": content,
+    }
+
+
+def test_site_library_and_pages(graph):
+    responses = graph.responses
+    responses.update(library_files())
+    file = responses[ITEM]
+    [page, item] = graph.run("content", LIBRARY).documents[0]["body"]["changes"]
+    assert graph.calls[4] == (DRIVES, {"$select": ["id,driveType"]})
+    assert item["root_id"] == f"sharepoint:{SITE}:file:b!docs:01ABC"
+    assert item["readers"] == ["grp:testkit"]
+    assert item["metadata"]["source_type"] == "sharepoint-file"
+    assert item["metadata"]["project"] == SITE
+    assert item["sections"] == [{"text": "Notes.md\n\nTým 🦊"}]
+    listing = graph.run("reconcile", LIBRARY).documents[-1]["body"]
+    assert listing["complete"] and listing["root_ids"] == [item["root_id"], page["root_id"]]
+    content = word("Čtení 東京")
+    responses[ITEM + "/content"] = content
+    file.update(name="Guide.DOCX", size=len(content))
+    assert graph.run("content", LIBRARY).documents[0]["body"]["changes"] == [page]
+    scope = dict(LIBRARY, include_documents=True)
+    [_, doc] = graph.run("content", scope).documents[0]["body"]["changes"]
+    assert doc["sections"] == [{"text": "Guide.DOCX\n\nČtení 東京"}]
+    file.update(name="Notes.md", webUrl=URL + "-other/Notes.md")
+    with pytest.raises(ValueError, match="sharepoint_file_invalid"):
+        graph.run("reconcile", LIBRARY)
+
+
+def test_refuse_unverified_library_before_download(graph):
+    for drives in (
+        [{**DRIVE, "id": "other"}],
+        [DRIVE, DRIVE],
+        [{**DRIVE, "driveType": "personal"}],
+    ):
+        graph.responses[DRIVES] = {"value": drives}
+        with pytest.raises(ValueError, match="sharepoint_library_invalid"):
+            graph.run("reconcile", LIBRARY)
+        assert graph.calls[-1][0] == DRIVES
+
+
+def test_only_matching_delegated_versions(graph):
+    files, source = graph.responses, graph.source
+    files.update(library_files())
+    host = urlsplit(source["settings"]["api_endpoint"]).netloc
+    versions = {}
+    for version in ("1", "2"):
+        files[ITEM]["eTag"] = version
+        page, file = next(runtime.open_connector(source).content(None)).changes.to_pylist()
+        assert not page["readers"] and not file["readers"]
+        versions[version] = [(row["root_id"], row["source_revision"]) for row in (page, file)]
+    assert versions["1"][1] != versions["2"][1]
+
+    # The file text is identical in every view. A broken library scan also revokes pages.
+    states = ("1", "2", "draft", "old-page", "wrong-user", "partial")
+    for indexed, primary, alice, bob in product(versions, versions, states, states):
+        files[ITEM]["eTag"] = primary
+        readers = []
+        matching = []
+        for (token, uid), state in zip(USERS.items(), (alice, bob), strict=True):
+            view = graph.views[token]
+            view.clear()
+            view["/v1.0/me"] = {"id": ID if state == "wrong-user" else uid, "accountEnabled": True}
+            if state == "partial":
+                view[DRIVES] = {"value": [DRIVE], "partial": True}
+            elif state == "draft":
+                view[LIST] = {"value": [{"id": ID, "publishingState": {"level": "draft"}}]}
+            elif state == "old-page":
+                old = dict(PAGE, publishingState={"level": "published", "versionId": "1.0"})
+                view[LIST] = {"value": [old]}
+                view[DETAIL] = {**files[DETAIL], **old}
+            elif state in versions:
+                item = dict(files[ITEM], eTag=state)
+                view[CHILDREN] = {"value": [item]}
+                view[ITEM] = item
+                readers.append(f"usr:graph:{host}:{uid}")
+            if state in (primary, "draft", "old-page") and indexed == primary:
+                matching.append(f"usr:graph:{host}:{uid}")
+        known = iter([versions[indexed]])
+        api = runtime.open_connector(
+            source, revision_view=(None, lambda known=known: next(known, []))
+        )
+        grants = {row.root_id: row.readers for row in next(api.permissions(None)).documents}
+        assert grants == {page["root_id"]: tuple(readers), file["root_id"]: tuple(matching)}
