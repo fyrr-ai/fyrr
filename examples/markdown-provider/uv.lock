@@ -59,6 +59,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'google-drive'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'guru'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'hubspot'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'intercom'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'jira'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'jira-dc'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'linear'", specifier = ">=2.32,<3" },
@@ -75,7 +76,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'zoom'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'zulip'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-devops", "bitbucket", "bookstack", "clickup", "coda", "confluence", "confluence-dc", "discord", "gitbook", "gitlab", "guru", "hubspot", "linear", "miro", "monday", "outline", "salesforce", "servicenow", "trello", "youtrack", "zendesk", "zoom", "zulip"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-devops", "bitbucket", "bookstack", "clickup", "coda", "confluence", "confluence-dc", "discord", "gitbook", "gitlab", "guru", "hubspot", "intercom", "linear", "miro", "monday", "outline", "salesforce", "servicenow", "trello", "youtrack", "zendesk", "zoom", "zulip"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -135,6 +135,9 @@ Each source is either:
   channel visibility and history access for each configured user.
   [Zulip](connectors/zulip.md#channel-membership) grants matching messages
   to active human subscribers of unarchived channels with full history.
+  [Intercom](connectors/intercom.md#synchronized-access) grants only configured
+  profiles access to matching public article revisions. The application token
+  cannot establish a visitor's access to restricted content.
   [Outline](connectors/outline.md#readers-and-visibility) uses the document's
   user list. Only active readers of matching revisions appear as members.
 - `permissions = "fixed"`: every document gets the configured `readers`; the

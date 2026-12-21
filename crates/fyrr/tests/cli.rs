@@ -505,6 +505,7 @@ mod providers {
             "google-drive",
             "guru",
             "hubspot",
+            "intercom",
             "jira",
             "jira-dc",
             "linear",

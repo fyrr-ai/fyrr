@@ -21,6 +21,7 @@ Zendesk reads public Help Center articles or tickets and public replies.
 Salesforce reads selected records and fields.
 Discord reads guild text channel messages.
 Zulip reads channel messages.
+Intercom reads public Help Center articles.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -170,6 +171,12 @@ def guru() -> dict[str, Any]:
 def hubspot() -> dict[str, Any]:
     return _cloud_info(
         "hubspot", "HubSpot", "Selected properties of HubSpot deals or companies", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def intercom() -> dict[str, Any]:
+    return _cloud_info(
+        "intercom", "Intercom", "Public Intercom Help Center articles", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
 
 
