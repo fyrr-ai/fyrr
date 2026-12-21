@@ -506,6 +506,7 @@ mod providers {
             "notion",
             "outline",
             "slack",
+            "trello",
             "youtrack",
         ] {
             assert!(line(bundled).ends_with("  ok"), "{}", line(bundled));

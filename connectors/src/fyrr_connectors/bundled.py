@@ -7,6 +7,7 @@ branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud and Data Center read pages.
 Airtable reads selected record fields. Outline reads published documents.
 BookStack reads published pages. HubSpot reads selected deal or company properties.
+Trello reads visible board cards.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -138,6 +139,14 @@ def monday() -> dict[str, Any]:
 
 def outline() -> dict[str, Any]:
     return _cloud_info("outline", "Outline", "Published Outline documents") | {
+        "min_sdk_version": "0.1.4",
+    }
+
+
+def trello() -> dict[str, Any]:
+    return _cloud_info(
+        "trello", "Trello", "Visible cards on one Trello board", fixed_first=True
+    ) | {
         "min_sdk_version": "0.1.4",
     }
 
