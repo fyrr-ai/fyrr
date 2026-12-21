@@ -20,6 +20,7 @@ ServiceNow reads knowledge articles, incidents and comments.
 Zendesk reads public Help Center articles or tickets and public replies.
 Salesforce reads selected records and fields.
 Discord reads guild text channel messages.
+Zulip reads channel messages.
 ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
@@ -247,6 +248,12 @@ def zendesk() -> dict[str, Any]:
 
 def zoom() -> dict[str, Any]:
     return _cloud_info("zoom", "Zoom", "Zoom cloud recording transcripts", fixed_first=True) | {
+        "min_sdk_version": "0.1.4",
+    }
+
+
+def zulip() -> dict[str, Any]:
+    return _cloud_info("zulip", "Zulip", "Messages in one Zulip channel") | {
         "min_sdk_version": "0.1.4",
     }
 

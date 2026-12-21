@@ -520,6 +520,7 @@ mod providers {
             "youtrack",
             "zendesk",
             "zoom",
+            "zulip",
         ] {
             assert!(line(bundled).ends_with("  ok"), "{}", line(bundled));
             assert!(
