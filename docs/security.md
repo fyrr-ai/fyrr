@@ -114,6 +114,7 @@ Each source is either:
   [Miro](connectors/miro.md#synchronized-access),
   [Zoom](connectors/zoom.md#synchronized-access),
   [ServiceNow](connectors/servicenow.md#synchronized-access),
+  [Zendesk tickets](connectors/zendesk.md#synchronized-access),
   [Linear](connectors/linear.md#synchronized-access),
   [monday.com](connectors/monday.md#synchronized-access)
   and [YouTrack](connectors/youtrack.md#synchronized-access) report configured
@@ -125,6 +126,8 @@ Each source is either:
   [HubSpot](connectors/hubspot.md#synchronized-access) requires both user-level
   reads and record-level `VIEW`. An unavailable permission listing can revoke
   all grants after two agreeing passes.
+  [Zendesk Help Center](connectors/zendesk.md#synchronized-access) grants only
+  the explicitly linked public principal for anonymously verified revisions.
   [Outline](connectors/outline.md#readers-and-visibility) uses the document's
   user list. Only active readers of matching revisions appear as members.
 - `permissions = "fixed"`: every document gets the configured `readers`; the

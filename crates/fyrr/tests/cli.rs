@@ -515,6 +515,7 @@ mod providers {
             "slack",
             "trello",
             "youtrack",
+            "zendesk",
             "zoom",
         ] {
             assert!(line(bundled).ends_with("  ok"), "{}", line(bundled));
