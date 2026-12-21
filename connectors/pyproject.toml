@@ -59,6 +59,7 @@ s3 = ["requests>=2.32,<3", "botocore>=1.35,<2"]
 salesforce = ["requests>=2.32,<3"]
 servicenow = ["requests>=2.32,<3"]
 smb = ["smbprotocol>=1.15,<2"]
+snowflake = ["requests>=2.32,<3"]
 trello = ["requests>=2.32,<3"]
 youtrack = ["requests>=2.32,<3"]
 zendesk = ["requests>=2.32,<3"]
@@ -101,6 +102,7 @@ monday = "fyrr_connectors.bundled:monday"
 s3 = "fyrr_connectors.bundled:s3"
 salesforce = "fyrr_connectors.bundled:salesforce"
 servicenow = "fyrr_connectors.bundled:servicenow"
+snowflake = "fyrr_connectors.bundled:snowflake"
 slack = "fyrr_connectors.bundled:slack"
 smb = "fyrr_connectors.bundled:smb"
 google-drive = "fyrr_connectors.bundled:google_drive"

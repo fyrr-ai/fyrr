@@ -332,6 +332,13 @@ doc = "docs/connectors/servicenow.md"
 texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
 
 [[limit]]
+doc = "docs/connectors/snowflake.md"
+texts = [
+  "synchronous responses within 25 seconds.",
+  "16 MiB per request. A scan allows up to 10,000 requests including retries.",
+]
+
+[[limit]]
 doc = "docs/connectors/s3.md"
 texts = ["`writer.document_max_bytes` or 16 MiB go there without a download."]
 

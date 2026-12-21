@@ -531,6 +531,7 @@ mod providers {
             "servicenow",
             "slack",
             "smb",
+            "snowflake",
             "trello",
             "youtrack",
             "zendesk",

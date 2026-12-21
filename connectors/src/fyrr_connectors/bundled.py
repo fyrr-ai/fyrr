@@ -24,6 +24,7 @@ Guru reads collection cards.
 Miro reads text from board items.
 Zoom reads cloud recording transcripts.
 ServiceNow reads knowledge articles, incidents and comments.
+Snowflake reads selected columns of one view.
 Zendesk reads public Help Center articles or tickets and public replies.
 S3 reads files under one bucket prefix.
 SMB reads files in one encrypted share folder.
@@ -332,6 +333,12 @@ def salesforce() -> dict[str, Any]:
 def servicenow() -> dict[str, Any]:
     return _cloud_info(
         "servicenow", "ServiceNow", "Knowledge articles, incidents and comments", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def snowflake() -> dict[str, Any]:
+    return _cloud_info(
+        "snowflake", "Snowflake", "Selected columns of one Snowflake view", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
 
 
