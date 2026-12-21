@@ -6,7 +6,8 @@ Slides; Notion reads pages and database rows; GitHub reads conversations and
 branch files; Slack reads channel windows and threads; Jira reads issues with
 separate comment audiences. Asana reads project tasks. Confluence Cloud and Data Center read pages.
 Airtable reads selected record fields. Outline reads published documents.
-BookStack reads published pages. HubSpot reads selected deal or company properties.
+BookStack reads published pages. Box reads files in one folder.
+HubSpot reads selected deal or company properties.
 Trello reads visible board cards.
 Coda reads visible canvas pages.
 GitBook reads pages at the active space revision.
@@ -110,6 +111,12 @@ def bitbucket() -> dict[str, Any]:
 def bookstack() -> dict[str, Any]:
     return _cloud_info(
         "bookstack", "BookStack", "Published pages in selected BookStack books", fixed_first=True
+    ) | {"min_sdk_version": "0.1.4"}
+
+
+def box() -> dict[str, Any]:
+    return _cloud_info(
+        "box", "Box", "Text and optional documents in one Box folder", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
 
 

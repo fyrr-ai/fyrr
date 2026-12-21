@@ -283,6 +283,11 @@ export const navigation = [
         "Published pages in selected books."
       ],
       [
+        "connectors/box.md",
+        "Box",
+        "Text and optional PDF and Office files in one folder."
+      ],
+      [
         "connectors/clickup.md",
         "ClickUp",
         "ClickUp tasks and subtasks in one List."

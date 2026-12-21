@@ -32,6 +32,7 @@ BUNDLED = [
     "azure-devops",
     "bitbucket",
     "bookstack",
+    "box",
     "clickup",
     "coda",
     "confluence",
