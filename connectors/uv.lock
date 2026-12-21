@@ -510,6 +510,9 @@ notion = [
 outline = [
     { name = "requests" },
 ]
+salesforce = [
+    { name = "requests" },
+]
 servicenow = [
     { name = "requests" },
 ]
@@ -575,6 +578,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'monday'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'notion'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'outline'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'salesforce'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'servicenow'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'trello'", specifier = ">=2.32,<3" },
@@ -582,7 +586,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'zendesk'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'zoom'", specifier = ">=2.32,<3" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-devops", "bitbucket", "bookstack", "clickup", "coda", "confluence", "confluence-dc", "gitbook", "guru", "hubspot", "linear", "miro", "monday", "outline", "servicenow", "trello", "youtrack", "zendesk", "zoom"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-devops", "bitbucket", "bookstack", "clickup", "coda", "confluence", "confluence-dc", "gitbook", "guru", "hubspot", "linear", "miro", "monday", "outline", "salesforce", "servicenow", "trello", "youtrack", "zendesk", "zoom"]
 
 [package.metadata.requires-dev]
 dev = [
