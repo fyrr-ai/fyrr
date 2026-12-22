@@ -424,7 +424,8 @@ class Jira(Connector[Settings, Scope]):
         before_hash = graph.membership_hash()
         holder_types = graph.holder_type_hash()
         upper = self.client.now
-        lower = 0 if not self.state.full or upper - self.state.full >= 43200 else self.state.updated
+        full = not self.state.full or upper - self.state.full >= 43200
+        lower = 0 if full else self.state.updated
         candidates = issues.candidates(self, lower, upper)
         rotated, marker, complete = rotation(
             self.ids, self.state.marker, upper - self.state.step if self.state.step else 900
@@ -448,7 +449,7 @@ class Jira(Connector[Settings, Scope]):
         groups = graph.finish()
         grants = self._access_grants(graph, projects)
         self.state.updated = upper
-        if lower == 0:
+        if full:
             self.state.full = upper
         self.state.marker = marker
         self.state.step = self.client.now

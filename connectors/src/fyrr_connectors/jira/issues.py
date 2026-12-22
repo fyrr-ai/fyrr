@@ -4,7 +4,6 @@ read twice around its comments, and the enhanced-search queries that find them."
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from .client import ApiError, number
@@ -85,19 +84,12 @@ def query(connector: Jira, lower=0, upper=None, extra=""):
         query += " AND issuetype in (" + ",".join(map(str, connector.scope.issue_types)) + ")"
     if connector.scope.labels:
         query += " AND labels in (" + ",".join(json.dumps(v) for v in connector.scope.labels) + ")"
-    # Explicit UTC literals; overlap accounts for Jira JQL minute precision.
+    # Milliseconds since the epoch: Jira reads a quoted date in the account's time zone.
+    # The bounds are whole minutes and overlap the previous pass.
     if lower:
-        query += (
-            ' AND updated >= "'
-            + datetime.fromtimestamp(max(0, lower - 120), UTC).strftime("%Y-%m-%d %H:%M")
-            + '"'
-        )
+        query += f" AND updated >= {max(0, lower - 120) // 60 * 60000}"
     if upper is not None:
-        query += (
-            ' AND updated <= "'
-            + datetime.fromtimestamp(upper + 60, UTC).strftime("%Y-%m-%d %H:%M")
-            + '"'
-        )
+        query += f" AND updated <= {(upper + 60) // 60 * 60000}"
     if extra:
         query += " AND " + extra
     return query

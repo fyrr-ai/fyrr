@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from email.utils import format_datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 # Run as a script, the fake finds `fake_http` next to the test packages.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -28,6 +29,7 @@ class FakeJira:
         self.cloud = "11111111-1111-4111-8111-111111111111"
         self.site = "https://synthetic.atlassian.net"
         self.clock = 1767225600
+        self.zone = "UTC"
         self.page_size = 2
         self.requests = []
         self.sleeps = []
@@ -189,6 +191,13 @@ class FakeJira:
             "maxResults": self.page_size,
         }
 
+    def instant(self, date):
+        """A number is milliseconds since the epoch; a quoted date is in the account's zone."""
+        if date.isdigit():
+            return int(date) / 1000
+        local = datetime.strptime(date, '"%Y-%m-%d %H:%M"')
+        return local.replace(tzinfo=ZoneInfo(self.zone)).timestamp()
+
     def search(self, body):
         query = body["jql"]
         values = []
@@ -230,15 +239,10 @@ class FakeJira:
                 json.loads("[" + labels[-1] + "]")
             ):
                 continue
-            dates = re.findall(r'updated\s*(>=|<=)\s*"([^"]+)"', query)
-            updated = int(datetime.fromisoformat(fields["updated"]).timestamp())
+            updated = datetime.fromisoformat(fields["updated"]).timestamp()
             if any(
-                updated
-                < int(datetime.strptime(d, "%Y-%m-%d %H:%M").replace(tzinfo=UTC).timestamp())
-                if op == ">="
-                else updated
-                > int(datetime.strptime(d, "%Y-%m-%d %H:%M").replace(tzinfo=UTC).timestamp())
-                for op, d in dates
+                updated < self.instant(date) if op == ">=" else updated > self.instant(date)
+                for op, date in re.findall(r'updated\s*(>=|<=)\s*("[^"]+"|\d+)', query)
             ):
                 continue
             if "status != Closed" in query and fields["status"]["name"] == "Closed":

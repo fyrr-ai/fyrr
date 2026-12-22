@@ -49,8 +49,9 @@ class Cursor:
 
     @classmethod
     def decode(cls, value, key):
+        current = "2:" + key
         if value is None:
-            return cls(key)
+            return cls(current)
         if not isinstance(value, str) or len(value.encode()) > MAX_CURSOR_BYTES:
             raise ValueError("jira_cursor_invalid")
         try:
@@ -71,7 +72,11 @@ class Cursor:
             or len(body["holder_types"]) > 64
         ):
             raise ValueError("jira_cursor_invalid")
-        return cls(**body) if body["scope"] == key else cls(key)
+        if body["scope"] == key:
+            # The searches of an earlier build could miss changes, so the next pass reads every
+            # issue. The recheck and the rescan go on where they were.
+            body.update(scope=current, updated=0)
+        return cls(**body) if body["scope"] == current else cls(current)
 
 
 def rotation(ids, marker, elapsed):

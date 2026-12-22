@@ -32,7 +32,9 @@ def test_jira_ack_replay_and_final_cursor_only(jira, jira_index):
     assert len(jira_index.published) == 4
 
 
-def test_jira_edit_and_deleted_comment_without_parent_updated(jira, jira_index):
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo", "America/Los_Angeles"])
+def test_jira_edit_and_deleted_comment_without_parent_updated(jira, jira_index, zone):
+    jira.zone = zone
     jira.issue(101)
     jira.comment(101, 201, "Old child.")
     jira_index.sync()
@@ -43,8 +45,50 @@ def test_jira_edit_and_deleted_comment_without_parent_updated(jira, jira_index):
     jira_index.sync()
     assert "Old child." not in text(jira_index)
     jira.edit(101, summary="Changed issue.")
+    jira.issue(102, summary="New issue.")
     jira_index.sync()
     assert "Changed issue." in text(jira_index)
+    assert "New issue." in text(jira_index)
+
+
+def test_jira_continues_the_cursors_of_an_earlier_build(jira, jira_index):
+    """Its searches could miss changes, so the first pass reads every issue. The recheck and
+    the rescan go on where they were."""
+    jira_index.mode = "sync"
+    for identity in range(101, 106):
+        jira.issue(identity)
+    jira.comment(101, 201, "Old.", visibility={"type": "group", "identifier": "g1"})
+    jira.archive(105)
+    jira.clock += 86400
+    full = jira.clock
+
+    def earlier(cursor):
+        # Six hours without a pass: the recheck reads two of the four issues, 103 and 104.
+        body = json.loads(cursor) | {"marker": 102, "updated": full + 20700, "step": full + 20700}
+        # Earlier builds wrote the hash of the configuration without the version.
+        return json.dumps(body | {"scope": body["scope"].removeprefix("2:")})
+
+    def content():
+        return [root.rsplit(":", 1)[1] for root in jira_index.sync()]
+
+    def permissions(cursor):
+        batches = list(jira_index.run("permissions", cursor))
+        assert {d.root_id for b in batches for d in b.documents} == jira_index.revisions.keys()
+        return batches[-1].cursor
+
+    jira_index.sync()
+    cursor = earlier(permissions(None))
+    jira_index.cursor = earlier(jira_index.cursor)
+    jira.clock = full + 42300
+    jira.delete_comment(101, 201)  # The issue's `updated` stands still.
+    jira.delete(103)
+    jira.delete(104)
+    assert content() == ["101", "103", "104"]
+    cursor = permissions(cursor)
+    jira.unarchive(105)
+    jira.clock = full + 43200
+    assert content() == ["105"]
+    permissions(cursor)
 
 
 @pytest.mark.parametrize(
