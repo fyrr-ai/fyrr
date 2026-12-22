@@ -35,7 +35,7 @@ def topic(ids=(11,), **extra):
         "archetype": "regular",
         "visible": True,
         "deleted_at": None,
-        "posts_count": len(ids),
+        "posts_count": 1,  # Without the notes that the topic was closed or pinned.
         "post_stream": {"stream": ids, "posts": [post(11)]},
         **extra,
     }
@@ -126,7 +126,6 @@ def test_selected_topics(forum, monkeypatch):
         [topic(visible=False)],
         [topic(deleted_at=STAMP)],
         [topic(id=8)],
-        [topic(posts_count=2)],
         [topic([11, 11])],
         [topic([11, True])],
         [topic(post_stream={"posts": [post(11)]})],

@@ -52,21 +52,19 @@ def _topic(client, topic: int, seen: set[int]) -> Iterator[Document]:
             "visible": True,
             "deleted_at": None,
             "title": str(title),
-            "posts_count": count,
             "post_stream": {"stream": list(stream)},
         } if type(identity) is int and identity == topic and title.strip():
             posts = _posts(data)
         case _:
             raise error
-    if (
-        type(count) is not int
-        or not 0 < len(posts) <= count <= MAX_ENTRIES
-        or len(stream) != count
-        or any(type(i) is not int or not 0 < i < 2**63 for i in stream)
+    count = len(stream)
+    if not 0 < len(posts) <= count <= MAX_ENTRIES or any(
+        type(i) is not int or not 0 < i < 2**63 for i in stream
     ):
         raise error
 
-    # Post numbers can have gaps. Only the stream gives the complete set of IDs.
+    # Post numbers can have gaps, and `posts_count` leaves out the notes that a topic
+    # was closed, pinned or split. Only the stream gives the complete set of IDs.
     pending = set(stream)
     if len(pending) != count or not pending.isdisjoint(seen) or len(seen) + count > MAX_ENTRIES:
         raise error

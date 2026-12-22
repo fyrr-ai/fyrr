@@ -21,7 +21,7 @@ DOCUMENT: dict = {
     "isCollectionDeleted": False,
     "title": "Příručka",
     "text": "## 修正\n\n**Krok 1**",
-    "url": "/doc/prirucka-0123456789",
+    "url": "/doc/prirucka-~2-0123456789",
     "updatedAt": "2026-02-02T10:00:00Z",
 }
 FIRST = [

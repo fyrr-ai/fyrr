@@ -1490,6 +1490,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   Jira to leave out issues with a security level.
 - The `dynamics-365` connector sends the OData version headers with its
   identity check, too. Microsoft asks for them on every Dataverse request.
+- One ordinary item no longer stops a whole source: an all-day event next to the
+  window (`outlook-calendar`), a `~` in a title (`outline`), a closed or pinned
+  topic (`discourse`), a hidden description (`jira-dc`), a file uploaded in the
+  web portal (`zoom`) and, in `rss`, a date in `-0000` or a zone such as `CET` or
+  a long `guid`.
 - Snapshot connectors now compare update times in UTC. Readers in other time
   zones can receive access to the same revision. Documents previously indexed
   with a nonzero offset get a new revision once. For synchronized access, run

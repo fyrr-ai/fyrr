@@ -98,6 +98,10 @@ def test_project_issues_without_security_levels(jira):
     }
     assert issue["sections"][0]["text"] == "DOCS-8 Stav\n\n修正"
     assert issue["readers"] == ["grp:team"]
+    visible = {key: value for key, value in FIELDS.items() if key != "description"}
+    views["Bearer primary"] = pages({**ISSUE, "fields": visible})
+    [issue] = sync("content").documents[0]["body"]["changes"]
+    assert issue["sections"][0]["text"] == "DOCS-7 Stav"
     del settings["context_path"]
     views["Bearer primary"] = pages(SECURED)
     views["Bearer primary"][0]["maxResults"] = 1

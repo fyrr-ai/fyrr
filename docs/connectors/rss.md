@@ -41,7 +41,9 @@ Atom content.
 
 Each item becomes one document with a title and the text supplied by
 the feed. The article link is a citation only. When absent, the citation
-points to the feed. A missing title falls back to the item ID.
+points to the feed. A missing title falls back to the item ID. The root ID is
+`rss:` and the item ID, or `rss:sha256:` and its digest where that would be over
+512 bytes or hold a control character.
 
 | Feed | Item ID | Body in order of preference | Date when present |
 | --- | --- | --- | --- |
@@ -54,11 +56,12 @@ The XML parser rejects DTDs and never resolves external entities. A feed
 can contain up to 16 MiB, 64 levels, 100,000 elements and attributes
 combined, and namespace URIs of up to 512 characters.
 
-Malformed XML, missing or duplicate item IDs, items without a title or
-body, and dates without a time zone stop the scan. Earlier copies can
-remain searchable. Content sync and reconciliation confirm deletions only
-after two complete reads with matching sets of IDs. Two matching reads
-of a valid empty feed remove all documents for this source.
+Malformed XML, missing or duplicate item IDs and items without a title or
+body stop the scan. Earlier copies can remain searchable. A date that is
+invalid or has no usable time zone, such as `CET`, is left out. Content sync
+and reconciliation confirm deletions only after two complete reads with
+matching sets of IDs. Two matching reads of a valid empty feed remove all
+documents for this source.
 
 ## Synchronized access
 

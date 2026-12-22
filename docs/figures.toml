@@ -258,7 +258,7 @@ texts = ["16 MiB, the connector retries the same offset with half as many pages"
 
 [[limit]]
 doc = "docs/connectors/rss.md"
-texts = ["16 MiB, 64 levels, 100,000 elements and attributes"]
+texts = ["16 MiB, 64 levels, 100,000 elements and attributes", "512 bytes or hold a control character"]
 
 [[limit]]
 doc = "docs/connectors/web.md"

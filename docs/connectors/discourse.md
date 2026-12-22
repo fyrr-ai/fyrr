@@ -43,7 +43,7 @@ actions are excluded.
 
 ## Scan limits
 
-The connector checks the topic's post count against the
+The connector takes the post IDs of a topic from the
 [Discourse post stream](https://meta.discourse.org/t/260886) and fetches
 remaining IDs in groups of up to 20. Each ID must occur exactly once
 and belong to the requested topic. Gaps in post numbers are allowed.
