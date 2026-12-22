@@ -40,7 +40,7 @@ NEEDS = {
     "linear": "Confirm personal API key expiry",
     "miro": "Verified test account and private board",
     "monday": "Verified account and a board with readable columns",
-    "notion": "Write access to test pages and an independent reader with renewable access",
+    "notion": "Confirm the lifetime of the reader's OAuth token",
     "s3": "Test AWS IAM and bucket access separately from RustFS",
     "servicenow": "Knowledge API, test article permissions and a separate reader",
     "slack": "Verified workspace, bot authorization and test channel",
