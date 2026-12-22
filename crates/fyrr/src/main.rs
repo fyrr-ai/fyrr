@@ -43,7 +43,7 @@ pub static MALLOC_CONF: Option<&'static std::ffi::c_char> = {
 ///
 /// Forces `background_thread:false` even if `_RJEM_MALLOC_CONF` requests
 /// background threads, keeping process startup single-threaded for
-/// `apply_reader_environment` and `fyrr-writer`'s `apply_writer_threads`.
+/// `apply_reader_environment` and `fyrr-writer`'s `threads::apply`.
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 #[allow(unsafe_code)]
 #[used]
