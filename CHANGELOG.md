@@ -1519,6 +1519,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   whose restrictions changed leaves the index until a version can be indexed.
   A source that is stopped already recovers with the next full rescan, within
   12 hours, or with a content sync with `--full`.
+- A SCIM PATCH `remove` of `members` or `emails` with a `value` array removes the
+  entries it names. It removed the whole list before. Names compare without
+  regard to ASCII case, those of emails as the directory compares addresses. An
+  empty array, any other `value` that is not null, and an entry without a `value`
+  of its own answer `400`. A null `value` still removes the whole list.
 - A [SCIM](docs/identity.md#other-directory-providers) change that finds the
   namespace lease busy still returns `503` immediately. It now includes
   `Retry-After: 1`, as do responses to other transient failures. A read

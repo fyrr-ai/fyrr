@@ -11,7 +11,7 @@ use object_store::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher as StdHasher};
 use std::rc::Rc;
 
@@ -401,7 +401,9 @@ impl PatchArrays {
         field: &'static str,
         op: &str,
         item: &Value,
+        users: bool,
     ) -> Result<()> {
+        let list = if users { "emails" } else { "members" };
         if op == "add" {
             if let Some(entries) = self.0.get_mut(field) {
                 let additions = item.as_array().ok_or(ScimError::new(400, "invalidValue"))?;
@@ -413,10 +415,44 @@ impl PatchArrays {
                 }
                 return Ok(());
             }
+        } else if op == "remove" && field == list && !item.is_null() {
+            return self.remove_named(resource, field, item);
         } else {
             self.0.remove(field);
         }
         apply(resource, field, op, item)
+    }
+
+    // Some providers name the entries to remove in the `value` of the operation, not in a filter.
+    // The entries' own `value` decides, their other keys do not. Members compare as in a filter.
+    // Emails compare as the directory compares them, or a removal could leave the access of an
+    // address it names. No name at all is refused: the provider may mean the whole list.
+    fn remove_named(&mut self, resource: &mut Value, field: &str, item: &Value) -> Result<()> {
+        let invalid = || ScimError::new(400, "invalidValue");
+        let compared: fn(&str) -> String = match field {
+            "emails" => clean_name,
+            _ => str::to_ascii_lowercase,
+        };
+        let names = item.as_array().filter(|names| !names.is_empty());
+        let named = names.ok_or_else(invalid)?.iter();
+        let named = named.map(|entry| Ok(compared(text(entry, "value")?)));
+        let named = named.collect::<Result<HashSet<_>>>()?;
+        let kept = |value: &Value| !value.as_str().is_some_and(|v| named.contains(&compared(v)));
+        if let Some(entries) = self.0.get_mut(field) {
+            // A filter can give many entries one large value: decide once for each allocation.
+            // None is made while the entries are filtered, so no address stands for two values.
+            let mut decided = HashMap::new();
+            entries.retain(|entry| match &entry.fields[0] {
+                Some(value) => *decided
+                    .entry(Rc::as_ptr(value))
+                    .or_insert_with(|| kept(&value.value)),
+                None => true,
+            });
+        } else if let Some(entries) = resource.get_mut(field) {
+            let entries = entries.as_array_mut().ok_or_else(invalid)?;
+            entries.retain(|entry| kept(&entry["value"]));
+        }
+        Ok(())
     }
 }
 
@@ -452,7 +488,7 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
                 .ok_or(ScimError::new(400, "invalidValue"))?;
             for (field, item) in fields {
                 let field = canonical_field(field).ok_or(ScimError::new(400, "invalidPath"))?;
-                arrays.apply(&mut value, field, &op, item)?;
+                arrays.apply(&mut value, field, &op, item, users)?;
             }
             continue;
         };
@@ -460,7 +496,7 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
             return Err(ScimError::new(400, "invalidPath"));
         }
         if let Some(field) = canonical_field(path) {
-            arrays.apply(&mut value, field, &op, &operation["value"])?;
+            arrays.apply(&mut value, field, &op, &operation["value"], users)?;
         } else if path.eq_ignore_ascii_case(IDENTITY_EXTENSION_SUBJECTS) {
             if op == "remove" {
                 apply(&mut value, IDENTITY_EXTENSION, "remove", &Value::Null)?;
@@ -2695,6 +2731,87 @@ mod tests {
             got_members[2_002],
             json!({"type": "User", "value": "new-ž"})
         );
+
+        // `remove` with a `value` removes the entries it names and no others, also from a list
+        // that a filter of the same request edited.
+        let named = |list: &str, first: Value, value: Value| -> std::result::Result<Value, _> {
+            let mut entries = json!([{"value": "a@x.test"}, {"value": "ž@x.test"}]);
+            let mut resource = json!({"displayName": "team", "schemas": [GROUP_SCHEMA]});
+            let users = list == "emails";
+            if users {
+                resource =
+                    json!({"userName": "a@x.test", "active": true, "schemas": [USER_SCHEMA]});
+                entries[0]["primary"] = json!(true);
+            }
+            resource[list] = entries;
+            let mut last = json!({"op": "Remove", "path": list});
+            if value != "absent" {
+                last["value"] = value;
+            }
+            let mut ops = first.as_array().unwrap().clone();
+            ops.push(last);
+            let body = json!({"schemas": [PATCH_SCHEMA], "Operations": ops});
+            let resource = normalize(&resource, users, "named").unwrap();
+            let patched = patch(&resource, &body, users).map_err(|e| (e.status, e.kind))?;
+            let left = patched.get(list).and_then(Value::as_array).cloned();
+            let left = left.unwrap_or_default().into_iter();
+            Ok(left.map(|mut entry| entry["value"].take()).collect())
+        };
+        let none = json!([]);
+        for (list, foreign, other_case) in [
+            ("members", "emails", json!(["a@x.test", "ž@x.test"])),
+            ("emails", "members", json!(["a@x.test"])),
+        ] {
+            let filtered = json!([{"op": "replace", "path": format!(r#"{list}[value eq "a@x.test"].display"#), "value": "A"}]);
+            for first in [&none, &filtered] {
+                for (value, left) in [
+                    (
+                        json!([{"value": "ž@x.test", "$ref": null}]),
+                        json!(["a@x.test"]),
+                    ),
+                    (
+                        json!([{"value": "gone"}, {"value": "A@x.test"}]),
+                        json!(["ž@x.test"]),
+                    ),
+                    (json!([{"value": "gone"}]), json!(["a@x.test", "ž@x.test"])),
+                    // Only the directory's comparison of addresses takes these for one.
+                    (json!([{"value": " Ž@x.test"}]), other_case.clone()),
+                    (
+                        json!([{"value": "a@x.test"}, {"value": "ž@x.test"}]),
+                        none.clone(),
+                    ),
+                    (json!(null), none.clone()),
+                    (json!("absent"), none.clone()),
+                ] {
+                    let got = named(list, first.clone(), value.clone());
+                    assert_eq!(got, Ok(left), "{list} {first} {value}");
+                }
+                for value in [
+                    none.clone(),
+                    json!("a@x.test"),
+                    json!({"value": "a@x.test"}),
+                    json!(["a@x.test"]),
+                    json!([{"value": "a@x.test"}, {"display": "A"}]),
+                    json!([{"value": 1}]),
+                    json!([{"value": ""}]),
+                ] {
+                    let got = named(list, first.clone(), value.clone());
+                    assert_eq!(got, Err((400, "invalidValue")), "{list} {first} {value}");
+                }
+            }
+            // `add` takes no single entry for a list, either.
+            let single = json!([{"op": "add", "path": list, "value": {"value": "a@x.test"}}]);
+            let got = named(list, single, json!("absent"));
+            assert_eq!(got, Err((400, "invalidValue")), "{list}");
+            // The other kind of resource has this list.
+            let foreign = json!([{"op": "remove", "path": foreign, "value": [{"value": "gone"}]}]);
+            let got = named(list, foreign, json!("absent"));
+            assert_eq!(got, Err((400, "noTarget")), "{list}");
+            // No list is left to name an entry of.
+            let removed = json!([{"op": "remove", "path": list}]);
+            let got = named(list, removed, json!([{"value": "a@x.test"}]));
+            assert_eq!(got, Ok(none.clone()), "{list}");
+        }
 
         // Filtered replacements may temporarily describe more than 4 MiB.
         // Later filters see the changes and can reduce the result before validation.

@@ -423,6 +423,7 @@ texts = [
   "| `max_state_bytes` | `16MiB` | 1 MiB to 256 MiB.",
   "| `max_snapshot_bytes` | `16MiB` | 1 MiB to 256 MiB.",
   "Every key needs its own value of at most 16 KiB including the prefix.",
+  "non-empty string of at most 4,096 bytes.",
   "Keycloak requires a nonempty realm of at most 256 bytes.",
   "is tried 3 more times, after 0.25 s, 0.5 s and 1 s (or `Retry-After`, capped at 30 s, when sent)",
   "At most 100,000 live users and groups combined; bodies at most 1 MiB.",
