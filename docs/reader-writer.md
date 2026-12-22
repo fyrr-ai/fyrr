@@ -17,7 +17,7 @@ and memory are under [advanced tuning](tuning.md#advanced-tuning).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `concurrency` | `8` | 1–16 requests doing native work at once per namespace. Each namespace admits up to twice this many requests, including those waiting. Further requests get `busy`. |
+| `concurrency` | `8` | 1–64 requests doing native work at once per namespace. Each namespace admits up to twice this many requests into its scheduler; on HTTP, up to `clamp(concurrency * 4, 48, 64)` further requests wait up to 800 ms (capped by `deadline_ms`) for a slot before getting `busy`. Stdio refuses beyond twice `concurrency` immediately. |
 | `filter_count_max_rows` | `1000000` | 1–10,000,000 authorized rows one `list_filters` or [`aggregate`](http-api.md#aggregate) call may inspect; over it, `scan_limit_exceeded`. |
 | `mirror_path` | absent (`$XDG_CACHE_HOME/fyrr/<namespace>`, else `~/.cache/fyrr/<namespace>`) | Private local directory of immutable read-through files (mode 0700, files 0600, owned by the process, not a symlink), created on first use. The default does not depend on the working directory; a relative `mirror_path` resolves against it. Without the setting and without an absolute `XDG_CACHE_HOME` or `HOME`, the reader refuses to start (`storage_configuration_invalid`). |
 | `mirror_max_bytes` | `8589934592` | Disk limit of the mirror in bytes (8 GiB). An integer; unit suffixes are refused. A data file read in pages counts at its full length plus a page map of about 1/256 of it from its first page; an object that does not fit is read from storage without being kept. |
@@ -31,7 +31,7 @@ A reader gives up preparing a version to serve after 15 minutes.
 
 The fixed default of eight supports eight simultaneous clients even on two-core
 hosts, where embedding and storage waits can overlap. Set `concurrency` explicitly
-(1–16) for your workload. Each request uses an independent prepared reader;
+(1–64) for your workload. Each request uses an independent prepared reader;
 shared native caches are not multiplied by concurrency. Its accounted private
 row-state cost is **3 bytes per physical Lance row and 1 KiB per data file
 per prepared reader**: 20,000 rows in one file cost 61,024 bytes (0.06 MiB).

@@ -565,3 +565,298 @@ async fn a_warming_copy_counts_until_its_reservation_is_taken_on_storage() {
     .await
     .expect("warming resumes and reaches warm_ready once A finishes");
 }
+
+#[test]
+fn admission_wait_decision_matches_priority_oracle_exhaustively() {
+    use WaitOutcome::{Admit, Busy, Cancelled, DeadlineExceeded};
+    // Explicit 32-row truth table over (cancelled, deadline_reached,
+    // scheduler_closed, wait_expired, acquired): only (F, F, F, F, T) admits.
+    let expected: [WaitOutcome; 32] = [
+        // cancelled=F, deadline=F, closed=F, expired=F: acquired F->Busy, T->Admit
+        Busy,
+        Admit,
+        // cancelled=F, deadline=F, closed=F, expired=T: wait cap refuses even if slot acquired
+        Busy,
+        Busy,
+        // cancelled=F, deadline=F, closed=T, expired=F/T: shutdown refuses even if slot acquired
+        Busy,
+        Busy,
+        Busy,
+        Busy,
+        // cancelled=F, deadline=T, closed=F/T, expired=F/T: deadline always wins over Busy/Admit
+        DeadlineExceeded,
+        DeadlineExceeded,
+        DeadlineExceeded,
+        DeadlineExceeded,
+        DeadlineExceeded,
+        DeadlineExceeded,
+        DeadlineExceeded,
+        DeadlineExceeded,
+        // cancelled=T (all 16 states): caller cancellation has highest priority
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+        Cancelled,
+    ];
+    for (idx, &want) in expected.iter().enumerate() {
+        let cancelled = idx & 16 != 0;
+        let deadline_reached = idx & 8 != 0;
+        let scheduler_closed = idx & 4 != 0;
+        let wait_expired = idx & 2 != 0;
+        let acquired = idx & 1 != 0;
+        assert_eq!(
+            resolve_admission_wait(
+                cancelled,
+                deadline_reached,
+                scheduler_closed,
+                wait_expired,
+                acquired,
+            ),
+            want,
+            "state idx={idx:05b}"
+        );
+    }
+    assert_eq!(max_admission_waiters(1), 48);
+    assert_eq!(max_admission_waiters(8), 48);
+    assert_eq!(max_admission_waiters(16), 64);
+    assert_eq!(max_admission_waiters(64), 64);
+    // Even at CONCURRENCY_MAX=64, admitted (128) + waiters (64) stays strictly
+    // below the reader listener cap (256) so /readyz and cancellations retain headroom.
+    let max_c = 64usize;
+    assert!(max_c * 2 + max_admission_waiters(max_c) < crate::listener::READER_MAX_CONNECTIONS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_admission_queue_waits_bounds_and_cancels_cleanly() {
+    let (mut service, mut jobs) = McpService::test_channel();
+    // Narrow slots to 1 and waiters to 2 so every boundary is exercised deterministically.
+    service.slots = Arc::new(tokio::sync::Semaphore::new(1));
+    service.waiters = Arc::new(tokio::sync::Semaphore::new(2));
+
+    let hold = service.slots.clone().try_acquire_owned().unwrap();
+    let call = |deadline_ms: u32| {
+        ToolCall::parse(
+            "search",
+            json!({"query": "burst", "deadline_ms": deadline_ms}),
+        )
+        .unwrap()
+    };
+
+    // 0. Entry pre-checks refuse immediately without touching the waiter queue.
+    let pre_cancel = CancellationToken::new();
+    pre_cancel.cancel();
+    let t_cancel = call(5000).timing(Instant::now(), pre_cancel);
+    assert_eq!(
+        ResponseClaims::default()
+            .admit_waiting(&service.slots, &service.waiters, &service.sender, &t_cancel)
+            .await
+            .unwrap_err(),
+        Cancelled
+    );
+    let t_expired = RequestTiming {
+        arrived: Instant::now(),
+        deadline: Instant::now(),
+        cancelled: CancellationToken::new(),
+    };
+    assert_eq!(
+        ResponseClaims::default()
+            .admit_waiting(
+                &service.slots,
+                &service.waiters,
+                &service.sender,
+                &t_expired
+            )
+            .await
+            .unwrap_err(),
+        DeadlineExceeded
+    );
+    let (dead_tx, dead_rx) = mpsc::channel::<Job>(1);
+    drop(dead_rx);
+    let t_ok = call(5000).timing(Instant::now(), CancellationToken::new());
+    assert_eq!(
+        ResponseClaims::default()
+            .admit_waiting(&service.slots, &service.waiters, &dead_tx, &t_ok)
+            .await
+            .unwrap_err(),
+        Busy
+    );
+    assert_eq!(service.waiters.available_permits(), 2);
+
+    // 1. Queued HTTP JSON request is admitted and answered once a slot frees within MAX_ADMISSION_WAIT.
+    let claims = Arc::new(ResponseClaims::default());
+    let svc = service.clone();
+    let queued = tokio::spawn({
+        let claims = claims.clone();
+        let req = call(5000);
+        async move {
+            svc.call_json(req, RequestAccess::Public, Instant::now(), claims, false)
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(service.waiters.available_permits(), 1);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    drop(hold);
+    let job = jobs.recv().await.expect("queued job reached scheduler");
+    job.answer_json(b"{\"hits\":[]}".to_vec());
+    assert_eq!(queued.await.unwrap().unwrap(), b"{\"hits\":[]}");
+    assert_eq!(service.waiters.available_permits(), 2);
+    drop(claims);
+    assert_eq!(service.slots.available_permits(), 1);
+
+    // 1b. FIFO ordering: two queued waiters are admitted strictly in arrival order.
+    let hold = service.slots.clone().try_acquire_owned().unwrap();
+    let c1 = Arc::new(ResponseClaims::default());
+    let c2 = Arc::new(ResponseClaims::default());
+    let t1 = call(5000).timing(Instant::now(), CancellationToken::new());
+    let t2 = call(5000).timing(Instant::now(), CancellationToken::new());
+    let mut w1 = Box::pin(c1.admit_waiting(&service.slots, &service.waiters, &service.sender, &t1));
+    tokio::select! {
+        biased;
+        res = &mut w1 => panic!("w1 must queue: {res:?}"),
+        () = tokio::time::sleep(Duration::from_millis(1)) => {}
+    }
+    let mut w2 = Box::pin(c2.admit_waiting(&service.slots, &service.waiters, &service.sender, &t2));
+    tokio::select! {
+        biased;
+        res = &mut w2 => panic!("w2 must queue: {res:?}"),
+        () = tokio::time::sleep(Duration::from_millis(1)) => {}
+    }
+    assert_eq!(service.waiters.available_permits(), 0);
+    drop(hold);
+    // First freed slot wakes w1 while w2 remains queued.
+    tokio::select! {
+        biased;
+        res = &mut w1 => res.expect("w1 admitted first in FIFO order"),
+        res = &mut w2 => panic!("w2 jumped ahead of w1: {res:?}"),
+    }
+    drop(w1);
+    assert_eq!(service.slots.available_permits(), 0);
+    drop(c1);
+    w2.await.expect("w2 admitted second after w1 releases");
+    drop(c2);
+    assert_eq!(service.slots.available_permits(), 1);
+    assert_eq!(service.waiters.available_permits(), 2);
+
+    // 2. Queue timeout (800 ms < 5000 ms deadline) returns Busy even when a
+    //    slot is released simultaneously at the 800 ms boundary, and returns the permit.
+    let hold = service.slots.clone().try_acquire_owned().unwrap();
+    let timing = call(5000).timing(Instant::now(), CancellationToken::new());
+    let claims = Arc::new(ResponseClaims::default());
+    let wait = claims.admit_waiting(&service.slots, &service.waiters, &service.sender, &timing);
+    tokio::pin!(wait);
+    tokio::select! {
+        biased;
+        res = &mut wait => panic!("should wait before timeout: {res:?}"),
+        () = tokio::time::sleep(Duration::from_millis(700)) => {}
+    }
+    assert_eq!(service.waiters.available_permits(), 1);
+    // Advance to the exact 800 ms wait cap and release the slot before polling.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    drop(hold);
+    assert_eq!(wait.await.unwrap_err(), Busy);
+    assert_eq!(
+        service.slots.available_permits(),
+        1,
+        "slot permit returned on simultaneous wait expiry"
+    );
+    assert_eq!(service.waiters.available_permits(), 2);
+
+    // 2b. Simultaneous slot release + cancellation refuses Cancelled and returns the permit.
+    let hold = service.slots.clone().try_acquire_owned().unwrap();
+    let cancel_tok = CancellationToken::new();
+    let timing = call(5000).timing(Instant::now(), cancel_tok.clone());
+    let claims = Arc::new(ResponseClaims::default());
+    let wait = claims.admit_waiting(&service.slots, &service.waiters, &service.sender, &timing);
+    tokio::pin!(wait);
+    tokio::select! {
+        biased;
+        res = &mut wait => panic!("should wait: {res:?}"),
+        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+    }
+    drop(hold);
+    cancel_tok.cancel();
+    assert_eq!(wait.await.unwrap_err(), Cancelled);
+    assert_eq!(
+        service.slots.available_permits(),
+        1,
+        "slot permit returned on simultaneous cancel"
+    );
+    assert_eq!(service.waiters.available_permits(), 2);
+
+    // 3. Request deadline shorter than MAX_ADMISSION_WAIT returns DeadlineExceeded.
+    let hold = service.slots.clone().try_acquire_owned().unwrap();
+    let timing = call(200).timing(Instant::now(), CancellationToken::new());
+    let claims = Arc::new(ResponseClaims::default());
+    let res = claims
+        .admit_waiting(&service.slots, &service.waiters, &service.sender, &timing)
+        .await;
+    assert_eq!(res.unwrap_err(), DeadlineExceeded);
+    assert_eq!(service.waiters.available_permits(), 2);
+
+    // 4. Exhausting the bounded waiter semaphore refuses immediately with Busy.
+    let w1 = service.waiters.clone().try_acquire_owned().unwrap();
+    let w2 = service.waiters.clone().try_acquire_owned().unwrap();
+    let timing = call(5000).timing(Instant::now(), CancellationToken::new());
+    let claims = Arc::new(ResponseClaims::default());
+    assert_eq!(
+        claims
+            .admit_waiting(&service.slots, &service.waiters, &service.sender, &timing)
+            .await
+            .unwrap_err(),
+        Busy
+    );
+    drop((w1, w2));
+
+    // 5. HTTP MCP admission via `admit_http_mcp` rejects duplicate IDs while queued and wakes on cancel.
+    let token = CancellationToken::new();
+    let id = RequestId::Number(42);
+    let timing_mcp = call(5000).timing(Instant::now(), token.clone());
+    let mcp_wait =
+        service.admit_http_mcp(Some("usr:alice"), id.clone(), Arc::default(), &timing_mcp);
+    tokio::pin!(mcp_wait);
+    tokio::select! {
+        biased;
+        res = &mut mcp_wait => panic!("MCP request should stay queued: {:?}", res.err()),
+        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+    }
+    assert_eq!(service.waiters.available_permits(), 1);
+    let dup_timing = call(5000).timing(Instant::now(), CancellationToken::new());
+    let dup = service
+        .admit_http_mcp(Some("usr:alice"), id.clone(), Arc::default(), &dup_timing)
+        .await;
+    assert_eq!(dup.err(), Some(InvalidArgument));
+    service.cancel("usr:alice", &id);
+    assert_eq!(mcp_wait.await.err(), Some(Cancelled));
+    assert_eq!(service.waiters.available_permits(), 2);
+    assert!(service.cancellations.lock().unwrap().is_empty());
+
+    // 6. Scheduler channel closure wakes a waiting request immediately with Busy.
+    let (closed_tx, closed_rx) = mpsc::channel::<Job>(1);
+    let timing_close = call(5000).timing(Instant::now(), CancellationToken::new());
+    let claims = Arc::new(ResponseClaims::default());
+    let wait_close =
+        claims.admit_waiting(&service.slots, &service.waiters, &closed_tx, &timing_close);
+    tokio::pin!(wait_close);
+    tokio::select! {
+        biased;
+        res = &mut wait_close => panic!("should wait while sender open: {res:?}"),
+        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+    }
+    drop(closed_rx);
+    assert_eq!(wait_close.await.unwrap_err(), Busy);
+    assert_eq!(service.waiters.available_permits(), 2);
+    drop(hold);
+}

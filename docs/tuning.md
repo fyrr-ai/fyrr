@@ -889,7 +889,7 @@ peak RSS with representative row counts, query concurrency and publication
 handover. Increase the process/container limit with the reader budget, or lower
 `concurrency` if requests exhaust the envelope. Eight is a fixed default because
 I/O and provider waits overlap even on a two-core host; CPU count alone does not
-predict concurrent client demand. Keep the documented 1–16 bound.
+predict concurrent client demand. Keep the documented 1–64 bound.
 
 The idle resident memory each prepared reader adds is not yet measured: no run
 has committed a results file.

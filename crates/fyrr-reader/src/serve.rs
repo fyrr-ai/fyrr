@@ -38,6 +38,56 @@ type CancellationRegistry =
 /// must reach the handler too, so it cannot try to admit the call a second time.
 type StdioAdmission = Option<Arc<Admitted>>;
 
+/// Bounded wait for a namespace admission slot on HTTP before refusing with
+/// `Busy`. Short enough to shed true overload quickly while absorbing client
+/// bursts cleanly without returning spurious `503 busy`.
+pub(super) const MAX_ADMISSION_WAIT: Duration = Duration::from_millis(800);
+
+/// Maximum concurrent HTTP requests waiting for an admission slot per namespace.
+/// Bounded below `listener::READER_MAX_CONNECTIONS` (256) even at
+/// `CONCURRENCY_MAX = 64` (128 admitted + 64 waiting = 192), so one saturated
+/// namespace always leaves listener headroom for `/readyz`,
+/// `notifications/cancelled`, and other namespaces while still absorbing 64
+/// concurrent clients at default `concurrency = 8` (16 admitted + 48 waiting).
+pub(super) fn max_admission_waiters(cap: usize) -> usize {
+    cap.saturating_mul(4).clamp(48, 64)
+}
+
+/// Outcome of a bounded HTTP wait for an admission slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    Admit,
+    Cancelled,
+    DeadlineExceeded,
+    Busy,
+}
+
+/// Pure decision function ordering concurrent admission-wait events.
+/// Priority: caller cancellation > request deadline > scheduler closed >
+/// admission wait cap (`MAX_ADMISSION_WAIT`) > slot acquired > queue timeout.
+/// When a slot is acquired concurrently with cancellation, deadline expiry,
+/// scheduler shutdown, or wait-cap expiry, the caller drops the permit and
+/// returns the higher-priority refusal.
+fn resolve_admission_wait(
+    cancelled: bool,
+    deadline_reached: bool,
+    scheduler_closed: bool,
+    wait_expired: bool,
+    acquired: bool,
+) -> WaitOutcome {
+    if cancelled {
+        WaitOutcome::Cancelled
+    } else if deadline_reached {
+        WaitOutcome::DeadlineExceeded
+    } else if scheduler_closed || wait_expired {
+        WaitOutcome::Busy
+    } else if acquired {
+        WaitOutcome::Admit
+    } else {
+        WaitOutcome::Busy
+    }
+}
+
 /// The cancellation entry lives with the call. The job and the transport
 /// also hold the claims until they finish work and release the response.
 struct Admitted {
@@ -47,14 +97,12 @@ struct Admitted {
     token: CancellationToken,
 }
 impl Admitted {
-    fn new(
-        slots: &Arc<tokio::sync::Semaphore>,
+    fn register(
         registry: &CancellationRegistry,
         claims: Arc<ResponseClaims>,
         key: (String, RequestId),
         token: CancellationToken,
     ) -> Result<Arc<Self>> {
-        claims.admit(slots)?;
         {
             let mut active = registry.lock().map_err(|_| AuthorizationUnavailable)?;
             let std::collections::hash_map::Entry::Vacant(entry) = active.entry(key.clone()) else {
@@ -68,6 +116,37 @@ impl Admitted {
             registry: registry.clone(),
             token,
         }))
+    }
+
+    fn new(
+        slots: &Arc<tokio::sync::Semaphore>,
+        registry: &CancellationRegistry,
+        claims: Arc<ResponseClaims>,
+        key: (String, RequestId),
+        token: CancellationToken,
+    ) -> Result<Arc<Self>> {
+        claims.admit(slots)?;
+        Self::register(registry, claims, key, token)
+    }
+
+    /// HTTP MCP admission: registers the request ID first so duplicates fail
+    /// immediately and `notifications/cancelled` wakes a queued caller, then
+    /// waits in the bounded admission queue up to `MAX_ADMISSION_WAIT`.
+    async fn admit_waiting(
+        slots: &Arc<tokio::sync::Semaphore>,
+        waiters: &Arc<tokio::sync::Semaphore>,
+        sender: &mpsc::Sender<Job>,
+        registry: &CancellationRegistry,
+        claims: Arc<ResponseClaims>,
+        key: (String, RequestId),
+        timing: &RequestTiming,
+    ) -> Result<Arc<Self>> {
+        let admitted = Self::register(registry, claims, key, timing.cancelled.clone())?;
+        admitted
+            .claims
+            .admit_waiting(slots, waiters, sender, timing)
+            .await?;
+        Ok(admitted)
     }
 }
 impl Drop for Admitted {
@@ -89,6 +168,65 @@ impl ResponseClaims {
         let permit = slots.clone().try_acquire_owned().map_err(|_| Busy)?;
         self.admission.set(permit).map_err(|_| Busy)
     }
+
+    /// Reserve a namespace admission slot for HTTP traffic. When a slot is
+    /// immediately available this takes the zero-wait fast path; otherwise it
+    /// waits inside `waiters` up to `MAX_ADMISSION_WAIT` (capped by the
+    /// request's deadline) and wakes immediately on cancellation or scheduler
+    /// shutdown.
+    async fn admit_waiting(
+        &self,
+        slots: &Arc<tokio::sync::Semaphore>,
+        waiters: &Arc<tokio::sync::Semaphore>,
+        sender: &mpsc::Sender<Job>,
+        timing: &RequestTiming,
+    ) -> Result<()> {
+        if self.admission.get().is_some() {
+            return Err(Busy);
+        }
+        if timing.cancelled.is_cancelled() {
+            return Err(Cancelled);
+        }
+        let now = Instant::now();
+        if now >= timing.deadline {
+            return Err(DeadlineExceeded);
+        }
+        if sender.is_closed() {
+            return Err(Busy);
+        }
+        if let Ok(permit) = slots.clone().try_acquire_owned() {
+            return self.admission.set(permit).map_err(|_| Busy);
+        }
+        let _waiter = waiters.try_acquire().map_err(|_| Busy)?;
+        let wait_until = timing.deadline.min(now + MAX_ADMISSION_WAIT);
+        let (scheduler_closed, permit) = tokio::select! {
+            biased;
+            () = timing.cancelled.cancelled() => (false, None),
+            () = sender.closed() => (true, None),
+            () = tokio::time::sleep_until(wait_until) => (false, None),
+            acquired = slots.clone().acquire_owned() => match acquired {
+                Ok(permit) => (false, Some(permit)),
+                Err(_) => (true, None),
+            },
+        };
+        let now = Instant::now();
+        match resolve_admission_wait(
+            timing.cancelled.is_cancelled(),
+            now >= timing.deadline,
+            scheduler_closed || sender.is_closed(),
+            now >= wait_until,
+            permit.is_some(),
+        ) {
+            WaitOutcome::Admit => {
+                let permit = permit.expect("admitted outcome requires permit");
+                self.admission.set(permit).map_err(|_| Busy)
+            }
+            WaitOutcome::Cancelled => Err(Cancelled),
+            WaitOutcome::DeadlineExceeded => Err(DeadlineExceeded),
+            WaitOutcome::Busy => Err(Busy),
+        }
+    }
+
     #[cfg(test)]
     fn reserved(service: &McpService) -> Arc<Self> {
         let claims = Arc::new(Self::default());
@@ -171,6 +309,7 @@ impl McpService {
             sender,
             cancellations: Default::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            waiters: Arc::new(tokio::sync::Semaphore::new(max_admission_waiters(2))),
             reload,
             prewarm,
             publication: Arc::new(tokio::sync::RwLock::new(crate::readiness::Readiness {
@@ -203,6 +342,7 @@ pub(crate) struct McpService {
     sender: mpsc::Sender<Job>,
     cancellations: CancellationRegistry,
     slots: Arc<tokio::sync::Semaphore>,
+    waiters: Arc<tokio::sync::Semaphore>,
     reload: mpsc::Sender<oneshot::Sender<Result<Value>>>,
     prewarm: mpsc::Sender<Instant>,
     publication: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,

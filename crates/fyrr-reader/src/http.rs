@@ -1642,7 +1642,14 @@ pub(crate) async fn accept(
             metrics.abort();
         }
     });
-    crate::listener::serve("reader", listener, router, stop).await;
+    crate::listener::serve_with_limit(
+        "reader",
+        listener,
+        router,
+        stop,
+        crate::listener::READER_MAX_CONNECTIONS,
+    )
+    .await;
     if let Some(api_keys_refresh) = api_keys_refresh {
         api_keys_refresh.abort();
         let _ = api_keys_refresh.await;

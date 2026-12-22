@@ -762,7 +762,7 @@ impl Config {
 pub struct ReaderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpConfig>,
-    /// Independent requests executing at once; the waiting queue has the same bound.
+    /// Independent requests executing native work at once per namespace; up to twice this many are admitted and HTTP bursts wait briefly in a bounded queue.
     #[serde(default = "default_concurrency")]
     #[schemars(range(min = 1, max = CONCURRENCY_MAX))]
     pub concurrency: usize,

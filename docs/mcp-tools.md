@@ -529,8 +529,10 @@ error leaves the process ([how](architecture.md#authorization)).
 Each namespace has its own queue and `reader.concurrency` execution slots
 (default 8). A request waiting for a live embedding can release its slot.
 At most twice as many requests as slots are admitted, including waiting
-requests. Further requests to that namespace get `busy`. Requests may finish
-out of arrival order.
+requests. Over HTTP, further requests to that namespace wait in FIFO order for
+up to 800 ms (capped by `deadline_ms`, up to 48–64 waiters per namespace)
+before returning `busy`; over stdio they get `busy` immediately. Requests may
+finish out of arrival order.
 
 Give every outstanding `tools/call` a distinct JSON-RPC `id`. Over HTTP, the
 reader matches cancellations by authenticated subject and request ID. Clients
