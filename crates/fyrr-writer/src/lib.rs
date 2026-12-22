@@ -62,6 +62,7 @@ pub mod sync_lease;
 mod telemetry;
 mod threads;
 mod worker;
+pub use worker::WORKER_MALLOC_CONF;
 
 /// Entry points of the fuzz targets in `fuzz/`; `cargo fuzz` alone builds them.
 #[cfg(fuzzing)]

@@ -544,23 +544,17 @@ Explicit exact searches bypass both partition routing and refinement.
 | `memory_max_bytes` | `2304MiB` | Memory budget for native caches, publication preparation and requests. Must exceed both 128 MiB and `dedup_max_bytes`. |
 | `dedup_max_bytes` | `128MiB` | Process-wide limit for [document deduplication](http-api.md#aggregate). At least 4 KiB, rounded down to whole 4 KiB pages. |
 
-#### Try jemalloc for the reader
+#### Allocator tuning (jemalloc)
 
-On Debian or Ubuntu with `libjemalloc2` installed, you can start a dynamically
-linked Linux reader with four jemalloc arenas. Run this from the checkout.
-
-```sh
-scripts/reader-jemalloc target/release/fyrr --config /etc/fyrr.toml
-```
-
-The script sets `LD_PRELOAD` and `MALLOC_CONF` for the reader process only.
-It refuses to override existing settings. Start the reader normally to revert.
-The release image does not include this script or jemalloc.
-
-To compare allocators, run `scripts/bench-query measure` on the same work
-directory twice, once with `--jemalloc`. Use a separate `--out` for each run.
-The benchmark checks the loaded library in `/proc`. Compare tail latency,
-rejected requests, peak RSS and cold storage reads at your target query rate.
+Linux glibc builds of `fyrr` (including the release binaries and container
+images) compile in jemalloc (`tikv-jemallocator`, `_rjem_` symbol prefix) as
+the Rust global allocator with four arenas (`narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0`).
+Background purge threads stay disabled (`background_thread:false`) so process
+startup remains single-threaded; dirty pages decay on subsequent allocation
+activity. Spawned writer workers replace `_RJEM_MALLOC_CONF` with
+`narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0,retain:false` so freed extents are
+unmapped and stay within `RLIMIT_DATA`. Operators can override other options per
+process via `_RJEM_MALLOC_CONF`.
 
 #### Measure reader startup and query embedding
 

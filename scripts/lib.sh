@@ -183,6 +183,11 @@ build_release() {
   )
   local release_encoded
   printf -v release_encoded '%s\x1f' "${release_flags[@]}"
+  # Support 4 KiB, 16 KiB and 64 KiB Linux aarch64 kernels regardless of the
+  # build host's page size (jemalloc aborts if runtime pages exceed LG_PAGE).
+  if [[ "$(uname -s)" == Linux && "$(uname -m)" == aarch64 && -z "${JEMALLOC_SYS_WITH_LG_PAGE:-}" ]]; then
+    export JEMALLOC_SYS_WITH_LG_PAGE=16
+  fi
   CARGO_ENCODED_RUSTFLAGS="${release_encoded%$'\x1f'}" \
     cargo build --locked --release "$@"
 }

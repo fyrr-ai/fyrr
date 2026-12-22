@@ -66,6 +66,63 @@ fn version_names_the_build() {
         "(reader-only build)"
     };
     assert!(stdout.contains(build), "{stdout}");
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    {
+        let mut command = common::fyrr();
+        command
+            .arg("--version")
+            .env("_RJEM_MALLOC_CONF", "stats_print:true");
+        let output = command.output().expect("run fyrr with jemalloc stats");
+        let (_, stderr) = text(&output);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(
+                "Global variable malloc_conf: \"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0\""
+            ) && stderr
+                .contains("Global variable malloc_conf_2_conf_harder: \"background_thread:false\"")
+                && stderr.contains("opt.narenas: 4\n")
+                && stderr.contains("opt.dirty_decay_ms: 1000")
+                && stderr.contains("opt.muzzy_decay_ms: 0")
+                && stderr.contains("opt.background_thread: false"),
+            "default jemalloc config not active:\n{stderr}"
+        );
+        // Hard config must keep `background_thread: false` even when overridden via env.
+        let mut bg_cmd = common::fyrr();
+        bg_cmd.arg("--version").env(
+            "_RJEM_MALLOC_CONF",
+            "background_thread:true,stats_print:true",
+        );
+        let bg_out = bg_cmd
+            .output()
+            .expect("run fyrr with background_thread override");
+        let (_, bg_err) = text(&bg_out);
+        assert!(bg_out.status.success(), "{bg_err}");
+        assert!(
+            bg_err.contains("opt.background_thread: false"),
+            "hard jemalloc config did not block background_thread:\n{bg_err}"
+        );
+        // Verify the shared writer-worker override string (`retain:false`, zero decay) is accepted.
+        #[cfg(feature = "writer")]
+        {
+            let mut worker_cmd = common::fyrr();
+            worker_cmd.arg("--version").env(
+                "_RJEM_MALLOC_CONF",
+                format!("{},stats_print:true", fyrr_writer::WORKER_MALLOC_CONF),
+            );
+            let worker_out = worker_cmd
+                .output()
+                .expect("run fyrr with worker jemalloc env");
+            let (_, worker_err) = text(&worker_out);
+            assert!(worker_out.status.success(), "{worker_err}");
+            assert!(
+                worker_err.contains("opt.retain: false\n")
+                    && worker_err.contains("opt.dirty_decay_ms: 0")
+                    && worker_err.contains("opt.muzzy_decay_ms: 0")
+                    && worker_err.contains("opt.background_thread: false"),
+                "worker jemalloc override not active:\n{worker_err}"
+            );
+        }
+    }
 }
 
 #[test]
