@@ -13,15 +13,30 @@ IDS = {
 
 @contextmanager
 def graph(scope, resources, denied=(403, "accessDenied")):
-    """Serve `resources` by path. `denied` is Graph's status and code without access."""
+    """Serve `resources`: for each path, the parameters it takes and its answer.
+
+    The answer is JSON, bytes, or HTML as a string. `denied` is Graph's status and code
+    without access.
+    """
+
+    def error(status, code):
+        return status, {"error": {"code": code, "message": ""}}
 
     def answer(request):
         if request.path == "/v1.0/me":
-            return 200, {"id": IDS[request.user], "accountEnabled": True}
-        status, code = (404, "itemNotFound") if request.allowed else denied
-        if request.allowed and request.path in resources:
-            return 200, resources[request.path]
-        return status, {"error": {"code": code, "message": ""}}
+            me = {"id": IDS[request.user], "accountEnabled": True, "userType": "Member"}
+            # Graph returns the last two only on $select.
+            return 200, {name: me[name] for name in request.query.get("$select", "id").split(",")}
+        if not request.allowed:
+            return error(*denied)
+        if request.path not in resources:
+            return error(404, "itemNotFound")
+        query, body = resources[request.path]
+        if request.query != query:
+            return error(400, "invalidRequest")
+        if isinstance(body, str):
+            return 200, body.encode(), {"Content-Type": "text/html"}
+        return 200, body
 
     with provider(answer) as service:
         settings = {
