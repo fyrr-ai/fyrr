@@ -24,11 +24,9 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 ///
 /// Four arenas avoid per-thread arena fragmentation under high request
 /// concurrency while keeping lock contention low; decay settings release freed
-/// pages on subsequent allocation activity without enabling background threads
-/// (keeping process startup single-threaded for `apply_reader_environment` and
-/// `fyrr-writer` thread setup). Operators can override individual options with
-/// `_RJEM_MALLOC_CONF`; spawned writer workers set `retain:false` and zero
-/// decay to stay within `RLIMIT_DATA`.
+/// pages on subsequent allocation activity without enabling background threads.
+/// Operators can override other options with `_RJEM_MALLOC_CONF`; spawned writer
+/// workers set `retain:false` and zero decay to stay within `RLIMIT_DATA`.
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 #[allow(unsafe_code)]
 #[used]
@@ -38,6 +36,23 @@ pub static MALLOC_CONF: Option<&'static std::ffi::c_char> = {
     // SAFETY: `CONF` is a NUL-terminated static C string whose first byte has
     // `'static` lifetime and valid `c_char` alignment, matching jemalloc's
     // `const char *_rjem_malloc_conf` symbol contract.
+    Some(unsafe { &*CONF.as_ptr() })
+};
+
+/// Hard jemalloc configuration applied after `_RJEM_MALLOC_CONF`.
+///
+/// Forces `background_thread:false` even if `_RJEM_MALLOC_CONF` requests
+/// background threads, keeping process startup single-threaded for
+/// `apply_reader_environment` and `fyrr-writer`'s `apply_writer_threads`.
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+#[allow(unsafe_code)]
+#[used]
+#[unsafe(export_name = "_rjem_malloc_conf_2_conf_harder")]
+pub static MALLOC_CONF_HARDER: Option<&'static std::ffi::c_char> = {
+    const CONF: &std::ffi::CStr = c"background_thread:false";
+    // SAFETY: `CONF` is a NUL-terminated static C string whose first byte has
+    // `'static` lifetime and valid `c_char` alignment, matching jemalloc's
+    // `const char *_rjem_malloc_conf_2_conf_harder` symbol contract.
     Some(unsafe { &*CONF.as_ptr() })
 };
 

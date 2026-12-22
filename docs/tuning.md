@@ -536,11 +536,12 @@ Explicit exact searches bypass both partition routing and refinement.
 Linux glibc builds of `fyrr` (including the release binaries and container
 images) compile in jemalloc (`tikv-jemallocator`, `_rjem_` symbol prefix) as
 the Rust global allocator with four arenas (`narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0`).
-Background purge threads stay disabled so process startup remains
-single-threaded; dirty pages decay on subsequent allocation activity. Spawned
-writer workers override this to `dirty_decay_ms:0,muzzy_decay_ms:0,retain:false`
-so unmapped extents stay within `RLIMIT_DATA`. Operators can override
-individual options per process via `_RJEM_MALLOC_CONF`.
+Background purge threads stay disabled (`background_thread:false`) so process
+startup remains single-threaded; dirty pages decay on subsequent allocation
+activity. Spawned writer workers replace `_RJEM_MALLOC_CONF` with
+`narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0,retain:false` so freed extents are
+unmapped and stay within `RLIMIT_DATA`. Operators can override other options per
+process via `_RJEM_MALLOC_CONF`.
 
 #### Measure reader startup and query embedding
 

@@ -88,6 +88,11 @@ pub(crate) enum Job {
     },
 }
 
+/// Jemalloc override passed to every spawned writer worker. Workers enforce
+/// `RLIMIT_DATA`; disabling extent retention and decay unmaps freed pages
+/// instead of keeping them counted in `VmData`.
+pub const WORKER_MALLOC_CONF: &str = "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0,retain:false";
+
 pub(crate) fn command(job: &Job) -> io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
     match job {
@@ -130,6 +135,7 @@ pub(crate) fn command(job: &Job) -> io::Result<Command> {
     }
     command
         .env_remove("FYRR_CONFIG")
+        .env("_RJEM_MALLOC_CONF", WORKER_MALLOC_CONF)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -617,12 +623,6 @@ impl Running {
                 format!("fyrr-worker-{}-0", std::process::id()),
             )
             .env("FYRR_WORKER_MEMORY", memory.to_string())
-            // Workers enforce `RLIMIT_DATA`; disable jemalloc extent retention so
-            // freed pages are unmapped instead of remaining counted in `VmData`.
-            .env(
-                "_RJEM_MALLOC_CONF",
-                "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0,retain:false",
-            )
             .spawn()?;
         // Drop `cmd` immediately so only the worker holds the peer socket end.
         drop(cmd);
@@ -1300,5 +1300,16 @@ os.kill(os.getpid(), signal.SIGKILL)
             }
             Outcome::TimedOut(t) => panic!("natural exit misclassified as TimedOut({t:?})"),
         }
+    }
+
+    #[test]
+    fn worker_command_disables_jemalloc_retention() {
+        let cmd = command(&Job::Discover).unwrap();
+        let conf = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "_RJEM_MALLOC_CONF")
+            .and_then(|(_, val)| val)
+            .and_then(|val| val.to_str());
+        assert_eq!(conf, Some(WORKER_MALLOC_CONF));
     }
 }
