@@ -1504,6 +1504,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   (`onedrive`, `sharepoint`).
 - An emptied text file of the `local-files` connector no longer stays searchable
   with its old text.
+- A push no longer makes the `github` connector read and publish every file of
+  the branch again, at two requests a file. The first sync of a repository with
+  some thousand files and a push every hour never finished within GitHub's hourly
+  request limit. An empty file is no longer read in every sync either, and a push
+  during a content sync no longer fails it.
 - The `jira-dc` connector reads issues from Jira Data Center 10.3 and asks
   Jira to leave out issues with a security level.
 - The `dynamics-365` connector sends the OData version headers with its

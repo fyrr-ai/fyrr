@@ -90,8 +90,8 @@ listing.
   headings outside fenced code blocks, with file-line labels; any other file
   is one section.
 - Metadata comes from GitHub facts only: title, author, project, status and
-  source timestamps; file authors and update times from the last commit at
-  the pinned head. Unknown values stay null.
+  source timestamps; a file's author and update time from its last commit
+  when the file was last read. Unknown values stay null.
 - Display values (title, author, status, labels, section labels) are fitted to
   the connector contract; the indexed text keeps the raw title. A document the
   contract still rejects is quarantined and the sync continues; API failures
@@ -103,8 +103,9 @@ Issue and pull-request feeds are read by `updated` timestamp with an
 overlap. Deleted comments do not update their parent, so the connector also
 rotates through published conversations with a target of 12 hours; on large
 repositories or under rate limits a deleted comment can stay searchable
-longer. Files are enumerated each pass and reread when the branch head, blob,
-repository name, visibility or archived flag changes; file URLs pin the commit.
+longer. Files are enumerated each pass and reread when the blob, repository
+name, visibility or archived flag changes; a file's URL pins the commit at which
+it was last read.
 
 A deleted issue answers 410 and its document is removed, as for 404; until then
 the next permission pass leaves it without readers. GitHub also answers 410 for

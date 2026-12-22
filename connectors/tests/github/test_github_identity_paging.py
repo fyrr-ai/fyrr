@@ -55,7 +55,7 @@ def test_file_reads_recheck_repository_identity_before_yield(github, index):
         github.repos[1]["full_name"] = "synthetic/moved"
         github.repos[2]["full_name"] = old
 
-    github.after(lambda method, path, params: "/branches/" in path, rename)
+    github.after(lambda method, path, params: "/git/trees/" in path, rename)
     with pytest.raises(ValueError, match="repository_changed"):
         next(index.run())
 
