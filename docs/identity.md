@@ -154,6 +154,14 @@ for the whole read. Partial or failed pulls publish no directory snapshot.
   PUT, PATCH and DELETE require `If-Match: <meta.version>` (428 if missing,
   412 if stale). Lists support `startIndex`, `count` up to 1,000 and `eq`
   filters on `userName` (users only), `displayName`, `id` or `externalId`.
+  A PATCH `remove` of `members` or `emails` with a `value` array removes the
+  entries whose `value` it names, whatever their other keys. A name that is not
+  in the list is no error, nor is an absent list. Member names compare without
+  regard to ASCII case, emails as the directory compares addresses (Unicode
+  lower case, spaces around them ignored). Without `value`, or with a null one,
+  it removes the whole list. Each entry needs a `value` that is a non-empty
+  string of at most 4,096 bytes. An entry without one, an empty array and any
+  other `value` answer `400` and change nothing.
   Projections, sorting and bulk operations are unsupported. Map `subjects`
   (`issuer`, `subject`) in the custom user extension
   `urn:fyrr:params:scim:schemas:extension:identity:2.0:User` and support
