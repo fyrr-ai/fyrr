@@ -148,8 +148,12 @@ The PostgreSQL test uses TLS and row-level security. Nextcloud changes
 a folder share and Samba changes folder permissions. The S3 test needs
 `curl` with SigV4 support and uses the repository's RustFS fixture. Its
 fixed-reader result only covers S3 compatibility, not AWS IAM.
-Temporary files and containers are removed on exit. The workflow runs this
-step even if an external account check fails.
+The knowledge tests change a BookStack role's access to a page, anonymous
+read access on MediaWiki and membership of an Outline collection.
+Temporary files, containers, networks and volumes are removed on exit.
+Run one group with `--isolated storage` or `--isolated knowledge`. Actions
+gives each group a separate runner with a copy of the same CLI. These jobs
+run even if an external account check fails.
 
 The [TLA+ models](formal/README.md) cover publication, recovery of content
 and receipt-only batches, revocation, namespace deletion and copying, and
