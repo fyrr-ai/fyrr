@@ -45,6 +45,17 @@ struct Arm<'a> {
     selection: Option<FilterSelection>,
 }
 
+struct ResolvedArm<'a> {
+    index: usize,
+    sub: &'a SubQuery,
+    selection: Option<FilterSelection>,
+    vector: Option<Arc<[f32]>>,
+    query: Option<&'a str>,
+    predicate: Option<String>,
+    dense_k: usize,
+    lexical_k: usize,
+}
+
 /// Only admitted arms take scratch or send text to the provider. Keep their
 /// original positions for reranking, fusion and the response.
 struct SubQueryPlan<'a> {
@@ -57,6 +68,11 @@ struct SubQueryPlan<'a> {
 /// The query text can still guide reranking and excerpts without running BM25.
 fn ranks_text(args: &QueryRequest) -> bool {
     args.has_text() && args.members.retrieval != Some(Retrieval::Vector)
+}
+
+fn has_score_tie(rows: &[(u64, f32)]) -> bool {
+    rows.windows(2)
+        .any(|pair| pair[0].1.total_cmp(&pair[1].1).is_eq())
 }
 
 fn record_lexical<T>(
@@ -291,10 +307,22 @@ impl PreparedReader {
         let dense_requested = vectors.as_ref().is_some_and(|work| {
             self.published().embedding().reader_live || work.vectors.iter().all(Result::is_ok)
         });
+        let retrieval = self.effective_retrieval(args);
+        let hybrid_mode = crate::retrieval::HybridMode::from_config(&retrieval);
+        let depth = rerank::configured(self, args.members.rerank.as_ref())
+            .map_or(k, |rerank| k.max(rerank.settings.candidates));
+        let one_per_doc_uncapped = self.manifest.document_layout().one_record_per_document
+            && args.members.caps.is_none()
+            && args.members.boosts.is_none();
+        let (dense_k, lexical_k) = if dense_requested && text.is_some() {
+            hybrid_mode.candidate_limits(depth, one_per_doc_uncapped)
+        } else {
+            (DENSE_CANDIDATES, LEXICAL_CANDIDATES)
+        };
         if dense_requested && attribute.is_none() && search.exact != Some(true) {
             // Routing precedes both lanes here, so its reads belong to admission.
             let (start, before) = (Instant::now(), self.mirror.counters());
-            self.route_dense(DENSE_CANDIDATES).await?;
+            self.route_dense(dense_k).await?;
             self.stage(&mut telemetry, "admission", start, before);
         }
         let start = Instant::now();
@@ -332,6 +360,8 @@ impl PreparedReader {
         let target = if let Some(source) = page_source
             && let Some(text) = &text
             && !dense_requested
+            && (vector_source == VectorSource::None
+                || hybrid_mode == crate::retrieval::HybridMode::L2)
             && (text.attributes.is_empty() || single_string(text))
         {
             LexicalTarget::Page {
@@ -343,20 +373,20 @@ impl PreparedReader {
                     && self.current.filter.is_none()
                     && selected == self.manifest.stats.rows,
                 weight: (vector_source != VectorSource::None)
-                    .then(|| 1.0 - self.published().settings().retrieval.dense_weight),
+                    .then_some(1.0 - retrieval.dense_weight),
                 defer_keys: self.generation_state == GenerationState::WarmReady
                     && batch.is_none()
                     && uniform_output,
             }
         } else if let Some(source) = dense_page.and_then(|p| p.key_source) {
-            LexicalTarget::Hybrid(source)
+            LexicalTarget::Hybrid(source, lexical_k)
         } else {
-            LexicalTarget::Candidates(LEXICAL_CANDIDATES)
+            LexicalTarget::Candidates(lexical_k)
         };
         if args.members.diagnostics == Some(true) {
             telemetry.diagnostics = Some(Box::new(SearchDiagnostics {
                 lexical: text.as_ref().map(|_| LexicalExecution {
-                    candidate_limit: LEXICAL_CANDIDATES,
+                    candidate_limit: lexical_k,
                     retained: 0,
                     filter: if lexical_predicates.is_some() {
                         SearchFilter::SqlAndRowMask
@@ -390,7 +420,7 @@ impl PreparedReader {
                 crate::sync::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
             let dense = async {
                 embedded?;
-                self.dense_batch(args, &mut vectors, dense_page, &mut telemetry)
+                self.dense_batch(args, &mut vectors, dense_k, dense_page, &mut telemetry)
                     .await
             };
             match ended {
@@ -423,7 +453,7 @@ impl PreparedReader {
             self.stage(&mut telemetry, "fusion", start, counters);
             ranked
         } else {
-            self.compose_queries(args, lexical, dense, &mut telemetry)
+            self.compose_queries(args, &retrieval, dense_k, lexical, dense, &mut telemetry)
                 .await?
         };
         self.finish_search_batch(args, queries, ranked_queries, embedding_failed, telemetry)
@@ -624,6 +654,11 @@ impl PreparedReader {
         let mut embedded = work.iter_mut().flat_map(|work| work.vectors.drain(..));
         let mut ranked = vec![Vec::new(); subs.len()];
         let mut embedding_failed = false;
+        let retrieval = self.published().settings().retrieval.clone();
+        let hybrid_mode = crate::retrieval::HybridMode::from_config(&retrieval);
+        let one_per_doc = self.manifest.document_layout().one_record_per_document;
+        let rerank_depth = rerank::configured(self, args.members.rerank.as_ref())
+            .map(|rerank| rerank.settings.candidates);
         // All arms read the same pinned indexes with the same text options.
         // Only their selected rows and any request SQL vary by arm.
         let dataset = self.dataset.clone();
@@ -633,8 +668,24 @@ impl PreparedReader {
             .iter()
             .any(|arm| arm.sub.lexical_query().is_some())
             && self.lexical_needs_sql(&text);
+        // `WarmCandidates` reuses the speculative WAND floor from #1711 on
+        // unrestricted sub-query arms only when every FTS index file is
+        // locally verified in the mirror, so a partial-floor retry can never
+        // add object-store requests and every hit still runs `check_lexical_hit`.
+        let warm_fts = (self.generation_state == GenerationState::WarmReady
+            && self.generation.reservation.warm()
+            && self.has_local_fts_index())
+        .then(|| self.generation.publication.indexes.clone());
+
+        // Resolve vectors and authorization predicates up front in request
+        // order before running lexical-only arms concurrently with vector-only
+        // arms (and hybrid arms sequentially afterwards). Concurrent execution
+        // returns whichever lane fails first.
+        let fused_sub_queries = args.members.fusion.is_some();
+        let mut lexical_only_arms = Vec::new();
+        let mut vector_only_arms = Vec::new();
+        let mut hybrid_arms = Vec::new();
         for arm in plan.arms {
-            self.current.filter = arm.selection;
             let sub = arm.sub;
             let attribute = sub.vector_attribute.as_deref();
             let vector = match arm.source {
@@ -661,75 +712,273 @@ impl PreparedReader {
                 }
             };
             let query = sub.lexical_query();
+            self.current.filter = arm.selection;
             let predicate = if prefilter && query.is_some() {
                 Some(self.request_predicate()?)
             } else {
                 self.check_principal()?;
                 None
             };
-            let (dense, lexical) = {
-                // Both lanes run at once, under the claim the request holds for
-                // both lanes of every sub-query; the dense lane routes first.
-                // The lexical lane holds its own handles of the dataset and of
-                // the selection, whose rows routing does not change.
-                let selected = Arc::clone(self.selected_rows());
-                let unrestricted = self.unrestricted();
-                let lexical_lane = async {
-                    let Some(query) = query else {
-                        return Ok(None);
+            let selection = self.current.filter.take();
+            let depth = rerank_depth.map_or(sub.limit as usize, |c| (sub.limit as usize).max(c));
+            let lexical_k =
+                if fused_sub_queries && sub.retrieval == Some(Retrieval::Lexical) && one_per_doc {
+                    depth.clamp(crate::retrieval::RRF_MIN_CANDIDATES, LEXICAL_CANDIDATES)
+                } else if sub.retrieval.is_none() {
+                    hybrid_mode.candidate_limits(depth, one_per_doc).1
+                } else {
+                    LEXICAL_CANDIDATES
+                };
+            let dense_k = if fused_sub_queries
+                && (sub.retrieval == Some(Retrieval::Vector) || query.is_none())
+                && one_per_doc
+            {
+                depth.clamp(crate::retrieval::RRF_MIN_CANDIDATES, DENSE_CANDIDATES)
+            } else if sub.retrieval.is_none() && query.is_some() {
+                hybrid_mode.candidate_limits(depth, one_per_doc).0
+            } else {
+                DENSE_CANDIDATES
+            };
+            let resolved = ResolvedArm {
+                index: arm.index,
+                sub,
+                selection,
+                vector,
+                query,
+                predicate,
+                dense_k,
+                lexical_k,
+            };
+            if resolved.vector.is_none() && resolved.query.is_some() {
+                lexical_only_arms.push(resolved);
+            } else if resolved.query.is_none() {
+                vector_only_arms.push(resolved);
+            } else {
+                hybrid_arms.push(resolved);
+            }
+        }
+
+        // Snapshot before spawning so mirror counters cover every concurrent lane.
+        let (start, counters) = (Instant::now(), self.mirror.counters());
+        let mask_claims = Arc::new(plan.mask_claims);
+
+        // Phase 1: run lexical-only arms sequentially inside one spawned task
+        // concurrently with sequential vector-only arms (at most one lexical
+        // and one dense lane in flight). Phase 2 runs hybrid arms sequentially
+        // afterwards so two lexical lanes never overlap. Tuple drop order
+        // releases memory/mask/pin/reservation before returning the slot.
+        let mut lexical_tasks = tokio::task::JoinSet::new();
+        if !lexical_only_arms.is_empty() {
+            let base_selected = Arc::clone(self.selected_rows());
+            let base_unrestricted = self.unrestricted();
+            let owned_arms: Vec<_> = lexical_only_arms
+                .into_iter()
+                .map(|arm| {
+                    let selected = match &arm.selection {
+                        None => Arc::clone(&base_selected),
+                        Some(
+                            FilterSelection::Sql { eligible, .. }
+                            | FilterSelection::Masked { eligible, .. },
+                        ) => Arc::clone(eligible),
                     };
-                    Self::lexical_lane(
+                    let arm_unrestricted = arm.selection.is_none() && base_unrestricted;
+                    let indexes = (arm_unrestricted && arm.predicate.is_none())
+                        .then(|| warm_fts.clone())
+                        .flatten();
+                    (
+                        arm.index,
+                        arm.sub.limit as usize,
+                        arm.sub.retrieval,
+                        arm.lexical_k,
+                        selected,
+                        arm_unrestricted,
+                        arm.predicate,
+                        arm.query.unwrap_or_default().to_owned(),
+                        indexes,
+                    )
+                })
+                .collect();
+            let dataset = dataset.clone();
+            let text = text.clone();
+            let pin = self.generation.publication.mirror_pin.request();
+            let reservation = self.generation.reservation.clone();
+            let slot = self.current.execution_slot.clone();
+            let response_claim = self.current.response_claim.clone();
+            let task_mask_claims = Arc::clone(&mask_claims);
+            #[cfg(test)]
+            let hooks = self.test_hooks.clone();
+            lexical_tasks.spawn(async move {
+                let _claims = (response_claim, task_mask_claims, pin?, reservation, slot);
+                #[cfg(test)]
+                hooks.hybrid_scan.block_once();
+                let mut out = Vec::with_capacity(owned_arms.len());
+                for (
+                    index,
+                    limit,
+                    arm_retrieval,
+                    lexical_k,
+                    selected,
+                    arm_unrestricted,
+                    predicate,
+                    query,
+                    indexes,
+                ) in owned_arms
+                {
+                    let target = match indexes.as_deref() {
+                        Some(indexes) => LexicalTarget::WarmCandidates(lexical_k, indexes),
+                        None => LexicalTarget::Candidates(lexical_k),
+                    };
+                    let rows = Self::lexical_lane(
                         &dataset,
-                        (&selected, unrestricted),
+                        (&selected, arm_unrestricted),
                         predicate.as_deref(),
-                        query,
+                        &query,
                         &text,
                         None,
-                        LexicalTarget::Candidates(LEXICAL_CANDIDATES),
+                        target,
                     )
                     .await?
-                    .keys()
-                    .map(Some)
-                };
-                let (start, counters) = (Instant::now(), self.mirror.counters());
-                let dense_lane = async {
-                    let Some(vector) = &vector else {
-                        return Ok(Vec::new());
-                    };
+                    .keys()?;
+                    out.push((index, limit, arm_retrieval, rows));
+                }
+                Ok::<_, ReaderError>(out)
+            });
+        }
+
+        let drain_lexical = async {
+            match lexical_tasks.join_next().await {
+                None => Ok(Vec::new()),
+                Some(Ok(result)) => result,
+                Some(Err(_)) => Err(StorageUnavailable),
+            }
+        };
+
+        let run_vector_arms = async {
+            let mut vector_outputs = Vec::with_capacity(vector_only_arms.len());
+            for arm in vector_only_arms {
+                self.current.filter = arm.selection;
+                let attribute = arm.sub.vector_attribute.as_deref();
+                let dense_rows = if let Some(vector) = &arm.vector {
                     if attribute.is_none() {
-                        // Here routing overlaps the lexical lane.
                         let route_start = Instant::now();
-                        self.route_dense(DENSE_CANDIDATES).await?;
+                        self.route_dense(arm.dense_k).await?;
                         Self::stage_time(&mut telemetry, "admission", route_start);
                     }
-                    self.dense_attribute(attribute, vector, false, None, &mut telemetry)
-                        .await?
-                        .keys()
+                    self.dense_attribute(
+                        attribute,
+                        vector,
+                        arm.dense_k,
+                        false,
+                        None,
+                        &mut telemetry,
+                    )
+                    .await?
+                    .keys()?
+                } else {
+                    Vec::new()
                 };
-                // A failed lexical lane answers first, as when it ran alone
-                // first, and stops the dense lane, a stalled walk included.
-                let (lexical_rows, dense_rows) = tokio::try_join!(lexical_lane, async {
-                    Ok::<_, ReaderError>(dense_lane.await)
-                })?;
-                self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
-                let lexical = lexical_rows.map(|rows| record_lexical(&mut telemetry, rows));
-                (dense_rows?, lexical)
+                vector_outputs.push((
+                    arm.index,
+                    arm.sub.limit as usize,
+                    arm.sub.retrieval,
+                    dense_rows,
+                    None,
+                ));
+            }
+            Ok::<_, ReaderError>(vector_outputs)
+        };
+
+        let (lexical_done, mut dense_done) = tokio::try_join!(drain_lexical, run_vector_arms)?;
+
+        for arm in hybrid_arms {
+            self.current.filter = arm.selection;
+            let attribute = arm.sub.vector_attribute.as_deref();
+            let selected = Arc::clone(self.selected_rows());
+            let unrestricted = self.unrestricted();
+            let lexical_lane = async {
+                let Some(query) = arm.query else {
+                    return Ok(None);
+                };
+                let target = if unrestricted
+                    && arm.predicate.is_none()
+                    && let Some(indexes) = warm_fts.as_deref()
+                {
+                    LexicalTarget::WarmCandidates(arm.lexical_k, indexes)
+                } else {
+                    LexicalTarget::Candidates(arm.lexical_k)
+                };
+                Self::lexical_lane(
+                    &dataset,
+                    (&selected, unrestricted),
+                    arm.predicate.as_deref(),
+                    query,
+                    &text,
+                    None,
+                    target,
+                )
+                .await?
+                .keys()
+                .map(Some)
             };
-            let (stage, counters) = (Instant::now(), self.mirror.counters());
-            ranked[arm.index] = self.rank_candidates(
+            let dense_lane = async {
+                let Some(vector) = &arm.vector else {
+                    return Ok(Vec::new());
+                };
+                if attribute.is_none() {
+                    // Here routing overlaps the lexical lane.
+                    let route_start = Instant::now();
+                    self.route_dense(arm.dense_k).await?;
+                    Self::stage_time(&mut telemetry, "admission", route_start);
+                }
+                self.dense_attribute(attribute, vector, arm.dense_k, false, None, &mut telemetry)
+                    .await?
+                    .keys()
+            };
+            // A failed lexical lane answers first, as when it ran alone
+            // first, and stops the dense lane, a stalled walk included.
+            let (lexical_rows, dense_rows) = tokio::try_join!(lexical_lane, async {
+                Ok::<_, ReaderError>(dense_lane.await)
+            })?;
+            dense_done.push((
+                arm.index,
+                arm.sub.limit as usize,
+                arm.sub.retrieval,
+                dense_rows?,
+                lexical_rows,
+            ));
+        }
+        self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
+
+        let (stage, counters) = (Instant::now(), self.mirror.counters());
+        for (index, limit, arm_retrieval, lexical_rows) in lexical_done {
+            let lexical = record_lexical(&mut telemetry, lexical_rows);
+            ranked[index] = self.rank_candidates(
                 args,
-                sub.limit as usize,
-                sub.retrieval,
-                dense,
+                &retrieval,
+                limit,
+                arm_retrieval,
+                Vec::new(),
+                Some(lexical),
+                Default::default(),
+            )?;
+        }
+        for (index, limit, arm_retrieval, dense_rows, lexical_rows) in dense_done {
+            let lexical = lexical_rows.map(|rows| record_lexical(&mut telemetry, rows));
+            ranked[index] = self.rank_candidates(
+                args,
+                &retrieval,
+                limit,
+                arm_retrieval,
+                dense_rows,
                 lexical,
                 Default::default(),
             )?;
-            self.stage(&mut telemetry, "fusion", stage, counters);
         }
+        self.stage(&mut telemetry, "fusion", stage, counters);
         // Every row was admitted by the caller's permissions and its own
         // sub-query's filter; reranking and hydration check the permissions again.
         self.current.filter = None;
-        drop(plan.mask_claims);
+        drop(mask_claims);
         let queries: Vec<&str> = subs
             .iter()
             .map(|sub| sub.query.as_deref().unwrap_or(""))
@@ -793,7 +1042,7 @@ impl PreparedReader {
         });
         let mut results = Vec::with_capacity(queries.len());
         for query in queries {
-            let result = if let LexicalTarget::Hybrid(source) = target
+            let result = if let LexicalTarget::Hybrid(source, limit) = target
                 && args.search.vector.is_some()
                 && !fuzzy
                 && lexical_predicate.is_none()
@@ -830,7 +1079,11 @@ impl PreparedReader {
                         &query,
                         &text,
                         None,
-                        LexicalTarget::Deferred(&source, indexes.as_deref().map(Vec::as_slice)),
+                        LexicalTarget::Deferred(
+                            &source,
+                            limit,
+                            indexes.as_deref().map(Vec::as_slice),
+                        ),
                     )
                     .await
                 });
@@ -917,6 +1170,7 @@ impl PreparedReader {
         &self,
         args: &QueryRequest,
         vectors: &mut embedding::QueryWork,
+        k: usize,
         page: Option<dense::DensePage<'_>>,
         telemetry: &mut Telemetry,
     ) -> Result<(Vec<DenseQuery>, bool)> {
@@ -957,6 +1211,7 @@ impl PreparedReader {
                     .dense_attribute(
                         attribute,
                         &vector,
+                        k,
                         args.search.exact == Some(true),
                         page,
                         telemetry,
@@ -982,13 +1237,39 @@ impl PreparedReader {
         Ok::<_, ReaderError>((results, failed))
     }
 
+    pub(super) fn effective_retrieval(
+        &self,
+        args: &QueryRequest,
+    ) -> fyrr_core::config::RetrievalConfig {
+        let mut retrieval = self.published().settings().retrieval.clone();
+        if args.search.queries.is_none()
+            && args.members.sub_queries.is_none()
+            && let Some(fusion) = &args.members.fusion
+        {
+            match fusion.method {
+                fyrr_core::mcp::FusionMethod::L2 => {
+                    retrieval.fusion = fyrr_core::config::HybridFusion::L2;
+                }
+                fyrr_core::mcp::FusionMethod::Rrf => {
+                    retrieval.fusion = fyrr_core::config::HybridFusion::Rrf;
+                    if let Some(rank_constant) = fusion.rank_constant {
+                        retrieval.rrf_rank_constant = rank_constant;
+                    }
+                }
+            }
+        }
+        retrieval
+    }
+
     /// An empty text lane still participates in hybrid scoring. Explicit
     /// single-lane requests keep their own scores independent of fusion weights.
+    #[allow(clippy::too_many_arguments)]
     fn rank_candidates(
         &self,
         args: &QueryRequest,
+        retrieval: &fyrr_core::config::RetrievalConfig,
         limit: usize,
-        retrieval: Option<Retrieval>,
+        retrieval_lane: Option<Retrieval>,
         dense: Vec<Candidate>,
         lexical: Option<Vec<Candidate>>,
         (bonus, selection): (Bonus, Selection),
@@ -996,19 +1277,40 @@ impl PreparedReader {
         let depth = rerank::configured(self, args.members.rerank.as_ref())
             .map_or(limit, |rerank| limit.max(rerank.settings.candidates));
         match lexical {
-            Some(rows) if retrieval == Some(Retrieval::Lexical) => {
+            Some(rows) if retrieval_lane == Some(Retrieval::Lexical) => {
                 crate::retrieval::lexical_only(rows, depth, &bonus, &selection)
             }
-            Some(rows) => compose(
-                dense,
-                rows,
-                depth,
-                &self.published().settings().retrieval,
-                &bonus,
-                &selection,
-            ),
+            Some(rows) => compose(dense, rows, depth, retrieval, &bonus, &selection),
             None => crate::retrieval::dense_only(dense, depth, &bonus, &selection),
         }
+    }
+
+    pub(super) async fn lexical_keys(
+        &self,
+        mut ranked: Vec<(u64, f32)>,
+        source: &str,
+    ) -> Result<Vec<Candidate>> {
+        let wanted = ranked.len();
+        if wanted == 0 {
+            return Ok(Vec::new());
+        }
+        ranked.sort_unstable_by_key(|row| row.0);
+        let selected: Vec<_> = ranked.iter().map(|row| row.0).collect();
+        let keys = self
+            .rows_by_id(&selected, &["root_id"], IncompatibleIndex)
+            .await?;
+        if ids(&keys)?.values().as_ref() != selected.as_slice() {
+            return Err(SearchResultInvalid);
+        }
+        let scores = Float32Array::from_iter_values(ranked.into_iter().map(|row| row.1));
+        Self::scored_lane_rows(
+            &keys,
+            &scores,
+            false,
+            self.selected_rows(),
+            wanted,
+            Some(source),
+        )
     }
 
     #[cfg(test)]
@@ -1019,8 +1321,9 @@ impl PreparedReader {
         source: &str,
         limit: usize,
     ) -> Result<Vec<Candidate>> {
+        let retrieval = self.published().settings().retrieval.clone();
         match self
-            .hybrid_page_ranked(dense, lexical, source, limit, false)
+            .hybrid_page_ranked(dense, lexical, source, &retrieval, limit, false)
             .await?
         {
             RankedQuery::Keys(rows) => Ok(rows),
@@ -1030,19 +1333,55 @@ impl PreparedReader {
 
     pub(super) async fn hybrid_page_ranked(
         &self,
-        dense: DenseLane,
-        lexical: Vec<(u64, f32)>,
+        mut dense: DenseLane,
+        mut lexical: Vec<(u64, f32)>,
         source: &str,
+        retrieval: &fyrr_core::config::RetrievalConfig,
         limit: usize,
         defer_root: bool,
     ) -> Result<RankedQuery> {
-        let weight = self.published().settings().retrieval.dense_weight;
+        let weight = retrieval.dense_weight;
+        let mode = crate::retrieval::HybridMode::from_config(retrieval);
+        // RRF assigns ranks by deterministic (score desc, key asc) order. If
+        // either unkeyed lane has an internal score tie, resolve keys first so
+        // tied rows get the exact same ranks as keyed `compose`.
+        if matches!(mode, crate::retrieval::HybridMode::Rrf { .. }) {
+            lexical.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            let dense_tied = match &mut dense {
+                DenseLane::Keys(_) => false,
+                DenseLane::Deferred(_, rows) => {
+                    rows.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+                    has_score_tie(rows)
+                }
+            };
+            if dense_tied || has_score_tie(&lexical) {
+                let dense_keyed = match dense {
+                    DenseLane::Keys(rows) => rows,
+                    DenseLane::Deferred(_, rows) => {
+                        let wanted = rows.len();
+                        self.dense_keys(rows, wanted, Some(source)).await?
+                    }
+                };
+                let lexical_keyed = self.lexical_keys(lexical, source).await?;
+                let rows = compose(
+                    dense_keyed,
+                    lexical_keyed,
+                    limit,
+                    retrieval,
+                    &Bonus::new(),
+                    &Selection::default(),
+                )?;
+                return Ok(RankedQuery::Keys(rows));
+            }
+        }
         let (mut rows, mut pending) = match dense {
-            DenseLane::Keys(rows) => crate::retrieval::hybrid_page(rows, lexical, weight, limit)?,
+            DenseLane::Keys(rows) => {
+                crate::retrieval::hybrid_page(rows, lexical, weight, mode, limit)?
+            }
             DenseLane::Deferred(_, rows) => {
                 let dense = crate::retrieval::dense_scores(rows);
                 let (mut dense, lexical) =
-                    crate::retrieval::hybrid_page(dense, lexical, weight, limit)?;
+                    crate::retrieval::hybrid_page(dense, lexical, weight, mode, limit)?;
                 dense.extend(lexical);
                 (Vec::new(), dense)
             }
@@ -1081,6 +1420,8 @@ impl PreparedReader {
     async fn compose_queries(
         &mut self,
         args: &QueryRequest,
+        retrieval: &fyrr_core::config::RetrievalConfig,
+        dense_k: usize,
         lexical: Vec<Result<LexicalLane>>,
         dense: Vec<DenseQuery>,
         telemetry: &mut Telemetry,
@@ -1118,14 +1459,14 @@ impl PreparedReader {
                     let dense = match dense {
                         DenseLane::Keys(rows) => rows,
                         DenseLane::Deferred(source, rows) => {
-                            self.dense_keys(rows, DENSE_CANDIDATES, Some(&source))
-                                .await?
+                            self.dense_keys(rows, dense_k, Some(&source)).await?
                         }
                     };
                     let lexical = record_lexical(telemetry, rows);
                     let inputs = ranking::inputs(self, args, [&dense, &lexical]).await?;
                     RankedQuery::Keys(self.rank_candidates(
                         args,
+                        retrieval,
                         k,
                         args.members.retrieval,
                         dense,
@@ -1135,7 +1476,7 @@ impl PreparedReader {
                 }
                 (LexicalLane::Hybrid(source, rows), dense) => {
                     let lexical = record_lexical(telemetry, rows);
-                    self.hybrid_page_ranked(dense, lexical, &source, k, defer_root)
+                    self.hybrid_page_ranked(dense, lexical, &source, retrieval, k, defer_root)
                         .await?
                 }
                 (LexicalLane::DeferredPage(..), _) => return Err(SearchResultInvalid),
@@ -1160,7 +1501,6 @@ impl PreparedReader {
         if defer_root
             && (args.search.queries.is_some()
                 || args.members.sub_queries.is_some()
-                || args.members.fusion.is_some()
                 || rerank::configured(self, args.members.rerank.as_ref()).is_some())
         {
             return Err(SearchResultInvalid);

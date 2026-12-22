@@ -345,9 +345,34 @@
           "description": "Total unique documents in a multi-query response.",
           "maximum": 320,
           "default": 75
+        },
+        "fusion": {
+          "$ref": "#/$defs/HybridFusion",
+          "description": "How hybrid search combines the dense and lexical lanes of one query."
+        },
+        "rrf_rank_constant": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "description": "Rank constant `k` for hybrid reciprocal rank fusion; default 60."
         }
       },
       "description": "Retrieval policy bound into each publication's ranking identity."
+    },
+    "HybridFusion": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "l2",
+          "description": "Unit-L2 normalized weighted sum (with sigmoid fallback when the dense\nlane has fewer than 75 candidates)."
+        },
+        {
+          "type": "string",
+          "const": "rrf",
+          "description": "Reciprocal rank fusion, scaled into `(0, 1]` by `(k + 1) / (k + rank)`\nand weighted by `dense_weight`."
+        }
+      ],
+      "description": "How hybrid search combines the dense and lexical lanes of one query."
     },
     "Analyzer": {
       "type": "object",

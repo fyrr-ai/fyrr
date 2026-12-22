@@ -917,7 +917,9 @@ async fn a_cancelled_hybrid_scan_keeps_its_claims_on_storage() {
     let hooks = reader.test_hooks.clone();
     let pin = reader.generation.publication.mirror_pin.clone();
     let reservation = Arc::downgrade(&reader.generation.reservation);
+    let memory = reader.namespace.budget.permits.clone();
     let service = start(reader).await.unwrap();
+    let baseline_memory = memory.available_permits();
     let claims = || {
         (
             service.native_slots.available_permits(),
@@ -960,6 +962,83 @@ async fn a_cancelled_hybrid_scan_keeps_its_claims_on_storage() {
             .unwrap(),
     );
     assert_eq!(claims(), (1, 1, 0));
+    assert_eq!(memory.available_permits(), baseline_memory);
+
+    // A cancelled filtered `sub_queries` request keeps both `response_claim`
+    // and `mask_claims` held until the spawned lexical task exits, and returns
+    // all memory claims before releasing the execution slot.
+    let cancel_sub_queries = |second_filter: &str| {
+        let mut sub_args: QueryRequest =
+            serde_json::from_value(json!({"output": "metadata"})).unwrap();
+        sub_args.members = serde_json::from_value(json!({
+            "sub_queries": [
+                {
+                    "retrieval": "lexical",
+                    "query": "row",
+                    "filter": {"field": "root_id", "op": "ne", "value": "missing-a"},
+                    "limit": 1
+                },
+                {
+                    "retrieval": "vector",
+                    "vector": vec![1.0; 1024],
+                    "filter": {"field": "root_id", "op": "ne", "value": second_filter},
+                    "limit": 1
+                }
+            ],
+            "fusion": {"method": "rrf"}
+        }))
+        .unwrap();
+        sub_args
+    };
+    let mut held_during = Vec::new();
+    for second_filter in ["missing-a", "missing-b"] {
+        hooks.hybrid_scan.enabled.store(true, Ordering::SeqCst);
+        let token = CancellationToken::new();
+        let reply = submit(
+            &service,
+            ToolCall::Search(Box::new(cancel_sub_queries(second_filter))),
+            Duration::from_secs(60),
+            &token,
+        )
+        .await;
+        let held = tokio::time::timeout(Duration::from_secs(20), async {
+            hooks.hybrid_scan.entered.notified().await;
+            token.cancel();
+            let answer = reply.await;
+            hooks.request_finished.notified().await;
+            (answer, claims(), memory.available_permits())
+        })
+        .await;
+        hooks.hybrid_scan.release.add_permits(1);
+        let (answer, during, during_memory) = held.unwrap();
+        assert_eq!(
+            answer.unwrap().structured_content.unwrap()["code"],
+            "cancelled"
+        );
+        assert_eq!(during, (0, 2, 1));
+        held_during.push(during_memory);
+        drop(
+            tokio::time::timeout(Duration::from_secs(10), service.native_slots.acquire())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(claims(), (1, 1, 0));
+        assert_eq!(memory.available_permits(), baseline_memory);
+    }
+    // One distinct filter holds `response_claim`; two distinct filters
+    // additionally hold `mask_claims` for the retained row mask.
+    assert!(
+        held_during[0] < baseline_memory,
+        "expected response_claim held: {} vs {baseline_memory}",
+        held_during[0]
+    );
+    assert!(
+        held_during[1] < held_during[0],
+        "expected mask_claims held on top of response_claim: {} vs {}",
+        held_during[1],
+        held_during[0]
+    );
 }
 
 /// Leaves `bytes` of the reader's preparation pool free while the permit lives.

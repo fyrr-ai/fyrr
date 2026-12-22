@@ -384,6 +384,12 @@ fn namespace_ranges(namespace: &PersistedSettings, error: &mut impl FnMut(&str, 
             MAX_DOCUMENTS_MAX,
         ),
         (
+            "namespace.retrieval.rrf_rank_constant",
+            u64::from(namespace.retrieval.rrf_rank_constant),
+            1,
+            u64::from(u32::MAX),
+        ),
+        (
             "namespace.dense_rq_bits",
             u64::from(namespace.dense_rq_bits),
             1,

@@ -1052,6 +1052,8 @@ fn bound_examples(name: &str) -> Vec<Value> {
             json!({"query": "q", "contains": [{"attribute": "a", "any": "x"}],
                    "boosts": [{"function": "recency", "attribute": "a", "weight": 1,
                                "midpoint": "1s", "origin": "2026-09-01T00:00:00Z"}]}),
+            json!({"query": "q", "fusion": {"method": "rrf", "rank_constant": 1}}),
+            json!({"query": "q", "fusion": {"method": "l2"}}),
             json!({"queries": ["a", "b"], "fusion": {"method": "rrf", "rank_constant": 1}}),
             json!({"sub_queries": [{"query": "q", "vector_attribute": "v", "limit": 1,
                                     "filter": filter}]}),

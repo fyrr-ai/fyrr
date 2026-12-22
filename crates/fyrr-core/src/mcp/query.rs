@@ -18,7 +18,7 @@ pub struct QueryMembers {
     pub diagnostics: Option<bool>,
     /// What a hit returns besides its document fields.
     pub fields: Option<ReturnFields>,
-    /// With `queries`: one ranking of all sub-queries instead of their round-robin merge.
+    /// With `queries` or `sub_queries`: one ranking of all sub-queries (`rrf`) instead of their round-robin merge. With a single hybrid `query`: override the namespace's hybrid fusion (`rrf` or `l2`).
     pub fusion: Option<Fusion>,
     /// Switches the configured reranker off, or names what it scores; with a listing only `"enabled": false`.
     pub rerank: Option<RerankChoice>,
@@ -38,7 +38,7 @@ pub struct QueryMembers {
     /// Conditions on full-text attributes, each also required of a hit, like `filter`. Not with a listing.
     #[schemars(length(min = 1, max = MAX_CONTAINS))]
     pub contains: Option<Vec<Contains>>,
-    /// 1-8 terms added to the relevance score of a text or vector ranking: a weight times a function of an attribute. Not with a listing, `sub_queries` or `fusion`.
+    /// 1-8 terms added to the relevance score of a text or vector ranking: a weight times a function of an attribute. Not with a listing, `sub_queries` or cross-query `fusion`.
     #[schemars(length(min = 1, max = MAX_BOOSTS))]
     pub boosts: Option<Vec<Boost>>,
     /// `false` returns every matching record, not the best one of each document; default `true`. Not with a listing, `queries` or `sub_queries`.
@@ -301,28 +301,36 @@ pub struct SubQuery {
     pub limit: u32,
 }
 
-/// The `fusion` member of a JSON `query` request with `queries` or
-/// `sub_queries`: one ranking of the documents of all sub-queries, in place of
-/// their round-robin merge or their answers one after the other.
-/// A document scores the sum of `weight / (rank_constant + rank)` over the
-/// sub-queries that return it, rank counted from 1.
+/// The `fusion` member of a JSON `query` request.
+///
+/// With `queries` or `sub_queries`, `method: "rrf"` produces one ranking of
+/// all sub-queries, scoring each document by the sum of
+/// `weight / (rank_constant + rank)` (rank counted from 1).
+///
+/// With a single hybrid `query` (and no `retrieval` override), `method` selects
+/// `rrf` (rank-based fusion weighted by `namespace.retrieval.dense_weight`,
+/// scaled into `(0, 1]`) or `l2` (unit-L2 normalized weighted sum) for this
+/// request. `weights` is only valid with `queries` or `sub_queries`, and
+/// `rank_constant` is only valid with `rrf`.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Fusion {
     pub method: FusionMethod,
-    /// Default 60.
+    /// Default 60. Valid only with `rrf`.
     #[schemars(range(min = 1))]
     pub rank_constant: Option<u32>,
-    /// One weight per sub-query, in request order; default 1 each.
+    /// One weight per sub-query, in request order; default 1 each. Valid only with `queries` or `sub_queries`.
     pub weights: Option<Vec<f64>>,
 }
 
-/// How sub-queries are fused.
+/// How ranked lists or hybrid lanes are fused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FusionMethod {
     /// Reciprocal rank fusion.
     Rrf,
+    /// Unit-L2 normalized weighted sum (single hybrid `query` only).
+    L2,
 }
 
 /// The `rerank` member of a JSON `query` request: it applies to the namespace's
@@ -344,8 +352,10 @@ pub struct RerankChoice {
 }
 
 impl Fusion {
-    /// The member that is invalid for `lists` ranked lists, if one is.
+    /// The member that is invalid for `lists` ranked lists (`queries` or
+    /// `sub_queries`), if one is.
     pub(super) fn check_for(&self, lists: usize) -> Result<(), Member> {
+        fail(self.method == FusionMethod::Rrf, "method")?;
         fail(self.rank_constant() != 0, "rank_constant")?;
         if let Some(weights) = &self.weights {
             fail(weights.len() == lists, "weights")?;
@@ -356,6 +366,15 @@ impl Fusion {
             }
         }
         Ok(())
+    }
+
+    /// The member that is invalid for a single hybrid `query`, if one is.
+    pub(super) fn check_single(&self) -> Result<(), Member> {
+        fail(self.weights.is_none(), "weights")?;
+        match self.method {
+            FusionMethod::Rrf => fail(self.rank_constant() != 0, "rank_constant"),
+            FusionMethod::L2 => fail(self.rank_constant.is_none(), "rank_constant"),
+        }
     }
 
     pub fn rank_constant(&self) -> u32 {
