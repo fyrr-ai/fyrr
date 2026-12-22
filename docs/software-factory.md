@@ -137,4 +137,5 @@ with the [local files connector](connectors/local-files.md).
   repository. Keep your agent's own code search for the repository it works
   in.
 - The general [limits](https://github.com/fyrr-ai/fyrr#limits) apply:
-  pre-1.0, Linux only, and cloud connectors tested against synthetic APIs.
+  pre-1.0, Linux only, and many cloud connectors tested only against synthetic
+  APIs.
