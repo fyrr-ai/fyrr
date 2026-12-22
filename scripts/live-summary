@@ -10,7 +10,16 @@ from live_catalog import FIELDS, GROUPS, PUBLIC, SYNCED
 
 # Only count test scopes with managed credentials. Other static keys stay
 # provisional until their lifetime is verified for the test account.
-MANAGED = {"clickup", "hubspot", "salesforce", "servicenow", "trello", "youtrack", "zulip"}
+MANAGED = {
+    "clickup",
+    "confluence",
+    "hubspot",
+    "salesforce",
+    "servicenow",
+    "trello",
+    "youtrack",
+    "zulip",
+}
 NEEDS = {
     "airtable": "Confirm the test PAT expiration policy",
     "asana": "Verify test token lifetime",
@@ -20,7 +29,6 @@ NEEDS = {
     "box": "OAuth refresh credentials and a shared test folder",
     "clickup": "Personal token for a second user and reversible List access",
     "coda": "Confirm the test account token policy",
-    "confluence": "Replace expiring scoped credentials with unattended authorization",
     "confluence-dc": "Licensed isolated site and readable space",
     "discord": "Only the local reader list changes. Verify upstream rights removal",
     "dropbox": "Offline OAuth grant and test folder",

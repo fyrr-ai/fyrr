@@ -17,7 +17,6 @@ import requests
 from live_catalog import FIELDS, GROUPS, ISOLATED, PUBLIC, SYNCED
 
 from fyrr_connectors import testkit
-from fyrr_connectors.jira.members import user_id
 
 ROOT = Path(__file__).resolve().parents[1]
 QUICKSTART = ROOT / "examples/quickstart"
@@ -131,9 +130,7 @@ def check(binary, name, case, credentials, work, endpoint):
             variable = "FYRR_LIVE_" + field.upper()
             env[variable] = value
             settings[field] = {"env": variable}
-        if name == "confluence":
-            reader = "usr:" + user_id(settings["cloud_id"], scope["account_ids"][0])
-        elif name == "discord":
+        if name == "discord":
             reader = "usr:discord:discord.com:" + scope["guild_id"] + ":" + scope["user_ids"][0]
     query, root = expected["query"], expected["root_id"]
     if not query.strip() or not root.strip() or query.startswith("-"):
@@ -185,8 +182,7 @@ def exercise(
         text = text.replace('stdio_readers = ["usr:me"]', "stdio_readers = " + toml([principal]))
         selection = scope
         if exclude:
-            field = "user_ids" if name == "discord" else "account_ids"
-            selection = {**scope, field: []}
+            selection = {**scope, "user_ids": []}
         Path(env["FYRR_CONFIG"]).write_text(text + f"scope={toml(selection)}\n")
 
     def cli(*args):
@@ -219,7 +215,7 @@ def exercise(
     cli("writer", "commit")
     if hits():
         raise AssertionError("unexpected outsider result")
-    reader_list = revoke is None and name in {"discord", "confluence"}
+    reader_list = revoke is None and name == "discord"
     if reader_list:
         # Change only this disposable index's reader list, never the upstream account.
         def revoke():
