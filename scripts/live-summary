@@ -33,7 +33,6 @@ NEEDS = {
     "google-chat": "Offline authorization and a test space with history",
     "google-drive": "Delegated Workspace account and test folder",
     "guru": "Dedicated test collection and token",
-    "hubspot": "User OAuth and record access through the permissions API",
     "intercom": "Stable article with independently verified anonymous visibility",
     "jira": "Readable Jira project with issues and renewable authorization",
     "jira-dc": "Licensed isolated site and readable project",

@@ -25,7 +25,6 @@ FIELDS = {
     "confluence": "api_token",
     "discord": "bot_token",
     "gitbook": "access_token",
-    "hubspot": "access_token",
     "linear": "api_key",
     "servicenow": "access_token",
     "trello": "token",
@@ -35,6 +34,7 @@ FIELDS = {
 # Hosted test accounts with a separate reader. Each module in live_accounts removes
 # and restores that reader's access to one record. Values name the credentials it needs.
 SYNCED = {
+    "hubspot": ("service_key", "client_id", "client_secret", "refresh_token"),
     "notion": ("token", "writer_token", "reader_token"),
     "salesforce": (
         "consumer_key",
