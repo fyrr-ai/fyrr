@@ -39,7 +39,6 @@ FIELDS = {
     "airtable": "token",
     "discord": "bot_token",
     "gitbook": "access_token",
-    "linear": "api_key",
     "servicenow": "access_token",
     "youtrack": "token",
     "zulip": "api_key",
@@ -60,6 +59,7 @@ SYNCED = {
     ),
     "hubspot": ("service_key", "client_id", "client_secret", "refresh_token"),
     "jira": ("sync_client_id", "sync_client_secret"),
+    "linear": ("api_key", "reader_api_key"),
     "monday": ("token", "reader_token"),
     "notion": ("token", "writer_token", "reader_token"),
     "salesforce": (
