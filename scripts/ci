@@ -355,9 +355,9 @@ python_checks() {
     uv sync --locked --all-extras &&
     uv run --locked --all-extras mypy &&
     uv run --locked --all-extras ruff check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/ci-rows-for-paths ../scripts/check-docs ../scripts/diff-vs-main \
-      ../scripts/bench-query ../scripts/benchlib.py &&
+      ../scripts/bench-query ../scripts/benchlib.py ../scripts/live-connectors &&
     uv run --locked --all-extras ruff format --check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/ci-rows-for-paths ../scripts/check-docs ../scripts/diff-vs-main \
-      ../scripts/bench-query ../scripts/benchlib.py &&
+      ../scripts/bench-query ../scripts/benchlib.py ../scripts/live-connectors &&
     python3 ../scripts/diff-vs-main --self-test &&
     "$ROOT/scripts/ci-cases" run python-sdk)
 }

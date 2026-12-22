@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Exercise the installed connectors and the full CLI against isolated test accounts."""
+
+import argparse
+import json
+import logging
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import requests
+
+from fyrr_connectors import testkit
+from fyrr_connectors.jira.members import user_id
+
+ROOT = Path(__file__).resolve().parents[1]
+QUICKSTART = ROOT / "examples/quickstart"
+CONFIG = Path.home() / ".config/fyrr"
+PUBLIC = {
+    "web": "https://fyrr.dev",
+    "zendesk": "https://support.zendesk.com",
+    "mediawiki": "https://en.wikipedia.org",
+    "rss": "https://blog.python.org",
+    "discourse": "https://meta.discourse.org",
+}
+# Map SDK secret fields to the dedicated test account credentials.
+FIELDS = {
+    "airtable": "token",
+    "asana": "token",
+    "clickup": "token",
+    "coda": "api_token",
+    "confluence": "api_token",
+    "discord": "bot_token",
+    "gitbook": "access_token",
+    "hubspot": "access_token",
+    "linear": "api_key",
+    "notion": "token",
+    "salesforce": "access_token",
+    "servicenow": "access_token",
+    "zulip": "api_key",
+}
+OAUTH = {
+    "salesforce": (
+        r"https://[a-zA-Z0-9-]+\.develop\.my\.salesforce\.com",
+        "/services/oauth2/token",
+        "consumer_key",
+        "consumer_secret",
+    ),
+    "servicenow": (
+        r"https://[a-zA-Z0-9-]+\.service-now\.com",
+        "/oauth_token.do",
+        "client_id",
+        "client_secret",
+    ),
+}
+
+
+class MissingInput(Exception):
+    pass
+
+
+def credential(provider, key, local):
+    if local:
+        path = CONFIG / "connectors" / provider / key
+        if not path.exists():
+            raise MissingInput
+        if path.is_symlink() or path.stat().st_mode & 0o077:
+            raise PermissionError
+        value = path.read_text().strip()
+    else:
+        suffix = f"{provider}_{key}".upper().replace("-", "_")
+        value = os.environ.get("FYRR_TEST_CONNECTOR_" + suffix, "").strip()
+    if not value:
+        raise MissingInput
+    return value
+
+
+def access_token(provider, settings, local):
+    if provider in OAUTH:
+        pattern, path, key, secret = OAUTH[provider]
+        origin = settings["api_endpoint"]
+        if not re.fullmatch(pattern, origin):
+            raise ValueError
+        form = {
+            "grant_type": "client_credentials",
+            "client_id": credential(provider, key, local),
+            "client_secret": credential(provider, secret, local),
+        }
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(origin + path, data=form, allow_redirects=False, timeout=25)
+        if response.status_code != 200:
+            raise PermissionError
+        result = response.json()
+        if result.get("instance_url", origin) != origin:
+            raise ValueError
+        return result["access_token"]
+    if provider == "zulip":
+        if not re.fullmatch(r"https://[a-z0-9-]+\.zulipchat\.com", settings["api_endpoint"]):
+            raise ValueError
+        return credential("zulip-cloud", "api_key", local)
+    if "api_endpoint" in settings:
+        raise ValueError
+    return credential(provider, "api_key" if provider == "linear" else "token", local)
+
+
+def toml(value):
+    if isinstance(value, dict):
+        return "{" + ", ".join(json.dumps(k) + "=" + toml(v) for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(toml, value)) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def check(binary, name, case, token, work, endpoint):
+    settings, scope = case["settings"], case["scope"]
+    env = {
+        "HOME": str(work),
+        "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath,
+        "VIRTUAL_ENV": sys.prefix,
+        "FYRR_CONFIG": str(work / "fyrr.toml"),
+        "FYRR_IDENTITY_KEY": secrets.token_hex(32),
+        "FYRR_ENCRYPTION_KEY": secrets.token_hex(32),
+    }
+    if name in PUBLIC and settings["api_endpoint"] != PUBLIC[name]:
+        raise ValueError
+    if name in FIELDS:
+        env["FYRR_LIVE_TOKEN"] = token
+        settings[FIELDS[name]] = {"env": "FYRR_LIVE_TOKEN"}
+        os.environ["FYRR_LIVE_TOKEN"] = env["FYRR_LIVE_TOKEN"]
+    try:
+        # Derive a query and the permitted root IDs from a fresh read without
+        # committing sample data, titles or provider identifiers to the repo.
+        result = testkit.run_sync(
+            name, "content", settings=settings, scope=scope, permissions="fixed"
+        )
+        rows = [r for batch in result.record_batches for r in batch.to_pylist()]
+    finally:
+        os.environ.pop("FYRR_LIVE_TOKEN", None)
+
+    reader = None
+    if name in PUBLIC:
+        reader = "usr:public:live"
+    elif name == "confluence":
+        reader = "usr:" + user_id(settings["cloud_id"], scope["account_ids"][0])
+    elif name == "discord":
+        reader = "usr:discord:discord.com:" + scope["guild_id"] + ":" + scope["user_ids"][0]
+
+    config = (QUICKSTART / "fyrr.toml").read_text().split("[[sources]]")[0]
+    if (
+        "/home/you/.local/share/fyrr/notes" not in config
+        or "http://127.0.0.1:8089/v1" not in config
+    ):
+        raise ValueError
+    config = config.replace("http://127.0.0.1:8089/v1", endpoint).replace(
+        "/home/you/.local/share/fyrr/notes", str(work / "storage")
+    )
+    config += 'encryption_key = {env="FYRR_ENCRYPTION_KEY"}\n[[sources]]\nid="live"\n'
+    config += f"type={toml(name)}\nsettings={toml(settings)}\nscope={toml(scope)}\n"
+    if reader:
+        config += 'permissions="sync"\nintervals={permissions="15m",members="15m"}\n'
+    else:
+        config += 'permissions="fixed"\nreaders=["usr:me"]\n'
+
+    def identity(user, principal):
+        text = config.replace('stdio_user = "me"', "stdio_user = " + toml(user))
+        text = text.replace('stdio_readers = ["usr:me"]', "stdio_readers = " + toml([principal]))
+        Path(env["FYRR_CONFIG"]).write_text(text)
+
+    def cli(*args):
+        process = subprocess.run(
+            [binary, *args], env=env, cwd=work, capture_output=True, timeout=100, check=True
+        )
+        return process.stdout
+
+    identity("me", reader or "usr:me")
+    cli("writer", "namespace", "create")
+    cli("writer", "sync", "live", "--kind", "content")
+    if reader:
+        cli("writer", "sync", "live", "--kind", "permissions")
+    cli("writer", "commit")
+    if not rows and name in {"discord", "zulip"}:
+        return "EMPTY (read only)"
+    words = []
+    for row in rows:
+        words = re.findall(r"[^\W\d_]{3,30}", row["sections"][0]["text"])
+        if words:
+            break
+    if not words:
+        raise ValueError
+
+    def hits():
+        return json.loads(cli("reader", "search", "--output", "metadata", " ".join(words[:4])))[
+            "hits"
+        ]
+
+    found = hits()
+    if not found or not {hit["root_id"] for hit in found} <= {row["root_id"] for row in rows}:
+        raise AssertionError
+    identity("outsider", "usr:outsider")
+    cli("writer", "commit")
+    if hits():
+        raise AssertionError
+    return "PASS (synced)" if reader else "PASS (fixed)"
+
+
+def probe(binary, name, case, local, endpoint):
+    # Send just this account to the child via stdin. Never echo SDK or CLI output.
+    token = access_token(name, case["settings"], local) if name in FIELDS else None
+    with tempfile.TemporaryDirectory() as work:
+        result = subprocess.run(
+            [sys.executable, __file__, "--probe", name],
+            input=json.dumps([str(binary), case, token, endpoint]),
+            text=True,
+            env={"PATH": os.defpath, "HOME": work},
+            capture_output=True,
+            timeout=240,
+        )
+    if result.returncode:
+        return "FAIL (probe)"
+    status = json.loads(result.stdout)
+    if status not in {
+        "PASS (synced)",
+        "PASS (fixed)",
+        "EMPTY (read only)",
+        "FAIL (provider read)",
+        "FAIL (CLI)",
+        "FAIL (search isolation)",
+    }:
+        raise ValueError
+    return status
+
+
+def main():
+    logging.disable(logging.CRITICAL)
+    if sys.argv[1:2] == ["--probe"]:
+        binary, case, token, endpoint = json.load(sys.stdin)
+        try:
+            work = Path.home() / "index"
+            work.mkdir(mode=0o700)
+            status = check(binary, sys.argv[2], case, token, work, endpoint)
+        except subprocess.SubprocessError:
+            status = "FAIL (CLI)"
+        except AssertionError:
+            status = "FAIL (search isolation)"
+        except Exception:
+            status = "FAIL (provider read)"
+        print(json.dumps(status))
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--local", action="store_true", help="use private Fyrr test files")
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/fyrr")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    raw = (
+        (CONFIG / "live-scopes.json").read_text()
+        if args.local
+        else os.getenv("FYRR_TEST_CONNECTOR_LIVE_SCOPES")
+    )
+    if not raw:
+        sys.exit("Missing live test scopes")
+    try:
+        cases = json.loads(raw)
+    except ValueError:
+        sys.exit("Invalid live test scopes")
+    results = []
+    failed = False
+    # Keep the embedding server and each CLI child isolated from other accounts.
+    server = subprocess.Popen(
+        [sys.executable, QUICKSTART / "toy-embeddings.py", "0"],
+        env={"PATH": os.defpath},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        endpoint = server.stdout.readline().strip().split()[-1]
+        if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/v1", endpoint):
+            sys.exit("Embedding server unavailable")
+        for name in sorted(PUBLIC.keys() | FIELDS.keys()):
+            try:
+                if name not in cases:
+                    raise MissingInput
+                status = probe(binary, name, cases[name], args.local, endpoint)
+                failed |= status.startswith("FAIL")
+            except MissingInput:
+                status = "MISSING (check test inputs)"
+                failed = True
+            except Exception as error:
+                # Exceptions and CLI output can contain private remote data.
+                status = f"FAIL ({type(error).__name__})"
+                failed = True
+            print(name, status, flush=True)
+            results.append(f"| {name} | {status} |")
+    finally:
+        server.terminate()
+        server.wait()
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a") as summary:
+            print(
+                "## Live connectors\n\n| Connector | Result |\n|---|---|",
+                *results,
+                sep="\n",
+                file=summary,
+            )
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
