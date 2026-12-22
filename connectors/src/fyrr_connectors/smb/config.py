@@ -7,13 +7,16 @@ from .._profiles import Principal, profiles
 from ..config import ConfigError, ConfigModel, Secret, secret, setting
 
 
+def listed_name(name: str) -> bool:
+    """A name a server may list: no separator, stream, wildcard or control character."""
+    return 0 < len(name.encode("utf-16-le")) <= 510 and not re.search(
+        r'[\x00-\x1f/\\:*?"<>|]', name
+    )
+
+
 def valid_name(name: str) -> bool:
     return (
-        0 < len(name.encode("utf-16-le")) <= 510
-        and name.isprintable()
-        and name == name.strip()
-        and not name.endswith(".")
-        and not re.search(r'[/\\:*?"<>|]', name)
+        listed_name(name) and name.isprintable() and name == name.strip() and not name.endswith(".")
     )
 
 

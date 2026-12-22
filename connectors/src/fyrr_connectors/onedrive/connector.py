@@ -131,9 +131,8 @@ def folder_files(api, scope: Scope, document_limit: int) -> Iterator[tuple[_File
         path = f"{base}/{file.identity}"
         text = "\0"  # Quarantine oversized files and invalid UTF-8.
         if file.size <= limit:
+            # SharePoint can rewrite a file on download, so its bytes need not match its size.
             data = _fetch(api, f"{path}/content")
-            if len(data) != file.size:
-                raise ValueError("onedrive_size_mismatch")
             if file.name.lower().endswith(FORMATS):
                 text = file_text(file.name, data, limit)
             else:

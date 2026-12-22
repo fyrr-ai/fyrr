@@ -116,10 +116,12 @@ Each scan lists the folder and [downloads each matching file](https://learn.micr
 within the size limit. The connector follows at most one HTTPS redirect to a
 subdomain of `sharepoint.com` or `files.1drv.com`, or to the exact host
 `my.microsoftpersonalcontent.com`. It never forwards the token on that hop.
-It checks the byte count and reads the [item metadata](https://learn.microsoft.com/en-us/graph/api/resources/driveitem?view=graph-rest-1.0)
-again. A changed parent, item ID, size or `eTag` stops the scan. Continuations
-must stay on the same origin and folder collection. Each folder scan allows
-100,000 listed items and 10,000 requests including downloads, redirects and retries.
+After each download it reads the [item metadata](https://learn.microsoft.com/en-us/graph/api/resources/driveitem?view=graph-rest-1.0)
+again. A changed parent, item ID, size or `eTag` stops the scan. The downloaded
+bytes need not match the listed size: SharePoint can rewrite a file on download.
+Continuations must stay on the same origin and folder collection. Each folder
+scan allows 100,000 listed items and 10,000 requests including downloads,
+redirects and retries.
 A redirected download and the metadata check use three requests per file.
 Leave room for listing pages and retries.
 A file moved out of the folder or left empty disappears after two complete

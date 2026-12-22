@@ -22,7 +22,7 @@ FILE = {
     "name": "Příručka.MD",
     "file": {},
     "parentReference": {"driveId": "b!docs", "id": "folder"},
-    "size": len(BODY),
+    "size": len(BODY) + 1,  # SharePoint can rewrite a file on download.
     "eTag": '"v1"',
     "webUrl": "https://contoso.sharepoint.com/docs/guide.md",
     "lastModifiedDateTime": "2026-03-01T10:00:00Z",
@@ -151,10 +151,6 @@ def test_reject_incomplete_scan(graph):
         responses[ITEM] = {**FILE, **after_download}
         with pytest.raises(ValueError, match=r"^onedrive_(item_invalid|file_changed)$"):
             run("reconcile")
-    responses[ITEM] = FILE
-    responses[CONTENT] = BODY[:-1]
-    with pytest.raises(ValueError, match=r"^onedrive_size_mismatch$"):
-        run()
 
 
 def test_explicit_folder():

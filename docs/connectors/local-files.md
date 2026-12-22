@@ -137,6 +137,10 @@ the selection twice, so use small scopes.
   `exclude` is one document. With one path the [`root_id`](../architecture.md#terms) is the relative path; with
   several it is `<path index>/<relative path>`. Symlinks are skipped, and
   directories are walked without following links.
+- A path that is no valid ID gets `sha256//` and its SHA-256 digest instead: one
+  over 512 bytes, with a control character, with whitespace at either end or not
+  in UTF-8. A file whose percent-encoded `file:` URI is over 4,096 bytes is
+  skipped.
 - Changing `paths` needs no other step. Going from one path to several, or
   back, changes every ID: the next content sync publishes each file under its
   new ID and deletes the old one. Appending a path keeps the IDs of the paths
@@ -144,6 +148,7 @@ the selection twice, so use small scopes.
   own source URIs.
 - An invalid UTF-8 text file or any file over `document_max_bytes` goes
   to quarantine. With fixed readers the last good revision stays visible.
+  An empty file has no document: emptying a file removes the previous one.
 - UTF-8 text extraction replaces NUL and other C0 controls with spaces, preserving tabs,
   LF and CR (when `markdown_sections = true`, split Markdown sections normalize
   line endings to LF and trim outer whitespace). Invalid UTF-8 and oversized

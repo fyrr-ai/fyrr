@@ -54,10 +54,11 @@ under the share. The share root, nested paths and `IPC$` are unsupported.
 Each scan opens a fresh [SMB session](https://pypi.org/project/smbprotocol/)
 and enumerates the folder to completion. The connector refuses guest sessions,
 DFS shares, client-side symlink redirects and reported reparse points. It
-rejects invalid names, duplicate entries and listings over 100,000 entries
-including directories and unrelated files. A failed listing, denied read,
-short read or detected change in size or timestamps stops the scan. Deletion
-requires two complete scans that agree on the remaining IDs.
+rejects names with control characters or any of `/ \ : * ? " < > |`, duplicate
+entries and listings over 100,000 entries including directories and unrelated
+files. A failed listing, denied read, short read or detected change in size or
+timestamps stops the scan. Deletion requires two complete scans that agree on
+the remaining IDs.
 
 Extension matching ignores case. The connector skips subdirectories and
 includes hidden files with matching extensions. It opens files for shared

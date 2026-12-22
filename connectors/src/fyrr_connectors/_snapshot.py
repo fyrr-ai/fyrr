@@ -57,7 +57,9 @@ class Document:
         digest = hashlib.sha256(
             json.dumps([asdict(metadata), sorted(readers)], default=str).encode()
         )
-        body = text.encode()
+        # JSON can carry half of a surrogate pair, such as an emoji cut in two.
+        body = text.encode("utf-8", "replace")
+        text = body.decode()
         digest.update(body)
         if not text.strip() or "\0" in text or len(body) > limit:
             text = "\0"

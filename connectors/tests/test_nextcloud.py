@@ -26,7 +26,9 @@ AUTH = "Basic " + b64encode(b"alice:synthetic").decode()
 
 def response(path, number, counts=None):
     kind = extra = missing = ""
+    size = len(BODY)
     if counts is not None:
+        size = -1  # Nextcloud has not scanned the folder yet.
         kind = "<d:collection/>"
         extra = (
             f"<nc:contained-file-count>{counts[0]}</nc:contained-file-count>"
@@ -40,7 +42,7 @@ def response(path, number, counts=None):
     return (
         f"<d:response><d:href>{path}</d:href><d:propstat><d:prop>"
         f"<d:resourcetype>{kind}</d:resourcetype><oc:id>{number:08}demo</oc:id>"
-        f"<oc:permissions>RG</oc:permissions><oc:size>{len(BODY)}</oc:size>"
+        f"<oc:permissions>RG</oc:permissions><oc:size>{size}</oc:size>"
         f"<d:getetag>&quot;v1&quot;</d:getetag>{extra}</d:prop>"
         f"<d:status>HTTP/1.1 200 OK</d:status></d:propstat>{missing}</d:response>"
     )

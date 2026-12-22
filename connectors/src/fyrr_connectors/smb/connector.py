@@ -29,7 +29,7 @@ from .._files import FORMATS, file_text, require_documents
 from .._profiles import Principal
 from .._snapshot import MAX_ENTRIES, Document
 from ..arrow import Upsert
-from .config import Scope, Settings, valid_name
+from .config import Scope, Settings, listed_name
 
 MAX_RESPONSE = 16 << 20
 
@@ -118,7 +118,7 @@ def _files(directory, scope):
             if name in (".", ".."):
                 continue
             attrs = item["file_attributes"].get_value()
-            if not valid_name(name) or attrs & FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT:
+            if not listed_name(name) or attrs & FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise ValueError("smb_invalid_entry")
             if attrs & FileAttributes.FILE_ATTRIBUTE_DIRECTORY:
                 continue
