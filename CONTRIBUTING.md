@@ -144,6 +144,10 @@ Run `connectors/.venv/bin/python scripts/live-connectors --isolated` as an
 unprivileged Linux user with Docker and OpenSSL. This step uses no hosted
 credentials. It creates private data, revokes access, runs only a permissions
 sync and commit, then verifies that restoring access returns the document.
+The PostgreSQL test uses TLS and row-level security. Nextcloud changes
+a folder share and Samba changes folder permissions. The S3 test needs
+`curl` with SigV4 support and uses the repository's RustFS fixture. Its
+fixed-reader result only covers S3 compatibility, not AWS IAM.
 Temporary files and containers are removed on exit. The workflow runs this
 step even if an external account check fails.
 

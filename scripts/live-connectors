@@ -21,7 +21,7 @@ from fyrr_connectors.jira.members import user_id
 ROOT = Path(__file__).resolve().parents[1]
 QUICKSTART = ROOT / "examples/quickstart"
 CONFIG = Path.home() / ".config/fyrr"
-ISOLATED = ("imap", "local-files", "rss", "web")
+ISOLATED = ("imap", "local-files", "nextcloud", "postgresql", "rss", "s3", "smb", "web")
 PUBLIC = {
     "web": "https://fyrr.dev",
     "zendesk": "https://support.zendesk.com",
@@ -259,6 +259,8 @@ def exercise(
         if name in {"discord", "confluence"}:
             return "PASS (reader list revoked and restored)"
         return "PASS (synced, revoked, restored)"
+    if name == "s3":
+        return "COMPATIBILITY (RustFS)"
     return "OBSERVED (public search)" if reader else "PASS (fixed)"
 
 
