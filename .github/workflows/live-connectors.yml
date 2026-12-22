@@ -37,6 +37,7 @@ jobs:
           enable-cache: false
       - uses: ./.github/actions/setup-forge
       - name: Build the full CLI and install the locked connectors
+        id: build
         run: |
           scripts/doctor --local --no-docker
           scripts/cargo build --locked -p fyrr
@@ -66,3 +67,14 @@ jobs:
         run: |
           ulimit -c 0
           connectors/.venv/bin/python scripts/live-connectors
+
+      - name: Verify revocation against disposable services
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 25
+        run: |
+          ulimit -c 0
+          connectors/.venv/bin/python scripts/live-connectors --isolated
+
+      - name: Flag incomplete live verification
+        if: failure()
+        run: echo "::error::Live verification failed. Check source access, test data and service startup in the job summary and logs."

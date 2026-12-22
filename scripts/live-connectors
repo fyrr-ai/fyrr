@@ -2,6 +2,7 @@
 """Exercise the installed connectors and the full CLI against isolated test accounts."""
 
 import argparse
+import importlib
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ from fyrr_connectors.jira.members import user_id
 ROOT = Path(__file__).resolve().parents[1]
 QUICKSTART = ROOT / "examples/quickstart"
 CONFIG = Path.home() / ".config/fyrr"
+ISOLATED = ("imap", "local-files", "rss", "web")
 PUBLIC = {
     "web": "https://fyrr.dev",
     "zendesk": "https://support.zendesk.com",
@@ -124,6 +126,51 @@ def toml(value):
 
 def check(binary, name, case, credentials, work, endpoint):
     settings, scope = case["settings"], case["scope"]
+    env = {}
+    reader = None
+    if name in PUBLIC:
+        # External public feeds change independently. Report observations separately.
+        if settings["api_endpoint"] != PUBLIC[name]:
+            raise ValueError
+        reader = "usr:public:live"
+        result = testkit.run_sync(
+            name, "content", settings=settings, scope=scope, permissions="fixed"
+        )
+        rows = [r for batch in result.record_batches for r in batch.to_pylist()]
+        if not rows:
+            raise AssertionError
+        words = re.findall(r"[^\W\d_]{3,30}", rows[0]["sections"][0]["text"])
+        expected = {"query": " ".join(words[:4]), "root_id": rows[0]["root_id"]}
+    else:
+        expected = case["expected"]
+        for field, value in credentials.items():
+            variable = "FYRR_LIVE_" + field.upper()
+            env[variable] = value
+            settings[field] = {"env": variable}
+        if name == "confluence":
+            reader = "usr:" + user_id(settings["cloud_id"], scope["account_ids"][0])
+        elif name == "discord":
+            reader = "usr:discord:discord.com:" + scope["guild_id"] + ":" + scope["user_ids"][0]
+    query, root = expected["query"], expected["root_id"]
+    if not query.strip() or not root.strip() or query.startswith("-"):
+        raise ValueError
+    return exercise(binary, name, settings, scope, env, work, endpoint, reader, query, root)
+
+
+def exercise(
+    binary,
+    name,
+    settings,
+    scope,
+    credentials,
+    work,
+    endpoint,
+    reader,
+    query,
+    root_id=None,
+    revoke=None,
+    restore=None,
+):
     env = {
         "HOME": str(work),
         "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath,
@@ -132,32 +179,7 @@ def check(binary, name, case, credentials, work, endpoint):
         "FYRR_IDENTITY_KEY": secrets.token_hex(32),
         "FYRR_ENCRYPTION_KEY": secrets.token_hex(32),
     }
-    if name in PUBLIC and settings["api_endpoint"] != PUBLIC[name]:
-        raise ValueError
-    for field, value in credentials.items():
-        variable = "FYRR_LIVE_" + field.upper()
-        env[variable] = value
-        settings[field] = {"env": variable}
-        os.environ[variable] = value
-    try:
-        # Derive a query and the permitted root IDs from a fresh read without
-        # committing sample data, titles or provider identifiers to the repo.
-        result = testkit.run_sync(
-            name, "content", settings=settings, scope=scope, permissions="fixed"
-        )
-        rows = [r for batch in result.record_batches for r in batch.to_pylist()]
-    finally:
-        for field in credentials:
-            os.environ.pop(settings[field]["env"], None)
-
-    reader = None
-    if name in PUBLIC:
-        reader = "usr:public:live"
-    elif name == "confluence":
-        reader = "usr:" + user_id(settings["cloud_id"], scope["account_ids"][0])
-    elif name == "discord":
-        reader = "usr:discord:discord.com:" + scope["guild_id"] + ":" + scope["user_ids"][0]
-
+    env.update(credentials)
     config = (QUICKSTART / "fyrr.toml").read_text().split("[[sources]]")[0]
     if (
         "/home/you/.local/share/fyrr/notes" not in config
@@ -168,16 +190,20 @@ def check(binary, name, case, credentials, work, endpoint):
         "/home/you/.local/share/fyrr/notes", str(work / "storage")
     )
     config += 'encryption_key = {env="FYRR_ENCRYPTION_KEY"}\n[[sources]]\nid="live"\n'
-    config += f"type={toml(name)}\nsettings={toml(settings)}\nscope={toml(scope)}\n"
+    config += f"type={toml(name)}\nsettings={toml(settings)}\n"
     if reader:
         config += 'permissions="sync"\nintervals={permissions="15m",members="15m"}\n'
     else:
         config += 'permissions="fixed"\nreaders=["usr:me"]\n'
 
-    def identity(user, principal):
+    def identity(user, principal, *, exclude=False):
         text = config.replace('stdio_user = "me"', "stdio_user = " + toml(user))
         text = text.replace('stdio_readers = ["usr:me"]', "stdio_readers = " + toml([principal]))
-        Path(env["FYRR_CONFIG"]).write_text(text)
+        selection = scope
+        if exclude:
+            field = "user_ids" if name == "discord" else "account_ids"
+            selection = {**scope, field: []}
+        Path(env["FYRR_CONFIG"]).write_text(text + f"scope={toml(selection)}\n")
 
     def cli(*args):
         process = subprocess.run(
@@ -191,29 +217,74 @@ def check(binary, name, case, credentials, work, endpoint):
     if reader:
         cli("writer", "sync", "live", "--kind", "permissions")
     cli("writer", "commit")
-    if not rows and name in {"discord", "trello", "zulip"}:
-        return "EMPTY (read only)"
-    words = []
-    for row in rows:
-        words = re.findall(r"[^\W\d_]{3,30}", row["sections"][0]["text"])
-        if words:
-            break
-    if not words:
-        raise ValueError
 
     def hits():
-        return json.loads(cli("reader", "search", "--output", "metadata", " ".join(words[:4])))[
-            "hits"
-        ]
+        return json.loads(cli("reader", "search", "--output", "content", query))["hits"]
 
-    found = hits()
-    if not found or not {hit["root_id"] for hit in found} <= {row["root_id"] for row in rows}:
-        raise AssertionError
+    def visible():
+        found = hits()
+        if root_id is not None:
+            ok = any(hit["root_id"] == root_id for hit in found)
+        else:
+            ok = any(query in (hit["content"] or "") for hit in found)
+        if not ok:
+            raise AssertionError("expected document missing")
+
+    visible()
     identity("outsider", "usr:outsider")
     cli("writer", "commit")
     if hits():
-        raise AssertionError
-    return "PASS (synced)" if reader else "PASS (fixed)"
+        raise AssertionError("unexpected outsider result")
+    if name in {"discord", "confluence"}:
+        # Change only this disposable index's reader list, never the upstream account.
+        def revoke():
+            identity("me", reader, exclude=True)
+
+        def restore():
+            identity("me", reader)
+
+    if revoke:
+        identity("me", reader)
+        cli("writer", "commit")
+        visible()
+        revoke()
+        cli("writer", "sync", "live", "--kind", "permissions")
+        cli("writer", "commit")
+        if hits():
+            raise AssertionError("revoked document visible")
+        restore()
+        cli("writer", "sync", "live", "--kind", "permissions")
+        cli("writer", "commit")
+        visible()
+        if name in {"discord", "confluence"}:
+            return "PASS (reader list revoked and restored)"
+        return "PASS (synced, revoked, restored)"
+    return "OBSERVED (public search)" if reader else "PASS (fixed)"
+
+
+def isolated(binary, name, endpoint):
+    static = name in {"rss", "web"}
+    module = importlib.import_module(
+        "live_fixtures." + ("static_site" if static else name.replace("-", "_"))
+    )
+    marker = "fyrrnightly" + secrets.token_hex(8)
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        fixture = module.fixture(work, marker, name) if static else module.fixture(work, marker)
+        with fixture as (settings, scope, env, reader, revoke, restore):
+            return exercise(
+                binary,
+                name,
+                settings,
+                scope,
+                env,
+                work,
+                endpoint,
+                reader,
+                marker,
+                revoke=revoke,
+                restore=restore,
+            )
 
 
 def probe(binary, name, case, local, endpoint):
@@ -236,9 +307,9 @@ def probe(binary, name, case, local, endpoint):
         return "FAIL (probe)"
     status = json.loads(result.stdout)
     if status not in {
-        "PASS (synced)",
+        "PASS (reader list revoked and restored)",
+        "OBSERVED (public search)",
         "PASS (fixed)",
-        "EMPTY (read only)",
         "FAIL (provider read)",
         "FAIL (CLI)",
         "FAIL (search isolation)",
@@ -264,21 +335,25 @@ def main():
         print(json.dumps(status))
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--isolated", action="store_true", help="run disposable local services only"
+    )
     parser.add_argument("--local", action="store_true", help="use private Fyrr test files")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/fyrr")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    raw = (
-        (CONFIG / "live-scopes.json").read_text()
-        if args.local
-        else os.getenv("FYRR_TEST_CONNECTOR_LIVE_SCOPES")
-    )
-    if not raw:
-        sys.exit("Missing live test scopes")
-    try:
-        cases = json.loads(raw)
-    except ValueError:
-        sys.exit("Invalid live test scopes")
+    if not args.isolated:
+        raw = (
+            (CONFIG / "live-scopes.json").read_text()
+            if args.local
+            else os.getenv("FYRR_TEST_CONNECTOR_LIVE_SCOPES")
+        )
+        if not raw:
+            sys.exit("Missing live test scopes")
+        try:
+            cases = json.loads(raw)
+        except ValueError:
+            sys.exit("Invalid live test scopes")
     results = []
     failed = False
     # Keep the embedding server and each CLI child isolated from other accounts.
@@ -292,11 +367,14 @@ def main():
         endpoint = server.stdout.readline().strip().split()[-1]
         if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/v1", endpoint):
             sys.exit("Embedding server unavailable")
-        for name in sorted(PUBLIC.keys() | FIELDS.keys()):
+        for name in ISOLATED if args.isolated else sorted(PUBLIC.keys() | FIELDS.keys()):
             try:
-                if name not in cases:
-                    raise MissingInput
-                status = probe(binary, name, cases[name], args.local, endpoint)
+                if args.isolated:
+                    status = isolated(binary, name, endpoint)
+                else:
+                    if name not in cases:
+                        raise MissingInput
+                    status = probe(binary, name, cases[name], args.local, endpoint)
                 failed |= status.startswith("FAIL")
             except MissingInput:
                 status = "MISSING (check test inputs)"
@@ -305,6 +383,8 @@ def main():
                 # Exceptions and CLI output can contain private remote data.
                 status = f"FAIL ({type(error).__name__})"
                 failed = True
+            if os.getenv("GITHUB_ACTIONS") and status.startswith(("FAIL", "MISSING")):
+                print(f"::error title=Live connector {name}::{status}", flush=True)
             print(name, status, flush=True)
             results.append(f"| {name} | {status} |")
     finally:
@@ -313,7 +393,9 @@ def main():
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(path, "a") as summary:
             print(
-                "## Live connectors\n\n| Connector | Result |\n|---|---|",
+                "## Isolated services" if args.isolated else "## External services",
+                "",
+                "| Connector | Result |\n|---|---|",
                 *results,
                 sep="\n",
                 file=summary,

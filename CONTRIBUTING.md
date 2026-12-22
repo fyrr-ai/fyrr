@@ -128,13 +128,24 @@ For Trello, use a read-only token and its matching app key in `trello/token`
 and `trello/api_key`. For YouTrack Cloud, use a permanent YouTrack token
 in `youtrack/token` and set the service origin in `settings.api_endpoint`.
 
-The check reads test sources into temporary indexes and searches as both
-an allowed and an excluded reader. A fixed grant checks local filtering.
-A synced grant also exercises the provider's permissions scan. Empty Trello
-boards and empty Discord or Zulip channels get an explicit `EMPTY` result
-without a search. Missing inputs and failed checks fail the workflow after
-the other sources run.
-The workflow never creates test messages or changes remote permissions.
+Each authenticated source also needs an `expected` object alongside
+`settings` and `scope`. Set `root_id` to a stable test document and `query`
+to words that retrieve it. Retain one private test record on each test board
+or channel. The workflow never writes to hosted accounts. A missing record,
+empty source or failed check fails the job and emits a GitHub Actions error.
+Changing public feeds are reported as observations.
+
+The CLI builds a temporary index and searches as both an allowed and an
+excluded reader. Fixed grants exercise local filtering. Discord and Confluence
+also remove and restore the account in the disposable source's reader list.
+This does not change remote membership.
+
+Run `connectors/.venv/bin/python scripts/live-connectors --isolated` as an
+unprivileged Linux user with Docker and OpenSSL. This step uses no hosted
+credentials. It creates private data, revokes access, runs only a permissions
+sync and commit, then verifies that restoring access returns the document.
+Temporary files and containers are removed on exit. The workflow runs this
+step even if an external account check fails.
 
 The [TLA+ models](formal/README.md) cover publication, recovery of content
 and receipt-only batches, revocation, namespace deletion and copying, and
