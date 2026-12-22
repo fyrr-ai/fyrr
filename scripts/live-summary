@@ -29,7 +29,7 @@ NEEDS = {
     "asana": "A second member with a token",
     "azure-blob": "An Azure subscription, which needs a payment card",
     "azure-devops": "An Azure subscription, which needs a payment card",
-    "bitbucket": "A second Atlassian account in the test workspace",
+    "bitbucket": "API tokens that last. Atlassian ends them within a year",
     "clickup": "A second member with a token",
     "coda": "A new sign-in behind a human check and a second account",
     "discord": "A second person in the test server. Bots cannot be readers",
