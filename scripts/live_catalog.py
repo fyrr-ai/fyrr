@@ -37,8 +37,6 @@ PUBLIC = {
 # Map SDK secret fields to the dedicated test account credentials.
 FIELDS = {
     "airtable": "token",
-    "asana": "token",
-    "clickup": "token",
     "coda": "api_token",
     "discord": "bot_token",
     "gitbook": "access_token",
@@ -51,8 +49,10 @@ FIELDS = {
 # Hosted test accounts with a separate reader. Each module in live_accounts removes
 # and restores that reader's access to one record. Values name the credentials it needs.
 SYNCED = {
+    "asana": ("token", "reader_token"),
     "bitbucket": ("client_id", "client_secret", "admin_token", "reader_token"),
     "box": ("client_id", "client_secret"),
+    "clickup": ("token", "reader_token"),
     "confluence": (
         "sync_client_id",
         "sync_client_secret",

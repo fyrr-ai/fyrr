@@ -148,6 +148,11 @@ Connectors listed in `SYNCED` have a module in `scripts/live_accounts`. It
 removes one reader's access at the provider and restores it on exit. The
 indexed content stays the same. Add `--only <provider>` to repeat one check.
 
+- **Asana** removes and adds the reader's team on a private project. The free
+  plan cannot share a project with a single person. The entry also needs a
+  `reader` object with that `team_gid`. The reader belongs to the team and not
+  directly to the project. Keep custom fields and start dates out of the
+  project, because the free plan locks projects with paid features.
 - **Bitbucket** deletes and sets a second workspace member's permission on the
   private repository. The member needs no other access to it. The index reads
   with a workspace OAuth client that uses the client credentials grant and the
@@ -158,6 +163,8 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   The entry also needs the `enterprise_id` and a `reader` object with the app
   user's `user_id`. The app uses the Client Credentials Grant and may generate
   user access tokens.
+- **ClickUp** keeps the List private and changes only the reader's entry in
+  its access list.
 - **Confluence** removes a second service account from the group in
   `reader_group_id` and adds it back. That group is the only one allowed on the
   test page. Both organization service accounts sign in with OAuth 2.0 client

@@ -26,11 +26,10 @@ MANAGED = {
 # What still blocks a counted check, for each provider without one.
 NEEDS = {
     "airtable": "Only an Enterprise plan removes a collaborator through the API",
-    "asana": "A second member with a token",
+    "asana": "A passing check on the free plan. The trial ends in January 2027",
     "azure-blob": "An Azure subscription, which needs a payment card",
     "azure-devops": "An Azure subscription, which needs a payment card",
     "bitbucket": "API tokens that last. Atlassian ends them within a year",
-    "clickup": "A second member with a token",
     "coda": "A new sign-in behind a human check and a second account",
     "discord": "A second person in the test server. Bots cannot be readers",
     "dropbox": "A new sign-in behind a human check and a second account",
