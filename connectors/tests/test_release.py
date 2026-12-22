@@ -45,13 +45,16 @@ docker() {
 """
 
 
+def permissions(workflow):
+    """Each `permissions:` of a workflow in turn, its own and its jobs', in block or inline form."""
+    found = re.findall(r"(?m)^( *)permissions:(.*\n(?:\1 +.+\n)*)", workflow)
+    return [set(re.findall(r"[\w-]+(?:: *\w+)?", text)) for _, text in found]
+
+
 def test_the_release_grants_ci_every_permission_its_jobs_request():
     """GitHub refuses to start a workflow that calls a job asking for more."""
-    release, ci = (
-        re.findall(r"(?m)^    permissions:\n((?:      .+\n)+)", path.read_text())
-        for path in (WORKFLOW, WORKFLOW.with_name("ci.yml"))
-    )
-    assert set("".join(ci).splitlines()) <= set(release[0].splitlines())
+    granted = permissions(WORKFLOW.read_text().split("\n  ci:\n", 1)[1])[0]
+    assert set().union(*permissions(WORKFLOW.with_name("ci.yml").read_text())) <= granted
 
 
 @pytest.mark.parametrize(
