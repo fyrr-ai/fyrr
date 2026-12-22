@@ -83,10 +83,11 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
             # Jira omits "security" both without a level and when the field is hidden.
             "jql": f"project = {project} AND level is EMPTY ORDER BY key ASC",
             "fields": "summary,description,project,status,updated,security",
-            "maxResults": 50,
+            # 50 new issues and the last one of the page before.
+            "maxResults": 51,
         }
         seen: set[str] = set()
-        total = None
+        total = last = None
         error = ValueError("jira_dc_search_invalid")
         headers = {
             "Authorization": f"Bearer {settings.api_token.reveal()}",
@@ -95,9 +96,10 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
         with client(settings.api_endpoint, headers) as api:
             site = api.origin + settings.context_path
             while True:
+                start = max(0, len(seen) - 1)
                 data = api.get(
                     settings.context_path + "/rest/api/2/search",
-                    params={**params, "startAt": len(seen)},
+                    params={**params, "startAt": start},
                 )
                 if not isinstance(data, dict) or data.keys() - _PAGE_FIELDS:
                     raise error
@@ -107,24 +109,29 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                     not isinstance(data.get("names"), dict | None)
                     or not isinstance(data.get("schema"), dict | None)
                     or type(data.get("startAt")) is not int
-                    or data["startAt"] != len(seen)
+                    or data["startAt"] != start
                     or type(limit) is not int
-                    or not 1 <= limit <= 50
+                    or not 2 <= limit <= 51
                     or type(size) is not int
                     or not 0 <= size <= MAX_ENTRIES
                     or (total is not None and total != size)
-                    or len(issues) != min(limit, size - len(seen))
+                    or len(issues) != min(limit, size - start)
                     or data.get("warningMessages") not in (None, [])
                     or data.get("errorMessages", []) != []
                     or data.get("errors", {}) != {}
                 ):
                     raise error
                 total = size
+                # One issue that leaves the result and one that joins it keep the total.
+                # They would hide a third one, but they also move the last issue read.
+                if last and issues.pop(0).get("id") != last:
+                    raise error
                 for item in issues:
                     identity = item.get("id")
                     if not _valid_id(identity) or identity in seen:
                         raise error
                     seen.add(identity)
+                    last = identity
                     if doc := _document(item, site, project):
                         yield doc
                 if len(seen) == total:

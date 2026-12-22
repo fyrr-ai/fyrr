@@ -40,8 +40,8 @@ level (`level is EMPTY`), so issues with a level stay out even when a field
 configuration hides the Security Level field. The connector also skips a
 returned issue that shows a level. Jira answers both from its search index.
 Until a new level reaches that index, for example on another node of a
-cluster, Jira's own search and this connector still return the issue. A later
-scan then removes it. If the field is hidden in every project a token can
+cluster, Jira's own search and this connector still return the issue. Later
+scans then remove it. If the field is hidden in every project a token can
 browse, Jira can reject the query, and the scan with that token fails.
 
 Each `jira-dc-issue` document contains the issue key, summary and description.
@@ -49,13 +49,13 @@ Metadata includes the issue link, numeric project ID, status and update time.
 The root ID `jira-dc:issue:<numeric-id>` survives a project key change.
 Comments, attachments and custom fields are excluded.
 
-The query uses the configured numeric project ID and sorts by issue key. Each
-page contains up to 50 issues. A scan accepts up to 100,000 issues without a
-security level. Search warnings, unexpected response fields, missing or
-changing totals, partial pages, duplicate IDs and project mismatches fail the
-scan. A deleted, moved or newly secured issue may stay visible until two
-complete scans agree on the remaining IDs and the writer publishes the
-deletion.
+The query uses the configured numeric project ID and sorts by issue key. Pages
+contain up to 51 issues and overlap by one, so that a scan notices when they
+shift. It accepts up to 100,000 issues without a security level. Search
+warnings, unexpected response fields, missing or changing totals, partial or
+shifted pages, duplicate IDs and project mismatches fail the scan. A deleted,
+moved or newly secured issue may stay visible until two complete scans agree
+on the remaining IDs and the writer publishes the deletion.
 
 ## Synchronized access
 
