@@ -1592,6 +1592,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   envelope was left behind, and `fyrr writer commit` and `fyrr writer status` then failed
   with `publication_invalid` for the whole namespace until it was deleted by hand
   ([#966](https://github.com/fyrr-ai/fyrr/issues/966)).
+- A Notion wiki that contains a database no longer stops its source with
+  `notion_response_invalid`. The database is read like one on a page.
 - The Notion connector publishes the pages beneath a synced block when a copy of that block
   comes before it on the same page: a content sync that renders the page found them only
   by search before ([#934](https://github.com/fyrr-ai/fyrr/issues/934)).

@@ -22,7 +22,8 @@ def _reads(notion: FakeNotion, name: str) -> int:
 
 
 def _forest(notion: FakeNotion) -> list[str]:
-    """Pages, nested pages and a database with rows; their names in walk order."""
+    """Pages, nested pages and a wiki: rows with a database of two data sources
+    among them; the names of the pages in walk order."""
     notion.page("a", "root", blocks=_note("A."))
     notion.page("a1", "a", blocks=_note("A1."))
     notion.page("a2", "a", blocks=_note("A2."))
@@ -30,9 +31,14 @@ def _forest(notion: FakeNotion) -> list[str]:
     notion.page("b1", "b", blocks=_note("B1."))
     notion.database("rows", "root")
     for number in range(5):
+        if number == 2:
+            notion.database("inner", "rows", sources=2)
+            notion.row("inner-0", "inner", title="Inner 0")
+            notion.row("inner-1", "inner", source=1, title="Inner 1")
         notion.row(f"row-{number}", "rows", title=f"Row {number}")
     notion.page("under-row", "row-1", blocks=_note("Beneath a row."))
-    return ["a", "a1", "a2", "b", "b1", "row-0", "row-1", "under-row", "row-2", "row-3", "row-4"]
+    pages, rows = ["a", "a1", "a2", "b", "b1"], ["row-0", "row-1", "under-row"]
+    return [*pages, *rows, "inner-0", "inner-1", "row-2", "row-3", "row-4"]
 
 
 def _first(index: Index, batches: int) -> list[str]:
@@ -47,7 +53,7 @@ def _path(index: Index) -> list[str]:
     return [index.world.names[node] for node in json.loads(index.cursor)["path"]]
 
 
-@pytest.mark.parametrize("killed_after", [1, 7])
+@pytest.mark.parametrize("killed_after", [1, 7, 9, 11])
 def test_a_killed_first_sync_continues_where_it_stopped(
     notion: FakeNotion, index: Index, killed_after: int
 ) -> None:
@@ -71,6 +77,34 @@ def test_a_killed_first_sync_continues_where_it_stopped(
     final = json.loads(index.cursor)
     assert final["walks"] == [] and final["path"] == [] and final["since"] >= since
     assert index.sync() == {}
+
+
+def test_a_continued_walk_reads_a_database_that_a_wiki_now_lists_before_its_position(
+    notion: FakeNotion, index: Index
+) -> None:
+    order = _forest(notion)
+    index.limits["max_rows"] = 1
+    _first(index, 6)
+    # Things created in one minute have no promised order: `inner` comes first now.
+    rows = notion.sources[ident("rows#0")]["rows"]
+    rows.sort(key=lambda row: row not in notion.sources)
+    notion.hidden.update(map(ident, ("inner-0", "inner-1")))  # Search does not make up for it.
+    assert sorted(index.sync()) == sorted(order[6:])
+    # `inner` comes last. A full walk stops at row-0, which then vanishes: the wiki starts
+    # again, and what is new beneath a published row of `inner` is found.
+    rows.sort(key=lambda row: row in notion.sources)
+    notion.hidden.clear()
+    notion.page("leaf", "inner-1", blocks=_note("Leaf."))
+    index.sync()
+    notion.hidden.update(map(ident, ("leaf", "new")))
+    notion.page("new", "leaf", blocks=_note("New."))
+    notion.row("row-0", "rows", title="Row 0, edited")
+    notion.row("row-1", "rows", title="Row 1, edited")
+    index.cursor = None
+    _first(index, 1)
+    assert _path(index) == ["root", "rows", "row-0"]
+    notion.remove("row-0")
+    assert sorted(index.sync()) == ["leaf", "new", "row-1"]
 
 
 def test_a_deep_walk_keeps_a_bounded_path(
@@ -128,8 +162,37 @@ def test_what_is_not_shared_is_not_listed_and_the_listing_stays_complete(
     assert index.listing() == ["b", "b1", "root"]
     notion.share("a")
     notion.share("rows")
+    notion.unshare("inner")
+    assert index.listing() == sorted(set(["root", *order]) - {"inner-0", "inner-1"})
+    notion.share("inner")
     notion.unshare("row-1")
     assert index.listing() == sorted(set(["root", *order]) - {"row-1", "under-row"})
+
+
+def test_a_wiki_answers_with_partial_trashed_and_unshared_data_sources(
+    notion: FakeNotion, index: Index, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    notion.database("wiki", "root")
+    for name in ("shown", "trashed", "private"):
+        notion.database(name, "wiki")
+        notion.row(f"{name}-row", name, title=name)
+    notion.row("last", "wiki", title="Last")
+    notion.databases[ident("trashed")]["trashed"] = True
+    notion.unshare("private")
+    listed = ["last", "root", "shown-row"]
+    assert index.listing() == listed
+    original = notion._source
+
+    def partial(source: str) -> dict:
+        if notion.requests[-1][0] == "GET":
+            return original(source)
+        return {"object": "data_source", "id": source, "properties": {}}
+
+    monkeypatch.setattr(notion, "_source", partial)
+    assert index.listing() == listed
+    notion.fail(lambda path, _: path.endswith(ident("shown#0")), 403, "restricted_resource")
+    with pytest.raises(ApiError):
+        index.listing()
 
 
 def test_cycles_and_endless_chains_end(notion: FakeNotion, index: Index) -> None:
@@ -142,8 +205,12 @@ def test_cycles_and_endless_chains_end(notion: FakeNotion, index: Index) -> None
     notion.databases[ident("rows")]["parent"] = ("page", ident("row"))
     notion.pages[ident("plan")]["parent"] = ("page", ident("row"))
     notion.pages[ident("row")]["parent"] = ("page", ident("root"))
-    assert sorted(index.sync()) == ["plan"]
-    assert index.listing() == ["plan", "root", "row"]
+    # Two databases, each a wiki that holds the other.
+    notion.database("inner", "rows")
+    notion.row("inner-row", "inner", title="Inner")
+    notion.sources[ident("inner#0")]["rows"].append(ident("rows#0"))
+    assert sorted(index.sync()) == ["inner-row", "plan"]
+    assert index.listing() == ["inner-row", "plan", "root", "row"]
 
     # Two pages outside the roots that are each other's parent.
     notion.page("yin", None, blocks=_note("Yin."))
@@ -222,8 +289,9 @@ def _nested(notion: FakeNotion) -> None:
     notion.page("under-toggled-row", "toggled-row", blocks=_note("Beneath a row."))
 
 
-def _rows_of(names: set[str], database: str) -> set[str]:
-    return {name for name in names if name.startswith(f"{database}-") or name == "under-row"}
+def _rows(names: list[str]) -> set[str]:
+    """The pages beneath the wiki of `_forest`."""
+    return {name for name in names if name.startswith(("row-", "inner-")) or name == "under-row"}
 
 
 def test_rows_follow_a_database_moved_after_the_walk_found_it(
@@ -234,7 +302,7 @@ def test_rows_follow_a_database_moved_after_the_walk_found_it(
     # rows are read.
     notion.after(lambda path, _: path == f"/v1/pages/{ident('a')}", lambda: notion.move("rows"))
     published = set(index.sync())
-    assert published == set(order) - _rows_of(set(order), "row")
+    assert published == set(order) - _rows(order)
     assert index.listing() == sorted(published | {"root"})
 
 
@@ -282,13 +350,13 @@ def test_rows_of_a_database_that_can_no_longer_be_read_are_not_published(
     order = _forest(notion)
     if status == 404:
         notion.unshare("rows")
-        assert set(index.sync()) == set(order) - _rows_of(set(order), "row")
+        assert set(index.sync()) == set(order) - _rows(order)
     else:
         # A database Notion refuses fails the walk.
         notion.fail(lambda path, _: path == f"/v1/databases/{ident('rows')}", 403, "x", times=99)
         with pytest.raises(ApiError):
             index.sync()
-        assert not set(index.revisions) & {ident(name) for name in order if "row" in name}
+        assert not set(index.revisions) & {ident(name) for name in _rows(order)}
 
 
 def test_a_page_moved_under_a_page_that_left_the_roots_is_not_published(
@@ -331,7 +399,7 @@ def test_rows_follow_a_database_moved_between_its_rows(notion: FakeNotion, index
         lambda: notion.move("rows"),
     )
     published = set(index.sync())
-    assert published == set(order) - {"row-2", "row-3", "row-4"}
+    assert published == set(order) - {"inner-0", "inner-1", "row-2", "row-3", "row-4"}
 
 
 def test_pages_in_a_block_follow_the_block_moved_between_them(
