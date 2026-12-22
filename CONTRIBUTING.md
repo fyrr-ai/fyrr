@@ -111,9 +111,10 @@ scripts/ci --step="formal verification" # bounded protocol checks only
 The separate [Live connectors](.github/workflows/live-connectors.yml) workflow
 runs daily at 01:17 UTC or by manual dispatch on `main`. Restrict the
 `live-connectors` environment to that branch. Only the test step receives
-the listed test secrets. Never use production accounts. Salesforce and
-ServiceNow exchange client credentials for a new access token on each run.
-Replace expiring static credentials in the environment before they expire.
+the listed test secrets. Never use production accounts. Box, Confluence, Jira,
+Salesforce and ServiceNow exchange client credentials for a new access token on
+each run. Replace expiring static credentials in the environment before they
+expire.
 
 To repeat the check locally, build with `scripts/cargo build --locked -p fyrr`
 after `scripts/doctor --local`, then run
@@ -139,14 +140,29 @@ Keep the scopes secret on one line so secret masking does not suppress JSON
 job outputs that share a single line of punctuation with the secret.
 
 The CLI builds a temporary index and searches as both an allowed and an
-excluded reader. Fixed grants exercise local filtering. Discord and Confluence
-also remove and restore the account in the disposable source's reader list.
-This does not change remote membership.
+excluded reader. Fixed grants exercise local filtering. Discord also removes
+and restores the account in the disposable source's reader list. This does not
+change remote membership.
 
 Connectors listed in `SYNCED` have a module in `scripts/live_accounts`. It
 removes one reader's access at the provider and restores it on exit. The
 indexed content stays the same. Add `--only <provider>` to repeat one check.
 
+- **Box** deletes and creates an app user's collaboration on the test folder.
+  The entry also needs the `enterprise_id` and a `reader` object with the app
+  user's `user_id`. The app uses the Client Credentials Grant and may generate
+  user access tokens.
+- **Confluence** removes a second service account from the group in
+  `reader_group_id` and adds it back. That group is the only one allowed on the
+  test page. Both organization service accounts sign in with OAuth 2.0 client
+  credentials. Allow the sync account on the page too, and give it the Confluence
+  roles App admin and User access admin.
+- **Jira** hands the project lead from the person in `reader_account_id` to the
+  sync account and back. Nobody else may browse the project. The reader must be a
+  person, because the connector grants nothing to service accounts, so the check
+  asks Jira for that person's effective permission. It also syncs members and
+  links the person in a local directory snapshot. The sync account signs in like
+  the one for Confluence.
 - **Salesforce** deletes and creates the share of one private record for a
   read-only user. The entry also needs a `reader` object with that user's
   `user_id` and `username`. The user signs in with the OAuth JWT bearer flow.

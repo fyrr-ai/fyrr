@@ -2,6 +2,8 @@
 """Exercise the installed connectors and the full CLI against isolated test accounts."""
 
 import argparse
+import hashlib
+import hmac
 import importlib
 import json
 import logging
@@ -11,17 +13,20 @@ import secrets
 import subprocess
 import sys
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 import requests
 from live_catalog import FIELDS, GROUPS, ISOLATED, PUBLIC, SYNCED
 
 from fyrr_connectors import testkit
-from fyrr_connectors.jira.members import user_id
 
 ROOT = Path(__file__).resolve().parents[1]
 QUICKSTART = ROOT / "examples/quickstart"
 CONFIG = Path.home() / ".config/fyrr"
+# These grant source groups. The members sync names who is in them, and only a
+# source account linked to the local user counts.
+GROUPED = {"jira"}
 OAUTH = {
     "servicenow": (
         r"https://[a-zA-Z0-9-]+\.service-now\.com",
@@ -90,6 +95,31 @@ def toml(value):
     return json.dumps(value, ensure_ascii=False)
 
 
+def directory(key, account):
+    """A directory snapshot (docs/identity.md) that links one source account to "me"."""
+
+    def hashed(kind, value):
+        parts = [part.encode() for part in ("fyrr-hmac-2", "notes", kind, value)]
+        message = b"".join(len(part).to_bytes(8, "big") + part for part in parts)
+        return f"{kind}:{hmac.new(key.encode(), message, hashlib.sha256).hexdigest()}"
+
+    return {
+        "schema_version": "1.1",
+        "namespace": "notes",
+        "provider": "live",
+        "built_at": datetime.now(UTC).isoformat(),
+        "hashing": {"algorithm": "hmac-sha256", "key_id": "namespace-v1"},
+        "users": [
+            {"key": hashed("key", user), "token": hashed("tok", "usr:" + user), "active": True}
+            for user in ("me", "outsider")
+        ],
+        "groups": [],
+        "links": [
+            {"source": "live", "user": hashed("key", account), "principal": hashed("key", "me")}
+        ],
+    }
+
+
 def check(binary, name, case, credentials, work, endpoint):
     if name in SYNCED:
         module = importlib.import_module("live_accounts." + name.replace("-", "_"))
@@ -131,9 +161,7 @@ def check(binary, name, case, credentials, work, endpoint):
             variable = "FYRR_LIVE_" + field.upper()
             env[variable] = value
             settings[field] = {"env": variable}
-        if name == "confluence":
-            reader = "usr:" + user_id(settings["cloud_id"], scope["account_ids"][0])
-        elif name == "discord":
+        if name == "discord":
             reader = "usr:discord:discord.com:" + scope["guild_id"] + ":" + scope["user_ids"][0]
     query, root = expected["query"], expected["root_id"]
     if not query.strip() or not root.strip() or query.startswith("-"):
@@ -173,7 +201,15 @@ def exercise(
     config = config.replace("http://127.0.0.1:8089/v1", endpoint).replace(
         "/home/you/.local/share/fyrr/notes", str(work / "storage")
     )
-    config += 'encryption_key = {env="FYRR_ENCRYPTION_KEY"}\n[[sources]]\nid="live"\n'
+    config += 'encryption_key = {env="FYRR_ENCRYPTION_KEY"}\n'
+    if name in GROUPED:
+        snapshot = work / "directory.json"
+        links = directory(env["FYRR_IDENTITY_KEY"], reader.removeprefix("usr:"))
+        snapshot.write_text(json.dumps(links))
+        config += (
+            f'[identity.directory]\nprovider="snapshot"\nsnapshot_file={toml(str(snapshot))}\n'
+        )
+    config += '[[sources]]\nid="live"\n'
     config += f"type={toml(name)}\nsettings={toml(settings)}\n"
     if reader:
         config += 'permissions="sync"\nintervals={permissions="15m",members="15m"}\n'
@@ -185,9 +221,10 @@ def exercise(
         text = text.replace('stdio_readers = ["usr:me"]', "stdio_readers = " + toml([principal]))
         selection = scope
         if exclude:
-            field = "user_ids" if name == "discord" else "account_ids"
-            selection = {**scope, field: []}
+            selection = {**scope, "user_ids": []}
         Path(env["FYRR_CONFIG"]).write_text(text + f"scope={toml(selection)}\n")
+
+    rights = ["--kind", "permissions"] + (["--kind", "members"] if name in GROUPED else [])
 
     def cli(*args):
         process = subprocess.run(
@@ -197,9 +234,11 @@ def exercise(
 
     identity("me", reader or "usr:me")
     cli("writer", "namespace", "create")
+    if name in GROUPED:
+        cli("writer", "sync", "--directory")
     cli("writer", "sync", "live", "--kind", "content")
     if reader:
-        cli("writer", "sync", "live", "--kind", "permissions")
+        cli("writer", "sync", "live", *rights)
     cli("writer", "commit")
 
     def hits():
@@ -219,7 +258,7 @@ def exercise(
     cli("writer", "commit")
     if hits():
         raise AssertionError("unexpected outsider result")
-    reader_list = revoke is None and name in {"discord", "confluence"}
+    reader_list = revoke is None and name == "discord"
     if reader_list:
         # Change only this disposable index's reader list, never the upstream account.
         def revoke():
@@ -233,12 +272,12 @@ def exercise(
         cli("writer", "commit")
         visible()
         revoke()
-        cli("writer", "sync", "live", "--kind", "permissions")
+        cli("writer", "sync", "live", *rights)
         cli("writer", "commit")
         if hits():
             raise AssertionError("revoked document visible")
         restore()
-        cli("writer", "sync", "live", "--kind", "permissions")
+        cli("writer", "sync", "live", *rights)
         cli("writer", "commit")
         visible()
         if reader_list:
