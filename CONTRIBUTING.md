@@ -191,6 +191,9 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   off. `hubspot/refresh_token` comes from a user-level app and stays valid while
   the reader keeps the app installed. The test account expires after 90 days
   without API calls.
+- **monday.com** removes and adds a second member's subscription to a private
+  board. Use a free developer account, because other free accounts have no
+  private boards. Both credentials are personal API tokens.
 - **Notion** moves one page between a parent that the reader can open and one
   it cannot. The entry also needs a `parents` object with their page IDs as
   `shared` and `private`. `notion/writer_token` belongs to an internal
