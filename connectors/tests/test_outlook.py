@@ -19,7 +19,7 @@ MESSAGE = {
     "changeKey": "v1",
     "parentFolderId": FOLDER,
     "isDraft": False,
-    "singleValueExtendedProperties": [],
+    "singleValueExtendedProperties": [CLASS],
     "subject": "Přehled",
     "body": {"contentType": "text", "content": "a < b & 東京"},
     "webLink": "https://outlook.office.com/owa/?ItemID=AAkX",
@@ -96,6 +96,7 @@ def test_folder_messages(outlook):
         singleValueExtendedProperties=[
             {"id": "Integer 0x0036", "value": "0"},
             {"id": "Boolean 0x10F4", "value": "False"},
+            CLASS,
             {"id": PRIVATE, "value": "false"},
         ],
         body={"contentType": "html", "content": "<p>Ré<b>sumé</b> 🦊</p><p>&amp; 東京</p>"},
@@ -143,8 +144,14 @@ def test_visibility(outlook):
         ({"isDraft": 0}, "draft_invalid"),
         ({"singleValueExtendedProperties@odata.nextLink": "more"}, "visibility_invalid"),
         ({"singleValueExtendedProperties": None}, "visibility_invalid"),
+        ({"singleValueExtendedProperties": []}, "visibility_invalid"),
+        (
+            {"singleValueExtendedProperties": [{"id": "Integer 0x0036", "value": "0"}]},
+            "visibility_invalid",
+        ),
         ({"singleValueExtendedProperties": [{"id": PRIVATE, "value": "0"}]}, "visibility_invalid"),
         ({"singleValueExtendedProperties": [{**CLASS, "value": None}]}, "visibility_invalid"),
+        ({"singleValueExtendedProperties": [{**CLASS, "value": " "}]}, "visibility_invalid"),
         (
             {"singleValueExtendedProperties": [{**CLASS, "id": "String 0x001B"}]},
             "visibility_invalid",

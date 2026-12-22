@@ -50,8 +50,10 @@ def _visible(item: dict) -> bool:
     props = item.get("singleValueExtendedProperties")
     if not isinstance(props, list) or "singleValueExtendedProperties@odata.nextLink" in item:
         raise ValueError("outlook_visibility_invalid")
-    # An unset extended property has no entry in the expanded collection.
+    # An unset extended property has no entry in the expanded collection, but
+    # PidTagMessageClass must be present to prove the filter was evaluated.
     visible = True
+    has_class = False
     for prop in props:
         match prop:
             case {"id": str(key), "value": str(value)} if "error" not in prop:
@@ -59,13 +61,17 @@ def _visible(item: dict) -> bool:
             case _:
                 raise ValueError("outlook_visibility_invalid")
         if key in (_CLASS.lower(), "string 0x1a"):
-            continue
-        if key in (_SENSITIVITY.lower(), "integer 0x36") and value in ("0", "1", "2", "3"):
+            if not value.strip():
+                raise ValueError("outlook_visibility_invalid")
+            has_class = True
+        elif key in (_SENSITIVITY.lower(), "integer 0x36") and value in ("0", "1", "2", "3"):
             visible &= value == "0"
         elif key in (_HIDDEN.lower(), _PRIVATE.lower()) and value in ("true", "false"):
             visible &= value == "false"
         else:
             raise ValueError("outlook_visibility_invalid")
+    if not has_class:
+        raise ValueError("outlook_visibility_invalid")
     return visible
 
 
