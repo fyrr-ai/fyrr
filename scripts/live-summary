@@ -6,7 +6,7 @@ import os
 import tomllib
 from pathlib import Path
 
-from live_catalog import FIELDS, GROUPS, PUBLIC
+from live_catalog import FIELDS, GROUPS, PUBLIC, SYNCED
 
 # Only count test scopes with managed credentials. Other static keys stay
 # provisional until their lifetime is verified for the test account.
@@ -69,7 +69,8 @@ def main():
     groups = json.loads(os.environ["ISOLATED"] or "{}") or {}
     missing = "MISSING (no result)"
     external_results = {
-        name: external_results.get(name) or missing for name in FIELDS.keys() | PUBLIC.keys()
+        name: external_results.get(name) or missing
+        for name in FIELDS.keys() | PUBLIC.keys() | SYNCED.keys()
     }
     for group, providers in GROUPS.items():
         results = json.loads(groups.get(group) or "{}")
