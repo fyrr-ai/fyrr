@@ -42,7 +42,6 @@ FIELDS = {
     "gitbook": "access_token",
     "linear": "api_key",
     "servicenow": "access_token",
-    "trello": "token",
     "youtrack": "token",
     "zulip": "api_key",
 }
@@ -68,4 +67,5 @@ SYNCED = {
         "reader_consumer_key",
         "reader_private_key",
     ),
+    "trello": ("api_key", "token", "admin_token", "reader_api_key", "reader_token"),
 }

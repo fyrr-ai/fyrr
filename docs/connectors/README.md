@@ -93,11 +93,11 @@ hides it from another one, removes the reader's access at the source and gives
 it back: Asana, Bitbucket, BookStack, Box, ClickUp, Confluence Cloud,
 Confluence Data Center, Discourse, GitLab, HubSpot, IMAP, Jira Cloud, Jira Data
 Center, local files, MediaWiki, Nextcloud, Notion, Outline, PostgreSQL,
-RSS/Atom, Salesforce, SMB, web pages, YouTrack and Zulip.
+RSS/Atom, Salesforce, SMB, Trello, web pages, YouTrack and Zulip.
 
 The workflow also reads test accounts at Airtable, Coda, Discord, GitBook,
-Linear, ServiceNow and Trello, but does not change access there. S3 runs
-against a compatible server and Zendesk against a public help center. All other
+Linear and ServiceNow, but does not change access there. S3 runs against a
+compatible server and Zendesk against a public help center. All other
 connectors have been tested only against synthetic APIs. The first run of a
 connector against its real service has often found defects, so try it on test
 data first.
