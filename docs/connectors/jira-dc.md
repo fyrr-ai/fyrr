@@ -50,12 +50,13 @@ The root ID `jira-dc:issue:<numeric-id>` survives a project key change.
 Comments, attachments and custom fields are excluded.
 
 The query uses the configured numeric project ID and sorts by creation time.
-Pages contain up to 51 issues and overlap by one, so that a scan notices when
-they shift. It accepts up to 100,000 issues without a security level. Search
-warnings, unexpected response fields, missing or changing totals, partial or
-shifted pages, duplicate IDs and project mismatches fail the scan. A deleted,
-moved or newly secured issue may stay visible until two complete scans agree
-on the remaining IDs and the writer publishes the deletion.
+It accepts up to 100,000 issues without a security level. Pages contain up to
+51 issues. Each page repeats the last issue of the page before, and the scan
+fails if that issue changed or moved. Search warnings, unexpected response
+fields, missing or changing totals, partial pages, duplicate IDs and project
+mismatches also fail the scan. A deleted, moved or newly secured issue may
+stay visible until two complete scans agree on the remaining IDs and the
+writer publishes the deletion.
 
 ## Synchronized access
 

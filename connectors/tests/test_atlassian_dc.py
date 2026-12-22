@@ -126,8 +126,9 @@ def test_project_issues_without_security_levels(jira):
         {"issues": []},
         {"issues": [SECURED]},
         {"issues": [SECURED, SECURED]},
-        # DOCS-7 lost its level since the first page.
+        # DOCS-7 lost its level or got a new key since the first page.
         {"issues": [ISSUE, OTHER]},
+        {"issues": [{**SECURED, "key": "NEW-7"}, OTHER]},
         # DOCS-6 left and DOCS-9 joined since the first page. DOCS-8 would be missing.
         {"issues": [OTHER, {**OTHER, "id": "9", "key": "DOCS-9"}]},
         {"issues": [SECURED, {**OTHER, "id": "08"}]},

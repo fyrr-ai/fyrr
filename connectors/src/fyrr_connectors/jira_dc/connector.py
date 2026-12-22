@@ -123,8 +123,8 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                 ):
                     raise error
                 total = size
-                # One issue that leaves the result and one that joins it keep the total.
-                # They would hide a third one, but they also move the last issue read.
+                # One issue that leaves the result and one that joins it keep the total, but
+                # can hide a third one. Then the last issue read is no longer in its place.
                 if last and (issues.pop(0) != last or not issues):
                     raise error
                 for item in issues:
