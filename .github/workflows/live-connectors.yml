@@ -91,11 +91,14 @@ jobs:
       # Replace stale results on setup failure without overwriting sibling jobs.
       storage: ${{ matrix.group == 'storage' && (steps.verify.outputs.storage || '{}') || '' }}
       knowledge: ${{ matrix.group == 'knowledge' && (steps.verify.outputs.knowledge || '{}') || '' }}
+      gitlab: ${{ matrix.group == 'gitlab' && (steps.verify.outputs.gitlab || '{}') || '' }}
+      discourse: ${{ matrix.group == 'discourse' && (steps.verify.outputs.discourse || '{}') || '' }}
+      zulip: ${{ matrix.group == 'zulip' && (steps.verify.outputs.zulip || '{}') || '' }}
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        group: [storage, knowledge]
+        group: [storage, knowledge, gitlab, discourse, zulip]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
