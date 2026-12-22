@@ -60,7 +60,7 @@ fields = ["customfield_10042"]         # custom field IDs to index as text; defa
 | `settings.site_url`, `cloud_id` | Pinned HTTPS site and its Cloud UUID; both verified. |
 | `settings.api_token` | Environment reference to the scoped token. |
 | `settings.api_endpoint` | Optional HTTPS or loopback origin instead of the cloud gateway. |
-| `scope.projects` or `scope.jql` | Exactly one. JQL is a bounded static expression: no `ORDER BY`, saved filters, `currentUser()`, `membersOf()` or relative-time functions. |
+| `scope.projects` or `scope.jql` | Exactly one. JQL is a bounded static expression: no `ORDER BY`, saved filters, `currentUser()`, `membersOf()` or relative-time functions. Jira reads the calendar dates in it in the time zone of the account. |
 | `scope.issue_types`, `labels`, `skip_comment_authors` | Optional narrowing (at most 256, 64 and 256 entries). |
 | `scope.fields` | Optional custom field IDs (`customfield_<number>`, at most 16, unique) rendered as text, for example acceptance criteria. |
 

@@ -41,9 +41,9 @@ def test_jira_bad_cursor_rejected(value):
 
 
 def test_jira_cursor_contains_only_numeric_progress_and_hashes():
-    state = Cursor("f" * 64, updated=1, step=2, start=3, full=4)
+    state = Cursor("2:" + "f" * 64, updated=1, step=2, start=3, full=4)
     assert Cursor.decode(state.encode(), "f" * 64) == state
-    assert Cursor.decode(state.encode(), "e" * 64) == Cursor("e" * 64)
+    assert Cursor.decode(state.encode(), "e" * 64) == Cursor("2:" + "e" * 64)
     binding = IssueBinding(1, 2, True, (("role", "10"), ("group", "g1")))
     assert IssueBinding.from_revision(binding.revision("a" * 64)) == binding
 
