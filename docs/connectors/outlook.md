@@ -71,10 +71,15 @@ yields no messages. Each page requests up to 25 messages and expands
 [legacy extended properties](https://learn.microsoft.com/en-us/graph/api/singlevaluelegacyextendedproperty-get?view=graph-rest-1.0).
 The connector skips drafts, hidden items (`PidTagAttributeHidden`), private
 items (`PidLidPrivate`) and messages with personal, private or confidential
-sensitivity (`PidTagSensitivity`). An empty expanded collection means no
-such flags are set. A missing or incomplete collection on a non-draft,
-a malformed flag or a folder mismatch stops the scan. These checks do
-not enforce Microsoft Purview sensitivity labels.
+sensitivity (`PidTagSensitivity`). Graph may leave out the collection if
+a message has none of the requested properties. The connector therefore
+also requests the message class
+([`PidTagMessageClass`](https://learn.microsoft.com/en-us/office/client-developer/outlook/mapi/pidtagmessageclass-canonical-property)),
+which every message must have. Its value does not affect visibility.
+A collection without any of the three flags means none is set. A missing
+or incomplete collection on a non-draft, a malformed flag or a folder
+mismatch stops the scan. These checks do not enforce Microsoft Purview
+sensitivity labels.
 
 Messages that move out of scope, become hidden or are deleted leave the
 index after two complete scans agree on the remaining IDs and the writer
