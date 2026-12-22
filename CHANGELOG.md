@@ -1499,6 +1499,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `Retry-After: 1`, as do responses to other transient failures. A read
   that finds no namespace and a change refused by a process with
   `writer.serve.committer = false` omit the header.
+- The `teams` connector with `permissions = "sync"` accepts channel members
+  as Microsoft's examples show them: without a history start or with a null one,
+  and with the role `Member` or `Owner`. These readers were refused before. They
+  receive access at the next successful permissions sync and commit.
 - If the configuration changes a source to `fixed` or removes it without
   retirement, its stored member and permission reads stop granting access
   at the next commit that applies the configuration or publication of a

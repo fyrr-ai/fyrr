@@ -79,10 +79,12 @@ explicit port. The primary token alone grants no access.
 For standard, private and shared channels, the connector checks the
 [channel roster](https://learn.microsoft.com/en-us/graph/api/channel-list-allmembers)
 using each reader's token. Only enabled, direct members or owners in the
-channel's tenant with `visibleHistoryStartDateTime` equal to
-`0001-01-01T00:00:00Z` qualify. Guests, indirect members of shared channels
-and readers with limited or unknown history receive no grants, even for
-recent posts. Team membership alone is insufficient.
+channel's tenant qualify. A history start can be set
+[only for members of a chat](https://learn.microsoft.com/en-us/graph/api/resources/aaduserconversationmember?view=graph-rest-1.0),
+so a member whose `visibleHistoryStartDateTime` is absent, null or
+`0001-01-01T00:00:00Z` counts as seeing the whole channel. Guests, indirect
+members of shared channels and readers with any other history value receive
+no grants, even for recent posts. Team membership alone is insufficient.
 
 Each permissions or members sync repeats the message and reply scan for
 each eligible profile. A reader gets only the posts and replies whose

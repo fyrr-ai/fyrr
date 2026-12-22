@@ -1,0 +1,77 @@
+"""One post and one reply in a standard Teams channel.
+
+https://learn.microsoft.com/en-us/graph/api/channel-get
+https://learn.microsoft.com/en-us/graph/api/channel-list-allmembers
+https://learn.microsoft.com/en-us/graph/api/channel-list-messages
+https://learn.microsoft.com/en-us/graph/api/chatmessage-list-replies
+"""
+
+from urllib.parse import quote
+
+from ._graph import IDS, graph
+from ._provider import ALICE, INDEXER
+
+TEAM = "fbe2bf47-16c8-47cf-b4a5-4b9b187c508b"
+CHANNEL = "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+TENANT = "2432b57b-0abd-43db-aa7b-16eadd115d34"
+
+
+def _message(identity, text, parent=None):
+    user = {"id": IDS[INDEXER], "displayName": "Indexer", "userIdentityType": "aadUser"}
+    return {
+        "id": identity,
+        "replyToId": parent,
+        "etag": identity,
+        "messageType": "message",
+        "createdDateTime": "2026-03-01T10:00:00.395Z",
+        "lastModifiedDateTime": "2026-03-01T10:00:00.395Z",
+        "lastEditedDateTime": None,
+        "deletedDateTime": None,
+        "subject": None,
+        "summary": None,
+        "chatId": None,
+        "importance": "normal",
+        "locale": "en-us",
+        "webUrl": f"https://teams.microsoft.com/l/message/{quote(CHANNEL, safe='')}/{identity}"
+        f"?groupId={TEAM}&tenantId={TENANT}&createdTime={identity}"
+        f"&parentMessageId={parent or identity}",
+        "policyViolation": None,
+        "eventDetail": None,
+        "from": {"application": None, "device": None, "user": user},
+        "body": {"contentType": "html", "content": f"<div>{text}</div>"},
+        "channelIdentity": {"teamId": TEAM, "channelId": CHANNEL},
+        "attachments": [],
+        "mentions": [],
+        "reactions": [],
+        "messageHistory": [],
+    }
+
+
+def fixture(work, marker):
+    base = f"/v1.0/teams/{TEAM}/channels/{CHANNEL}"
+    post, reply = "1772359200395", "1772359260004"
+    channel = {"id": CHANNEL, "tenantId": TENANT, "membershipType": "standard"}
+    # The example of July 2025 has the role "Member", today's has no role for a member.
+    member = {
+        "@odata.type": "#microsoft.graph.aadUserConversationMember",
+        "id": "MmFiOWM3OTYtMjkwMi00NWY4LWI3MTItN2M1YTYzY2Y0MWM0",
+        "roles": ["Member"],
+        "displayName": "Alice",
+        "userId": IDS[ALICE],
+        "email": "alice@example.com",
+        "tenantId": TENANT,
+    }
+    page = {"$top": "50"}
+    return graph(
+        {"team_id": TEAM, "channel_id": CHANNEL},
+        {
+            base: ({"$select": "id,tenantId,membershipType"}, channel),
+            base + "/allMembers": ({}, {"@odata.count": 1, "value": [member]}),
+            base + "/messages": (page, {"@odata.count": 1, "value": [_message(post, marker)]}),
+            f"{base}/messages/{post}/replies": (
+                page,
+                {"@odata.count": 1, "value": [_message(reply, "Thanks", post)]},
+            ),
+        },
+        denied=(403, "Forbidden"),
+    )
