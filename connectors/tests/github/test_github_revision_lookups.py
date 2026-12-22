@@ -96,7 +96,8 @@ def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
     assert issue not in index.published
 
 
-def test_a_repository_check_that_answers_404_fails_the_run(github, index):
+@pytest.mark.parametrize("times", [1, 2])
+def test_a_repository_check_that_answers_404_fails_the_run(github, index, times):
     """The issue answers; the repository checks after it answer 404. That
     is no evidence the issue is gone: the run fails and keeps it."""
     github.topic(body="Issue body.")
@@ -106,7 +107,7 @@ def test_a_repository_check_that_answers_404_fails_the_run(github, index):
     github.topic(body="Issue body.")
     github.after(
         lambda method, path, params: path == "/repos/synthetic/repo-1/issues/1",
-        lambda: github.fail("/repositories/1", 404, times=2),
+        lambda: github.fail("/repositories/1", 404, times=times),
     )
     with pytest.raises(ApiError):
         index.sync()

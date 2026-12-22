@@ -31,9 +31,14 @@ FACTS = (
 )
 
 
-def parent(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[str, Any]:
+def fetch(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[str, Any]:
     endpoint = "pulls" if ref.kind == FeedKind.PR else "issues"
-    parent = connector.client.get(repo.path + f"/{endpoint}/{ref.number}")
+    return connector.client.get(repo.path + f"/{endpoint}/{ref.number}")
+
+
+def checked(
+    connector: GitHub, repo: Repository, ref: ConversationRef, parent: dict[str, Any]
+) -> dict[str, Any]:
     repo.verify(connector.client)
     if object_id(parent) != ref.id or parent.get("number") != ref.number:
         raise ValueError("github_object_identity_changed")
@@ -53,7 +58,7 @@ def find(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[str,
     """The conversation's parent, or `None` when it left the repository."""
     for _ in range(2):
         try:
-            return parent(connector, repo, ref)
+            found = fetch(connector, repo, ref)
         except ApiError as error:
             if error.status == 404 or error.moved:
                 return None
@@ -65,6 +70,9 @@ def find(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[str,
                 or connector.client.get(f"/repositories/{repo.id}").get("has_issues") is not True
             ):
                 raise
+        else:
+            # Outside the handler: a repository that answers 404 says nothing of the issue.
+            return checked(connector, repo, ref, found)
     return None
 
 
@@ -104,7 +112,7 @@ def conversation(
     previous = None
     for _ in range(4):
         parts = children(connector, repo, ref, before)
-        after = parent(connector, repo, ref)
+        after = checked(connector, repo, ref, fetch(connector, repo, ref))
         if ("pull_request" in before) != ("pull_request" in after):
             raise ValueError("github_object_changed_during_read")
         # Not the whole payload: a push to the repository or a mergeability job changes it too.
