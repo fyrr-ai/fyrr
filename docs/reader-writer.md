@@ -59,8 +59,9 @@ while all of these hold:
 - Fewer requests run than the process may use CPU threads, and fewer than 32.
 - The served version is warm, and the reader knows of no newer one. Opening a
   version competes with no more than eight requests. A new version is warmed
-  30 seconds later at the earliest, in a moment without requests: a namespace
-  that always has a request running keeps to eight until there is one.
+  in a moment without requests, 30 seconds later at the earliest unless a
+  [prewarm](http-api.md#prewarm) is in progress. A namespace that always has a
+  request running keeps to eight until there is such a moment.
 - It is one search, not a listing, without `queries`, `sub_queries`,
   `contains`, `phrase`, `fields`, `exact` or a reranker. Live embeddings rule
   out all of them.

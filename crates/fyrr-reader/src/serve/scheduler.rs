@@ -581,6 +581,7 @@ impl Scheduler {
     /// The oldest search that may run beyond the reserved copies, and the
     /// memory for it. It starts only once they are all taken, so each of them
     /// still finds its execution slot. Every other call waits for one of them.
+    /// Without a free slot it takes no memory: a grouped result may need it.
     /// Before its files are local a search can hold more than its price. Once
     /// a newer version is known, nothing more competes with opening it.
     fn extra_copy(
@@ -590,6 +591,7 @@ impl Scheduler {
     ) -> Option<(usize, tokio::sync::OwnedSemaphorePermit)> {
         let namespace = &self.context.namespace;
         if self.cap <= namespace.config.reader.reserved_slots()
+            || self.native_slots.available_permits() == 0
             || template.generation_state != crate::generation::GenerationState::WarmReady
             || template.generation.publication.mirror_pin.retired()
         {
@@ -1348,11 +1350,18 @@ mod accounting_tests {
                 "{case}"
             );
             assert!(scheduler.pending.iter().skip(3).all(plain), "{case}");
+            // Nothing that cannot start takes memory, not even for a moment.
+            let template = scheduler.template.as_ref().unwrap();
+            assert!(
+                scheduler.extra_copy(template, Instant::now()).is_none(),
+                "{case}"
+            );
             // The memory of new versions and other namespaces is untouched,
             // and the copies give the rest back.
             assert_eq!(budget.permits.available_permits(), free, "{case}");
             if started == 12 {
-                // As at shutdown.
+                // As at shutdown, with every search under way.
+                tokio::task::yield_now().await;
                 scheduler.running.iter().for_each(|task| task.abort());
             }
             while scheduler.running.next().await.is_some() {}

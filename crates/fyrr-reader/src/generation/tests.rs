@@ -420,7 +420,7 @@ fn default_workers_reserve_private_row_state_and_share_native_capacity() {
     let pool = MemoryPool::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), 0);
     let reservation =
         PreparationReservation::acquire(&config, &manifest, rows, pool.permits.clone()).unwrap();
-    let claim = pages(reservation.extra_bytes as usize);
+    let claim = u32::try_from(reservation.extra_bytes.div_ceil(PAGE_BYTES)).unwrap();
     let free = pages(RESULT_BYTES / 2) + claim - 1;
     pool.aggregate
         .forget_permits(pages(RESULT_BYTES) as usize - free as usize);
