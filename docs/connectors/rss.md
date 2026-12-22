@@ -40,10 +40,10 @@ pagination links or redirects, downloads enclosures or loads external
 Atom content.
 
 Each item becomes one document with a title and the text supplied by
-the feed. The article link is a citation only. When absent, the citation
-points to the feed. A missing title falls back to the item ID. The root ID is
-`rss:` and the item ID, or `rss:sha256:` and its digest where that would be over
-512 bytes or hold a control character.
+the feed. The article link is a citation only. When absent or over 4,096
+bytes, the citation points to the feed. A missing title falls back to the item
+ID. The root ID is `rss:` and the item ID, or `rss-sha256:` and its digest where
+that would be over 512 bytes or hold a control character.
 
 | Feed | Item ID | Body in order of preference | Date when present |
 | --- | --- | --- | --- |

@@ -58,7 +58,8 @@ def _root_id(identity: str) -> str:
     try:
         check_text("root_id", root, MAX_ID_BYTES)
     except ContractViolation:
-        return "rss:sha256:" + hashlib.sha256(identity.encode()).hexdigest()
+        # Not under `rss:`, where a feed's own item ID could have this form.
+        return "rss-sha256:" + hashlib.sha256(identity.encode()).hexdigest()
     return root
 
 
@@ -69,7 +70,7 @@ def _date(value: str, rss: bool) -> datetime | None:
         if stamp.tzinfo is None:
             # `-0000` is UTC without a known local zone (RFC 5322). Other zones are names
             # such as CET, which RFC 5322 does not define.
-            return stamp.replace(tzinfo=UTC) if value.endswith("-0000") else None
+            return stamp.replace(tzinfo=UTC) if "-0000" in value else None
         return stamp.astimezone(UTC)
     except (ValueError, OverflowError):
         return None
@@ -95,7 +96,6 @@ def _document(item: ET.Element, feed: str, base: str) -> Document:
     if not identity or not (title or body):
         raise ValueError("rss_item_invalid")
     uri = link or feed
-    check_text("source_uri", uri, MAX_URI_BYTES)
     try:
         target = urlsplit(uri)
         if (
@@ -106,6 +106,9 @@ def _document(item: ET.Element, feed: str, base: str) -> Document:
             raise ValueError
     except ValueError:
         raise ValueError("rss_item_invalid") from None
+    if len(uri.encode()) > MAX_URI_BYTES:
+        uri = feed
+    check_text("source_uri", uri, MAX_URI_BYTES)
     updated = _date(date, item.tag == "item")
     root = _root_id(identity)
     return Document(root, "rss-item", uri, title or identity, body, updated_at=updated)
