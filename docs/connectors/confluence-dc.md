@@ -98,5 +98,5 @@ can prevent a match. Only readers with at least one match appear as members.
 A missing personal token or a failed personal read, even on the last page,
 excludes that reader for the whole space on that pass. An empty profile
 list grants nobody access. A successful permission sync can revoke access
-before content deletion. Service account failures, conflicting grants or
+before content deletion. Service account failures, inconsistent grants or
 duplicate tokens stop the run and can leave previous grants in effect.

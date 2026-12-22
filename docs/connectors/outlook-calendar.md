@@ -63,8 +63,8 @@ the same event ID, `changeKey`, rendered text and metadata as the primary
 account and the index. A free/busy view cannot prove access to missing
 details. A denied or incomplete scan excludes that reader. Only readers
 with a match appear as members. No group or anonymous grants are inferred.
-Two scans must agree. Primary errors or disagreements stop the sync and
-can leave previous grants in place until the next successful commit.
+Two scans must agree. Primary errors or inconsistent grants stop the sync
+and can leave previous grants in place until the next successful commit.
 
 ## Documents and deletions
 

@@ -100,8 +100,8 @@ Only users with a match appear as members. The connector does not create
 anonymous, group or sharing-link grants. It checks access inherited through
 groups by reading the actual documents. Two scans must agree. A missing or
 rejected personal token, denied download or malformed delegated scan excludes
-that profile. Primary scan errors or disagreements stop the sync. Prior grants
-can remain until the next successful permissions sync and commit.
+that profile. Primary scan errors or inconsistent grants stop the sync. Prior
+grants can remain until the next successful permissions sync and commit.
 
 ## Documents and limits
 

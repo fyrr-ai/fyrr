@@ -10,13 +10,17 @@ Revisions == {1, 2}
 Init ==
     /\ served = 0 /\ proof = 0 /\ visible = FALSE /\ confirmed = 0 /\ purged = 0
 
+\* One pass can miss what the other sees, as when the document changes in
+\* between. Only what both see is granted.
 Authorize ==
     \E first, second \in {0, 1, 2} :
-        /\ first = second \/ Fault = "firstOnly"
-        /\ proof' = IF Fault = "losePurged" /\ purged = first THEN 0 ELSE first
-        /\ confirmed' = IF first = second THEN first ELSE 0
-        /\ visible' = (served # 0 /\ first # 0 /\
-                       (served = first \/ Fault = "ignoreVersion"))
+        LET both == IF first = second THEN first ELSE 0
+            granted == IF Fault = "firstOnly" THEN first ELSE both
+        IN
+        /\ proof' = IF Fault = "losePurged" /\ purged = granted THEN 0 ELSE granted
+        /\ confirmed' = both
+        /\ visible' = (served # 0 /\ granted # 0 /\
+                       (served = granted \/ Fault = "ignoreVersion"))
         /\ UNCHANGED <<served, purged>>
 
 Content ==

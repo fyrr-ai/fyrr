@@ -205,15 +205,16 @@ def test_public_revisions(forum):
     for published, left, right in product(indexed, views, views):
         known = indexed[published]
         scan = source(views[left] + views[right], known)
-        expected = visible(left, published)
-        if expected != visible(right, published):
+        shown = visible(left, published), visible(right, published)
+        # The visitor may have one document less, but not lose all of them in one pass.
+        if any(shown) != all(shown):
             with pytest.raises(ValueError, match="unstable_permissions"):
                 next(scan.permissions(None))
         else:
             grants = next(scan.permissions(None)).documents
             assert [grant.root_id for grant in grants] == [opening, reply]
             for grant in grants:
-                allowed = grant.root_id in expected
+                allowed = grant.root_id in shown[0] & shown[1]
                 assert grant.readers == (("usr:public:forum",) if allowed else ())
                 proof = f"fyrr:proof:v1:{known[grant.root_id]}:"
                 assert grant.permission_revision.startswith(proof) == allowed

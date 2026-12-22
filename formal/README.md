@@ -138,15 +138,17 @@ It cannot prove equivalence, cover every interleaving or establish progress.
   delete a replacement object. A request that storage applies later than
   half a lease interval after it was sent is outside the model.
 - **VerifiedAccess** models one document, two revisions and one reader.
-  Each complete check reports the matching revision or zero for no access.
-  Failed primary reads and disagreements leave the state unchanged. A
-  deletion clears the current proof. Maintenance can discard unreadable
-  text while retaining the revision for a fresh grant. The `losePurged`
-  fault drops that grant and prevents a matching refetch from restoring
-  access. The `keepPurgedGrant` fault restores a stale grant when an
-  earlier revision returns after a replacement. The model assumes distinct revisions
-  for different representations and a trustworthy credential binding.
-  It does not model provider APIs, network errors or account ownership.
+  Each complete check reads twice. A read reports the matching revision or
+  zero for no access, and only what both report is granted. A failed check
+  leaves the state unchanged. A deletion clears the current proof.
+  Maintenance can discard unreadable text while retaining the revision for
+  a fresh grant. The `losePurged` fault drops that grant and prevents a
+  matching refetch from restoring access. The `keepPurgedGrant` fault
+  restores a stale grant when an earlier revision returns after a
+  replacement. The model assumes distinct revisions for different
+  representations and a trustworthy credential binding. It does not model
+  the comparison of all readers of the two reads, provider APIs, network
+  errors or account ownership.
 - **SourceScan** starts with two known IDs. Each scan can see either ID,
   repeat one or fail. Only an ID that two successful scans both miss is
   removed. The source can omit the same ID twice. The model does not

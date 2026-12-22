@@ -91,7 +91,7 @@ each eligible profile. A reader gets only the posts and replies whose
 rendered text and metadata match both the primary scan and the index.
 Only readers with a match appear as members. Two scans must agree.
 A failed personal scan excludes that reader. A failed primary scan or
-disagreement stops publication. Old grants can remain until a successful
+inconsistent grants stop publication. Old grants can remain until a successful
 permissions sync and commit.
 
 ## Documents and limits

@@ -86,7 +86,7 @@ the same login. Verify who controls each credential before linking
 `usr:profile:imap-ops:alice` to Alice in the directory. An app password may
 give access to the entire account.
 
-Permission and member runs require two agreeing passes. A reader must
+Permission and member runs make two passes and grant what both find. A reader must
 see the same subject and rendered body as the primary and indexed revision.
 Only readers with a match appear as members. Changed content needs fresh
 proof. A missing password or failed personal scan excludes that reader

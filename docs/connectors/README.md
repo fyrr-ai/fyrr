@@ -159,6 +159,12 @@ Common rules for every source:
   times within about two minutes. With `permissions = "sync"` it does not: a
   permissions run publishes its revocations when it ends, so waiting for one
   reader would hold up those of the others.
+- A connector that checks access with two complete passes over the source
+  grants a document only to the readers whom both passes found for it. From
+  the others it is hidden until the next run, also when it only changed in
+  between or a shifted page made one pass miss it. A reader with documents in
+  only one of the passes may have had a failed read: such grants are
+  inconsistent, and the run fails.
 - A failed permission scan keeps the previous grants. For
   [Notion](notion.md#checking-each-readers-access),
   [Jira Data Center](jira-dc.md#synchronized-access),

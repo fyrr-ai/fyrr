@@ -282,7 +282,7 @@ def test_per_document_readers(outline, monkeypatch):
                 pages.append(page([active]) if readers else empty)
                 expected.append(readers)
             else:
-                expected.append(None)
+                expected.append(())
         scan = run("permissions", *pages, known=durable)
         if expected[0] != expected[1]:
             with pytest.raises(ValueError, match="unstable_permissions"):
@@ -292,7 +292,7 @@ def test_per_document_readers(outline, monkeypatch):
         assert [grant.root_id for grant in grants] == list(durable)
         if published:
             [grant] = grants
-            assert grant.readers == (expected[0] or ())
+            assert grant.readers == expected[0]
             assert grant.permission_revision.startswith(f"fyrr:proof:v1:{published}:") == bool(
                 grant.readers
             )

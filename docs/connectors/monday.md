@@ -76,5 +76,5 @@ page, excludes that reader from the whole board for that pass. Only readers
 with a matching item appear in the member snapshot. An empty profile list
 grants nobody access.
 
-A primary read failure, conflicting grants or duplicate token values stop
+A primary read failure, inconsistent grants or duplicate token values stop
 the run. Previously published grants can remain in effect.

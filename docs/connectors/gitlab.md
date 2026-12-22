@@ -53,15 +53,16 @@ exclude the account. Both lists require a private project with issues,
 merge requests and the repository set to `enabled` or `private`.
 
 New and changed documents start without readers. Each permissions or
-members run requires two matching reads of the grants for the writer's
-current revisions. A successful permissions sync and commit revoke access
+members run reads the grants for the writer's current revisions twice
+and publishes what both reads find. A successful permissions sync and commit revoke access
 for missing or ineligible members, expired memberships, changed revisions
 and hidden documents. Readers do not check expiry between syncs.
 Each pass with eligible members reads the full issue and merge request
 history. A change to `updated_at` alone creates a new revision that needs
-fresh proof. Changing revisions or shifting page boundaries during a run
-can prevent the two passes from agreeing. Before enabling sync on a busy
-project, check that complete runs finish within your revocation window.
+fresh proof. A document that changes during a run, or that one pass misses
+because a page boundary shifts, has no readers until the next run. Before
+enabling sync on a busy project, check that complete runs finish within
+your revocation window.
 
 **A failed run leaves the previous grants in effect.** Monitor
 [permission reads](../operations.md#alert-on-source-reads) and

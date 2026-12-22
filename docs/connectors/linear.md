@@ -86,5 +86,5 @@ across keys owned by the same user. A 429 response without a usable
 `Retry-After` fails that account's read. If both passes exclude a reader,
 the next successful permissions sync and commit remove their access.
 
-A primary read failure, conflicting grants between passes or duplicate
+A primary read failure, inconsistent grants between passes or duplicate
 key values fail the run. Previously published grants can remain in effect.

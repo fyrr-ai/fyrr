@@ -71,8 +71,8 @@ Set `permissions = "sync"`, remove `readers` and configure
 can search every confirmed public item in the feed. Choose a feed that
 serves public content to the writer's network.
 
-Two anonymous reads must agree on which indexed revisions are visible.
+An indexed revision is public only if two anonymous reads both find it.
 Edited items need fresh proof. A failed read proves no access, so two
-failures can revoke all grants. Disagreement stops the run and can leave
-previous grants in force. The public principal appears in the member
-snapshot only when at least one revision matches.
+failures can revoke all grants. If only one of the reads finds any item,
+the run stops and can leave previous grants in force. The public principal
+appears in the member snapshot only when at least one revision matches.

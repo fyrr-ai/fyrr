@@ -116,4 +116,4 @@ the entire pass. For example, a 403 on one download denies that reader
 all documents under the prefix, including objects they can download.
 No profiles means no grants. A successful permission sync
 and commit can revoke access before content deletion. A failed primary
-scan or disagreement between passes leaves prior grants in effect.
+scan or inconsistent grants leave prior grants in effect.

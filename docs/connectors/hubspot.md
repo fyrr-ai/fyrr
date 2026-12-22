@@ -114,5 +114,5 @@ revisions. Only readers with a qualifying record appear as members.
 An unavailable or invalid permission listing discards the entire pass's
 grants. Two agreeing empty passes revoke all grants on a successful
 permissions commit, including when profiles are cleared. A failed primary
-CRM read, reused credential or disagreement between passes aborts the run
+CRM read, reused credential or inconsistent grants abort the run
 and can leave previous grants in effect.
