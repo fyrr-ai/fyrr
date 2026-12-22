@@ -11,7 +11,11 @@ use lance::index::optimize::{
     IndexSegmentResult, OptimizeIndexMerge, OptimizeIndexTask, OptimizeIndicesPlan,
     commit_optimize_indices, plan_optimize_indices,
 };
+use lance::index::scalar::load_scalar_segment_params;
+use lance::table::format::IndexMetadata;
+use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::inverted::METADATA_FILE;
 use std::collections::BTreeMap;
 
 /// One step of a full-text index: its kind and the rows it rewrote, 0 if the index is as it
@@ -45,7 +49,7 @@ pub(super) async fn text_step(
         .iter()
         .map(|(segment, covered)| (segment.uuid, rows_of(covered)))
         .collect();
-    let cost = |segments: &mut dyn Iterator<Item = &lance::table::format::IndexMetadata>| {
+    let cost = |segments: &mut dyn Iterator<Item = &IndexMetadata>| {
         let (mut bytes, mut rows) = (0, 0);
         for segment in segments {
             let files = segment.files.iter().flatten();
@@ -66,8 +70,7 @@ pub(super) async fn text_step(
     let mut plan = plan_optimize_indices(dataset, &options).await?;
     // Lance packs runs by the rows that are left, and a merge reads the files whole.
     let heavy = |merge: &OptimizeIndexMerge| cost(&mut merge.old_segments.iter()) > budget;
-    let taken = |segment: &lance::table::format::IndexMetadata,
-                 runs: &mut dyn Iterator<Item = &OptimizeIndexMerge>| {
+    let taken = |segment: &IndexMetadata, runs: &mut dyn Iterator<Item = &OptimizeIndexMerge>| {
         let tasks = plan.tasks.iter().flat_map(|task| &task.old_segments);
         let mut merged = runs.flat_map(|merge| &merge.old_segments).chain(tasks);
         merged.any(|other| other.uuid == segment.uuid)
@@ -122,6 +125,9 @@ pub(super) async fn text_step(
             .filter(|id| fragments.contains_key(id))
             .collect();
     }
+    if without_partitions(dataset, &result.segment) {
+        result.segment = indexed_again(dataset, &result.segment).await?;
+    }
     commit_optimize_indices(dataset, vec![result], &options).await?;
     Ok((if steps > 1 { "tier" } else { "merge" }, rows))
 }
@@ -131,7 +137,7 @@ pub(super) async fn text_step(
 pub(super) async fn rewritten(
     dataset: &Dataset,
     plan: &OptimizeIndicesPlan,
-    segment: &lance::table::format::IndexMetadata,
+    segment: &IndexMetadata,
     covered: &[u32],
     fragments: &BTreeMap<u32, u64>,
 ) -> lance::Result<Option<IndexSegmentResult>> {
@@ -153,4 +159,39 @@ pub(super) async fn rewritten(
         retrain: false,
     };
     task.execute(dataset).await
+}
+
+/// Whether the text `segment` is of a list, and Lance would take it for one of rows.
+///
+/// Lance 15.0.0 reads from the first partition of a segment that its documents are the elements of
+/// a list. It writes an empty partition to say so where a list has no text, but drops it when it
+/// adds rows without text to a segment without documents. No other segment of the index can be
+/// merged with the one left without a partition, and no later write can be indexed. This and
+/// `indexed_again` can go once Lance keeps the partition.
+fn without_partitions(dataset: &Dataset, segment: &IndexMetadata) -> bool {
+    let field = dataset.schema().field_by_id(segment.fields[0]);
+    let files = segment.files.as_ref();
+    field.is_some_and(|field| field.logical_type.is_list())
+        && files.is_some_and(|files| files.iter().all(|file| file.path == METADATA_FILE))
+}
+
+/// The text of the fragments of `segment`, which is `without_partitions`, indexed again with the
+/// parameters of its index. It held no document, so there is none or little to index.
+async fn indexed_again(
+    dataset: &mut Dataset,
+    segment: &IndexMetadata,
+) -> lance::Result<IndexMetadata> {
+    let params = load_scalar_segment_params(dataset, segment).await?;
+    let column = dataset.schema().field_path(segment.fields[0])?;
+    let fragments = segment
+        .effective_fragment_bitmap(dataset.fragment_bitmap())
+        .unwrap_or_default();
+    let staged = dataset
+        .create_index_builder(&[column.as_str()], IndexType::Scalar, &params)
+        .name(segment.name.clone())
+        .replace(true)
+        .fragments(fragments.iter().collect())
+        .execute_uncommitted()
+        .await?;
+    dataset.merge_existing_index_segments(vec![staged]).await
 }
