@@ -21,7 +21,11 @@ from fyrr_connectors.jira.members import user_id
 ROOT = Path(__file__).resolve().parents[1]
 QUICKSTART = ROOT / "examples/quickstart"
 CONFIG = Path.home() / ".config/fyrr"
-ISOLATED = ("imap", "local-files", "nextcloud", "postgresql", "rss", "s3", "smb", "web")
+GROUPS = {
+    "storage": ("imap", "local-files", "nextcloud", "postgresql", "rss", "s3", "smb", "web"),
+    "knowledge": ("bookstack", "mediawiki", "outline"),
+}
+ISOLATED = tuple(name for group in GROUPS.values() for name in group)
 PUBLIC = {
     "web": "https://fyrr.dev",
     "zendesk": "https://support.zendesk.com",
@@ -338,7 +342,11 @@ def main():
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--isolated", action="store_true", help="run disposable local services only"
+        "--isolated",
+        nargs="?",
+        const="all",
+        choices=("all", *GROUPS),
+        help="run all disposable services or one group",
     )
     parser.add_argument("--local", action="store_true", help="use private Fyrr test files")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/fyrr")
@@ -369,7 +377,12 @@ def main():
         endpoint = server.stdout.readline().strip().split()[-1]
         if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/v1", endpoint):
             sys.exit("Embedding server unavailable")
-        for name in ISOLATED if args.isolated else sorted(PUBLIC.keys() | FIELDS.keys()):
+        names = (
+            GROUPS.get(args.isolated, ISOLATED)
+            if args.isolated
+            else sorted(PUBLIC.keys() | FIELDS.keys())
+        )
+        for name in names:
             try:
                 if args.isolated:
                     status = isolated(binary, name, endpoint)
