@@ -163,7 +163,8 @@ Zulip removes and restores a subscriber in a private channel with shared
 history and checks the membership list after each change. The separate
 Zulip Cloud probe uses fixed readers and never changes subscriptions.
 Actions gives each group a separate runner with a copy of the same CLI.
-Up to three groups run in parallel even if an external account check fails.
+Once the build succeeds, up to three groups run alongside the external
+account checks. Only the external job uses the test environment.
 
 The workflow summary lists every connector from the package entry points.
 The count requires a successful CLI search, outsider denial, revocation
