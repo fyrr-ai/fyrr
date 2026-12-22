@@ -2802,16 +2802,25 @@ async fn maintenance_merges_no_more_text_than_the_budget_of_a_step_on_storage() 
 
 /// A segment that no other fits next to is merged with none, so it would count the documents of
 /// rows that are gone in the statistics of BM25 for as long as it lives. A step of its own
-/// rewrites it: the scores are those of a merge of the whole index.
+/// rewrites it: the scores are those of a merge of the whole index. That holds for the index of a
+/// list, too, whose rows in that segment have no value: later writes and steps still pass.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn maintenance_scores_as_one_merge_after_rows_of_a_full_segment_are_gone_on_storage() {
     let (config, root) = setup_sized(Backend::Local, 0);
+    let tagged = |n: usize| {
+        let mut row = worded(n);
+        if n >= 4 {
+            row["tags"] = json!([format!("common tag{n}")]);
+        }
+        row
+    };
     let pair = |n: usize| {
-        let mut body = json!({"upserts": [worded(2 * n), worded(2 * n + 1)]});
+        let mut body = json!({"upserts": [tagged(2 * n), tagged(2 * n + 1)]});
         if n == 0 {
-            body["settings"] = json!({"attributes": {"word": "string"},
-                                      "attribute_indexes": {"word": {"full_text": true}}});
+            let text = json!({"full_text": true});
+            body["settings"] = json!({"attributes": {"word": "string", "tags": {"array": "string"}},
+                                      "attribute_indexes": {"word": text, "tags": text}});
         }
         body
     };
@@ -2822,14 +2831,16 @@ async fn maintenance_scores_as_one_merge_after_rows_of_a_full_segment_are_gone_o
     // All of one fragment, and two rows that say so.
     let deletes = std::iter::once(json!({"deletes": ["s0", "s1"]}));
     written(&config, &root, deletes).await;
-    let queries = worded_queries();
+    let tags =
+        json!({"query": "tag9 common", "query_attributes": [{"attribute": "tags", "weight": 1.0}]});
+    let queries = [&worded_queries()[..], &[tags]].concat();
     let stale = scores(&config, &root, &queries).await;
     let stderr = maintained(&config, "5").await;
-    // The two full-text indexes.
+    // The three full-text indexes.
     let rewritten = stderr
         .matches("index_merge=done kind=merge rows=2 ")
         .count();
-    assert_eq!(rewritten, 2, "{stderr}");
+    assert_eq!(rewritten, 3, "{stderr}");
     assert_eq!(segments(&config).await["fts_idx"], 4);
     // Nothing is left to do.
     let stderr = maintained(&config, "5").await;
@@ -2841,7 +2852,7 @@ async fn maintenance_scores_as_one_merge_after_rows_of_a_full_segment_are_gone_o
     let stderr = maintained(&config, "5").await;
     for kind in ["tier", "merge"] {
         let steps = format!("index_merge=done kind={kind} rows=4 ");
-        assert_eq!(stderr.matches(&steps).count(), 2, "{stderr}");
+        assert_eq!(stderr.matches(&steps).count(), 3, "{stderr}");
     }
     assert_eq!(segments(&config).await["fts_idx"], 3);
     let tiered = scores(&config, &root, &queries).await;
