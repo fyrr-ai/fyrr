@@ -37,7 +37,6 @@ PUBLIC = {
 # Map SDK secret fields to the dedicated test account credentials.
 FIELDS = {
     "airtable": "token",
-    "coda": "api_token",
     "discord": "bot_token",
     "gitbook": "access_token",
     "linear": "api_key",
@@ -52,6 +51,7 @@ SYNCED = {
     "bitbucket": ("client_id", "client_secret", "admin_token", "reader_token"),
     "box": ("client_id", "client_secret"),
     "clickup": ("token", "reader_token"),
+    "coda": ("token", "sharing_token", "reader_token"),
     "confluence": (
         "sync_client_id",
         "sync_client_secret",

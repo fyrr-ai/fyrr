@@ -164,6 +164,11 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   user access tokens.
 - **ClickUp** keeps the List private and changes only the reader's entry in
   its access list.
+- **Coda** deletes and adds a read-only permission on the test document for
+  the person who owns `reader_token`. That person needs a separate account
+  and no access through a folder, link or workspace. Create `sharing_token`
+  without any scope, because Coda refuses sharing calls from a scoped token.
+  `token` only reads the document.
 - **Confluence** removes a second service account from the group in
   `reader_group_id` and adds it back. That group is the only one allowed on the
   test page. Both organization service accounts sign in with OAuth 2.0 client
