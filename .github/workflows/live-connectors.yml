@@ -17,6 +17,7 @@ jobs:
     if: github.repository == 'fyrr-ai/fyrr' && github.ref == 'refs/heads/main'
     environment: live-connectors
     outputs:
+      external: ${{ steps.external.outputs.external || '{}' }}
       cli: ${{ steps.cli.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 100
@@ -48,11 +49,13 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: live-cli
+          overwrite: true
           path: target/debug/fyrr
           if-no-files-found: error
           retention-days: 1
 
       - name: Read live test sources and check search isolation
+        id: external
         timeout-minutes: 25
         env:
           FYRR_TEST_CONNECTOR_LIVE_SCOPES: ${{ secrets.FYRR_TEST_CONNECTOR_LIVE_SCOPES }}
@@ -84,6 +87,10 @@ jobs:
     if: ${{ !cancelled() && needs.verify.outputs.cli != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      # Replace stale results on setup failure without overwriting sibling jobs.
+      storage: ${{ matrix.group == 'storage' && (steps.verify.outputs.storage || '{}') || '' }}
+      knowledge: ${{ matrix.group == 'knowledge' && (steps.verify.outputs.knowledge || '{}') || '' }}
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -103,6 +110,8 @@ jobs:
           path: target/debug
           merge-multiple: true
       - name: Verify revocation against disposable services
+        id: verify
+        timeout-minutes: 25
         env:
           GROUP: ${{ matrix.group }}
         run: |
@@ -113,8 +122,18 @@ jobs:
 
   report:
     needs: [verify, isolated]
-    if: failure()
+    if: ${{ !cancelled() && github.repository == 'fyrr-ai/fyrr' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Summarize connector coverage
+        env:
+          EXTERNAL: ${{ needs.verify.outputs.external }}
+          ISOLATED: ${{ toJSON(needs.isolated.outputs) }}
+        run: python3 scripts/live-summary
       - name: Flag incomplete live verification
+        if: failure() || needs.verify.result != 'success' || needs.isolated.result != 'success'
         run: echo "::error::Live verification failed. Check source access, test data and service startup in the job summary and logs."
