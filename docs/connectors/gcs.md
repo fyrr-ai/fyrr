@@ -72,8 +72,8 @@ without a download. This keeps a compressed object from stopping the scan.
 Each pass allows 16 MiB per response, 10,000 requests including retries
 and 100,000 listed objects per account. The request budget includes one
 request per listing page and one per download. Empty or whitespace-only
-text removes the document. Deletion requires two complete scans with
-matching root IDs and a writer commit.
+text removes the document. Deletion requires two complete scans that
+both leave it out and a writer commit.
 
 Use literal names without backslashes, control characters, empty path
 components, surrounding whitespace on a component, or `.` and `..` components.

@@ -57,8 +57,8 @@ DFS shares, client-side symlink redirects and reported reparse points. It
 rejects names with a character below U+0020 or any of `/ \ : * ? " < > |`,
 duplicate entries and listings over 100,000 entries including directories and
 unrelated files. A failed listing, denied read, short read or detected change in size or
-timestamps stops the scan. Deletion requires two complete scans that agree on
-the remaining IDs.
+timestamps stops the scan. Deletion requires two complete scans that both
+miss the file.
 
 Extension matching ignores case. The connector skips subdirectories and
 includes hidden files with matching extensions. It opens files for shared

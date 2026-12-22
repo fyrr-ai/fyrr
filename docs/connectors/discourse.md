@@ -51,8 +51,8 @@ A scan accepts up to 100,000 post IDs across all topics.
 
 A private message, unlisted, deleted or inaccessible topic, incomplete
 response or API error stops the scan. Earlier copies can remain searchable.
-Content sync and reconciliation confirm deletions only after two
-complete scans agree on the live post IDs. Remove a topic from the
+Content sync and reconciliation delete a post only after two
+complete scans miss it. Remove a topic from the
 scope if it is permanently inaccessible.
 
 ## Synchronized access

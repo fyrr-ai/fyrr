@@ -61,8 +61,8 @@ checks the returned column order and counts every
 [result partition](https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses).
 The response limit is 16 MiB per request. A scan allows up to 10,000 requests including retries.
 Async responses, truncated results, duplicate keys and views over 100,000
-rows fail the scan. Two complete scans must agree on the remaining keys
-before deletion. An empty view can remove every indexed row on commit.
+rows fail the scan. Two complete scans must both miss a key
+before its deletion. An empty view can remove every indexed row on commit.
 
 ## Synchronized access
 

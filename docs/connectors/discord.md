@@ -107,5 +107,5 @@ time for both passes. If a scan fails, earlier grants remain in effect.
   Discord returns an empty page. Repeated or out-of-order IDs and messages
   outside the selected channel fail the scan.
 - If the bot loses **Read Message History**, Discord can return an empty
-  history. Two matching scans can then remove indexed messages. A failed
+  history. Two such scans can then remove indexed messages. A failed
   scan leaves previous documents readable.

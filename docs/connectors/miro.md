@@ -54,8 +54,8 @@ it must stay constant across pages and match the number of items returned,
 including items skipped during text extraction.
 A repeated cursor, a next link without a cursor, an inconsistent size or
 an unexpected page field stops the scan. A failed scan can leave older
-content searchable. Deletion requires two complete scans with matching
-item IDs and a writer commit.
+content searchable. Deletion requires two complete scans that both
+miss the item and a writer commit.
 
 ## Synchronized access
 

@@ -82,4 +82,4 @@ IDs and invalid pages fail the scan. Events outside the window are left out:
 in a calendar whose time zone is not UTC, Graph also lists all-day events of
 the day before or after it. Changing the window, marking a meeting private or
 cancelling it can remove previously indexed events. Deletion requires two
-complete scans with matching root IDs and a writer commit.
+complete scans that both leave the event out and a writer commit.

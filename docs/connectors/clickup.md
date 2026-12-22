@@ -48,8 +48,8 @@ Each sync reads the List in task ID order, up to 100 tasks per page.
 A short page can have a successor. Missing or invalid `last_page` flags
 and empty follow-up pages fail the scan. Each task must identify the
 configured home List and explicitly report `list.access = true`.
-Two complete scans must agree on the task IDs before fyrr removes missing
-tasks. A failed sync can leave previously indexed tasks readable.
+Two complete scans must both miss a task before fyrr removes
+it. A failed sync can leave previously indexed tasks readable.
 
 On HTTP 429 without `Retry-After`, the connector uses ClickUp's
 [rate limit reset time](https://developer.clickup.com/docs/rate-limits)

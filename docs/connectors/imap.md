@@ -61,8 +61,8 @@ Use a small folder. Each scan downloads whole messages, including bytes
 of attachments and flagged messages. A folder above 100,000 messages,
 a message above 16 MiB including attachments, a missing folder, an incomplete
 fetch or an inconsistent UID list can fail the scan. Messages
-removed from scope disappear after two complete scans agree on the
-remaining IDs and the writer commits. A failed scan cannot confirm deletion.
+removed from scope disappear after two complete scans miss them
+and the writer commits. A failed scan cannot confirm deletion.
 
 ## Synchronized access
 

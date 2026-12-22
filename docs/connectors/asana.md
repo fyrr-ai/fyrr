@@ -45,8 +45,8 @@ status and modification time.
 
 Each sync scans up to 100 tasks per [page](https://developers.asana.com/docs/pagination).
 A missing page marker, repeated offset or task outside the project fails
-the scan. Two complete scans must agree on the task IDs before a missing
-task can be removed. Previously indexed tasks can remain readable until
+the scan. Two complete scans must both miss a task before it
+can be removed. Previously indexed tasks can remain readable until
 a successful sync confirms their absence.
 
 ## Synchronized access

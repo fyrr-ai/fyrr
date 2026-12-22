@@ -50,7 +50,7 @@ The connector requests a single page of active rows and verifies the
 each ID and the active state. The response limit is 16 MiB per request.
 A continuation, duplicate ID or incomplete response fails the scan.
 Deactivated, deleted and inaccessible accounts may remain visible until
-two complete scans agree on the remaining IDs and the writer commits
+two complete scans miss them and the writer commits
 the deletion. Loss of primary read access can remove the entire selection
 if the API returns two complete empty listings.
 

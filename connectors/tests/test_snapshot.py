@@ -51,11 +51,14 @@ def test_only_confirmed_absence_can_delete(monkeypatch):
         patch.setattr(_snapshot, "MAX_ENTRIES", 1)
         with pytest.raises(ValueError, match="invalid_snapshot"):
             list(Scan("ab", known={}).content(None))
+        # The index can hold more than one walk may find: "b" replaced "a" in a run that failed.
+        [_, last] = Scan("b", "b").content(None)
+        assert last.changes.to_pylist()[0]["root_id"] == "a"
 
     # All subsets of two IDs, reorder, duplicate and failure before or after a page.
     walks = ("", "a", "b", "ab", "ba", "aa", "!", "a!")
     for first, second in product(walks, repeat=2):
-        confirmed = first in walks[:5] and second in walks[:5] and set(first) == set(second)
+        complete = first in walks[:5] and second in walks[:5]
         deleted: set[str] = set()
         listed: list[str] = []
         try:
@@ -64,16 +67,24 @@ def test_only_confirmed_absence_can_delete(monkeypatch):
                     if row["op"] == "delete":
                         deleted.add(row["root_id"])
         except ValueError:
-            assert not confirmed
-        assert deleted == (set("ab") - set(first) if confirmed else set())
+            assert not complete
+        assert deleted == (set("ab") - set(first + second) if complete else set())
         try:
             for part in Scan(first, second).listing(None):
                 listed.extend(part.root_ids)
-                assert part.complete == (confirmed and part.last)
+                assert part.complete == part.last
         except ValueError:
-            assert not confirmed
+            assert not complete
         else:
-            assert confirmed and listed == sorted(set(first))
+            assert complete and listed == sorted(set(first + second))
+
+    # The changes are handed over before the second walk, which fails here.
+    scan = Scan("a", "!")
+    scan.context = replace(scan.context, limits=replace(scan.context.limits, max_rows=2))
+    content = scan.content(None)
+    assert next(content).changes.to_pylist()[0]["root_id"] == "a"
+    with pytest.raises(ValueError, match="lost_page"):
+        next(content)
 
 
 def test_every_durable_prefix_replays_once_and_reader_changes_republish():
@@ -174,8 +185,12 @@ if __name__ == "__main__":
     print(json.dumps(trace))
 
 
-def test_permissions_revoke_missing_roots_even_before_content_deletion():
+def test_permissions_revoke_missing_roots_even_before_content_deletion(monkeypatch):
+    from fyrr_connectors import _snapshot
     from fyrr_connectors._snapshot import Grant, SyncedSnapshot
+
+    # The four documents of a full source. The index holds a fifth.
+    monkeypatch.setattr(_snapshot, "MAX_ENTRIES", 4)
 
     class Access(SyncedSnapshot):
         def documents(self):

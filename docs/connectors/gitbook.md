@@ -52,8 +52,8 @@ when available.
 
 Missing Markdown, an incomplete tree, an unsupported page type or a
 mismatched detail response fails the scan. Empty Markdown is valid.
-A failed scan can leave older pages searchable. Deletions require two
-complete scans with the same page IDs and a writer commit.
+A failed scan can leave older pages searchable. Deletion requires two
+complete scans that both miss the page and a writer commit.
 
 Each pass makes one space request, one tree request and one request for
 each document page per account. The response limit is

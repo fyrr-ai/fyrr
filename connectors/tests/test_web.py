@@ -244,7 +244,5 @@ def test_public_revisions(site):
         members = next(source(known, state, state).members(None))
         assert [user.id for user in members.users] == users
     assert not any(auth for _, _, auth in calls)
-    with pytest.raises(ValueError, match="unstable_snapshot"):
-        next(source(known, "excluded", "original").content(None))
     [change] = next(source(known, "excluded", "excluded").content(None)).changes.to_pylist()
     assert (change["op"], change["root_id"]) == ("delete", page)

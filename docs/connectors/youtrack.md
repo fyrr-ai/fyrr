@@ -60,7 +60,7 @@ are indexed. Missing, null or unknown visibility on a reported issue, a
 project mismatch or a repeated ID fails the scan.
 
 An issue that is deleted, moved out of the project or newly restricted
-can remain readable until two complete scans agree on the remaining IDs
+can remain readable until two complete scans miss it
 and the writer publishes the deletion. Check for quarantined changes that
 leave an earlier revision visible.
 

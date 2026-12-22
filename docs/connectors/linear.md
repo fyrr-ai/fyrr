@@ -48,8 +48,8 @@ time and project name when present. The root ID `linear:issue:<uuid>` stays
 the same when the issue key changes.
 
 Each content sync scans all selected teams, up to 50 issues per request,
-and publishes changes. Two complete scans must agree on the set of issue IDs
-before an absent issue can be removed, including one archived or moved out
+and publishes changes. Two complete scans must both miss an issue before
+it can be removed, including one archived or moved out
 of scope. A missing team, a team mismatch, an invalid or repeated cursor,
 an empty follow-up page or a GraphQL error fails the scan, even with
 HTTP 200 and partial data. Previously indexed issues can remain readable

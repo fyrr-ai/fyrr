@@ -62,8 +62,8 @@ and advancing past the last returned ID until Zulip reports `found_newest`.
 The first page must report `found_oldest`. A short page before the end,
 a repeated or decreasing message ID, ignored parameters, a direct message,
 a different channel or `history_limited` aborts the scan. Two complete
-scans must agree on the remaining message IDs before a content sync
-deletes missing messages.
+scans must both miss a message before a content sync
+deletes it.
 
 A scan accepts up to 100,000 documents. The response limit is
 16 MiB per request. A scan allows up to 10,000 requests including retries.

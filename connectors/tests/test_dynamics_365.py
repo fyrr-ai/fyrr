@@ -230,9 +230,6 @@ def test_delegated_accounts(accounts, monkeypatch):
     views["primary"] = missing
     with pytest.raises(ValueError, match="account_invalid"):
         next(scan({}).content(None))
-    views["primary"] = iter([absent, full])
-    with pytest.raises(ValueError, match="unstable_snapshot"):
-        next(scan(known).content(None))
     views["primary"] = absent
     [change] = next(scan(known).content(None)).changes.to_pylist()
     assert change["op"] == "delete" and change["root_id"] == first

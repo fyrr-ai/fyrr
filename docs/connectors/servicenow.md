@@ -95,7 +95,7 @@ match the same `X-Total-Count`. ServiceNow applies the page limit before
 checking ACLs, so a short page can indicate inaccessible records. Such a
 gap fails the scan. The response limit is
 16 MiB per request. A scan allows up to 10,000 requests including retries.
-Two complete scans must agree on root IDs before deletion. Expired and
+Two complete scans must both miss a record before its deletion. Expired and
 withdrawn articles can remain readable until a successful sync and commit.
 
 ## Synchronized access

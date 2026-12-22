@@ -150,8 +150,8 @@ counterexample SyncReplay keepGrant NoResurrection
 counterexample SyncReplay stall CaughtUp PROPERTY
 
 check_model SourceScan
-counterexample SourceScan firstOnly Confirmed
-counterexample SourceScan partial ExactRemoval
+counterexample SourceScan firstOnly ExactRemoval
+counterexample SourceScan partial Confirmed
 
 check_model VerifiedAccess
 counterexample VerifiedAccess firstOnly ExactAccess

@@ -67,8 +67,8 @@ and allow for two passes per account in each permission and member run.
 
 A changed total, an empty batch before the end, unexpected list fields,
 an HTTP `Link` header or a mismatch between the listed and returned page or book IDs aborts the scan.
-A failed scan can leave older content searchable. Deletions require two
-complete scans with matching page IDs and a writer commit.
+A failed scan can leave older content searchable. Deletion requires two
+complete scans that both miss the page and a writer commit.
 
 ## Synchronized access
 

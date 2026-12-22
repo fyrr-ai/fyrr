@@ -69,7 +69,7 @@ summaries. It does not retrieve standalone AI Companion transcripts or My
 Notes. Each scan verifies dates, hosts, file counts, meeting UUIDs, pagination
 tokens and totals. An incomplete listing, unfinished transcript, invalid UTF-8
 or malformed Zoom WebVTT stops the scan. A missing transcript can remain
-searchable until two complete scans agree on the remaining IDs and the writer
+searchable until two complete scans miss it and the writer
 publishes the deletion.
 
 [Downloads](https://developers.zoom.us/docs/api/using-zoom-apis/#download-url)

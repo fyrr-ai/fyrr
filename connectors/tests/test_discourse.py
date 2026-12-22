@@ -225,7 +225,5 @@ def test_public_revisions(forum):
         assert [user.id for user in members.users] == users
     assert not any(auth for _, _, auth in calls)
 
-    with pytest.raises(ValueError, match="unstable_snapshot"):
-        next(source([topic(), *views["original"]], known).content(None))
     [change] = next(source([topic(), topic()], known).content(None)).changes.to_pylist()
     assert (change["op"], change["root_id"]) == ("delete", reply)

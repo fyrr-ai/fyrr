@@ -318,7 +318,7 @@ def test_delegated_mailbox(mailbox, monkeypatch):
     assert [u.id for u in next(scan(known).members(None)).users] == ["profile:ops:bob"]
     views[primary] = states["reset"]
     assert all(not g.readers for g in next(scan(known).permissions(None)).documents)
-    rows = next(scan(known).content(None)).changes.to_pylist()
+    rows = [r for batch in scan(known).content(None) for r in batch.changes.to_pylist()]
     assert [r["root_id"] for r in rows if r["op"] == "delete"] == [one, two]
     assert [r["root_id"] for r in rows if r["op"] == "upsert"] == [
         root.replace(":13:", ":14:") for root in known

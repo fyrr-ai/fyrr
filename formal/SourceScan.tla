@@ -26,13 +26,13 @@ Confirm ==
 
 Finish ==
     /\ pass = 2 /\ pass' = 3
-    /\ complete' = ((~failed \/ Fault = "partial") /\ (first = seen \/ Fault = "firstOnly"))
-    /\ removed' = IF complete' THEN Roots \ first ELSE {}
+    /\ complete' = (~failed \/ Fault = "partial")
+    /\ removed' = IF complete' THEN Roots \ (first \cup (IF Fault = "firstOnly" THEN {} ELSE seen)) ELSE {}
     /\ UNCHANGED <<seen, first, failed>>
 
 Next == Read \/ Fail \/ Confirm \/ Finish
 Spec == Init /\ [][Next]_vars
 
-Confirmed == complete => pass = 3 /\ ~failed /\ first = seen
-ExactRemoval == removed = IF pass = 3 /\ ~failed /\ first = seen THEN Roots \ seen ELSE {}
+Confirmed == complete => pass = 3 /\ ~failed
+ExactRemoval == removed = IF pass = 3 /\ ~failed THEN Roots \ (first \cup seen) ELSE {}
 =============================================================================

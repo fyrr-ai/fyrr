@@ -56,8 +56,8 @@ Requests run serially in groups of up to three pages with
 Every requested ID must appear exactly once, including IDs explicitly marked
 missing. An API error, warning, continuation, hidden or suppressed revision,
 or unsupported content model fails the scan. Earlier copies can remain
-searchable on failure. Deletion and reconciliation require two complete
-scans with matching sets of live page IDs.
+searchable on failure. Deletion requires two complete
+scans that both miss the page.
 
 ## Synchronized access
 
