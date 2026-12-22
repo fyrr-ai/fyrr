@@ -48,6 +48,7 @@ docker() {
 def permissions(workflow):
     """Each `permissions:` of a workflow in turn, its own and its jobs', in block or inline form."""
     found = re.findall(r"(?m)^( *)permissions:(.*\n(?:\1 +.+\n)*)", workflow)
+    assert len(found) == len(re.findall(r"(?m)^[^#\n]*permissions", workflow)), "another form"
     return [set(re.findall(r"[\w-]+(?:: *\w+)?", text)) for _, text in found]
 
 
