@@ -119,7 +119,7 @@ pub(crate) struct QueryEmbeddings {
     config: EmbeddingConfig,
     profile_fingerprint: String,
     client: Arc<EmbeddingClient>,
-    memory: Arc<Semaphore>,
+    memory: crate::generation::MemoryPool,
     capacity: Arc<Semaphore>,
     cache: Mutex<Cache>,
 }
@@ -155,12 +155,16 @@ impl QueryWork {
 impl QueryEmbeddings {
     #[cfg(test)]
     pub(crate) fn new(config: &EmbeddingConfig, memory: Arc<Semaphore>) -> Result<Arc<Self>> {
-        Self::charging(config, memory, &crate::provider::Spent::default())
+        Self::charging(
+            config,
+            crate::generation::MemoryPool::new(memory, 0),
+            &crate::provider::Spent::default(),
+        )
     }
     /// Build a namespace cache with the process's spend counter and HTTP pool.
     pub(crate) fn charging(
         config: &EmbeddingConfig,
-        memory: Arc<Semaphore>,
+        memory: crate::generation::MemoryPool,
         spent: &crate::provider::Spent,
     ) -> Result<Arc<Self>> {
         if config.reader_live && config.spend.is_none() {
@@ -202,9 +206,9 @@ impl QueryEmbeddings {
         }
         let mut freed = 0_u32;
         loop {
-            if let (Ok(capacity), Ok(memory)) = (
+            if let (Ok(capacity), Some(memory)) = (
                 self.capacity.clone().try_acquire_many_owned(units),
-                self.memory.clone().try_acquire_many_owned(units),
+                self.memory.try_claim_pages(units),
             ) {
                 cache.entries.insert_new(
                     key,
@@ -261,9 +265,8 @@ impl QueryEmbeddings {
         // keep a separate claim even when the process cache supplies a vector.
         let copies = Some(
             self.memory
-                .clone()
-                .try_acquire_many_owned(crate::generation::pages(bytes))
-                .map_err(|_| Busy)?,
+                .try_claim_pages(crate::generation::pages(bytes))
+                .ok_or(Busy)?,
         );
         // Process entries include the full profile and preserve exact UTF-8.
         let keys: Vec<Key> = queries.iter().map(|query| self.key(query)).collect();

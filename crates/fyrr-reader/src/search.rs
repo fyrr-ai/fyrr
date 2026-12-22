@@ -288,13 +288,20 @@ pub(crate) struct VectorRoots {
     pub(crate) same_routing: std::sync::OnceLock<bool>,
     /// Only spend unused table bytes. Never claim pages from the next generation.
     pub(crate) centroid_budget: std::sync::OnceLock<u64>,
-    pub(crate) centroids: crate::routing::CachedCentroids,
+    pub(crate) centroids: Arc<crate::routing::CachedCentroids>,
     /// Dedicated mirror handle shared by all operations on `segments` so no
     /// worker's live request counters are ever pinned to shared roots.
     pub(crate) mirror: MirrorStore,
     /// `None` when the table cannot stand for the row-by-row walk (see
     /// [`row_masks::SegmentTable::add`]): every grant then walks by row.
     pub(crate) table: tokio::sync::OnceCell<Option<Arc<Vec<row_masks::SegmentTable>>>>,
+}
+impl Drop for VectorRoots {
+    fn drop(&mut self) {
+        // Release any reclaimable centroid permit while strong references still
+        // exist so a concurrent reclaim never sees a dead Weak before Drop runs.
+        self.centroids.evict();
+    }
 }
 impl std::ops::Deref for VectorRoots {
     type Target = Vec<Arc<dyn VectorIndex>>;

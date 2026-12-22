@@ -782,11 +782,10 @@ pub(super) async fn score_fragments(
 ) -> Result<Option<SparseScores>> {
     use lance_core::utils::address::RowAddress;
     let manifest = dataset.manifest();
-    // Keep the scan on less fragmented tables. On large ones even a
-    // shortlist that fits in one batch can span dozens of files.
+    // Keep the scan on small tables where the shortlist touches few files.
+    // On larger tables even a small shortlist spans dozens of fragments.
     if threads < FRAGMENT_READS
         || admitted.len() < FRAGMENT_READS
-        || manifest.fragments.len() < 2 * BATCH
         || manifest.uses_stable_row_ids()
         || manifest.fragments.iter().any(|f| f.deletion_file.is_some())
     {
@@ -2098,6 +2097,7 @@ impl PreparedReader {
                         let cache =
                             (share || roots.len() == 1).then(|| crate::routing::CentroidCache {
                                 budget: roots.centroid_budget.get().copied().unwrap_or_default(),
+                                pool: Some(&self.namespace.budget),
                                 cached: &roots.centroids,
                             });
                         ranking.insert(partition_order(

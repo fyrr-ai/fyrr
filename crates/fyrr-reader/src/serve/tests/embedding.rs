@@ -90,6 +90,7 @@ struct ParkedEmbedding {
     service: McpService,
     provider: Arc<TestGate>,
     hooks: Arc<TestHooks>,
+    budget: crate::generation::MemoryPool,
     memory: Arc<tokio::sync::Semaphore>,
     baseline_memory: usize,
     /// Queries sent by `parked`; the cache keeps the vector of each.
@@ -178,7 +179,8 @@ impl ParkedEmbedding {
             .into();
         let hooks = reader.test_hooks.clone();
         hooks.held_tick.store(held_tick, Ordering::SeqCst);
-        let memory = reader.namespace.budget.permits.clone();
+        let budget = reader.namespace.budget.clone();
+        let memory = budget.permits.clone();
         let pin = reader.generation.publication.mirror_pin.clone();
         let head = reader.head.as_ref().clone();
         let (store, root) = fyrr_storage::namespace_store(&config).unwrap();
@@ -200,6 +202,7 @@ impl ParkedEmbedding {
             service,
             provider,
             hooks,
+            budget,
             memory,
             baseline_memory,
             embedded: 0,
@@ -246,7 +249,8 @@ impl ParkedEmbedding {
                 self.memory.available_permits(),
             )
         };
-        let cached = self.embedded * crate::generation::pages(1024 * 4 + 512) as usize;
+        let cached = self.embedded * crate::generation::pages(1024 * 4 + 512) as usize
+            + self.budget.reclaimable_pages();
         let expected = (pins, native, admission, self.baseline_memory - cached);
         tokio::time::timeout(Duration::from_secs(8), async {
             // Worker return and response-claim release happen on separate

@@ -18,18 +18,84 @@ pub(crate) fn same_routing<'a>(
     models.all(|(other, array)| other == metric && array.is_some_and(|c| c.to_data() == centroids))
 }
 
-/// Widened centroid coordinates and their precomputed Euclidean norms, each
-/// cached independently per serving generation within the unused partition-table
-/// budget so compact norms still cache when the full widened matrix does not fit.
+/// Widened centroid coordinates together with the optional reclaimable pool
+/// permit that accounts for them. Owned directly inside `CachedCentroids`'s
+/// `RwLock` so readers borrow under a read guard and `evict()` reclaims the
+/// matrix and its permit synchronously once active readers exit the kernel.
+#[derive(Debug)]
+pub(crate) struct CachedMatrix {
+    values: Vec<f32>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CachedCentroids {
-    values: std::sync::OnceLock<Vec<f32>>,
+    values: std::sync::RwLock<Option<CachedMatrix>>,
+    /// Single-flight guard so concurrent cold queries do not widen duplicates.
+    filling: std::sync::Mutex<()>,
     norms: std::sync::OnceLock<Vec<f32>>,
+}
+
+impl CachedCentroids {
+    pub(crate) fn lock_values_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, Option<CachedMatrix>> {
+        self.values
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn store_locked(
+        slot: &mut Option<CachedMatrix>,
+        values: Vec<f32>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
+        *slot = Some(CachedMatrix { values, permit });
+    }
+
+    /// Synchronously drop any permit-backed widened matrix so its pages return
+    /// to the pool before `reclaim()` returns. Matrices paid for by
+    /// `centroid_budget` hold no pool permits and stay.
+    pub(crate) fn evict(&self) -> bool {
+        let mut slot = self.lock_values_write();
+        if slot.as_ref().is_some_and(|matrix| matrix.permit.is_some()) {
+            slot.take();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_values(&self) -> bool {
+        self.values
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn permit_pages(&self) -> usize {
+        self.values
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|matrix| matrix.permit.as_ref())
+            .map_or(0, tokio::sync::OwnedSemaphorePermit::num_permits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_values_read(&self) -> std::sync::RwLockReadGuard<'_, Option<CachedMatrix>> {
+        self.values
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 pub(crate) struct CentroidCache<'a> {
     pub(crate) budget: u64,
-    pub(crate) cached: &'a CachedCentroids,
+    pub(crate) pool: Option<&'a crate::generation::MemoryPool>,
+    pub(crate) cached: &'a std::sync::Arc<CachedCentroids>,
 }
 
 #[inline]
@@ -253,24 +319,73 @@ fn widened_distances<const USE_ARROW: bool>(
     let mut angles = cosine_routing.then(|| vec![0.0; centers.len()]);
     let norms_bytes = (centers.len() * std::mem::size_of::<f32>()) as u64;
     let values_bytes = (values.len() * std::mem::size_of::<f32>()) as u64;
-    let cached_values = cache
-        .as_ref()
-        .filter(|cache| values_bytes <= cache.budget.saturating_sub(norms_bytes))
-        .map(|cache| {
-            cache
+    if let Some(cache) = cache.as_ref() {
+        let present = cache
+            .cached
+            .values
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !present && let Ok(_fill_guard) = cache.cached.filling.try_lock() {
+            let still_missing = cache
                 .cached
                 .values
-                .get_or_init(|| values.values().to_f32_vec())
-        })
-        .filter(|matrix| matrix.len() == values.len());
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none();
+            if still_missing {
+                let spare = cache.budget.saturating_sub(norms_bytes);
+                let extra = values_bytes.saturating_sub(spare);
+                if extra == 0 {
+                    let widened = values.values().to_f32_vec();
+                    let mut slot = cache.cached.lock_values_write();
+                    CachedCentroids::store_locked(&mut slot, widened, None);
+                } else if let Some(pool) = cache.pool {
+                    pool.install_reclaimable(extra, cache.cached, || values.values().to_f32_vec());
+                }
+            }
+        }
+    }
+    let cached_guard = cache.as_ref().and_then(|cache| {
+        let guard = cache
+            .cached
+            .values
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .is_some_and(|matrix| matrix.values.len() == values.len())
+            .then_some(guard)
+    });
+    let cached_slice = cached_guard
+        .as_deref()
+        .and_then(Option::as_ref)
+        .map(|matrix| matrix.values.as_slice());
+    // Match `main`'s norm kernel per budget tier: f32 norms when both values
+    // and norms fit `cache.budget` (even if a concurrent fill is still in
+    // progress), and f16 norms otherwise so routing order never shifts with
+    // permit availability or thread timing.
     let cached_norms = cosine_routing
         .then_some(cache.as_ref())
         .flatten()
         .filter(|cache| norms_bytes <= cache.budget)
         .map(|cache| {
+            let fits_budget = norms_bytes.saturating_add(values_bytes) <= cache.budget;
             cache.cached.norms.get_or_init(|| {
-                if let Some(matrix) = cached_values {
-                    matrix.chunks_exact(dim).map(norm_l2).collect()
+                if fits_budget {
+                    if let Some(cached) = cached_slice {
+                        cached.chunks_exact(dim).map(norm_l2).collect()
+                    } else {
+                        let mut row_buf = vec![0.0f32; dim];
+                        values
+                            .values()
+                            .chunks_exact(dim)
+                            .map(|row| {
+                                row.convert_to_f32_slice(&mut row_buf);
+                                norm_l2(&row_buf)
+                            })
+                            .collect()
+                    }
                 } else {
                     values.values().chunks_exact(dim).map(norm_l2).collect()
                 }
@@ -282,8 +397,8 @@ fn widened_distances<const USE_ARROW: bool>(
         let start = i * rows;
         let len = output.len() * dim;
         let block;
-        let widened: &[f32] = if let Some(matrix) = cached_values {
-            &matrix[start * dim..][..len]
+        let widened: &[f32] = if let Some(cached) = cached_slice {
+            &cached[start * dim..][..len]
         } else if USE_ARROW {
             // The workspace dev profile optimizes Arrow but not the reader.
             block = cast(&values.slice(start * dim, len), &DataType::Float32).ok()?;
@@ -315,6 +430,7 @@ fn widened_distances<const USE_ARROW: bool>(
             }
         }
     }
+    drop(cached_guard);
     Some((distances, angles))
 }
 

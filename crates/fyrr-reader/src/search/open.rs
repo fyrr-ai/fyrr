@@ -167,7 +167,7 @@ impl PreparedReader {
             // The first open, or a namespace recreated with another profile.
             _ => embedding::QueryEmbeddings::charging(
                 published.embedding(),
-                preparation_budget.permits.clone(),
+                preparation_budget.clone(),
                 &preparation_budget.spent,
             )?,
         };
@@ -371,12 +371,8 @@ impl PreparedReader {
             ));
             return Err(PreparationBudgetImpossible);
         }
-        let preparation_reservation = PreparationReservation::acquire(
-            config,
-            manifest,
-            rows,
-            preparation_budget.permits.clone(),
-        )?;
+        let preparation_reservation =
+            PreparationReservation::acquire_from(config, manifest, rows, preparation_budget)?;
         // A paid old cache must not force a generation cold when a handover
         // could release it and admit the roots first. The dispatcher owns that drain.
         if !preparation_reservation.warm()
@@ -436,9 +432,7 @@ impl PreparedReader {
     /// reservation already paid for them.
     pub(crate) fn upgrade_generation(&mut self) -> Result<()> {
         let old = &self.generation;
-        let reservation = old
-            .reservation
-            .upgrade(self.namespace.budget.permits.clone())?;
+        let reservation = old.reservation.upgrade_from(&self.namespace.budget)?;
         self.generation = Arc::new(Generation {
             public_rows: Default::default(),
             public_route: Default::default(),
