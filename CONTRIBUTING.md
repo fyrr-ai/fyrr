@@ -111,10 +111,10 @@ scripts/ci --step="formal verification" # bounded protocol checks only
 The separate [Live connectors](.github/workflows/live-connectors.yml) workflow
 runs daily at 01:17 UTC or by manual dispatch on `main`. Restrict the
 `live-connectors` environment to that branch. Only the test step receives
-the listed test secrets. Never use production accounts. Salesforce,
-ServiceNow, Confluence and Jira exchange client credentials for a new access
-token on each run.
-Replace expiring static credentials in the environment before they expire.
+the listed test secrets. Never use production accounts. Box, Confluence, Jira,
+Salesforce and ServiceNow exchange client credentials for a new access token on
+each run. Replace expiring static credentials in the environment before they
+expire.
 
 To repeat the check locally, build with `scripts/cargo build --locked -p fyrr`
 after `scripts/doctor --local`, then run
@@ -148,6 +148,10 @@ Connectors listed in `SYNCED` have a module in `scripts/live_accounts`. It
 removes one reader's access at the provider and restores it on exit. The
 indexed content stays the same. Add `--only <provider>` to repeat one check.
 
+- **Box** deletes and creates an app user's collaboration on the test folder.
+  The entry also needs the `enterprise_id` and a `reader` object with the app
+  user's `user_id`. The app uses the Client Credentials Grant and may generate
+  user access tokens.
 - **Confluence** removes a second service account from the group in
   `reader_group_id` and adds it back. That group is the only one allowed on the
   test page. Both organization service accounts sign in with OAuth 2.0 client

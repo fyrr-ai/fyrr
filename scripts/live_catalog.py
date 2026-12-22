@@ -33,6 +33,7 @@ FIELDS = {
 # Hosted test accounts with a separate reader. Each module in live_accounts removes
 # and restores that reader's access to one record. Values name the credentials it needs.
 SYNCED = {
+    "box": ("client_id", "client_secret"),
     "confluence": (
         "sync_client_id",
         "sync_client_secret",
