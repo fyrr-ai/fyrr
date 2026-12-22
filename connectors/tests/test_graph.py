@@ -32,15 +32,24 @@ def test_graph_continuations_keep_the_token_on_the_selected_collection(monkeypat
             {"api_endpoint": server.endpoint, "access_token": {"env": "GRAPH_ACCESS"}}
         )
         with graph_client(settings.api_endpoint, settings.headers()) as client:
-            link = server.endpoint + path.replace("%21", "!") + query
-            assert list(pages(client, path)) == [{"id": "42"}]
-            assert calls == [(path, "Bearer test-token"), (path + query, "Bearer test-token")]
+            for valid in (
+                server.endpoint + path.replace("%21", "!") + query,
+                server.endpoint + "/v1.0/drives('b!docs')/items('f')/children" + query,
+                server.endpoint + "/v1.0/drives(%27b%21docs%27)/items(%27f%27)/children" + query,
+            ):
+                link = valid
+                calls.clear()
+                assert list(pages(client, path)) == [{"id": "42"}]
+                assert calls == [(path, "Bearer test-token"), (path + query, "Bearer test-token")]
             for invalid in (
                 None,
                 server.endpoint + path,
                 server.endpoint + path + query + "#fragment",
                 server.endpoint + path + query + "\n",
                 server.endpoint + "/other" + query,
+                server.endpoint + "/v1.0/drives('other')/items('f')/children" + query,
+                server.endpoint + "/v1.0/drives('b!docs%2Fitems%2Ff')/children" + query,
+                server.endpoint + "/v1.0/drives('')/items('f')/children" + query,
                 "http://example.invalid" + path + query,
             ):
                 link = invalid

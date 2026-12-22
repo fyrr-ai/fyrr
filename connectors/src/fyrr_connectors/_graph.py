@@ -1,9 +1,24 @@
 """Microsoft Graph credentials and collection paging for delegated and fixed readers."""
 
+import re
 from collections.abc import Iterator
 from urllib.parse import unquote, urlsplit
 
 from .config import ConfigModel, Secret, secret, setting
+
+_ODATA_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9]*)\('((?:[^']|'')+)'\)$")
+
+
+def _segments(raw: str) -> tuple[str, ...]:
+    parts: list[str] = []
+    for segment in raw.split("/"):
+        decoded = unquote(segment, errors="strict")
+        if match := _ODATA_KEY.fullmatch(decoded):
+            parts.append(match.group(1))
+            parts.append(match.group(2).replace("''", "'"))
+        else:
+            parts.append(decoded)
+    return tuple(parts)
 
 
 class Settings(ConfigModel):
@@ -53,7 +68,7 @@ def pages(client, path: str, *, params=None) -> Iterator[dict]:
         if (
             following.scheme != origin.scheme
             or following.netloc != origin.netloc
-            or unquote(following.path, errors="strict") != unquote(path, errors="strict")
+            or _segments(following.path) != _segments(path)
             or not following.query
             or following.query in seen
         ):
