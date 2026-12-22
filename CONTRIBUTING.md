@@ -220,6 +220,19 @@ team member while keeping the issue revision unchanged. It checks the
 reader's access through YouTrack and the CLI. The separate YouTrack Cloud
 check uses fixed readers.
 
+Confluence Data Center runs separately too, with PostgreSQL and Atlassian's
+[three-hour test license for app developers](https://developer.atlassian.com/platform/marketplace/timebomb-licenses-for-testing-server-apps/).
+The test reads the key from that page on each run and never stores it.
+Downloading or starting the server accepts the
+[customer agreement](https://www.atlassian.com/legal/atlassian-customer-agreement)
+and [product terms](https://www.atlassian.com/legal/product-terms). Read the
+[developer terms](https://developer.atlassian.com/platform/marketplace/atlassian-developer-terms/)
+too. Only if you accept them, run
+`FYRR_ACCEPT_ATLASSIAN_DC_TERMS=1 connectors/.venv/bin/python scripts/live-connectors --isolated confluence-dc`.
+The local suite skips this server without consent. The test takes away and
+gives back a reader's permission on a private space. The page revision stays
+the same, and the test checks each step with the reader's own token.
+
 The workflow summary lists every connector from the package entry points.
 The count requires a successful CLI search, outsider denial, revocation
 and restoration against an isolated service or a managed test account.
