@@ -60,6 +60,7 @@ SYNCED = {
     ),
     "hubspot": ("service_key", "client_id", "client_secret", "refresh_token"),
     "jira": ("sync_client_id", "sync_client_secret"),
+    "monday": ("token", "reader_token"),
     "notion": ("token", "writer_token", "reader_token"),
     "salesforce": (
         "consumer_key",
