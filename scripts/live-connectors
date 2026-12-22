@@ -84,7 +84,7 @@ def access_token(provider, settings, local):
         return credential(provider, "token", local)
     if "api_endpoint" in settings:
         raise ValueError
-    return credential(provider, "api_key" if provider == "linear" else "token", local)
+    return credential(provider, "token", local)
 
 
 def toml(value):

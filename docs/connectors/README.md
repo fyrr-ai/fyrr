@@ -92,10 +92,10 @@ test account at the provider. It finds a known document as an allowed reader,
 hides it from another one, removes the reader's access at the source and gives
 it back: Asana, Bitbucket, BookStack, Box, ClickUp, Coda, Confluence Cloud,
 Confluence Data Center, Discourse, GitLab, HubSpot, IMAP, Jira Cloud, Jira Data
-Center, local files, MediaWiki, monday.com, Nextcloud, Notion, Outline,
+Center, Linear, local files, MediaWiki, monday.com, Nextcloud, Notion, Outline,
 PostgreSQL, RSS/Atom, Salesforce, SMB, Trello, web pages, YouTrack and Zulip.
 
-The workflow also reads test accounts at Airtable, Discord, GitBook, Linear and
+The workflow also reads test accounts at Airtable, Discord, GitBook and
 ServiceNow, but does not change access there. S3 runs against a compatible
 server and Zendesk against a public help center. All other connectors have been
 tested only against synthetic APIs. The first run of a connector against its
