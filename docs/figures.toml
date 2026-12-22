@@ -387,7 +387,7 @@ texts = ["The response limit is 16 MiB per batch."]
 
 [[limit]]
 doc = "docs/connectors/imap.md"
-texts = ["a message above 16 MiB including attachments"]
+texts = ["A message above 16 MiB including\nattachments is quarantined, and each scan downloads its first 16 MiB."]
 
 [[limit]]
 doc = "docs/connectors/jira.md"

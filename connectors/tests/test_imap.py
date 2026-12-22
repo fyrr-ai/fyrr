@@ -51,7 +51,12 @@ def tls(tmp_path_factory):
 
 
 def _literal(before, raw, after=b"", seq=1):
-    return b"* %d FETCH (" % seq + before + b"BODY[] {%d}\r\n" % len(raw) + raw + after + b")\r\n"
+    body = b"BODY[]<0> {%d}\r\n" % len(raw) + raw
+    return b"* %d FETCH (" % seq + before + body + after + b")\r\n"
+
+
+def _fetch(uid):
+    return b"UID FETCH %d (UID FLAGS BODY.PEEK[]<0.16777217>)" % uid
 
 
 @pytest.fixture
@@ -75,12 +80,12 @@ def mailbox(monkeypatch, tls):
         b"CAPABILITY": b"* CAPABILITY IMAP4rev1\r\n",
         b'EXAMINE "Ops Team"': b"* 4 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n",
         b"UID SEARCH ALL": b"* SEARCH 7 9 10 11\r\n",
-        b"UID FETCH 7 (UID FLAGS BODY.PEEK[])": _literal(b"UID 7 FLAGS () ", message.as_bytes()),
-        b"UID FETCH 9 (UID FLAGS BODY.PEEK[])": _literal(b"", html, b" FLAGS (\\Seen) UID 9", 2),
-        b"UID FETCH 10 (UID FLAGS BODY.PEEK[])": _literal(b"UID 10 FLAGS (\\Draft) ", html, seq=3),
-        b"UID FETCH 11 (UID FLAGS BODY.PEEK[])": _literal(
-            b"UID 11 FLAGS (\\Deleted) ", html, seq=4
-        ),
+        _fetch(7): _literal(b"UID 7 FLAGS () ", message.as_bytes()),
+        _fetch(9): _literal(b"", html, b" FLAGS (\\Seen) UID 9", 2),
+        _fetch(10): _literal(b"UID 10 FLAGS (\\Draft) ", html, seq=3),
+        _fetch(11): _literal(b"UID 11 FLAGS (\\Deleted) ", html, seq=4),
+        b"NOOP": b"",
+        **{b"UID SEARCH UID %d" % uid: b"* SEARCH %d\r\n" % uid for uid in (7, 9, 11)},
         b"LOGOUT": b"* BYE closing\r\n",
     }
 
@@ -109,11 +114,13 @@ def mailbox(monkeypatch, tls):
                     view = views[command]
                     self.wfile.write(tag + b" OK logged in\r\n")
                     continue
-                if command not in view:
+                if view.get(command) is None:
                     self.wfile.write(tag + b" NO test-token\r\n")
                     continue
                 self.wfile.write(view[command] + tag + b" OK done\r\n")
-                if command == b"LOGOUT" or b"{16777217}" in view[command]:
+                if command == b"NOOP" and view[command]:
+                    view = {**view, b"UID SEARCH UID 9": b"* SEARCH\r\n"}
+                if command == b"LOGOUT" or b"{16777218}" in view[command]:
                     return
 
     with Serving(Handler) as server:
@@ -185,7 +192,7 @@ def test_read_only_folder(mailbox, monkeypatch):
 )
 def test_malformed_message(mailbox, raw):
     settings, _, responses = mailbox
-    responses[b"UID FETCH 7 (UID FLAGS BODY.PEEK[])"] = _literal(b"UID 7 FLAGS () ", raw)
+    responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", raw)
     content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
     first, second = content.documents[0]["body"]["changes"]
     assert first["root_id"] == f"imap:ops@127.0.0.1:{settings['port']}:Ops%20Team:13:7"
@@ -206,30 +213,24 @@ def test_malformed_message(mailbox, raw):
             b"* 4 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n* OK [UIDNOTSTICKY] volatile\r\n",
             "mailbox_invalid",
         ),
-        (b"UID SEARCH ALL", b"* SEARCH 7 9 10 11\r\n* 5 EXISTS\r\n", "mailbox_changed"),
         (
             b"UID SEARCH ALL",
             b"* SEARCH 7 9 10 11\r\n* OK [UIDVALIDITY 14] reset\r\n",
             "mailbox_changed",
         ),
         (b"UID SEARCH ALL", b"* SEARCH 7 9 10 11\r\n* NO [ALERT] incomplete\r\n", "read_failed"),
-        (
-            b"UID FETCH 7 (UID FLAGS BODY.PEEK[])",
-            _literal(b"UID 7 FLAGS () ", b"x", seq=2),
-            "fetch_invalid",
-        ),
         (b"UID SEARCH ALL", b"* SEARCH 7 9 10\r\n", "search_invalid"),
+        (b"UID SEARCH ALL", b"* 5 EXISTS\r\n* SEARCH 7 9 10\r\n", "search_invalid"),
         (b"UID SEARCH ALL", b"* SEARCH 7 9 9 11\r\n", "search_invalid"),
-        (b"UID SEARCH ALL", b"* SEARCH 7 9 10 11\r\n* 2 EXPUNGE\r\n", "mailbox_changed"),
-        (b"UID FETCH 7 (UID FLAGS BODY.PEEK[])", b"", "fetch_invalid"),
+        (_fetch(7), b"", "fetch_invalid"),
         (
-            b"UID FETCH 7 (UID FLAGS BODY.PEEK[])",
+            _fetch(7),
             _literal(b"UID 70 FLAGS () ", b"x"),
             "fetch_invalid",
         ),
         (
-            b"UID FETCH 7 (UID FLAGS BODY.PEEK[])",
-            b"* 1 FETCH (BODY[] {16777217}\r\n",
+            _fetch(7),
+            b"* 1 FETCH (BODY[]<0> {16777218}\r\n",
             "literal_limit",
         ),
     ],
@@ -239,6 +240,61 @@ def test_incomplete_listing(mailbox, command, response, error):
     responses[command] = response
     with pytest.raises(ValueError, match=f"^imap_{error}$"):
         testkit.run_sync("imap", "reconcile", settings=settings, scope=SCOPE)
+
+
+FLAGS = b"* 2 FETCH (UID 9 FLAGS (\\Seen))\r\n"
+
+
+@pytest.mark.parametrize(
+    ("changes", "uids"),
+    [
+        (
+            {
+                b"UID SEARCH ALL": b"* 5 EXISTS\r\n* SEARCH 7 9 10 11 12\r\n" + FLAGS,
+                _fetch(12): _literal(b"UID 12 FLAGS () ", b"\r\nnew", seq=5) + FLAGS,
+            },
+            [7, 9, 12],
+        ),
+        ({b"UID SEARCH ALL": b"* 2 EXPUNGE\r\n* SEARCH 7 10 11\r\n"}, [7]),
+        # The server can hold the notice back until NOOP.
+        ({b"UID SEARCH ALL": b"* SEARCH 7 10 11\r\n", b"NOOP": b"* 2 EXPUNGE\r\n"}, [7]),
+        # The answers for a message that is gone: https://www.rfc-editor.org/rfc/rfc2180#section-4.1
+        *(
+            ({_fetch(9): gone, b"NOOP": b"* 2 EXPUNGE\r\n"}, [7])
+            for gone in (
+                b"",
+                b'* 2 FETCH (UID 9 FLAGS () BODY[]<0> "")\r\n',
+                _literal(b"UID 9 FLAGS () ", b"", seq=2),
+                None,
+            )
+        ),
+        # A message of zero bytes that is still there. Dovecot answers so for an empty file.
+        ({_fetch(9): _literal(b"UID 9 FLAGS () ", b"", seq=2)}, [7, 9]),
+    ],
+)
+def test_mailbox_in_use(mailbox, changes, uids):
+    settings, _, responses = mailbox
+    responses.update(changes)
+    reconcile = testkit.run_sync("imap", "reconcile", settings=settings, scope=SCOPE)
+    listing = reconcile.documents[-1]["body"]
+    assert listing["complete"]
+    assert sorted(int(root.rpartition(":")[2]) for root in listing["root_ids"]) == uids
+
+
+def test_size_limit(mailbox):
+    settings, _, responses = mailbox
+    head = (
+        b"Subject: Big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nshort\r\n"
+        b"--b\r\nContent-Disposition: attachment\r\n\r\n"
+    )
+    for size, expected in ((16 << 20, "Big\n\nshort"), ((16 << 20) + 1, "\0")):
+        raw = head.ljust(size - 7, b"x") + b"\r\n--b--"
+        assert len(raw) == size
+        responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", raw)
+        content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
+        first, second = content.documents[0]["body"]["changes"]
+        assert first["sections"] == [{"text": expected}]
+        assert second["sections"] == [{"text": "(No subject)\n\nB & C"}]
 
 
 def test_delegated_mailbox(mailbox, monkeypatch):
@@ -268,8 +324,8 @@ def test_delegated_mailbox(mailbox, monkeypatch):
         f'LOGIN ops "{password}"'.encode() for password in ("test-token", "alice", "bob")
     )
     select = b'EXAMINE "Ops Team"'
-    first = b"UID FETCH 7 (UID FLAGS BODY.PEEK[])"
-    last = b"UID FETCH 11 (UID FLAGS BODY.PEEK[])"
+    first = _fetch(7)
+    last = _fetch(11)
     states = {
         "full": original,
         "changed": {**original, first: _literal(b"UID 7 FLAGS () ", b"Subject: Update\r\n\r\nNew")},

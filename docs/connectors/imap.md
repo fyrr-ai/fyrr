@@ -57,9 +57,13 @@ it quarantines that message and keeps its ID in the listing. Other messages
 still sync. A quarantined message cannot prove synchronized access, so a
 permission sync and commit can revoke access to an older indexed copy.
 
+The folder can be in use during a scan. Mail that arrives, is read or is
+deleted meanwhile does not fail it. The next sync brings what this one missed.
+
 Use a small folder. Each scan downloads whole messages, including bytes
-of attachments and flagged messages. A folder above 100,000 messages,
-a message above 16 MiB including attachments, a missing folder, an incomplete
+of attachments and flagged messages. A message above 16 MiB including
+attachments is quarantined, and each scan downloads its first 16 MiB.
+A folder above 100,000 messages, a missing folder, an incomplete
 fetch or an inconsistent UID list can fail the scan. Messages
 removed from scope disappear after two complete scans miss them
 and the writer commits. A failed scan cannot confirm deletion.

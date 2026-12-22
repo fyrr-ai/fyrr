@@ -1485,6 +1485,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The `confluence-dc` connector no longer rejects every page of a real server
   with `confluence_dc_page_invalid`. Confluence labels the rendered view
   `storage`.
+- The `imap` connector no longer fails a scan because a message arrives, is read
+  or is deleted meanwhile. A folder in constant use never synced. A message
+  above 16 MiB is now quarantined, where it stopped the whole folder with
+  `imap_literal_limit`.
 - The `outlook` connector no longer rejects a whole folder with
   `outlook_visibility_invalid` if Microsoft Graph leaves out the extended
   properties of a message that has no sensitivity, hidden or private flag.
