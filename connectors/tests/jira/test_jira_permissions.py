@@ -316,16 +316,17 @@ def test_jira_member_envelope_is_checked_before_first_yield(jira, jira_index):
 
 
 @pytest.mark.parametrize("kind", ["permissions", "members"])
-@pytest.mark.parametrize("existing_target", [False, True])
+@pytest.mark.parametrize("indexed", ["plain", "restricted", "under fixed"])
 def test_jira_changed_comment_visibility_cannot_refresh_stale_content(
-    jira, jira_index, kind, existing_target
+    jira, jira_index, kind, indexed
 ):
-    jira_index.mode = "sync"
+    jira_index.mode = "fixed" if indexed == "under fixed" else "sync"
     jira.issue(101)
     jira.comment(101, 201, "Initially plain.")
-    if existing_target:
+    if indexed == "restricted":
         jira.comment(101, 202, visibility={"type": "group", "identifier": "g1"})
     jira_index.sync()
+    jira_index.mode = "sync"
     cursor = list(jira_index.run(kind))[-1].cursor
     jira.edit_comment(101, 201, visibility={"type": "group", "identifier": "g1"})
     stream = jira_index.run(kind, cursor)
