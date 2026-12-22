@@ -86,13 +86,23 @@ def _file(item, scope: Scope) -> _File | None:
     return _File(identity, name, size, etag, url, updated)
 
 
-def _read(api, session, url, retry, *, redirect=False):
+def _read(api, session, url, retry, size, limit, *, redirect=False):
+    """The bytes of a file listed with `size`, or None when they are over `limit`."""
     api.pages += 1
     if api.pages > _http.MAX_PAGES:
         raise ValueError("invalid_page")
     with _http.response(session, "GET", url) as response:
         if response.status_code == 200:
-            return _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
+            try:
+                data = _http.read_body(response, limit, OverflowError())
+            except OverflowError:
+                return None
+            headers = response.headers
+            chunked = "chunked" in headers.get("Transfer-Encoding", "").lower()
+            # Such a body ends where the connection does, so a cut one looks complete.
+            if not chunked and "Content-Length" not in headers and len(data) != size:
+                raise ValueError("onedrive_size_mismatch")
+            return data
         if not redirect or response.status_code != 302:
             return _http.json_response(response, retry, ValueError, _http.MAX_RESPONSE)
         location = response.headers.get("Location", "")
@@ -101,12 +111,12 @@ def _read(api, session, url, retry, *, redirect=False):
     # Never send Graph credentials, cookies or .netrc credentials to a signed URL.
     with _http.session() as anonymous:
         anonymous.auth = lambda request: request
-        return _read(api, anonymous, location, retry)
+        return _read(api, anonymous, location, retry, size, limit)
 
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
-def _fetch(api, path, *, _retry):
-    return _read(api, api.session, api.origin + path, _retry, redirect=True)
+def _fetch(api, path, size, limit, *, _retry):
+    return _read(api, api.session, api.origin + path, _retry, size, limit, redirect=True)
 
 
 @dataclass(frozen=True)
@@ -130,9 +140,9 @@ def folder_files(api, scope: Scope, document_limit: int) -> Iterator[tuple[_File
             continue
         path = f"{base}/{file.identity}"
         text = "\0"  # Quarantine oversized files and invalid UTF-8.
-        if file.size <= limit:
-            # SharePoint can rewrite a file on download, so its bytes need not match its size.
-            data = _fetch(api, f"{path}/content")
+        # SharePoint can rewrite a file on download, so its bytes need not match its size.
+        data = _fetch(api, f"{path}/content", file.size, limit) if file.size <= limit else None
+        if data is not None:
             if file.name.lower().endswith(FORMATS):
                 text = file_text(file.name, data, limit)
             else:

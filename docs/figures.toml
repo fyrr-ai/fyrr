@@ -245,6 +245,10 @@ texts = [
 ]
 
 [[limit]]
+doc = "docs/connectors/README.md"
+texts = ["A document whose URL is over 4,096 bytes"]
+
+[[limit]]
 doc = "docs/connectors/local-files.md"
 texts = ["over 512 bytes, with a control character", "`file:` URI is over 4,096 bytes"]
 

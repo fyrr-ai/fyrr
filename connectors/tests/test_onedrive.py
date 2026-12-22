@@ -43,6 +43,14 @@ def graph(monkeypatch):
                 return self.send_json(401, {})
             if path not in responses:
                 return self.send_json(404, {})
+            if isinstance(responses[path], tuple):
+                length, body = responses[path]
+                self.send_response_only(200)
+                if length is not None:
+                    self.send_header("Content-Length", str(length))
+                self.end_headers()
+                self.wfile.write(body)
+                return None
             if isinstance(responses[path], str):
                 return self.send_json(
                     302, b"", {"Location": responses[path], "Set-Cookie": "sid=test"}
@@ -113,16 +121,20 @@ def test_direct_files(graph):
 
 def test_invalid_text_and_oversized_files_are_quarantined(graph):
     run, responses, calls = graph
-    for size in (1, testkit.DEFAULT_LIMITS.document_max_bytes + 1):
+    for size, body in (
+        (1, b"\xff"),
+        (1, b"a" * (_http.MAX_RESPONSE + 1)),
+        (testkit.DEFAULT_LIMITS.document_max_bytes + 1, b""),
+    ):
         calls.clear()
         item = {**FILE, "size": size}
-        responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: b"\xff"})
+        responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: body})
         [file] = run().documents[0]["body"]["changes"]
         assert file["sections"][0]["text"] == "\0"
         assert (CONTENT in calls) == (size == 1)
 
 
-def test_reject_incomplete_scan(graph):
+def test_reject_incomplete_scan(graph, monkeypatch):
     run, responses, calls = graph
     for change in (
         {"id": "../other"},
@@ -151,6 +163,13 @@ def test_reject_incomplete_scan(graph):
         responses[ITEM] = {**FILE, **after_download}
         with pytest.raises(ValueError, match=r"^onedrive_(item_invalid|file_changed)$"):
             run("reconcile")
+    responses[ITEM] = FILE
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    # The answer is cut. Without its length, only the listed size can tell.
+    for length, error in ((None, "onedrive_size_mismatch"), (len(BODY), "transport_failure")):
+        responses[CONTENT] = (length, BODY[:-1])
+        with pytest.raises(ValueError, match=f"^{error}$"):
+            run()
 
 
 def test_explicit_folder():
@@ -201,7 +220,8 @@ def test_anonymous_download_redirect(graph, monkeypatch, tmp_path):
 
     def answer(request):
         requests.append(request)
-        return (302, b"", {"Location": signed}) if again else (200, BODY, {})
+        # The body has the listed size: the answer does not give its length.
+        return (302, b"", {"Location": signed}) if again else (200, BODY + b"\n", {})
 
     def session(headers=None):
         opened = original(headers)

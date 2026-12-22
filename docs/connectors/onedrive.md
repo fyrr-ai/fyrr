@@ -119,6 +119,7 @@ subdomain of `sharepoint.com` or `files.1drv.com`, or to the exact host
 After each download it reads the [item metadata](https://learn.microsoft.com/en-us/graph/api/resources/driveitem?view=graph-rest-1.0)
 again. A changed parent, item ID, size or `eTag` stops the scan. The downloaded
 bytes need not match the listed size: SharePoint can rewrite a file on download.
+A download over the size limit goes to quarantine.
 Continuations must stay on the same origin and folder collection. Each folder
 scan allows 100,000 listed items and 10,000 requests including downloads,
 redirects and retries.

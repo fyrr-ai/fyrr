@@ -594,7 +594,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     if any("\0" in section["text"] for section in row["sections"]):
                         continue
                     uri = urlsplit(row["metadata"]["source_uri"])
-                    path = os.fsdecode(unquote_to_bytes(uri.path))
+                    # The probe runs in UTF-8 mode, whatever the locale of this process.
+                    path = unquote_to_bytes(uri.path).decode("utf-8", "surrogateescape")
                     files.append(
                         (
                             path,

@@ -123,6 +123,17 @@ def test_quarantine_respects_utf8_document_and_arrow_batch_limits():
     assert row["sections"][0]["text"] == "Cut ?\n\n?"
 
 
+def test_a_document_without_room_for_its_url_is_skipped(monkeypatch):
+    for length, expected in ((4096, ["a", "b"]), (4097, ["b"])):
+        scan = Scan("b", "b", "b", known={})
+        page = Document("a", "page", "https://example.org/".ljust(length, "a"), "Úvod", "a")
+        others = scan.documents
+        monkeypatch.setattr(scan, "documents", lambda page=page, rest=others: [page, *rest()])
+        changes = [row for batch in scan.content(None) for row in batch.changes.to_pylist()]
+        assert [row["root_id"] for row in changes] == expected
+        assert [root for part in scan.listing(None) for root in part.root_ids] == expected
+
+
 if __name__ == "__main__":
     # Record both reads and the two public outputs for Everystate conformance.
     import json
