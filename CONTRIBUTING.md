@@ -131,7 +131,7 @@ in `youtrack/token` and set the service origin in `settings.api_endpoint`.
 Each authenticated source also needs an `expected` object alongside
 `settings` and `scope`. Set `root_id` to a stable test document and `query`
 to words that retrieve it. Retain one private test record on each test board
-or channel. The workflow never edits hosted records. A missing record,
+or channel. The workflow never edits indexed content. A missing record,
 empty source or failed check fails the job and emits a GitHub Actions error.
 Changing public feeds are reported as observations. The run summary checks
 each configured probe against the live catalog and fails on missing results.
@@ -145,13 +145,19 @@ This does not change remote membership.
 
 Connectors listed in `SYNCED` have a module in `scripts/live_accounts`. It
 removes one reader's access at the provider and restores it on exit. The
-record itself stays the same. Add `--only <provider>` to repeat one check.
+indexed content stays the same. Add `--only <provider>` to repeat one check.
 
 - **Salesforce** deletes and creates the share of one private record for a
   read-only user. The entry also needs a `reader` object with that user's
   `user_id` and `username`. The user signs in with the OAuth JWT bearer flow.
   Replace `salesforce/reader_private_key` and the certificate of the Fyrr
   Reader app before the certificate expires in December 2036.
+- **HubSpot** clears and sets the owner of one company in a developer test
+  account. The reader sees only companies they own. The owner is not indexed, so
+  the revision stays the same. Keep automatic rotation of `hubspot/service_key`
+  off. `hubspot/refresh_token` comes from a user-level app and stays valid while
+  the reader keeps the app installed. The test account expires after 90 days
+  without API calls.
 - **Notion** moves one page between a parent that the reader can open and one
   it cannot. The entry also needs a `parents` object with their page IDs as
   `shared` and `private`. `notion/writer_token` belongs to an internal
