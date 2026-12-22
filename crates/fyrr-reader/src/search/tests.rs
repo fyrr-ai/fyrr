@@ -633,7 +633,13 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
     assert_eq!(search(true).await, search(false).await);
     // WarmCandidates reuses the speculative WAND floor for unrestricted
     // candidate scans and returns the exact same keyed rows as Candidates.
-    let warm_cand = PreparedReader::lexical_lane(
+    let warm_51 =
+        PreparedReader::warm_matches(&dataset, &indexes, &eligible, "beacon flood pad pad", 51)
+            .await
+            .unwrap()
+            .expect("warm floor path taken at window 51");
+    assert_eq!(warm_51.len(), 51);
+    let (warm_cand, warm_fetched, _, _) = PreparedReader::lexical_lane(
         &dataset,
         (&eligible, true),
         None,
@@ -645,8 +651,8 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
     .await
     .unwrap()
     .keys()
-    .unwrap()
-    .0;
+    .unwrap();
+    assert_eq!(warm_fetched, 51);
     let cold_cand = PreparedReader::lexical_lane(
         &dataset,
         (&eligible, true),

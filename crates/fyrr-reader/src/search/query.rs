@@ -682,7 +682,8 @@ impl PreparedReader {
         // hybrid arms. Concurrent execution returns whichever lane fails first.
         let fused_sub_queries = args.members.fusion.is_some();
         let mut lexical_only_arms = Vec::new();
-        let mut dense_or_hybrid_arms = Vec::new();
+        let mut vector_only_arms = Vec::new();
+        let mut hybrid_arms = Vec::new();
         for arm in plan.arms {
             let sub = arm.sub;
             let attribute = sub.vector_attribute.as_deref();
@@ -732,7 +733,7 @@ impl PreparedReader {
                 && one_per_doc
             {
                 depth.clamp(crate::retrieval::RRF_MIN_CANDIDATES, DENSE_CANDIDATES)
-            } else if sub.retrieval.is_none() {
+            } else if sub.retrieval.is_none() && query.is_some() {
                 hybrid_mode.candidate_limits(depth, one_per_doc).0
             } else {
                 DENSE_CANDIDATES
@@ -749,8 +750,10 @@ impl PreparedReader {
             };
             if resolved.vector.is_none() && resolved.query.is_some() {
                 lexical_only_arms.push(resolved);
+            } else if resolved.query.is_none() {
+                vector_only_arms.push(resolved);
             } else {
-                dense_or_hybrid_arms.push(resolved);
+                hybrid_arms.push(resolved);
             }
         }
 
@@ -758,11 +761,11 @@ impl PreparedReader {
         let (start, counters) = (Instant::now(), self.mirror.counters());
         let mask_claims = Arc::new(plan.mask_claims);
 
-        // Run lexical-only sub-query arms sequentially inside one spawned task
-        // alongside the sequential dense/hybrid loop, keeping per-request scan
-        // concurrency bounded to one lexical and one dense lane (as in single
-        // hybrid search) while holding all memory, mask, pin and slot claims
-        // until the task exits on cancellation.
+        // Phase 1: run lexical-only arms sequentially inside one spawned task
+        // concurrently with sequential vector-only arms (at most one lexical
+        // and one dense lane in flight). Phase 2 runs hybrid arms sequentially
+        // afterwards so two lexical lanes never overlap. Tuple drop order
+        // releases memory/mask/pin/reservation before returning the slot.
         let mut lexical_tasks = tokio::task::JoinSet::new();
         if !lexical_only_arms.is_empty() {
             let base_selected = Arc::clone(self.selected_rows());
@@ -804,7 +807,7 @@ impl PreparedReader {
             #[cfg(test)]
             let hooks = self.test_hooks.clone();
             lexical_tasks.spawn(async move {
-                let _claims = (pin?, reservation, slot, response_claim, task_mask_claims);
+                let _claims = (response_claim, task_mask_claims, pin?, reservation, slot);
                 #[cfg(test)]
                 hooks.hybrid_scan.block_once();
                 let mut out = Vec::with_capacity(owned_arms.len());
@@ -849,44 +852,13 @@ impl PreparedReader {
             }
         };
 
-        let run_dense_arms = async {
-            let mut dense_outputs = Vec::with_capacity(dense_or_hybrid_arms.len());
-            for arm in dense_or_hybrid_arms {
+        let run_vector_arms = async {
+            let mut vector_outputs = Vec::with_capacity(vector_only_arms.len());
+            for arm in vector_only_arms {
                 self.current.filter = arm.selection;
                 let attribute = arm.sub.vector_attribute.as_deref();
-                let selected = Arc::clone(self.selected_rows());
-                let unrestricted = self.unrestricted();
-                let lexical_lane = async {
-                    let Some(query) = arm.query else {
-                        return Ok(None);
-                    };
-                    let target = if unrestricted
-                        && arm.predicate.is_none()
-                        && let Some(indexes) = warm_fts.as_deref()
-                    {
-                        LexicalTarget::WarmCandidates(arm.lexical_k, indexes)
-                    } else {
-                        LexicalTarget::Candidates(arm.lexical_k)
-                    };
-                    Self::lexical_lane(
-                        &dataset,
-                        (&selected, unrestricted),
-                        arm.predicate.as_deref(),
-                        query,
-                        &text,
-                        None,
-                        target,
-                    )
-                    .await?
-                    .keys()
-                    .map(Some)
-                };
-                let dense_lane = async {
-                    let Some(vector) = &arm.vector else {
-                        return Ok(Vec::new());
-                    };
+                let dense_rows = if let Some(vector) = &arm.vector {
                     if attribute.is_none() {
-                        // Here routing overlaps the lexical lane.
                         let route_start = Instant::now();
                         self.route_dense(arm.dense_k).await?;
                         Self::stage_time(&mut telemetry, "admission", route_start);
@@ -900,25 +872,80 @@ impl PreparedReader {
                         &mut telemetry,
                     )
                     .await?
-                    .keys()
+                    .keys()?
+                } else {
+                    Vec::new()
                 };
-                // A failed lexical lane answers first, as when it ran alone
-                // first, and stops the dense lane, a stalled walk included.
-                let (lexical_rows, dense_rows) = tokio::try_join!(lexical_lane, async {
-                    Ok::<_, ReaderError>(dense_lane.await)
-                })?;
-                dense_outputs.push((
+                vector_outputs.push((
                     arm.index,
                     arm.sub.limit as usize,
                     arm.sub.retrieval,
-                    dense_rows?,
-                    lexical_rows,
+                    dense_rows,
+                    None,
                 ));
             }
-            Ok::<_, ReaderError>(dense_outputs)
+            Ok::<_, ReaderError>(vector_outputs)
         };
 
-        let (lexical_done, dense_done) = tokio::try_join!(drain_lexical, run_dense_arms)?;
+        let (lexical_done, mut dense_done) = tokio::try_join!(drain_lexical, run_vector_arms)?;
+
+        for arm in hybrid_arms {
+            self.current.filter = arm.selection;
+            let attribute = arm.sub.vector_attribute.as_deref();
+            let selected = Arc::clone(self.selected_rows());
+            let unrestricted = self.unrestricted();
+            let lexical_lane = async {
+                let Some(query) = arm.query else {
+                    return Ok(None);
+                };
+                let target = if unrestricted
+                    && arm.predicate.is_none()
+                    && let Some(indexes) = warm_fts.as_deref()
+                {
+                    LexicalTarget::WarmCandidates(arm.lexical_k, indexes)
+                } else {
+                    LexicalTarget::Candidates(arm.lexical_k)
+                };
+                Self::lexical_lane(
+                    &dataset,
+                    (&selected, unrestricted),
+                    arm.predicate.as_deref(),
+                    query,
+                    &text,
+                    None,
+                    target,
+                )
+                .await?
+                .keys()
+                .map(Some)
+            };
+            let dense_lane = async {
+                let Some(vector) = &arm.vector else {
+                    return Ok(Vec::new());
+                };
+                if attribute.is_none() {
+                    // Here routing overlaps the lexical lane.
+                    let route_start = Instant::now();
+                    self.route_dense(arm.dense_k).await?;
+                    Self::stage_time(&mut telemetry, "admission", route_start);
+                }
+                self.dense_attribute(attribute, vector, arm.dense_k, false, None, &mut telemetry)
+                    .await?
+                    .keys()
+            };
+            // A failed lexical lane answers first, as when it ran alone
+            // first, and stops the dense lane, a stalled walk included.
+            let (lexical_rows, dense_rows) = tokio::try_join!(lexical_lane, async {
+                Ok::<_, ReaderError>(dense_lane.await)
+            })?;
+            dense_done.push((
+                arm.index,
+                arm.sub.limit as usize,
+                arm.sub.retrieval,
+                dense_rows?,
+                lexical_rows,
+            ));
+        }
         self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
 
         let (stage, counters) = (Instant::now(), self.mirror.counters());

@@ -716,8 +716,10 @@ an array next to another attribute is `invalid_argument` until a newer Lance
 allows it.
 
 If one array fills the first fetch, the next fetch skips that row and keeps
-its best score. The text lane makes at most four fetches for 200 candidates.
-The largest window holds 4,096 entries, including the rows already kept.
+its best score. The text lane makes at most four fetches for its candidate
+window, scaling with the window size (up to 4,096 entries for 200 candidates,
+or 1,024 entries when hybrid RRF or fused `sub_queries` use a 50-candidate
+window), including the rows already kept.
 If several large arrays or equal scores exhaust all four fetches, some
 matches may still be missing. The response reports this in
 `telemetry.lexical_tie_bound_hits`.
