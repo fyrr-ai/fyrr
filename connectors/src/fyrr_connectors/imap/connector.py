@@ -7,12 +7,15 @@ from collections.abc import Iterator
 from email import policy
 from email.message import MIMEPart
 from email.parser import BytesParser
+from itertools import pairwise
 from urllib.parse import quote
 
 from .._delegated import DelegatedSnapshot
 from .._html import text
 from .._snapshot import MAX_ENTRIES, Document
 from .config import Scope, Settings
+
+MAX_BYTES = 16 << 20
 
 
 class _Session(imaplib.IMAP4_SSL):
@@ -26,7 +29,7 @@ class _Session(imaplib.IMAP4_SSL):
 
     def read(self, size: int) -> bytes:
         # imaplib calls read for literals before returning the FETCH result.
-        if not self.expect_body or size > 16 << 20:
+        if not self.expect_body or size > MAX_BYTES + 1:
             # There is no command boundary to log out at with an unread literal.
             self.state = "LOGOUT"
             self.shutdown()
@@ -39,34 +42,45 @@ def _number(value: bytes) -> bool:
     return bool(re.fullmatch(rb"[1-9][0-9]{0,9}", value)) and int(value) <= 0xFFFFFFFF
 
 
-def _uids(client, count: int) -> list[bytes]:
-    match client.checked(client.uid("SEARCH", None, "ALL")):
+def _uids(client, *criteria) -> list[bytes]:
+    match client.checked(client.uid("SEARCH", None, *criteria)):
         case "OK", [bytes(result)]:
             ids = result.split(b" ") if result else []
-            if len(ids) == count and len(set(ids)) == count and all(map(_number, ids)):
+            if len(set(ids)) == len(ids) and all(map(_number, ids)):
                 return sorted(ids, key=int)
     raise ValueError("imap_search_invalid")
 
 
-def _fetch(client, uid: bytes, sequence: int) -> bytes | None:
+def _fetch(client, uid: bytes) -> bytes | None:
     client.expect_body = True
-    match client.checked(client.uid("FETCH", uid, "(UID FLAGS BODY.PEEK[])")):
-        case "OK", [(bytes(header), bytes(raw)), bytes(tail)]:
+    # One byte over the limit tells a message that is too large.
+    parts = f"(UID FLAGS BODY.PEEK[]<0.{MAX_BYTES + 1}>)"
+    status, answer = client.checked(client.uid("FETCH", uid, parts))
+    # Among the answers can be new flags of any message, without a literal.
+    bodies = [pair for pair in pairwise(answer) if isinstance(pair[0], tuple)]
+    if not any(body for (_, body), _ in bodies):
+        # The answers for a message that is gone. NOOP lets the server say so.
+        # A message that is still there can be empty.
+        client.checked(client.noop())
+        if not _uids(client, "UID", uid):
+            return None
+    match status, bodies:
+        case "OK", [((bytes(header), bytes(raw)), bytes(tail))]:
             pass
         case _:
             raise ValueError("imap_fetch_invalid")
     # Servers can put UID and FLAGS before or after the body literal.
-    marker = b"BODY[] {" + str(len(raw)).encode() + b"}"
+    marker = b"BODY[]<0> {" + str(len(raw)).encode() + b"}"
     if not header.upper().endswith((b" " + marker, b"(" + marker)):
         raise ValueError("imap_fetch_invalid")
     fields = header[: -len(marker)].rstrip() + tail
     identity = b"UID " + uid
     flags = rb"FLAGS \(([^()]*)\)"
     attrs = identity + b" " + flags + b"|" + flags + b" " + identity
-    found = re.fullmatch(rb"([1-9][0-9]*) \( *(?:" + attrs + rb")\)", fields, re.I)
-    if not found or found[1] != str(sequence).encode():
+    found = re.fullmatch(rb"[1-9][0-9]* \( *(?:" + attrs + rb")\)", fields, re.I)
+    if not found:
         raise ValueError("imap_fetch_invalid")
-    values = found[2] if found[2] is not None else found[3]
+    values = found[1] if found[1] is not None else found[2]
     if {b"\\draft", b"\\deleted"}.intersection(values.lower().split()):
         return None
     return raw
@@ -97,7 +111,9 @@ def _body(part: MIMEPart) -> tuple[str, str] | None:
 
 
 def _render(raw: bytes) -> tuple[str, str]:
-    # Only a complete, verified FETCH can become a quarantined document.
+    # The FETCH was verified: a message too large or not readable is quarantined.
+    if len(raw) > MAX_BYTES:
+        return "(No subject)", "\0"
     try:
         message = BytesParser(policy=policy.strict).parsebytes(raw)
         title = str(message.get("Subject", "")).strip() or "(No subject)"
@@ -149,13 +165,17 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
                     raise ValueError("imap_mailbox_invalid")
             case _:
                 raise ValueError("imap_mailbox_invalid")
-        client.response("EXISTS")  # Any further count is a concurrent update.
         settings = self.context.settings
         host = f"{settings.host.lower()}:{settings.port}"
         folder = quote(mailbox, safe="")
-        ids = _uids(client, int(count))
-        for sequence, uid in enumerate(ids, 1):
-            raw = _fetch(client, uid, sequence)
+        ids = _uids(client, "ALL")
+        if len(ids) < int(count):
+            # Right only if as many were deleted meanwhile. NOOP lets the server say so.
+            client.checked(client.noop())
+            if len(ids) + len(client.untagged_responses.get("EXPUNGE", [])) < int(count):
+                raise ValueError("imap_search_invalid")
+        for uid in ids:
+            raw = _fetch(client, uid)
             if raw is None:
                 continue
             title, content = _render(raw)
@@ -166,9 +186,5 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
                 title=title,
                 text=content,
             )
-        if (
-            _uids(client, int(count)) != ids
-            or {"EXISTS", "EXPUNGE", "FETCH", "UIDVALIDITY", "UIDNOTSTICKY"}
-            & client.untagged_responses.keys()
-        ):
+        if {"UIDVALIDITY", "UIDNOTSTICKY"} & client.untagged_responses.keys():
             raise ValueError("imap_mailbox_changed")
