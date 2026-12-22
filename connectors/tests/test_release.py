@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import textwrap
@@ -42,6 +43,15 @@ docker() {
   fi
 }
 """
+
+
+def test_the_release_grants_ci_every_permission_its_jobs_request():
+    """GitHub refuses to start a workflow that calls a job asking for more."""
+    release, ci = (
+        re.findall(r"(?m)^    permissions:\n((?:      .+\n)+)", path.read_text())
+        for path in (WORKFLOW, WORKFLOW.with_name("ci.yml"))
+    )
+    assert set("".join(ci).splitlines()) <= set(release[0].splitlines())
 
 
 @pytest.mark.parametrize(

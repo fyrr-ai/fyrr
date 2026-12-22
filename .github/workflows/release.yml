@@ -48,11 +48,12 @@ env:
 jobs:
   ci:
     if: ${{ github.event_name == 'push' || inputs.ci }}
-    # ci.yml's `rows-result` reads the jobs of its run; a called workflow gets
-    # no permission its caller lacks.
+    # Every permission a job of ci.yml asks for: GitHub refuses to start a
+    # workflow that calls one asking for more than its caller grants.
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     # The documented local form; actionlint rejects the `$/` form.
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
     with:
