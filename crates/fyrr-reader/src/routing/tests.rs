@@ -238,6 +238,41 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
     assert_eq!(full_order, no_cache_order);
     assert_eq!(full_d, no_cache_d);
     drop(full64);
+    // A concurrent query that loses `filling.try_lock()` in the full-budget tier
+    // still computes f32 norms rather than locking in f16 norms for the generation.
+    let contended64 = std::sync::Arc::new(CachedCentroids::default());
+    let fill_guard = contended64.filling.lock().unwrap();
+    let (contended_order, contended_d, _) = centroid_order(
+        &centers64,
+        q64_arr.as_ref(),
+        true,
+        Some(CentroidCache {
+            budget: total64_bytes,
+            pool: None,
+            cached: &contended64,
+        }),
+        2,
+    )
+    .unwrap()
+    .into_sorted();
+    drop(fill_guard);
+    assert!(!contended64.has_values());
+    assert_eq!(contended_order, no_cache_order);
+    assert_eq!(contended_d, no_cache_d);
+    let expected_f32_norms: Vec<f32> = centers64
+        .values()
+        .as_any()
+        .downcast_ref::<Float16Array>()
+        .unwrap()
+        .values()
+        .to_f32_vec()
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .map(|row| lance_linalg::distance::norm_l2(row))
+        .collect();
+    assert_eq!(contended64.norms.get().unwrap(), &expected_f32_norms);
+    drop(contended64);
     // A matrix paid strictly by `budget` holds no pool permits and survives reclaim.
     let budget_cached = std::sync::Arc::new(CachedCentroids::default());
     let cache = CentroidCache {

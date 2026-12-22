@@ -346,21 +346,25 @@ fn widened_distances<const USE_ARROW: bool>(
             }
         }
     }
-    let cached_guard = cache.as_ref().map(|cache| {
-        cache
+    let cached_guard = cache.as_ref().and_then(|cache| {
+        let guard = cache
             .cached
             .values
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .is_some_and(|matrix| matrix.values.len() == values.len())
+            .then_some(guard)
     });
     let cached_slice = cached_guard
         .as_deref()
         .and_then(Option::as_ref)
-        .map(|matrix| matrix.values.as_slice())
-        .filter(|slice| slice.len() == values.len());
+        .map(|matrix| matrix.values.as_slice());
     // Match `main`'s norm kernel per budget tier: f32 norms when both values
-    // and norms fit `cache.budget`, and f16 norms otherwise so routing order
-    // never shifts with permit availability.
+    // and norms fit `cache.budget` (even if a concurrent fill is still in
+    // progress), and f16 norms otherwise so routing order never shifts with
+    // permit availability or thread timing.
     let cached_norms = cosine_routing
         .then_some(cache.as_ref())
         .flatten()
@@ -368,8 +372,20 @@ fn widened_distances<const USE_ARROW: bool>(
         .map(|cache| {
             let fits_budget = norms_bytes.saturating_add(values_bytes) <= cache.budget;
             cache.cached.norms.get_or_init(|| {
-                if fits_budget && let Some(cached) = cached_slice {
-                    cached.chunks_exact(dim).map(norm_l2).collect()
+                if fits_budget {
+                    if let Some(cached) = cached_slice {
+                        cached.chunks_exact(dim).map(norm_l2).collect()
+                    } else {
+                        let mut row_buf = vec![0.0f32; dim];
+                        values
+                            .values()
+                            .chunks_exact(dim)
+                            .map(|row| {
+                                row.convert_to_f32_slice(&mut row_buf);
+                                norm_l2(&row_buf)
+                            })
+                            .collect()
+                    }
                 } else {
                     values.values().chunks_exact(dim).map(norm_l2).collect()
                 }

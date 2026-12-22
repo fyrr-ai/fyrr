@@ -296,6 +296,13 @@ pub(crate) struct VectorRoots {
     /// [`row_masks::SegmentTable::add`]): every grant then walks by row.
     pub(crate) table: tokio::sync::OnceCell<Option<Arc<Vec<row_masks::SegmentTable>>>>,
 }
+impl Drop for VectorRoots {
+    fn drop(&mut self) {
+        // Release any reclaimable centroid permit while strong references still
+        // exist so a concurrent reclaim never sees a dead Weak before Drop runs.
+        self.centroids.evict();
+    }
+}
 impl std::ops::Deref for VectorRoots {
     type Target = Vec<Arc<dyn VectorIndex>>;
     fn deref(&self) -> &Self::Target {
