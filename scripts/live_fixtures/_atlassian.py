@@ -50,10 +50,11 @@ def license_key(product):
 
 @contextmanager
 def server(work, product, image, port, **env):
-    """Yield the server's address and a password for its administrator."""
+    """Yield the server's address, a password for its administrator and the license key."""
     # Downloading the server already accepts the Atlassian Customer Agreement.
     if os.environ.get("FYRR_ACCEPT_ATLASSIAN_DC_TERMS") != "1":
         raise PermissionError(f"{product} requires consent to the Atlassian terms")
+    key = license_key(product)
     password = secrets.token_hex(24)
     with ExitStack() as cleanup:
         network = docker("network", "create", f"fyrr-atlassian-{work.name}")
@@ -79,7 +80,7 @@ def server(work, product, image, port, **env):
             ATL_JDBC_URL="jdbc:postgresql://127.0.0.1:5432/postgres",
             ATL_JDBC_USER="postgres",
             ATL_JDBC_PASSWORD=password,
-            ATL_LICENSE_KEY=license_key(product),
+            ATL_LICENSE_KEY=key,  # Jira ignores it and asks in its setup wizard.
             **env,
         )
-        yield "http://" + docker("port", db, f"{port}/tcp"), password
+        yield "http://" + docker("port", db, f"{port}/tcp"), password, key
