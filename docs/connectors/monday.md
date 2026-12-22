@@ -48,8 +48,8 @@ It does not request updates, attachments, mirrored values or separate subitem
 boards. Use boards where `items_count` matches the active items available
 to the account. GraphQL errors even with HTTP 200, repeated cursors,
 inconsistent counts, missing columns or unexpected column types stop the scan.
-Previously indexed items may stay visible until two complete scans agree on
-the remaining IDs and the writer commits the deletion.
+Previously indexed items may stay visible until two complete scans miss
+them and the writer commits the deletion.
 
 ## Synchronized access
 

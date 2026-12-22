@@ -58,7 +58,7 @@ pass, including skipped messages. The response limit is
 16 MiB per request. A scan allows up to 10,000 requests including retries.
 
 A message that disappears, becomes private or loses all text is removed
-after two complete scans agree on the remaining IDs and the writer commits.
+after two complete scans leave it out and the writer commits.
 Failed scans can leave older messages searchable.
 
 ## Synchronized access

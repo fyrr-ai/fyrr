@@ -68,7 +68,7 @@ Files exceeding the response limit or `writer.document_max_bytes` enter
 quarantine without a download. A content sync retains the last good revision.
 
 A missing file or one containing only whitespace disappears after two
-complete scans agree on the root IDs and the writer commits.
+complete scans leave it out and the writer commits.
 
 The document contains the filename followed by the original text, including
 Markdown syntax. The title is the filename, `project` is the folder and the

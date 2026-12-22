@@ -44,8 +44,8 @@ section ID as `project`, and update time.
 
 Missing visibility information, a section or locale mismatch, or invalid
 pagination fails the content scan. A previously indexed article can remain visible
-after it becomes restricted or is removed. Deletion requires two successful
-scans that agree on the remaining document IDs.
+after it becomes restricted or is removed. Deletion requires two complete
+scans that both leave it out.
 
 ## Support tickets
 
@@ -88,7 +88,7 @@ ticket and use its ID as the project. Deleted and entirely private tickets
 are skipped. A missing visibility flag, conflicting comment ID or a ticket
 marked public without any public comment fails the scan. In fixed mode,
 removed replies and tickets can remain searchable
-until two complete scans agree on the remaining IDs and the writer publishes
+until two complete scans miss them and the writer publishes
 the deletion.
 
 ## Synchronized access

@@ -57,8 +57,8 @@ Nested values, unexpected or missing fields, a mismatched object or ID
 and incomplete responses fail the scan before it emits any records.
 
 Salesforce can return a null entry for an invalid or inaccessible record.
-fyrr treats that entry as absent. Two complete scans must agree on the
-visible IDs before deletion. Previously indexed records can remain readable
+fyrr treats that entry as absent. Two complete scans must both miss a
+record before its deletion. Previously indexed records can remain readable
 until a successful sync removes them.
 
 ## Synchronized access

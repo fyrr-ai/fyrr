@@ -63,7 +63,7 @@ conflicting encoding declarations, unclosed hidden elements,
 empty body text, redirects and HTTP errors including 404 stop the scan.
 Remove obsolete paths from the scope. Earlier copies can remain searchable
 until content sync or reconciliation confirms deletion with two complete
-scans that agree on the set of indexable paths.
+scans that both leave the page out.
 
 ## Synchronized access
 

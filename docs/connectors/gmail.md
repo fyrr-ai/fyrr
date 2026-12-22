@@ -87,7 +87,7 @@ The scan fails if it exceeds the request limit, the label is missing, the
 account or message does not match, an ID repeats or a page is malformed. Pagination
 follows the returned page tokens. The result count is an estimate. An empty
 label needs an explicit zero estimate and no continuation. Content sync
-deletes missing messages only after two scans agree on the remaining IDs.
+deletes a message only after two complete scans miss it.
 Reconciliation also checks the listing twice.
 
 ## Synchronized access

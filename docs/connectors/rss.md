@@ -59,8 +59,8 @@ combined, and namespace URIs of up to 512 characters.
 Malformed XML, missing or duplicate item IDs and items without a title or
 body stop the scan. Earlier copies can remain searchable. A date that is
 invalid or has no usable time zone, such as `CET`, is left out. Content sync
-and reconciliation confirm deletions only after two complete reads with
-matching sets of IDs. Two matching reads of a valid empty feed remove all
+and reconciliation delete an item only after two complete reads that
+both miss it. Two reads of a valid empty feed remove all
 documents for this source.
 
 ## Synchronized access

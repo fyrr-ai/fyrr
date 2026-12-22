@@ -1509,6 +1509,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   topic (`discourse`), a hidden description (`jira-dc`), a file uploaded in the
   web portal (`zoom`) and, in `rss`, a date in `-0000` or a zone such as `CET`, a
   long `guid` or a long link.
+- A source that changes during every sync no longer fails with
+  `unstable_snapshot`. Its deleted documents stayed searchable, and up to 255 of
+  its new and changed ones never arrived. A document is now deleted when two
+  complete scans both miss it, even if the scans differ otherwise, and changes
+  are handed over before the second scan. This concerns every connector except
+  `github`, `google-drive`, `jira`, `local-files`, `notion` and `slack`.
 - Snapshot connectors now compare update times in UTC. Readers in other time
   zones can receive access to the same revision. Documents previously indexed
   with a nonzero offset get a new revision once. For synchronized access, run

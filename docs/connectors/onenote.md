@@ -65,7 +65,7 @@ and modification timestamp again. A mismatch, incomplete HTML response
 or redirect stops the scan. Each section scan allows 10,000 requests
 including downloads and retries, with a limit of 16 MiB per response.
 Pages moved out of the section or deleted disappear after two complete
-scans with matching root IDs and a writer commit.
+scans that both miss them and a writer commit.
 
 ## Synchronized access
 

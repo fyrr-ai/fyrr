@@ -217,8 +217,6 @@ def test_public_revisions(wiki):
         assert [user.id for user in members.users] == users
     assert all(auth is None and cookie is None for _, _, _, auth, cookie in calls)
 
-    missing = [first, views["missing"]]
-    with pytest.raises(ValueError, match="unstable_snapshot"):
-        next(source([*missing, first, views["original"]], known).content(None))
-    [change] = next(source(missing * 2, known).content(None)).changes.to_pylist()
+    missing = [first, views["missing"]] * 2
+    [change] = next(source(missing, known).content(None)).changes.to_pylist()
     assert (change["op"], change["root_id"]) == ("delete", four)

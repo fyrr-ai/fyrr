@@ -73,8 +73,8 @@ blobs before indexing them. Partial responses or unexpected compression
 during a download stop the scan.
 Each account has a limit of 16 MiB per response, 10,000 requests including
 retries and 100,000 listed blobs per pass. Each page and each download
-counts as one request. Deletion requires two complete scans that agree
-on the remaining IDs and a writer commit.
+counts as one request. Deletion requires two complete scans that both
+miss the blob and a writer commit.
 
 Invalid UTF-8 and oversized documents go to quarantine. Blobs larger than
 either the response limit or `writer.document_max_bytes` go there without a

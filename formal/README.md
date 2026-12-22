@@ -93,7 +93,7 @@ It cannot prove equivalence, cover every interleaving or establish progress.
 | [NamespaceCopy](NamespaceCopy.tla) | An expired copy overwrites or releases its successor's claim, publishes after takeover, or replaces a creator's head. | [CopyClaimGuard and publish_copied_head](../crates/fyrr-writer/src/commit/copy.rs), [copy tests](../crates/fyrr/tests/dense_path/namespace_copy.rs) |
 | [Revocation](Revocation.tla) | A pinned request discloses a row or a row-dependent error after the reader has observed a revoke, a missing head or a replacement. | [authorization](../crates/fyrr-reader/src/search/authorization.rs), [delivery](../crates/fyrr-reader/src/serve/request.rs), [row revocation](../crates/fyrr/tests/dense_path/incremental/rights.rs), [tool results and errors](../crates/fyrr/tests/dense_path/tools.rs) |
 | [Purge](Purge.tla) | A cleanup releases its fence early, removes an object of the replacement or clears a newer fence. | [namespace lifecycle](../crates/fyrr-writer/src/commit/namespace.rs), [deletion tests](../crates/fyrr/tests/dense_path/namespace_delete.rs) |
-| [SourceScan](SourceScan.tla) | A provider deletes an ID or completes a listing after an incomplete scan or a disagreement between scans. | [Snapshot](../connectors/src/fyrr_connectors/_snapshot.py), [scan and replay tests](../connectors/tests/test_snapshot.py) |
+| [SourceScan](SourceScan.tla) | A provider deletes an ID or completes a listing after an incomplete scan, or deletes an ID that one of the two scans found. | [Snapshot](../connectors/src/fyrr_connectors/_snapshot.py), [scan and replay tests](../connectors/tests/test_snapshot.py) |
 | [VerifiedAccess](VerifiedAccess.tla) | A permission check opens a different revision or a replacement inherits earlier readers. | [Row permissions](../crates/fyrr-writer/src/apply/row_state.rs), [writer trace](../crates/fyrr/tests/dense_path/incremental/replay.rs) |
 | [SyncReplay](SyncReplay.tla) | A cursor outruns durable data, recovery skips a change or stalls, content passes a pending revoke, or replay restores pre-delete access. | [cursor recovery](../crates/fyrr-writer/src/sync_lease.rs), [chain classification](../crates/fyrr-writer/src/commit/chain.rs), [watermarks](../crates/fyrr/tests/dense_path/incremental/watermark.rs), [replay tests](../crates/fyrr/tests/dense_path/incremental/replay.rs) |
 
@@ -148,9 +148,9 @@ It cannot prove equivalence, cover every interleaving or establish progress.
   for different representations and a trustworthy credential binding.
   It does not model provider APIs, network errors or account ownership.
 - **SourceScan** starts with two known IDs. Each scan can see either ID,
-  repeat one or fail. Only two successful, matching sets justify removal.
-  The source can omit the same ID twice. This model checks agreement,
-  without assuming the upstream lists are accurate or atomic.
+  repeat one or fail. Only an ID that two successful scans both miss is
+  removed. The source can omit the same ID twice. The model does not
+  assume that the upstream lists are accurate or atomic.
 - **SyncReplay** follows three logical changes of one document and one
   cursor loss. A replayable source supplies outstanding changes again.
   One permissions chain can break and heal. A grant after deletion is fresh

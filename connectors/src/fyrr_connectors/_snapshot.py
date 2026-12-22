@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import KW_ONLY, asdict, dataclass, replace
 from datetime import datetime
 from uuid import uuid4
@@ -33,6 +33,8 @@ from .validate import (
 )
 
 MAX_ENTRIES = 100_000
+# A replaced document stays in the index until two walks miss it.
+MAX_KNOWN = 2 * MAX_ENTRIES
 
 
 @dataclass(frozen=True)
@@ -105,7 +107,8 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         return roots
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
-        roots = consistent_read(self._roots, attempts=2, error="unstable_snapshot")
+        # As in `_deletes`, only the documents that two walks miss are gone.
+        roots = self._roots() | self._roots()
         yield from self.listing_batches(cursor, sorted(roots), lambda: True)
 
     def _document_change(self, doc: Document) -> Upsert:
@@ -116,31 +119,26 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             return replace(change, permission_revision="fyrr:require-proof:v1")
         return change
 
-    def _changes(self) -> Iterator[Upsert | Delete]:
-        known = self.context.all_revisions(MAX_ENTRIES, ValueError("revision_limit"))
-        seen: set[str] = set()
+    def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         for doc in self._scan(seen):
             change = self._document_change(doc)
             if known.get(doc.root_id) != change.source_revision:
                 yield change
 
-        # No deletion from a partial walk or from a shifting page boundary.
-        missing = sorted(known.keys() - seen)
-        if missing:
-            if self._roots() != seen:
-                raise ValueError("unstable_snapshot")
+    def _deletes(self, missing: set[str]) -> Iterator[Delete]:
+        # A walk can miss a document, as when a page boundary shifts under it, and the source
+        # can change between two walks. Only the documents that both miss are gone.
+        if missing and (gone := sorted(missing - self._roots())):
             # A pending delete has no live revision.
             lookup = self.context.lookup_revisions
             if lookup is None:
                 raise ValueError("revision_view_unavailable")
-            live = lookup(missing)
-            for root in missing:
-                if root in live:
-                    yield Delete(root_id=root)
+            live = lookup(gone)
+            yield from (Delete(root_id=root) for root in gone if root in live)
 
-    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+    def _batches(self, changes: Iterable[Upsert | Delete]) -> Iterator[ContentBatch]:
         batcher = ContentBatcher(self.context.limits)
-        for change in self._changes():
+        for change in changes:
             row = batcher.encode(change)
             if batcher.oversized(row) and isinstance(change, Upsert):
                 row = batcher.encode(replace(change, sections=[Section(text="\0")]))
@@ -151,6 +149,13 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                 yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
         if batcher:
             yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
+
+    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        seen: set[str] = set()
+        # The new and changed documents go out before the second walk, which can fail.
+        yield from self._batches(self._upserts(known, seen))
+        yield from self._batches(self._deletes(known.keys() - seen))
 
 
 @dataclass(frozen=True)
@@ -204,7 +209,7 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         return checked
 
     def _confirmed_access(self) -> dict[str, Grant]:
-        self._known = self.context.all_revisions(MAX_ENTRIES, ValueError("revision_limit"))
+        self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
         return consistent_read(self._checked_access, attempts=2, error="unstable_permissions")
 
     def permissions(self, cursor: str | None) -> Iterator[PermissionBatch]:

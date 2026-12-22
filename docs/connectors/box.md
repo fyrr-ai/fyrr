@@ -70,8 +70,8 @@ and oversized files enter quarantine. A content sync retains the last good
 revision. A successful permission sync can revoke access to it.
 
 A file that moves out of scope, changes to an unsupported extension or
-contains only whitespace disappears after two complete scans with matching
-root IDs and a writer commit.
+contains only whitespace disappears after two complete scans that both
+leave it out and a writer commit.
 
 ## PDF and Office files
 

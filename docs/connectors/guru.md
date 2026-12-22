@@ -50,7 +50,7 @@ in pages of up to 50. Only a [pagination link](https://developer.getguru.com/doc
 to the same origin and search path with a single token can continue the
 scan. Guru signals completion by omitting the Link header. A malformed
 link, repeated token, empty continuation page or duplicate card ID fails
-the scan. Deletions require two complete scans with matching card IDs and
+the scan. Deletion requires two complete scans that both miss the card and
 a writer commit. A failed scan can leave older content searchable.
 
 ## Synchronized access

@@ -65,7 +65,7 @@ are case-insensitive. Subfolders, symlinks and files requiring export are
 excluded. The downloaded file's ID, parent path, name, revision and byte
 count must match the listing. A mismatch stops the scan. Moves out of the folder, deletions
 and files with no usable text remove the previous document after two
-complete scans agree on the remaining IDs and the writer commits.
+complete scans leave it out and the writer commits.
 
 The response limit is 16 MiB per request. A scan allows up to 10,000 requests including retries.
 Each folder page and each download counts as a request. Each account can

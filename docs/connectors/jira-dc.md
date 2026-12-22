@@ -55,7 +55,7 @@ It accepts up to 100,000 issues without a security level. Pages contain up to
 fails if that issue changed or moved. Search warnings, unexpected response
 fields, missing or changing totals, partial pages, duplicate IDs and project
 mismatches also fail the scan. A deleted, moved or newly secured issue may
-stay visible until two complete scans agree on the remaining IDs and the
+stay visible until two complete scans miss it and the
 writer publishes the deletion.
 
 ## Synchronized access

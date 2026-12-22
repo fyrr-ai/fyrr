@@ -70,7 +70,7 @@ an empty, blank, null or duplicate key, or a root ID exceeding 512 bytes
 fails the scan. Normal document size limits still apply. Use a narrower
 view if these limits are exceeded. Losing access to the relation fails
 the scan. Rows hidden by a policy or view filter can be removed after two
-matching scans. Previously published data remains readable until changes
+complete scans without them. Previously published data remains readable until changes
 are committed.
 
 ## Synchronized access

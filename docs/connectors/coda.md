@@ -55,8 +55,8 @@ Each request asks for the latest document version. After an edit, the
 snapshot catches up. Retry the sync after the update. Edits can still occur
 between requests. A stale-version error, ambiguous visibility, missing
 line text, mismatched API link or broken pagination fails the scan. Previously
-indexed content can remain searchable after a failed scan. Deletions
-require two complete scans with matching page IDs and a writer commit.
+indexed content can remain searchable after a failed scan. Deletion
+requires two complete scans that both miss the page and a writer commit.
 
 A scan allows up to 10,000 requests including retries, 100,000 pages per
 document and 100,000 lines per page. The byte limit is

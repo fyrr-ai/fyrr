@@ -54,7 +54,7 @@ when the calendar itself is private.
 Each pass starts at the beginning and follows page tokens through empty
 pages. The final page must contain a sync token. A failed scan can leave
 older events searchable. Disappearing events, including newly private
-events, require two complete scans with matching root IDs and a writer
+events, require two complete scans that both miss them and a writer
 commit for deletion. Each pass allows up to 100,000 events including
 skipped entries. The response limit is
 16 MiB per request. A scan allows up to 10,000 requests including retries.

@@ -112,7 +112,7 @@ and last modification time.
   mismatch fails the scan.
 - Each scan requests up to 50 posts per page and makes at least one
   additional request per included post, even when it has no replies.
-  Prefer small channels. Deletion requires two complete scans that agree
-  on the missing IDs. A permissions sync can revoke access sooner.
+  Prefer small channels. Deletion requires two complete scans that both
+  miss the post. A permissions sync can revoke access sooner.
 
 Each scan has a budget of 10,000 requests including retries. Leave room for channel membership, message pages and a separate replies request per root post.

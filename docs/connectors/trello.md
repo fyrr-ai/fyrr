@@ -50,7 +50,7 @@ excludes cards in archived lists. Each pass reads the board and, if open,
 its visible cards. The connector rejects responses of 1,000 cards or more
 because it cannot confirm the list is complete. A pagination link, a partial
 response, a duplicate card ID or a card from another board also fails the
-scan. Deleting missing cards requires two matching complete sets of IDs and
+scan. Deletion requires two complete scans that both miss the card and
 a writer commit. A closed board counts as an empty set. A failed board read
 can leave previously indexed content searchable.
 

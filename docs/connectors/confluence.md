@@ -60,9 +60,9 @@ the final page. It must match the configured site with its `/wiki` path.
 Only the [pagination cursor](https://developer.atlassian.com/cloud/confluence/rest/v2/intro/)
 is reused from a next link. Conflicting cursors or an unreadable space
 abort the scan. A missing or malformed document body also aborts the
-scan. Two complete scans must agree on the page IDs before
-fyrr deletes a page that disappeared, was archived or became invisible
-to the service account.
+scan. Two complete scans must both miss a page that
+disappeared, was archived or became invisible to the service account
+before fyrr deletes it.
 
 ## Page permissions
 

@@ -128,5 +128,5 @@ Graph reports the version visible to the token. If that version is a draft,
 a checkout or a minor version, the connector skips the page even if an older
 published version exists. It does not retrieve version history or independently
 verify approval or scheduling. A skipped or unpublished page can disappear from
-fyrr after two complete scans with matching root IDs and a writer commit.
+fyrr after two complete scans that both leave it out and a writer commit.
 The same rule applies to removed or empty files.

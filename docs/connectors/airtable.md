@@ -61,7 +61,7 @@ Each sync [lists records](https://airtable.com/developers/web/api/list-records)
 in pages of 100. Account for other sources using the same
 [base quota](https://support.airtable.com/articles/7735693959-managing-api-call-limits-in-airtable).
 Unexpected fields, malformed records or broken pagination abort the scan.
-Two complete scans must agree on the record IDs before deletion. Previously
+Two complete scans must both miss a record before its deletion. Previously
 indexed records can remain readable until a successful sync removes them.
 
 If Airtable returns HTTP 429 without `Retry-After`, the connector waits

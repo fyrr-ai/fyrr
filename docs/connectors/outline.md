@@ -82,8 +82,8 @@ attachment contents are excluded.
 The API must return Markdown in `text`, publication and deletion fields,
 and an exact `pagination.total`. A short page before the end, a changed
 total or a document outside the requested collection or publication state
-aborts the scan. Two complete listings must agree on the remaining document
-IDs before the connector deletes a missing document. Each permission pass
+aborts the scan. Two complete listings must both miss a document
+before the connector deletes it. Each permission pass
 can make up to 10,000 user-list requests including retries. More than 10,000
 matching documents abort the pass before any user lists are requested.
 Each document costs `max(1, ceil(users / 25))` requests before retries.

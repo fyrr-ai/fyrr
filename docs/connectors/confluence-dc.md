@@ -70,7 +70,7 @@ every batch must report the same `totalCount` and the final number of pages
 read must match it. If that count includes pages hidden from the account,
 or changes mid-scan, the scan fails. Without a count, a truncated response
 that omits the next link can look complete. Deletion requires two complete
-scans that agree on the remaining IDs and a writer commit.
+scans that both miss the page and a writer commit.
 
 ## Synchronized access
 

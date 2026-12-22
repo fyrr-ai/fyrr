@@ -49,7 +49,7 @@ pull request, except those that Bitbucket lists with a `comment_count` of 0.
 The API must return numbered pages with `pagelen = 50` and a consistent
 `size`. Missing pages, unexpected next links and ambiguous visibility fail the
 scan. A previously indexed document can stay searchable until two complete
-scans agree on the remaining IDs and the writer publishes the deletion.
+scans miss it and the writer publishes the deletion.
 
 The response limit is
 16 MiB per request. A scan allows up to 10,000 requests including retries.

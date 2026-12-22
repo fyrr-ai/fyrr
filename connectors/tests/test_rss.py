@@ -226,8 +226,6 @@ def test_public_revisions(feed):
             members = next(source([page, page], known).members(None))
             assert [user.id for user in members.users] == users
 
-    with pytest.raises(ValueError, match="unstable_snapshot"):
-        next(source([empty, edited], known).content(None))
     [change] = next(source([empty, empty], known).content(None)).changes.to_pylist()
     assert (change["op"], change["root_id"]) == ("delete", "rss:42")
     assert all(call == (PATH, None, None) for call in calls)

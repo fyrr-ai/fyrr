@@ -126,7 +126,7 @@ redirects and retries.
 A redirected download and the metadata check use three requests per file.
 Leave room for listing pages and retries.
 A file moved out of the folder or left empty disappears after two complete
-scans with matching root IDs and a writer commit.
+scans that both leave it out and a writer commit.
 
 Files larger than 16 MiB or `document_max_bytes` skip download and enter
 [quarantine](../architecture.md#terms), as do files with invalid UTF-8.
