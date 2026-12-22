@@ -19,7 +19,7 @@ def test_narrowing_and_branch_switch_remove_old_roots(github, index):
     assert not {root for root in before if ":file:" in root} & index.listing()
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 429, 503])
+@pytest.mark.parametrize("status", [401, 403, 404, 410, 429, 503])
 def test_failed_page_never_completes(github, index, status):
     github.topic()
     github.fail("/repos/synthetic/repo-1/issues", status, times=RetryPolicy.attempts)
@@ -28,6 +28,36 @@ def test_failed_page_never_completes(github, index, status):
         for part in index.run("reconcile"):
             parts.append(part)
     assert not any(part.complete for part in parts)
+
+
+@pytest.mark.parametrize("issues", ["on", "off", "off-during-the-run"])
+def test_an_issue_that_answers_410_is_gone_only_with_issues_on(github, index, issues):
+    """GitHub answers 410 for a deleted issue, and for every issue of a
+    repository whose Issues are off: those are not deleted."""
+    index.mode = "sync"
+    github.collaborator(1, 41)
+    for number in (1, 2):
+        github.topic(number=number)
+    kept, deleted = sorted(index.sync())
+    github.fail("/repos/synthetic/repo-1/issues/2", 410, times=1000)
+
+    def switch(value):
+        github.repos[1]["has_issues"] = value
+
+    if issues == "on":
+        assert index.listing() == {kept}
+        assert list(index.run("permissions"))
+        assert index.sync()[deleted]["op"] == "delete"
+        return
+    for kind in ("reconcile", "permissions", "content"):
+        switch(issues != "off")
+        if issues == "off-during-the-run":
+            github.after(
+                lambda method, path, params: path.endswith("/issues"), lambda: switch(False)
+            )
+        with pytest.raises((ApiError, ValueError)):
+            list(index.run(kind, index.cursor if kind == "content" else None))
+        assert not github._hooks
 
 
 def test_changed_branch_never_completes(github, index):

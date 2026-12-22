@@ -134,6 +134,7 @@ def test_two_transient_404s_keep_an_issue_the_listing_and_a_comment_name(github,
     assert issue in index.published
 
 
+@pytest.mark.parametrize("status", [404, 410])
 @pytest.mark.parametrize(
     ("path", "outcome"),
     [
@@ -143,8 +144,8 @@ def test_two_transient_404s_keep_an_issue_the_listing_and_a_comment_name(github,
         ("refresh", "deleted"),
     ],
 )
-def test_a_404_means_at_each_read_path_what_it_did_before(github, index, path, outcome):
-    """A conversation that answers 404 from then on, named once in a run:
+def test_a_404_or_410_means_the_same_at_each_read_path(github, index, path, outcome, status):
+    """A conversation that answers 404 or 410 from then on, named once in a run:
     a comment on it, the listing (as an issue or a pull request), or only
     its refresh. A run that read it at each mention fails or deletes it the
     same way."""
@@ -171,7 +172,7 @@ def test_a_404_means_at_each_read_path_what_it_did_before(github, index, path, o
         github.topic(number=1)
     elif path == "listed-pull-request":
         github.topic(kind="pr", number=4)
-    github.fail("/repos/synthetic/repo-1" + target, 404, times=1000)
+    github.fail("/repos/synthetic/repo-1" + target, status, times=1000)
     if outcome == "fails":
         with pytest.raises(ApiError):
             index.sync()

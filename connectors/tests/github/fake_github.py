@@ -49,6 +49,9 @@ class FakeGitHub:
         #: converted to a pull request keeps its own.
         self.issue_ids: dict[tuple[int, int], int] = {}
         self.requests: list[tuple[str, str, dict]] = []
+        #: Facts of a pull request that change without an edit of it.
+        self.pushed_at: str | None = None
+        self.mergeable: bool | None = None
         #: Commits each file's history holds.
         self.file_history = 100
         self.sleeps: list[float] = []
@@ -85,6 +88,7 @@ class FakeGitHub:
             "visibility": visibility,
             "owner": {"id": self.account_id, "type": owner_type},
             "archived": archived,
+            "has_issues": True,
             "installed": installed,
         }
         self.acls.setdefault(repo_id, [])
@@ -207,7 +211,8 @@ class FakeGitHub:
             f"https://github.com/{name}/{'pull' if kind == 'pr' else 'issues'}/{ordinal}"
         )
         if kind == "pr":
-            result["base"] = {"repo": {"id": repo_id}}
+            result["base"] = {"repo": {"id": repo_id, "pushed_at": self.pushed_at}}
+            result["mergeable"] = self.mergeable
         return result
 
     def _parts(self, repo_id, kind, ordinal, entries, tag):

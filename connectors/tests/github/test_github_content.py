@@ -356,7 +356,7 @@ def test_control_character_in_an_inline_comment_path_only_changes_the_label(gith
 
 
 def valid_document_revisions(renderer):
-    repo = Repository(1, "synthetic/repo-1", "private", 5, "Organization", False)
+    repo = Repository(1, "synthetic/repo-1", "private", 5, "Organization", False, True)
     topic = {
         "title": "\u00e9" * 500,
         "body": "Body.",
@@ -618,10 +618,11 @@ def test_a_comment_deleted_during_a_read_is_not_handed_over(github, index):
     assert not any("Soon deleted." in text for text in texts)
 
 
-def test_an_issue_converted_while_another_comment_is_resolved_stays_an_issue(github, index):
+@pytest.mark.parametrize("during", ["/issues/2", "/issues/1/comments"])
+def test_an_issue_converted_during_a_run_stays_an_issue(github, index, during):
     """With `pull_requests = false`, issue 1 becomes a pull request while the
-    parent of a comment on issue 2 is read. Issue 1 was read before that: its
-    issue text is what is handed over."""
+    parent of a comment on issue 2 is read, or during its own read. The text of
+    the pull request is not handed over as the issue."""
     index.scope["repositories"][0]["pull_requests"] = False
     for number in (1, 2, 3):
         github.topic(number=number, body=f"Issue {number}.")
@@ -640,16 +641,58 @@ def test_an_issue_converted_while_another_comment_is_resolved_stays_an_issue(git
 
     reads = []
 
-    def comment_parent(method, path, params):
-        if path == REPO + "/issues/2":
+    def first_read(method, path, params):
+        if path == REPO + during:
             reads.append(1)
-        return path == REPO + "/issues/2" and len(reads) == 1
+        return path == REPO + during and len(reads) == 1
 
-    github.after(comment_parent, convert)
+    github.after(first_read, convert)
     with contextlib.suppress(ValueError, ApiError):
         index.sync()
     texts = [s["text"] for s in index.published[ISSUE.format(101, 1)]["sections"]]
     assert not any("Pull request only." in text for text in texts)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"title": "New"},
+        {"body": "New."},
+        {"state": "closed"},
+        {"labels": [{"name": "new"}]},
+        {"user": {"id": 9, "login": "new"}},
+        "pushed_at",
+        "mergeable",
+    ],
+    ids=lambda change: change if isinstance(change, str) else next(iter(change)),
+)
+def test_a_pull_request_that_changes_during_its_read_is_handed_over_as_it_is_now(
+    github, index, change
+):
+    """The change comes between two reads of the parent. A push to the repository
+    or a mergeability job changes the payload, not the document. The rotation
+    refreshes issue 1, not the pull request."""
+    github.topic(number=1)
+    github.topic(kind="pr", number=2)
+    reads = []
+
+    def second_read(method, path, params):
+        if path == REPO + "/pulls/2/reviews":
+            reads.append(1)
+        return path == REPO + "/pulls/2/reviews" and len(reads) == 2
+
+    def apply():
+        if isinstance(change, str):
+            setattr(github, change, "2026-01-02T00:00:00Z" if change == "pushed_at" else True)
+        else:
+            github.topic(kind="pr", number=2, **change)
+
+    github.after(second_read, apply)
+    published = index.sync()
+    # A third read only when the document changed.
+    rounds = [path for _, path, _ in github.requests if path == REPO + "/pulls/2/reviews"]
+    assert len(rounds) == (2 if isinstance(change, str) else 3)
+    assert published == Index(github).sync()
 
 
 def test_a_comment_gone_while_another_issue_is_read_is_not_handed_over(github, index):

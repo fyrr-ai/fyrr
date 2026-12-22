@@ -323,7 +323,7 @@ class GitHub(Connector[Settings, Scope]):
             try:
                 conversation.parent(self, repo, ref)
             except ApiError as error:
-                if error.status == 404 or error.moved:
+                if conversation.gone(error, repo):
                     continue
                 raise
             yield ref.root
@@ -356,7 +356,7 @@ class GitHub(Connector[Settings, Scope]):
                 try:
                     conversation.parent(self, repo, ref)
                 except ApiError as error:
-                    if error.status == 404 or error.moved:
+                    if conversation.gone(error, repo):
                         continue
                     raise
                 roots.add(root)

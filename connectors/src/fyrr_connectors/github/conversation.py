@@ -15,6 +15,12 @@ if TYPE_CHECKING:
     from .connector import GitHub
 
 
+def gone(error: ApiError, repo: Repository) -> bool:
+    """Whether a conversation's own read says it left the repository. GitHub answers
+    410 for a deleted issue, and for every issue while the repository's Issues are off."""
+    return error.status == 404 or error.moved or (error.status == 410 and repo.has_issues)
+
+
 def parent(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[str, Any]:
     endpoint = "pulls" if ref.kind == FeedKind.PR else "issues"
     parent = connector.client.get(repo.path + f"/{endpoint}/{ref.number}")
@@ -140,7 +146,9 @@ def conversation_once(
     ):
         raise ValueError("github_children_invalid")
     after = parent(connector, repo, ref)
-    if before != after:
+    # An edit shows as another revision in the next read, see `conversation`. The
+    # whole payload also changes with a push to the repository or a mergeability job.
+    if ("pull_request" in before) != ("pull_request" in after):
         raise ValueError("github_object_changed_during_read")
     return render.conversation(repo, ref, after, parts, connector.context.limits.document_max_bytes)
 
@@ -149,7 +157,7 @@ def read(connector: GitHub, repo: Repository, ref: ConversationRef) -> Upsert | 
     try:
         before = parent(connector, repo, ref)
     except ApiError as error:
-        if error.status != 404 and not error.moved:
+        if not gone(error, repo):
             raise
         if Repository.read(connector.client, repo.id) != repo:
             raise ValueError("github_repository_moved_during_read") from None

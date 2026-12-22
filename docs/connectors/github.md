@@ -106,6 +106,11 @@ repositories or under rate limits a deleted comment can stay searchable
 longer. Files are enumerated each pass and reread when the branch head, blob,
 repository name, visibility or archived flag changes; file URLs pin the commit.
 
+A deleted issue answers 410 and its document is removed, as for 404. GitHub also
+answers 410 for every issue of a repository whose Issues feature is switched
+off: that removes nothing and fails the pass, so set `issues = false` for such
+a repository.
+
 ## Permissions
 
 Permission snapshots are reused within a run; see [source revocation timing](../security.md#source-polling).
