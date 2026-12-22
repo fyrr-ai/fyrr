@@ -139,7 +139,7 @@ def test_unusable_dates_and_long_ids(feed):
         (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 -0000"), True),
         (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 -0000 (UTC)"), True),
         (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 CET"), False),
-        (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 CET (x-0000)"), False),
+        (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 CET (x -0000 (y))"), False),
         (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 -0000x"), False),
         (RSS.format(ITEM).replace(pub_date, "1. března 2026"), False),
         (ATOM.replace(updated, "11:00:00"), False),

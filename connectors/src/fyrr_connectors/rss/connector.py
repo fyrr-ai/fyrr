@@ -21,8 +21,8 @@ from .config import Scope, Settings
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _ENCODED = "{http://purl.org/rss/1.0/modules/content/}encoded"
 _BASE = "{http://www.w3.org/XML/1998/namespace}base"
-#: The zone `-0000` at the end of a date, with or without a comment behind it.
-_UTC = re.compile(r"\s-0000(\s*\(.*\))?$")
+#: A date with the zone `-0000` right behind its time; a comment may follow.
+_UTC = re.compile(r"[^(]*:\d\d\s*-0000(\s*\(.*\))?")
 
 
 def _atom_text(entry: ET.Element, field: str) -> str:
@@ -73,7 +73,7 @@ def _date(value: str, rss: bool) -> datetime | None:
         if stamp.tzinfo is None:
             # `-0000` is UTC without a known local zone (RFC 5322). Other zones are names
             # such as CET, which RFC 5322 does not define.
-            return stamp.replace(tzinfo=UTC) if _UTC.search(value) else None
+            return stamp.replace(tzinfo=UTC) if _UTC.fullmatch(value) else None
         return stamp.astimezone(UTC)
     except (ValueError, OverflowError):
         return None
