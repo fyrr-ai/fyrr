@@ -45,18 +45,32 @@ diffs, commits or attachments.
 IDs include the workspace, repository slug, pull request number and, for comments,
 the comment ID. Renaming or transferring a repository requires updating the
 scope and changes document IDs. Each scan requests a comment list per included
-pull request. The API must return numbered pages with `pagelen = 50` and
-a consistent `size`. Missing pages, unexpected next links and ambiguous
-visibility fail the scan. A previously indexed document can stay searchable
-until two complete scans agree on the remaining IDs and the writer publishes
-the deletion.
+pull request, except those that Bitbucket lists with a `comment_count` of 0.
+The API must return numbered pages with `pagelen = 50` and a consistent
+`size`. Missing pages, unexpected next links and ambiguous visibility fail the
+scan. A previously indexed document can stay searchable until two complete
+scans agree on the remaining IDs and the writer publishes the deletion.
 
 The response limit is
 16 MiB per request. A scan allows up to 10,000 requests including retries.
-Each list page covers at most 50 entries. With no drafts, retries or
-extra comment pages, 9,803 pull requests need 197 listing requests and
-9,803 comment requests. One more pull request exceeds the budget. A
-failed primary scan can delay revocations until a complete scan succeeds.
+Each list page covers at most 50 entries. A scan makes one request per 50 pull
+requests and at least one per included pull request with comments.
+
+Bitbucket's own limit is lower: [1,000 requests per hour](https://support.atlassian.com/bitbucket-cloud/docs/api-request-limits/),
+or up to 10,000 for an access token of a workspace with a Standard or Premium
+plan and more than 100 paid users. A run that exceeds it fails, and the next one
+starts from the first page. All scans with one token within an hour must fit.
+Reconciliation makes two scans, permissions and members two each:
+
+| Runs of a source, each every 15 minutes | Scans per hour with the primary token | Requests left per scan |
+| --- | --- | --- |
+| Content (the default) | 4 | 250 |
+| Content, permissions and members | 20 | 50 |
+
+With 15-minute intervals, a repository of 500 pull requests thus fits about
+240 with comments for fixed readers, and about 40 with synchronized access.
+Use longer intervals for more. A failed primary scan can delay revocations
+until a complete scan succeeds.
 
 ## Synchronized access
 

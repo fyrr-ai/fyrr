@@ -1480,6 +1480,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The `bitbucket` connector no longer requests the comments of pull requests
+  that have none, so larger repositories fit Bitbucket's hourly request limit.
 - The `confluence-dc` connector no longer rejects every page of a real server
   with `confluence_dc_page_invalid`. Confluence labels the rendered view
   `storage`.

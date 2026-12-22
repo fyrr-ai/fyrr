@@ -111,6 +111,10 @@ class Bitbucket(DelegatedSnapshot[Settings, Scope]):
                     status=state,
                     updated_at=_updated(pr),
                 )
+                # Bitbucket limits requests per hour. Only an explicit zero saves this one.
+                count = pr.get("comment_count")
+                if type(count) is int and count == 0:
+                    continue
                 for comment in _items(api, f"{path}/{number}/comments"):
                     parent = comment.get("pullrequest")
                     if (
