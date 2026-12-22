@@ -81,7 +81,8 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
         project = str(self.context.scope.project_id)
         params = {
             # Jira omits "security" both without a level and when the field is hidden.
-            "jql": f"project = {project} AND level is EMPTY ORDER BY key ASC",
+            # The order is by creation, since a new project key changes the issue keys.
+            "jql": f"project = {project} AND level is EMPTY ORDER BY created ASC, key ASC",
             "fields": "summary,description,project,status,updated,security",
             # 50 new issues and the last one of the page before.
             "maxResults": 51,
@@ -111,7 +112,7 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                     or type(data.get("startAt")) is not int
                     or data["startAt"] != start
                     or type(limit) is not int
-                    or not 2 <= limit <= 51
+                    or not 1 <= limit <= 51
                     or type(size) is not int
                     or not 0 <= size <= MAX_ENTRIES
                     or (total is not None and total != size)
@@ -124,15 +125,15 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                 total = size
                 # One issue that leaves the result and one that joins it keep the total.
                 # They would hide a third one, but they also move the last issue read.
-                if last and issues.pop(0).get("id") != last:
+                if last and (issues.pop(0) != last or not issues):
                     raise error
                 for item in issues:
                     identity = item.get("id")
                     if not _valid_id(identity) or identity in seen:
                         raise error
                     seen.add(identity)
-                    last = identity
                     if doc := _document(item, site, project):
                         yield doc
                 if len(seen) == total:
                     return
+                last = issues[-1]

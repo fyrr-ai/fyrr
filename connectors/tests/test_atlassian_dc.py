@@ -51,7 +51,7 @@ def jira(monkeypatch):
             start = params.pop("startAt", [])
             expected = {
                 "maxResults": ["51"],
-                "jql": ["project = 42 AND level is EMPTY ORDER BY key ASC"],
+                "jql": ["project = 42 AND level is EMPTY ORDER BY created ASC, key ASC"],
                 "fields": ["summary,description,project,status,updated,security"],
             }
             results = views.get(auth, [])
@@ -100,6 +100,7 @@ def test_project_issues_without_security_levels(jira):
     assert issue["readers"] == ["grp:team"]
     del settings["context_path"]
     views["Bearer primary"] = pages(SECURED)
+    views["Bearer primary"][0]["maxResults"] = 1
     listing = sync("reconcile").documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == []
 
@@ -124,7 +125,9 @@ def test_project_issues_without_security_levels(jira):
         {"schema": "partial"},
         {"issues": []},
         {"issues": [SECURED]},
-        {"issues": [SECURED, FIRST]},
+        {"issues": [SECURED, SECURED]},
+        # DOCS-7 lost its level since the first page.
+        {"issues": [ISSUE, OTHER]},
         # DOCS-6 left and DOCS-9 joined since the first page. DOCS-8 would be missing.
         {"issues": [OTHER, {**OTHER, "id": "9", "key": "DOCS-9"}]},
         {"issues": [SECURED, {**OTHER, "id": "08"}]},

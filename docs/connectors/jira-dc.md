@@ -49,9 +49,9 @@ Metadata includes the issue link, numeric project ID, status and update time.
 The root ID `jira-dc:issue:<numeric-id>` survives a project key change.
 Comments, attachments and custom fields are excluded.
 
-The query uses the configured numeric project ID and sorts by issue key. Pages
-contain up to 51 issues and overlap by one, so that a scan notices when they
-shift. It accepts up to 100,000 issues without a security level. Search
+The query uses the configured numeric project ID and sorts by creation time.
+Pages contain up to 51 issues and overlap by one, so that a scan notices when
+they shift. It accepts up to 100,000 issues without a security level. Search
 warnings, unexpected response fields, missing or changing totals, partial or
 shifted pages, duplicate IDs and project mismatches fail the scan. A deleted,
 moved or newly secured issue may stay visible until two complete scans agree
