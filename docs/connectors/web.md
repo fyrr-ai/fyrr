@@ -77,4 +77,5 @@ search all confirmed public pages in that source.
 Two anonymous scans must agree on grants for the indexed revisions. A
 changed page needs fresh proof. A failed read of any path invalidates the
 entire anonymous scan. Two such failures can revoke all public grants.
-Disagreement stops the run and can leave previous grants in force.
+If only one of the scans finds any page, the run stops and can leave
+previous grants in force.

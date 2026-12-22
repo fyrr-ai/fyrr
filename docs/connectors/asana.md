@@ -74,6 +74,6 @@ token and twice per profile. A reader gets a task only when its text and
 metadata match the primary and indexed revision. A denied or partial
 profile scan excludes the reader from the entire project for that pass.
 Only readers with a matching task appear in the member snapshot. An empty
-profile list grants nobody access. If the primary read fails or the two
-grant sets differ, the run fails and previous grants can remain published.
+profile list grants nobody access. If the primary read fails or the
+grants are inconsistent, the run fails and previous grants can remain published.
 After changing a binding, sync members and permissions and commit.

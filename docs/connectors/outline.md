@@ -58,7 +58,7 @@ members run scans twice. A document qualifies only when its current content
 and metadata match the writer's revision. Two matching reads grant access
 to that revision alone. A successful permissions sync and commit revoke
 grants for absent documents, changed revisions and users missing from the
-document's reader list. An incomplete read or conflicting grants abort the
+document's reader list. An incomplete read or inconsistent grants abort the
 run. **Previous grants remain in effect on failure.** Monitor
 [permission reads](../operations.md#alert-on-source-reads) and
 [retire the source](../security.md#revocation) if access must stop sooner.

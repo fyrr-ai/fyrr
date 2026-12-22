@@ -82,5 +82,5 @@ List for that pass. Only readers with at least one matching task appear
 in the member snapshot. An empty profile list grants access to nobody.
 
 If two variables hold the same token, the primary scan fails or the grants
-differ between passes, the run fails. Previously published grants can
+are inconsistent, the run fails. Previously published grants can
 remain in effect.

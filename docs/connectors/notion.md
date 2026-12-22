@@ -84,7 +84,7 @@ members and permissions doubles that work.
 
 A missing page or root clears its grants on a successful permissions sync.
 A failed personal scan or an owner mismatch excludes the profile. A failed
-primary request or disagreement between scans aborts publication and can
+primary request or inconsistent grants abort publication and can
 leave the previous grants in effect. After changing access, run content,
 members and permissions and commit the results.
 

@@ -113,5 +113,5 @@ the text stays the same. Only readers with a matching blob appear as members.
 A missing reader token, incomplete personal listing or failed personal
 download excludes that reader from the whole source for that pass. No
 profiles means no grants. A successful permission sync and commit can
-revoke access before deletion. Primary read failures, conflicting grants
+revoke access before deletion. Primary read failures, inconsistent grants
 or duplicate credentials stop the run and previous grants can remain in effect.

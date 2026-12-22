@@ -70,4 +70,5 @@ It appears in the member snapshot only when at least one page matches.
 Two anonymous scans must agree on grants for the indexed revisions. A
 changed page needs fresh proof. A failed scan proves no access, so two
 failures can revoke all public grants, including those for other pages.
-Disagreement stops the run and can leave previous grants in force.
+If only one of the scans finds any page, the run stops and can leave
+previous grants in force.

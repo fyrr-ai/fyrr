@@ -94,6 +94,6 @@ profile scan excludes that reader from the whole table for that pass.
 Only readers with a qualifying record appear as members. An empty profile
 list revokes all grants on a successful permissions sync.
 
-A failed primary scan, reused token or disagreement between passes aborts
+A failed primary scan, reused token or inconsistent grants abort
 the run. Previous grants may remain in effect. After changing a binding,
 sync members and permissions and commit.

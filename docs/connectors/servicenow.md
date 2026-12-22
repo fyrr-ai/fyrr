@@ -140,7 +140,7 @@ Tests use synthetic responses only.
   masks restricted fields with empty strings, verify that journal ACLs
   independently enforce the same restrictions before enabling sync.
 
-Permission and member runs require two agreeing passes. A document needs
+Permission and member runs make two passes and grant what both find. A document needs
 matching text and metadata in the primary, personal and indexed revisions.
 A replacement needs fresh proof. Only readers with a match appear as members.
 A missing token, wrong personal identity or failed personal page excludes

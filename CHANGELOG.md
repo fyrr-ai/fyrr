@@ -1515,6 +1515,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   complete scans both miss it, even if the scans differ otherwise, and changes
   are handed over before the second scan. This concerns every connector except
   `github`, `google-drive`, `jira`, `local-files`, `notion` and `slack`.
+- A permission or member sync no longer fails because a document changed between
+  its two passes over the source. A document goes to the readers that both passes
+  found. Before, a source that changes all the time got no new readers and no
+  revocations. The run still fails if a reader has documents in only one of the
+  passes. This concerns every connector except `github`, `google-drive`, `jira`
+  and `slack`.
 - Snapshot connectors now compare update times in UTC. Readers in other time
   zones can receive access to the same revision. Documents previously indexed
   with a nonzero offset get a new revision once. For synchronized access, run

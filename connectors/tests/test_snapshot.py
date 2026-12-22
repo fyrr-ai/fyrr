@@ -285,3 +285,43 @@ def test_permissions_revoke_missing_roots_even_before_content_deletion(monkeypat
         custom.access = lambda passes=passes: next(passes)
         with pytest.raises(ValueError, match=error):
             list(custom.permissions(None))
+
+
+def test_permission_grants_need_both_passes():
+    from fyrr_connectors._snapshot import Grant, SyncedSnapshot
+
+    known = {"a": "one", "b": "two"}
+
+    class Access(SyncedSnapshot):
+        def access(self):
+            return {root: Grant(known[root], readers) for root, readers in next(passes) if readers}
+
+    # Every way in which two passes can see the readers of two documents.
+    readers = ((), ("usr:one",), ("usr:two",), ("usr:one", "usr:two"))
+    views = [tuple(zip(known, seen, strict=True)) for seen in product(readers, repeat=2)]
+    for first, second in product(views, repeat=2):
+        both = {
+            root: tuple(reader for reader in seen if reader in earlier)
+            for (root, earlier), (_, seen) in zip(first, second, strict=True)
+        }
+        found = [{reader for _, seen in view for reader in seen} for view in (first, second)]
+        for kind in ("permissions", "members"):
+            passes = iter((first, second))
+            context = replace(Scan(known=known).context, permissions="sync", readers=())
+            batches = getattr(Access(context), kind)(None)
+            if found[0] != found[1]:
+                # A reader missing from one pass can be a failed read.
+                with pytest.raises(ValueError, match="unstable_permissions"):
+                    next(batches)
+            elif kind == "permissions":
+                grants = [grant for batch in batches for grant in batch.documents]
+                assert {grant.root_id: grant.readers for grant in grants} == both
+            else:
+                users = ["usr:" + user.id for batch in batches for user in batch.users]
+                assert users == sorted(found[0])
+
+    # Without the writer's revisions the passes can find two of one document.
+    unknown = Access(replace(context, next_revisions=None))
+    passes = iter([{"a": Grant(revision, ("usr:one",))} for revision in ("one", "two")])
+    unknown.access = lambda: next(passes)
+    assert not any(g.readers for batch in unknown.permissions(None) for g in batch.documents)

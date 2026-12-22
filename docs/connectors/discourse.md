@@ -67,5 +67,5 @@ confirmed public post in the source.
 Two anonymous scans must agree on grants for the indexed revisions.
 A changed post needs fresh proof. A failed anonymous read proves no
 access, so two failures can revoke all public grants, even for topics
-that are still accessible. Disagreement stops the run and can leave
-previous grants in force.
+that are still accessible. If only one of the scans finds any post, the
+run stops and can leave previous grants in force.

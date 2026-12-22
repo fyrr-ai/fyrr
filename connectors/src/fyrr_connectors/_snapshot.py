@@ -23,7 +23,6 @@ from .connector import (
     SourceUser,
     SyncKind,
 )
-from .consistency import consistent_read
 from .validate import (
     MAX_ID_BYTES,
     MAX_REVISION_BYTES,
@@ -164,6 +163,10 @@ class Grant:
     readers: tuple[str, ...]
 
 
+def _readers(access: dict[str, Grant]) -> set[str]:
+    return {reader for grant in access.values() for reader in grant.readers}
+
+
 class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
     """Complete direct grants, separate from content and any fixed audience."""
 
@@ -208,14 +211,27 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
             checked[root] = grant
         return checked
 
-    def _confirmed_access(self) -> dict[str, Grant]:
+    def _confirmed_access(self) -> tuple[set[str], dict[str, Grant]]:
+        """The readers and the grants that two passes both find. The passes as a whole need
+        not be equal: on a busy source some document changes between them every time."""
         self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
-        return consistent_read(self._checked_access, attempts=2, error="unstable_permissions")
+        first, second = self._checked_access(), self._checked_access()
+        readers = _readers(first)
+        # A failed read hides everything from a reader. One alone must not revoke it all.
+        if readers != _readers(second):
+            raise ValueError("unstable_permissions")
+        grants = {}
+        for root, grant in first.items():
+            again = second.get(root)
+            if again and again.revision == grant.revision:
+                both = set(again.readers).intersection(grant.readers)
+                grants[root] = replace(grant, readers=tuple(r for r in grant.readers if r in both))
+        return readers, grants
 
     def permissions(self, cursor: str | None) -> Iterator[PermissionBatch]:
         if self.context.permissions == "fixed":
             return
-        access = self._confirmed_access()
+        _, access = self._confirmed_access()
 
         def grants() -> Iterator[DocumentPermission]:
             # Missing from a complete scan means revoke, even before a content delete.
@@ -242,8 +258,8 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
     def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:
         if self.context.permissions == "fixed":
             return
-        access = self._confirmed_access()
-        ids = sorted({token[4:] for grant in access.values() for token in grant.readers})
+        readers, _ = self._confirmed_access()
+        ids = sorted(token[4:] for token in readers)
         snapshot = uuid4().hex
         yield from self.split_batches(
             SyncKind.MEMBERS,

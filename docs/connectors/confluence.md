@@ -87,8 +87,8 @@ before sending any permission checks. The SDK raises `PermissionCheckLimit`.
 The CLI reports `provider_failure`, which can also indicate other errors.
 Check the page and account counts, then reduce the account list or split
 the spaces into disjoint sources if necessary.
-A failed request, malformed decision or disagreement between grant sets
-also aborts the run. **Published grants do not expire on failure.**
+A failed request, malformed decision or inconsistent grants also abort
+the run. **Published grants do not expire on failure.**
 [Monitor the age of permission reads](../operations.md#alert-on-source-reads)
 and [retire the source](../security.md#revocation) if access must stop
 before a successful permissions sync and commit.

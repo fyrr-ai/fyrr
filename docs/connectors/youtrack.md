@@ -90,5 +90,5 @@ pass. Only readers with at least one matching issue appear in the member
 snapshot. A successful permission run can revoke access before content
 deletion. An empty profile list grants nobody access.
 
-A primary read failure, conflicting grants or duplicate token values stop
+A primary read failure, inconsistent grants or duplicate token values stop
 the run. Previously published grants can remain in effect.
