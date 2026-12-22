@@ -188,7 +188,7 @@ job; a build from a checkout compiles them in the pinned builder stage.
 | Target | Base | User | Content |
 | --- | --- | --- | --- |
 | `fyrr-reader` | distroless `cc-debian13:nonroot` | 65532 | the reader-only binary; no Python, no shell |
-| `fyrr` | `python:3.13.17-slim-trixie` | 10001 | the full binary, the connector SDK with the bundled providers' extras, and `fyrr-entrypoint` |
+| `fyrr` | `python:3.13.18-slim-trixie` | 10001 | the full binary, the connector SDK with the bundled providers' extras, and `fyrr-entrypoint` |
 
 ```sh
 docker build --file docker/Dockerfile --target fyrr-reader --tag fyrr-reader:local .
