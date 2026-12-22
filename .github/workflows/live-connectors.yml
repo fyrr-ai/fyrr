@@ -1,0 +1,65 @@
+name: Live connectors
+
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-connectors
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'fyrr-ai/fyrr' && github.ref == 'refs/heads/main'
+    environment: live-connectors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      FYRR_CI_FORGE: "1"
+      MBX_SHARE_OUT_DIR: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - uses: ./.github/actions/setup-forge
+      - name: Build the full CLI and install the locked connectors
+        run: |
+          scripts/doctor --local --no-docker
+          scripts/cargo build --locked -p fyrr
+
+      - name: Read live test sources and check search isolation
+        timeout-minutes: 25
+        env:
+          FYRR_TEST_CONNECTOR_LIVE_SCOPES: ${{ secrets.FYRR_TEST_CONNECTOR_LIVE_SCOPES }}
+          FYRR_TEST_CONNECTOR_AIRTABLE_TOKEN: ${{ secrets.FYRR_TEST_CONNECTOR_AIRTABLE_TOKEN }}
+          FYRR_TEST_CONNECTOR_ASANA_TOKEN: ${{ secrets.FYRR_TEST_CONNECTOR_ASANA_TOKEN }}
+          FYRR_TEST_CONNECTOR_CLICKUP_TOKEN: ${{ secrets.FYRR_TEST_CONNECTOR_CLICKUP_TOKEN }}
+          FYRR_TEST_CONNECTOR_CODA_TOKEN: ${{ secrets.FYRR_TEST_CONNECTOR_CODA_TOKEN }}
+          FYRR_TEST_CONNECTOR_CONFLUENCE_TOKEN: ${{ secrets.FYRR_TEST_CONNECTOR_CONFLUENCE_TOKEN }}
+          FYRR_TEST_CONNECTOR_DISCORD_TOKEN: ${{ secrets.FYRR_TEST_CONNECTOR_DISCORD_TOKEN }}
+          FYRR_TEST_CONNECTOR_GITBOOK_TOKEN: ${{ secrets.FYRR_TEST_CONNECTOR_GITBOOK_TOKEN }}
+          FYRR_TEST_CONNECTOR_HUBSPOT_TOKEN: ${{ secrets.FYRR_TEST_CONNECTOR_HUBSPOT_TOKEN }}
+          FYRR_TEST_CONNECTOR_LINEAR_API_KEY: ${{ secrets.FYRR_TEST_CONNECTOR_LINEAR_API_KEY }}
+          FYRR_TEST_CONNECTOR_NOTION_TOKEN: ${{ secrets.FYRR_TEST_CONNECTOR_NOTION_TOKEN }}
+          FYRR_TEST_CONNECTOR_SALESFORCE_CONSUMER_KEY: ${{ secrets.FYRR_TEST_CONNECTOR_SALESFORCE_CONSUMER_KEY }}
+          FYRR_TEST_CONNECTOR_SALESFORCE_CONSUMER_SECRET: ${{ secrets.FYRR_TEST_CONNECTOR_SALESFORCE_CONSUMER_SECRET }}
+          FYRR_TEST_CONNECTOR_SERVICENOW_CLIENT_ID: ${{ secrets.FYRR_TEST_CONNECTOR_SERVICENOW_CLIENT_ID }}
+          FYRR_TEST_CONNECTOR_SERVICENOW_CLIENT_SECRET: ${{ secrets.FYRR_TEST_CONNECTOR_SERVICENOW_CLIENT_SECRET }}
+          FYRR_TEST_CONNECTOR_ZULIP_CLOUD_API_KEY: ${{ secrets.FYRR_TEST_CONNECTOR_ZULIP_CLOUD_API_KEY }}
+        run: |
+          ulimit -c 0
+          connectors/.venv/bin/python scripts/live-connectors
