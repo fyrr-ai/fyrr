@@ -374,9 +374,6 @@ pub(super) fn masked_fragments(
     (fragments.len() == count).then_some(fragments)
 }
 
-/// The rows a search rescores: the deepest pool a tie expands to.
-pub(super) const RESCORED_ROWS: u64 = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64;
-
 /// The vectors of a batch of Lance's own vector search when it scans rows flat,
 /// about 1 MiB of them and from 64 to 1,024, and the batches it decodes ahead of
 /// the distances (`batch_readahead`). Measured on 3,000,000 rows of 128
@@ -1542,6 +1539,12 @@ impl PreparedReader {
         let manifest = self.dataset.manifest();
         let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus();
         let count = admitted.size_hint().0;
+        // A long unindexed tail decodes a batch ahead on every thread.
+        let _turn = if count > tie_bound {
+            Some(self.scan_turn().await?)
+        } else {
+            None
+        };
         let width = if manifest.uses_stable_row_ids() || count > tie_bound {
             1
         } else {
@@ -1814,6 +1817,7 @@ impl PreparedReader {
         // index answers for flat, too.
         let attribute = (column != "vector").then_some(column);
         let (batch_rows, holds) = self.flat_scan(attribute)?;
+        let _turn = self.scan_turn().await?;
         let _flat = match self.current.response_claim {
             Some(_) => Some(self.namespace.budget.try_claim(holds).ok_or(Busy)?),
             None => None,

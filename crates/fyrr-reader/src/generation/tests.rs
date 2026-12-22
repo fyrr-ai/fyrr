@@ -392,7 +392,10 @@ fn default_workers_reserve_private_row_state_and_share_native_capacity() {
         "../../../../fixtures/contracts/content-manifest/manifest.json"
     ))
     .unwrap();
-    assert_eq!(config.reader.concurrency, 8);
+    // The host's CPU threads raise the slots, never what an open has to reserve.
+    let slots = PreparationReservation::execution_slots;
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    assert_eq!(slots(&config), cpus.clamp(8, 32));
     let rows = 20_000;
     // One data file: one fragment.
     let slot = rows * 3 + 1024;
@@ -403,11 +406,15 @@ fn default_workers_reserve_private_row_state_and_share_native_capacity() {
         base + 9 * slot
     );
     config.embedding.reader_live = true;
+    assert_eq!(slots(&config), 8);
     assert_eq!(PreparationReservation::worker_count(&config), 16);
     assert_eq!(
         PreparationReservation::cold_bytes(&config, &manifest, rows),
         base + 17 * slot
     );
+    config.reader.concurrency = Some(3);
+    assert_eq!(slots(&config), 3);
+    assert_eq!(PreparationReservation::worker_count(&config), 6);
 }
 
 /// A namespace created again never reads through the session of the one it

@@ -297,11 +297,12 @@ fn example_and_minimal_files_are_valid() {
     let minimal = parse(MINIMAL).expect("minimal parses");
     assert_eq!(errors(&minimal), Vec::<String>::new());
     assert_eq!(minimal.config.writer.purge_window.to_string(), "1d");
-    assert_eq!(minimal.config.reader.concurrency, 8);
+    assert_eq!(minimal.config.reader.concurrency, None);
+    assert_eq!(minimal.config.reader.reserved_slots(), 8);
     let max_concurrency =
         parse(&format!("{MINIMAL}\n[reader]\nconcurrency = 64\n")).expect("concurrency 64 parses");
     assert_eq!(errors(&max_concurrency), Vec::<String>::new());
-    assert_eq!(max_concurrency.config.reader.concurrency, 64);
+    assert_eq!(max_concurrency.config.reader.reserved_slots(), 64);
     let over_concurrency =
         parse(&format!("{MINIMAL}\n[reader]\nconcurrency = 65\n")).expect("concurrency 65 parses");
     assert!(

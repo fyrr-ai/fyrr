@@ -82,6 +82,9 @@ impl PreparedReader {
             vector_slot: Arc::downgrade(&cache.vectors),
             vector_capacity: cache.max_bytes / 2,
             vector_fill: Arc::default(),
+            scans: Arc::new(tokio::sync::Semaphore::new(
+                PreparationReservation::worker_count(&config),
+            )),
             admission_cache: Arc::new(std::sync::Mutex::new(cache)),
             policy_cache: Default::default(),
             identity_cache: Default::default(),

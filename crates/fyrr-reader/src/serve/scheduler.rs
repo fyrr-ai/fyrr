@@ -10,18 +10,14 @@ use warming::Warming;
 /// Leave room for I/O and scheduler timers even when every native slot
 /// is busy decoding, scoring or building an answer between awaits.
 pub(crate) fn serving_runtime(config: &fyrr_core::config::Config) -> tokio::runtime::Builder {
-    let concurrency = config.reader.concurrency;
-    let worker_count = crate::generation::PreparationReservation::worker_count(config);
+    let concurrency = crate::generation::PreparationReservation::execution_slots(config);
+    let copies = crate::generation::PreparationReservation::worker_count(config).max(concurrency);
     let workers = std::thread::available_parallelism().map_or(2, |cpus| cpus.get().min(8));
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
         .worker_threads(workers + concurrency)
         // Bound blocking I/O and two checksum verifiers consistently on both paths.
-        .max_blocking_threads(
-            worker_count
-                .saturating_add(concurrency.max(2))
-                .saturating_add(2),
-        )
+        .max_blocking_threads(copies.saturating_add(concurrency.max(2)).saturating_add(2))
         .enable_all();
     builder
 }
@@ -55,7 +51,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
         .reader
         .served_instructions()
         .map(str::to_owned);
-    let cap = reader.namespace.config.reader.concurrency;
+    let cap = crate::generation::PreparationReservation::execution_slots(&reader.namespace.config);
     let worker_count =
         crate::generation::PreparationReservation::worker_count(&reader.namespace.config);
     let native_slots = Arc::new(tokio::sync::Semaphore::new(cap));
@@ -173,10 +169,10 @@ struct Scheduler {
     sparse_helpers: Arc<std::sync::atomic::AtomicUsize>,
     /// A request gave its native permit up (for a provider wait or on drop).
     released: Arc<tokio::sync::Notify>,
-    /// The request copies of the template that may be alive at once, the
-    /// `worker_count` the generation's memory reservation counts besides the
-    /// template. A copy holds its permit until it is dropped, also while its
-    /// finished result waits in `running`.
+    /// The request copies of the template that the generation's memory
+    /// reservation counts besides the template (`worker_count`). A copy holds
+    /// its permit until it is dropped, also while its finished result waits in
+    /// `running`. A copy beyond them holds a claim of its own (`extra_copy`).
     copies: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     copies_total: usize,
@@ -515,12 +511,16 @@ impl Scheduler {
         // little time must not expire behind one that can wait longer.
         while !self.handover
             && let Some(template) = &self.template
-            && let Some(next) = self
+            && let Some(oldest) = self
                 .pending
                 .iter()
                 .position(|job| !self.checks.awaits_check(job, now))
         {
-            let Ok(copy) = self.copies.clone().try_acquire_owned() else {
+            let reserved = self.copies.clone().try_acquire_owned().ok();
+            let Some((next, copy)) = reserved
+                .map(|copy| (oldest, copy))
+                .or_else(|| self.extra_copy(template, now))
+            else {
                 if let Some(active) = &self.warm.active {
                     active.yield_to_request.cancel();
                 }
@@ -538,7 +538,7 @@ impl Scheduler {
             reader.current.copy_claim = Some(Arc::new(copy));
             #[cfg(test)]
             let hooks = {
-                // Every copy alive holds one of the permits, this one's too.
+                // Every reserved copy alive holds one of the permits.
                 let live = self.copies_total - self.copies.available_permits();
                 (self.context.test_hooks.copies_max)
                     .fetch_max(live, std::sync::atomic::Ordering::SeqCst);
@@ -577,6 +577,30 @@ impl Scheduler {
                 finished
             }));
         }
+    }
+    /// The oldest search that may run beyond the reserved copies, and the
+    /// memory for it. It starts only once they are all taken, so each of them
+    /// still finds its execution slot. Every other call waits for one of them.
+    /// Before its files are local a search can hold more than its price. Once
+    /// a newer version is known, nothing more competes with opening it.
+    fn extra_copy(
+        &self,
+        template: &PreparedReader,
+        now: Instant,
+    ) -> Option<(usize, tokio::sync::OwnedSemaphorePermit)> {
+        let namespace = &self.context.namespace;
+        if self.cap <= namespace.config.reader.reserved_slots()
+            || template.generation_state != crate::generation::GenerationState::WarmReady
+            || template.generation.publication.mirror_pin.retired()
+        {
+            return None;
+        }
+        let next = self.pending.iter().position(|job| {
+            !self.checks.awaits_check(job, now)
+                && matches!(&job.request, ToolCall::Search(args) if template.is_plain(args))
+        })?;
+        let reservation = &template.generation.reservation;
+        Some((next, reservation.extra_copy(&namespace.budget)?))
     }
     fn request_reload(&mut self) {
         self.reload_force = true;
@@ -937,7 +961,8 @@ mod accounting_tests {
     }
 
     fn scheduler_for(reader: PreparedReader) -> (Scheduler, mpsc::Sender<Job>) {
-        let cap = reader.namespace.config.reader.concurrency;
+        let cap =
+            crate::generation::PreparationReservation::execution_slots(&reader.namespace.config);
         let worker_count =
             crate::generation::PreparationReservation::worker_count(&reader.namespace.config);
         let (sender, input) = mpsc::channel::<Job>(cap * 2);
@@ -1239,6 +1264,99 @@ mod accounting_tests {
         assert!(scheduler.collection.is_none() && scheduler.preparation.is_none());
     }
 
+    /// Beyond the eight copies a generation reserves, a plain search starts
+    /// while its claim leaves half of the grouped results' memory free. It
+    /// passes calls that need a reserved copy. None starts before the version
+    /// is warm, once a newer one is known, or beyond a configured number.
+    #[tokio::test]
+    async fn only_plain_searches_run_beyond_the_reserved_copies() {
+        let mut fixture = LocalPublication::create("extra-copies").await;
+        let rows = 1_000_000;
+        let mib = 1024 * 1024u64;
+        // 1,200 vectors of 1,024 half floats, and the state of each row.
+        let claim = (4 * mib + 1200 * 1024 * 2 + rows * 3).div_ceil(crate::generation::PAGE_BYTES);
+        let search = |arguments: serde_json::Value| {
+            ToolCall::Search(Box::new(serde_json::from_value(arguments).unwrap()))
+        };
+        for (concurrency, version, room, started) in [
+            (None, "warm", 0, 8),
+            (None, "warm", 3 * claim - 1, 10),
+            (None, "warm", 3 * claim, 11),
+            (None, "warm", 9 * claim, 12),
+            (None, "cold", 9 * claim, 8),
+            (None, "superseded", 9 * claim, 8),
+            (Some(8), "warm", 9 * claim, 8),
+        ] {
+            fixture.config.reader.concurrency = concurrency;
+            let mut reader = fixture.open_reader().await;
+            Arc::get_mut(&mut reader.generation).unwrap().reservation =
+                crate::generation::PreparationReservation::acquire(
+                    &fixture.config,
+                    &fixture.manifest,
+                    rows,
+                    Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+                )
+                .unwrap();
+            if version != "cold" {
+                reader.generation_state = crate::generation::GenerationState::WarmReady;
+            }
+            if version == "superseded" {
+                reader.generation.publication.mirror_pin.retire();
+            }
+            let budget = reader.namespace.budget.clone();
+            let half = 128 * mib / crate::generation::PAGE_BYTES;
+            let pages = usize::try_from(half + room).unwrap();
+            let all = budget.aggregate.available_permits();
+            budget.aggregate.forget_permits(all - pages);
+            let free = budget.permits.available_permits();
+            let (mut scheduler, _tx) = scheduler_for(reader);
+            // Twelve slots whatever the host has.
+            scheduler.native_slots = Arc::new(tokio::sync::Semaphore::new(12));
+            if concurrency.is_none() {
+                scheduler.cap = 12;
+            }
+            let mut calls = vec![ToolCall::Report; 7];
+            for arguments in [
+                json!({"queries": ["a", "b"]}),
+                json!({"query": "a", "contains": [{"attribute": "searchable_text", "any": "b"}]}),
+                json!({"query": "a", "fields": {"include": ["vector"]}}),
+                json!({"order": "updated_at"}),
+            ] {
+                calls.push(search(arguments));
+            }
+            calls.extend((0..5).map(|_| search(json!({"query": "a"}))));
+            for request in calls {
+                let mut job = strong_job(true);
+                (job.request, job.strong) = (request, false);
+                scheduler.pending.push_back(job);
+            }
+            scheduler.dispatch(Instant::now());
+            let case = format!("{concurrency:?}, {version}, room for {room} pages");
+            assert_eq!(scheduler.running.len(), started, "{case}");
+            // The three calls that no reserved copy was left for wait first.
+            let plain = |job: &Job| {
+                matches!(&job.request, ToolCall::Search(args)
+                    if scheduler.template.as_ref().unwrap().is_plain(args))
+            };
+            assert_eq!(
+                scheduler
+                    .pending
+                    .iter()
+                    .take_while(|job| !plain(job))
+                    .count(),
+                3,
+                "{case}"
+            );
+            assert!(scheduler.pending.iter().skip(3).all(plain), "{case}");
+            // The memory of new versions and other namespaces is untouched,
+            // and the copies give the rest back.
+            assert_eq!(budget.permits.available_permits(), free, "{case}");
+            while scheduler.running.next().await.is_some() {}
+            assert_eq!(budget.aggregate.available_permits(), pages, "{case}");
+            assert_eq!(scheduler.copies.available_permits(), 8, "{case}");
+        }
+    }
+
     #[tokio::test]
     async fn on_job_ignores_already_answered_dead_job() {
         let fixture = LocalPublication::create("dead-job").await;
@@ -1496,7 +1614,7 @@ mod accounting_tests {
     async fn warming_yields_its_copy_to_a_request_at_concurrency_one() {
         let fixture = LocalPublication::create("warm-yield-concurrency-one").await;
         let mut config = fixture.config.clone();
-        config.reader.concurrency = 1;
+        config.reader.concurrency = Some(1);
         config.embedding.reader_live = false;
         let reader = PreparedReader::open(&config).await.unwrap();
         assert_eq!(

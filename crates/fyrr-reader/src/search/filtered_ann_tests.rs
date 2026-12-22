@@ -169,6 +169,28 @@ async fn filtered_ann_on_storage() {
                     assert!(bytes > 0 && bytes < 12 << 20, "{bytes} bytes");
                 }
             }
+            // A filter and an exact search each read their rows in turn.
+            let scans = reader.namespace.scans.clone();
+            let turns = u32::try_from(scans.available_permits()).unwrap();
+            let vector = vec![1.0; 1024];
+            for exact in [false, true] {
+                let taken = scans.clone().acquire_many_owned(turns).await.unwrap();
+                let mut telemetry = Telemetry::default();
+                let mut waiting = Box::pin(async {
+                    if exact {
+                        let lane = reader.dense_traced(&vector, 10, true, None, &mut telemetry);
+                        lane.await.map(drop)
+                    } else {
+                        let rows = reader.scan_filter("source_id = 'allowed'");
+                        rows.await.map(drop)
+                    }
+                });
+                let wait = std::time::Duration::from_millis(200);
+                let early = tokio::time::timeout(wait, &mut waiting).await;
+                assert!(early.is_err(), "exact {exact}");
+                drop(taken);
+                waiting.await.unwrap();
+            }
             // Even while a query holds the active selection, a new subject
             // can reclaim the idle selection before any admission is evicted.
             {

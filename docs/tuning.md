@@ -809,9 +809,10 @@ Lance row and 1 KiB per data file for the admission it builds or holds. Its two
 masks keep a roaring bitmap per fragment. For `R` rows, `F`
 data files and concurrency `C`, the cold-generation allowance is
 `32 MiB + (3 * R + 1024 * F) * (1 + C * (1 + reader_live))` bytes;
-`reader_live` is 0 or 1. At 20,000 rows in one file, each prepared reader adds
-61,024 bytes; the default `C = 8` needs 0.52 MiB of row state, or 0.99 MiB with
-live embeddings, plus the 32 MiB base. At 1,000,000 physical rows in one file,
+`reader_live` is 0 or 1, and `C` is 8 without `reader.concurrency`. At 20,000
+rows in one file, each prepared reader adds 61,024 bytes; the default `C = 8`
+needs 0.52 MiB of row state, or 0.99 MiB with live embeddings, plus the 32 MiB
+base. At 1,000,000 physical rows in one file,
 each prepared reader adds 3,001,024 bytes (2.86 MiB). Eight requests in
 flight plus the template require 27,009,216 bytes (25.76 MiB) of row state;
 with live embeddings, sixteen requests plus the template require 51,017,408
@@ -890,13 +891,20 @@ exceed the final message size. The transport holds its reservation until
 send or disconnect. Neither the preparation pool nor `dedup_max_bytes`
 contributes to this allowance.
 
+Without `reader.concurrency`,
+[searches beyond eight](reader-writer.md#searches-beyond-eight) take up to half
+of that allowance across all namespaces. Each claims 4 MiB, 1,200 stored
+vectors and the row state of one prepared reader until it is done. At 1,000,000
+rows of 1,024 `f16` dimensions that is 9.2 MiB, which lets 13 more searches run
+than the eight.
+
 This derivation is an accounting allowance, not an RSS measurement. Leave space
 for active scans, embeddings, response buffers and allocator retention; measure
 peak RSS with representative row counts, query concurrency and publication
 handover. Increase the process/container limit with the reader budget, or lower
-`concurrency` if requests exhaust the envelope. Eight is a fixed default because
-I/O and provider waits overlap even on a two-core host; CPU count alone does not
-predict concurrent client demand. Keep the documented 1–64 bound.
+`concurrency` if requests exhaust the envelope. The default is at least eight
+because I/O and provider waits overlap even on a two-core host. Keep the
+documented 1–64 bound.
 
 The idle resident memory each prepared reader adds is not yet measured: no run
 has committed a results file.

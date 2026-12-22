@@ -160,7 +160,7 @@ impl ParkedEmbedding {
             limit_microusd: 1000,
             max_call_microusd: 10,
         });
-        config.reader.concurrency = 1;
+        config.reader.concurrency = Some(1);
         if held_tick {
             config.reader.version_check_interval = serde_json::from_value(json!("30s")).unwrap();
         }
@@ -911,7 +911,7 @@ async fn a_cancelled_hybrid_scan_keeps_its_claims_on_storage() {
     let mut config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
         .config;
-    config.reader.concurrency = 1;
+    config.reader.concurrency = Some(1);
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
     let hooks = reader.test_hooks.clone();
@@ -1359,7 +1359,7 @@ async fn interrupted_admission_rebuild(deadline: bool) {
         .unwrap()
         .config;
     config.reader.dedup_max_bytes = fyrr_core::units::ByteSize::kib(4);
-    config.reader.concurrency = 1;
+    config.reader.concurrency = Some(1);
     config.embedding.reader_live = false;
     // An HTTP reader without a bound subject refuses, also where the
     // configuration names a stdio user who may read.
@@ -1548,7 +1548,7 @@ async fn a_slow_cleanup_after_a_deadline_answers_deadline_exceeded_on_storage() 
     let mut config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
         .config;
-    config.reader.concurrency = 1;
+    config.reader.concurrency = Some(1);
     config.embedding.reader_live = false;
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
@@ -1594,7 +1594,7 @@ async fn stdio_terminates_after_scheduler_failure_on_storage() {
     let mut config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
         .config;
-    config.reader.concurrency = 1;
+    config.reader.concurrency = Some(1);
     config.embedding.reader_live = false;
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
@@ -2030,9 +2030,9 @@ async fn saturated_namespace_leaves_another_namespace_every_slot_on_storage() {
     let mut config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
         .config;
-    config.reader.concurrency = fyrr_core::config::ReaderConfig::default().concurrency;
+    let cap = 8;
+    config.reader.concurrency = Some(8);
     config.embedding.reader_live = false;
-    let cap = u32::try_from(config.reader.concurrency).unwrap();
     // Two schedulers of one process, as two namespaces have: each its own slots.
     let mut saturated = PreparedReader::open(&config).await.unwrap();
     saturated.prewarm().await.unwrap();

@@ -7,7 +7,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
     let mut config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
         .config;
-    config.reader.concurrency = 1;
+    config.reader.concurrency = Some(1);
     config.embedding.reader_live = false;
     let reader = crate::search::PreparedReader::open(&config).await.unwrap();
     let hooks = reader.test_hooks.clone();
@@ -158,7 +158,7 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
     let mut config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
         .config;
-    config.reader.concurrency = 1;
+    config.reader.concurrency = Some(1);
     config.embedding.reader_live = false;
     let reader = crate::search::PreparedReader::open(&config).await.unwrap();
     let hooks = reader.test_hooks.clone();
@@ -267,7 +267,7 @@ async fn a_taken_request_is_answered_by_the_scheduler_after_its_deadline_on_stor
     let mut config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
         .config;
-    config.reader.concurrency = 1;
+    config.reader.concurrency = Some(1);
     config.embedding.reader_live = false;
     let reader = crate::search::PreparedReader::open(&config).await.unwrap();
     let hooks = reader.test_hooks.clone();

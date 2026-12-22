@@ -1,4 +1,4 @@
-use super::dense::{DenseLane, RESCORED_ROWS};
+use super::dense::DenseLane;
 use super::*;
 use lance::cache::DeepSizeOf;
 use tokio::sync::OwnedSemaphorePermit;
@@ -478,6 +478,22 @@ impl PreparedReader {
             truncated: None,
             metadata,
         }
+    }
+
+    /// Whether the call is one search that takes nothing from the memory pool
+    /// and calls no provider. More of them can run at once than the generation
+    /// reserves copies for without a refusal that those copies would not give.
+    pub(crate) fn is_plain(&self, args: &QueryRequest) -> bool {
+        let (search, members) = (&args.search, &args.members);
+        !args.is_listing()
+            && search.exact != Some(true)
+            && search.queries.is_none()
+            && search.phrase.is_none()
+            && members.sub_queries.is_none()
+            && members.contains.is_none()
+            && members.fields.is_none()
+            && rerank::configured(self, members.rerank.as_ref()).is_none()
+            && !self.published().embedding().reader_live
     }
 
     /// Reserve scratch only for participating lanes. Keep the existing

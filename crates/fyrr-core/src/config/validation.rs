@@ -528,7 +528,11 @@ fn write_api_keys(raw: &toml::Table, error: &mut impl FnMut(&str, String)) {
 fn reader(config: &Config, error: &mut impl FnMut(&str, String)) {
     let reader = &config.reader;
     for (path, value, max) in [
-        ("reader.concurrency", reader.concurrency, CONCURRENCY_MAX),
+        (
+            "reader.concurrency",
+            reader.reserved_slots(),
+            CONCURRENCY_MAX,
+        ),
         (
             "reader.filter_count_max_rows",
             reader.filter_count_max_rows,

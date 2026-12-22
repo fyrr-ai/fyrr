@@ -17,7 +17,7 @@ and memory are under [advanced tuning](tuning.md#advanced-tuning).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `concurrency` | `8` | 1–64 requests doing native work at once per namespace. Each namespace admits up to twice this many requests into its scheduler; on HTTP, up to `clamp(concurrency * 4, 48, 64)` further requests wait up to 800 ms (capped by `deadline_ms`) for a slot before getting `busy`. Stdio refuses beyond twice `concurrency` immediately. |
+| `concurrency` | absent (one per CPU thread, at least 8 and at most 32; 8 with `embedding.reader_live`) | 1–64 requests doing native work at once per namespace. Absent, only [single searches of a warm version](#searches-beyond-eight) run beyond eight. Each namespace admits up to twice this many requests into its scheduler; on HTTP, up to `clamp(concurrency * 4, 48, 64)` further requests wait up to 800 ms (capped by `deadline_ms`) for a slot before getting `busy`. Stdio refuses beyond twice `concurrency` immediately. |
 | `filter_count_max_rows` | `1000000` | 1–10,000,000 authorized rows one `list_filters` or [`aggregate`](http-api.md#aggregate) call may inspect; over it, `scan_limit_exceeded`. |
 | `mirror_path` | absent (`$XDG_CACHE_HOME/fyrr/<namespace>`, else `~/.cache/fyrr/<namespace>`) | Private local directory of immutable read-through files (mode 0700, files 0600, owned by the process, not a symlink), created on first use. The default does not depend on the working directory; a relative `mirror_path` resolves against it. Without the setting and without an absolute `XDG_CACHE_HOME` or `HOME`, the reader refuses to start (`storage_configuration_invalid`). |
 | `mirror_max_bytes` | `8589934592` | Disk limit of the mirror in bytes (8 GiB). An integer; unit suffixes are refused. A data file read in pages counts at its full length plus a page map of about 1/256 of it from its first page; an object that does not fit is read from storage without being kept. |
@@ -29,14 +29,16 @@ and memory are under [advanced tuning](tuning.md#advanced-tuning).
 
 A reader gives up preparing a version to serve after 15 minutes.
 
-The fixed default of eight supports eight simultaneous clients even on two-core
-hosts, where embedding and storage waits can overlap. Set `concurrency` explicitly
-(1–64) for your workload. Each request uses an independent prepared reader;
-shared native caches are not multiplied by concurrency. Its accounted private
-row-state cost is **3 bytes per physical Lance row and 1 KiB per data file
-per prepared reader**: 20,000 rows in one file cost 61,024 bytes (0.06 MiB).
-Documents can span many rows. Each open namespace has its own queue and
-up to `concurrency` request copies of its template. With
+The default supports eight simultaneous clients even on two-core hosts, where
+embedding and storage waits can overlap, and more
+[searches](#searches-beyond-eight) where there are more CPU threads. Set
+`concurrency` explicitly (1–64) for your workload. Each request uses an
+independent prepared reader; shared native caches are not multiplied by
+concurrency. Its accounted private row-state cost is **3 bytes per physical
+Lance row and 1 KiB per data file per prepared reader**: 20,000 rows in one
+file cost 61,024 bytes (0.06 MiB). Documents can span many rows. Each open
+namespace has its own queue and reserves memory for `concurrency` request
+copies of its template, eight without the setting. With
 `embedding.reader_live = true` a request can keep its copy while waiting
 for a provider and let another request use its execution slot. This doubles
 the allowance for copies. At eight and 20,000 rows, that is 0.52 MiB
@@ -47,7 +49,28 @@ RSS or a ceiling on per-request scan and response allocations. See
 The idle resident memory each prepared reader adds is not yet measured: no
 run has committed a results file. Active requests and handover require
 additional space.
-Pin `concurrency = 2` to retain the previous request and queue limits.
+
+### Searches beyond eight
+
+Without `concurrency`, a namespace reserves memory for eight requests on every
+host, so more CPU threads never keep one from opening. A further search starts
+while all of these hold:
+
+- Fewer requests run than the process may use CPU threads, and fewer than 32.
+- The served version is warm, and the reader knows of no newer one. Opening a
+  version competes with no more than eight requests.
+- It is one search without `queries`, `sub_queries`, `contains`, `phrase`,
+  `fields`, `exact` or a reranker. Live embeddings rule out all of them.
+- The [memory it may hold](tuning.md#reader-search-and-memory) fits.
+
+It can start before an older request that needs one of the eight. Filters,
+exact fallbacks and long unindexed tails are still scanned by at most eight
+requests at once. Set `concurrency` to let every kind of request use the same
+number, with memory reserved for each.
+
+These searches can keep every CPU thread busy, which slows down a writer or
+another service on the same host. Set `concurrency = 8` there to leave CPU time
+for it.
 
 ### `[reader.http]`
 

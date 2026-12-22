@@ -793,10 +793,10 @@ impl Config {
 pub struct ReaderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpConfig>,
-    /// Independent requests executing native work at once per namespace; up to twice this many are admitted and HTTP bursts wait briefly in a bounded queue.
-    #[serde(default = "default_concurrency")]
+    /// Independent requests executing native work at once per namespace; up to twice this many are admitted and HTTP bursts wait briefly in a bounded queue. Omit for one per CPU thread, at least 8 and at most 32, or 8 with `embedding.reader_live`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = CONCURRENCY_MAX))]
-    pub concurrency: usize,
+    pub concurrency: Option<usize>,
     /// Maximum authorized rows inspected by one list_filters call; no partial counts.
     #[serde(default = "default_filter_rows")]
     #[schemars(range(min = 1, max = FILTER_COUNT_MAX_ROWS))]
@@ -866,6 +866,13 @@ pub enum McpFormat {
 }
 
 impl ReaderConfig {
+    /// The requests a namespace reserves memory for when it opens. Without a
+    /// configured number it does not follow the host: more CPU threads must
+    /// never keep a namespace closed.
+    pub fn reserved_slots(&self) -> usize {
+        self.concurrency.unwrap_or_else(default_concurrency)
+    }
+
     /// The `instructions` the reader serves: the configured text, the built-in
     /// text when absent, nothing when empty.
     pub fn served_instructions(&self) -> Option<&str> {

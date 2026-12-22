@@ -13,7 +13,7 @@ use crate::head_cache::{ArtifactCache, HeadCache};
 use crate::mirror::{MirrorLease, MirrorRequest, MirrorStore};
 use crate::retrieval::{
     Bonus, Candidate, DENSE_CANDIDATES, LEXICAL_CANDIDATES, RESCORE_INITIAL, RESCORE_MAXIMUM,
-    Selection, compose,
+    RESCORED_ROWS, Selection, compose,
 };
 use crate::routing::take_probes;
 use arrow_array::{Array, Float32Array, RecordBatch, StringArray, UInt32Array, UInt64Array};
@@ -100,6 +100,8 @@ pub(crate) struct NamespaceResources {
     vector_slot: std::sync::Weak<tokio::sync::RwLock<Option<filtered_vectors::Vectors>>>,
     vector_capacity: usize,
     vector_fill: Arc<std::sync::Mutex<Option<filtered_vectors::GrantFill>>>,
+    /// One permit for each copy a generation reserves memory for (`scan_turn`).
+    scans: Arc<tokio::sync::Semaphore>,
 }
 
 /// A scalar filter can be replayed as SQL. A text match can only be
@@ -212,6 +214,13 @@ impl PreparedReader {
         &self.generation.publication.config
     }
 
+    /// A turn for one scan that can hold more memory than a search is priced
+    /// at: searches beyond the reserved copies never add to such scans. A
+    /// request runs one at a time and waits for nothing else while it does.
+    pub(crate) async fn scan_turn(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.namespace.scans.acquire().await.map_err(|_| Busy)
+    }
+
     pub(crate) fn providers(&self) -> &Providers {
         &self.generation.publication.providers
     }
@@ -250,7 +259,8 @@ pub(crate) struct RequestState {
     pub(crate) filter: Option<FilterSelection>,
     pub(crate) response_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     pub(crate) execution_slot: Option<Arc<crate::sync::ExecutionSlot>>,
-    /// A request copy's place among the copies the scheduler keeps alive.
+    /// What a request copy holds for its memory while it lives: a place among
+    /// the copies its generation reserved, or a claim of its own.
     pub(crate) copy_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     /// The grant of the request currently running on this reader copy, set
     /// before tool execution and cleared immediately after.

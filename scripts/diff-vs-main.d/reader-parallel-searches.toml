@@ -1,0 +1,95 @@
+# Eleven searches start together on a warm version. On a host with more than
+# eight CPU threads the default `reader.concurrency` runs those beyond eight at
+# once, with the answers and the storage requests of searches that wait.
+[fixture]
+documents = 240
+sources = false
+reader_live = false
+nprobes = 64
+config = { all = "# fyrr-test-head-check = held\n" }
+env = { FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000052" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_READ_KEY" }
+readers = ["grp:allow"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+[writer]
+threads = 1
+[[sources]]
+id = "allowed"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.scope]
+paths = ["sources"]
+"""
+
+[[step]]
+name = "create"
+run = ["writer", "namespace", "create"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "sync"
+run = ["writer", "sync", "allowed", "--full"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit"
+run = ["writer", "commit"]
+want = 0
+# Parallel index builds make 91 to 97 of these reads on identical binaries.
+ignore_requests = ['^GET ok dataset\.lance/data/\{hex\}\.lance$']
+snapshot = false
+
+[[step]]
+name = "publish the key"
+run = ["writer", "keys"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "fill the mirror"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "admit the caller"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 1", limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+# The version check of the first request sleeps. The others share the next one.
+[[step]]
+name = "searches at once"
+# How many checks and reads of the keys the requests share depends on when they
+# arrive.
+ignore_requests = ['^GET not_modified (api-keys|head)\.json$']
+events = [{ method = "GET", path = "/head\\.json$", do = "sleep", seconds = 1 }]
+parallel = [
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 3 }, limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 3", limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 3", vector = { "$vector" = 3 }, limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 43 }, limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 43", limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 43", vector = { "$vector" = 43 }, limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 83 }, limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 83", limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 83", vector = { "$vector" = 83 }, limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 123 }, limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 123", limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 123", vector = { "$vector" = 123 }, limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
+]
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

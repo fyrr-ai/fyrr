@@ -15,6 +15,8 @@ pub(crate) const RRF_MIN_CANDIDATES: usize = 50;
 pub(crate) const RESCORE_INITIAL: usize = 4;
 /// Rows rescored at most, per dense candidate.
 pub(crate) const RESCORE_MAXIMUM: usize = fyrr_core::config::MAX_RESCORE_FACTOR;
+/// The rows a search rescores: the deepest pool a tie expands to.
+pub(crate) const RESCORED_ROWS: u64 = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64;
 
 /// Effective hybrid fusion mode for one query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

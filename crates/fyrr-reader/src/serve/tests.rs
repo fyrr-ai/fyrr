@@ -381,7 +381,7 @@ async fn served_at_concurrency_one(
     let mut config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
         .config;
-    config.reader.concurrency = 1;
+    config.reader.concurrency = Some(1);
     config.embedding.reader_live = false;
     let reader = PreparedReader::open(&config).await.unwrap();
     let hooks = reader.test_hooks.clone();

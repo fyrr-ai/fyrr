@@ -2318,6 +2318,20 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
     assert!(indexed);
     assert_eq!(lane.keys().unwrap().len(), 10);
     assert_eq!(telemetry.dense_tie_bound_hits, 1);
+
+    // A long unindexed tail is read in turn: the only one is taken.
+    let RowSelection::Complete { admission, .. } = &mut reader.rows else {
+        unreachable!("the fixture admits rows")
+    };
+    Arc::get_mut(admission).unwrap().unindexed = RowAddrTreeMap::from_iter(0..512);
+    let turn = reader.scan_turn().await.unwrap();
+    let mut scan = Telemetry::default();
+    let mut waiting = Box::pin(reader.dense_traced(&tied, 10, false, page, &mut scan));
+    let wait = std::time::Duration::from_millis(200);
+    assert!(tokio::time::timeout(wait, &mut waiting).await.is_err());
+    drop(turn);
+    waiting.await.unwrap();
+    assert_eq!(scan.unindexed_rows_scanned, 512);
 }
 
 #[tokio::test]
@@ -3903,6 +3917,7 @@ async fn synthetic_reader_in(
             vector_slot: Arc::downgrade(&cache.vectors),
             vector_capacity: cache.max_bytes / 2,
             vector_fill: Arc::default(),
+            scans: Arc::new(tokio::sync::Semaphore::new(1)),
             admission_cache: Arc::new(std::sync::Mutex::new(cache)),
         }),
         dataset,

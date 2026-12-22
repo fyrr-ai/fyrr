@@ -7,6 +7,13 @@ use std::sync::Arc;
 /// can open more namespaces, they share a second allowance of the same size.
 pub(crate) const AUTHORIZATION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
+/// Shared by grouped results and by the searches beyond the reserved copies,
+/// outside `reader.memory_max_bytes`.
+const RESULT_BYTES: usize = 256 * 1024 * 1024;
+/// What a search beyond the reserved copies holds besides its row state and
+/// the vectors it rescores: its candidates, a page of hits and the answer.
+const EXTRA_COPY_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Memory pools count 4 KiB pages.
 pub(crate) const PAGE_BYTES: u64 = fyrr_core::config::READER_MEMORY_PAGE.as_u64();
 
@@ -26,6 +33,7 @@ pub(crate) struct MemoryPool {
     pub(crate) dedup: Arc<tokio::sync::Semaphore>,
     /// Grouped values and their transport buffers share a limit across
     /// namespaces. Neither preparation nor document keys fund these pages.
+    /// Searches beyond the reserved copies take at most half (`extra_copy`).
     pub(crate) aggregate: Arc<tokio::sync::Semaphore>,
     /// What every namespace served from this envelope has spent.
     pub(crate) spent: crate::provider::Spent,
@@ -43,9 +51,7 @@ impl MemoryPool {
             dedup: Arc::new(tokio::sync::Semaphore::new(
                 (dedup_bytes / PAGE_BYTES) as usize,
             )),
-            aggregate: Arc::new(tokio::sync::Semaphore::new(
-                pages(256 * 1024 * 1024) as usize
-            )),
+            aggregate: Arc::new(tokio::sync::Semaphore::new(pages(RESULT_BYTES) as usize)),
             spent: Default::default(),
             reclaimers: Arc::default(),
             reclaim_lock: Arc::default(),
@@ -165,6 +171,7 @@ pub(crate) struct PreparationReservation {
     settled: std::sync::atomic::AtomicBool,
     /// Whether the settlement kept room for the partition table.
     table_room: std::sync::atomic::AtomicBool,
+    extra_bytes: u64,
     cold_bytes: u64,
     scratch_bytes: u64,
     warm_bytes: u64,
@@ -358,7 +365,7 @@ impl PreparationReservation {
     /// (two rows of every three in fragments of 512 to 6,144 rows) and up to
     /// 724 bytes per fragment (405 for one-row fragments). Every data file
     /// counts as a fragment, one at least.
-    pub(crate) fn cold_bytes(config: &Config, manifest: &ContentManifest, rows: u64) -> u64 {
+    fn copy_bytes(manifest: &ContentManifest, rows: u64) -> u64 {
         let fragments = manifest
             .files
             .iter()
@@ -366,13 +373,54 @@ impl PreparationReservation {
             .count() as u64;
         rows.saturating_mul(3)
             .saturating_add(fragments.saturating_mul(1024))
+    }
+    /// The row state of the template and of `worker_count` request copies.
+    pub(crate) fn cold_bytes(config: &Config, manifest: &ContentManifest, rows: u64) -> u64 {
+        Self::copy_bytes(manifest, rows)
             .saturating_mul(Self::worker_count(config) as u64 + 1)
             .saturating_add(32 * 1024 * 1024)
     }
-    /// The transport admits at most twice the native concurrency cap. Live
-    /// embedding may park those workers while their native permits are free.
+    /// Requests that may execute native work at once per namespace: the
+    /// configured number, or one per CPU thread this process may use. Never
+    /// fewer than it reserves memory for, as storage waits overlap even on two
+    /// cores. Live embedding keeps to that number: its waits already double
+    /// the requests in flight.
+    pub(crate) fn execution_slots(config: &Config) -> usize {
+        const AUTOMATIC_MAX: usize = 32;
+        let reserved = config.reader.reserved_slots();
+        if config.reader.concurrency.is_some() || config.embedding.reader_live {
+            return reserved;
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        cpus.clamp(reserved, AUTOMATIC_MAX)
+    }
+    /// The request copies a generation reserves memory for. Live embedding
+    /// may park as many again while their native permits are free.
     pub(crate) fn worker_count(config: &Config) -> usize {
-        config.reader.concurrency * (1 + usize::from(config.embedding.reader_live))
+        config.reader.reserved_slots() * (1 + usize::from(config.embedding.reader_live))
+    }
+    /// What one warm search beyond `worker_count` may hold. Scans that can
+    /// hold more take turns (`PreparedReader::scan_turn`).
+    fn extra_bytes(manifest: &ContentManifest, rows: u64) -> u64 {
+        let settings = &manifest.settings;
+        let vector =
+            u64::from(settings.embedding.dimensions) * settings.namespace.dense_element.bytes();
+        Self::copy_bytes(manifest, rows)
+            .saturating_add(vector.saturating_mul(crate::retrieval::RESCORED_ROWS))
+            .saturating_add(EXTRA_COPY_BYTES)
+    }
+    /// The claim of one request copy beyond `worker_count`, for as long as it
+    /// lives. It leaves the preparation pool alone, so such a copy never takes
+    /// memory from a new version or another namespace, and half of
+    /// `RESULT_BYTES` to grouped results.
+    pub(crate) fn extra_copy(
+        &self,
+        pool: &MemoryPool,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let pages = u32::try_from(self.extra_bytes.div_ceil(PAGE_BYTES)).ok()?;
+        let claim = pool.aggregate.clone().try_acquire_many_owned(pages).ok()?;
+        let left = pool.aggregate.available_permits();
+        (left >= self::pages(RESULT_BYTES / 2) as usize).then_some(claim)
     }
     pub(crate) fn pool(config: &Config) -> Result<MemoryPool> {
         let cache_count =
@@ -533,6 +581,7 @@ impl PreparationReservation {
                     estimate_valid: std::sync::atomic::AtomicBool::new(true),
                     settled: std::sync::atomic::AtomicBool::new(false),
                     table_room: std::sync::atomic::AtomicBool::new(false),
+                    extra_bytes: Self::extra_bytes(manifest, rows),
                     cold_bytes: cold,
                     scratch_bytes: scratch,
                     warm_bytes,
@@ -571,6 +620,7 @@ impl PreparationReservation {
             estimate_valid: std::sync::atomic::AtomicBool::new(true),
             settled: std::sync::atomic::AtomicBool::new(true),
             table_room: std::sync::atomic::AtomicBool::new(table_room),
+            extra_bytes: self.extra_bytes,
             cold_bytes: self.cold_bytes,
             scratch_bytes: self.scratch_bytes,
             warm_bytes: self.warm_bytes,
@@ -619,6 +669,7 @@ impl PreparationReservation {
             estimate_valid: std::sync::atomic::AtomicBool::new(true),
             settled: std::sync::atomic::AtomicBool::new(false),
             table_room: std::sync::atomic::AtomicBool::new(false),
+            extra_bytes: self.extra_bytes,
             cold_bytes: self.cold_bytes,
             scratch_bytes: self.scratch_bytes,
             warm_bytes: self.warm_bytes,
