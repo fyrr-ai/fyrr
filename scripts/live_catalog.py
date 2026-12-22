@@ -22,7 +22,6 @@ FIELDS = {
     "asana": "token",
     "clickup": "token",
     "coda": "api_token",
-    "confluence": "api_token",
     "discord": "bot_token",
     "gitbook": "access_token",
     "linear": "api_key",
@@ -34,7 +33,15 @@ FIELDS = {
 # Hosted test accounts with a separate reader. Each module in live_accounts removes
 # and restores that reader's access to one record. Values name the credentials it needs.
 SYNCED = {
+    "box": ("client_id", "client_secret"),
+    "confluence": (
+        "sync_client_id",
+        "sync_client_secret",
+        "reader_client_id",
+        "reader_client_secret",
+    ),
     "hubspot": ("service_key", "client_id", "client_secret", "refresh_token"),
+    "jira": ("sync_client_id", "sync_client_secret"),
     "notion": ("token", "writer_token", "reader_token"),
     "salesforce": (
         "consumer_key",

@@ -21,8 +21,9 @@ PAGE = {
     "title": "Čas",
     "version": {"when": "2026-03-01T10:00:00.000+0100"},
     "body": {
+        # Confluence 9.2.31 labels the rendered view "storage".
         "view": {
-            "representation": "view",
+            "representation": "storage",
             "value": "<p>緑 &amp; 🦊</p><script>hidden</script><style>x</style>"
             "<script/>not visible</script><iframe>fallback</iframe><noscript>alt</noscript>"
             "<template><p>secret</p></template><p>Část <b>II</b></p>",
@@ -30,7 +31,7 @@ PAGE = {
     },
 }
 OTHER = {**PAGE, "id": "8"}
-BROKEN = {**PAGE, "body": {"view": {"representation": "view", "value": "<template>hidden"}}}
+BROKEN = {**PAGE, "body": {"view": {"representation": "storage", "value": "<template>hidden"}}}
 
 
 @pytest.fixture
@@ -67,15 +68,19 @@ def wiki(monkeypatch):
 
         def pages(*items):
             site = server.endpoint + settings.get("context_path", "")
-            first = {"start": 0, "limit": 25, "size": 0, "results": [], "_links": {"base": site}}
+            links = {"self": site + PATH, "base": site, "context": settings.get("context_path", "")}
+            first = {"start": 0, "limit": 25, "size": 0, "results": [], "_links": links}
             if not items:
                 return [first]
+            listing = f"{PATH}?expand=space%2Cversion%2Cbody.view&depth=all&limit=25&start="
             results = []
             for i, item in enumerate(items):
-                links = {"base": site}
+                near = dict(links)
+                if i:
+                    near["prev"] = f"{listing}{i - 1}"
                 if i + 1 < len(items):
-                    links["next"] = f"{PATH}?start={i + 1}&limit=25"
-                results.append({**first, "start": i, "size": 1, "results": [item], "_links": links})
+                    near["next"] = f"{listing}{i + 1}"
+                results.append({**first, "start": i, "size": 1, "results": [item], "_links": near})
             return results
 
         views = {"Bearer primary": pages(PAGE, OTHER)}
@@ -127,8 +132,7 @@ def test_rendered_pages(wiki):
         {"title": " "},
         {"version": {"when": "2026-03-01"}},
         {"version": {"when": "0001-01-01T00:00:00+0100"}},
-        {"body": {"view": {"representation": "storage", "value": "raw"}}},
-        {"body": {"view": {"representation": "view", "value": None}}},
+        {"body": {"view": {"representation": "storage", "value": None}}},
     ],
 )
 def test_bad_page(wiki, change):
@@ -214,7 +218,7 @@ def test_delegated_pages(wiki, monkeypatch):
             source, revision_view=(lambda roots: known, lambda: next(chunks, []))
         )
 
-    redacted = {"view": {"representation": "view", "value": "<p>Restricted</p>"}}
+    redacted = {"view": {"representation": "storage", "value": "<p>Restricted</p>"}}
     states = {
         "full": pages(PAGE),
         "offset": pages({**PAGE, "version": {"when": "2026-03-01T03:30:00-0530"}}),

@@ -1480,6 +1480,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The `confluence-dc` connector no longer rejects every page of a real server
+  with `confluence_dc_page_invalid`. Confluence labels the rendered view
+  `storage`.
 - The `jira-dc` connector reads issues from Jira Data Center 10.3 and asks
   Jira to leave out issues with a security level.
 - Snapshot connectors now compare update times in UTC. Readers in other time

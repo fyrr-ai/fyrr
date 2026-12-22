@@ -26,7 +26,6 @@ def _document(page, site: str, space: str) -> Document:
             or int(identity) >= 2**63
             or not isinstance(title, str)
             or not title.strip()
-            or rendered["representation"] != "view"
             or not isinstance(rendered["value"], str)
             or updated.tzinfo is None
         ):
