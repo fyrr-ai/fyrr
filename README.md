@@ -17,7 +17,8 @@
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-orange.svg" alt="Rust 1.100+"></a>
 </p>
 
-> **Pre-1.0.** Cloud connectors are tested against synthetic APIs only.
+> **Pre-1.0.** Some connectors are [checked daily](docs/connectors/README.md) against real
+> services, the others only against synthetic APIs.
 
 ## For coding agents
 
@@ -146,9 +147,9 @@ The example's top hit is `notes/backup.md`, with the answer:
   v0.2.0 on; a breaking format change republishes data and migrates nothing.
   [Releases](https://github.com/fyrr-ai/fyrr/releases) carry binaries, images
   and the SDK wheel.
-- **You need proven cloud connectors.** Google Drive, Notion, GitHub, Slack,
-  Jira Cloud, Jira Data Center, Asana, OneDrive, Outlook, Outlook Calendar, SharePoint, Microsoft Teams, OneNote, Confluence Cloud and
-  Confluence Data Center have been tested only against synthetic APIs.
+- **You need proven cloud connectors.** GitHub, Slack, Google Drive, SharePoint,
+  Microsoft Teams and others have been tested only against synthetic APIs.
+  [Connectors](docs/connectors/README.md) lists what runs against real services.
 - **You need OCR.** [OneDrive](docs/connectors/onedrive.md#pdf-and-office-files)
   and other file connectors can extract embedded text from PDF and Office
   documents. Scanned images require separate OCR.

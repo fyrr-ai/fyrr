@@ -86,14 +86,20 @@ environment and set `VIRTUAL_ENV`.
 | `outline` | Published documents in one Outline collection | `sync` (document users), `fixed` | [outline](outline.md) |
 | `gitlab` | Issues and merge requests in one GitLab project | `sync` (private project members), `fixed` | [gitlab](gitlab.md) |
 
-**Maturity.** `local-files` runs against real directories. The Google Drive,
-Notion, GitHub, Slack and Jira Cloud providers have been exercised only against
-synthetic APIs in the SDK's tests and through the real writer on an S3
-fixture in CI, not yet against real workspaces. Jira Data Center, Asana,
-Airtable, ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
-Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, Outlook, Outlook Calendar, SharePoint, Microsoft Teams, OneNote, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, Salesforce, Dynamics 365, Discord, Discourse, public web pages, RSS/Atom, MediaWiki, Zulip, IMAP, Intercom, HubSpot and Gmail tests use loopback APIs with synthetic data.
-SMB tests simulate protocol responses with synthetic data.
-PostgreSQL tests use synthetic query results at the driver boundary.
+**Maturity.** A [daily workflow](../../.github/workflows/live-connectors.yml)
+runs these connectors with the real CLI against a disposable real server or a
+test account at the provider. It finds a known document as an allowed reader,
+hides it from another one, removes the reader's access at the source and gives
+it back: BookStack, Box, Confluence Cloud, Discourse, GitLab, HubSpot, IMAP,
+Jira Cloud, local files, MediaWiki, Nextcloud, Notion, Outline, PostgreSQL,
+RSS/Atom, Salesforce, SMB, web pages, YouTrack and Zulip.
+
+The workflow also reads test accounts at Airtable, Asana, ClickUp, Coda,
+Discord, GitBook, Linear, ServiceNow and Trello, but does not change access
+there. S3 runs against a compatible server and Zendesk against a public help
+center. All other connectors have been tested only against synthetic APIs. The
+first run of a connector against its real service has often found defects, so
+try it on test data first.
 
 Every provider page covers setup (credentials and API scopes), the
 `settings` and `scope` keys, what becomes a document, how permissions map
