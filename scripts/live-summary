@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Summarize live evidence without combining observations with end-to-end checks."""
+
+import json
+import os
+import tomllib
+from pathlib import Path
+
+from live_catalog import FIELDS, GROUPS, PUBLIC
+
+# Only count test scopes with managed credentials. Other static keys stay
+# provisional until their lifetime is verified for the test account.
+MANAGED = {"clickup", "hubspot", "salesforce", "servicenow", "trello", "youtrack", "zulip"}
+NEEDS = {
+    "airtable": "Confirm the test PAT expiration policy",
+    "asana": "Verify test token lifetime",
+    "azure-blob": "Renewable Storage authorization and a private container",
+    "azure-devops": "Renewable project access and seeded work items",
+    "bitbucket": "Readable private repository with a pull request and bearer token",
+    "box": "OAuth refresh credentials and a shared test folder",
+    "clickup": "Personal token for a second user and reversible List access",
+    "coda": "Confirm the test account token policy",
+    "confluence": "Replace expiring scoped credentials with unattended authorization",
+    "confluence-dc": "Licensed isolated site and readable space",
+    "discord": "Only the local reader list changes. Verify upstream rights removal",
+    "discourse": "Controlled topic with reversible anonymous access",
+    "dropbox": "Offline OAuth grant and test folder",
+    "dynamics-365": "Dataverse test environment and renewable account access",
+    "gcs": "Federated storage credentials and test bucket",
+    "gitbook": "Verify API token lifetime",
+    "github": "GitHub App installed on a private test repository",
+    "gmail": "Offline authorization and seeded mailbox label",
+    "google-calendar": "Offline authorization and shared test calendar",
+    "google-chat": "Offline authorization and a test space with history",
+    "google-drive": "Delegated Workspace account and test folder",
+    "guru": "Dedicated test collection and token",
+    "hubspot": "User OAuth and record access through the permissions API",
+    "intercom": "Stable article with independently verified anonymous visibility",
+    "jira": "Readable Jira project with issues and renewable authorization",
+    "jira-dc": "Licensed isolated site and readable project",
+    "linear": "Confirm personal API key expiry",
+    "miro": "Verified test account and private board",
+    "monday": "Verified account and a board with readable columns",
+    "notion": "Write access to test pages and an independent reader with renewable access",
+    "s3": "Test AWS IAM and bucket access separately from RustFS",
+    "salesforce": "Restricted records and personal OAuth for a non-admin reader",
+    "servicenow": "Knowledge API, test article permissions and a separate reader",
+    "slack": "Verified workspace, bot authorization and test channel",
+    "snowflake": "Test warehouse, renewable role access and a seeded view",
+    "trello": "Separate app key and token for a test board member",
+    "youtrack": "Separate test reader and reversible issue access",
+    "zendesk": "Controlled section with reversible anonymous access",
+    "zulip": "Private channel with shared history and a revocable subscriber",
+    "zoom": "Renewable recording access and a test transcript",
+}
+for provider in ("onedrive", "onenote", "outlook", "outlook-calendar", "sharepoint", "teams"):
+    NEEDS[provider] = "Delegated Graph refresh grant and dedicated test tenant"
+
+
+def main():
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "connectors/pyproject.toml").read_text())["project"]
+    names = sorted(project["entry-points"]["fyrr.connectors"])
+    run = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+    lines = []
+    total = 0
+    fixed = 0
+    external_results = json.loads(os.environ["EXTERNAL"] or "{}")
+    isolated_results = {}
+    groups = json.loads(os.environ["ISOLATED"] or "{}") or {}
+    missing = "MISSING (no result)"
+    external_results = {
+        name: external_results.get(name) or missing for name in FIELDS.keys() | PUBLIC.keys()
+    }
+    for group, providers in GROUPS.items():
+        results = json.loads(groups.get(group) or "{}")
+        for name in providers:
+            isolated_results[name] = results.get(name) or missing
+    failed = False
+    for name in names:
+        external = external_results.get(name, "")
+        isolated = isolated_results.get(name, "")
+        ok = isolated == "PASS (synced, revoked, restored)" or (
+            name in MANAGED and external == "PASS (synced, revoked, restored)"
+        )
+        total += ok
+        fixed += not ok and name in MANAGED and external == "PASS (fixed)"
+        status = "Verified" if ok else NEEDS.get(name, "Missing CI evidence")
+        if any(
+            result and not result.startswith(("PASS (", "OBSERVED (", "COMPATIBILITY ("))
+            for result in (external, isolated)
+        ):
+            failed = True
+            if not ok:
+                status = "Inspect the failed step"
+        lines.append(f"| {name} | {external or '—'} | {isolated or '—'} | {status} |")
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+        print(
+            f"## Repeatable access and revocation checks: {total}/{len(names)}",
+            f"[Run evidence]({run}). {fixed} additional fixed-reader checks passed with "
+            "managed credentials. These prove local filtering only. Public observations, "
+            "reader list edits and RustFS compatibility do not count as upstream revocation.",
+            "",
+            "| Connector | External | Isolated | Coverage or next requirement |",
+            "|---|---|---|---|",
+            *lines,
+            sep="\n",
+            file=summary,
+        )
+    if failed:
+        raise SystemExit("Live checks failed or are incomplete")
+
+
+if __name__ == "__main__":
+    main()

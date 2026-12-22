@@ -1,0 +1,32 @@
+"""Test scopes shared by live probes and the credential-free report."""
+
+GROUPS = {
+    "storage": ("imap", "local-files", "nextcloud", "postgresql", "rss", "s3", "smb", "web"),
+    "knowledge": ("bookstack", "mediawiki", "outline"),
+}
+ISOLATED = tuple(name for group in GROUPS.values() for name in group)
+PUBLIC = {
+    "web": "https://fyrr.dev",
+    "zendesk": "https://support.zendesk.com",
+    "mediawiki": "https://en.wikipedia.org",
+    "rss": "https://blog.python.org",
+    "discourse": "https://meta.discourse.org",
+}
+# Map SDK secret fields to the dedicated test account credentials.
+FIELDS = {
+    "airtable": "token",
+    "asana": "token",
+    "clickup": "token",
+    "coda": "api_token",
+    "confluence": "api_token",
+    "discord": "bot_token",
+    "gitbook": "access_token",
+    "hubspot": "access_token",
+    "linear": "api_key",
+    "notion": "token",
+    "salesforce": "access_token",
+    "servicenow": "access_token",
+    "trello": "token",
+    "youtrack": "token",
+    "zulip": "api_key",
+}

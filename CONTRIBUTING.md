@@ -119,7 +119,7 @@ To repeat the check locally, build with `scripts/cargo build --locked -p fyrr`
 after `scripts/doctor --local`, then run
 `connectors/.venv/bin/python scripts/live-connectors --local`. The private
 `~/.config/fyrr/live-scopes.json` file has the same shape as
-`FYRR_TEST_CONNECTOR_LIVE_SCOPES`, a JSON object keyed by provider with
+`FYRR_TEST_CONNECTOR_LIVE_SCOPES`, a single-line JSON object keyed by provider with
 `settings` and `scope` objects and no credentials. Keep each credential
 in a mode 0600 file under `~/.config/fyrr/connectors/<provider>/<key>`.
 For example, `linear/api_key` supplies `FYRR_TEST_CONNECTOR_LINEAR_API_KEY`.
@@ -133,7 +133,10 @@ Each authenticated source also needs an `expected` object alongside
 to words that retrieve it. Retain one private test record on each test board
 or channel. The workflow never writes to hosted accounts. A missing record,
 empty source or failed check fails the job and emits a GitHub Actions error.
-Changing public feeds are reported as observations.
+Changing public feeds are reported as observations. The run summary checks
+each configured probe against the live catalog and fails on missing results.
+Keep the scopes secret on one line so secret masking does not suppress JSON
+job outputs that share a single line of punctuation with the secret.
 
 The CLI builds a temporary index and searches as both an allowed and an
 excluded reader. Fixed grants exercise local filtering. Discord and Confluence
@@ -154,6 +157,17 @@ Temporary files, containers, networks and volumes are removed on exit.
 Run one group with `--isolated storage` or `--isolated knowledge`. Actions
 gives each group a separate runner with a copy of the same CLI. These jobs
 run even if an external account check fails.
+
+The workflow summary lists every connector from the package entry points.
+The count requires a successful CLI search, outsider denial, revocation
+and restoration against an isolated service or a managed test account.
+Fixed-reader checks with permanent or automatically renewed credentials
+are reported separately. Other probes remain provisional. Changing a
+reader list in the test index does not prove upstream revocation.
+Only connector names and result codes pass from the tests to the report.
+A retry that fails during setup reports missing results for that group.
+The CLI artifact expires after one day. After expiry, rerun all jobs to
+rebuild the CLI or start a fresh run on `main`.
 
 The [TLA+ models](formal/README.md) cover publication, recovery of content
 and receipt-only batches, revocation, namespace deletion and copying, and
