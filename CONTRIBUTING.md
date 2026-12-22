@@ -112,7 +112,7 @@ The separate [Live connectors](.github/workflows/live-connectors.yml) workflow
 runs daily at 01:17 UTC or by manual dispatch on `main`. Restrict the
 `live-connectors` environment to that branch. Only the test step receives
 the listed test secrets. Never use production accounts. Salesforce,
-ServiceNow and Confluence exchange client credentials for a new access
+ServiceNow, Confluence and Jira exchange client credentials for a new access
 token on each run.
 Replace expiring static credentials in the environment before they expire.
 
@@ -153,6 +153,12 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   test page. Both organization service accounts sign in with OAuth 2.0 client
   credentials. Allow the sync account on the page too, and give it the Confluence
   roles App admin and User access admin.
+- **Jira** hands the project lead from the person in `reader_account_id` to the
+  sync account and back. Nobody else may browse the project. The reader must be a
+  person, because the connector grants nothing to service accounts, so the check
+  asks Jira for that person's effective permission. It also syncs members and
+  links the person in a local directory snapshot. The sync account signs in like
+  the one for Confluence.
 - **Salesforce** deletes and creates the share of one private record for a
   read-only user. The entry also needs a `reader` object with that user's
   `user_id` and `username`. The user signs in with the OAuth JWT bearer flow.
