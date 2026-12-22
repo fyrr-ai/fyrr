@@ -318,13 +318,17 @@ class Connector(Generic[SettingsT, ScopeT]):
         yield final
 
     def listing_batches(
-        self, cursor: str | None, roots: Iterable[str], complete: Callable[[], bool]
+        self,
+        cursor: str | None,
+        roots: Iterable[str],
+        complete: Callable[[], bool],
+        suffix: str = "",
     ) -> Iterator[ListingBatch]:
         """Cut the root IDs a `listing(cursor)` found into parts under one new
         listing ID, each within `limits.max_rows` IDs and `limits.max_bytes`
         (`split_batches`). `roots` is read lazily, so a listing streams.
         `complete` is called once `roots` is exhausted and says whether the
-        listing saw every document in scope."""
+        listing saw every document in scope. Every cursor ends in `suffix`."""
         listing_id = uuid4().hex
         complete = cache(complete)
         walked: list[bool] = []
@@ -345,7 +349,7 @@ class Connector(Generic[SettingsT, ScopeT]):
                 # shorter of the two.
                 complete=last and (complete() if walked else True),
                 root_ids=ids,
-                cursor=f"{listing_id}:{part}",
+                cursor=f"{listing_id}:{part}{suffix}",
             ),
         )
 

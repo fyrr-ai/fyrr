@@ -1520,6 +1520,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   as Microsoft's examples show them: without a history start or with a null one,
   and with the role `Member` or `Owner`. These readers were refused before. They
   receive access at the next successful permissions sync and commit.
+- A deleted channel that stays in `scope.include` by its ID no longer stops a
+  `slack` source once its documents are gone. Each sync kind skips a channel
+  that it opened before. An ID that it never opened still fails the sync.
 - If the configuration changes a source to `fixed` or removes it without
   retirement, its stored member and permission reads stop granting access
   at the next commit that applies the configuration or publication of a

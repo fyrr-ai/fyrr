@@ -137,7 +137,9 @@ def listing_ids(connector: Slack):
                     raise
                 connector.channels.pop(identity)
                 connector.gone.add(identity)
-        current, gone = catalog(connector.client, connector.scope, connector.known_ids)
+        current, gone = catalog(
+            connector.client, connector.scope, connector.known_ids, connector.seen
+        )
         connector.gone.update(gone)
         # An authoritative loss during this pass remains out of scope even
         # if conversations.list still returns its stale public metadata.

@@ -160,6 +160,101 @@ def test_ambiguous_auth_or_transient_channel_failure_yields_no_batch(slack, slac
     assert yielded == []
 
 
+@pytest.mark.parametrize("noted", [True, False])
+def test_a_deleted_channel_named_by_id_stays_out_of_scope_without_its_documents(
+    slack, slack_index, noted
+):
+    slack.post()
+    slack.channel("C002", "other")
+    slack.post("C002", seconds=400)
+    slack_index.mode = "sync"
+    slack_index.scope["include"] = ["C001", "C002"]
+    kinds = ("content", "permissions", "members", "reconcile")
+    cursors = dict.fromkeys(kinds)
+
+    def run(kind):
+        batches = list(slack_index.run(kind, cursors[kind]))
+        if kind == "content":
+            for batch in batches:
+                slack_index.apply(batch)
+        cursors[kind] = batches[-1].cursor
+        return batches
+
+    for kind in kinds:
+        run(kind)
+    del slack.channels["C002"]
+    if not noted:
+        # Cursors of an earlier build: each kind notes a channel it finds gone
+        # while the channel still has documents.
+        body = json.loads(cursors["content"])
+        del body["seen"]
+        cursors = {kind: cursors[kind].split(":T001:")[0] for kind in kinds}
+        cursors["content"] = json.dumps(body)
+        for kind in kinds[:3]:
+            run(kind)
+    listed = {key for batch in run("reconcile") for key in batch.root_ids}
+    assert listed == {key for key in slack_index.revisions if ":C001:" in key}
+    slack_index.revisions = {key: slack_index.revisions[key] for key in listed}
+    slack.channels["C001"]["is_private"] = True
+    slack.members["C001"] = []
+    for _ in range(2):
+        for kind in kinds:
+            batches = run(kind)
+            if kind == "permissions":
+                containers = [grant for batch in batches for grant in batch.container_grants]
+                assert [(grant.container_id, grant.readers) for grant in containers] == [
+                    (CONTAINER, ()),
+                    ("slack:T001:channel:C002", ()),
+                ]
+    # Only an unknown ID counts as deleted, and only for a channel this kind once opened.
+    for kind in kinds:
+        for error in ("not_in_channel", "missing_scope", "internal_error"):
+            slack.after(
+                lambda method, params: method == "conversations.info",
+                lambda error=error: slack.fail("conversations.info", error),
+            )
+            with pytest.raises(ApiError):
+                list(slack_index.run(kind, cursors[kind]))
+        slack_index.scope["include"].append("C003")
+        with pytest.raises(ApiError, match="channel_gone"):
+            list(slack_index.run(kind, cursors[kind]))
+        slack_index.scope["include"].pop()
+        # A channel taken out of `include` is no longer noted.
+        slack_index.scope["include"].remove("C002")
+        without = list(slack_index.run(kind, cursors[kind]))[-1].cursor
+        slack_index.scope["include"].append("C002")
+        for cursor in (None, without):
+            with pytest.raises(ApiError, match="channel_gone"):
+                list(slack_index.run(kind, cursor))
+    slack.channel("C002", "other")
+    run("content")
+    assert any(":C002:" in key for key in slack_index.revisions)
+
+
+def test_a_channel_lost_before_its_content_loses_the_grant_it_already_had(slack, slack_index):
+    """The writer keeps a container's grant until a pass names the container again."""
+    slack.user("U002")
+    slack.channel("C002", "other", private=True)
+    slack.set_members("C002", ["U001", "U002"])
+    slack_index.mode = "sync"
+    slack_index.scope["include"] = ["C001", "C002"]
+    cursor, kept = None, {}
+
+    def readers():
+        nonlocal cursor
+        for batch in slack_index.run("permissions", cursor):
+            cursor = batch.cursor
+            kept.update((grant.container_id, grant.readers) for grant in batch.container_grants)
+        return kept["slack:T001:channel:C002"]
+
+    assert readers() == ("usr:slack.com:T001:U001", "usr:slack.com:T001:U002")
+    lost = slack.channels.pop("C002")
+    assert readers() == ()
+    slack.channels["C002"] = lost
+    slack.set_members("C002", ["U002"])
+    assert readers() == ("usr:slack.com:T001:U002",)
+
+
 def test_new_unavailable_channel_is_configuration_error(slack, slack_index):
     slack_index.mode = "sync"
     slack.fail("conversations.members", "not_in_channel")

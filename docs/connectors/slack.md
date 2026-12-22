@@ -75,6 +75,22 @@ include_shared = false                   # Slack Connect / shared channels; fixe
 - An archived channel stays readable. A channel the token can no longer
   open (`channel_not_found`, `not_in_channel`) leaves the scope: its grants
   are emptied and its documents removed at the next complete listing.
+- A channel named by ID in `scope.include` can stay there after it was deleted.
+  Slack then answers `channel_not_found`, as it does for a wrong ID, so each
+  sync kind skips only a channel that it opened before and notes in its cursor.
+  Otherwise the sync fails: correct the ID, let the service user join the
+  channel, or remove the entry. A private channel that the service user was
+  removed from can get the same answer and is then skipped too.
+- A sync kind loses that note when it starts without a cursor: after `--full`,
+  in a [namespace copy](../operations.md#backup-and-copy), for permissions
+  while a recovery gate waits for them, for a listing after fyrr refused the
+  last one, and for another kind after fyrr refused its first batch. The kind
+  then fails with `slack_channel_gone` if a deleted channel without documents is
+  still in `include`: remove the entry. It is best removed soon after the
+  channel is deleted. Cursors of a build before the note have none either. The
+  content cursor may still list the deleted channel, so after an upgrade content
+  can succeed while permissions, members and listing fail until you remove the
+  entry.
 
 ## Permissions
 

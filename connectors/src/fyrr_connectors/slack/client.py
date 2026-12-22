@@ -15,8 +15,9 @@ IMPATIENT_TIMEOUT = (3, 10)
 
 
 class ApiError(_http.ApiError):
-    def __init__(self, code="failure", *, gone=False):
-        self.code, self.gone = code, gone
+    def __init__(self, code="failure", *, gone=False, unknown=False):
+        #: `gone`: the token cannot open the channel. `unknown`: Slack does not know its ID.
+        self.code, self.gone, self.unknown = code, gone, unknown
         super().__init__("slack_" + code)
 
 
@@ -90,7 +91,7 @@ class Client:
                     and method.startswith("conversations.")
                     and method != "conversations.list"
                 ):
-                    raise ApiError("channel_gone", gone=True)
+                    raise ApiError("channel_gone", gone=True, unknown=code == "channel_not_found")
                 if code == "user_not_found":
                     raise ApiError("user_not_found")
                 if code == "thread_not_found":
