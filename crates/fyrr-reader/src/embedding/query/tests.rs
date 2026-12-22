@@ -353,7 +353,12 @@ async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_exp
         max_call_microusd: 10,
     });
     let spent = crate::provider::Spent::default();
-    let cache = QueryEmbeddings::charging(&config, Arc::new(Semaphore::new(1024)), &spent).unwrap();
+    let cache = QueryEmbeddings::charging(
+        &config,
+        crate::generation::MemoryPool::new(Arc::new(Semaphore::new(1024)), 0),
+        &spent,
+    )
+    .unwrap();
 
     // 1. Expired deadline at entry harvests both entries cached after `prepare`
     //    and already-resolved in-flight calls, degrading only unresolved misses

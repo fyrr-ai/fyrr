@@ -350,13 +350,8 @@ async fn rerank_inner(
     }
     // Account decoded text, escaped JSON and provider scratch through the serving pool.
     let scratch = scored * MAX_TEXT_BYTES * 8;
-    let claim = reader
-        .namespace
-        .budget
-        .permits
-        .clone()
-        .try_acquire_many_owned(crate::generation::pages(scratch));
-    let Ok(_claim) = claim else {
+    let claim = reader.namespace.budget.try_claim(scratch as u64);
+    let Some(_claim) = claim else {
         // Optional payload preparation cannot consume unreserved serving memory.
         crate::telemetry::emit(format_args!(
             "telemetry rerank=degraded reason=rerank_payload_limit"

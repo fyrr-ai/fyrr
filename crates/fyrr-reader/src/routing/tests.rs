@@ -19,10 +19,11 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
     let norms_bytes = (35 * std::mem::size_of::<f32>()) as u64;
     let total_bytes = (35 * 1024 * std::mem::size_of::<f32>()) as u64 + norms_bytes;
     for budget in [norms_bytes - 1, total_bytes - 1, total_bytes] {
-        let cached = CachedCentroids::default();
+        let cached = std::sync::Arc::new(CachedCentroids::default());
         for cosine in [false, true] {
             let cache = CentroidCache {
                 budget,
+                pool: None,
                 cached: &cached,
             };
             let (order, scores, _) =
@@ -39,13 +40,216 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
                     .zip(expected.iter())
                     .all(|(a, b)| a.to_bits() == b.to_bits())
             );
-            assert_eq!(cached.values.get().is_some(), budget == total_bytes);
+            assert_eq!(cached.has_values(), budget == total_bytes);
             assert_eq!(
                 cached.norms.get().is_some(),
                 cosine && budget >= norms_bytes
             );
         }
     }
+    // When spare table budget is short, widened centroids draw only the shortfall
+    // from reclaimable MemoryPool permits and drop immediately on pool pressure.
+    let values_bytes = (35 * 1024 * std::mem::size_of::<f32>()) as u64;
+    let partial_budget = norms_bytes + 4096;
+    let extra_bytes = values_bytes - 4096;
+    let extra_pages = usize::try_from(extra_bytes.div_ceil(crate::generation::PAGE_BYTES)).unwrap();
+    let pool = crate::generation::MemoryPool::new(
+        std::sync::Arc::new(tokio::sync::Semaphore::new(extra_pages)),
+        0,
+    );
+    let cached = std::sync::Arc::new(CachedCentroids::default());
+    let cache = CentroidCache {
+        budget: partial_budget,
+        pool: Some(&pool),
+        cached: &cached,
+    };
+    let (order, scores, _) = centroid_order(&centers, key.as_ref(), true, Some(cache), 16)
+        .unwrap()
+        .into_sorted();
+    assert_eq!(order, ids);
+    assert_eq!(scores, distances);
+    assert!(cached.has_values(), "shortfall funded from pool permits");
+    assert_eq!(
+        pool.permits.available_permits(),
+        0,
+        "only the shortfall above spare budget is claimed"
+    );
+    // An active reader holding the read guard blocks synchronous reclaim until
+    // the reader finishes, then `reclaim()` returns with every page already free.
+    let read_guard = cached.lock_values_read();
+    assert!(read_guard.is_some());
+    let (reclaim_done_tx, reclaim_done_rx) = std::sync::mpsc::channel();
+    let pool_for_reclaim = pool.clone();
+    let reclaimer = std::thread::spawn(move || {
+        let freed = pool_for_reclaim.reclaim();
+        let avail = pool_for_reclaim.permits.available_permits();
+        reclaim_done_tx.send((freed, avail)).unwrap();
+    });
+    assert!(
+        reclaim_done_rx
+            .recv_timeout(std::time::Duration::from_millis(20))
+            .is_err(),
+        "reclaim must wait for active reader guard before freeing permit"
+    );
+    assert_eq!(pool.permits.available_permits(), 0);
+    drop(read_guard);
+    let (freed, avail_after) = reclaim_done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    reclaimer.join().unwrap();
+    assert!(freed);
+    assert!(!cached.has_values());
+    assert_eq!(
+        avail_after, extra_pages,
+        "reclaim must synchronously return every permit before returning"
+    );
+    // Refill cache, then verify QueryEmbeddings::prepare reclaims it instead of failing Busy.
+    let cache = CentroidCache {
+        budget: partial_budget,
+        pool: Some(&pool),
+        cached: &cached,
+    };
+    centroid_order(&centers, key.as_ref(), true, Some(cache), 16).unwrap();
+    assert_eq!(pool.permits.available_permits(), 0);
+    let embed_cfg = fyrr_core::config::EmbeddingConfig {
+        reader_live: true,
+        dimensions: 1024,
+        spend: Some(fyrr_core::config::SpendConfig {
+            limit_microusd: 1_000_000,
+            max_call_microusd: 100,
+        }),
+        ..Default::default()
+    };
+    let query_embed = crate::embedding::QueryEmbeddings::charging(
+        &embed_cfg,
+        pool.clone(),
+        &crate::provider::Spent::default(),
+    )
+    .unwrap();
+    let work = query_embed
+        .prepare(&["reclaims centroid cache"])
+        .expect("embedding claim must reclaim optional centroid cache");
+    assert!(!cached.has_values());
+    drop(work);
+    assert_eq!(pool.permits.available_permits(), extra_pages);
+    // Refill cache once more and confirm direct pool.try_claim reclaims it too.
+    let cache = CentroidCache {
+        budget: partial_budget,
+        pool: Some(&pool),
+        cached: &cached,
+    };
+    centroid_order(&centers, key.as_ref(), true, Some(cache), 16).unwrap();
+    assert_eq!(pool.permits.available_permits(), 0);
+    // Any pool claim under pressure reclaims the cached centroids first.
+    let reclaimed = pool
+        .try_claim(extra_bytes)
+        .expect("pool reclaims optional centroid cache under pressure");
+    assert!(!cached.has_values());
+    assert_eq!(pool.permits.available_permits(), 0);
+    // With the pool exhausted, routing falls back cleanly without caching.
+    let cache = CentroidCache {
+        budget: partial_budget,
+        pool: Some(&pool),
+        cached: &cached,
+    };
+    let (fallback_order, fallback_scores, _) =
+        centroid_order(&centers, key.as_ref(), true, Some(cache), 16)
+            .unwrap()
+            .into_sorted();
+    assert_eq!(fallback_order, ids);
+    assert_eq!(fallback_scores, distances);
+    assert!(!cached.has_values());
+    drop(reclaimed);
+    // Astra P2 regression: distinct 64-d centroids must preserve main's exact
+    // norm kernel per budget tier: f16 norms when budget < total (invariant to
+    // permit availability), and f32 norms when budget >= total.
+    let dim64 = 64usize;
+    let eps = f16::from_f32(2.0_f32.powi(-13));
+    let mut row_a = vec![f16::ZERO; dim64];
+    let mut row_b = vec![f16::ZERO; dim64];
+    row_a[0] = f16::from_f32(0.5);
+    row_b[0] = f16::from_f32(0.5);
+    for idx in [8, 24, 40, 56] {
+        row_b[idx] = eps;
+    }
+    let centers64 = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(
+        [row_a, row_b].map(|r| Some(r.into_iter().map(Some))),
+        i32::try_from(dim64).unwrap(),
+    );
+    let mut q64 = vec![f16::ZERO; dim64];
+    q64[0] = f16::from_f32(-1.0);
+    let q64_arr: arrow_array::ArrayRef = std::sync::Arc::new(Float16Array::from(q64));
+    let norms64_bytes = (2 * std::mem::size_of::<f32>()) as u64;
+    let total64_bytes = norms64_bytes + (2 * dim64 * std::mem::size_of::<f32>()) as u64;
+    // Budget covers norms only (< total): both pool-cached and uncached paths use f16 norms.
+    let uncached64 = std::sync::Arc::new(CachedCentroids::default());
+    let (uncached_order, uncached_d, _) = centroid_order(
+        &centers64,
+        q64_arr.as_ref(),
+        true,
+        Some(CentroidCache {
+            budget: norms64_bytes,
+            pool: None,
+            cached: &uncached64,
+        }),
+        2,
+    )
+    .unwrap()
+    .into_sorted();
+    assert!(!uncached64.has_values());
+    let cached64 = std::sync::Arc::new(CachedCentroids::default());
+    let (cached_order, cached_d, _) = centroid_order(
+        &centers64,
+        q64_arr.as_ref(),
+        true,
+        Some(CentroidCache {
+            budget: norms64_bytes,
+            pool: Some(&pool),
+            cached: &cached64,
+        }),
+        2,
+    )
+    .unwrap()
+    .into_sorted();
+    assert!(cached64.has_values());
+    assert_eq!(cached_order, uncached_order);
+    assert_eq!(cached_d, uncached_d);
+    drop(cached64);
+    // Budget covers values + norms (>= total): uses f32 norms matching main's budget-cached path.
+    let full64 = std::sync::Arc::new(CachedCentroids::default());
+    let (full_order, full_d, _) = centroid_order(
+        &centers64,
+        q64_arr.as_ref(),
+        true,
+        Some(CentroidCache {
+            budget: total64_bytes,
+            pool: None,
+            cached: &full64,
+        }),
+        2,
+    )
+    .unwrap()
+    .into_sorted();
+    let (no_cache_order, no_cache_d, _) =
+        centroid_order(&centers64, q64_arr.as_ref(), true, None, 2)
+            .unwrap()
+            .into_sorted();
+    assert!(full64.has_values());
+    assert_eq!(full_order, no_cache_order);
+    assert_eq!(full_d, no_cache_d);
+    drop(full64);
+    // A matrix paid strictly by `budget` holds no pool permits and survives reclaim.
+    let budget_cached = std::sync::Arc::new(CachedCentroids::default());
+    let cache = CentroidCache {
+        budget: total_bytes,
+        pool: Some(&pool),
+        cached: &budget_cached,
+    };
+    centroid_order(&centers, key.as_ref(), true, Some(cache), 16).unwrap();
+    assert!(budget_cached.has_values());
+    assert_eq!(pool.permits.available_permits(), extra_pages);
+    assert!(!pool.reclaim());
+    assert!(budget_cached.has_values());
     // Exercise the slice kernel even when the dev build uses Arrow.
     let (direct, angles) = widened_distances::<false>(&centers, key.as_ref(), true, None).unwrap();
     let angles = angles.unwrap();

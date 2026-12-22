@@ -473,3 +473,53 @@ fn native_session_retries_with_smaller_capacity_under_concurrent_claim() {
         40 * mib
     );
 }
+
+#[test]
+fn next_generation_admission_reclaims_cached_centroids_under_tight_budget() {
+    use arrow_array::{FixedSizeListArray, types::Float16Type};
+    use half::f16;
+
+    let config = fyrr_core::config::parse(
+        "[namespace]\nname='budget'\n[storage]\nuri='s3://budget'\n[embedding]\n\
+            endpoint='https://cache.invalid'\n",
+    )
+    .unwrap()
+    .config;
+    let manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    let (warm, scratch) = PreparationReservation::warm_estimate(&config, &manifest, 1);
+    let warm_pages = usize::try_from(warm.div_ceil(PAGE_BYTES)).unwrap();
+    let cold = PreparationReservation::cold_bytes(&config, &manifest, 1);
+    let settled_pages = usize::try_from((cold + scratch).div_ceil(PAGE_BYTES)).unwrap();
+    // Exact budget for one settled generation plus one concurrent warm reload.
+    let pool = MemoryPool::new(
+        Arc::new(tokio::sync::Semaphore::new(settled_pages + warm_pages)),
+        0,
+    );
+    let first = PreparationReservation::acquire_from(&config, &manifest, 1, &pool).unwrap();
+    assert!(first.settle(0, 0).unwrap().0);
+    // Populate an optional centroid cache using permits from the shared pool.
+    let rows = (0..16).map(|_| Some(vec![Some(f16::ONE); 512]));
+    let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(rows, 512);
+    let key = centers.value(0);
+    let cached = Arc::new(crate::routing::CachedCentroids::default());
+    let cache = crate::routing::CentroidCache {
+        budget: 0,
+        pool: Some(&pool),
+        cached: &cached,
+    };
+    crate::routing::centroid_order(&centers, key.as_ref(), false, Some(cache), 16).unwrap();
+    assert!(cached.has_values());
+    assert!(pool.permits.available_permits() < warm_pages);
+
+    // A concurrent warm second generation reclaims the optional cache instead
+    // of degrading to cold or forcing a sequential handover.
+    let second = PreparationReservation::acquire_from(&config, &manifest, 1, &pool).unwrap();
+    assert!(
+        second.warm(),
+        "second generation must stay warm after reclaim"
+    );
+    assert!(!cached.has_values());
+}

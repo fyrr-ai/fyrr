@@ -63,7 +63,7 @@ pub struct EmbeddingClient {
     reserved: Arc<AtomicU64>,
     /// Retries scheduled after a 429, 5xx, transport failure or timeout.
     retried: AtomicU64,
-    pool: Option<Arc<Semaphore>>,
+    pool: Option<crate::generation::MemoryPool>,
 }
 
 impl std::fmt::Debug for EmbeddingClient {
@@ -810,15 +810,17 @@ fn retry_after_delay(value: &str) -> Option<Duration> {
 
 impl EmbeddingClient {
     pub fn new(config: &EmbeddingConfig, pool: Option<Arc<Semaphore>>) -> Result<Self> {
-        Self::with_http(config, pool, |timeout| {
-            crate::provider::RuntimeHttp::new_embedding(timeout).map(Arc::new)
-        })
+        Self::with_http(
+            config,
+            pool.map(|permits| crate::generation::MemoryPool::new(permits, 0)),
+            |timeout| crate::provider::RuntimeHttp::new_embedding(timeout).map(Arc::new),
+        )
     }
     /// [`new`](Self::new) over the per-runtime HTTP client pool `http` gives
     /// for the timeout of `config`, which other clients may share.
     pub(super) fn with_http(
         config: &EmbeddingConfig,
-        pool: Option<Arc<Semaphore>>,
+        pool: Option<crate::generation::MemoryPool>,
         http: impl FnOnce(Duration) -> Option<Arc<crate::provider::RuntimeHttp>>,
     ) -> Result<Self> {
         if config.batch_size == 0
@@ -891,9 +893,8 @@ impl EmbeddingClient {
         self.pool
             .as_ref()
             .map(|pool| {
-                pool.clone()
-                    .try_acquire_many_owned(crate::generation::pages(bytes))
-                    .map_err(|_| EmbeddingMemoryBudgetExhausted)
+                pool.try_claim_pages(crate::generation::pages(bytes))
+                    .ok_or(EmbeddingMemoryBudgetExhausted)
             })
             .transpose()
     }

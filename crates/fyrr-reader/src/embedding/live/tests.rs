@@ -866,6 +866,7 @@ async fn the_namespaces_of_a_process_share_one_http_client() {
     assert_eq!(connections(), 3);
     server.fake.peers.lock().unwrap().clear();
     let spent = crate::provider::Spent::default();
+    let memory = crate::generation::MemoryPool::new(memory, 0);
     let shared: Vec<_> = (0..3)
         .map(|_| QueryEmbeddings::charging(&config, memory.clone(), &spent).unwrap())
         .collect();
@@ -891,7 +892,12 @@ async fn a_query_cache_refuses_a_configuration_no_call_could_honor() {
     let server = server().await;
     let spent = crate::provider::Spent::default();
     let refused = |config: &EmbeddingConfig| {
-        QueryEmbeddings::charging(config, Arc::new(Semaphore::new(1 << 16)), &spent).unwrap_err()
+        QueryEmbeddings::charging(
+            config,
+            crate::generation::MemoryPool::new(Arc::new(Semaphore::new(1 << 16)), 0),
+            &spent,
+        )
+        .unwrap_err()
     };
     let mut batch = config(&server);
     batch.batch_size = 0;
@@ -920,9 +926,12 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
     let config = config(&server);
     let spent = crate::provider::Spent::default();
     let embedded = async |config: &EmbeddingConfig, memory: u32, queries: &[&str]| {
-        let embeddings =
-            QueryEmbeddings::charging(config, Arc::new(Semaphore::new(memory as usize)), &spent)
-                .unwrap();
+        let embeddings = QueryEmbeddings::charging(
+            config,
+            crate::generation::MemoryPool::new(Arc::new(Semaphore::new(memory as usize)), 0),
+            &spent,
+        )
+        .unwrap();
         let mut work = embeddings.prepare(queries).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         embeddings
@@ -1003,7 +1012,7 @@ fn shutting_down_one_runtime_does_not_break_another_runtimes_provider_calls() {
     }))
     .unwrap();
     let spent = crate::provider::Spent::default();
-    let memory = Arc::new(Semaphore::new(1 << 16));
+    let memory = crate::generation::MemoryPool::new(Arc::new(Semaphore::new(1 << 16)), 0);
     // Construct both namespaces' handles outside their scheduler runtimes, as
     // `PreparedReader::open` and `PreparedReader::open_in` do on the HTTP runtime.
     let qe_a = QueryEmbeddings::charging(&cfg, memory.clone(), &spent).unwrap();

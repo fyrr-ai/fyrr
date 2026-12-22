@@ -1200,6 +1200,71 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
     let full =
         RowAddrMask::from_allowed((0..768u64).map(|id| ((id / 3) << 32) | (id % 3)).collect());
     assert!(dense::all_physical_rows_admitted(dataset.manifest(), &full));
+
+    // 15 fragments (one below FRAGMENT_READS = 16) stays on the scan path;
+    // 16 fragments (exact boundary) uses score_fragments and matches brute force.
+    let below_path = crate::test_support::TempDir::lance_pin("sparse-vector-15");
+    let below_batch = batch.slice(0, 45);
+    let below_dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(below_batch.clone())], below_batch.schema()),
+            below_path.to_str().unwrap(),
+            Some(lance::dataset::WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    let below_admitted: Vec<_> = expected.iter().take(30).map(|r| r.0).collect();
+    assert!(
+        dense::score_fragments(
+            &below_dataset,
+            &below_admitted,
+            16,
+            &key,
+            DistanceType::L2,
+            Instant::now(),
+            None,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "15-fragment table must remain below FRAGMENT_READS"
+    );
+
+    let boundary_path = crate::test_support::TempDir::lance_pin("sparse-vector-16");
+    let boundary_batch = batch.slice(0, 48);
+    let boundary_dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(boundary_batch.clone())], boundary_batch.schema()),
+            boundary_path.to_str().unwrap(),
+            Some(lance::dataset::WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    let boundary_expected: Vec<_> = expected.iter().copied().take(32).collect();
+    let boundary_admitted: Vec<_> = boundary_expected.iter().map(|r| r.0).collect();
+    let mut boundary_scored = dense::score_fragments(
+        &boundary_dataset,
+        &boundary_admitted,
+        16,
+        &key,
+        DistanceType::L2,
+        Instant::now(),
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("16-fragment table must be eligible for score_fragments")
+    .rows;
+    boundary_scored.sort_unstable_by_key(|r| r.0);
+    assert_eq!(boundary_scored, boundary_expected);
     let mut dataset = Arc::try_unwrap(dataset).unwrap();
     dataset.delete("id = 1").await.unwrap();
     assert!(!dense::all_physical_rows_admitted(
@@ -2000,6 +2065,185 @@ async fn a_walk_the_earlier_stop_cuts_short_takes_one_pass() {
     assert!(indexed);
     assert_eq!(lane.keys().unwrap().len(), 10);
     assert_eq!(telemetry.dense_tie_bound_hits, 1);
+}
+
+#[tokio::test]
+async fn float16_dense_query_caches_widened_centroids_reclaimably() {
+    use arrow_array::{FixedSizeListArray, RecordBatchIterator, types::Float16Type};
+    use arrow_schema::{DataType, Field, Schema};
+    use half::f16;
+    use lance::index::vector::VectorIndexParams;
+    use lance_index::vector::{bq::RQBuildParams, ivf::builder::IvfBuildParams};
+    use lance_linalg::distance::DistanceType;
+
+    const DIM: usize = 64;
+    let unit = |d: usize| {
+        let mut v = vec![Some(f16::ZERO); DIM];
+        v[d % 4] = Some(f16::ONE);
+        Some(v)
+    };
+    let n = 2_048usize;
+    let dim_i32 = i32::try_from(DIM).unwrap();
+    let vectors =
+        FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>((0..n).map(unit), dim_i32);
+    let centers =
+        FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>((0..4).map(unit), dim_i32);
+    let text = |prefix: &str| {
+        Arc::new(StringArray::from(
+            (0..n)
+                .map(|i| format!("{prefix}{i:04}"))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("vector", vectors.data_type().clone(), false),
+        Field::new("source_id", DataType::Utf8, false),
+        Field::new("root_id", DataType::Utf8, false),
+        Field::new("record_id", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(vectors),
+            Arc::new(StringArray::from(vec!["s"; n])),
+            text("root-"),
+            text("record-"),
+        ],
+    )
+    .unwrap();
+    let scratch = crate::test_support::TempDir::lance_pin("f16-centroid-reclaim");
+    let dataset_path = scratch.join("dataset.lance");
+    let dataset_uri = format!("file-object-store://{}", dataset_path.display());
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &dataset_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some(Layout::VECTOR_INDEX.into()),
+            &VectorIndexParams::with_ivf_rq_params(
+                DistanceType::Cosine,
+                IvfBuildParams::try_with_centroids(4, Arc::new(centers)).unwrap(),
+                RQBuildParams::new(1),
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    let indexes = Arc::new(dataset.load_indices().await.unwrap().as_ref().clone());
+    let vector_uuid = indexes
+        .iter()
+        .find(|i| i.name == Layout::VECTOR_INDEX)
+        .unwrap()
+        .uuid
+        .to_string();
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.indexes = vec![fyrr_core::publication::IndexIdentity {
+        name: Layout::VECTOR_INDEX.into(),
+        uuid: vector_uuid.clone(),
+        partitions: None,
+    }];
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dataset_path.join("_indices").join(&vector_uuid)).unwrap() {
+        let entry = entry.unwrap();
+        let bytes = std::fs::read(entry.path()).unwrap();
+        files.push(fyrr_core::envelope::FileRef {
+            path: format!(
+                "_indices/{vector_uuid}/{}",
+                entry.file_name().to_str().unwrap()
+            ),
+            size_bytes: bytes.len() as u64,
+            digest: fyrr_core::pages::digest(&bytes),
+        });
+    }
+    manifest.files = files;
+    let manifest = Arc::new(manifest);
+    let mut reader = synthetic_reader_in(
+        &scratch,
+        (Arc::new(dataset), &dataset_uri),
+        indexes,
+        (manifest.clone(), manifest.as_ref()),
+        n as u64,
+        1024 * 1024,
+        Arc::new(tokio::sync::Semaphore::new(128 * 1024)),
+    )
+    .await;
+    reader.configure_publication(|config| {
+        config.embedding.dimensions = u32::try_from(DIM).unwrap();
+        config.namespace.settings.dense_metric = fyrr_core::config::DenseMetric::Cosine;
+        config.namespace.settings.dense_element = fyrr_core::config::DenseElement::F16;
+        config.namespace.settings.dense_rq_bits = 1;
+    });
+    Arc::make_mut(&mut Arc::make_mut(&mut reader.namespace).config)
+        .reader
+        .nprobes = Some(1);
+    reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+        0..n as u64,
+    )));
+    reader.rows = RowSelection::Complete {
+        admission: Arc::new(Admission {
+            eligible: reader.rows.eligible().clone(),
+            admitted: n as u64,
+            maps: Some(
+                vec![PartitionMap {
+                    total: Default::default(),
+                    segment: vector_uuid.into_boxed_str(),
+                    admitted: vec![512, 512, 512, 512].into_boxed_slice(),
+                    indexed_rows: n as u64,
+                    foreign: false,
+                }]
+                .into_boxed_slice(),
+            ),
+            ..Admission::nothing()
+        }),
+        maps_enabled: true,
+    };
+    assert!(reader.settle_roots().await.unwrap());
+    let centroids = {
+        let roots = reader
+            .generation
+            .roots
+            .get()
+            .and_then(Option::as_ref)
+            .expect("settled warm roots");
+        let _ = roots.centroid_budget.set(0);
+        roots.centroids.clone()
+    };
+    assert!(!centroids.has_values());
+    let permits_before = reader.namespace.budget.permits.available_permits();
+    let mut query = vec![0.0f32; DIM];
+    query[0] = 1.0;
+    let mut telemetry = Telemetry::default();
+    let (rows, by_index) = reader
+        .dense_traced(&query, 10, false, None, &mut telemetry)
+        .await
+        .unwrap();
+    assert!(by_index);
+    assert_eq!(rows.keys().unwrap().len(), 10);
+    assert!(
+        centroids.has_values(),
+        "dense query must cache widened f16 centroids from the shared pool"
+    );
+    assert!(reader.namespace.budget.permits.available_permits() < permits_before);
+    let claimed_all = reader
+        .namespace
+        .budget
+        .try_claim_pages(u32::try_from(permits_before).unwrap())
+        .expect("shared pool must reclaim cached centroids before refusing a claim");
+    assert!(!centroids.has_values());
+    drop(claimed_all);
+    assert_eq!(
+        reader.namespace.budget.permits.available_permits(),
+        permits_before
+    );
 }
 
 #[test]

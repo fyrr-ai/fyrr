@@ -29,6 +29,11 @@ pub(crate) struct MemoryPool {
     pub(crate) aggregate: Arc<tokio::sync::Semaphore>,
     /// What every namespace served from this envelope has spent.
     pub(crate) spent: crate::provider::Spent,
+    /// Optional generation caches backed by reclaimable permits from `permits`.
+    reclaimers: Arc<std::sync::Mutex<Vec<std::sync::Weak<crate::routing::CachedCentroids>>>>,
+    /// Serializes reclaimable cache installation with `reclaim()` so a permit
+    /// is never held outside `reclaimers` and `CachedCentroids::values`.
+    reclaim_lock: Arc<std::sync::Mutex<()>>,
 }
 impl MemoryPool {
     pub(crate) fn new(permits: Arc<tokio::sync::Semaphore>, dedup_bytes: u64) -> Self {
@@ -42,12 +47,102 @@ impl MemoryPool {
                 pages(256 * 1024 * 1024) as usize
             )),
             spent: Default::default(),
+            reclaimers: Arc::default(),
+            reclaim_lock: Arc::default(),
         }
+    }
+
+    /// Atomically claim `bytes`, register `cache` as reclaimable, and build
+    /// the widened matrix under the cache write lock while holding the permit.
+    ///
+    /// Acquiring the permit and `cache`'s write lock before dropping
+    /// `reclaim_lock` ensures:
+    /// 1. `build()` never allocates an unaccounted matrix;
+    /// 2. `reclaim_lock` is released before the f16-to-f32 conversion runs;
+    /// 3. any concurrent `reclaim()` waits for `cache`'s write lock and then
+    ///    drops both the matrix and its permit synchronously.
+    pub(crate) fn install_reclaimable(
+        &self,
+        bytes: u64,
+        cache: &Arc<crate::routing::CachedCentroids>,
+        build: impl FnOnce() -> Vec<f32>,
+    ) -> bool {
+        let Some(pages) = u32::try_from(bytes.div_ceil(PAGE_BYTES)).ok() else {
+            return false;
+        };
+        let (permit, mut slot) = {
+            let _guard = crate::sync::lock(&self.reclaim_lock);
+            let Ok(permit) = self.permits.clone().try_acquire_many_owned(pages) else {
+                return false;
+            };
+            let mut list = crate::sync::lock(&self.reclaimers);
+            list.retain(|entry| entry.strong_count() > 0);
+            if !list
+                .iter()
+                .any(|entry| entry.upgrade().is_some_and(|cur| Arc::ptr_eq(&cur, cache)))
+            {
+                list.push(Arc::downgrade(cache));
+            }
+            drop(list);
+            (permit, cache.lock_values_write())
+        };
+        let values = build();
+        crate::routing::CachedCentroids::store_locked(&mut slot, values, Some(permit));
+        true
+    }
+
+    pub(crate) fn try_claim_pages(&self, pages: u32) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if let Ok(permit) = self.permits.clone().try_acquire_many_owned(pages) {
+            return Some(permit);
+        }
+        // Hold `reclaim_lock` across eviction and retry so no concurrent
+        // `install_reclaimable` can retake the freed pages first.
+        let guard = crate::sync::lock(&self.reclaim_lock);
+        self.reclaim_locked(&guard);
+        self.permits.clone().try_acquire_many_owned(pages).ok()
     }
 
     pub(crate) fn try_claim(&self, bytes: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let pages = u32::try_from(bytes.div_ceil(PAGE_BYTES)).ok()?;
-        self.permits.clone().try_acquire_many_owned(pages).ok()
+        self.try_claim_pages(pages)
+    }
+
+    /// Synchronously drop optional permit-backed caches so their pages return
+    /// to `permits` before this call returns.
+    #[cfg(test)]
+    pub(crate) fn reclaim(&self) -> bool {
+        let guard = crate::sync::lock(&self.reclaim_lock);
+        self.reclaim_locked(&guard)
+    }
+
+    fn reclaim_locked(&self, _guard: &std::sync::MutexGuard<'_, ()>) -> bool {
+        let targets: Vec<_> = {
+            let mut list = crate::sync::lock(&self.reclaimers);
+            let mut live = Vec::new();
+            list.retain(|entry| {
+                if let Some(cache) = entry.upgrade() {
+                    live.push(cache);
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        };
+        let mut freed = false;
+        for cache in targets {
+            freed |= cache.evict();
+        }
+        freed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reclaimable_pages(&self) -> usize {
+        let targets: Vec<_> = crate::sync::lock(&self.reclaimers)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        targets.iter().map(|cache| cache.permit_pages()).sum()
     }
 }
 
@@ -125,9 +220,29 @@ impl NativeSession {
         // Claims precede caches. Leave one full next-generation warm claim free;
         // settlement is never credited before its permits actually return.
         let reserve = warm_bytes.div_ceil(PAGE_BYTES).saturating_mul(PAGE_BYTES);
+        let full_target = Self::allocation(needed, pool.cap.saturating_sub(reserve));
         let (capacity, permit) = {
             let mut attempt = 0;
             loop {
+                let available =
+                    (pool.permits.available_permits() as u64 * PAGE_BYTES).saturating_sub(reserve);
+                let capacity = Self::allocation(needed, available);
+                if capacity == full_target {
+                    before_claim();
+                    let total = capacity.0.saturating_add(capacity.1);
+                    let Ok(pages) = u32::try_from(total.div_ceil(PAGE_BYTES)) else {
+                        return Err(PreparationBudgetExhausted);
+                    };
+                    if let Ok(permit) = pool.permits.clone().try_acquire_many_owned(pages) {
+                        break (capacity, permit);
+                    }
+                } else {
+                    before_claim();
+                }
+                // Reclaim optional caches and claim under `reclaim_lock` so no
+                // concurrent cache fill can retake the freed pages first.
+                let guard = crate::sync::lock(&pool.reclaim_lock);
+                pool.reclaim_locked(&guard);
                 let available =
                     (pool.permits.available_permits() as u64 * PAGE_BYTES).saturating_sub(reserve);
                 let capacity = Self::allocation(needed, available);
@@ -149,13 +264,16 @@ impl NativeSession {
                     // Draining cannot cure this shortfall. Keep the indexed session.
                     return Ok(session.clone());
                 }
-                before_claim();
                 let total = capacity.0.saturating_add(capacity.1);
-                if let Some(permit) = pool.try_claim(total) {
+                let Ok(pages) = u32::try_from(total.div_ceil(PAGE_BYTES)) else {
+                    return Err(PreparationBudgetExhausted);
+                };
+                if let Ok(permit) = pool.permits.clone().try_acquire_many_owned(pages) {
                     break (capacity, permit);
                 }
+                drop(guard);
                 attempt += 1;
-                if attempt >= MAX_ATTEMPTS || u32::try_from(total.div_ceil(PAGE_BYTES)).is_err() {
+                if attempt >= MAX_ATTEMPTS {
                     return Err(PreparationBudgetExhausted);
                 }
             }
@@ -370,11 +488,32 @@ impl PreparationReservation {
                 sum.saturating_add(fragment(rows))
             })
     }
+    pub(crate) fn acquire_from(
+        config: &Config,
+        manifest: &ContentManifest,
+        rows: u64,
+        pool: &MemoryPool,
+    ) -> Result<Arc<Self>> {
+        Self::acquire_with(config, manifest, rows, |permits| {
+            pool.try_claim_pages(permits)
+        })
+    }
+    #[cfg(test)]
     pub(crate) fn acquire(
         config: &Config,
         manifest: &ContentManifest,
         rows: u64,
         pool: Arc<tokio::sync::Semaphore>,
+    ) -> Result<Arc<Self>> {
+        Self::acquire_with(config, manifest, rows, |permits| {
+            pool.clone().try_acquire_many_owned(permits).ok()
+        })
+    }
+    fn acquire_with(
+        config: &Config,
+        manifest: &ContentManifest,
+        rows: u64,
+        mut claim: impl FnMut(u32) -> Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Arc<Self>> {
         let cold = Self::cold_bytes(config, manifest, rows);
         let (warm_bytes, scratch) = Self::warm_estimate(config, manifest, rows);
@@ -384,7 +523,7 @@ impl PreparationReservation {
             };
             // The pool is fixed at startup. Allocator retention must not
             // change admission of an otherwise identical generation claim.
-            if let Ok(permit) = pool.clone().try_acquire_many_owned(permits) {
+            if let Some(permit) = claim(permits) {
                 if !warm {
                     Self::degraded(bytes, config.reader.memory_max_bytes.as_u64());
                 }
@@ -447,9 +586,19 @@ impl PreparationReservation {
         crate::sync::lock(&self.permit).num_permits() as u64 * PAGE_BYTES
             + self.base.as_ref().map_or(0, |base| base.bytes())
     }
+    pub(crate) fn upgrade_from(self: &Arc<Self>, pool: &MemoryPool) -> Result<Arc<Self>> {
+        self.upgrade_with(|permits| pool.try_claim_pages(permits))
+    }
+    #[cfg(test)]
     pub(crate) fn upgrade(
         self: &Arc<Self>,
         pool: Arc<tokio::sync::Semaphore>,
+    ) -> Result<Arc<Self>> {
+        self.upgrade_with(|permits| pool.try_acquire_many_owned(permits).ok())
+    }
+    fn upgrade_with(
+        self: &Arc<Self>,
+        claim: impl FnOnce(u32) -> Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Arc<Self>> {
         if !self.estimate_valid() {
             return Err(PreparationBudgetExhausted);
@@ -463,9 +612,7 @@ impl PreparationReservation {
                 .div_ceil(PAGE_BYTES),
         )
         .map_err(|_| PreparationBudgetExhausted)?;
-        let permit = pool
-            .try_acquire_many_owned(additional)
-            .map_err(|_| PreparationBudgetExhausted)?;
+        let permit = claim(additional).ok_or(PreparationBudgetExhausted)?;
         Ok(Arc::new(Self {
             permit: std::sync::Mutex::new(permit),
             warm: std::sync::atomic::AtomicBool::new(true),
