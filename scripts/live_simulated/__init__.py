@@ -1,4 +1,4 @@
-"""Stand-ins for providers without a free test account.
+"""Stand-ins for providers without a free account that can prove revocation.
 
 Each module serves synthetic data on a loopback port with the answers that the provider
 documents. A pass proves what fyrr does with these answers, not how the provider behaves,

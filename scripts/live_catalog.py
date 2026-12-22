@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-# Providers without a free test account. See live_simulated/__init__.py.
+# Providers without a free account that can prove revocation. See live_simulated/__init__.py.
 SIMULATED = tuple(
     sorted(
         path.stem.replace("_", "-")
