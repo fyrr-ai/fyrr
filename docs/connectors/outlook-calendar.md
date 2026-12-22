@@ -77,8 +77,10 @@ the owner ID, calendar ID and case-sensitive
 separated by colons. A new `changeKey` requires fresh proof even for
 unchanged text.
 
-Each scan requests pages of 25 events. Missing visibility flags, duplicate
-IDs and invalid pages fail the scan. Events outside the window are left out:
+Each scan requests pages of 25 events. An event that Graph repeats on the next
+page, because another one was added meanwhile, is read once. Missing
+visibility flags, other duplicate IDs and invalid pages fail the scan. Events
+outside the window are left out:
 in a calendar whose time zone is not UTC, Graph also lists all-day events of
 the day before or after it. Changing the window, marking a meeting private or
 cancelling it can remove previously indexed events. Deletion requires two

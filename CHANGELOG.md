@@ -1492,6 +1492,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The `outlook` connector no longer rejects a whole folder with
   `outlook_visibility_invalid` if Microsoft Graph leaves out the extended
   properties of a message that has no sensitivity, hidden or private flag.
+- New mail during a sync no longer fails the `outlook` connector, nor does a new
+  event fail `outlook-calendar`. Microsoft Graph then repeats an item on the next
+  page. The busier the folder, the fewer permission syncs passed, and a reader
+  could lose all messages until the next one.
 - With `permissions = "fixed"`, the `gmail`, `google-calendar`, `google-chat`
   and `miro` connectors wait when a
   [quota per minute](docs/connectors/README.md#shared-configuration) is used
