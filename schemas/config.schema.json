@@ -1588,5 +1588,5 @@
       "description": "When each of a source's syncs is due."
     }
   },
-  "x-fyrr-schema-version": "6.1"
+  "x-fyrr-schema-version": "6.2"
 }

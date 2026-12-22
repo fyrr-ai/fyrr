@@ -1201,8 +1201,7 @@ impl PreparedReader {
         if self.current.filter.is_none() {
             // Keep the full pool for partial grants. An earlier probe stop
             // must never rescore more rows than probe_widening = 1.
-            let smaller_window =
-                matches!(target, Rescore::Hybrid | Rescore::Window) && k <= DENSE_CANDIDATES;
+            let smaller_window = matches!(target, Rescore::Hybrid | Rescore::Window);
             let rescore = if (k != DENSE_CANDIDATES && !smaller_window)
                 || published.settings().dense_rq_bits != 1
                 || (target == Rescore::Window && shortlist == k * RESCORE_INITIAL)

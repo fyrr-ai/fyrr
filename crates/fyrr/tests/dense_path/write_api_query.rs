@@ -1049,6 +1049,48 @@ async fn identity_write_api_fuses_the_sub_queries_of_a_query_as_it_asks_on_stora
     let l2_diag = &single_l2.1["metadata"]["telemetry"]["diagnostics"];
     assert_eq!(l2_diag["lexical"]["candidate_limit"], 200);
     assert_eq!(l2_diag["dense"]["candidate_limit"], 75);
+    // RRF with `boosts` or `caps` retains the full 200/75 candidate windows so
+    // boosted or post-cap hits past rank 50 are never dropped prematurely.
+    let boosted_rrf = reader
+        .post(
+            secret(RECALL_KEY),
+            "dense-fixture/query",
+            &json!({
+                "query": "alpha",
+                "fusion": {"method": "rrf", "rank_constant": 20},
+                "boosts": [{
+                    "function": "recency",
+                    "attribute": "updated_at",
+                    "weight": 0.1,
+                    "midpoint": "1d",
+                    "origin": "2026-01-01T00:00:00Z"
+                }],
+                "diagnostics": true,
+                "output": "metadata"
+            }),
+        )
+        .await;
+    assert_eq!(boosted_rrf.0, 200, "{}", boosted_rrf.1);
+    let boosted_diag = &boosted_rrf.1["metadata"]["telemetry"]["diagnostics"];
+    assert_eq!(boosted_diag["lexical"]["candidate_limit"], 200);
+    assert_eq!(boosted_diag["dense"]["candidate_limit"], 75);
+    let capped_rrf = reader
+        .post(
+            secret(RECALL_KEY),
+            "dense-fixture/query",
+            &json!({
+                "query": "alpha",
+                "fusion": {"method": "rrf"},
+                "caps": [{"attribute": "source_type", "max": 2}],
+                "diagnostics": true,
+                "output": "metadata"
+            }),
+        )
+        .await;
+    assert_eq!(capped_rrf.0, 200, "{}", capped_rrf.1);
+    let capped_diag = &capped_rrf.1["metadata"]["telemetry"]["diagnostics"];
+    assert_eq!(capped_diag["lexical"]["candidate_limit"], 200);
+    assert_eq!(capped_diag["dense"]["candidate_limit"], 75);
 
     // Fusion is refused for single-lane queries, invalid weights/rank constants,
     // and `l2` on multi-query requests.

@@ -913,7 +913,9 @@ async fn a_cancelled_hybrid_scan_keeps_its_claims_on_storage() {
     let hooks = reader.test_hooks.clone();
     let pin = reader.generation.publication.mirror_pin.clone();
     let reservation = Arc::downgrade(&reader.generation.reservation);
+    let memory = reader.namespace.budget.permits.clone();
     let service = start(reader).await.unwrap();
+    let baseline_memory = memory.available_permits();
     let claims = || {
         (
             service.native_slots.available_permits(),
@@ -956,6 +958,64 @@ async fn a_cancelled_hybrid_scan_keeps_its_claims_on_storage() {
             .unwrap(),
     );
     assert_eq!(claims(), (1, 1, 0));
+    assert_eq!(memory.available_permits(), baseline_memory);
+
+    // A cancelled filtered `sub_queries` request keeps its response and mask
+    // memory claims held until the spawned lexical task exits.
+    let mut sub_args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    sub_args.members = serde_json::from_value(json!({
+        "sub_queries": [
+            {
+                "retrieval": "lexical",
+                "query": "row",
+                "filter": {"field": "root_id", "op": "ne", "value": "missing"},
+                "limit": 1
+            },
+            {
+                "retrieval": "vector",
+                "vector": vec![1.0; 1024],
+                "limit": 1
+            }
+        ],
+        "fusion": {"method": "rrf"}
+    }))
+    .unwrap();
+    hooks.hybrid_scan.enabled.store(true, Ordering::SeqCst);
+    let token = CancellationToken::new();
+    let reply = submit(
+        &service,
+        ToolCall::Search(Box::new(sub_args)),
+        Duration::from_secs(60),
+        &token,
+    )
+    .await;
+    let held = tokio::time::timeout(Duration::from_secs(20), async {
+        hooks.hybrid_scan.entered.notified().await;
+        token.cancel();
+        let answer = reply.await;
+        hooks.request_finished.notified().await;
+        (answer, claims(), memory.available_permits())
+    })
+    .await;
+    hooks.hybrid_scan.release.add_permits(1);
+    let (answer, during, during_memory) = held.unwrap();
+    assert_eq!(
+        answer.unwrap().structured_content.unwrap()["code"],
+        "cancelled"
+    );
+    assert_eq!(during, (0, 2, 1));
+    assert!(
+        during_memory < baseline_memory,
+        "expected response/mask claims held during cancelled lexical sub-query: {during_memory} vs {baseline_memory}"
+    );
+    drop(
+        tokio::time::timeout(Duration::from_secs(10), service.native_slots.acquire())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(claims(), (1, 1, 0));
+    assert_eq!(memory.available_permits(), baseline_memory);
 }
 
 /// Leaves `bytes` of the reader's preparation pool free while the permit lives.

@@ -75,41 +75,6 @@ fn has_score_tie(rows: &[(u64, f32)]) -> bool {
         .any(|pair| pair[0].1.total_cmp(&pair[1].1).is_eq())
 }
 
-fn merge_telemetry(into: &mut Telemetry, other: Telemetry) {
-    let Telemetry {
-        diagnostics: _,
-        rerank_us: _,
-        cache: _,
-        queue_wait_ms: _,
-        stage_us,
-        stage_s3_requests,
-        stage_s3_bytes,
-        unindexed_rows_scanned,
-        filter_rows_scanned,
-        lexical_candidates_fetched,
-        lexical_tie_bound_hits,
-        dense_candidates_fetched,
-        dense_tie_bound_hits,
-        s3_requests: _,
-        s3_bytes: _,
-    } = other;
-    into.dense_candidates_fetched += dense_candidates_fetched;
-    into.dense_tie_bound_hits += dense_tie_bound_hits;
-    into.lexical_candidates_fetched += lexical_candidates_fetched;
-    into.lexical_tie_bound_hits += lexical_tie_bound_hits;
-    into.unindexed_rows_scanned += unindexed_rows_scanned;
-    into.filter_rows_scanned += filter_rows_scanned;
-    for (stage, us) in stage_us {
-        *into.stage_us.entry(stage).or_default() += us;
-    }
-    for (stage, requests) in stage_s3_requests {
-        *into.stage_s3_requests.entry(stage).or_default() += requests;
-    }
-    for (stage, bytes) in stage_s3_bytes {
-        *into.stage_s3_bytes.entry(stage).or_default() += bytes;
-    }
-}
-
 fn record_lexical<T>(
     telemetry: &mut Telemetry,
     (rows, fetched, bound_hits, widened): LexicalRows<T>,
@@ -346,8 +311,9 @@ impl PreparedReader {
         let hybrid_mode = crate::retrieval::HybridMode::from_config(&retrieval);
         let depth = rerank::configured(self, args.members.rerank.as_ref())
             .map_or(k, |rerank| k.max(rerank.settings.candidates));
-        let one_per_doc_uncapped =
-            self.manifest.document_layout().one_record_per_document && args.members.caps.is_none();
+        let one_per_doc_uncapped = self.manifest.document_layout().one_record_per_document
+            && args.members.caps.is_none()
+            && args.members.boosts.is_none();
         let (dense_k, lexical_k) = if dense_requested && text.is_some() {
             hybrid_mode.candidate_limits(depth, one_per_doc_uncapped)
         } else {
@@ -702,14 +668,19 @@ impl PreparedReader {
             .iter()
             .any(|arm| arm.sub.lexical_query().is_some())
             && self.lexical_needs_sql(&text);
+        // `WarmCandidates` reuses the speculative WAND floor from #1711 on
+        // unrestricted sub-query arms only when every FTS index file is
+        // locally verified in the mirror, so a partial-floor retry can never
+        // add object-store requests and every hit still runs `check_lexical_hit`.
         let warm_fts = (self.generation_state == GenerationState::WarmReady
             && self.generation.reservation.warm()
             && self.has_local_fts_index())
         .then(|| self.generation.publication.indexes.clone());
 
-        // Resolve vectors and authorization predicates up front in request order
-        // so error precedence (vector-only embedding failures, auth checks) matches
-        // sequential execution while enabling concurrent single-lane arm execution.
+        // Resolve vectors and authorization predicates up front in request
+        // order before running lexical-only arms concurrently with dense or
+        // hybrid arms. Concurrent execution returns whichever lane fails first.
+        let fused_sub_queries = args.members.fusion.is_some();
         let mut lexical_only_arms = Vec::new();
         let mut dense_or_hybrid_arms = Vec::new();
         for arm in plan.arms {
@@ -748,21 +719,24 @@ impl PreparedReader {
             };
             let selection = self.current.filter.take();
             let depth = rerank_depth.map_or(sub.limit as usize, |c| (sub.limit as usize).max(c));
-            let lexical_k = if sub.retrieval == Some(Retrieval::Lexical) && one_per_doc {
-                depth.clamp(crate::retrieval::RRF_MIN_CANDIDATES, LEXICAL_CANDIDATES)
-            } else if sub.retrieval.is_none() {
-                hybrid_mode.candidate_limits(depth, one_per_doc).1
-            } else {
-                LEXICAL_CANDIDATES
-            };
-            let dense_k =
-                if (sub.retrieval == Some(Retrieval::Vector) || query.is_none()) && one_per_doc {
-                    depth.clamp(crate::retrieval::RRF_MIN_CANDIDATES, DENSE_CANDIDATES)
+            let lexical_k =
+                if fused_sub_queries && sub.retrieval == Some(Retrieval::Lexical) && one_per_doc {
+                    depth.clamp(crate::retrieval::RRF_MIN_CANDIDATES, LEXICAL_CANDIDATES)
                 } else if sub.retrieval.is_none() {
-                    hybrid_mode.candidate_limits(depth, one_per_doc).0
+                    hybrid_mode.candidate_limits(depth, one_per_doc).1
                 } else {
-                    DENSE_CANDIDATES
+                    LEXICAL_CANDIDATES
                 };
+            let dense_k = if fused_sub_queries
+                && (sub.retrieval == Some(Retrieval::Vector) || query.is_none())
+                && one_per_doc
+            {
+                depth.clamp(crate::retrieval::RRF_MIN_CANDIDATES, DENSE_CANDIDATES)
+            } else if sub.retrieval.is_none() {
+                hybrid_mode.candidate_limits(depth, one_per_doc).0
+            } else {
+                DENSE_CANDIDATES
+            };
             let resolved = ResolvedArm {
                 index: arm.index,
                 sub,
@@ -780,124 +754,103 @@ impl PreparedReader {
             }
         }
 
-        // Spawn lexical-only sub-query arms onto a JoinSet so they run in
-        // parallel with each other and with dense/hybrid sub-query arms.
-        // Hold pin, reservation and slot in each task until exit on cancellation.
+        // Snapshot before spawning so mirror counters cover every concurrent lane.
+        let (start, counters) = (Instant::now(), self.mirror.counters());
+        let mask_claims = Arc::new(plan.mask_claims);
+
+        // Run lexical-only sub-query arms sequentially inside one spawned task
+        // alongside the sequential dense/hybrid loop, keeping per-request scan
+        // concurrency bounded to one lexical and one dense lane (as in single
+        // hybrid search) while holding all memory, mask, pin and slot claims
+        // until the task exits on cancellation.
         let mut lexical_tasks = tokio::task::JoinSet::new();
-        let base_selected = Arc::clone(self.selected_rows());
-        let base_unrestricted = self.unrestricted();
-        for arm in lexical_only_arms {
-            let selected = match &arm.selection {
-                None => Arc::clone(&base_selected),
-                Some(
-                    FilterSelection::Sql { eligible, .. }
-                    | FilterSelection::Masked { eligible, .. },
-                ) => Arc::clone(eligible),
-            };
-            let arm_unrestricted = arm.selection.is_none() && base_unrestricted;
+        if !lexical_only_arms.is_empty() {
+            let base_selected = Arc::clone(self.selected_rows());
+            let base_unrestricted = self.unrestricted();
+            let owned_arms: Vec<_> = lexical_only_arms
+                .into_iter()
+                .map(|arm| {
+                    let selected = match &arm.selection {
+                        None => Arc::clone(&base_selected),
+                        Some(
+                            FilterSelection::Sql { eligible, .. }
+                            | FilterSelection::Masked { eligible, .. },
+                        ) => Arc::clone(eligible),
+                    };
+                    let arm_unrestricted = arm.selection.is_none() && base_unrestricted;
+                    let indexes = (arm_unrestricted && arm.predicate.is_none())
+                        .then(|| warm_fts.clone())
+                        .flatten();
+                    (
+                        arm.index,
+                        arm.sub.limit as usize,
+                        arm.sub.retrieval,
+                        arm.lexical_k,
+                        selected,
+                        arm_unrestricted,
+                        arm.predicate,
+                        arm.query.unwrap_or_default().to_owned(),
+                        indexes,
+                    )
+                })
+                .collect();
             let dataset = dataset.clone();
-            let query = arm.query.unwrap_or_default().to_owned();
-            let predicate = arm.predicate;
             let text = text.clone();
-            let indexes = (arm_unrestricted && predicate.is_none())
-                .then(|| warm_fts.clone())
-                .flatten();
             let pin = self.generation.publication.mirror_pin.request();
             let reservation = self.generation.reservation.clone();
             let slot = self.current.execution_slot.clone();
-            let index = arm.index;
-            let limit = arm.sub.limit as usize;
-            let arm_retrieval = arm.sub.retrieval;
-            let lexical_k = arm.lexical_k;
+            let response_claim = self.current.response_claim.clone();
+            let task_mask_claims = Arc::clone(&mask_claims);
+            #[cfg(test)]
+            let hooks = self.test_hooks.clone();
             lexical_tasks.spawn(async move {
-                let _claims = (pin?, reservation, slot);
-                let target = match indexes.as_deref() {
-                    Some(indexes) => LexicalTarget::WarmCandidates(lexical_k, indexes),
-                    None => LexicalTarget::Candidates(lexical_k),
-                };
-                let rows = Self::lexical_lane(
-                    &dataset,
-                    (&selected, arm_unrestricted),
-                    predicate.as_deref(),
-                    &query,
-                    &text,
-                    None,
-                    target,
-                )
-                .await?
-                .keys()?;
-                Ok::<_, ReaderError>((index, limit, arm_retrieval, rows))
+                let _claims = (pin?, reservation, slot, response_claim, task_mask_claims);
+                #[cfg(test)]
+                hooks.hybrid_scan.block_once();
+                let mut out = Vec::with_capacity(owned_arms.len());
+                for (
+                    index,
+                    limit,
+                    arm_retrieval,
+                    lexical_k,
+                    selected,
+                    arm_unrestricted,
+                    predicate,
+                    query,
+                    indexes,
+                ) in owned_arms
+                {
+                    let target = match indexes.as_deref() {
+                        Some(indexes) => LexicalTarget::WarmCandidates(lexical_k, indexes),
+                        None => LexicalTarget::Candidates(lexical_k),
+                    };
+                    let rows = Self::lexical_lane(
+                        &dataset,
+                        (&selected, arm_unrestricted),
+                        predicate.as_deref(),
+                        &query,
+                        &text,
+                        None,
+                        target,
+                    )
+                    .await?
+                    .keys()?;
+                    out.push((index, limit, arm_retrieval, rows));
+                }
+                Ok::<_, ReaderError>(out)
             });
         }
 
         let drain_lexical = async {
-            let mut out = Vec::new();
-            while let Some(joined) = lexical_tasks.join_next().await {
-                match joined {
-                    Ok(Ok(item)) => out.push(item),
-                    Ok(Err(error)) => return Err(error),
-                    Err(_) => return Err(StorageUnavailable),
-                }
+            match lexical_tasks.join_next().await {
+                None => Ok(Vec::new()),
+                Some(Ok(result)) => result,
+                Some(Err(_)) => Err(StorageUnavailable),
             }
-            Ok::<_, ReaderError>(out)
         };
 
-        let all_unfiltered_vector_only = dense_or_hybrid_arms.len() > 1
-            && dense_or_hybrid_arms
-                .iter()
-                .all(|arm| arm.selection.is_none() && arm.query.is_none() && arm.vector.is_some());
-
-        let (start, counters) = (Instant::now(), self.mirror.counters());
-        let mut dense_telemetry = Telemetry::default();
         let run_dense_arms = async {
             let mut dense_outputs = Vec::with_capacity(dense_or_hybrid_arms.len());
-            if all_unfiltered_vector_only {
-                let route_k = dense_or_hybrid_arms
-                    .iter()
-                    .filter(|arm| arm.sub.vector_attribute.is_none())
-                    .map(|arm| arm.dense_k)
-                    .min();
-                if let Some(k) = route_k {
-                    let route_start = Instant::now();
-                    self.route_dense(k).await?;
-                    Self::stage_time(&mut dense_telemetry, "admission", route_start);
-                }
-                let futures = dense_or_hybrid_arms.into_iter().map(|arm| {
-                    let reader: &PreparedReader = self;
-                    async move {
-                        let mut arm_telemetry = Telemetry::default();
-                        let attribute = arm.sub.vector_attribute.as_deref();
-                        let vector = arm.vector.as_deref().ok_or(EmbeddingUnavailable)?;
-                        let rows = reader
-                            .dense_attribute(
-                                attribute,
-                                vector,
-                                arm.dense_k,
-                                false,
-                                None,
-                                &mut arm_telemetry,
-                            )
-                            .await?
-                            .keys()?;
-                        Ok::<_, ReaderError>((
-                            arm.index,
-                            arm.sub.limit as usize,
-                            arm.sub.retrieval,
-                            rows,
-                            None,
-                            arm_telemetry,
-                        ))
-                    }
-                });
-                let results = futures::future::try_join_all(futures).await?;
-                for (index, limit, arm_retrieval, dense_rows, lexical_rows, arm_telemetry) in
-                    results
-                {
-                    merge_telemetry(&mut dense_telemetry, arm_telemetry);
-                    dense_outputs.push((index, limit, arm_retrieval, dense_rows, lexical_rows));
-                }
-                return Ok::<_, ReaderError>(dense_outputs);
-            }
             for arm in dense_or_hybrid_arms {
                 self.current.filter = arm.selection;
                 let attribute = arm.sub.vector_attribute.as_deref();
@@ -936,7 +889,7 @@ impl PreparedReader {
                         // Here routing overlaps the lexical lane.
                         let route_start = Instant::now();
                         self.route_dense(arm.dense_k).await?;
-                        Self::stage_time(&mut dense_telemetry, "admission", route_start);
+                        Self::stage_time(&mut telemetry, "admission", route_start);
                     }
                     self.dense_attribute(
                         attribute,
@@ -944,7 +897,7 @@ impl PreparedReader {
                         arm.dense_k,
                         false,
                         None,
-                        &mut dense_telemetry,
+                        &mut telemetry,
                     )
                     .await?
                     .keys()
@@ -967,7 +920,6 @@ impl PreparedReader {
 
         let (lexical_done, dense_done) = tokio::try_join!(drain_lexical, run_dense_arms)?;
         self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
-        merge_telemetry(&mut telemetry, dense_telemetry);
 
         let (stage, counters) = (Instant::now(), self.mirror.counters());
         for (index, limit, arm_retrieval, lexical_rows) in lexical_done {
@@ -998,7 +950,7 @@ impl PreparedReader {
         // Every row was admitted by the caller's permissions and its own
         // sub-query's filter; reranking and hydration check the permissions again.
         self.current.filter = None;
-        drop(plan.mask_claims);
+        drop(mask_claims);
         let queries: Vec<&str> = subs
             .iter()
             .map(|sub| sub.query.as_deref().unwrap_or(""))
@@ -1257,7 +1209,10 @@ impl PreparedReader {
         Ok::<_, ReaderError>((results, failed))
     }
 
-    fn effective_retrieval(&self, args: &QueryRequest) -> fyrr_core::config::RetrievalConfig {
+    pub(super) fn effective_retrieval(
+        &self,
+        args: &QueryRequest,
+    ) -> fyrr_core::config::RetrievalConfig {
         let mut retrieval = self.published().settings().retrieval.clone();
         if args.search.queries.is_none()
             && args.members.sub_queries.is_none()
@@ -1359,11 +1314,11 @@ impl PreparedReader {
     ) -> Result<RankedQuery> {
         let weight = retrieval.dense_weight;
         let mode = crate::retrieval::HybridMode::from_config(retrieval);
-        lexical.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         // RRF assigns ranks by deterministic (score desc, key asc) order. If
         // either unkeyed lane has an internal score tie, resolve keys first so
         // tied rows get the exact same ranks as keyed `compose`.
         if matches!(mode, crate::retrieval::HybridMode::Rrf { .. }) {
+            lexical.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
             let dense_tied = match &mut dense {
                 DenseLane::Keys(_) => false,
                 DenseLane::Deferred(_, rows) => {

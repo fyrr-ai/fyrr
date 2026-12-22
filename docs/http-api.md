@@ -445,8 +445,8 @@ diagnostics. The extra bytes count toward the response budget.
 
 | Field in diagnostics | Meaning |
 | --- | --- |
-| `lexical.candidate_limit`, `dense.candidate_limit` | Maximum rows before boosts and grouping: 200 and 75 by default (or `max(limit, 50)` for single-record uncapped hybrid RRF). |
-| `retained` | Rows kept by that lane. A vector-only query for up to ten results can retain ten rows after [refinement](tuning.md#refinement). Hybrid pages still retain up to 75 dense rows for fusion even when the reader rescores only 300 candidates. When `lexical.direct_page` is true the lane returned the ranked page directly, already limited to the requested size. |
+| `lexical.candidate_limit`, `dense.candidate_limit` | Maximum rows before boosts and grouping: 200 and 75 by default, or `clamp(max(limit, rerank.candidates), 50, 200)` / `clamp(max(limit, rerank.candidates), 50, 75)` for single-record hybrid RRF without `boosts` or `caps`. |
+| `retained` | Rows kept by that lane. A vector-only query for up to ten results can retain ten rows after [refinement](tuning.md#refinement). Hybrid pages retain up to 75 dense rows for L2 fusion (50–75 for single-record uncapped RRF) even when the reader rescores only 300 (or 200) candidates. When `lexical.direct_page` is true the lane returned the ranked page directly, already limited to the requested size. |
 | `filter` | How the reader constrained the lane, including authorization. `row_mask`, `sql` or `sql_and_row_mask` for a scan or native index prefilter, `selected_rows` for scoring selected row IDs and `partition_routing` for the partition walk. |
 | `dense.route` | `indexed` for an index search (which can include a flat tail), `exact_requested` for explicit `exact: true`, or `exact_fallback` for an automatic flat search, including a selective filter or a short index answer. |
 | `widened` | A wider lexical window or dense candidate pool was used. A filtered vector search can choose the larger pool on its first pass. |
@@ -574,13 +574,20 @@ a single hybrid `query` (without a `retrieval` override).
   each sub-query; with it, the answer is one ranking of the documents of all
   sub-queries, at most `limit` hits and at most `max_documents` documents long.
   A hit's `score` is its fused score, and its `query_index` names the sub-query
-  that gave it most.
+  that gave it most. For fused `sub_queries` on single-record layouts,
+  single-lane lexical and vector arms fetch `clamp(max(sub.limit, rerank.candidates), 50, 200)`
+  and `clamp(max(sub.limit, rerank.candidates), 50, 75)` candidates respectively,
+  and lexical-only arms overlap dense/hybrid arms.
 - With a single hybrid `query`, `fusion` overrides the namespace's configured
   hybrid fusion for that request (`l2` or `rrf`). `rrf` scores each lane as
   `(rank_constant + 1) / (rank_constant + rank)` (1-based rank, scaled into
   `(0, 1]`) and blends them with `namespace.retrieval.dense_weight`, so `boosts`
   and `caps` keep working on the same `0–1` scale. `weights` is refused on a
-  single `query`, and `rank_constant` is refused with `l2`.
+  single `query`, and `rank_constant` is refused with `l2`. Without `boosts` or
+  `caps` on single-record layouts, hybrid RRF fetches `clamp(depth, 50, 75)`
+  dense and `clamp(depth, 50, 200)` lexical candidates (`depth = max(limit, rerank.candidates)`);
+  increasing `limit` past 50 or adding `boosts`, `caps` or `rerank` widens the
+  lane windows and can change RRF scores for items that enter past rank 50.
 
 | Member | Effect |
 | --- | --- |

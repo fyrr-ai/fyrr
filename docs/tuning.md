@@ -427,10 +427,14 @@ the logistic function of its standardized scores. Setting `fusion = "rrf"`
 switches hybrid queries to reciprocal rank fusion, scoring each lane at
 `(rrf_rank_constant + 1) / (rrf_rank_constant + rank)` (1-based rank, scaled
 into `(0, 1]`) and weighting them by `dense_weight`. Because RRF needs no full
-normalization window, single-record uncapped namespaces fetch only
-`max(limit, 50)` candidates per lane (up to 75 dense / 200 lexical), reducing
-BM25 and dense refinement work on larger corpora when the caller accepts
-rank-only fusion. Vector-only queries skip fusion.
+normalization window, single-record namespaces without `boosts` or `caps` fetch
+`clamp(max(limit, rerank.candidates), 50, 75)` dense and
+`clamp(max(limit, rerank.candidates), 50, 200)` lexical candidates, reducing
+BM25 and dense refinement work on larger corpora. Raising `limit` above 50 or
+adding `boosts`, `caps` or `rerank` widens those windows and can therefore
+change RRF rankings; rank-only fusion also discards raw score magnitudes and
+typically scores lower than `l2` on relevance benchmarks where one lane has a
+much sharper top score. Vector-only queries skip fusion.
 
 | Key | Default | Range | Meaning |
 | --- | --- | --- | --- |
@@ -507,10 +511,11 @@ place. A pinned probe count or namespace table keeps the minimum at 76,
 one beyond the 75th row to detect a tie at the exact cutoff.
 
 A warm hybrid page of fewer than 75 hits keeps the full 75 neighbors
-for fusion. Under the same layout, access and tuning conditions, it
-rescores the nearest 300 estimates and any ties at 300 when the 75th
-estimated distance is positive. The `/recall` endpoint keeps the usual
-full-window margin.
+for L2 fusion, or `max(limit, 50)` (up to 75) for single-record RRF without
+`boosts` or `caps`. Under the same layout, access and tuning conditions, it
+rescores the nearest `4 × window` estimates (300 for L2, 200 for RRF at
+`limit <= 50`) and any ties at that boundary when the window-end estimated
+distance is positive. The `/recall` endpoint keeps the usual full-window margin.
 
 These rules keep ties at the chosen boundary. They can miss neighbors when
 the index underestimates their rank. An approximate hybrid page can

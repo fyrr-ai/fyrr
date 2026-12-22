@@ -191,6 +191,67 @@ fn a_fused_hit_keeps_the_raw_lexical_score_and_distance_of_its_lanes() {
     )
     .unwrap();
     assert_eq!(boosted[0].row_id, boosted_id);
+
+    // Hybrid candidate limits: L2 and multi-record/capped/boosted RRF keep
+    // 75/200; single-record uncapped RRF clamps depth to [50, 75] / [50, 200].
+    for (mode, depth, uncapped, expected_limits) in [
+        (HybridMode::L2, 10, true, (75, 200)),
+        (HybridMode::L2, 60, true, (75, 200)),
+        (HybridMode::Rrf { rank_constant: 60 }, 10, true, (50, 50)),
+        (HybridMode::Rrf { rank_constant: 60 }, 50, true, (50, 50)),
+        (HybridMode::Rrf { rank_constant: 60 }, 60, true, (60, 60)),
+        (HybridMode::Rrf { rank_constant: 60 }, 100, true, (75, 100)),
+        (HybridMode::Rrf { rank_constant: 60 }, 10, false, (75, 200)),
+    ] {
+        assert_eq!(
+            mode.candidate_limits(depth, uncapped),
+            expected_limits,
+            "{mode:?} depth={depth} uncapped={uncapped}"
+        );
+    }
+
+    // Exact RRF scores for rank > 1 with non-default k=20 and weight=0.7, plus
+    // degraded lexical-only fallback when the dense lane is empty.
+    let custom_rrf = RetrievalConfig {
+        fusion: fyrr_core::config::HybridFusion::Rrf,
+        rrf_rank_constant: 20,
+        dense_weight: 0.7,
+        ..RetrievalConfig::default()
+    };
+    let ranked_rrf = compose(
+        vec![keyed(1, -0.1), keyed(2, -0.2), keyed(3, -0.3)],
+        vec![keyed(3, 9.0), keyed(1, 5.0), keyed(2, 2.0)],
+        3,
+        &custom_rrf,
+        &Bonus::new(),
+        &Selection::default(),
+    )
+    .unwrap();
+    let score_of = |row_id| {
+        ranked_rrf
+            .iter()
+            .find(|h| h.row_id == row_id)
+            .unwrap()
+            .score
+    };
+    let expected_1 = 0.7 * (21.0 / 21.0) + 0.3 * (21.0 / 22.0);
+    let expected_2 = 0.7 * (21.0 / 22.0) + 0.3 * (21.0 / 23.0);
+    let expected_3 = 0.7 * (21.0 / 23.0) + 0.3 * (21.0 / 21.0);
+    assert!((score_of(1) - expected_1).abs() < 1e-12);
+    assert!((score_of(2) - expected_2).abs() < 1e-12);
+    assert!((score_of(3) - expected_3).abs() < 1e-12);
+
+    let degraded = compose(
+        Vec::new(),
+        vec![keyed(1, 9.0), keyed(2, 5.0)],
+        2,
+        &custom_rrf,
+        &Bonus::new(),
+        &Selection::default(),
+    )
+    .unwrap();
+    assert!((degraded[0].score - 0.3 * 1.0).abs() < 1e-12);
+    assert!((degraded[1].score - 0.3 * (21.0 / 22.0)).abs() < 1e-12);
 }
 
 #[test]
