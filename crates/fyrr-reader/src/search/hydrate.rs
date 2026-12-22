@@ -714,7 +714,7 @@ impl PreparedReader {
                         .insert(Arc::new(
                             crate::excerpt::Terms::new(
                                 tokenizer.as_deref().ok_or(ConfigurationInvalid)?,
-                                self.published().settings().analyzer.tokenizer,
+                                &self.published().settings().analyzer,
                                 hit.query,
                             )
                             .map_err(|_| ConfigurationInvalid)?,

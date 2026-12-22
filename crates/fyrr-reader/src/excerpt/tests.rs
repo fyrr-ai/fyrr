@@ -17,12 +17,7 @@ fn namespace(extra: serde_json::Value) -> NamespaceConfig {
 /// The terms of `query` as the reader builds them for `namespace`.
 fn terms(namespace: &NamespaceConfig, query: &str) -> Terms {
     let tokenizer = fts_params(namespace).unwrap().build().unwrap();
-    Terms::new(
-        tokenizer.as_ref(),
-        namespace.settings.analyzer.tokenizer,
-        query,
-    )
-    .unwrap()
+    Terms::new(tokenizer.as_ref(), &namespace.settings.analyzer, query).unwrap()
 }
 fn select_in(extra: serde_json::Value, text: &str, query: &str, cap: u32) -> Excerpt {
     terms(&namespace(extra), query).select(text, cap).unwrap()
@@ -218,8 +213,14 @@ fn a_default_namespace_selects_with_the_tokens_of_the_index() {
 }
 
 /// The analyzer a test names in full: Lance's defaults stem, fold and drop stop words.
-fn analyzer(stem: bool, fold: bool) -> InvertedIndexParams {
-    InvertedIndexParams::default()
+fn analyzer(stem: bool, fold: bool) -> (Analyzer, InvertedIndexParams) {
+    let config = Analyzer {
+        language: stem.then_some(fyrr_core::attributes::analyzer::Language::English),
+        ascii_folding: fold,
+        max_token_length: 40,
+        ..Analyzer::default()
+    };
+    let params = InvertedIndexParams::default()
         .base_tokenizer("simple".into())
         .max_token_length(Some(40))
         .language("English")
@@ -227,13 +228,14 @@ fn analyzer(stem: bool, fold: bool) -> InvertedIndexParams {
         .lower_case(true)
         .stem(stem)
         .ascii_folding(fold)
-        .remove_stop_words(false)
+        .remove_stop_words(false);
+    (config, params)
 }
 
 /// The ranges of `query` in the passage `[start, end)` codepoints of `record`.
 fn highlights(
     kind: Tokenizer,
-    params: InvertedIndexParams,
+    (mut config, params): (Analyzer, InvertedIndexParams),
     record: &str,
     (start, end): (usize, usize),
     query: &str,
@@ -245,7 +247,8 @@ fn highlights(
         end: u32::try_from(end).unwrap(),
         highlights: None,
     };
-    Terms::new(tokenizer.as_ref(), kind, query)
+    config.tokenizer = kind;
+    Terms::new(tokenizer.as_ref(), &config, query)
         .unwrap()
         .highlight(record, &mut excerpt)
         .unwrap();
@@ -342,10 +345,14 @@ fn highlights_skip_a_token_the_passage_cuts() {
     // `cat` that starts `catapult`, which is no token of the index.
     let mut excerpt = select("catapult cat", "cat", 3);
     assert_eq!((excerpt.start, excerpt.text.as_str()), (9, "cat"));
-    Terms::new(plain().build().unwrap().as_ref(), Tokenizer::Simple, "cat")
-        .unwrap()
-        .highlight("catapult cat", &mut excerpt)
-        .unwrap();
+    Terms::new(
+        plain().1.build().unwrap().as_ref(),
+        &Analyzer::default(),
+        "cat",
+    )
+    .unwrap()
+    .highlight("catapult cat", &mut excerpt)
+    .unwrap();
     assert_eq!(excerpt.highlights, Some(vec![[9, 12]]));
     // A token set off by punctuation or a space is whole.
     let record = "a cat, b";
@@ -570,7 +577,7 @@ fn a_passage_without_a_sentence_window_is_the_one_of_the_fallback() {
                         .filter(|span| span.end_cp - span.start_cp <= cap)
                         .any(|span| {
                             let mut bits = vec![0u64; terms.terms.len().div_ceil(64)];
-                            AnalyzedMatcher {
+                            Matcher::Analyzed {
                                 terms: &terms.terms,
                                 tokenizer: terms.tokenizer.box_clone(),
                             }
@@ -584,7 +591,7 @@ fn a_passage_without_a_sentence_window_is_the_one_of_the_fallback() {
                         continue;
                     }
                     let mut covered = vec![0u64; terms.terms.len().div_ceil(64)];
-                    let fallback = AnalyzedMatcher {
+                    let fallback = Matcher::Analyzed {
                         terms: &terms.terms,
                         tokenizer: terms.tokenizer.box_clone(),
                     }
@@ -610,4 +617,55 @@ fn a_token_across_a_sentence_edge_is_found() {
     let excerpt = select_in(whitespace, record, "dog.\u{a0}cat", 20);
     assert!(excerpt.text.contains("Dog.\u{a0}cat"), "{excerpt:?}");
     assert_ne!(excerpt.start, 0);
+
+    // Fast plain matching matches Lance's tokenizer across ASCII, non-ASCII,
+    // >64-byte tokens, max_token_length boundaries (including Turkish İ whose
+    // lowercased UTF-8 length exceeds its raw length), fallback windows, and highlights.
+    let long_word = format!("{}needle{}", "a".repeat(32), "z".repeat(36)); // 74 ASCII bytes
+    let turkish = "İSTANBUL"; // 9 raw UTF-8 bytes -> 10 lowercased UTF-8 bytes
+    let kelvin = "aaaaaa\u{212a}"; // 9 raw UTF-8 bytes -> 7 lowercased ASCII bytes ("aaaaaak")
+    let records = [
+        format!("Intro. Příliš žluťoučký kůň úpěl! {turkish} {kelvin} café ß 😀."),
+        format!("{} {long_word} {}", "x".repeat(90), "y".repeat(90)),
+        "Ab. Cd. Dog.\u{a0}cat\u{b}fox CAFÉ-123 ř_č.".to_owned(),
+    ];
+    let queries = [
+        format!("kůň {turkish} aaaaaak café ß"),
+        format!("{long_word} needle"),
+        "dog.\u{a0}cat café 123 ř č".to_owned(),
+    ];
+    for tokenizer in ["simple", "whitespace"] {
+        for max_token_length in [9u32, 10, 40, 80] {
+            let ns = namespace(serde_json::json!({
+                "analyzer": {
+                    "tokenizer": tokenizer,
+                    "max_token_length": max_token_length,
+                }
+            }));
+            for (record, query) in records.iter().zip(&queries) {
+                let fast = terms(&ns, query);
+                assert!(fast.fast.is_some(), "expected FastPlain for {tokenizer}");
+                let slow = Terms {
+                    terms: fast.terms.clone(),
+                    tokenizer: fast.tokenizer.box_clone(),
+                    kind: fast.kind,
+                    fast: None,
+                };
+                for cap in [12u32, 32, 1200] {
+                    let mut fast_ex = fast.select(record, cap).unwrap();
+                    let mut slow_ex = slow.select(record, cap).unwrap();
+                    assert_eq!(
+                        fast_ex, slow_ex,
+                        "select mismatch tokenizer={tokenizer} max_len={max_token_length} cap={cap}"
+                    );
+                    fast.highlight(record, &mut fast_ex).unwrap();
+                    slow.highlight(record, &mut slow_ex).unwrap();
+                    assert_eq!(
+                        fast_ex, slow_ex,
+                        "highlight mismatch tokenizer={tokenizer} max_len={max_token_length} cap={cap}"
+                    );
+                }
+            }
+        }
+    }
 }

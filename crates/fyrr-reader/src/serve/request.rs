@@ -245,15 +245,16 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
     *crate::sync::lock(&job.response_claims.scratch) = reader.current.response_claim.take();
     let result = outcome.and_then(|mut answer| {
         match &mut answer {
-            Answer::Search(output) => fit_search(
-                output,
-                reader.namespace.config.reader.max_response_bytes,
-                match job.reply {
-                    Reply::Json(_) => crate::response_budget::Sent::Json,
-                    Reply::Mcp(_, _) => crate::response_budget::Sent::Mcp,
-                    Reply::McpCompact(_, _) => crate::response_budget::Sent::McpCompact,
-                },
-            )?,
+            Answer::Search(output) => {
+                let max = reader.namespace.config.reader.max_response_bytes;
+                // HTTP JSON is trimmed by `encode_json_response` in the reply arm.
+                let (max, sent) = match job.reply {
+                    Reply::Json(_) => (None, crate::response_budget::Sent::Json),
+                    Reply::Mcp(_, _) => (max, crate::response_budget::Sent::Mcp),
+                    Reply::McpCompact(_, _) => (max, crate::response_budget::Sent::McpCompact),
+                };
+                fit_search(output, max, sent)?;
+            }
             Answer::Aggregate(output, _) => {
                 let telemetry = &mut output.metadata.telemetry;
                 if reader.current.grant.is_some() {
@@ -291,9 +292,10 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
                     aggregate = Some(bytes);
                     Ok(json)
                 }
-                Answer::Search(output) => {
-                    serde_json::to_vec(&output).map_err(|_| StorageUnavailable)
-                }
+                Answer::Search(mut output) => crate::response_budget::encode_json_response(
+                    &mut output,
+                    reader.namespace.config.reader.max_response_bytes,
+                ),
                 Answer::Other(value) => serde_json::to_vec(&value).map_err(|_| StorageUnavailable),
             });
             deliver(&reader, timing, request, tx, bytes, claims, aggregate).await;
