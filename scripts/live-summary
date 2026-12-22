@@ -11,6 +11,7 @@ from live_catalog import FIELDS, GROUPS, PUBLIC, SYNCED
 # Only count test scopes with managed credentials. Other static keys stay
 # provisional until their lifetime is verified for the test account.
 MANAGED = {
+    "bitbucket",
     "box",
     "clickup",
     "confluence",
@@ -29,7 +30,6 @@ NEEDS = {
     "asana": "A passing check on the free plan. The trial ends in January 2027",
     "azure-blob": "An Azure subscription, which needs a payment card",
     "azure-devops": "An Azure subscription, which needs a payment card",
-    "bitbucket": "API tokens that last. Atlassian ends them within a year",
     "coda": "A new sign-in behind a human check and a second account",
     "discord": "A second person in the test server. Bots cannot be readers",
     "dropbox": "A new sign-in behind a human check and a second account",

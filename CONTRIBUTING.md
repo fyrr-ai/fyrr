@@ -156,8 +156,8 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   private repository. The member needs no other access to it. The index reads
   with a workspace OAuth client that uses the client credentials grant and the
   pull request read scope. Bitbucket changes permissions only with the API token
-  of an administrator. Replace `bitbucket/admin_token` and
-  `bitbucket/reader_token` within a year, before they expire.
+  of an administrator. Atlassian ends such tokens after at most a year. Replace
+  `bitbucket/admin_token` and `bitbucket/reader_token` before 21 December 2027.
 - **Box** deletes and creates an app user's collaboration on the test folder.
   The entry also needs the `enterprise_id` and a `reader` object with the app
   user's `user_id`. The app uses the Client Credentials Grant and may generate
