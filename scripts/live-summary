@@ -44,7 +44,6 @@ NEEDS = {
     "google-drive": "A paid Google Workspace",
     "guru": "A paid plan",
     "intercom": "A paid workspace",
-    "jira-dc": "A disposable server under the Atlassian terms",
     "linear": "A new sign-in behind a human check and a second member",
     "miro": "A plan with private boards",
     "monday": "Registration behind a human check and a second member",

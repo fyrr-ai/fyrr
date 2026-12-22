@@ -40,7 +40,7 @@ WIZARD = (
 def fixture(work: Path, marker: str):
     database = {"ATL_DB_TYPE": "postgresql"}
     with (
-        server(work, "Confluence", CONFLUENCE, 8090, **database) as (url, password),
+        server(work, "Confluence", CONFLUENCE, 8090, **database) as (url, password, _),
         requests.Session() as session,
     ):
         session.trust_env = False

@@ -91,8 +91,9 @@ runs these connectors with the real CLI against a disposable real server or a
 test account at the provider. It finds a known document as an allowed reader,
 hides it from another one, removes the reader's access at the source and gives
 it back: BookStack, Box, Confluence Cloud, Confluence Data Center, Discourse,
-GitLab, HubSpot, IMAP, Jira Cloud, local files, MediaWiki, Nextcloud, Notion,
-Outline, PostgreSQL, RSS/Atom, Salesforce, SMB, web pages, YouTrack and Zulip.
+GitLab, HubSpot, IMAP, Jira Cloud, Jira Data Center, local files, MediaWiki,
+Nextcloud, Notion, Outline, PostgreSQL, RSS/Atom, Salesforce, SMB, web pages,
+YouTrack and Zulip.
 
 The workflow also reads test accounts at Airtable, Asana, ClickUp, Coda,
 Discord, GitBook, Linear, ServiceNow and Trello, but does not change access
