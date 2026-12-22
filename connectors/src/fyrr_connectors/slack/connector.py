@@ -32,7 +32,16 @@ from . import render, threads
 from .auth import Identity
 from .client import ApiError, Client
 from .config import Scope, Settings
-from .feeds import Channel, ChannelCursor, Cursor, catalog, history, rotation
+from .feeds import (
+    Channel,
+    ChannelCursor,
+    Cursor,
+    catalog,
+    decode_seen,
+    encode_seen,
+    history,
+    rotation,
+)
 from .listing import listing_ids
 from .permissions import AccessSnapshot, container
 from .windows import Message, WindowAnchor, build
@@ -59,7 +68,8 @@ class Slack(Connector[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def _open(self, cursor=None):
+    def _open(self, cursor=None, token=None):
+        """`cursor` is the content cursor, `token` the last cursor of another kind (`_suffix`)."""
         self.settings, self.scope = self.context.settings, self.context.scope
         assert isinstance(self.settings, Settings) and isinstance(self.scope, Scope)
         if self.scope.include_shared and self.context.permissions != "fixed":
@@ -88,7 +98,11 @@ class Slack(Connector[Settings, Scope]):
         self.known_ids = live | set(self.state.channels)
         self.client = Client(self.settings.api_endpoint, self.settings.token.reveal())
         self.identity = Identity.read(self.client, self.settings)
-        self.channels, self.gone = catalog(self.client, self.scope, self.known_ids)
+        remembered = (token or "").split(":", 2)[2:] or [self.state.seen]
+        #: The channels named by ID that this kind opened, now or in an earlier run.
+        self.seen = decode_seen(remembered[0], self.identity.workspace)
+        self.channels, self.gone = catalog(self.client, self.scope, self.known_ids, self.seen)
+        self.note = encode_seen(self.identity.workspace, self.seen)
         allocation = min(seeds_max, 64 // max(1, len(self.channels)))
         for channel in self.channels.values():
             if channel.id not in self.state.channels:
@@ -341,7 +355,10 @@ class Slack(Connector[Settings, Scope]):
 
     def content(self, cursor):
         self._open(cursor)
-        durable = cursor or Cursor(self.state.scope).encode()
+        self.state.seen = self.note
+        # Where the run started, with the note: an interrupted run keeps it too.
+        start = Cursor.decode(cursor, self.scope, self.settings.workspace_id)
+        durable = replace(start, seen=self.note).encode()
         pending: dict[str, Upsert | Delete] = {}
         # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
         weights: dict[str, int] = {}
@@ -475,13 +492,21 @@ class Slack(Connector[Settings, Scope]):
     def listing(self, cursor):
         # Reconcile has its own cursor. Published root anchors are not a content
         # cursor: reconstruct the bounded seed ledger from live first messages.
-        self._open()
+        self._open(token=cursor)
         yield from self.listing_batches(
-            cursor, sorted(listing_ids(self)), lambda: self.context.next_revisions is not None
+            cursor,
+            sorted(listing_ids(self)),
+            lambda: self.context.next_revisions is not None,
+            self._suffix(),
         )
 
-    def _access(self):
-        self._open()
+    def _suffix(self):
+        """What a listing, permission or member cursor ends in: the channels the
+        next run may find deleted."""
+        return ":" + self.note if self.note else ""
+
+    def _access(self, cursor):
+        self._open(token=cursor)
         snapshot = AccessSnapshot.read(
             self.client, self.channels, self.scope, self.settings, self.known_ids
         )
@@ -492,7 +517,7 @@ class Slack(Connector[Settings, Scope]):
     def permissions(self, cursor):
         if self.context.permissions == "fixed":
             return
-        access = self._access()
+        access = self._access(cursor)
         roots = listing_ids(self) | set(self.known)
         if len(roots) > MAX_ENTRIES:
             raise ValueError("slack_permission_snapshot_limit")
@@ -500,6 +525,9 @@ class Slack(Connector[Settings, Scope]):
             container(self.identity.workspace, key): values if key in self.channels else ()
             for key, values in access.readers.items()
         }
+        # An earlier pass may have granted a channel whose content never arrived.
+        for identity in self.gone:
+            grants.setdefault(container(self.identity.workspace, identity), ())
         documents = []
         for key in sorted(roots):
             pieces = key.split(":")
@@ -539,7 +567,7 @@ class Slack(Connector[Settings, Scope]):
                 lambda entries, part, last: PermissionBatch(
                     documents=[e for e in entries if isinstance(e, DocumentPermission)],
                     container_grants=[e for e in entries if isinstance(e, ContainerGrant)],
-                    cursor=f"{token}:{part}",
+                    cursor=f"{token}:{part}{self._suffix()}",
                 ),
             )
         )
@@ -547,7 +575,7 @@ class Slack(Connector[Settings, Scope]):
     def members(self, cursor):
         if self.context.permissions == "fixed":
             return
-        access = self._access()
+        access = self._access(cursor)
         token = hashlib.sha256(f"{cursor}:{time.time_ns()}".encode()).hexdigest()
         yield from list(
             self.split_batches(
@@ -560,7 +588,7 @@ class Slack(Connector[Settings, Scope]):
                     last=last,
                     users=[e for e in entries if isinstance(e, SourceUser)],
                     groups=[e for e in entries if isinstance(e, SourceGroup)],
-                    cursor=f"{token}:{part}",
+                    cursor=f"{token}:{part}{self._suffix()}",
                 ),
             )
         )

@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 from .._http import MAX_ENTRIES
 from ..validate import MAX_CURSOR_BYTES
@@ -67,7 +67,10 @@ class Channel:
         return cls.parse(body)
 
 
-def catalog(client, scope, known_ids):
+def catalog(client, scope, known_ids, seen):
+    """The channels in scope, and those that left it. `seen` holds the channels named by
+    ID that earlier runs opened, and gets those this one opens. Slack answers alike for a
+    deleted channel and for one the token never could open: only the first is skipped."""
     listed = {}
     for entries in client.pages(
         "conversations.list",
@@ -79,27 +82,42 @@ def catalog(client, scope, known_ids):
             item = Channel.parse(body)
             listed[item.id] = item
     candidates = {key for key, value in listed.items() if scope.matches(value)} | set(known_ids)
-    candidates.update(
+    named = {
         value
         for value in scope.include
         if re.fullmatch(r"[CG][A-Z0-9]{2,31}", value)
         and value not in scope.exclude
         and "*" not in scope.exclude
-    )
+    }
+    candidates |= named
+    seen &= named
     found, gone = {}, set()
     for identity in sorted(candidates):
         try:
             item = Channel.read(client, identity)
         except ApiError as error:
-            if error.gone and identity in known_ids:
-                gone.add(identity)
-                continue
-            raise
-        if scope.matches(item):
+            known = error.gone and identity in known_ids
+            if not known and not (error.unknown and identity in seen):
+                raise
+            item = None
+            gone.add(identity)
+        if identity in named:
+            seen.add(identity)
+        if item and scope.matches(item):
             found[identity] = item
     if len(found) > 64:
         raise ValueError("slack_scope_exceeds_64_channels_use_several_sources")
     return found, gone
+
+
+def encode_seen(workspace, seen):
+    return ":".join([workspace, *sorted(seen)]) if seen else ""
+
+
+def decode_seen(text, workspace):
+    """The channels `encode_seen` wrote for this workspace."""
+    owner, *seen = text.split(":")
+    return set(seen) if owner == workspace else set()
 
 
 @dataclass
@@ -116,6 +134,8 @@ class ChannelCursor:
 class Cursor:
     scope: str
     channels: dict[str, ChannelCursor] = field(default_factory=dict)
+    #: `encode_seen`; left out where the cursor would be too long with it.
+    seen: str = ""
 
     @classmethod
     def decode(cls, text, scope, workspace=""):
@@ -130,12 +150,14 @@ class Cursor:
                 raise ValueError
             body = json.loads(text)
             if (
-                set(body) != {"v", "scope", "channels"}
+                set(body) | {"seen"} != {"v", "scope", "channels", "seen"}
+                or not isinstance(body.get("seen", ""), str)
                 or body["v"] != 1
                 or not isinstance(body["channels"], dict)
                 or len(body["channels"]) > 64
             ):
                 raise ValueError
+            result.seen = body.get("seen", "")
             if body["scope"] != fingerprint:
                 return result
             count = 0
@@ -186,11 +208,15 @@ class Cursor:
                 "v": 1,
                 "scope": self.scope,
                 "channels": {key: asdict(value) for key, value in sorted(self.channels.items())},
+                # Left out when empty, as in cursors written before the key existed.
+                **({"seen": self.seen} if self.seen else {}),
             },
             sort_keys=True,
             separators=(",", ":"),
         )
         if len(result.encode()) > MAX_CURSOR_BYTES:
+            if self.seen:
+                return replace(self, seen="").encode()
             raise ValueError("slack_cursor_limit")
         return result
 
