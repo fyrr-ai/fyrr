@@ -1540,6 +1540,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   whose restrictions changed leaves the index until a version can be indexed.
   A source that is stopped already recovers with the next full rescan, within
   12 hours, or with a content sync with `--full`.
+- The `jira` connector keeps syncing the other projects of `scope.projects`
+  after one of them was deleted or the account may no longer browse it. Once the
+  issues of that project had left the index, every sync of the source failed.
 - A SCIM PATCH `remove` of `members` or `emails` with a `value` array removes the
   entries it names. It removed the whole list before. Names compare without
   regard to ASCII case, those of emails as the directory compares addresses. An

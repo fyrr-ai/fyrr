@@ -45,7 +45,7 @@ class Jira(Connector[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def _open(self, cursor=None):
+    def _open(self, cursor=None, content=False):
         self.settings, self.scope = self.context.settings, self.context.scope
         key = hashlib.sha256(
             (
@@ -77,10 +77,13 @@ class Jira(Connector[Settings, Scope]):
             identity = self._id(key)
             if identity is not None:
                 self.ids[identity] = value
-        # The scope's projects a published issue is bound to: one pass over the
-        # bindings, which ends once every one is found.
-        wanted, bound = set(self.scope.projects), set()
-        for value in self.ids.values() if wanted else ():
+        # A project lost later must not stop the others. Until a content sync has read
+        # everything once, one that Jira does not show can also be a wrong ID, unless a
+        # published issue is bound to it: one pass over the bindings, which ends once
+        # every one is found.
+        wanted = set(self.scope.projects)
+        bound = set() if content and not self.state.full else wanted
+        for value in self.ids.values() if bound != wanted else ():
             binding = IssueBinding.from_revision(value)
             if binding and binding.project in wanted:
                 bound.add(binding.project)
@@ -245,7 +248,7 @@ class Jira(Connector[Settings, Scope]):
         return encoded
 
     def content(self, cursor):
-        self._open(cursor)
+        self._open(cursor, content=True)
         durable = cursor or Cursor(self.state.scope).encode()
         upper = self.client.now
         rotated, marker, complete = rotation(
@@ -479,7 +482,8 @@ class Jira(Connector[Settings, Scope]):
                     readers=(),
                     containers=(),
                 )
-        if not self._projects_held():
+        # A project that answers again after a 404 is not gone.
+        if not self._projects_held() or self.gone & self.projects.keys():
             raise ValueError("jira_project_changed_during_read")
         groups = graph.finish()
         grants = self._access_grants(graph, projects)

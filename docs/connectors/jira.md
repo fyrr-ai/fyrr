@@ -115,7 +115,13 @@ key changes, project renames and moves keep their identity.
   with a two-minute `updated` overlap and a full rescan every 12 hours; comment edits and deletions that do not touch
   the parent are caught by a rotation over published issues targeting 12
   hours. A project that leaves the scope, is archived or deleted loses its
-  grants and its documents at the next complete listing.
+  grants and its documents at the next complete listing. The same holds for
+  one the account may no longer browse. The other projects go on. Take a
+  deleted project out of `scope.projects`: Jira answers for it as for a wrong
+  ID. Once its issues have left the index, each content sync with `--full`
+  fails, and after a change of the scope, `permissions` or `readers` all of
+  them do until the project is out. A project that comes back returns with
+  the next full rescan.
 - A listing reads every issue its search finds, then searches again. An
   issue whose `updated` time, project and security level did not move is
   checked with a search reconciled for its ID (`reconcileIssues`, 50 IDs per
