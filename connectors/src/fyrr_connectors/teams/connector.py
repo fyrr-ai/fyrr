@@ -80,6 +80,16 @@ def _message(item: dict, scope: Scope, parent: str | None = None) -> Document | 
     )
 
 
+def _full_member(roles) -> bool:
+    # Microsoft documents no role for a basic member. An older example shows "Member".
+    match roles:
+        case []:
+            return True
+        case [str(role)]:
+            return role.lower() in ("member", "owner")
+    return False
+
+
 class Teams(GraphSnapshot[Scope]):
     Settings = Settings
     Scope = Scope
@@ -137,9 +147,11 @@ class Teams(GraphSnapshot[Scope]):
                     found
                     or member.get("@odata.type") != "#microsoft.graph.aadUserConversationMember"
                     or member.get("tenantId") != tenant
-                    or member.get("roles") not in ([], ["owner"])
+                    or not _full_member(member.get("roles"))
                     or "@microsoft.graph.originalSourceMembershipUrl" in member
-                    or member.get("visibleHistoryStartDateTime") != "0001-01-01T00:00:00Z"
+                    # A history start can be set only in a chat. Year 1 means all of it.
+                    or member.get("visibleHistoryStartDateTime")
+                    not in (None, "0001-01-01T00:00:00Z")
                 ):
                     raise ValueError("teams_member_invalid")
                 found = True

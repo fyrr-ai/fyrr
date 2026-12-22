@@ -74,7 +74,6 @@ def teams(monkeypatch):
                     "tenantId": TENANT,
                     "roles": [],
                     "userId": ALICE,
-                    "visibleHistoryStartDateTime": "0001-01-01T00:00:00Z",
                     **state.get("member", {}),
                 }
                 if not url.query:
@@ -187,6 +186,14 @@ def test_teams_enabled_channel_members_only(teams):
 
     for channel in ("standard", "private", "shared"):
         assert grants(channel=channel) == expected
+    for member in (
+        {"visibleHistoryStartDateTime": None},
+        {"visibleHistoryStartDateTime": "0001-01-01T00:00:00Z"},
+        {"roles": ["Member"]},
+        {"roles": ["owner"]},
+        {"roles": ["Owner"]},
+    ):
+        assert grants(member=member) == expected, member
     assert grants(reply={"subject": "changed"}) == {
         k: v for k, v in expected.items() if k != "7:81"
     }
@@ -198,9 +205,12 @@ def test_teams_enabled_channel_members_only(teams):
         {"channel": "private", "member": {"userId": BOB}},
         {"channel": "shared", "member": {"@microsoft.graph.originalSourceMembershipUrl": "x"}},
         {"member": {"tenantId": TEAM}},
+        {"member": {"roles": None}},
         {"member": {"roles": ["guest"]}},
+        {"member": {"roles": ["Guest"]}},
+        {"member": {"roles": ["owner", "guest"]}},
         {"member": {"visibleHistoryStartDateTime": STAMP}},
-        {"member": {"visibleHistoryStartDateTime": None}},
+        {"member": {"visibleHistoryStartDateTime": 0}},
         {"partial": True},
         {"denied": True},
     ):
