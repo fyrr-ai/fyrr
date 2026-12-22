@@ -30,7 +30,7 @@ def test_failed_page_never_completes(github, index, status):
     assert not any(part.complete for part in parts)
 
 
-@pytest.mark.parametrize("issues", ["on", "off", "off-during-the-run"])
+@pytest.mark.parametrize("issues", ["on", "off", "off-during-the-run", "off-after-a-check"])
 def test_an_issue_that_answers_410_is_gone_only_with_issues_on(github, index, issues):
     """GitHub answers 410 for a deleted issue, and for every issue of a
     repository whose Issues are off: those are not deleted."""
@@ -54,6 +54,13 @@ def test_an_issue_that_answers_410_is_gone_only_with_issues_on(github, index, is
         if issues == "off-during-the-run":
             github.after(
                 lambda method, path, params: path.endswith("/issues"), lambda: switch(False)
+            )
+        if issues == "off-after-a-check":
+            github.after(
+                lambda method, path, params: path.endswith("/issues/2"),
+                lambda: github.after(
+                    lambda method, path, params: path == "/repositories/1", lambda: switch(False)
+                ),
             )
         with pytest.raises((ApiError, ValueError)):
             list(index.run(kind, index.cursor if kind == "content" else None))

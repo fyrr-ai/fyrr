@@ -51,24 +51,21 @@ def parent(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[st
 
 def find(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[str, Any] | None:
     """The conversation's parent, or `None` when it left the repository."""
-    try:
-        return parent(connector, repo, ref)
-    except ApiError as error:
-        if error.status == 404 or error.moved:
-            return None
-        # GitHub answers 410 for a deleted issue, and for every issue while the
-        # repository's Issues are off: only one that repeats with Issues on counts.
-        if (
-            error.status != 410
-            or connector.client.get(f"/repositories/{repo.id}").get("has_issues") is not True
-        ):
-            raise
-    try:
-        return parent(connector, repo, ref)
-    except ApiError as error:
-        if error.status != 410:
-            raise
-        return None
+    for _ in range(2):
+        try:
+            return parent(connector, repo, ref)
+        except ApiError as error:
+            if error.status == 404 or error.moved:
+                return None
+            # GitHub answers 410 for a deleted issue, and for every issue while the
+            # repository's Issues are off: only two in a row, each with Issues on
+            # right after it, count.
+            if (
+                error.status != 410
+                or connector.client.get(f"/repositories/{repo.id}").get("has_issues") is not True
+            ):
+                raise
+    return None
 
 
 def part(

@@ -163,9 +163,11 @@ def test_revoked_collaborator_and_removed_repo_get_empty_grant(github, index):
 
 
 @pytest.mark.parametrize("status", [404, 410])
-def test_an_issue_found_gone_is_bound_to_nobody(github, index, status):
+@pytest.mark.parametrize("deleted", ["before", "between-two-reads"])
+def test_an_issue_found_gone_is_bound_to_nobody(github, index, status, deleted):
     """The issue is deleted before its document is. A collaborator who joins
-    now reads the others, also one the pass did not look at."""
+    now reads the others, also one the pass did not look at. An edit during the
+    pass lists the issue twice: the last read counts."""
     for number in (1, 2):
         github.topic(number=number)
     github.topic(kind="pr", number=3)
@@ -176,9 +178,19 @@ def test_an_issue_found_gone_is_bound_to_nobody(github, index, status):
     (before,) = (
         d for batch in index.run("permissions") for d in batch.documents if d.root_id == gone
     )
-    github.fail("/repos/synthetic/repo-1/issues/2", status, times=1000)
+    issue = "/repos/synthetic/repo-1/issues/2"
+
+    def delete():
+        github.topic(number=2, body="Edited.")
+        github.fail(issue, status, times=1000)
+
+    if deleted == "before":
+        delete()
+    else:
+        github.after(lambda method, path, params: path == issue, delete)
     github.collaborator(1, 42)
     batches = list(index.run("permissions"))
+    assert not github._hooks
     readers = {g.container_id: g.readers for batch in batches for g in batch.container_grants}
     documents = {d.root_id: d for batch in batches for d in batch.documents}
     assert {

@@ -317,15 +317,18 @@ class GitHub(Connector[Settings, Scope]):
             state.observed.add(item.id)
         yield flush(state.encode())
 
-    def _ids(self, repo: Repository, item: RepositoryScope):
+    def _ids(self, repo: Repository, item: RepositoryScope, roots: set[str]):
         for ref in conversations(self.client, repo, item, None):
-            # Canonical binding is checked even when no body is needed.
+            # Canonical binding is checked even when no body is needed. An edit
+            # during the pass lists a conversation again: its last read counts.
             if conversation.find(self, repo, ref) is not None:
-                yield ref.root
+                roots.add(ref.root)
+            else:
+                roots.discard(ref.root)
         if item.prose or item.code:
             commit = self.tree.head(repo, item)
             self._listing_heads[item.id] = commit
-            yield from (file.root for file in self.tree.files(repo, item, commit))
+            roots.update(file.root for file in self.tree.files(repo, item, commit))
             if self.tree.head(repo, item) != commit:
                 raise ValueError("github_branch_moved_during_listing")
 
@@ -339,7 +342,7 @@ class GitHub(Connector[Settings, Scope]):
             if item.id not in self.repos:
                 continue
             repo = self.repos[item.id]
-            roots.update(self._ids(repo, item))
+            self._ids(repo, item, roots)
             # Offset pagination can miss an old object as updates reorder it.
             for root in self.known:
                 ref = ConversationRef.decode(root)
