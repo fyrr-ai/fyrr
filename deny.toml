@@ -33,6 +33,8 @@ ignore = [
 # Lance 14 additions: approx, lance-jsonb, nalgebra and simba are Apache-2.0;
 # safe_arch and wide offer Zlib OR Apache-2.0 OR MIT. The added zstd 0.14
 # and zstd-safe 8 versions are BSD-3-Clause. All pass license/advisory checks.
+# tikv-jemallocator 0.8.0 and tikv-jemalloc-sys 0.8.0+5.4.0: MIT OR Apache-2.0
+# (bundled jemalloc C sources are BSD-2-Clause); no advisory (cargo deny check).
 confidence-threshold = 0.9
 allow = [
     "Apache-2.0",

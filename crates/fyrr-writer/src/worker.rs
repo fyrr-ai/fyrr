@@ -617,6 +617,12 @@ impl Running {
                 format!("fyrr-worker-{}-0", std::process::id()),
             )
             .env("FYRR_WORKER_MEMORY", memory.to_string())
+            // Workers enforce `RLIMIT_DATA`; disable jemalloc extent retention so
+            // freed pages are unmapped instead of remaining counted in `VmData`.
+            .env(
+                "_RJEM_MALLOC_CONF",
+                "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0,retain:false",
+            )
             .spawn()?;
         // Drop `cmd` immediately so only the worker holds the peer socket end.
         drop(cmd);

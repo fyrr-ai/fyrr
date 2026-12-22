@@ -66,6 +66,41 @@ fn version_names_the_build() {
         "(reader-only build)"
     };
     assert!(stdout.contains(build), "{stdout}");
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    {
+        let mut command = common::fyrr();
+        command
+            .arg("--version")
+            .env("_RJEM_MALLOC_CONF", "stats_print:true");
+        let output = command.output().expect("run fyrr with jemalloc stats");
+        let (_, stderr) = text(&output);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(
+                "Global variable malloc_conf: \"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0\""
+            ) && stderr.contains("opt.narenas: 4\n")
+                && stderr.contains("opt.dirty_decay_ms: 1000")
+                && stderr.contains("opt.muzzy_decay_ms: 0"),
+            "default jemalloc config not active:\n{stderr}"
+        );
+        // Verify the worker override string (`retain:false`, zero decay) is accepted.
+        let mut worker_cmd = common::fyrr();
+        worker_cmd.arg("--version").env(
+            "_RJEM_MALLOC_CONF",
+            "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0,retain:false,stats_print:true",
+        );
+        let worker_out = worker_cmd
+            .output()
+            .expect("run fyrr with worker jemalloc env");
+        let (_, worker_err) = text(&worker_out);
+        assert!(worker_out.status.success(), "{worker_err}");
+        assert!(
+            worker_err.contains("opt.retain: false\n")
+                && worker_err.contains("opt.dirty_decay_ms: 0")
+                && worker_err.contains("opt.muzzy_decay_ms: 0"),
+            "worker jemalloc override not active:\n{worker_err}"
+        );
+    }
 }
 
 #[test]
