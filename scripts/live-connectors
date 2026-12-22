@@ -23,12 +23,6 @@ ROOT = Path(__file__).resolve().parents[1]
 QUICKSTART = ROOT / "examples/quickstart"
 CONFIG = Path.home() / ".config/fyrr"
 OAUTH = {
-    "salesforce": (
-        r"https://[a-zA-Z0-9-]+\.develop\.my\.salesforce\.com",
-        "/services/oauth2/token",
-        "consumer_key",
-        "consumer_secret",
-    ),
     "servicenow": (
         r"https://[a-zA-Z0-9-]+\.service-now\.com",
         "/oauth_token.do",
@@ -74,10 +68,7 @@ def access_token(provider, settings, local):
             response = session.post(origin + path, data=form, allow_redirects=False, timeout=25)
         if response.status_code != 200:
             raise PermissionError
-        result = response.json()
-        if result.get("instance_url", origin) != origin:
-            raise ValueError
-        return result["access_token"]
+        return response.json()["access_token"]
     if provider == "zulip":
         if not re.fullmatch(r"https://[a-z0-9-]+\.zulipchat\.com", settings["api_endpoint"]):
             raise ValueError

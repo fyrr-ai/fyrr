@@ -42,7 +42,6 @@ NEEDS = {
     "monday": "Verified account and a board with readable columns",
     "notion": "Write access to test pages and an independent reader with renewable access",
     "s3": "Test AWS IAM and bucket access separately from RustFS",
-    "salesforce": "Restricted records and personal OAuth for a non-admin reader",
     "servicenow": "Knowledge API, test article permissions and a separate reader",
     "slack": "Verified workspace, bot authorization and test channel",
     "snowflake": "Test warehouse, renewable role access and a seeded view",

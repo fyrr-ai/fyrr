@@ -27,7 +27,6 @@ FIELDS = {
     "hubspot": "access_token",
     "linear": "api_key",
     "notion": "token",
-    "salesforce": "access_token",
     "servicenow": "access_token",
     "trello": "token",
     "youtrack": "token",
@@ -35,4 +34,11 @@ FIELDS = {
 }
 # Hosted test accounts with a separate reader. Each module in live_accounts removes
 # and restores that reader's access to one record. Values name the credentials it needs.
-SYNCED = {}
+SYNCED = {
+    "salesforce": (
+        "consumer_key",
+        "consumer_secret",
+        "reader_consumer_key",
+        "reader_private_key",
+    ),
+}

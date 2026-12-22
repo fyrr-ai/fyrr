@@ -131,7 +131,7 @@ in `youtrack/token` and set the service origin in `settings.api_endpoint`.
 Each authenticated source also needs an `expected` object alongside
 `settings` and `scope`. Set `root_id` to a stable test document and `query`
 to words that retrieve it. Retain one private test record on each test board
-or channel. The workflow never writes to hosted accounts. A missing record,
+or channel. The workflow never changes hosted records. A missing record,
 empty source or failed check fails the job and emits a GitHub Actions error.
 Changing public feeds are reported as observations. The run summary checks
 each configured probe against the live catalog and fails on missing results.
@@ -142,6 +142,13 @@ The CLI builds a temporary index and searches as both an allowed and an
 excluded reader. Fixed grants exercise local filtering. Discord and Confluence
 also remove and restore the account in the disposable source's reader list.
 This does not change remote membership.
+
+The Salesforce check deletes and creates the share of one private record for
+a read-only user and restores it on exit. Its entry also needs a `reader`
+object with that user's `user_id` and `username`. The user signs in with the
+OAuth JWT bearer flow. Replace `salesforce/reader_private_key` and the
+certificate of the Fyrr Reader app before the certificate expires in
+December 2036.
 
 Run `connectors/.venv/bin/python scripts/live-connectors --isolated` as an
 unprivileged Linux user with Docker and OpenSSL. This step uses no hosted
