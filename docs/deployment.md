@@ -311,8 +311,8 @@ helm install fyrr deploy/helm/fyrr --values my-values.yaml
 
 The chart's `version` and `appVersion` are the workspace version, and the
 default image tag is the `appVersion`: the release that ships this chart.
-Before that release is published, build the images with `scripts/images`
-and set `reader.image.tag` and `writer.image.tag`.
+To run a checkout instead, build the images with `scripts/images` and set
+`reader.image.tag` and `writer.image.tag`.
 
 `scripts/check-chart` lints and renders the chart (`helm lint --strict` and
 `helm template`, with helm pinned in `scripts/pins.env`). `scripts/ci` runs
