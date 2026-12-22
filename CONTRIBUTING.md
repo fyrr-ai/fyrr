@@ -149,8 +149,10 @@ credentials. It creates private data, revokes access, runs only a permissions
 sync and commit, then verifies that restoring access returns the document.
 The PostgreSQL test uses TLS and row-level security. Nextcloud changes
 a folder share and Samba changes folder permissions. The S3 test needs
-`curl` with SigV4 support and uses the repository's RustFS fixture. Its
-fixed-reader result only covers S3 compatibility, not AWS IAM.
+`curl` with SigV4 support and uses the repository's RustFS fixture. It
+replaces the policy of a second RustFS user to deny and restore object reads
+without changing the object. Its result only covers S3 compatibility, not
+AWS IAM, and does not count as verified revocation.
 The knowledge tests change a BookStack role's access to a page, anonymous
 read access on MediaWiki and membership of an Outline collection.
 Temporary files, containers, networks and volumes are removed on exit.

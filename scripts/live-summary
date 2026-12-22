@@ -79,7 +79,7 @@ def main():
     for name in names:
         external = external_results.get(name, "")
         isolated = isolated_results.get(name, "")
-        ok = isolated == "PASS (synced, revoked, restored)" or (
+        ok = (name != "s3" and isolated == "PASS (synced, revoked, restored)") or (
             name in MANAGED and external == "PASS (synced, revoked, restored)"
         )
         total += ok

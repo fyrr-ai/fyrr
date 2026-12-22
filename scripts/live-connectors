@@ -233,9 +233,10 @@ def exercise(
         visible()
         if name in {"discord", "confluence"}:
             return "PASS (reader list revoked and restored)"
+        if name == "s3":
+            # RustFS policies do not prove AWS IAM behavior.
+            return "COMPATIBILITY (RustFS)"
         return "PASS (synced, revoked, restored)"
-    if name == "s3":
-        return "COMPATIBILITY (RustFS)"
     return "OBSERVED (public search)" if reader else "PASS (fixed)"
 
 
