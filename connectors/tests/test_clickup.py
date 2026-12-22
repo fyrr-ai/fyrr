@@ -74,18 +74,27 @@ def test_list_tasks(clickup, monkeypatch):
     monkeypatch.setattr("time.time", lambda: 1700000000.5)
     pages = [
         {"tasks": [{**TASK, "markdown_description": "**修正**"}], "last_page": False},
-        {"tasks": [{**TASK, "id": "9hz", "parent": "9hx"}], "last_page": True},
+        {
+            "tasks": [
+                {**TASK, "id": "9hz", "parent": "9hx", "markdown_description": None},
+                {**TASK, "id": "9h0", "description": None, "markdown_description": None},
+            ],
+            "last_page": True,
+        },
     ]
-    first, second = clickup("content", *pages, reset="1700000010").documents[0]["body"]["changes"]
+    first, second, empty_desc = clickup("content", *pages, reset="1700000010").documents[0]["body"][
+        "changes"
+    ]
     assert waits == [9.5]
     for reset in ("not-a-time", "1700000900"):
         with pytest.raises(ValueError, match="rate_header_invalid"):
             clickup("content", *pages, reset=reset)
     assert waits == [9.5]
     assert first["root_id"] == "clickup:task:9hx"
-    assert first["readers"] == second["readers"] == ["grp:ops"]
+    assert first["readers"] == second["readers"] == empty_desc["readers"] == ["grp:ops"]
     assert first["sections"][0]["text"] == "Přehled\n\n**修正**"
     assert second["sections"][0]["text"] == "Přehled\n\n修正"
+    assert empty_desc["sections"][0]["text"] == "Přehled"
     assert first["metadata"] == {
         "source_uri": "https://app.clickup.com/t/9hx",
         "source_type": "clickup-task",
@@ -96,7 +105,11 @@ def test_list_tasks(clickup, monkeypatch):
         "labels": [],
     }
     listing = clickup("reconcile", *pages).documents[-1]["body"]
-    assert listing["complete"] and listing["root_ids"] == ["clickup:task:9hx", "clickup:task:9hz"]
+    assert listing["complete"] and listing["root_ids"] == [
+        "clickup:task:9h0",
+        "clickup:task:9hx",
+        "clickup:task:9hz",
+    ]
     empty = clickup("reconcile", {"tasks": [], "last_page": True}).documents[-1]["body"]
     assert empty["complete"] and empty["root_ids"] == []
     with pytest.raises(ValueError, match="clickup_page_invalid"):
@@ -122,6 +135,8 @@ def test_list_tasks(clickup, monkeypatch):
         ({"tasks": [{**TASK, "list": {"id": "42"}}], "last_page": True}, "scope_mismatch"),
         ({"tasks": [{**TASK, "archived": True}], "last_page": True}, "scope_mismatch"),
         ({"tasks": [{**TASK, "date_updated": "bad"}], "last_page": True}, "task_invalid"),
+        ({"tasks": [{**TASK, "description": 123}], "last_page": True}, "task_invalid"),
+        ({"tasks": [{**TASK, "markdown_description": 123}], "last_page": True}, "task_invalid"),
     ],
 )
 def test_incomplete_listing_fails(clickup, page, reason):
