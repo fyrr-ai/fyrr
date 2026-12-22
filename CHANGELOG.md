@@ -1480,6 +1480,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The `confluence-dc` connector no longer rejects every page of a real server
+  with `confluence_dc_page_invalid`. Confluence labels the rendered view
+  `storage`.
 - Snapshot connectors now compare update times in UTC. Readers in other time
   zones can receive access to the same revision. Documents previously indexed
   with a nonzero offset get a new revision once. For synchronized access, run
