@@ -101,6 +101,12 @@ def test_pr_and_published_comments(bitbucket):
     assert row["sections"][0]["text"] == "Čas\n\nřešení"
     assert pr["readers"] == row["readers"] == ["grp:dev"]
 
+    # Only the integer 0 skips the comments request; its answer here would add a document.
+    for count, roots in ((0, 1), (3, 2), (None, 2), (False, 2), ("0", 2)):
+        items["pr"]["comment_count"] = count
+        assert len(sync("reconcile").documents[-1]["body"]["root_ids"]) == roots
+    del items["pr"]["comment_count"]
+
     items["comment"]["deleted"] = True
     listing = sync("reconcile").documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == [pr["root_id"]]
