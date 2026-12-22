@@ -77,7 +77,7 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
         node.next = None;
     }
 
-    pub(crate) fn get<Q: Eq + Hash>(&mut self, key: &Q) -> Option<&V>
+    pub(crate) fn get<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
     {
@@ -118,14 +118,14 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
         Some(self.remove_slot(self.oldest?))
     }
 
-    pub(crate) fn peek<Q: Eq + Hash>(&self, key: &Q) -> Option<&V>
+    pub(crate) fn peek<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
     {
         Some(&self.node(*self.index.get(key)?).value)
     }
 
-    pub(crate) fn remove<Q: Eq + Hash>(&mut self, key: &Q) -> Option<V>
+    pub(crate) fn remove<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
     {

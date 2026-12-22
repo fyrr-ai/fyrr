@@ -111,7 +111,9 @@ impl MirrorStore {
             .write()
             .expect("verified lock")
             .remove(file);
-        Self::remove_partial(file).map_err(|_| Self::failure())
+        let removed = Self::remove_partial(file).map_err(|_| Self::failure());
+        OpenBlobs::shared().evict(file);
+        removed
     }
     /// Open a verified copy matching `expected` when given (`None` skips the
     /// manifest check). Missing, unverified and stale copies are misses.
@@ -119,7 +121,7 @@ impl MirrorStore {
         &self,
         file: &std::path::Path,
         expected: Option<&Expected>,
-    ) -> Result<Option<(std::fs::File, std::fs::Metadata)>> {
+    ) -> Result<Option<(Arc<std::fs::File>, std::fs::Metadata)>> {
         while let Some((opened, metadata, verified_digest)) = self
             .open_verified_blob(file)
             .await
@@ -128,6 +130,9 @@ impl MirrorStore {
             if !Self::stale_blob(&metadata, &verified_digest, expected) {
                 return Ok(Some((opened, metadata)));
             }
+            // Drop any cached descriptor so only `opened` retains the stale
+            // inode while waiting for the locks.
+            OpenBlobs::shared().evict(file);
             // Keep the stale inode open until both locks are held. If another
             // reader replaced it, check the replacement on the next iteration.
             let _lock = self.shared.lock.lock().await;
@@ -329,11 +334,32 @@ impl MirrorStore {
                         })
                 })
                 .collect::<Result<_>>()?;
-            let result = tokio::task::spawn_blocking(move || {
-                Self::read_blob_ranges(&opened, &resolved, None)
-            })
-            .await
-            .map_err(|_| Self::failure())??;
+            let total: u64 = resolved.iter().fold(0u64, |acc, r| {
+                acc.saturating_add(r.end.saturating_sub(r.start))
+            });
+            let inline = if total <= Self::INLINE_READ_LIMIT {
+                resolved
+                    .iter()
+                    .map(|r| {
+                        let size = usize::try_from(r.end.saturating_sub(r.start)).ok()?;
+                        if size == 0 {
+                            Some(axum::body::Bytes::new())
+                        } else {
+                            Self::try_read_nowait(&opened, r.start, size)
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()
+            } else {
+                None
+            };
+            let result = match inline {
+                Some(bytes) => bytes,
+                None => tokio::task::spawn_blocking(move || {
+                    Self::read_blob_ranges(&opened, &resolved, None)
+                })
+                .await
+                .map_err(|_| Self::failure())??,
+            };
             self.record(&counters, Io::Hit, 1);
             return Ok(result);
         }
@@ -558,7 +584,7 @@ impl MirrorStore {
                     }
                 },
             );
-            result.payload = GetResultPayload::Stream(exact.boxed());
+            result.payload = GetResultPayload::Stream(exact.fuse().boxed());
             return Ok(result);
         }
         let GetResultPayload::Stream(body) = std::mem::replace(
@@ -621,7 +647,7 @@ impl MirrorStore {
                 }
             }
         });
-        result.payload = GetResultPayload::Stream(exact.boxed());
+        result.payload = GetResultPayload::Stream(exact.fuse().boxed());
         Ok(result)
     }
     /// Serve a read and report whether it was verified. A fill always needs
@@ -697,7 +723,7 @@ impl MirrorStore {
         let expected = fill.as_ref().map(|f| &f.expected).or(stated);
         let whole = blob.whole();
         if let Some((opened, metadata)) = self.current_blob(whole, expected).await? {
-            let result = Self::blob_result(location, whole.clone(), options, opened, metadata)?;
+            let result = Self::blob_result(location, options, opened, metadata)?;
             self.record(&counters, Io::Hit, 1);
             return Ok((result, true));
         }
@@ -777,7 +803,8 @@ impl MirrorStore {
             .map_err(|_| Self::failure())?
         {
             if !Self::stale_blob(&metadata, &verified_digest, expected) {
-                let result = Self::blob_result(location, file, options, opened, metadata)?;
+                drop(locked);
+                let result = Self::blob_result(location, options, opened, metadata)?;
                 self.record(counters, Io::Hit, 1);
                 return Ok((result, true, None));
             }
@@ -947,6 +974,7 @@ impl MirrorStore {
             #[cfg(test)]
             mirror.shared.test.write_hold.wait(true);
             std::fs::rename(&temporary, &blob)?;
+            OpenBlobs::shared().evict(&blob);
             // Pages a concurrent read kept meanwhile are superseded too.
             mirror.remove_pages(&blob)?;
             #[cfg(test)]
@@ -979,7 +1007,7 @@ impl MirrorStore {
         let writeback =
             (fill.is_some_and(|f| f.evict) && metadata.len() >= 1 << 20).then_some(output);
         Ok((
-            Self::blob_result(location, file, options, opened, metadata)?,
+            Self::blob_result(location, options, opened, metadata)?,
             true,
             writeback,
         ))
@@ -1122,6 +1150,7 @@ impl MirrorStore {
     // partial stays counted until the eviction path or a sweep
     // removes it, which only makes this count conservative.
     pub(super) fn used_bytes(&self) -> Result<u64> {
+        OpenBlobs::shared().prune(&self.shared.directory);
         watch::Usage::refresh(&self.shared.directory, &self.shared.usage);
         let (changed, mut sizes) = {
             let mut usage = crate::sync::lock(&self.shared.usage);
@@ -1249,6 +1278,7 @@ impl MirrorStore {
     // The exact accounting: idle partials are removed, unpinned blobs are
     // evicted oldest first until the incoming bytes fit.
     pub(super) fn make_room_by_eviction(&self, incoming: u64) -> Result<bool> {
+        OpenBlobs::shared().prune(&self.shared.directory);
         #[cfg(test)]
         self.shared
             .test
@@ -1344,10 +1374,12 @@ impl MirrorStore {
                 .write()
                 .expect("verified lock")
                 .remove(&path);
-            std::fs::remove_file(path).map_err(|_| Self::failure())?;
+            std::fs::remove_file(&path).map_err(|_| Self::failure())?;
+            OpenBlobs::shared().evict(&path);
             crate::metrics::add(&crate::metrics::MIRROR_EVICTIONS, &[], 1);
             used = used.saturating_sub(size);
         }
+        OpenBlobs::shared().prune(&self.shared.directory);
         self.shared.reported.set(used);
         let fits = used.saturating_add(incoming) <= self.shared.max_bytes;
         if !fits {

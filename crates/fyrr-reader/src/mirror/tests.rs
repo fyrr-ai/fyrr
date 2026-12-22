@@ -222,9 +222,51 @@ async fn crash_publication(
 
 #[tokio::test]
 #[ignore = "child of mirror population crash test"]
-#[allow(clippy::print_stderr)]
+#[allow(clippy::print_stderr, clippy::print_stdout)]
 async fn mirror_population_child_process() {
     let root = PathBuf::from(std::env::var_os("FYRR_TEST_MIRROR_ROOT").unwrap());
+    if std::env::var_os("FYRR_TEST_MIRROR_HOLD_RELEASE").is_some() {
+        let (mirror, lease) = crash_publication(&root.join("mirror"), "file.lance")
+            .await
+            .unwrap();
+        let target = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(root.join("source")).unwrap(),
+        );
+        let store = mirror.wrap("s3$bucket", target);
+        let path = Path::from("namespace/dataset.lance/data/file.lance");
+        assert_eq!(
+            store.get(&path).await.unwrap().bytes().await.unwrap(),
+            b"immutable file".as_slice()
+        );
+        let blob = mirror
+            .shared
+            .directory
+            .join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+        let owner_id = mirror.files.as_deref().unwrap().owner_id;
+        if OpenBlobs::shared().capacity > 0 {
+            assert!(OpenBlobs::shared().contains(owner_id, &blob));
+        }
+        // Release the lease while keeping `mirror` and `store` alive so the
+        // parent can evict the blob and inspect `/proc/<pid>/fd`.
+        drop(lease);
+        assert_eq!(OpenBlobs::shared().count_in(&mirror.shared.directory), 0);
+        // Yield so the background sweep spawned by lease release runs freely on
+        // this single-threaded runtime while we wait asynchronously on stdin.
+        tokio::task::yield_now().await;
+        let marker = PathBuf::from(std::env::var_os("FYRR_TEST_MIRROR_MARKER").unwrap());
+        let tmp = marker.with_extension("tmp");
+        std::fs::write(&tmp, blob.to_string_lossy().as_bytes()).unwrap();
+        std::fs::rename(&tmp, &marker).unwrap();
+        let mut line = String::new();
+        let _ = tokio::io::AsyncBufReadExt::read_line(
+            &mut tokio::io::BufReader::new(tokio::io::stdin()),
+            &mut line,
+        )
+        .await;
+        drop(store);
+        drop(mirror);
+        return;
+    }
     let (mirror, _lease) = crash_publication(&root.join("mirror"), "file.lance")
         .await
         .unwrap();
@@ -392,6 +434,94 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    // Two-process check: releasing a lease in Process A drops its cached FD before
+    // Process B evicts the unpinned blob under a tight mirror_max_bytes.
+    let two_proc = temporary_directory("open-blob-two-proc");
+    let two_source = two_proc.join("source");
+    let two_mirror = two_proc.join("mirror");
+    std::fs::create_dir_all(two_source.join("namespace/dataset.lance/data")).unwrap();
+    std::fs::write(
+        two_source.join("namespace/dataset.lance/data/file.lance"),
+        b"immutable file",
+    )
+    .unwrap();
+    std::fs::write(
+        two_source.join("namespace/dataset.lance/data/other.lance"),
+        b"other",
+    )
+    .unwrap();
+    let marker = two_proc.join("released");
+    let mut child = KilledOnDrop(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                "mirror::tests::mirror_population_child_process",
+            ])
+            .env("FYRR_TEST_MIRROR_ROOT", &two_proc)
+            .env("FYRR_TEST_MIRROR_HOLD_RELEASE", "1")
+            .env("FYRR_TEST_MIRROR_MARKER", &marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let child_pid = child.0.id();
+    let start = std::time::Instant::now();
+    while !marker.exists() {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!("child exited before releasing lease: {status}");
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "child timed out waiting to release lease"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let released_blob = std::fs::read_to_string(&marker).unwrap();
+    // Process B (this process) opens the same mirror with a tight budget and evicts file.lance.
+    let b_mirror = MirrorStore::new(two_mirror.clone(), 16).unwrap();
+    b_mirror
+        .bind_dataset("s3://bucket/namespace/dataset.lance")
+        .unwrap();
+    let b_expect = b_mirror.expecting(&[file_ref("data/other.lance", b"other")]);
+    let b_source =
+        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(&two_source).unwrap());
+    assert_eq!(
+        b_expect
+            .wrap("s3$bucket", b_source)
+            .get(&Path::from("namespace/dataset.lance/data/other.lance"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        b"other".as_slice()
+    );
+    assert!(
+        !std::path::Path::new(&released_blob).exists(),
+        "Process B must evict the unpinned blob under tight max_bytes"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let fd_dir = format!("/proc/{child_pid}/fd");
+        for entry in std::fs::read_dir(&fd_dir).unwrap() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if let Ok(target) = std::fs::read_link(entry.path()) {
+                let target_str = target.to_string_lossy();
+                assert!(
+                    !target_str.contains(&released_blob),
+                    "child still holds evicted blob descriptor: {target_str}"
+                );
+            }
+        }
+    }
+    drop(child.0.stdin.take());
+    assert!(child.0.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(two_proc);
 }
 
 #[test]
@@ -4631,5 +4761,287 @@ async fn a_cached_blob_of_another_digest_is_rejected_by_shared_and_process_verif
             .await
             .unwrap()
     );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn open_blob_cache_reuses_descriptors_bounds_entries_and_evicts_on_tamper_or_drop() {
+    let directory = temporary_directory("open-blob-cache");
+    let mirror = bound_mirror(&directory, 8 << 20);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let small = b"warm mirror payload".to_vec();
+    let large = (0..(MirrorStore::INLINE_READ_BYTES + 1234))
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect::<Vec<_>>();
+    let empty = Vec::<u8>::new();
+    let files = [
+        file_ref("data/small.lance", &small),
+        file_ref("data/large.lance", &large),
+        file_ref("data/empty.lance", &empty),
+    ];
+    let paths = files
+        .each_ref()
+        .map(|f| Path::from(format!("dataset.lance/{}", f.path)));
+    source.put(&paths[0], small.clone().into()).await.unwrap();
+    source.put(&paths[1], large.clone().into()).await.unwrap();
+    source.put(&paths[2], empty.clone().into()).await.unwrap();
+
+    let (pinned_mirror, lease) = pinned(&mirror, &files).await;
+    let store = pinned_mirror.wrap("s3$bucket", source.clone());
+
+    // First read populates and opens once; subsequent get/get_range/get_ranges reuse the FD.
+    assert_eq!(
+        store.get(&paths[0]).await.unwrap().bytes().await.unwrap(),
+        small
+    );
+    let opens_after_first = mirror.shared.test.blob_opens.load(Ordering::SeqCst);
+    assert_eq!(opens_after_first, 1);
+    for _ in 0..4 {
+        assert_eq!(
+            store.get(&paths[0]).await.unwrap().bytes().await.unwrap(),
+            small
+        );
+        assert_eq!(
+            store.get_range(&paths[0], 5..11).await.unwrap(),
+            &small[5..11]
+        );
+        assert_eq!(
+            store.get_ranges(&paths[0], &[0..4, 12..19]).await.unwrap(),
+            [&small[0..4], &small[12..19]]
+        );
+    }
+    let cache_enabled = OpenBlobs::shared().capacity > 0;
+    let owner_id = pinned_mirror.files.as_deref().unwrap().owner_id;
+    if cache_enabled {
+        assert_eq!(
+            mirror.shared.test.blob_opens.load(Ordering::SeqCst),
+            opens_after_first,
+            "warm reads must reuse the cached descriptor"
+        );
+    }
+
+    // Large (> INLINE_READ_BYTES) ranged/whole and empty blobs stream exact bytes and reuse FDs.
+    assert_eq!(
+        store.get(&paths[1]).await.unwrap().bytes().await.unwrap(),
+        large
+    );
+    assert_eq!(
+        store.get(&paths[1]).await.unwrap().bytes().await.unwrap(),
+        large
+    );
+    let ranged_end = (MirrorStore::INLINE_READ_BYTES + 1100) as u64;
+    assert_eq!(
+        store.get_range(&paths[1], 1000..ranged_end).await.unwrap(),
+        &large[1000..(MirrorStore::INLINE_READ_BYTES + 1100)]
+    );
+    assert_eq!(
+        store.get(&paths[2]).await.unwrap().bytes().await.unwrap(),
+        empty
+    );
+    assert_eq!(
+        store.get(&paths[2]).await.unwrap().bytes().await.unwrap(),
+        empty
+    );
+    if cache_enabled {
+        assert_eq!(mirror.shared.test.blob_opens.load(Ordering::SeqCst), 3);
+        assert_eq!(OpenBlobs::shared().count_in(&mirror.shared.directory), 3);
+    }
+
+    // A hard link raises nlink to 2, invalidating the cached FD and failing closed.
+    let small_blob = mirror
+        .shared
+        .directory
+        .join(mirror.blob_name("s3$bucket", paths[0].as_ref()).unwrap());
+    let hardlink = directory.join("extra-link");
+    std::fs::hard_link(&small_blob, &hardlink).unwrap();
+    assert!(store.get_range(&paths[0], 0..4).await.is_err());
+    assert!(!OpenBlobs::shared().contains(owner_id, &small_blob));
+    std::fs::remove_file(&hardlink).unwrap();
+    assert_eq!(
+        store.get_range(&paths[0], 0..4).await.unwrap(),
+        &small[0..4]
+    );
+    if cache_enabled {
+        assert!(OpenBlobs::shared().contains(owner_id, &small_blob));
+    }
+
+    // Replacing a cached blob in place with a different inode invalidates the cache.
+    let replacement = directory.join("replacement-blob");
+    let mut rep = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&replacement)
+        .unwrap();
+    std::io::Write::write_all(&mut rep, b"tampered replacement").unwrap();
+    drop(rep);
+    std::fs::rename(&replacement, &small_blob).unwrap();
+    assert_eq!(
+        store.get_range(&paths[0], 0..4).await.unwrap(),
+        &small[0..4],
+        "tampered blob must be evicted, rejected on verification, and redownloaded"
+    );
+    if cache_enabled {
+        assert!(OpenBlobs::shared().contains(owner_id, &small_blob));
+    }
+
+    // Renaming the whole mirror directory invalidates path identity even though the
+    // cached FD still has nlink == 1 on the moved directory.
+    let moved_dir = temporary_directory("open-blob-cache-moved");
+    std::fs::rename(&directory, &moved_dir).unwrap();
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::set_permissions(
+        &directory,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    assert!(
+        pinned_mirror
+            .open_verified_blob(&small_blob)
+            .await
+            .unwrap()
+            .is_none(),
+        "renamed directory must miss instead of serving the old moved inode"
+    );
+    assert!(!OpenBlobs::shared().contains(owner_id, &small_blob));
+    std::fs::remove_dir(&directory).unwrap();
+    std::fs::rename(&moved_dir, &directory).unwrap();
+    assert_eq!(
+        store.get_range(&paths[0], 0..4).await.unwrap(),
+        &small[0..4]
+    );
+    if cache_enabled {
+        assert!(OpenBlobs::shared().contains(owner_id, &small_blob));
+    }
+
+    // Externally unlinking a cached blob is pruned by sweep.
+    let empty_blob = mirror
+        .shared
+        .directory
+        .join(mirror.blob_name("s3$bucket", paths[2].as_ref()).unwrap());
+    if cache_enabled {
+        assert!(OpenBlobs::shared().contains(owner_id, &empty_blob));
+    }
+    std::fs::remove_file(&empty_blob).unwrap();
+    mirror.sweep(true).await.unwrap();
+    assert!(!OpenBlobs::shared().contains(owner_id, &empty_blob));
+
+    // RLIMIT_NOFILE sizing reserves headroom and disables caching on tight limits.
+    assert_eq!(OpenBlobs::capacity_for_nofile(Some(128)), 0);
+    assert_eq!(OpenBlobs::capacity_for_nofile(Some(256)), 0);
+    assert_eq!(OpenBlobs::capacity_for_nofile(Some(512)), 64);
+    assert_eq!(OpenBlobs::capacity_for_nofile(Some(1024)), 192);
+    assert_eq!(
+        OpenBlobs::capacity_for_nofile(Some(4096)),
+        OpenBlobs::MAX_ENTRIES
+    );
+    assert_eq!(OpenBlobs::capacity_for_nofile(None), OpenBlobs::MAX_ENTRIES);
+    assert!(OpenBlobs::shared().capacity <= OpenBlobs::MAX_ENTRIES);
+
+    // Clock eviction respects cap, disables at cap == 0, and gives hot entries a second chance.
+    let local_cache = OpenBlobs {
+        entries: RwLock::default(),
+        dir_epochs: std::sync::Mutex::default(),
+        capacity: 3,
+    };
+    let dummy = Arc::new(std::fs::File::open(&small_blob).unwrap());
+    let fp = CachedFile::of(&dummy.metadata().unwrap());
+    let entry = || {
+        Arc::new(OpenBlob {
+            file: dummy.clone(),
+            fingerprint: fp.clone(),
+            digest: Arc::from("d"),
+            accessed: AtomicBool::new(false),
+        })
+    };
+    let hot = PathBuf::from("hot.blob");
+    local_cache.insert_with_cap(1, hot.clone(), entry(), 0);
+    assert!(!local_cache.contains(1, &hot));
+    local_cache.insert_with_cap(1, hot.clone(), entry(), 3);
+    local_cache.insert_with_cap(1, PathBuf::from("cold-1.blob"), entry(), 3);
+    local_cache.insert_with_cap(1, PathBuf::from("cold-2.blob"), entry(), 3);
+    assert!(local_cache.get(1, &hot).is_some());
+    local_cache.insert_with_cap(1, PathBuf::from("cold-3.blob"), entry(), 3);
+    assert!(
+        local_cache.contains(1, &hot),
+        "hot entry gets a second chance"
+    );
+    assert!(!local_cache.contains(1, std::path::Path::new("cold-1.blob")));
+
+    // Releasing the lease immediately evicts cached FDs before the flock closes.
+    if cache_enabled {
+        assert!(OpenBlobs::shared().count_in(&mirror.shared.directory) > 0);
+    }
+    drop(lease);
+    assert_eq!(OpenBlobs::shared().count_in(&mirror.shared.directory), 0);
+
+    // Unpinned reads never park FDs in the cache.
+    assert_eq!(
+        store.get_range(&paths[0], 0..4).await.unwrap(),
+        &small[0..4]
+    );
+    assert_eq!(OpenBlobs::shared().count_in(&mirror.shared.directory), 0);
+
+    // Per-manifest pin scoping on the same Shared: releasing publication A evicts
+    // A's FDs and prevents handle A from re-caching even while publication B stays pinned.
+    let (pinned_a, lease_a) = pinned(&mirror, &files[..1]).await;
+    let (pinned_b, lease_b) = pinned(&mirror, &files[1..2]).await;
+    let owner_a = pinned_a.files.as_deref().unwrap().owner_id;
+    let owner_b = pinned_b.files.as_deref().unwrap().owner_id;
+    let large_blob = mirror
+        .shared
+        .directory
+        .join(mirror.blob_name("s3$bucket", paths[1].as_ref()).unwrap());
+    let store_a = pinned_a.wrap("s3$bucket", source.clone());
+    let store_b = pinned_b.wrap("s3$bucket", source.clone());
+    assert_eq!(
+        store_a.get_range(&paths[0], 0..4).await.unwrap(),
+        &small[0..4]
+    );
+    assert_eq!(
+        store_b.get(&paths[1]).await.unwrap().bytes().await.unwrap(),
+        large
+    );
+    if cache_enabled {
+        assert!(OpenBlobs::shared().contains(owner_a, &small_blob));
+        assert!(OpenBlobs::shared().contains(owner_b, &large_blob));
+    }
+    drop(lease_a);
+    assert!(!OpenBlobs::shared().contains(owner_a, &small_blob));
+    if cache_enabled {
+        assert!(
+            OpenBlobs::shared().contains(owner_b, &large_blob),
+            "releasing publication A must not evict live publication B on the same Shared"
+        );
+    }
+    // Reading through handle A after lease A released must NOT re-cache even while B is pinned.
+    assert_eq!(
+        store_a.get_range(&paths[0], 0..4).await.unwrap(),
+        &small[0..4]
+    );
+    assert!(
+        !OpenBlobs::shared().contains(owner_a, &small_blob),
+        "handle A must not re-cache after its own pin released while B stays pinned"
+    );
+    // Dropping a ManifestFiles directly clears its own owner's entries without affecting B.
+    let extra_manifest = mirror.expecting(&files[..1]);
+    let owner_c = extra_manifest.files.as_deref().unwrap().owner_id;
+    OpenBlobs::shared().insert_with_cap(owner_c, small_blob.clone(), entry(), 256);
+    assert!(OpenBlobs::shared().contains(owner_c, &small_blob));
+    drop(extra_manifest);
+    assert!(!OpenBlobs::shared().contains(owner_c, &small_blob));
+    if cache_enabled {
+        assert!(OpenBlobs::shared().contains(owner_b, &large_blob));
+    }
+    let dir_path = mirror.shared.directory.clone();
+    drop(store_a);
+    drop(pinned_a);
+    drop(lease_b);
+    drop(store_b);
+    drop(pinned_b);
+    drop(store);
+    drop(pinned_mirror);
+    drop(mirror);
+    assert_eq!(OpenBlobs::shared().count_in(&dir_path), 0);
     std::fs::remove_dir_all(directory).unwrap();
 }
