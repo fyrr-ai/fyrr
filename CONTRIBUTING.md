@@ -154,9 +154,17 @@ fixed-reader result only covers S3 compatibility, not AWS IAM.
 The knowledge tests change a BookStack role's access to a page, anonymous
 read access on MediaWiki and membership of an Outline collection.
 Temporary files, containers, networks and volumes are removed on exit.
-Run one group with `--isolated storage` or `--isolated knowledge`. Actions
-gives each group a separate runner with a copy of the same CLI. These jobs
-run even if an external account check fails.
+Run one group with `--isolated storage`, `--isolated knowledge`,
+`--isolated gitlab`, `--isolated discourse` or `--isolated zulip`. GitLab CE removes and
+restores a Reporter on a private project. Discourse moves a topic between
+General and Staff and checks the anonymous HTTP response after each move.
+The GitLab and Discourse images each need about 5 GB after extraction.
+Zulip removes and restores a subscriber in a private channel with shared
+history and checks the membership list after each change. The separate
+Zulip Cloud probe uses fixed readers and never changes subscriptions.
+Actions gives each group a separate runner with a copy of the same CLI.
+Once the build succeeds, up to three groups run alongside the external
+account checks. Only the external job uses the test environment.
 
 The workflow summary lists every connector from the package entry points.
 The count requires a successful CLI search, outsider denial, revocation

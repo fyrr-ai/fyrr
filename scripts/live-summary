@@ -23,7 +23,6 @@ NEEDS = {
     "confluence": "Replace expiring scoped credentials with unattended authorization",
     "confluence-dc": "Licensed isolated site and readable space",
     "discord": "Only the local reader list changes. Verify upstream rights removal",
-    "discourse": "Controlled topic with reversible anonymous access",
     "dropbox": "Offline OAuth grant and test folder",
     "dynamics-365": "Dataverse test environment and renewable account access",
     "gcs": "Federated storage credentials and test bucket",

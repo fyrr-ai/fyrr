@@ -13,11 +13,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
+  build:
     if: github.repository == 'fyrr-ai/fyrr' && github.ref == 'refs/heads/main'
-    environment: live-connectors
     outputs:
-      external: ${{ steps.external.outputs.external || '{}' }}
       cli: ${{ steps.cli.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 100
@@ -25,7 +23,8 @@ jobs:
       FYRR_CI_FORGE: "1"
       MBX_SHARE_OUT_DIR: "0"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -35,7 +34,8 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
           rustup default "$channel"
 
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - &uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - uses: ./.github/actions/setup-forge
@@ -53,6 +53,28 @@ jobs:
           path: target/debug/fyrr
           if-no-files-found: error
           retention-days: 1
+
+  verify:
+    needs: build
+    environment: live-connectors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      external: ${{ steps.external.outputs.external || '{}' }}
+    steps:
+      - *checkout
+      - *uv
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.cli }}
+          path: target/debug
+          merge-multiple: true
+      - &prepare
+        name: Prepare the CLI and locked connectors
+        run: |
+          chmod +x target/debug/fyrr
+          scripts/doctor --local --prebuilt --no-docker
 
       - name: Read live test sources and check search isolation
         id: external
@@ -83,32 +105,26 @@ jobs:
 
   # Separate disks for the compiler cache and each set of container images.
   isolated:
-    needs: verify
-    if: ${{ !cancelled() && needs.verify.outputs.cli != '' }}
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       # Replace stale results on setup failure without overwriting sibling jobs.
       storage: ${{ matrix.group == 'storage' && (steps.verify.outputs.storage || '{}') || '' }}
       knowledge: ${{ matrix.group == 'knowledge' && (steps.verify.outputs.knowledge || '{}') || '' }}
+      gitlab: ${{ matrix.group == 'gitlab' && (steps.verify.outputs.gitlab || '{}') || '' }}
+      discourse: ${{ matrix.group == 'discourse' && (steps.verify.outputs.discourse || '{}') || '' }}
+      zulip: ${{ matrix.group == 'zulip' && (steps.verify.outputs.zulip || '{}') || '' }}
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        group: [storage, knowledge]
+        group: [storage, knowledge, gitlab, discourse, zulip]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.verify.outputs.cli }}
-          path: target/debug
-          merge-multiple: true
+      - *checkout
+      - *uv
+      - *download
+      - *prepare
       - name: Verify revocation against disposable services
         id: verify
         timeout-minutes: 25
@@ -116,8 +132,6 @@ jobs:
           GROUP: ${{ matrix.group }}
         run: |
           ulimit -c 0
-          chmod +x target/debug/fyrr
-          scripts/doctor --local --prebuilt --no-docker
           connectors/.venv/bin/python scripts/live-connectors --isolated "$GROUP"
 
   report:
@@ -125,9 +139,7 @@ jobs:
     if: ${{ !cancelled() && github.repository == 'fyrr-ai/fyrr' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
 
       - name: Summarize connector coverage
         env:

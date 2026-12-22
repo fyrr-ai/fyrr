@@ -3,6 +3,9 @@
 GROUPS = {
     "storage": ("imap", "local-files", "nextcloud", "postgresql", "rss", "s3", "smb", "web"),
     "knowledge": ("bookstack", "mediawiki", "outline"),
+    "gitlab": ("gitlab",),
+    "discourse": ("discourse",),
+    "zulip": ("zulip",),
 }
 ISOLATED = tuple(name for group in GROUPS.values() for name in group)
 PUBLIC = {
