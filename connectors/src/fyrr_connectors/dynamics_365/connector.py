@@ -10,8 +10,17 @@ from .._snapshot_http import client
 from .config import MAX_ACCOUNTS, Profile, Scope, Settings, valid_guid
 
 
+def _headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "OData-Version": "4.0",
+        "OData-MaxVersion": "4.0",
+    }
+
+
 def _identity(endpoint: str, token: str) -> tuple[str, str]:
-    with client(endpoint, {"Authorization": f"Bearer {token}"}) as api:
+    with client(endpoint, _headers(token)) as api:
         info = api.get("/api/data/v9.2/WhoAmI", params={})
     if (
         not isinstance(info, dict)
@@ -50,13 +59,7 @@ class Dynamics365(DelegatedSnapshot[Settings, Scope]):
             "$count": "true",
         }
         token = self.context.settings.access_token.reveal()
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-            "OData-Version": "4.0",
-            "OData-MaxVersion": "4.0",
-            "Prefer": f"odata.maxpagesize={MAX_ACCOUNTS}",
-        }
+        headers = _headers(token) | {"Prefer": f"odata.maxpagesize={MAX_ACCOUNTS}"}
         with client(self.context.settings.api_endpoint, headers) as api:
             data = api.get("/api/data/v9.2/accounts", params=params)
 
