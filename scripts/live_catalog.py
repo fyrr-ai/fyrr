@@ -6,6 +6,7 @@ GROUPS = {
     "gitlab": ("gitlab",),
     "discourse": ("discourse",),
     "zulip": ("zulip",),
+    "youtrack": ("youtrack",),
 }
 ISOLATED = tuple(name for group in GROUPS.values() for name in group)
 PUBLIC = {

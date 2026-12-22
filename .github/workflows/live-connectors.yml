@@ -119,11 +119,12 @@ jobs:
       gitlab: ${{ matrix.group == 'gitlab' && (steps.verify.outputs.gitlab || '{}') || '' }}
       discourse: ${{ matrix.group == 'discourse' && (steps.verify.outputs.discourse || '{}') || '' }}
       zulip: ${{ matrix.group == 'zulip' && (steps.verify.outputs.zulip || '{}') || '' }}
+      youtrack: ${{ matrix.group == 'youtrack' && (steps.verify.outputs.youtrack || '{}') || '' }}
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        group: [storage, knowledge, gitlab, discourse, zulip]
+        group: [storage, knowledge, gitlab, discourse, zulip, youtrack]
     steps:
       - *checkout
       - *uv
@@ -134,6 +135,8 @@ jobs:
         timeout-minutes: 25
         env:
           GROUP: ${{ matrix.group }}
+          # Fyrr approved unattended setup only for its disposable test instance.
+          FYRR_ACCEPT_YOUTRACK_TERMS: ${{ matrix.group == 'youtrack' && github.repository == 'fyrr-ai/fyrr' && github.ref == 'refs/heads/main' && '1' || '' }}
         run: |
           ulimit -c 0
           connectors/.venv/bin/python scripts/live-connectors --isolated "$GROUP"

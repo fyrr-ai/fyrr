@@ -165,8 +165,10 @@ credentials. It creates private data, revokes access, runs only a permissions
 sync and commit, then verifies that restoring access returns the document.
 The PostgreSQL test uses TLS and row-level security. Nextcloud changes
 a folder share and Samba changes folder permissions. The S3 test needs
-`curl` with SigV4 support and uses the repository's RustFS fixture. Its
-fixed-reader result only covers S3 compatibility, not AWS IAM.
+`curl` with SigV4 support and uses the repository's RustFS fixture. It
+replaces the policy of a second RustFS user to deny and restore object reads
+without changing the object. Its result only covers S3 compatibility, not
+AWS IAM, and does not count as verified revocation.
 The knowledge tests change a BookStack role's access to a page, anonymous
 read access on MediaWiki and membership of an Outline collection.
 Temporary files, containers, networks and volumes are removed on exit.
@@ -181,6 +183,20 @@ Zulip Cloud probe uses fixed readers and never changes subscriptions.
 Actions gives each group a separate runner with a copy of the same CLI.
 Once the build succeeds, up to three groups run alongside the external
 account checks. Only the external job uses the test environment.
+
+YouTrack Server runs separately with the default license. Its
+[unattended installation](https://www.jetbrains.com/help/youtrack/server/youtrack-docker-installation.html)
+accepts the JetBrains agreements. Read the
+[subscription terms](https://www.jetbrains.com/legal/docs/youtrack/subscription/),
+[license](https://www.jetbrains.com/legal/docs/youtrack/license/) and
+[privacy notice](https://www.jetbrains.com/legal/docs/privacy/privacy/).
+Only if you accept them, run
+`FYRR_ACCEPT_YOUTRACK_TERMS=1 connectors/.venv/bin/python scripts/live-connectors --isolated youtrack`.
+The local suite skips this server without consent. Fyrr's main workflow
+enables it for temporary tests. The test removes and restores a project
+team member while keeping the issue revision unchanged. It checks the
+reader's access through YouTrack and the CLI. The separate YouTrack Cloud
+check uses fixed readers.
 
 The workflow summary lists every connector from the package entry points.
 The count requires a successful CLI search, outsider denial, revocation
