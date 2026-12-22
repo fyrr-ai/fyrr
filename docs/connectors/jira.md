@@ -161,6 +161,14 @@ user-picker holders add per-issue users.
 | Unknown holder type or unknown comment visibility | grants nobody (under-shared) |
 | Malformed scheme, incomplete member page | the permission pass fails ([failure handling](README.md#shared-configuration)) |
 
+The indexed text of an issue belongs to the comment restrictions it was read
+with. A permissions or members read that finds an issue with other ones fails
+(`jira_published_visibility_stale`) and runs again, until the new content is
+committed. An issue whose new version is
+[quarantined](../architecture.md#terms) would never get there, so it is
+deleted from the index instead of keeping its old text. It returns with the
+first version that can be indexed.
+
 User tokens are `usr:atlassian.net:<cloud-id>:<accountId>`; groups are
 synthetic policy groups per project, level and visibility target. There is
 no administrator, creator or author bypass. See [corporate identity links](README.md#shared-configuration) for member
@@ -182,6 +190,11 @@ directory call is made.
 - Bounded JQL (8 KiB), IDs, lists, document depth and response sizes.
   Offset-paged catalogs (comments, users, members) are read as one checked
   snapshot and reread once on movement; instability fails the pass.
+- Under `sync`, the comments of one issue can be restricted to one group,
+  usually to two, or to about ten project roles. A group in a group picker
+  field that grants Browse counts, too. With more, nobody reads the restricted
+  comments of that issue. An issue with three or more such picker groups is
+  quarantined.
 - Policy groups per project are bounded by levels and visibility targets in
   use; a subject exceeding `identity.max_tokens_per_user` is refused by the
   reader, not truncated.

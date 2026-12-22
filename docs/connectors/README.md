@@ -149,7 +149,8 @@ Common rules for every source:
   only a listing the provider marks complete may delete documents.
 - Documents over `document_max_bytes`, invalid text or a malformed
   representation are quarantined: the last good revision stays visible and
-  `writer status` counts the quarantine.
+  `writer status` counts the quarantine. Only a [`jira`](jira.md#permissions)
+  issue whose comment restrictions changed as well leaves the index.
 - A document whose URL is over 4,096 bytes, as a long file path can be, is
   skipped, and removed if it was indexed before: no citation can hold it.
 - A failed permission scan keeps the previous grants. For

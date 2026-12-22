@@ -151,18 +151,35 @@ class Jira(Connector[Settings, Scope]):
         if self.graph is not None:
             self.graph.confirm()
 
+    def _restrictions_changed(self, identity, comments):
+        """Whether the indexed text of the issue was read with other comment
+        restrictions: it may show a comment to readers it is now hidden from."""
+        revision = self.known.get(self._root(identity))
+        if self.context.permissions == "fixed" or revision is None:
+            return False
+        binding = IssueBinding.from_revision(revision)
+        if binding is None:
+            return True
+        if binding.visibility is None:
+            return bool(binding.targets) or any(c.restricted for c in comments)
+        return binding.visibility != visibility_signature(comments)
+
     def _change(self, issue, comments):
         identity = number(issue["id"])
         project = self.projects[number(issue["fields"]["project"]["id"])]
         targets: tuple[tuple, ...] = ()
         dynamic = False
         groups = ()
+        fits = True
         if self.context.permissions == "sync":
             targets, dynamic, groups = self._content_binding(issue, comments)
+        rendered = (self.identity, project, issue, comments, self.context)
         try:
-            revision, meta, sections = render.document(
-                self.identity, project, issue, comments, self.context, targets, dynamic, groups
-            )
+            try:
+                revision, meta, sections = render.document(*rendered, targets, dynamic, groups)
+            except BindingRevisionLimit:
+                # Too many audiences for one revision: nobody reads the restricted comments.
+                revision, meta, sections = render.document(*rendered, (), dynamic, groups)
             change = Upsert(
                 root_id=self._root(identity),
                 source_revision=revision,
@@ -173,6 +190,7 @@ class Jira(Connector[Settings, Scope]):
             )
             encoded = ContentBatcher.encode(change)
         except (ADFError, ContractViolation, BindingRevisionLimit):
+            fits = False
             binding = IssueBinding(
                 project.id,
                 render.number_level(issue["fields"]),
@@ -201,6 +219,7 @@ class Jira(Connector[Settings, Scope]):
             )
             encoded = ContentBatcher.encode(change)
         if encoded.rows.get_total_buffer_size() > self.context.limits.max_bytes:
+            fits = False
             change = replace(
                 change,
                 source_revision=IssueBinding(project.id).revision(
@@ -212,6 +231,17 @@ class Jira(Connector[Settings, Scope]):
             encoded = ContentBatcher.encode(change)
         if encoded.rows.get_total_buffer_size() > self.context.limits.max_bytes:
             raise ValueError("jira_batch_limit")
+        if not fits and self._restrictions_changed(identity, comments):
+            # Quarantine would keep the indexed text, which no permission or
+            # member read may go past while its restrictions are the old ones.
+            return ContentBatcher.encode(
+                Delete(
+                    root_id=change.root_id,
+                    source_revision="restrictions_changed",
+                    # The writer does not know it for a text this run handed over first.
+                    expected_prior_revision=self.known[change.root_id],
+                )
+            )
         return encoded
 
     def content(self, cursor):
@@ -281,6 +311,11 @@ class Jira(Connector[Settings, Scope]):
                         self._confirm()
                         yield ContentBatch(changes=batcher.take()[1], cursor=durable)
                     batcher.add(encoded)
+                    # A later read of the run is compared with what is handed over now.
+                    if isinstance(change, Delete):
+                        self.known.pop(change.root_id, None)
+                    elif change.sections[0].text != "\0":
+                        self.known[change.root_id] = change.source_revision
                 if batcher:
                     self._confirm()
                     yield ContentBatch(changes=batcher.take()[1], cursor=durable)
@@ -435,7 +470,7 @@ class Jira(Connector[Settings, Scope]):
         # A policy change must revoke direct users now, not on the next rotation.
         if self.state.policies != before_hash or self.state.holder_types != holder_types:
             self._access_revoked(graph, descriptors, projects, candidates, holder_types)
-        documents = self._access_documents(graph, descriptors, candidates, lower)
+        documents = self._access_documents(graph, candidates, lower)
         for identity, binding in descriptors.items():
             if binding and binding.project in self.gone:
                 documents[identity] = DocumentPermission(
@@ -543,7 +578,7 @@ class Jira(Connector[Settings, Scope]):
                     )
                 )
 
-    def _access_documents(self, graph, descriptors, candidates, lower):
+    def _access_documents(self, graph, candidates, lower):
         """The permissions of the issues of `candidates`, each read canonically,
         and of those changed meanwhile, until a read finds none changed."""
         observed = {}
@@ -554,18 +589,7 @@ class Jira(Connector[Settings, Scope]):
                     self, identity, number(hint["fields"]["project"]["id"]) if hint else None
                 )
                 if issue:
-                    binding = descriptors.get(identity)
-                    if identity in self.ids and (
-                        binding is None
-                        or (
-                            binding.visibility is not None
-                            and binding.visibility != visibility_signature(comments)
-                        )
-                        or (
-                            binding.visibility is None
-                            and (binding.targets or any(c.restricted for c in comments))
-                        )
-                    ):
+                    if self._restrictions_changed(identity, comments):
                         raise ValueError("jira_published_visibility_stale")
                     targets, dynamic, _groups = self._content_binding(issue, comments)
                     project = number(issue["fields"]["project"]["id"])

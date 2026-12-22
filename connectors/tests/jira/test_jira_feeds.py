@@ -8,9 +8,28 @@ import pytest
 from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.jira.client import ApiError
 
+#: Restricting comments to all three does not fit an issue's revision.
+GROUP_IDS = (
+    "a3f1c2e4-8b9d-4c1a-9f0e-1234567890ab",
+    "b7e2d905-3c4a-4e8b-a1d2-9876543210fe",
+    "c9a4f617-2d5e-4b3c-8a71-abcdef012345",
+)
+
 
 def text(index):
     return "\n".join(s["text"] for item in index.published.values() for s in item["sections"])
+
+
+def restricted(jira, issue, groups):
+    """One comment for each group, readable by that group only."""
+    for comment, group in enumerate(groups, start=201):
+        jira.group(group, ["U001"])
+        jira.comment(issue, comment, visibility={"type": "group", "identifier": group})
+
+
+def access_reads(index):
+    for kind in ("permissions", "members"):
+        assert list(index.run(kind))
 
 
 def test_jira_ack_replay_and_final_cursor_only(jira, jira_index):
@@ -194,10 +213,11 @@ def test_jira_fetched_parent_must_match_queued_project(jira, jira_index):
     assert not jira_index.published
 
 
-def test_jira_quarantine_preserves_good_and_continues(jira, jira_index):
-    from jira_kit import Index
-
+@pytest.mark.parametrize("mode", ["fixed", "sync"])
+def test_jira_quarantine_preserves_good_and_continues(jira, jira_index, mode):
+    jira_index.mode = mode
     jira.issue(101)
+    restricted(jira, 101, GROUP_IDS[:1])
     jira_index.sync()
     prior = text(jira_index)
     jira.edit(101, description="\0")
@@ -205,45 +225,86 @@ def test_jira_quarantine_preserves_good_and_continues(jira, jira_index):
     jira_index.sync()
     assert prior in text(jira_index) and "Healthy." in text(jira_index)
     assert json.loads(jira_index.cursor)["updated"] > 0
+    if mode == "sync":
+        access_reads(jira_index)
 
-    # Three distinct UUIDv4 comment restriction groups exceed MAX_REVISION_BYTES;
-    # quarantine the issue with a bounded revision so sibling issues and permissions still sync.
-    sync_index = Index(jira, mode="sync")
-    jira.issue(103, summary="Overflowing new issue.")
-    jira.issue(104, summary="Published before overflow.")
-    group_ids = (
-        "a3f1c2e4-8b9d-4c1a-9f0e-1234567890ab",
-        "b7e2d905-3c4a-4e8b-a1d2-9876543210fe",
-        "c9a4f617-2d5e-4b3c-8a71-abcdef012345",
-    )
-    for ordinal, group_id in enumerate(group_ids, start=1):
-        jira.group(group_id, ["U001"])
-        jira.comment(
-            103,
-            300 + ordinal,
-            f"Restricted {ordinal}.",
-            visibility={"type": "group", "identifier": group_id},
-        )
-    changes = sync_index.sync()
-    key = next(root for root in changes if root.endswith(":103"))
-    assert [section["text"] for section in changes[key]["sections"]] == ["\0"]
-    assert "Published before overflow." in text(sync_index)
-    assert list(sync_index.run("permissions"))
 
-    # A previously published issue that later overflows keeps its last good document.
-    prior_sync = text(sync_index)
-    for ordinal, group_id in enumerate(group_ids, start=1):
-        jira.comment(
-            104,
-            400 + ordinal,
-            f"Restricted {ordinal}.",
-            visibility={"type": "group", "identifier": group_id},
-        )
-    jira.issue(105, summary="Sibling survives.")
-    changes = sync_index.sync()
-    key = next(root for root in changes if root.endswith(":104"))
-    assert [section["text"] for section in changes[key]["sections"]] == ["\0"]
-    assert prior_sync in text(sync_index) and "Sibling survives." in text(sync_index)
+def test_jira_comments_of_too_many_groups_are_readable_by_nobody(jira, jira_index):
+    """Three group IDs do not fit a revision: the issue stays, without them."""
+    jira_index.mode = "sync"
+    jira.issue(101)
+    jira_index.sync()
+    restricted(jira, 101, GROUP_IDS)
+
+    def audiences():
+        (row,) = jira_index.sync().values()
+        assert "readers" not in row["sections"][0]
+        return [s["readers"] for s in row["sections"] if s["location"]["kind"] == "comment"]
+
+    assert audiences() == [[], [], []]
+    access_reads(jira_index)
+    jira.delete_comment(101, 203)
+    jira.edit(101)
+    assert all(len(readers) == 1 for readers in audiences())
+    access_reads(jira_index)
+
+
+@pytest.mark.parametrize("cause", ["groups", "document", "batch"])
+def test_jira_unfit_issue_with_other_restrictions_leaves_the_index(jira, jira_index, cause):
+    """Its old text belongs to other restrictions, and access reads stop at such a text."""
+    jira_index.mode = "sync"
+    jira.issue(101)
+    jira.issue(102)
+    jira_index.sync()
+    root = f"jira:{jira.cloud}:issue:101"
+    restricted(jira, 101, GROUP_IDS[:1])
+    if cause == "groups":
+        holder = {"type": "groupCF", "value": "customfield_10000"}
+        jira.schemes[1] = [{"permission": "BROWSE_PROJECTS", "holder": holder}]
+        for group in GROUP_IDS:
+            jira.group(group, ["U001"])
+        jira.edit(101, customfield_10000=[{"groupId": group} for group in GROUP_IDS])
+    else:
+        jira.edit(101, description="x" * (70_000 if cause == "document" else 60_000))
+        jira_index.limits = replace(jira_index.limits, max_bytes=50_000)
+    assert jira_index.sync()[root]["op"] == "delete"
+    access_reads(jira_index)
+    # Read again it is quarantined as a new issue is, and a version that fits brings it back.
+    jira.edit(101)
+    assert jira_index.sync()[root]["sections"][0]["text"] == "\0"
+    jira.edit(101, description="Fits again.", customfield_10000=None)
+    jira_index.sync()
+    assert "Fits again." in text(jira_index)
+    access_reads(jira_index)
+
+
+@pytest.mark.parametrize("description", ["Fits.", "\0"])
+def test_jira_second_change_in_one_run_is_compared_with_the_first(jira, jira_index, description):
+    jira_index.mode = "sync"
+    jira.issue(101)
+    jira_index.sync()
+    restricted(jira, 101, GROUP_IDS[:1])
+    jira.edit(101, description=description)
+    run = jira_index.run(cursor=jira_index.cursor)
+    jira_index.apply(next(run))
+    published = dict(jira_index.published)
+    assert bool(published) == (description == "Fits.")
+    jira.edit(101, description="\0")
+    (change,) = [change for batch in run for change in jira_index.apply(batch)]
+    assert change["op"] == "upsert" and change["sections"][0]["text"] == "\0"
+    assert jira_index.published == published
+
+
+def test_jira_delete_names_the_version_the_run_handed_over_first(jira, jira_index):
+    jira_index.mode = "sync"
+    jira.issue(101)
+    run = jira_index.run()
+    (first,) = jira_index.apply(next(run))
+    restricted(jira, 101, GROUP_IDS[:1])
+    jira.edit(101, description="\0")
+    (change,) = [change for batch in run for change in jira_index.apply(batch)]
+    assert change["op"] == "delete"
+    assert change["expected_prior_revision"] == first["source_revision"]
 
 
 def _paragraph(*nodes):

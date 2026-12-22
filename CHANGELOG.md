@@ -1511,6 +1511,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The `jira` connector no longer finds changes late when its account's time
   zone is not UTC. The first sync of each kind after the upgrade is a full
   rescan.
+- One `jira` issue could stop every permissions and members read of its source
+  with `jira_published_visibility_stale`: its comment restrictions had changed
+  and its new version was quarantined, for example because its comments were
+  restricted to three groups. An issue with comments for too many groups is
+  now indexed, and nobody reads those comments. Any other quarantined issue
+  whose restrictions changed leaves the index until a version can be indexed.
+  A source that is stopped already recovers with the next full rescan, within
+  12 hours, or with a content sync with `--full`.
 - A [SCIM](docs/identity.md#other-directory-providers) change that finds the
   namespace lease busy still returns `503` immediately. It now includes
   `Retry-After: 1`, as do responses to other transient failures. A read
