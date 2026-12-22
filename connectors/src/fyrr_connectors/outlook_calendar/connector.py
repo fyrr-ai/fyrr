@@ -44,7 +44,7 @@ def _utc(value) -> str:
     raise ValueError("outlook_calendar_time_invalid")
 
 
-def _event(item: dict, scope: Scope, start: str, end: str) -> Document:
+def _event(item: dict, scope: Scope, start: str, end: str) -> Document | None:
     match item:
         case {
             "changeKey": str(key),
@@ -60,8 +60,12 @@ def _event(item: dict, scope: Scope, start: str, end: str) -> Document:
             raise ValueError("outlook_calendar_event_invalid")
     first = _utc(item.get("start"))
     last = _utc(item.get("end"))
-    if last < first or first >= end or (last <= start and first < start):
+    if last < first:
         raise ValueError("outlook_calendar_range_invalid")
+    # Graph selects an all-day event by the calendar's time zone but shows it at midnight UTC,
+    # so one on the day before or after the window can be listed.
+    if first >= end or (last <= start and first < start):
+        return None
     body = text(content) if kind == "html" else content
     span = f"{first}Z to {last}Z"
     return _Event(
@@ -110,7 +114,12 @@ class OutlookCalendar(GraphSnapshot[Scope]):
                         if identity in seen:
                             raise ValueError("outlook_calendar_listing_invalid")
                         seen.add(identity)
-                        if not cancelled and not draft and label == "normal":
-                            yield _event(item, scope, start, end)
+                        if (
+                            not cancelled
+                            and not draft
+                            and label == "normal"
+                            and (event := _event(item, scope, start, end))
+                        ):
+                            yield event
                     case _:
                         raise ValueError("outlook_calendar_visibility_invalid")

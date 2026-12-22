@@ -64,12 +64,13 @@ opens Zoom's recordings page. The connector omits recording passcodes,
 sharing links and download URLs.
 
 The connector requests only cloud recordings of meetings and webinars.
-It skips media, chat, closed captions and summaries. It does not retrieve
-standalone AI Companion transcripts or My Notes. Each scan verifies dates,
-hosts, file counts, meeting UUIDs, pagination tokens and totals. An incomplete
-listing, unfinished transcript, invalid UTF-8 or malformed Zoom WebVTT stops
-the scan. A missing transcript can remain searchable until two complete
-scans agree on the remaining IDs and the writer publishes the deletion.
+It skips files uploaded in the web portal, media, chat, closed captions and
+summaries. It does not retrieve standalone AI Companion transcripts or My
+Notes. Each scan verifies dates, hosts, file counts, meeting UUIDs, pagination
+tokens and totals. An incomplete listing, unfinished transcript, invalid UTF-8
+or malformed Zoom WebVTT stops the scan. A missing transcript can remain
+searchable until two complete scans agree on the remaining IDs and the writer
+publishes the deletion.
 
 [Downloads](https://developers.zoom.us/docs/api/using-zoom-apis/#download-url)
 require a single opaque path segment under `/rec/download/` without a query

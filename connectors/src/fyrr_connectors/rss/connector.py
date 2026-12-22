@@ -1,7 +1,9 @@
 """Read the current feed window without visiting article or enclosure URLs."""
 
+import hashlib
+import re
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from http.cookiejar import DefaultCookiePolicy
 from urllib.parse import urljoin, urlsplit
@@ -13,12 +15,14 @@ from .._html import text
 from .._snapshot import Document
 from .._snapshot_http import client
 from .._xml import parse
-from ..validate import MAX_URI_BYTES, check_text
+from ..validate import MAX_ID_BYTES, MAX_URI_BYTES, ContractViolation, check_text
 from .config import Scope, Settings
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _ENCODED = "{http://purl.org/rss/1.0/modules/content/}encoded"
 _BASE = "{http://www.w3.org/XML/1998/namespace}base"
+#: A date with the zone `-0000` right behind its time; a comment may follow.
+_UTC = re.compile(r"[^(]*:\d\d\s*-0000(\s*\(.*\))?")
 
 
 def _atom_text(entry: ET.Element, field: str) -> str:
@@ -52,6 +56,29 @@ def _atom_link(entry: ET.Element, base: str) -> str:
     return ""
 
 
+def _root_id(identity: str) -> str:
+    root = f"rss:{identity}"
+    try:
+        check_text("root_id", root, MAX_ID_BYTES)
+    except ContractViolation:
+        # Not under `rss:`, where a feed's own item ID could have this form.
+        return "rss-sha256:" + hashlib.sha256(identity.encode()).hexdigest()
+    return root
+
+
+def _date(value: str, rss: bool) -> datetime | None:
+    """The date in UTC, or None when it is unusable, as many feeds' dates are."""
+    try:
+        stamp = parsedate_to_datetime(value) if rss else datetime.fromisoformat(value)
+        if stamp.tzinfo is None:
+            # `-0000` is UTC without a known local zone (RFC 5322). Other zones are names
+            # such as CET, which RFC 5322 does not define.
+            return stamp.replace(tzinfo=UTC) if _UTC.fullmatch(value) else None
+        return stamp.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
 def _document(item: ET.Element, feed: str, base: str) -> Document:
     ids = item.findall("guid" if item.tag == "item" else _ATOM + "id")
     if len(ids) > 1 or (ids and len(ids[0])):
@@ -72,7 +99,6 @@ def _document(item: ET.Element, feed: str, base: str) -> Document:
     if not identity or not (title or body):
         raise ValueError("rss_item_invalid")
     uri = link or feed
-    check_text("source_uri", uri, MAX_URI_BYTES)
     try:
         target = urlsplit(uri)
         if (
@@ -81,16 +107,14 @@ def _document(item: ET.Element, feed: str, base: str) -> Document:
             or target.username is not None
         ):
             raise ValueError
-        updated = None
-        if date:
-            updated = (
-                parsedate_to_datetime(date) if item.tag == "item" else datetime.fromisoformat(date)
-            )
-            if updated.tzinfo is None:
-                raise ValueError
-    except (ValueError, OverflowError):
+    except ValueError:
         raise ValueError("rss_item_invalid") from None
-    return Document(f"rss:{identity}", "rss-item", uri, title or identity, body, updated_at=updated)
+    if len(uri.encode()) > MAX_URI_BYTES:
+        uri = feed
+    check_text("source_uri", uri, MAX_URI_BYTES)
+    updated = _date(date, item.tag == "item")
+    root = _root_id(identity)
+    return Document(root, "rss-item", uri, title or identity, body, updated_at=updated)
 
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))

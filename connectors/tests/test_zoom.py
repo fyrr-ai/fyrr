@@ -117,6 +117,7 @@ def test_transcript_snapshot(zoom):
     (edited,) = run("content").documents[0]["body"]["changes"]
     assert edited["root_id"] == row["root_id"]
     assert edited["source_revision"] != row["source_revision"]
+    first["meetings"][0]["type"] = 99  # Uploaded in the web portal.
     assert run().documents[-1]["body"]["root_ids"] == [row["root_id"]]
     first.update(total_records=0, page_count=0, meetings=[], next_page_token="")
     empty = run().documents[-1]["body"]

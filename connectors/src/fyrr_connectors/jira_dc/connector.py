@@ -43,7 +43,8 @@ def _document(item, site: str, project: str) -> Document | None:
             if not isinstance(security, dict) or not _valid_id(security.get("id")):
                 raise ValueError
             return None
-        title, body = fields["summary"], fields["description"]
+        # A project can hide the description, and Jira then leaves the field out.
+        title, body = fields["summary"], fields.get("description")
         key, status = item["key"], fields["status"]["name"]
         updated = datetime.fromisoformat(fields["updated"])
         if (

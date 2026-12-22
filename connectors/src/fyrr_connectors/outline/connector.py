@@ -40,7 +40,7 @@ def _document(row, collection: str, origin: str) -> Document:
         not isinstance(identity, str)
         or not re.fullmatch(UUID, identity)
         or not isinstance(url, str)
-        or not re.fullmatch(r"/doc/[\w-]+", url)
+        or not re.fullmatch(r"/doc/[\w~-]+", url)
         or not isinstance(title, str)
         or not isinstance(text, str)
     ):

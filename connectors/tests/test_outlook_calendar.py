@@ -101,6 +101,10 @@ def graph(monkeypatch):
         yield run, items, last, settings, views
 
 
+def _midnight(day):
+    return {"dateTime": f"{day}T00:00:00.0000000", "timeZone": "UTC"}
+
+
 def test_calendar_view(graph):
     run, items, last, *_ = graph
     for change in (
@@ -109,6 +113,9 @@ def test_calendar_view(graph):
         {"sensitivity": "confidential"},
         {"isCancelled": True},
         {"isDraft": True},
+        # All-day events next to the window, as a calendar west or east of UTC lists them.
+        {"start": _midnight("2026-02-28"), "end": _midnight("2026-03-01")},
+        {"start": _midnight("2026-04-01"), "end": _midnight("2026-04-02")},
     ):
         items.append(EVENT | change | {"id": str(len(items))})
     last.append(
@@ -155,15 +162,7 @@ def test_calendar_view(graph):
         ({"sensitivity": None}, "visibility"),
         ({"type": "seriesMaster"}, "visibility"),
         ({"end": {"dateTime": "2026-03-01T00:15:00", "timeZone": "PST"}}, "time"),
-        ({"end": {"dateTime": "2026-03-01T00:00:00", "timeZone": "UTC"}}, "range"),
         ({"start": EVENT["end"], "end": EVENT["start"]}, "range"),
-        (
-            {
-                key: {"dateTime": "2026-04-01T00:00:00", "timeZone": "UTC"}
-                for key in ("start", "end")
-            },
-            "range",
-        ),
         ({"start": {"dateTime": "2026-03-01T00:00:00Z", "timeZone": "UTC"}}, "time"),
         ({"body": None}, "event"),
         ({"webLink": "http://example.org"}, "link"),

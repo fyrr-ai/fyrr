@@ -134,6 +134,8 @@ def _download(client, file: dict) -> str:
 
 
 def _documents(client, scope: Scope, meeting: dict) -> Iterator[Document]:
+    if str(meeting.get("type")) == "99":  # A file uploaded in the web portal, not a meeting.
+        return
     error = ValueError("zoom_meeting_invalid")
     try:
         start = datetime.fromisoformat(meeting["start_time"])

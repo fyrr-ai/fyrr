@@ -1,6 +1,7 @@
 """Public feeds through the installed provider and a loopback origin."""
 
 from dataclasses import asdict
+from hashlib import sha256
 from itertools import product
 
 import pytest
@@ -122,7 +123,6 @@ def test_current_window(feed, monkeypatch):
         ),
         (ATOM.replace("<id>urn:1</id>", ""), "rss_item_invalid"),
         (ATOM.replace("urn:1", "urn:1<id>nested</id>"), "rss_item_invalid"),
-        (ATOM.replace("11:00:00+01:00", "11:00:00"), "rss_item_invalid"),
     ],
 )
 def test_incomplete_listing_fails(feed, body, error):
@@ -130,6 +130,38 @@ def test_incomplete_listing_fails(feed, body, error):
     with pytest.raises(ValueError, match=f"^{error}$"):
         run(body, "reconcile")
     assert len(calls) == 1
+
+
+def test_unusable_dates_and_long_ids(feed):
+    run, _, origin, _ = feed
+    pub_date, updated = "Sun, 01 Mar 2026 10:00:00 GMT", "11:00:00+01:00"
+    for body, expected in [
+        (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 -0000"), True),
+        (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 -0000 (UTC)"), True),
+        (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 CET"), False),
+        (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 CET (x -0000 (y))"), False),
+        (RSS.format(ITEM).replace(pub_date, "Sun, 01 Mar 2026 10:00:00 -0000x"), False),
+        (RSS.format(ITEM).replace(pub_date, "1. března 2026"), False),
+        (ATOM.replace(updated, "11:00:00"), False),
+        (ATOM.replace("2026-03-01T" + updated, "0001-01-01T" + updated.replace("11", "00")), False),
+    ]:
+        item = run(body).documents[0]["body"]["changes"][0]
+        assert item["metadata"].get("updated_at") == ("2026-03-01T10:00:00Z" if expected else None)
+    guids = ["ž" * 254, "ž" * 255, "4\n2"]
+    digests = ["sha256:" + sha256(guid.encode()).hexdigest() for guid in guids]
+    # The last one is an ID that a feed may use itself.
+    body = RSS.format("".join(ITEM.replace(">42<", f">{g}<") for g in [*guids, digests[1]]))
+    changes = run(body).documents[0]["body"]["changes"]
+    expected = ["rss:" + guids[0], "rss-" + digests[1], "rss-" + digests[2], "rss:" + digests[1]]
+    assert [item["root_id"] for item in changes] == expected
+    short = ITEM.replace('<guid isPermaLink="false">42</guid>', "")
+    for length in (4096, 4097):
+        link = f"{origin}/".ljust(length, "a")
+        [item] = run(RSS.format(short.replace("https://example.org/42", link))).documents[0][
+            "body"
+        ]["changes"]
+        assert item["root_id"] == "rss-sha256:" + sha256(link.encode()).hexdigest()
+        assert item["metadata"]["source_uri"] == (link if length == 4096 else origin + PATH)
 
 
 def test_single_origin():
