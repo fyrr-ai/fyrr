@@ -150,8 +150,8 @@ Common rules for every source:
 - Documents over `document_max_bytes`, invalid text or a malformed
   representation are quarantined: the last good revision stays visible and
   `writer status` counts the quarantine.
-- A document whose URL is over 4,096 bytes is skipped, because no citation can
-  hold it.
+- A document whose URL is over 4,096 bytes, as a long file path can be, is
+  skipped, and removed if it was indexed before: no citation can hold it.
 - A failed permission scan keeps the previous grants. For
   [Notion](notion.md#checking-each-readers-access),
   [Jira Data Center](jira-dc.md#synchronized-access),

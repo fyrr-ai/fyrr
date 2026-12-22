@@ -4,6 +4,7 @@ import sys
 from urllib.parse import urlsplit
 
 import pytest
+import urllib3
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
 
@@ -131,7 +132,7 @@ def test_invalid_text_and_oversized_files_are_quarantined(graph):
         responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: body})
         [file] = run().documents[0]["body"]["changes"]
         assert file["sections"][0]["text"] == "\0"
-        assert (CONTENT in calls) == (size == 1)
+        assert (CONTENT in calls) == (size == 1) and calls[-1] == ITEM
 
 
 def test_reject_incomplete_scan(graph, monkeypatch):
@@ -165,6 +166,12 @@ def test_reject_incomplete_scan(graph, monkeypatch):
             run("reconcile")
     responses[ITEM] = FILE
     monkeypatch.setattr("time.sleep", lambda _: None)
+    opened = urllib3.HTTPResponse.__init__
+
+    def lenient(self, *args, **kwargs):  # The default of urllib3 1.26.
+        opened(self, *args, **{**kwargs, "enforce_content_length": False})
+
+    monkeypatch.setattr(urllib3.HTTPResponse, "__init__", lenient)
     # The answer is cut. Without its length, only the listed size can tell.
     for length, error in ((None, "onedrive_size_mismatch"), (len(BODY), "transport_failure")):
         responses[CONTENT] = (length, BODY[:-1])
