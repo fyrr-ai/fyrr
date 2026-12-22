@@ -297,26 +297,31 @@ def test_a_channel_named_by_id_lost_before_its_first_hand_over_is_published_and_
         list(slack_index.run(kind))
 
 
-@pytest.mark.parametrize("before", ["interrupted", "reordered"])
+@pytest.mark.parametrize("before", ["interrupted", "reordered", "both"])
 def test_a_named_channel_without_documents_is_remembered_until_it_is_deleted(
     slack, slack_index, before
 ):
-    """The first run stopped after its first batch, or `include` was reordered since."""
+    """The last run stopped after its first batch, `include` was reordered, or both."""
     slack.channel("C002", "empty")
     for _ in range(3):
         slack.post(seconds=3600)
     slack_index.scope = {"include": ["C001", "C002"]}
     slack_index.limits = replace(slack_index.limits, max_rows=1)
-    if before == "interrupted":
-        first, *rest = slack_index.run()
-        assert rest
-        slack_index.apply(first)
-    else:
+    if before != "interrupted":
         slack_index.sync()
         slack_index.scope["include"].reverse()
+    if before != "reordered":
+        start = slack_index.cursor
+        for _ in range(2):
+            slack.post(seconds=3600)
+        first, *rest = slack_index.run(cursor=start)
+        assert rest
+        # The old order, restored now, goes on from its own frontiers.
+        assert start is None or first.cursor == start
+        slack_index.apply(first)
     del slack.channels["C002"]
     slack_index.sync()
-    assert len(slack_index.revisions) == 3
+    assert len(slack_index.revisions) == len(slack.messages["C001"])
 
 
 def test_a_channel_over_the_history_bound_is_read_window_by_window(slack, slack_index, monkeypatch):

@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 
 from .._http import MAX_ENTRIES
 from ..validate import MAX_CURSOR_BYTES
@@ -120,6 +120,12 @@ def decode_seen(text, workspace):
     return set(seen) if owner == workspace else set()
 
 
+def with_seen(text, seen):
+    """The cursor `text` with this `Cursor.seen`, or as it is where that has no room."""
+    noted = json.dumps({**json.loads(text), "seen": seen}, sort_keys=True, separators=(",", ":"))
+    return noted if seen and len(noted.encode()) <= MAX_CURSOR_BYTES else text
+
+
 @dataclass
 class ChannelCursor:
     since: int = 0
@@ -134,7 +140,7 @@ class ChannelCursor:
 class Cursor:
     scope: str
     channels: dict[str, ChannelCursor] = field(default_factory=dict)
-    #: `encode_seen`; left out where the cursor would be too long with it.
+    #: `encode_seen`.
     seen: str = ""
 
     @classmethod
@@ -208,17 +214,13 @@ class Cursor:
                 "v": 1,
                 "scope": self.scope,
                 "channels": {key: asdict(value) for key, value in sorted(self.channels.items())},
-                # Left out when empty, as in cursors written before the key existed.
-                **({"seen": self.seen} if self.seen else {}),
             },
             sort_keys=True,
             separators=(",", ":"),
         )
         if len(result.encode()) > MAX_CURSOR_BYTES:
-            if self.seen:
-                return replace(self, seen="").encode()
             raise ValueError("slack_cursor_limit")
-        return result
+        return with_seen(result, self.seen)
 
 
 def rotation(values, marker, elapsed):

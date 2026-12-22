@@ -41,6 +41,7 @@ from .feeds import (
     encode_seen,
     history,
     rotation,
+    with_seen,
 )
 from .listing import listing_ids
 from .permissions import AccessSnapshot, container
@@ -356,9 +357,8 @@ class Slack(Connector[Settings, Scope]):
     def content(self, cursor):
         self._open(cursor)
         self.state.seen = self.note
-        # Where the run started, with the note: an interrupted run keeps it too.
-        start = Cursor.decode(cursor, self.scope, self.settings.workspace_id)
-        durable = replace(start, seen=self.note).encode()
+        # An interrupted run keeps the scope and the frontiers it started from.
+        durable = with_seen(cursor or Cursor(self.state.scope).encode(), self.note)
         pending: dict[str, Upsert | Delete] = {}
         # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
         weights: dict[str, int] = {}

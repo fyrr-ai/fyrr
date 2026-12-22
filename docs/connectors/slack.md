@@ -87,7 +87,10 @@ include_shared = false                   # Slack Connect / shared channels; fixe
   last one, and for another kind after fyrr refused its first batch. The kind
   then fails with `slack_channel_gone` if a deleted channel without documents is
   still in `include`: remove the entry. It is best removed soon after the
-  channel is deleted.
+  channel is deleted. Cursors of a build before the note have none either. The
+  content cursor may still list the deleted channel, so after an upgrade content
+  can succeed while permissions, members and listing fail until you remove the
+  entry.
 
 ## Permissions
 
