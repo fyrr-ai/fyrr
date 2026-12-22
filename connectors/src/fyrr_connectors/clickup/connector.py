@@ -35,16 +35,20 @@ def _task(task, list_id: str) -> Document:
             "name": str(title),
             "status": {"status": str(status)},
             "date_updated": str(updated),
-            "description": str(description),
         }:
-            body = task.get("markdown_description", description)
+            description = task.get("description")
+            markdown = task.get("markdown_description")
+            if (description is not None and not isinstance(description, str)) or (
+                markdown is not None and not isinstance(markdown, str)
+            ):
+                raise ValueError("clickup_task_invalid")
+            body = (description or "") if markdown is None else markdown
         case _:
             raise ValueError("clickup_task_invalid")
     if (
         not re.fullmatch(r"[a-zA-Z0-9_-]+", identity)
         or not title.strip()
         or not status.strip()
-        or not isinstance(body, str)
         or not re.fullmatch(r"[0-9]{1,13}", updated)
     ):
         raise ValueError("clickup_task_invalid")
