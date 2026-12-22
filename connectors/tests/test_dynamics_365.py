@@ -39,12 +39,15 @@ def accounts(monkeypatch):
             bearer, _, who = self.headers["Authorization"].partition(" ")
             if bearer != "Bearer" or who not in identities:
                 return self.send_json(401, {})
+            if any(
+                self.headers.get(name) != "4.0" for name in ("OData-Version", "OData-MaxVersion")
+            ):
+                return self.send_json(400, {})
             if url.path == "/api/data/v9.2/WhoAmI":
                 return self.send_json(200, identities[who])
             if (
                 url.path != "/api/data/v9.2/accounts"
                 or self.headers.get("Prefer") != "odata.maxpagesize=64"
-                or self.headers.get("OData-Version") != "4.0"
                 or parse_qs(url.query)
                 != {
                     "$select": ["accountid,name,description,statecode"],
