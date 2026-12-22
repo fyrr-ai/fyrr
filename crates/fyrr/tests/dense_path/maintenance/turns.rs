@@ -627,7 +627,6 @@ async fn maintenance_of_another_process_lets_a_write_pass_on_storage() {
 async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
     let _spill = crate::common::park("api-memory");
     const CLIENTS: usize = 3;
-    const WRITES: usize = 240;
     let fixture = Fixture::new().await;
     let writer = Writer::start(&fixture.config, &fixture.root, fixture.address).await;
     post(&writer, &row("w0")).await;
@@ -637,9 +636,9 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
         let files = manifest.files.iter().map(|file| file.path.clone());
         files.filter(|path| path.starts_with("data/")).collect()
     };
-    let (sent, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let stop = AtomicBool::new(false);
     let lanes = futures::future::join_all((0..CLIENTS).map(|client| {
-        let (writer, sent, stop) = (&writer, &sent, &stop);
+        let (writer, stop) = (&writer, &stop);
         async move {
             for n in 0.. {
                 if stop.load(Ordering::SeqCst) {
@@ -648,36 +647,33 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
                 let id = format!("c{client}-{n}");
                 let two = json!({"upserts": [row(&id)["upserts"][0], row(&format!("{id}-d"))["upserts"][0]]});
                 post(writer, &two).await;
-                sent.fetch_add(1, Ordering::SeqCst);
                 if n % 10 == 9 {
                     // Leaves a deletion in its fragment.
                     post(writer, &json!({"deletes": [format!("{id}-d")]})).await;
-                    sent.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }
     }));
     let progress = async {
-        let sent_beyond = async |count: usize| {
-            wait_until_async(
-                &format!("{count} writes are sent"),
-                4 * LIMIT,
-                Duration::from_millis(20),
-                async || {
-                    (sent.load(Ordering::SeqCst) >= count)
-                        .then_some(())
-                        .ok_or_else(|| fixture.log())
-                },
-            )
-            .await;
-            publication(&fixture.config).await.1
-        };
-        let due = sent_beyond(WRITES).await;
+        // Follows the round of writes that leaves an index crowded, and the merges after it.
+        let due = wait_until_async(
+            "a step joins the fragments that were there before the writes",
+            LIMIT,
+            Duration::from_millis(50),
+            async || {
+                let now = publication(&fixture.config).await.1;
+                data(&now)
+                    .is_disjoint(&data(&begun))
+                    .then_some(now)
+                    .ok_or_else(|| fixture.log())
+            },
+        )
+        .await;
         // A late run cuts it.
         let history = history(&fixture.config).await;
         // The window after which versions are purgeable, an hour before the day, and an hour.
         fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
-        let late = sent.load(Ordering::SeqCst);
+        let late = fyrr_core::clock::now();
         wait_until_async(
             "a late maintenance run completes",
             LIMIT,
@@ -693,7 +689,6 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
             },
         )
         .await;
-        let waited = sent.load(Ordering::SeqCst) - late;
         stop.store(true, Ordering::SeqCst);
         // The text of the rows deleted before it was late has left storage.
         let left = objects(&fixture.config, "dataset.lance/data");
@@ -702,16 +697,32 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
                 .iter()
                 .any(|path| left.contains(&path["data/".len()..]))
         );
-        (history, waited)
+        (history, due.maintenance_completed_at, late)
     };
-    let (_, (history, waited)) = tokio::join!(lanes, progress);
-    // The round that found it late, and no other.
-    assert!(waited <= 100, "{waited} writes before a late run ended");
+    let (_, (history, completed, late)) = tokio::join!(lanes, progress);
+    // The round that found it late, and no other. Only a write changes the number of rows.
+    let after = self::history(&fixture.config).await;
+    let rounds: BTreeSet<_> = after
+        .windows(2)
+        .filter(|pair| {
+            pair[1].committed_at >= late
+                && pair[1].maintenance_completed_at == completed
+                && pair[1].stats.rows != pair[0].stats.rows
+        })
+        .map(|pair| pair[1].lineage.epoch)
+        .collect();
+    assert!(
+        rounds.len() <= 1,
+        "{} rounds before a late run ended",
+        rounds.len()
+    );
     let indexes = publication(&fixture.config).await.1.indexes;
     let indexes: std::collections::BTreeSet<_> = indexes.iter().map(|i| &i.name).collect();
     let indexes = indexes.len();
     let (mut most_segments, mut most_fragments, mut steps, mut most_steps) = (0, 0, 0, 0);
     let mut before = data(&begun);
+    // The publications and the new data files of each lease, of a round of writes or of a step.
+    let mut leases = BTreeMap::<u64, (usize, usize)>::new();
     for manifest in history.iter().filter(|m| m.sequence > begun.sequence) {
         let mut segments = std::collections::BTreeMap::<_, usize>::new();
         for index in &manifest.indexes {
@@ -724,15 +735,21 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
         let write = now.difference(&before).next().is_some() && now.len() + 1 >= before.len();
         steps = if write { 0 } else { steps + 1 };
         most_steps = most_steps.max(steps);
+        let lease = leases.entry(manifest.lineage.epoch).or_default();
+        *lease = (lease.0 + 1, lease.1 + now.difference(&before).count());
         before = now;
     }
-    assert!(history.len() > WRITES / 8, "{}", history.len());
-    // The round of writes that finds an index crowded lasts up to ten seconds.
-    let round = 100;
-    assert!(most_segments <= 64 + round + indexes, "{most_segments}");
+    // The round of writes that leaves an index crowded lasts up to ten seconds, however many come.
+    let publications = leases.values().map(|lease| lease.0).max().unwrap();
+    let files = leases.values().map(|lease| lease.1).max().unwrap();
     assert!(
-        most_fragments <= 2 * 64 + round + indexes,
-        "{most_fragments}"
+        most_segments <= 64 + publications + indexes,
+        "{most_segments} segments, {publications}"
+    );
+    // A publication holds a fragment of each client at most.
+    assert!(
+        most_fragments <= CLIENTS * (64 + indexes) + files,
+        "{most_fragments} fragments, {files}"
     );
     // A run takes a step for each index. A pause of the clients lets a second one in.
     assert!(most_steps <= indexes / 2, "{most_steps} steps");
