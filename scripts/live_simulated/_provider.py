@@ -26,6 +26,8 @@ def provider(answer, anonymous=False):
             scheme, _, value = self.headers.get("Authorization", "").partition(" ")
             if scheme == "Basic":
                 value = base64.b64decode(value).decode().rpartition(":")[2]
+            # Some providers take the token without a scheme.
+            value = value or scheme
             user = next((variable for variable, token in env.items() if token == value), None)
             if user is None and (value or not anonymous):
                 return self.send_json(401, {})
