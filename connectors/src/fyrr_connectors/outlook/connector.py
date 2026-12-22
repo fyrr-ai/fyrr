@@ -16,14 +16,18 @@ from ..arrow import Upsert
 from .config import MAIL_ID, Scope, Settings
 
 _PREFER = 'IdType="ImmutableId", outlook.body-content-type="text"'
-# PidTagSensitivity, PidTagAttributeHidden and PidLidPrivate.
+# PidTagSensitivity, PidTagAttributeHidden, PidTagMessageClass and PidLidPrivate.
+# Every message must have a class, so a message without flags still gets a collection.
+# It is not at an end of the filter: a scan must stop if Graph applies only the first
+# or the last condition.
 _SENSITIVITY = "Integer 0x0036"
 _HIDDEN = "Boolean 0x10F4"
+_CLASS = "String 0x001A"
 _PRIVATE = "Boolean {00062008-0000-0000-C000-000000000046} Id 0x8506"
 _PARAMS = {
     "$select": "id,parentFolderId,isDraft,changeKey,subject,body,webLink,lastModifiedDateTime",
     "$expand": "singleValueExtendedProperties($filter="
-    f"id eq '{_SENSITIVITY}' or id eq '{_HIDDEN}' or id eq '{_PRIVATE}')",
+    f"id eq '{_SENSITIVITY}' or id eq '{_HIDDEN}' or id eq '{_CLASS}' or id eq '{_PRIVATE}')",
     "$top": "25",
 }
 
@@ -54,6 +58,8 @@ def _visible(item: dict) -> bool:
                 key, value = key.lower(), value.lower()
             case _:
                 raise ValueError("outlook_visibility_invalid")
+        if key in (_CLASS.lower(), "string 0x1a"):
+            continue
         if key in (_SENSITIVITY.lower(), "integer 0x36") and value in ("0", "1", "2", "3"):
             visible &= value == "0"
         elif key in (_HIDDEN.lower(), _PRIVATE.lower()) and value in ("true", "false"):

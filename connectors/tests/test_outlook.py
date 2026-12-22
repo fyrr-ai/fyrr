@@ -13,6 +13,7 @@ MAILBOX = "12345678-1234-1234-1234-123456789abc"
 FOLDER = "AAMk+/A="
 PERSONAL = "0123456789abcdef"
 PRIVATE = "Boolean {00062008-0000-0000-C000-000000000046} Id 0x8506"
+CLASS = {"id": "String 0x001A", "value": "IPM.Note"}
 MESSAGE = {
     "id": "AAkX",
     "changeKey": "v1",
@@ -54,7 +55,7 @@ def outlook(monkeypatch):
                 ],
                 "$expand": [
                     "singleValueExtendedProperties($filter=id eq 'Integer 0x0036' or "
-                    f"id eq 'Boolean 0x10F4' or id eq '{PRIVATE}')"
+                    f"id eq 'Boolean 0x10F4' or id eq 'String 0x001A' or id eq '{PRIVATE}')"
                 ],
                 "$top": ["25"],
             }:
@@ -124,8 +125,12 @@ def test_folder_messages(outlook):
 
 def test_visibility(outlook):
     assert not outlook("content", metadata={"isHidden": True}).documents
+    for key in ("String 0x001a", "String 0x1a"):
+        scan = outlook("reconcile", singleValueExtendedProperties=[{**CLASS, "id": key}])
+        assert len(scan.documents[-1]["body"]["root_ids"]) == 2
     for key, value in (("Integer 0x36", "2"), ("Boolean 0x10f4", "true"), (PRIVATE, "True")):
-        scan = outlook("reconcile", singleValueExtendedProperties=[{"id": key, "value": value}])
+        props = [CLASS, {"id": key, "value": value}]
+        scan = outlook("reconcile", singleValueExtendedProperties=props)
         assert scan.documents[-1]["body"]["root_ids"] == [f"outlook:{MAILBOX}:AAkX"]
 
 
@@ -139,6 +144,11 @@ def test_visibility(outlook):
         ({"singleValueExtendedProperties@odata.nextLink": "more"}, "visibility_invalid"),
         ({"singleValueExtendedProperties": None}, "visibility_invalid"),
         ({"singleValueExtendedProperties": [{"id": PRIVATE, "value": "0"}]}, "visibility_invalid"),
+        ({"singleValueExtendedProperties": [{**CLASS, "value": None}]}, "visibility_invalid"),
+        (
+            {"singleValueExtendedProperties": [{**CLASS, "id": "String 0x001B"}]},
+            "visibility_invalid",
+        ),
         ({"id": "bad:id"}, "message_invalid"),
         ({"changeKey": ""}, "message_invalid"),
         ({"body": {"contentType": "unknown", "content": ""}}, "message_invalid"),
