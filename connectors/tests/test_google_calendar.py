@@ -48,7 +48,10 @@ def calendar(monkeypatch):
                 "showDeleted": ["false"],
             }:
                 return self.send_json(400, {})
-            self.send_json(200, views[auth][int(bool(token))])
+            answer = views[auth][int(bool(token))]
+            if reason := answer.pop("refused", None):
+                return self.send_json(403, {"error": {"errors": [{"reason": reason}]}})
+            self.send_json(200, answer)
 
     with Serving(Handler) as server:
         settings = {
@@ -67,7 +70,7 @@ def calendar(monkeypatch):
         yield run, settings, views
 
 
-def test_calendar(calendar):
+def test_calendar(calendar, monkeypatch):
     run, settings, views = calendar
     first, last = views["Bearer synthetic"]
     first["items"] = [
@@ -100,6 +103,14 @@ def test_calendar(calendar):
     assert result["complete"] and result["root_ids"] == [event["root_id"]]
     last["items"] = []
     assert run()["root_ids"] == []
+    waits = []
+    monkeypatch.setattr("time.sleep", waits.append)
+    last["refused"] = "rateLimitExceeded"
+    assert run()["complete"] and waits == [4]
+    last["refused"] = "quotaExceeded"
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
+    assert waits == [4]
 
 
 def test_calendar_rejects_incomplete_listing(calendar):

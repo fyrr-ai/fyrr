@@ -61,7 +61,8 @@ class GoogleChat(DelegatedSnapshot[Settings, Scope]):
         token = settings.access_token.reveal()
         if not re.fullmatch(r"[!-~]+", token):
             raise ValueError("google_chat_token_invalid")
-        with client(settings.api_endpoint, {"Authorization": f"Bearer {token}"}) as api:
+        auth = {"Authorization": f"Bearer {token}"}
+        with client(settings.api_endpoint, auth, quota=self.context) as api:
             info = api.get(f"/v1/{space}", params={})
             match info:
                 case {

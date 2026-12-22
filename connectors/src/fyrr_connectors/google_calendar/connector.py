@@ -76,9 +76,8 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
         token = self.context.settings.access_token.reveal()
         if not token.isascii() or not token.isprintable() or " " in token:
             raise ConfigError("settings.access_token", "invalid Google Calendar token")
-        with client(
-            self.context.settings.api_endpoint, {"Authorization": f"Bearer {token}"}
-        ) as api:
+        auth = {"Authorization": f"Bearer {token}"}
+        with client(self.context.settings.api_endpoint, auth, quota=self.context) as api:
             while True:
                 page, headers = api.get_with_headers(path, params=params)
                 error = ValueError("google_calendar_page_invalid")

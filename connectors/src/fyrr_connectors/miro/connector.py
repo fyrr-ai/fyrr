@@ -73,7 +73,8 @@ class Miro(DelegatedSnapshot[Settings, Scope]):
         seen: set[str] = set()
         total = None
         count = 0
-        with client(settings.api_endpoint, {"Authorization": f"Bearer {token}"}) as api:
+        auth = {"Authorization": f"Bearer {token}"}
+        with client(settings.api_endpoint, auth, quota=self.context) as api:
             while True:
                 page, headers = api.get_with_headers(f"/v2/boards/{board}/items", params=params)
                 error = ValueError("miro_page_invalid")

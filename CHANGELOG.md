@@ -1488,6 +1488,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The `outlook` connector no longer rejects a whole folder with
   `outlook_visibility_invalid` if Microsoft Graph leaves out the extended
   properties of a message that has no sensitivity, hidden or private flag.
+- With `permissions = "fixed"`, the `gmail`, `google-calendar`, `google-chat`
+  and `miro` connectors wait when a
+  [quota per minute](docs/connectors/README.md#shared-configuration) is used
+  up, instead of failing at once. Before, a Gmail label of 100 messages
+  never synced.
 - One ordinary file or folder no longer stops a whole source: a name with a line
   break, a space at its end or bytes outside UTF-8 and a long path
   (`local-files`), a macOS screenshot (`smb`), a folder that was not scanned yet

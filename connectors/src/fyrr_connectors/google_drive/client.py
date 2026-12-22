@@ -26,7 +26,6 @@ DIRECTORY_SCOPES = (
     "https://www.googleapis.com/auth/admin.directory.group.readonly",
 )
 DRIVE, DIRECTORY = "drive/v3/", "admin/directory/v1/"
-RATE_LIMIT_REASONS = frozenset({"userRateLimitExceeded", "rateLimitExceeded"})
 MAX_WAIT_SECONDS = 60.0
 TIMEOUT_SECONDS = 120
 #: Drive caps an export at 10 MB; a larger body is refused instead of buffered.
@@ -75,19 +74,6 @@ def _json(response: requests.Response) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise ApiError(0, "response_invalid")
     return body
-
-
-def _error(response: requests.Response) -> tuple[str, str]:
-    """Google's first error reason and location, if the body has them."""
-    try:
-        first = _json(response)["error"]["errors"][0]
-        return str(first.get("reason", "")), str(first.get("location", ""))
-    except ApiError as error:
-        if error.reason != "response_invalid":
-            raise
-        return "", ""
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-        return "", ""
 
 
 class Client:
@@ -152,9 +138,9 @@ class Client:
             status = response.status_code
             if status < 300:
                 return read(response)
-            reason, location = _error(response)
+            reason, location = _http.google_error(response, ApiError(0, "response_limit"))
             after = _http.retry_after(response.headers.get("Retry-After", ""))
-        if _retry.policy.retryable(status) or reason in RATE_LIMIT_REASONS:
+        if _retry.policy.retryable(status) or reason in _http.RATE_LIMIT_REASONS:
             wait = None if after is None else max(after, _retry.wait)
             return _http.Retry(ApiError(status, reason, transient=True), wait)
         raise ApiError(status, reason, location)

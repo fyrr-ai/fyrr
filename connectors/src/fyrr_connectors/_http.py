@@ -24,6 +24,9 @@ MAX_ENTRIES = 100_000
 #: The zone-less HTTP date: `Sun Nov  6 08:49:37 1994`.
 ASCTIME = re.compile(r"[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9]\d \d\d:\d\d:\d\d \d{4}")
 
+#: Google answers 403, not 429, with one of these reasons when a quota per minute is used up.
+RATE_LIMIT_REASONS = frozenset({"userRateLimitExceeded", "rateLimitExceeded"})
+
 
 class ApiError(Exception):
     """A value-free provider diagnostic with its HTTP status and retry result."""
@@ -175,10 +178,35 @@ def response(opened, method, url, token=None, *, timeout=(10, 30), **kwargs):
     )
 
 
-def json_response(response, retries, error, limit, http_error=None):
-    """Strict JSON/200 status handling, with provider-selected diagnostics."""
+def google_error(response, limit_error: Exception) -> tuple[str, str]:
+    """Google's first error reason and location, if the body has them."""
+    data = read_body(response, MAX_RESPONSE, limit_error)
+    try:
+        first = json.loads(data)["error"]["errors"][0]
+        return str(first.get("reason", "")), str(first.get("location", ""))
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return "", ""
+
+
+def _quota_used_up(response) -> bool:
+    """Whether the answer refuses a request for a quota per minute without naming a time."""
+    status = response.status_code
+    if status not in (403, 429) or "Retry-After" in response.headers:
+        return False
+    try:
+        return status == 429 or google_error(response, ValueError())[0] in RATE_LIMIT_REASONS
+    except (requests.RequestException, OSError, ValueError):
+        return False
+
+
+def json_response(response, retries, error, limit, http_error=None, *, quota=False):
+    """Strict JSON/200 status handling, with provider-selected diagnostics. `quota`: whether to
+    wait for a used-up quota per minute."""
     policy, status = retries.policy, response.status_code
     http_error = http_error or (lambda status, code: error(code))
+    if quota and _quota_used_up(response):
+        # 4 to 64 seconds, 124 in all, to outlast the minute.
+        return Retry(http_error(status, "rate_limited"), 4 * 2**retries.attempt)
     if policy.retryable(status):
         wait = None
         if status == 429:

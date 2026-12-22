@@ -167,7 +167,7 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
         label = self.context.scope.label_id
         settings = self.context.settings
         auth = {"Authorization": f"Bearer {settings.access_token.reveal()}"}
-        with client(settings.api_endpoint, auth) as api:
+        with client(settings.api_endpoint, auth, quota=self.context) as api:
             profile = api.get(f"{_USER}/profile", params={})
             address = profile.get("emailAddress") if _valid(profile) else None
             if not isinstance(address, str) or not address.isascii() or address.lower() != account:
