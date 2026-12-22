@@ -90,17 +90,16 @@ environment and set `VIRTUAL_ENV`.
 runs these connectors with the real CLI against a disposable real server or a
 test account at the provider. It finds a known document as an allowed reader,
 hides it from another one, removes the reader's access at the source and gives
-it back: Asana, Bitbucket, BookStack, Box, ClickUp, Confluence Cloud,
+it back: Asana, Bitbucket, BookStack, Box, ClickUp, Coda, Confluence Cloud,
 Confluence Data Center, Discourse, GitLab, HubSpot, IMAP, Jira Cloud, Jira Data
 Center, local files, MediaWiki, Nextcloud, Notion, Outline, PostgreSQL,
 RSS/Atom, Salesforce, SMB, Trello, web pages, YouTrack and Zulip.
 
-The workflow also reads test accounts at Airtable, Coda, Discord, GitBook,
-Linear and ServiceNow, but does not change access there. S3 runs against a
-compatible server and Zendesk against a public help center. All other
-connectors have been tested only against synthetic APIs. The first run of a
-connector against its real service has often found defects, so try it on test
-data first.
+The workflow also reads test accounts at Airtable, Discord, GitBook, Linear and
+ServiceNow, but does not change access there. S3 runs against a compatible
+server and Zendesk against a public help center. All other connectors have been
+tested only against synthetic APIs. The first run of a connector against its
+real service has often found defects, so try it on test data first.
 
 Every provider page covers setup (credentials and API scopes), the
 `settings` and `scope` keys, what becomes a document, how permissions map
