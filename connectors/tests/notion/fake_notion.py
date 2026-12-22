@@ -227,9 +227,14 @@ class FakeNotion:
         self.names[database_id] = name
         self._clock += 1
         made = [ident(f"{name}#{number}") for number in range(sources)]
+        place = self._place(parent, under)
+        if place[0] == "database":
+            # A wiki: its query lists the data sources of the databases in it.
+            place = ("source", self.databases[place[1]]["sources"][0])
+            self.sources[place[1]]["rows"] += made
         self.databases[database_id] = {
             "name": name,
-            "parent": self._place(parent, under),
+            "parent": place,
             "title": title or name,
             "sources": made,
             "trashed": False,
@@ -370,6 +375,21 @@ class FakeNotion:
                 **json.loads(json.dumps(page["properties"])),
             },
             "url": f"https://www.notion.so/{page['name']}-{page_id.replace('-', '')}",
+        }
+
+    def _database_parent(self, database_id: str) -> dict[str, Any]:
+        kind, node = place = self.databases[database_id]["parent"]
+        return self._parent(place, self.sources[node]["database"] if kind == "source" else None)
+
+    def _source(self, source_id: str) -> dict[str, Any]:
+        database_id = self.sources[source_id]["database"]
+        return {
+            "object": "data_source",
+            "id": source_id,
+            "parent": {"type": "database_id", "database_id": database_id},
+            "database_parent": self._database_parent(database_id),
+            "in_trash": self.databases[database_id]["trashed"],
+            "properties": {},
         }
 
     def _beneath(self, kind: str, node: str) -> list[dict[str, Any]]:
@@ -521,23 +541,21 @@ class FakeNotion:
                 "object": "database",
                 "id": node,
                 "title": rich(database["title"]),
-                "parent": self._parent(database["parent"]),
+                "parent": self._database_parent(node),
                 "in_trash": database["trashed"],
                 "data_sources": [{"id": source, "name": ""} for source in database["sources"]],
             }
         if call == ("GET", "data_sources", None) and node:
             if node not in self.sources or not self._visible("source", node):
                 return _error(404, "object_not_found")
-            database = self.sources[node]["database"]
-            parent = {"type": "database_id", "database_id": database}
-            return 200, {"object": "data_source", "id": node, "parent": parent}
+            return 200, self._source(node)
         if call == ("POST", "data_sources", "query") and node:
             if node not in self.sources or not self._visible("source", node):
                 return _error(404, "object_not_found")
             rows = [
-                self._page(row)
+                self._source(row) if row in self.sources else self._page(row)
                 for row in self.sources[node]["rows"]
-                if not self.pages[row]["trashed"]
+                if row in self.sources or not self.pages[row]["trashed"]
             ]
             if (arguments.get("sorts") or [{}])[0].get("direction") == "descending":
                 rows.reverse()

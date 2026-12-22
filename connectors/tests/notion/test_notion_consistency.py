@@ -30,7 +30,14 @@ def test_ancestor_denial_is_out_of_scope_but_outage_raises(notion, index, status
 
 @pytest.mark.parametrize(
     "corruption",
-    ["missing_has_more", "wrong_has_more", "invalid_entry", "missing_sources", "invalid_row"],
+    [
+        "missing_has_more",
+        "wrong_has_more",
+        "invalid_entry",
+        "missing_sources",
+        "invalid_row",
+        "row_without_database",
+    ],
 )
 def test_malformed_data_never_completes_a_listing(notion, index, monkeypatch, corruption):
     notion.database("tasks", "root")
@@ -50,6 +57,8 @@ def test_malformed_data_never_completes_a_listing(notion, index, monkeypatch, co
             body.pop("data_sources")
         if path.endswith("/query") and corruption == "invalid_row":
             body["results"][0]["object"] = "not-a-page"
+        if path.endswith("/query") and corruption == "row_without_database":
+            body["results"][0] |= {"object": "data_source", "parent": {"type": "workspace"}}
         return status, body
 
     monkeypatch.setattr(notion, "_answer", answer)

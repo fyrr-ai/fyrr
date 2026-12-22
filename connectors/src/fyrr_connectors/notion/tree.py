@@ -69,7 +69,7 @@ def _parent(resource: Mapping[str, Any]) -> tuple[str, str] | None:
 @dataclass(frozen=True)
 class Ref:
     """A page or a database; for a page Notion already answered with, the
-    page and Notion's clock at that answer."""
+    page, and for that and a row of a query Notion's clock at that answer."""
 
     kind: str
     id: str
@@ -97,6 +97,8 @@ class _Level:
     path: tuple[str, ...]
     #: The child a continued walk passes the others over to reach.
     target: str | None
+    #: Whether a continued walk may have finished rows here before it stopped.
+    recheck: bool = False
     lists: Iterator[list[Ref]] = field(init=False)
     left: list[Ref] = field(default_factory=list)
     batch: tuple[str, ...] = ()
@@ -203,6 +205,30 @@ class Tree:
                     levels.append((nested, indent + (kind in NESTING), owns, inner))
         return children
 
+    def _row(self, row: Mapping[str, Any], at: datetime) -> Ref | None:
+        """What a row of a query is: a page or, in a wiki, a database, which
+        Notion gives as each of its data sources. None for one that is trashed,
+        gone or not shared."""
+        kind, row_id = row.get("object"), ident(row.get("id"))
+        if kind == "page":
+            return None if trashed(row) else Ref("page", row_id, row, at)
+        if kind != "data_source":
+            raise ValueError("notion_response_invalid")
+        if "parent" not in row:
+            # A partial answer names no database.
+            try:
+                row = self._client.get(f"data_sources/{row_id}")
+            except ApiError as error:
+                if not error.missing:
+                    raise
+                return None
+        if trashed(row):
+            return None
+        endpoint, database_id = _parent(row) or ("", "")
+        if endpoint != "databases":
+            raise ValueError("notion_response_invalid")
+        return Ref("database", database_id, at=at)
+
     def rows(self, database_id: str) -> Iterator[list[Ref]]:
         """The rows of a database, one list per answer, oldest first, to the
         end or an error. A database that is gone, trashed or only a linked
@@ -230,13 +256,7 @@ class Tree:
                     at = self._client.server_time
                     for _ in rows:
                         self._take()
-                    if any(row.get("object") != "page" for row in rows):
-                        raise ValueError("notion_response_invalid")
-                    yield [
-                        Ref("page", ident(row.get("id")), row, at)
-                        for row in rows
-                        if row.get("object") == "page" and not trashed(row)
-                    ]
+                    yield [ref for row in rows if (ref := self._row(row, at))]
             except ApiError as error:
                 if not error.missing:
                     raise
@@ -293,10 +313,14 @@ class Tree:
         last visit of a walk that stopped: at each level the entries before
         it are passed over, and an entry that vanished starts its level
         again. Rows created in one minute have no promised order, so a row
-        before the entry is passed over only if it is `done`. A page is
+        before the entry is passed over only if it is `done`, and a database
+        among them is walked again but for its rows that are; a level that
+        starts again walks such a database in full. A page is
         visited once per walk. A listing shares `visited` across roots;
         content walks start afresh so a later change can add descendants."""
         visited = set() if visited is None else visited
+        #: Databases walked but for their `done` rows.
+        rechecked: set[str] = set()
         levels = [_Level(lambda: iter([[start]]), (), resume[0] if resume else None)]
         while levels:
             level = levels[-1]
@@ -307,6 +331,8 @@ class Tree:
                     level.batch = tuple(ref.id for ref in refs if ref.kind == "page")
                 elif level.target is not None:
                     level.target = None
+                    visited -= rechecked
+                    rechecked.clear()
                     level.lists = level.open()
                 else:
                     levels.pop()
@@ -314,19 +340,21 @@ class Tree:
             ref = level.left.pop()
             self._take()
             path = (*level.path, ref.id)
-            below = None
-            if level.target is None:
-                pass
-            elif ref.id == level.target:
+            below, recheck = None, False
+            if ref.id == level.target:
                 level.target = None
                 below = resume[len(path)] if len(path) < len(resume) else None
-            elif ref.page is None or done(ref, level.batch):
-                continue
+            elif level.target is not None or level.recheck:
+                if ref.at is None or (ref.kind == "page" and done(ref, level.batch)):
+                    continue
+                recheck = True
             if ref.id in visited:
                 continue
             visited.add(ref.id)
             if ref.kind == "database":
-                levels.append(_Level(partial(self.rows, ref.id), path, below))
+                if recheck:
+                    rechecked.add(ref.id)
+                levels.append(_Level(partial(self.rows, ref.id), path, below, recheck))
                 continue
             visit = Visit(path, ref, level.batch)
             yield visit

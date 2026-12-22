@@ -97,6 +97,9 @@ Authors use `created_by.name` when present, otherwise null.
   the dashed page ID; `source_type` is `notion-page` or `notion-row`;
   `project` is the root page's title; `connector_map` holds the page, root
   and database IDs.
+- A database inside a [wiki](https://www.notion.com/help/wikis-and-verified-pages)
+  is read like one on a page: its rows are documents, and each needs its own
+  way up to a root.
 - A standalone page's title is the first line of its first section, above
   its blocks, so a word that occurs only in a title is searchable and the
   title is part of the first chunk's embedding. A page whose first line
@@ -134,4 +137,6 @@ Authors use `created_by.name` when present, otherwise null.
   matching `--timeout` for `fyrr writer sync --kind reconcile`.
 - A page moved between branches during a walk can be missing from that
   listing and reappear on the next sync. Pages that Notion's search never
-  reports arrive with `fyrr writer sync --full`.
+  reports arrive with `fyrr writer sync --full`. So do the unchanged rows of
+  a database that was moved into a wiki, or with the next edit of the page that
+  holds the wiki: the search covers pages only.

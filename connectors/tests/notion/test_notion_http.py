@@ -230,9 +230,14 @@ def test_verified_personal_pages(
         world.page("nested", "guide", under="tg", blocks=[block("paragraph", "Nested")])
         world.database("tasks", "root")
         world.row("ticket", "tasks", title="Ticket")
-    assert {"nested", "ticket"} <= sync().keys()
+        for name in ("open", "closed"):
+            world.database(name, "tasks")
+            world.row(f"{name}-row", name, title=name)
+    personal.unshare("closed")
+    assert {"nested", "ticket", "open-row", "closed-row"} <= sync().keys()
     visible = grants()
-    for name in ("guide", "nested", "ticket"):
+    assert not visible["closed-row"]
+    for name in ("guide", "nested", "ticket", "open-row"):
         assert visible[name] == ("usr:" + principal,)
     monkeypatch.setenv("FYRR_PERSONAL", "rotated")
     assert not any(grants().values())
