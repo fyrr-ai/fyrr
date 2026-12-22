@@ -124,12 +124,16 @@ after `scripts/doctor --local`, then run
 in a mode 0600 file under `~/.config/fyrr/connectors/<provider>/<key>`.
 For example, `linear/api_key` supplies `FYRR_TEST_CONNECTOR_LINEAR_API_KEY`.
 Use `zulip-cloud` for the hosted Zulip credentials.
+For Trello, use a read-only token and its matching app key in `trello/token`
+and `trello/api_key`. For YouTrack Cloud, use a permanent YouTrack token
+in `youtrack/token` and set the service origin in `settings.api_endpoint`.
 
 The check reads test sources into temporary indexes and searches as both
 an allowed and an excluded reader. A fixed grant checks local filtering.
-A synced grant also exercises the provider's permissions scan. Empty Discord
-and Zulip channels get an explicit `EMPTY` result without a search. Missing
-inputs and failed checks fail the workflow after the other sources run.
+A synced grant also exercises the provider's permissions scan. Empty Trello
+boards and empty Discord or Zulip channels get an explicit `EMPTY` result
+without a search. Missing inputs and failed checks fail the workflow after
+the other sources run.
 The workflow never creates test messages or changes remote permissions.
 
 The [TLA+ models](formal/README.md) cover publication, recovery of content

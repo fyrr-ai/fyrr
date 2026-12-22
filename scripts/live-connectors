@@ -41,6 +41,8 @@ FIELDS = {
     "notion": "token",
     "salesforce": "access_token",
     "servicenow": "access_token",
+    "trello": "token",
+    "youtrack": "token",
     "zulip": "api_key",
 }
 OAUTH = {
@@ -103,6 +105,10 @@ def access_token(provider, settings, local):
         if not re.fullmatch(r"https://[a-z0-9-]+\.zulipchat\.com", settings["api_endpoint"]):
             raise ValueError
         return credential("zulip-cloud", "api_key", local)
+    if provider == "youtrack":
+        if not re.fullmatch(r"https://[a-z0-9-]+\.youtrack\.cloud", settings["api_endpoint"]):
+            raise ValueError
+        return credential(provider, "token", local)
     if "api_endpoint" in settings:
         raise ValueError
     return credential(provider, "api_key" if provider == "linear" else "token", local)
@@ -116,7 +122,7 @@ def toml(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def check(binary, name, case, token, work, endpoint):
+def check(binary, name, case, credentials, work, endpoint):
     settings, scope = case["settings"], case["scope"]
     env = {
         "HOME": str(work),
@@ -128,10 +134,11 @@ def check(binary, name, case, token, work, endpoint):
     }
     if name in PUBLIC and settings["api_endpoint"] != PUBLIC[name]:
         raise ValueError
-    if name in FIELDS:
-        env["FYRR_LIVE_TOKEN"] = token
-        settings[FIELDS[name]] = {"env": "FYRR_LIVE_TOKEN"}
-        os.environ["FYRR_LIVE_TOKEN"] = env["FYRR_LIVE_TOKEN"]
+    for field, value in credentials.items():
+        variable = "FYRR_LIVE_" + field.upper()
+        env[variable] = value
+        settings[field] = {"env": variable}
+        os.environ[variable] = value
     try:
         # Derive a query and the permitted root IDs from a fresh read without
         # committing sample data, titles or provider identifiers to the repo.
@@ -140,7 +147,8 @@ def check(binary, name, case, token, work, endpoint):
         )
         rows = [r for batch in result.record_batches for r in batch.to_pylist()]
     finally:
-        os.environ.pop("FYRR_LIVE_TOKEN", None)
+        for field in credentials:
+            os.environ.pop(settings[field]["env"], None)
 
     reader = None
     if name in PUBLIC:
@@ -183,7 +191,7 @@ def check(binary, name, case, token, work, endpoint):
     if reader:
         cli("writer", "sync", "live", "--kind", "permissions")
     cli("writer", "commit")
-    if not rows and name in {"discord", "zulip"}:
+    if not rows and name in {"discord", "trello", "zulip"}:
         return "EMPTY (read only)"
     words = []
     for row in rows:
@@ -210,11 +218,15 @@ def check(binary, name, case, token, work, endpoint):
 
 def probe(binary, name, case, local, endpoint):
     # Send just this account to the child via stdin. Never echo SDK or CLI output.
-    token = access_token(name, case["settings"], local) if name in FIELDS else None
+    credentials = {}
+    if name in FIELDS:
+        credentials[FIELDS[name]] = access_token(name, case["settings"], local)
+    if name == "trello":
+        credentials["api_key"] = credential(name, "api_key", local)
     with tempfile.TemporaryDirectory() as work:
         result = subprocess.run(
             [sys.executable, __file__, "--probe", name],
-            input=json.dumps([str(binary), case, token, endpoint]),
+            input=json.dumps([str(binary), case, credentials, endpoint]),
             text=True,
             env={"PATH": os.defpath, "HOME": work},
             capture_output=True,
@@ -238,11 +250,11 @@ def probe(binary, name, case, local, endpoint):
 def main():
     logging.disable(logging.CRITICAL)
     if sys.argv[1:2] == ["--probe"]:
-        binary, case, token, endpoint = json.load(sys.stdin)
+        binary, case, credentials, endpoint = json.load(sys.stdin)
         try:
             work = Path.home() / "index"
             work.mkdir(mode=0o700)
-            status = check(binary, sys.argv[2], case, token, work, endpoint)
+            status = check(binary, sys.argv[2], case, credentials, work, endpoint)
         except subprocess.SubprocessError:
             status = "FAIL (CLI)"
         except AssertionError:
