@@ -14,7 +14,6 @@ from fyrr_connectors.jira_dc.config import Scope, Settings
 FIELDS = {
     "summary": "Stav",
     "description": "修正",
-    "security": None,
     "project": {"id": "42"},
     "status": {"name": "Nové"},
     "updated": "2026-03-01T10:00:00.000+0100",
@@ -26,10 +25,12 @@ SCOPE = {"project_id": 42}
 
 
 def pages(*issues):
+    # Jira 10.3.29 sends these as null and omits "security" without a level.
+    empty = dict.fromkeys(("warningMessages", "names", "schema"))
     if not issues:
-        return [{"startAt": 0, "maxResults": 50, "total": 0, "issues": []}]
+        return [{**empty, "startAt": 0, "maxResults": 50, "total": 0, "issues": []}]
     return [
-        {"startAt": i, "maxResults": 1, "total": len(issues), "issues": [issue]}
+        {**empty, "startAt": i, "maxResults": 1, "total": len(issues), "issues": [issue]}
         for i, issue in enumerate(issues)
     ]
 
@@ -49,7 +50,7 @@ def jira(monkeypatch):
             start = params.pop("startAt", [])
             expected = {
                 "maxResults": ["50"],
-                "jql": ["project = 42 ORDER BY key ASC"],
+                "jql": ["project = 42 AND level is EMPTY ORDER BY key ASC"],
                 "fields": ["summary,description,project,status,updated,security"],
             }
             results = views.get(auth, [])
@@ -123,7 +124,6 @@ def test_project_issues_without_security_levels(jira):
         {"issues": [{**OTHER, "id": "08"}]},
         {"issues": [{**OTHER, "id": str(2**63)}]},
         {"issues": [{**OTHER, "key": "../DOCS-8"}]},
-        {"issues": [{**OTHER, "fields": {k: v for k, v in FIELDS.items() if k != "security"}}]},
         *[
             {"issues": [{**OTHER, "fields": {**FIELDS, **change}}]}
             for change in (

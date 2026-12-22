@@ -35,21 +35,23 @@ project_id = 42
 
 **Every fixed reader can read every indexed issue.** Select readers with
 permission to browse the entire project. Jira membership changes do not
-update these grants. The connector skips issues with a security level and
-requires an explicit null `security` field for included issues. A hidden or
-missing field fails the scan.
+update these grants. The query asks Jira only for issues without a security
+level (`level is EMPTY`), so issues with a level stay out even when a field
+configuration hides the Security Level field. If the field is hidden in every
+project the account can browse, Jira rejects the query and the scan fails.
 
 Each `jira-dc-issue` document contains the issue key, summary and description.
 Metadata includes the issue link, numeric project ID, status and update time.
 The root ID `jira-dc:issue:<numeric-id>` survives a project key change.
 Comments, attachments and custom fields are excluded.
 
-The query uses the configured numeric project ID and sorts by issue key.
-Each page contains up to 50 issues. The 100,000 issue limit includes skipped
-issues. Search warnings, unexpected response fields, missing or changing
-totals, partial pages, duplicate IDs and project mismatches fail the scan.
-A deleted, moved or newly secured issue may stay visible until two complete
-scans agree on the remaining IDs and the writer publishes the deletion.
+The query uses the configured numeric project ID and sorts by issue key. Each
+page contains up to 50 issues. A scan accepts up to 100,000 issues without a
+security level. Search warnings, unexpected response fields, missing or
+changing totals, partial pages, duplicate IDs and project mismatches fail the
+scan. A deleted, moved or newly secured issue may stay visible until two
+complete scans agree on the remaining IDs and the writer publishes the
+deletion.
 
 ## Synchronized access
 

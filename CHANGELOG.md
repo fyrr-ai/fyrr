@@ -1480,6 +1480,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The `jira-dc` connector reads issues from Jira Data Center 10.3 and asks
+  Jira to leave out issues with a security level.
 - Snapshot connectors now compare update times in UTC. Readers in other time
   zones can receive access to the same revision. Documents previously indexed
   with a nonzero offset get a new revision once. For synchronized access, run

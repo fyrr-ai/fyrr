@@ -37,7 +37,8 @@ def _document(item, site: str, project: str) -> Document | None:
         fields = item["fields"]
         if fields["project"]["id"] != project:
             raise ValueError
-        security = fields["security"]
+        # The search index can lag behind a level that was just set.
+        security = fields.get("security")
         if security is not None:
             if not isinstance(security, dict) or not _valid_id(security.get("id")):
                 raise ValueError
@@ -79,7 +80,8 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
         settings = self.context.settings
         project = str(self.context.scope.project_id)
         params = {
-            "jql": f"project = {project} ORDER BY key ASC",
+            # Jira omits "security" both without a level and when the field is hidden.
+            "jql": f"project = {project} AND level is EMPTY ORDER BY key ASC",
             "fields": "summary,description,project,status,updated,security",
             "maxResults": 50,
         }
@@ -102,8 +104,8 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                 issues = entries(data.get("issues"), error)
                 size, limit = data.get("total"), data.get("maxResults")
                 if (
-                    not isinstance(data.get("names", {}), dict)
-                    or not isinstance(data.get("schema", {}), dict)
+                    not isinstance(data.get("names"), dict | None)
+                    or not isinstance(data.get("schema"), dict | None)
                     or type(data.get("startAt")) is not int
                     or data["startAt"] != len(seen)
                     or type(limit) is not int
@@ -112,9 +114,7 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                     or not 0 <= size <= MAX_ENTRIES
                     or (total is not None and total != size)
                     or len(issues) != min(limit, size - len(seen))
-                    or data.get("warningMessages", []) != []
-                    or data.get("errorMessages", []) != []
-                    or data.get("errors", {}) != {}
+                    or any(data.get(key) for key in ("warningMessages", "errorMessages", "errors"))
                 ):
                     raise error
                 total = size
