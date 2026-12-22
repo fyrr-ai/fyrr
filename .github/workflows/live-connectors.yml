@@ -132,17 +132,18 @@ jobs:
       youtrack: ${{ matrix.group == 'youtrack' && (steps.verify.outputs.youtrack || '{}') || '' }}
       confluence-dc: ${{ matrix.group == 'confluence-dc' && (steps.verify.outputs.confluence-dc || '{}') || '' }}
       jira-dc: ${{ matrix.group == 'jira-dc' && (steps.verify.outputs.jira-dc || '{}') || '' }}
+      simulated: ${{ matrix.group == 'simulated' && (steps.verify.outputs.simulated || '{}') || '' }}
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        group: [storage, knowledge, gitlab, discourse, zulip, youtrack, confluence-dc, jira-dc]
+        group: [storage, knowledge, gitlab, discourse, zulip, youtrack, confluence-dc, jira-dc, simulated]
     steps:
       - *checkout
       - *uv
       - *download
       - *prepare
-      - name: Verify revocation against disposable services
+      - name: Verify revocation against disposable services or local stand-ins
         id: verify
         timeout-minutes: 25
         env:

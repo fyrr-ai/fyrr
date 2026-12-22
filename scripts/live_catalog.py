@@ -1,5 +1,14 @@
 """Test scopes shared by live probes and the credential-free report."""
 
+from pathlib import Path
+
+# Providers without a free account that can prove revocation. See live_simulated/__init__.py.
+SIMULATED = tuple(
+    sorted(
+        path.stem.replace("_", "-")
+        for path in Path(__file__).with_name("live_simulated").glob("[!_]*.py")
+    )
+)
 GROUPS = {
     "storage": ("imap", "local-files", "nextcloud", "postgresql", "rss", "s3", "smb", "web"),
     "knowledge": ("bookstack", "mediawiki", "outline"),
@@ -9,6 +18,7 @@ GROUPS = {
     "youtrack": ("youtrack",),
     "confluence-dc": ("confluence-dc",),
     "jira-dc": ("jira-dc",),
+    "simulated": SIMULATED,
 }
 ISOLATED = tuple(name for group in GROUPS.values() for name in group)
 # Starting these servers accepts the vendor's terms.

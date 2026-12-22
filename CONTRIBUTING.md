@@ -194,6 +194,14 @@ AWS IAM, and does not count as verified revocation.
 The knowledge tests change a BookStack role's access to a page, anonymous
 read access on MediaWiki and membership of an Outline collection.
 Temporary files, containers, networks and volumes are removed on exit.
+Providers without a free account that can prove revocation have a stand-in in
+`scripts/live_simulated`. It serves synthetic data on a loopback port with the
+answers that the provider documents, and it takes alice's access away and gives
+it back. `--isolated simulated` runs the same steps against all of
+them, and `--isolated simulated --only onedrive` against one. The result
+`SIMULATED` proves what Fyrr does with these answers, not how the provider
+behaves, and never counts as verified. A new stand-in is one module there.
+Prefer a server of the connector tests or a public emulator over new code.
 Run one group with `--isolated storage`, `--isolated knowledge`,
 `--isolated gitlab`, `--isolated discourse` or `--isolated zulip`. GitLab CE removes and
 restores a Reporter on a private project. Discourse moves a topic between
