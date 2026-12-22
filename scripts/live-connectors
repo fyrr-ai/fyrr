@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import requests
-from live_catalog import FIELDS, GROUPS, ISOLATED, PUBLIC, SYNCED, TERMS
+from live_catalog import FIELDS, GROUPS, ISOLATED, PUBLIC, SIMULATED, SYNCED, TERMS
 
 from fyrr_connectors import testkit
 
@@ -291,15 +291,17 @@ def exercise(
 
 def isolated(binary, name, endpoint):
     static = name in {"rss", "web"}
+    simulated = name in SIMULATED
     module = importlib.import_module(
-        "live_fixtures." + ("static_site" if static else name.replace("-", "_"))
+        ("live_simulated." if simulated else "live_fixtures.")
+        + ("static_site" if static else name.replace("-", "_"))
     )
     marker = "fyrrnightly" + secrets.token_hex(8)
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         fixture = module.fixture(work, marker, name) if static else module.fixture(work, marker)
         with fixture as (settings, scope, env, reader, revoke, restore):
-            return exercise(
+            status = exercise(
                 binary,
                 name,
                 settings,
@@ -312,6 +314,7 @@ def isolated(binary, name, endpoint):
                 revoke=revoke,
                 restore=restore,
             )
+    return status.replace("PASS", "SIMULATED") if simulated else status
 
 
 def probe(binary, name, case, local, endpoint):

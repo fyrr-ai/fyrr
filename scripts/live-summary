@@ -79,6 +79,7 @@ def main():
         results = json.loads(groups.get(group) or "{}")
         for name in providers:
             isolated_results[name] = results.get(name) or missing
+    simulated = sum(result.startswith("SIMULATED (") for result in isolated_results.values())
     failed = False
     for name in names:
         external = external_results.get(name, "")
@@ -90,7 +91,8 @@ def main():
         fixed += not ok and name in MANAGED and external == "PASS (fixed)"
         status = "Verified" if ok else NEEDS.get(name, "Missing CI evidence")
         if any(
-            result and not result.startswith(("PASS (", "OBSERVED (", "COMPATIBILITY ("))
+            result
+            and not result.startswith(("PASS (", "OBSERVED (", "COMPATIBILITY (", "SIMULATED ("))
             for result in (external, isolated)
         ):
             failed = True
@@ -102,7 +104,9 @@ def main():
             f"## Repeatable access and revocation checks: {total}/{len(names)}",
             f"[Run evidence]({run}). {fixed} additional fixed-reader checks passed with "
             "managed credentials. These prove local filtering only. Public observations, "
-            "reader list edits and RustFS compatibility do not count as upstream revocation.",
+            "reader list edits and RustFS compatibility do not count as upstream revocation. "
+            f"{simulated} connectors passed against local stand-ins. SIMULATED proves what Fyrr "
+            "does with the documented answers, not how the provider behaves.",
             "",
             "| Connector | External | Isolated | Coverage or next requirement |",
             "|---|---|---|---|",
