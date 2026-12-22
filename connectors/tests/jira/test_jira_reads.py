@@ -151,6 +151,15 @@ def test_jira_a_project_archived_during_a_run_hands_over_nothing_read_under_it(
         next(run)
 
 
+def test_jira_a_project_that_answers_again_during_a_run_keeps_its_readers(jira, jira_index):
+    jira_index.mode = "sync"
+    jira_index.scope = {"projects": [1, 2]}
+    _two_projects(jira)
+    jira.fail("/project/2", status=404)
+    with pytest.raises(ValueError, match="jira_project_changed_during_read"):
+        next(jira_index.run("permissions"))
+
+
 @pytest.mark.parametrize("kind", ["content", "permissions"])
 def test_jira_a_group_name_that_moves_during_a_run_hands_over_nothing(jira, jira_index, kind):
     jira_index.mode = "sync"

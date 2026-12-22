@@ -425,15 +425,24 @@ def test_jira_first_batch_is_durable_before_a_later_document_failure(jira, jira_
     assert len(jira_index.published) == 1
 
 
-def test_jira_a_later_scope_project_lost_is_known_from_its_published_issue(jira, jira_index):
-    """Both scope projects have published issues; the one whose issue comes
-    later in the revision view is gone: the run leaves its issues, it does not
-    fail."""
+def test_jira_a_lost_scope_project_does_not_stop_the_others(jira, jira_index):
+    jira_index.mode = "sync"
     jira.project(2)
     jira.issue(101)
     jira.issue(102, project=2)
     jira_index.scope = {"projects": [1, 2]}
     jira_index.sync()
     del jira.projects[2]
+    # A content sync from the start knows the project from its published issue.
+    jira_index.cursor = None
     jira_index.sync()
-    assert jira_index.listing() == {jira_index.world.cloud.join(["jira:", ":issue:101"])}
+    assert deleted_by_listing(jira_index) == {"102"}
+    # Now the index holds nothing of it.
+    jira.issue(103)
+    assert [root.rsplit(":", 1)[1] for root in jira_index.sync()] == ["103"]
+    assert jira_index.listing() == jira_index.revisions.keys()
+    access_reads(jira_index)
+    # From the start it can be a wrong ID.
+    jira_index.cursor = None
+    with pytest.raises(ApiError, match="jira_http_failure"):
+        jira_index.sync()
