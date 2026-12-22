@@ -128,6 +128,12 @@ pub(super) fn default_requests_per_minute() -> u32 {
 pub(super) fn default_dense_rq_bits() -> u8 {
     1
 }
+pub(super) fn default_rrf_rank_constant() -> u32 {
+    crate::limits::mcp::DEFAULT_RANK_CONSTANT
+}
+pub(super) fn is_default_rrf_rank_constant(value: &u32) -> bool {
+    *value == default_rrf_rank_constant()
+}
 pub(super) fn default_dense_partition_rows() -> u32 {
     550
 }

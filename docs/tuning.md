@@ -423,12 +423,20 @@ by their shared maximum before weighting them, so relevance stays in the
 0–1 range before boosts.
 
 With fewer dense candidates, an empty lane or a zero weight, each lane uses
-the logistic function of its standardized scores. Vector-only queries skip
-fusion.
+the logistic function of its standardized scores. Setting `fusion = "rrf"`
+switches hybrid queries to reciprocal rank fusion, scoring each lane at
+`(rrf_rank_constant + 1) / (rrf_rank_constant + rank)` (1-based rank, scaled
+into `(0, 1]`) and weighting them by `dense_weight`. Because RRF needs no full
+normalization window, single-record uncapped namespaces fetch only
+`max(limit, 50)` candidates per lane (up to 75 dense / 200 lexical), reducing
+BM25 and dense refinement work on larger corpora when the caller accepts
+rank-only fusion. Vector-only queries skip fusion.
 
 | Key | Default | Range | Meaning |
 | --- | --- | --- | --- |
 | `dense_weight` | `0.5` | 0–1 | Weight of the dense lane in fusion; lexical gets the rest. |
+| `fusion` | `"l2"` | `"l2"`, `"rrf"` | Default hybrid fusion method for single queries (`l2` unit-L2 weighted sum or `rrf` reciprocal rank fusion); overridable per HTTP query via `fusion`. |
+| `rrf_rank_constant` | `60` | at least 1 | Rank constant `k` used when `fusion = "rrf"`. |
 | `source_cap` | `2` | 0–75 | Soft cap of documents per source; `0` disables it. With [`group_documents: false`](http-api.md#grouping-and-caps) it counts records. |
 | `max_documents` | `75` | 1–320 | Unique documents in a multi-query response. |
 

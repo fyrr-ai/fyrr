@@ -445,7 +445,7 @@ diagnostics. The extra bytes count toward the response budget.
 
 | Field in diagnostics | Meaning |
 | --- | --- |
-| `lexical.candidate_limit`, `dense.candidate_limit` | Maximum rows before boosts and grouping, 200 and 75 respectively. |
+| `lexical.candidate_limit`, `dense.candidate_limit` | Maximum rows before boosts and grouping: 200 and 75 by default (or `max(limit, 50)` for single-record uncapped hybrid RRF). |
 | `retained` | Rows kept by that lane. A vector-only query for up to ten results can retain ten rows after [refinement](tuning.md#refinement). Hybrid pages still retain up to 75 dense rows for fusion even when the reader rescores only 300 candidates. When `lexical.direct_page` is true the lane returned the ranked page directly, already limited to the requested size. |
 | `filter` | How the reader constrained the lane, including authorization. `row_mask`, `sql` or `sql_and_row_mask` for a scan or native index prefilter, `selected_rows` for scoring selected row IDs and `partition_routing` for the partition walk. |
 | `dense.route` | `indexed` for an index search (which can include a flat tail), `exact_requested` for explicit `exact: true`, or `exact_fallback` for an automatic flat search, including a selective filter or a short index answer. |
@@ -566,20 +566,27 @@ the namespace's settings otherwise decide. Neither is an argument of the tool:
 `fetch` and `/mcp` refuse them, and their output does not change. A request
 without them is answered as before.
 
-`fusion` applies to a request with `queries` or [`sub_queries`](#sub-queries).
-Without it, the hits of the sub-queries of `queries` are merged round-robin and
-`limit` counts the hits of each sub-query. With it, the answer is one ranking of
-the documents of all sub-queries, at most `limit` hits and at most
-`max_documents` documents long.
+`fusion` applies to a request with `queries`, [`sub_queries`](#sub-queries), or
+a single hybrid `query` (without a `retrieval` override).
+
+- With `queries` or `sub_queries`, `method` must be `rrf`. Without `fusion`,
+  the hits of `queries` are merged round-robin and `limit` counts the hits of
+  each sub-query; with it, the answer is one ranking of the documents of all
+  sub-queries, at most `limit` hits and at most `max_documents` documents long.
+  A hit's `score` is its fused score, and its `query_index` names the sub-query
+  that gave it most.
+- With a single hybrid `query`, `fusion` overrides the namespace's configured
+  hybrid fusion for that request (`l2` or `rrf`). `rrf` scores each lane as
+  `(rank_constant + 1) / (rank_constant + rank)` (1-based rank, scaled into
+  `(0, 1]`) and blends them with `namespace.retrieval.dense_weight`, so `boosts`
+  and `caps` keep working on the same `0–1` scale. `weights` is refused on a
+  single `query`, and `rank_constant` is refused with `l2`.
 
 | Member | Effect |
 | --- | --- |
-| `method` | Required: `rrf`, reciprocal rank fusion. A document scores the sum of `weight / (rank_constant + rank)` over the sub-queries that return it, with `rank` counted from 1 in the sub-query's own order, after the reranker. |
-| `rank_constant` | A positive integer; default 60. |
-| `weights` | One number from 0 to 1,000,000 per sub-query, in request order; default 1 each. |
-
-A hit's `score` is its fused score, and its `query_index` names the sub-query
-that gave it most.
+| `method` | Required: `rrf` (reciprocal rank fusion) or `l2` (unit-L2 normalized weighted sum, single hybrid `query` only). For `queries` / `sub_queries`, a document scores the sum of `weight / (rank_constant + rank)` over the sub-queries that return it, with `rank` counted from 1 in the sub-query's own order, after the reranker. |
+| `rank_constant` | A positive integer; default 60 (or `namespace.retrieval.rrf_rank_constant` for a single hybrid `query`). Valid only with `rrf`. |
+| `weights` | One number from 0 to 1,000,000 per sub-query, in request order; default 1 each. Valid only with `queries` or `sub_queries`. |
 
 By default, when embedding fails for one text in `queries`, the reader can still use the
 other texts' vectors. The response reports `degraded: ["dense"]`. A request
@@ -790,7 +797,7 @@ a text ranking (`query` or `queries`), a vector ranking, or both fused. It is
 no argument of the tool: `fetch` and `/mcp` refuse it, and their output does
 not change. A request without it is answered as before. It is
 `400 invalid_argument` for a listing, which has no ranking, and with
-`sub_queries` or `fusion`, which rank by their own rules.
+`sub_queries` or cross-query `fusion` on `queries`, which rank by their own rules.
 
 The fused score of a text or hybrid ranking lies between 0 and 1. A ranking by
 vector alone is scored by distance, so when a boost adds anything to it, the
@@ -858,7 +865,7 @@ text-only answer given when the embedding provider fails. They are
 `400 invalid_argument` for a listing, which has no ranking, and with `queries`
 or `sub_queries`, which merge rankings: a cap or a record per hit would
 count over the merge, or over each list, and the request does not say which.
-(`fusion` needs one of them, so it is refused too.) `group_documents: true`
+`group_documents: true`
 is the default and is never refused.
 
 The request's `limit` still bounds the answer. A cap is hard, unlike

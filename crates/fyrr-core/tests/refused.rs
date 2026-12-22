@@ -170,8 +170,38 @@ fn a_refused_argument_names_the_member_that_failed() {
         ),
         (
             "query",
-            json!({"query": "a", "fusion": {"method": "rrf"}}),
+            json!({"query": "a", "retrieval": "lexical", "fusion": {"method": "rrf"}}),
             Some("fusion"),
+        ),
+        (
+            "query",
+            json!({"vector": [1.0], "fusion": {"method": "rrf"}}),
+            Some("fusion"),
+        ),
+        (
+            "query",
+            json!({"query": "a", "fusion": {"method": "rrf", "weights": [1.0]}}),
+            Some("fusion.weights"),
+        ),
+        (
+            "query",
+            json!({"query": "a", "fusion": {"method": "l2", "rank_constant": 60}}),
+            Some("fusion.rank_constant"),
+        ),
+        (
+            "query",
+            json!({"query": "a", "fusion": {"method": "rrf", "rank_constant": 0}}),
+            Some("fusion.rank_constant"),
+        ),
+        (
+            "query",
+            json!({"queries": ["a", "b"], "fusion": {"method": "l2"}}),
+            Some("fusion.method"),
+        ),
+        (
+            "query",
+            json!({"sub_queries": [{"query": "a", "limit": 1}], "fusion": {"method": "l2"}}),
+            Some("fusion.method"),
         ),
         (
             "query",

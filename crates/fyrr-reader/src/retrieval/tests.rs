@@ -113,7 +113,14 @@ fn a_fused_hit_keeps_the_raw_lexical_score_and_distance_of_its_lanes() {
         &Selection::default(),
     )
     .unwrap();
-    let (mut dense, lexical) = hybrid_page(dense_scores(distances), scores, 0.5, 60).unwrap();
+    let (mut dense, lexical) = hybrid_page(
+        dense_scores(distances.clone()),
+        scores.clone(),
+        0.5,
+        HybridMode::L2,
+        60,
+    )
+    .unwrap();
     assert!(!lexical.is_empty());
     dense.extend(lexical);
     dense.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.row_id.cmp(&b.row_id)));
@@ -124,6 +131,66 @@ fn a_fused_hit_keeps_the_raw_lexical_score_and_distance_of_its_lanes() {
             (want.row_id, want.score, want.distance, want.lexical)
         );
     }
+    // Hybrid RRF: normalized [0, 1] scale matches `compose` bit-for-bit,
+    // preserves raw scores, and composes cleanly with boosts.
+    let rrf_config = RetrievalConfig {
+        fusion: fyrr_core::config::HybridFusion::Rrf,
+        rrf_rank_constant: 60,
+        dense_weight: 0.6,
+        ..RetrievalConfig::default()
+    };
+    let expected_rrf = compose(
+        distances
+            .iter()
+            .map(|&(i, d)| keyed(i, -f64::from(d)))
+            .collect(),
+        scores
+            .iter()
+            .map(|&(i, s)| keyed(i, f64::from(s)))
+            .collect(),
+        50,
+        &rrf_config,
+        &Bonus::new(),
+        &Selection::default(),
+    )
+    .unwrap();
+    assert!((expected_rrf[0].score - 1.0).abs() < 1e-12);
+    assert!(expected_rrf.iter().all(|h| h.score > 0.0 && h.score <= 1.0));
+    let (mut rrf_dense, rrf_lexical) = hybrid_page(
+        dense_scores(distances.clone()),
+        scores.clone(),
+        0.6,
+        HybridMode::Rrf { rank_constant: 60 },
+        50,
+    )
+    .unwrap();
+    rrf_dense.extend(rrf_lexical);
+    rrf_dense.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.row_id.cmp(&b.row_id)));
+    assert_eq!(rrf_dense.len(), expected_rrf.len());
+    for (hit, want) in rrf_dense.iter().zip(&expected_rrf) {
+        assert_eq!(
+            (hit.row_id, hit.score, hit.distance, hit.lexical),
+            (want.row_id, want.score, want.distance, want.lexical)
+        );
+    }
+    // A boost of +0.5 lifts a non-top RRF hit above 1.0 cleanly.
+    let boosted_id = expected_rrf[5].row_id;
+    let boosted = compose(
+        distances
+            .iter()
+            .map(|&(i, d)| keyed(i, -f64::from(d)))
+            .collect(),
+        scores
+            .iter()
+            .map(|&(i, s)| keyed(i, f64::from(s)))
+            .collect(),
+        10,
+        &rrf_config,
+        &BTreeMap::from([(boosted_id, 0.5)]),
+        &Selection::default(),
+    )
+    .unwrap();
+    assert_eq!(boosted[0].row_id, boosted_id);
 }
 
 #[test]

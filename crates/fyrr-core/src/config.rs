@@ -283,6 +283,25 @@ pub struct RerankSettings {
     pub text_chars: Option<usize>,
 }
 
+/// How hybrid search combines the dense and lexical lanes of one query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HybridFusion {
+    /// Unit-L2 normalized weighted sum (with sigmoid fallback when the dense
+    /// lane has fewer than 75 candidates).
+    #[default]
+    L2,
+    /// Reciprocal rank fusion, scaled into `(0, 1]` by `(k + 1) / (k + rank)`
+    /// and weighted by `dense_weight`.
+    Rrf,
+}
+
+impl HybridFusion {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Retrieval policy bound into each publication's ranking identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -295,6 +314,16 @@ pub struct RetrievalConfig {
     /// Total unique documents in a multi-query response.
     #[schemars(range(min = 1, max = MAX_DOCUMENTS_MAX))]
     pub max_documents: usize,
+    /// How hybrid search combines the dense and lexical lanes of one query.
+    #[serde(default, skip_serializing_if = "HybridFusion::is_default")]
+    pub fusion: HybridFusion,
+    /// Rank constant `k` for hybrid reciprocal rank fusion; default 60.
+    #[serde(
+        default = "default_rrf_rank_constant",
+        skip_serializing_if = "is_default_rrf_rank_constant"
+    )]
+    #[schemars(range(min = 1))]
+    pub rrf_rank_constant: u32,
 }
 impl Default for RetrievalConfig {
     fn default() -> Self {
@@ -302,6 +331,8 @@ impl Default for RetrievalConfig {
             dense_weight: 0.5,
             source_cap: 2,
             max_documents: 75,
+            fusion: HybridFusion::default(),
+            rrf_rank_constant: default_rrf_rank_constant(),
         }
     }
 }

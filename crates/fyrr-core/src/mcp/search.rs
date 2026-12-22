@@ -317,14 +317,18 @@ impl SearchInput {
             && members.retrieval != Some(Retrieval::Vector);
         let request_ranking = matches!(mode, Single(_) | Queries(_));
         if let Some(fusion) = &members.fusion {
-            let count = match mode {
-                Queries(queries) => queries.len(),
-                SubQueries(subs) => subs.len(),
+            match mode {
+                Single(Some(_)) if members.retrieval.is_none() => fusion
+                    .check_single()
+                    .map_err(|member| member.within(named("fusion")))?,
+                Queries(queries) => fusion
+                    .check_for(queries.len())
+                    .map_err(|member| member.within(named("fusion")))?,
+                SubQueries(subs) => fusion
+                    .check_for(subs.len())
+                    .map_err(|member| member.within(named("fusion")))?,
                 _ => return Err(named("fusion").into()),
-            };
-            fusion
-                .check_for(count)
-                .map_err(|member| member.within(named("fusion")))?;
+            }
         }
         if let Some(rerank) = &members.rerank {
             rerank
@@ -379,7 +383,7 @@ impl SearchInput {
         if let Some(boosts) = &members.boosts {
             check(
                 request_ranking
-                    && members.fusion.is_none()
+                    && (matches!(mode, Single(_)) || members.fusion.is_none())
                     && (1..=MAX_BOOSTS).contains(&boosts.len()),
                 || named("boosts"),
             )?;

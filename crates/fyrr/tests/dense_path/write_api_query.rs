@@ -1003,14 +1003,70 @@ async fn identity_write_api_fuses_the_sub_queries_of_a_query_as_it_asks_on_stora
     .await;
     assert_eq!(roots(&flat)[0], "b");
 
-    // Fusion is for `queries`, one weight each, no negative ones, a positive
-    // rank constant and the one method.
+    // Single hybrid `query` accepts per-query `fusion` (`rrf` or `l2`):
+    // RRF scales scores into (0, 1] (rank 1 in both lanes scores 1.0) and
+    // preserves raw lane scores in `fields.scores`.
+    let single_rrf = reader
+        .post(
+            secret(RECALL_KEY),
+            "dense-fixture/query",
+            &json!({
+                "query": "alpha",
+                "fusion": {"method": "rrf"},
+                "fields": {"scores": true},
+                "diagnostics": true,
+                "output": "metadata"
+            }),
+        )
+        .await;
+    assert_eq!(single_rrf.0, 200, "{}", single_rrf.1);
+    assert_eq!(roots(&single_rrf)[0], "a");
+    let top_rrf = &single_rrf.1["hits"][0];
+    assert!(
+        (top_rrf["score"].as_f64().unwrap() - 1.0).abs() < 1e-9,
+        "{top_rrf}"
+    );
+    assert!(top_rrf["lexical_score"].is_number());
+    assert!(top_rrf["distance"].is_number());
+    assert!(top_rrf.get("query_index").is_none());
+    let rrf_diag = &single_rrf.1["metadata"]["telemetry"]["diagnostics"];
+    assert_eq!(rrf_diag["lexical"]["candidate_limit"], 50);
+    assert_eq!(rrf_diag["dense"]["candidate_limit"], 50);
+    let single_l2 = reader
+        .post(
+            secret(RECALL_KEY),
+            "dense-fixture/query",
+            &json!({
+                "query": "alpha",
+                "fusion": {"method": "l2"},
+                "diagnostics": true,
+                "output": "metadata"
+            }),
+        )
+        .await;
+    assert_eq!(single_l2.0, 200, "{}", single_l2.1);
+    assert_eq!(roots(&single_l2)[0], "a");
+    let l2_diag = &single_l2.1["metadata"]["telemetry"]["diagnostics"];
+    assert_eq!(l2_diag["lexical"]["candidate_limit"], 200);
+    assert_eq!(l2_diag["dense"]["candidate_limit"], 75);
+
+    // Fusion is refused for single-lane queries, invalid weights/rank constants,
+    // and `l2` on multi-query requests.
     for ((body, fusion), member) in paired(
         [
             (
-                json!({"query": "alpha", "output": "metadata"}),
+                json!({"query": "alpha", "retrieval": "lexical", "output": "metadata"}),
                 json!({"method": "rrf"}),
             ),
+            (
+                json!({"query": "alpha", "output": "metadata"}),
+                json!({"method": "rrf", "weights": [1.0]}),
+            ),
+            (
+                json!({"query": "alpha", "output": "metadata"}),
+                json!({"method": "l2", "rank_constant": 60}),
+            ),
+            (search(Value::Null), json!({"method": "l2"})),
             (
                 search(Value::Null),
                 json!({"method": "rrf", "weights": [1.0]}),
@@ -1033,6 +1089,9 @@ async fn identity_write_api_fuses_the_sub_queries_of_a_query_as_it_asks_on_stora
         ],
         [
             Some("fusion"),
+            Some("fusion.weights"),
+            Some("fusion.rank_constant"),
+            Some("fusion.method"),
             Some("fusion.weights"),
             Some("fusion.weights[1]"),
             Some("fusion.weights[1]"),
@@ -1278,6 +1337,28 @@ async fn identity_write_api_answers_sub_queries_with_their_own_filters_limits_an
     ]);
     body["fusion"] = json!({"method": "rrf"});
     assert_eq!(roots(&ask(&reader, body).await).len(), 3);
+    // Parallel single-lane lexical + vector sub-queries with RRF fusion produce
+    // exact RRF ranking without extra lexical scans.
+    let single_lane_rrf = ask(
+        &reader,
+        json!({
+            "sub_queries": [
+                {"retrieval": "lexical", "query": "alpha", "limit": 2},
+                {"retrieval": "vector", "vector": root.embedding.vector("alpha"), "limit": 2}
+            ],
+            "fusion": {"method": "rrf"},
+            "limit": 2,
+            "rerank": {"enabled": false},
+            "output": "metadata"
+        }),
+    )
+    .await;
+    assert_eq!(single_lane_rrf.0, 200, "{}", single_lane_rrf.1);
+    assert_eq!(roots(&single_lane_rrf)[0], "a");
+    let lex_fetched = single_lane_rrf.1["metadata"]["telemetry"]["lexical_candidates_fetched"]
+        .as_u64()
+        .unwrap_or(0);
+    assert_eq!(lex_fetched, 1, "single matching doc should scan once");
 
     // Refused: no sub-query, more than 16, a sub-query without a ranking, a
     // limit out of range or missing, an unknown member or field, a limit sum

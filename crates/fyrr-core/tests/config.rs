@@ -1685,6 +1685,8 @@ fn retrieval_config_bounds_and_digest() {
         ("dense_weight", "0.25"),
         ("source_cap", "0"),
         ("max_documents", "320"),
+        ("fusion", "\"rrf\""),
+        ("rrf_rank_constant", "20"),
     ] {
         let extra = format!("[namespace.retrieval]\n{field}={good}");
         let config = parse(&format!("{MINIMAL}\n{extra}")).unwrap();
@@ -1704,6 +1706,7 @@ fn retrieval_config_bounds_and_digest() {
         ("source_cap", "76"),
         ("max_documents", "0"),
         ("max_documents", "321"),
+        ("rrf_rank_constant", "0"),
     ] {
         assert_error(
             &format!("[namespace.retrieval]\n{field}={bad}"),

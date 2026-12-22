@@ -1046,13 +1046,14 @@ impl PreparedReader {
         &self,
         attribute: Option<&str>,
         vector: &[f32],
+        k: usize,
         exact: bool,
         page: Option<DensePage<'_>>,
         telemetry: &mut Telemetry,
     ) -> Result<DenseLane> {
         if let Some(path) = &mut telemetry.diagnostics {
             path.dense = Some(DenseExecution {
-                candidate_limit: DENSE_CANDIDATES,
+                candidate_limit: k,
                 retained: 0,
                 route: if exact {
                     VectorRoute::ExactRequested
@@ -1067,11 +1068,13 @@ impl PreparedReader {
         }
         let rows = match attribute {
             None => {
-                self.dense_traced(vector, DENSE_CANDIDATES, exact, page, telemetry)
+                self.dense_traced(vector, k, exact, page, telemetry)
                     .await?
                     .0
             }
-            Some(name) => DenseLane::Keys(self.dense_named(name, vector, exact, telemetry).await?),
+            Some(name) => {
+                DenseLane::Keys(self.dense_named(name, vector, k, exact, telemetry).await?)
+            }
         };
         if let Some(lane) = observed_dense(telemetry) {
             lane.retained = rows.len();
@@ -1089,12 +1092,13 @@ impl PreparedReader {
         &self,
         column: &str,
         vector: &[f32],
+        k: usize,
         exact: bool,
         telemetry: &mut Telemetry,
     ) -> Result<Vec<Candidate>> {
         self.validate_query(Some(column), vector)?;
         self.authorization()?;
-        let wanted = DENSE_CANDIDATES.min(
+        let wanted = k.min(
             usize::try_from(self.selected_rows().max_len().unwrap_or(0))
                 .map_err(|_| StorageUnavailable)?,
         );
@@ -1127,7 +1131,7 @@ impl PreparedReader {
                 column,
                 query.as_ref(),
                 wanted,
-                DENSE_CANDIDATES,
+                k,
                 self.native_index_allowed(exact),
                 self.namespace.config.vector_nprobes(),
                 telemetry,
@@ -1197,7 +1201,9 @@ impl PreparedReader {
         if self.current.filter.is_none() {
             // Keep the full pool for partial grants. An earlier probe stop
             // must never rescore more rows than probe_widening = 1.
-            let rescore = if k != DENSE_CANDIDATES
+            let smaller_window =
+                matches!(target, Rescore::Hybrid | Rescore::Window) && k <= DENSE_CANDIDATES;
+            let rescore = if (k != DENSE_CANDIDATES && !smaller_window)
                 || published.settings().dense_rq_bits != 1
                 || (target == Rescore::Window && shortlist == k * RESCORE_INITIAL)
                 || published.settings().dense_metric != fyrr_core::config::DenseMetric::Cosine

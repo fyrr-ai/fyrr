@@ -75,7 +75,7 @@ export interface QueryRequest {
   diagnostics?: boolean | null;
   /** What a hit returns besides its document fields. */
   fields?: ReturnFields | null;
-  /** With `queries`: one ranking of all sub-queries instead of their round-robin merge. */
+  /** With `queries` or `sub_queries`: one ranking of all sub-queries (`rrf`) instead of their round-robin merge. With a single hybrid `query`: override the namespace's hybrid fusion (`rrf` or `l2`). */
   fusion?: Fusion | null;
   /** Switches the configured reranker off, or names what it scores; with a listing only `"enabled": false`. */
   rerank?: RerankChoice | null;
@@ -91,7 +91,7 @@ export interface QueryRequest {
   query_attributes?: QueryAttribute[] | null;
   /** Conditions on full-text attributes, each also required of a hit, like `filter`. Not with a listing. */
   contains?: Contains[] | null;
-  /** 1-8 terms added to the relevance score of a text or vector ranking: a weight times a function of an attribute. Not with a listing, `sub_queries` or `fusion`. */
+  /** 1-8 terms added to the relevance score of a text or vector ranking: a weight times a function of an attribute. Not with a listing, `sub_queries` or cross-query `fusion`. */
   boosts?: Boost[] | null;
   /** `false` returns every matching record, not the best one of each document; default `true`. Not with a listing, `queries` or `sub_queries`. */
   group_documents?: boolean | null;
@@ -201,22 +201,28 @@ export interface ReturnFields {
 }
 
 /**
- * The `fusion` member of a JSON `query` request with `queries` or
- * `sub_queries`: one ranking of the documents of all sub-queries, in place of
- * their round-robin merge or their answers one after the other.
- * A document scores the sum of `weight / (rank_constant + rank)` over the
- * sub-queries that return it, rank counted from 1.
+ * The `fusion` member of a JSON `query` request.
+ *
+ * With `queries` or `sub_queries`, `method: "rrf"` produces one ranking of
+ * all sub-queries, scoring each document by the sum of
+ * `weight / (rank_constant + rank)` (rank counted from 1).
+ *
+ * With a single hybrid `query` (and no `retrieval` override), `method` selects
+ * `rrf` (rank-based fusion weighted by `namespace.retrieval.dense_weight`,
+ * scaled into `(0, 1]`) or `l2` (unit-L2 normalized weighted sum) for this
+ * request. `weights` is only valid with `queries` or `sub_queries`, and
+ * `rank_constant` is only valid with `rrf`.
  */
 export interface Fusion {
   method: FusionMethod;
-  /** Default 60. */
+  /** Default 60. Valid only with `rrf`. */
   rank_constant?: number | null;
-  /** One weight per sub-query, in request order; default 1 each. */
+  /** One weight per sub-query, in request order; default 1 each. Valid only with `queries` or `sub_queries`. */
   weights?: number[] | null;
 }
 
-/** How sub-queries are fused. */
-export type FusionMethod = "rrf";
+/** How ranked lists or hybrid lanes are fused. */
+export type FusionMethod = "rrf" | "l2";
 
 /**
  * The `rerank` member of a JSON `query` request: it applies to the namespace's
@@ -704,7 +710,14 @@ export interface RetrievalConfig {
   source_cap: number | bigint;
   /** Total unique documents in a multi-query response. */
   max_documents: number | bigint;
+  /** How hybrid search combines the dense and lexical lanes of one query. */
+  fusion?: HybridFusion;
+  /** Rank constant `k` for hybrid reciprocal rank fusion; default 60. */
+  rrf_rank_constant?: number;
 }
+
+/** How hybrid search combines the dense and lexical lanes of one query. */
+export type HybridFusion = "l2" | "rrf";
 
 /**
  * The settings of a full-text index that decide which terms a text yields.

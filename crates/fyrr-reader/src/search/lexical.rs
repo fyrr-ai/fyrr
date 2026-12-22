@@ -17,10 +17,16 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Copy)]
 pub(super) enum LexicalTarget<'a> {
     Candidates(usize),
-    /// Match by root, keeping the complete lane for hybrid normalization.
-    Hybrid(&'a str),
+    /// Warm unrestricted candidate list eligible for speculative WAND floor.
+    WarmCandidates(usize, &'a [lance_table::format::IndexMetadata]),
+    /// Match by root, keeping the complete lane for hybrid fusion.
+    Hybrid(&'a str, usize),
     /// A supplied vector can match the complete lane by row ID.
-    Deferred(&'a str, Option<&'a [lance_table::format::IndexMetadata]>),
+    Deferred(
+        &'a str,
+        usize,
+        Option<&'a [lance_table::format::IndexMetadata]>,
+    ),
     /// A single-source, one-row-per-document lane with no other ranking inputs.
     Page {
         source: &'a str,
@@ -942,10 +948,11 @@ impl PreparedReader {
         }
         let text_query = text.query(dataset, rights, query).await?;
         let limit = match target {
-            LexicalTarget::Candidates(count) => count,
-            LexicalTarget::Page { .. } | LexicalTarget::Hybrid(_) | LexicalTarget::Deferred(..) => {
-                LEXICAL_CANDIDATES
-            }
+            LexicalTarget::Candidates(count)
+            | LexicalTarget::WarmCandidates(count, _)
+            | LexicalTarget::Hybrid(_, count)
+            | LexicalTarget::Deferred(_, count, _) => count,
+            LexicalTarget::Page { .. } => LEXICAL_CANDIDATES,
         };
         let fetch_bound = lexical_fetch_bound(limit);
         // Raw BM25 only needs one score past the page to prove a strict cutoff.
@@ -967,7 +974,12 @@ impl PreparedReader {
             // A full page can contain only elements of one array. Keep each
             // row's best score and spend the rest of the window on unseen rows.
             let requested = window - rows.len();
-            let initial = if let LexicalTarget::Deferred(_, Some(indexes)) = target
+            let warm_indexes = match target {
+                LexicalTarget::Deferred(_, _, Some(indexes))
+                | LexicalTarget::WarmCandidates(_, indexes) => Some(indexes),
+                _ => None,
+            };
+            let initial = if let Some(indexes) = warm_indexes
                 && window == first
                 && unrestricted
                 && predicate.is_none()
@@ -1058,7 +1070,8 @@ impl PreparedReader {
                     Some((k, score))
                 }
                 LexicalTarget::Candidates(_)
-                | LexicalTarget::Hybrid(_)
+                | LexicalTarget::WarmCandidates(..)
+                | LexicalTarget::Hybrid(..)
                 | LexicalTarget::Deferred(..) => None,
             };
             if unresolved && window != fetch_bound {
@@ -1085,7 +1098,7 @@ impl PreparedReader {
             }
             // A tie across the lane cutoff needs roots to decide which
             // scores enter fusion. Otherwise score order alone suffices.
-            if let LexicalTarget::Deferred(source, _) = target
+            if let LexicalTarget::Deferred(source, _, _) = target
                 && rows.len() <= limit
             {
                 return Ok(LexicalLane::Hybrid(
@@ -1135,9 +1148,9 @@ impl PreparedReader {
             // winner's source and record just once, even with mixed ties.
             let (columns, source): (&[&str], _) = match target {
                 LexicalTarget::Page { source, .. }
-                | LexicalTarget::Hybrid(source)
-                | LexicalTarget::Deferred(source, _) => (&["root_id", "_rowid"], Some(source)),
-                LexicalTarget::Candidates(_) => {
+                | LexicalTarget::Hybrid(source, _)
+                | LexicalTarget::Deferred(source, _, _) => (&["root_id", "_rowid"], Some(source)),
+                LexicalTarget::Candidates(_) | LexicalTarget::WarmCandidates(..) => {
                     (&["source_id", "root_id", "record_id", "_rowid"], None)
                 }
             };

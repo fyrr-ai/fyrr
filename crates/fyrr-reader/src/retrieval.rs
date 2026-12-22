@@ -7,12 +7,51 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Dense candidates of a query: what a request `limit` may ask for.
 pub(crate) const DENSE_CANDIDATES: usize = fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize;
-/// Lexical candidates of a query.
+/// Lexical candidates of a query for L2 normalization or multi-record/capped namespaces.
 pub(crate) const LEXICAL_CANDIDATES: usize = 200;
+/// Minimum per-lane candidate pool for hybrid reciprocal rank fusion.
+pub(crate) const RRF_MIN_CANDIDATES: usize = 50;
 /// Rows rescored at first, per dense candidate.
 pub(crate) const RESCORE_INITIAL: usize = 4;
 /// Rows rescored at most, per dense candidate.
 pub(crate) const RESCORE_MAXIMUM: usize = fyrr_core::config::MAX_RESCORE_FACTOR;
+
+/// Effective hybrid fusion mode for one query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HybridMode {
+    L2,
+    Rrf { rank_constant: u32 },
+}
+
+impl HybridMode {
+    pub(crate) fn from_config(retrieval: &RetrievalConfig) -> Self {
+        match retrieval.fusion {
+            fyrr_core::config::HybridFusion::L2 => Self::L2,
+            fyrr_core::config::HybridFusion::Rrf => Self::Rrf {
+                rank_constant: retrieval.rrf_rank_constant,
+            },
+        }
+    }
+
+    /// Per-lane `(dense_k, lexical_k)` candidate depths for a hybrid query.
+    /// L2 normalization requires the full 75/200 windows; RRF only needs
+    /// `max(depth, RRF_MIN_CANDIDATES)` when every row maps 1:1 to a document
+    /// and no hard value cap can drop hits.
+    pub(crate) fn candidate_limits(
+        self,
+        depth: usize,
+        one_per_doc_uncapped: bool,
+    ) -> (usize, usize) {
+        match self {
+            Self::L2 => (DENSE_CANDIDATES, LEXICAL_CANDIDATES),
+            Self::Rrf { .. } if one_per_doc_uncapped => (
+                depth.clamp(RRF_MIN_CANDIDATES, DENSE_CANDIDATES),
+                depth.clamp(RRF_MIN_CANDIDATES, LEXICAL_CANDIDATES),
+            ),
+            Self::Rrf { .. } => (DENSE_CANDIDATES, LEXICAL_CANDIDATES),
+        }
+    }
+}
 
 /// An authorized lane row. A hybrid scan can defer its logical keys (`K = ()`)
 /// until the weighted scores have determined which rows can reach the page.
@@ -142,14 +181,35 @@ fn normalize_lanes<D, K>(dense: &mut [Candidate<D>], lexical: &mut [Candidate<K>
 }
 
 /// Keep the raw scores for the hit before normalizing both complete lanes.
-fn prepare_lanes<D, K>(dense: &mut [Candidate<D>], lexical: &mut [Candidate<K>], weight: f64) {
-    for row in &mut *dense {
-        row.distance = Some(-row.score);
+fn prepare_lanes<D, K>(
+    dense: &mut [Candidate<D>],
+    lexical: &mut [Candidate<K>],
+    weight: f64,
+    mode: HybridMode,
+) {
+    match mode {
+        HybridMode::L2 => {
+            for row in &mut *dense {
+                row.distance = Some(-row.score);
+            }
+            for row in &mut *lexical {
+                row.lexical = Some(row.score);
+            }
+            normalize_lanes(dense, lexical, weight);
+        }
+        HybridMode::Rrf { rank_constant } => {
+            let constant = f64::from(rank_constant);
+            let top = constant + 1.0;
+            for (rank, row) in dense.iter_mut().enumerate() {
+                row.distance = Some(-row.score);
+                row.score = top / (constant + (rank + 1) as f64);
+            }
+            for (rank, row) in lexical.iter_mut().enumerate() {
+                row.lexical = Some(row.score);
+                row.score = top / (constant + (rank + 1) as f64);
+            }
+        }
     }
-    for row in &mut *lexical {
-        row.lexical = Some(row.score);
-    }
-    normalize_lanes(dense, lexical, weight);
 }
 
 type UnkeyedRows = Vec<Candidate<()>>;
@@ -182,10 +242,11 @@ pub(crate) fn hybrid_page<D>(
     mut dense: Vec<Candidate<D>>,
     lexical: Vec<(u64, f32)>,
     weight: f64,
+    mode: HybridMode,
     limit: usize,
 ) -> Result<(Vec<Candidate<D>>, UnkeyedRows)> {
     let mut lexical = unkeyed(lexical, 1.0);
-    prepare_lanes(&mut dense, &mut lexical, weight);
+    prepare_lanes(&mut dense, &mut lexical, weight, mode);
     // As in compose, start each sum at positive zero even for a zero weight.
     for row in &mut dense {
         row.score = 0.0 + row.score * weight;
@@ -345,7 +406,12 @@ pub(crate) fn compose(
 ) -> Result<Vec<Candidate>> {
     let mut dense = ranked(dense)?;
     let mut lexical = ranked(lexical)?;
-    prepare_lanes(&mut dense, &mut lexical, retrieval.dense_weight);
+    prepare_lanes(
+        &mut dense,
+        &mut lexical,
+        retrieval.dense_weight,
+        HybridMode::from_config(retrieval),
+    );
     // Each record once: the lane and place of its first row, its fused score
     // and the raw scores of its lanes. The keys borrow the lanes, and the rows
     // move out of them after.
@@ -507,7 +573,9 @@ pub(crate) fn select_hits<'q>(
             .excerpt_chars
             .unwrap_or(fyrr_core::limits::mcp::EXCERPT_CODEPOINTS),
     };
-    if let Some(fusion) = &args.members.fusion {
+    if let Some(fusion) = &args.members.fusion
+        && (args.search.queries.is_some() || args.members.sub_queries.is_some())
+    {
         // Extra candidates kept for the reranker must not contribute
         // to fusion past the limit of their own sub-query.
         if let Some(subs) = &args.members.sub_queries {

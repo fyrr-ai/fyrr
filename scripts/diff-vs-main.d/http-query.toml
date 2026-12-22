@@ -84,6 +84,14 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "single-lane sub_queries fused by rrf"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { sub_queries = [
+    { retrieval = "lexical", query = "fixture document", limit = 2 },
+    { retrieval = "vector", vector = { "$vector" = 0 }, limit = 2 },
+  ], fusion = { method = "rrf" }, limit = 2, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
 name = "return the allowed vector on a listing"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { order = "updated_at", sources = ["incremental"], fields = { include = ["vector"] }, limit = 5, output = "metadata" } }
 snapshot = false

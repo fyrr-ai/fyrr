@@ -855,7 +855,7 @@
                 "type": "null"
               }
             ],
-            "description": "With `queries`: one ranking of all sub-queries instead of their round-robin merge."
+            "description": "With `queries` or `sub_queries`: one ranking of all sub-queries (`rrf`) instead of their round-robin merge. With a single hybrid `query`: override the namespace's hybrid fusion (`rrf` or `l2`)."
           },
           "rerank": {
             "anyOf": [
@@ -945,7 +945,7 @@
             "items": {
               "$ref": "#/components/schemas/Boost"
             },
-            "description": "1-8 terms added to the relevance score of a text or vector ranking: a weight times a function of an attribute. Not with a listing, `sub_queries` or `fusion`.",
+            "description": "1-8 terms added to the relevance score of a text or vector ranking: a weight times a function of an attribute. Not with a listing, `sub_queries` or cross-query `fusion`.",
             "minItems": 1,
             "maxItems": 8
           },
@@ -1261,7 +1261,7 @@
             ],
             "format": "uint32",
             "minimum": 1,
-            "description": "Default 60."
+            "description": "Default 60. Valid only with `rrf`."
           },
           "weights": {
             "type": [
@@ -1272,13 +1272,13 @@
               "type": "number",
               "format": "double"
             },
-            "description": "One weight per sub-query, in request order; default 1 each."
+            "description": "One weight per sub-query, in request order; default 1 each. Valid only with `queries` or `sub_queries`."
           }
         },
         "required": [
           "method"
         ],
-        "description": "The `fusion` member of a JSON `query` request with `queries` or\n`sub_queries`: one ranking of the documents of all sub-queries, in place of\ntheir round-robin merge or their answers one after the other.\nA document scores the sum of `weight / (rank_constant + rank)` over the\nsub-queries that return it, rank counted from 1."
+        "description": "The `fusion` member of a JSON `query` request.\n\nWith `queries` or `sub_queries`, `method: \"rrf\"` produces one ranking of\nall sub-queries, scoring each document by the sum of\n`weight / (rank_constant + rank)` (rank counted from 1).\n\nWith a single hybrid `query` (and no `retrieval` override), `method` selects\n`rrf` (rank-based fusion weighted by `namespace.retrieval.dense_weight`,\nscaled into `(0, 1]`) or `l2` (unit-L2 normalized weighted sum) for this\nrequest. `weights` is only valid with `queries` or `sub_queries`, and\n`rank_constant` is only valid with `rrf`."
       },
       "FusionMethod": {
         "oneOf": [
@@ -1286,9 +1286,14 @@
             "type": "string",
             "const": "rrf",
             "description": "Reciprocal rank fusion."
+          },
+          {
+            "type": "string",
+            "const": "l2",
+            "description": "Unit-L2 normalized weighted sum (single hybrid `query` only)."
           }
         ],
-        "description": "How sub-queries are fused."
+        "description": "How ranked lists or hybrid lanes are fused."
       },
       "RerankChoice": {
         "type": "object",
@@ -2589,6 +2594,16 @@
             "description": "Total unique documents in a multi-query response.",
             "maximum": 320,
             "default": 75
+          },
+          "fusion": {
+            "$ref": "#/components/schemas/HybridFusion",
+            "description": "How hybrid search combines the dense and lexical lanes of one query."
+          },
+          "rrf_rank_constant": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 1,
+            "description": "Rank constant `k` for hybrid reciprocal rank fusion; default 60."
           }
         },
         "required": [
@@ -2597,6 +2612,21 @@
           "max_documents"
         ],
         "description": "Retrieval policy bound into each publication's ranking identity."
+      },
+      "HybridFusion": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "l2",
+            "description": "Unit-L2 normalized weighted sum (with sigmoid fallback when the dense\nlane has fewer than 75 candidates)."
+          },
+          {
+            "type": "string",
+            "const": "rrf",
+            "description": "Reciprocal rank fusion, scaled into `(0, 1]` by `(k + 1) / (k + rank)`\nand weighted by `dense_weight`."
+          }
+        ],
+        "description": "How hybrid search combines the dense and lexical lanes of one query."
       },
       "Analyzer": {
         "type": "object",

@@ -469,7 +469,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
             query,
             &text,
             None,
-            LexicalTarget::Deferred("source", None),
+            LexicalTarget::Deferred("source", LEXICAL_CANDIDATES, None),
         )
         .await
         .unwrap();
@@ -615,7 +615,11 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
             "flood pad",
             &TextMatch::default(),
             None,
-            LexicalTarget::Deferred("source", warm.then_some(indexes.as_slice())),
+            LexicalTarget::Deferred(
+                "source",
+                LEXICAL_CANDIDATES,
+                warm.then_some(indexes.as_slice()),
+            ),
         )
         .await
         .unwrap();
@@ -660,8 +664,19 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         .dense_lane(distances.clone(), 75, page)
         .await
         .unwrap();
+    let l2_retrieval = fyrr_core::config::RetrievalConfig {
+        fusion: fyrr_core::config::HybridFusion::L2,
+        ..fyrr_core::config::RetrievalConfig::default()
+    };
     let deferred_hybrid = reader
-        .hybrid_page_ranked(lane, vec![(id(0), 5.0), (id(200), 5.0)], "source", 2, true)
+        .hybrid_page_ranked(
+            lane,
+            vec![(id(0), 5.0), (id(200), 5.0)],
+            "source",
+            &l2_retrieval,
+            2,
+            true,
+        )
         .await
         .unwrap();
     assert!(
@@ -676,6 +691,107 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
             .take()
             .unwrap()
             .is_empty()
+    );
+    // RRF without internal or cutoff ties defers root_id reads with zero takes.
+    // Here id(0) is rank 1 in dense (dist 1.0) and rank 2 in lexical (5.0),
+    // while id(200) is rank 1 in lexical (6.0), strictly ahead of id(1) at rank 2 dense.
+    let rrf_retrieval = fyrr_core::config::RetrievalConfig {
+        fusion: fyrr_core::config::HybridFusion::Rrf,
+        rrf_rank_constant: 60,
+        ..fyrr_core::config::RetrievalConfig::default()
+    };
+    let distinct_distances: Vec<_> = (0..50).rev().map(|i| (id(i), (i + 1) as f32)).collect();
+    *reader.test_hooks.takes.lock().unwrap() = Some(Vec::new());
+    let lane = reader
+        .dense_lane(distinct_distances.clone(), 50, page)
+        .await
+        .unwrap();
+    let deferred_rrf = reader
+        .hybrid_page_ranked(
+            lane,
+            vec![(id(200), 6.0), (id(0), 5.0)],
+            "source",
+            &rrf_retrieval,
+            2,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(deferred_rrf, super::query::RankedQuery::Deferred(_, ref w) if w.len() == 2));
+    assert!(
+        reader
+            .test_hooks
+            .takes
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .is_empty()
+    );
+    // A cross-lane final-score tie at `limit = 2` (dense rank 2 == lexical rank 2)
+    // must resolve roots rather than deferring.
+    let lane = reader
+        .dense_lane(distinct_distances, 50, page)
+        .await
+        .unwrap();
+    let cutoff_tie_rrf = reader
+        .hybrid_page_ranked(
+            lane,
+            vec![(id(0), 6.0), (id(200), 5.0)],
+            "source",
+            &rrf_retrieval,
+            2,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(cutoff_tie_rrf, super::query::RankedQuery::Keys(ref w) if w.len() == 2));
+    // RRF with an internal score tie resolves roots first so rank order
+    // matches keyed `compose` deterministically.
+    let lane = reader
+        .dense_lane(distances.clone(), 75, page)
+        .await
+        .unwrap();
+    let tied_rrf = reader
+        .hybrid_page_ranked(
+            lane,
+            vec![(id(0), 5.0), (id(200), 5.0)],
+            "source",
+            &rrf_retrieval,
+            3,
+            true,
+        )
+        .await
+        .unwrap();
+    let super::query::RankedQuery::Keys(tied_rrf_hits) = tied_rrf else {
+        panic!("expected keyed fallback on internal RRF lane tie");
+    };
+    let keyed_dense = reader
+        .dense_keys(distances.clone(), 75, Some("source"))
+        .await
+        .unwrap();
+    let keyed_lex = reader
+        .lexical_keys(vec![(id(0), 5.0), (id(200), 5.0)], "source")
+        .await
+        .unwrap();
+    let expected_rrf = crate::retrieval::compose(
+        keyed_dense,
+        keyed_lex,
+        3,
+        &rrf_retrieval,
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        tied_rrf_hits
+            .iter()
+            .map(|r| (r.row_id, r.score))
+            .collect::<Vec<_>>(),
+        expected_rrf
+            .iter()
+            .map(|r| (r.row_id, r.score))
+            .collect::<Vec<_>>()
     );
 
     // With a cutoff tie at `limit = 3`, hybrid falls back to reading the 4 candidate roots.

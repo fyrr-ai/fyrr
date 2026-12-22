@@ -80,7 +80,7 @@ class QueryRequest(TypedDict):
     fields: NotRequired[ReturnFields | None]
     """What a hit returns besides its document fields."""
     fusion: NotRequired[Fusion | None]
-    """With `queries`: one ranking of all sub-queries instead of their round-robin merge."""
+    """With `queries` or `sub_queries`: one ranking of all sub-queries (`rrf`) instead of their round-robin merge. With a single hybrid `query`: override the namespace's hybrid fusion (`rrf` or `l2`)."""
     rerank: NotRequired[RerankChoice | None]
     """Switches the configured reranker off, or names what it scores; with a listing only `"enabled": false`."""
     sub_queries: NotRequired[list[SubQuery] | None]
@@ -96,7 +96,7 @@ class QueryRequest(TypedDict):
     contains: NotRequired[list[Contains] | None]
     """Conditions on full-text attributes, each also required of a hit, like `filter`. Not with a listing."""
     boosts: NotRequired[list[Boost] | None]
-    """1-8 terms added to the relevance score of a text or vector ranking: a weight times a function of an attribute. Not with a listing, `sub_queries` or `fusion`."""
+    """1-8 terms added to the relevance score of a text or vector ranking: a weight times a function of an attribute. Not with a listing, `sub_queries` or cross-query `fusion`."""
     group_documents: NotRequired[bool | None]
     """`false` returns every matching record, not the best one of each document; default `true`. Not with a listing, `queries` or `sub_queries`."""
     caps: NotRequired[list[ValueCap] | None]
@@ -169,17 +169,23 @@ class ReturnFields(TypedDict):
 
 
 class Fusion(TypedDict):
-    """The `fusion` member of a JSON `query` request with `queries` or
-    `sub_queries`: one ranking of the documents of all sub-queries, in place of
-    their round-robin merge or their answers one after the other.
-    A document scores the sum of `weight / (rank_constant + rank)` over the
-    sub-queries that return it, rank counted from 1.
+    """The `fusion` member of a JSON `query` request.
+
+    With `queries` or `sub_queries`, `method: "rrf"` produces one ranking of
+    all sub-queries, scoring each document by the sum of
+    `weight / (rank_constant + rank)` (rank counted from 1).
+
+    With a single hybrid `query` (and no `retrieval` override), `method` selects
+    `rrf` (rank-based fusion weighted by `namespace.retrieval.dense_weight`,
+    scaled into `(0, 1]`) or `l2` (unit-L2 normalized weighted sum) for this
+    request. `weights` is only valid with `queries` or `sub_queries`, and
+    `rank_constant` is only valid with `rrf`.
     """
     method: FusionMethod
     rank_constant: NotRequired[int | None]
-    """Default 60."""
+    """Default 60. Valid only with `rrf`."""
     weights: NotRequired[list[float] | None]
-    """One weight per sub-query, in request order; default 1 each."""
+    """One weight per sub-query, in request order; default 1 each. Valid only with `queries` or `sub_queries`."""
 
 
 class RerankChoice(TypedDict):
@@ -576,6 +582,10 @@ class RetrievalConfig(TypedDict):
     """Soft cap of documents per source; zero disables it."""
     max_documents: int
     """Total unique documents in a multi-query response."""
+    fusion: NotRequired[HybridFusion]
+    """How hybrid search combines the dense and lexical lanes of one query."""
+    rrf_rank_constant: NotRequired[int]
+    """Rank constant `k` for hybrid reciprocal rank fusion; default 60."""
 
 
 class Analyzer(TypedDict):
@@ -938,8 +948,8 @@ Op: TypeAlias = Literal["eq", "ne", "in", "not_in", "lt", "lte", "gt", "gte", "c
 Consistency: TypeAlias = Literal["cached", "strong"]
 
 
-# How sub-queries are fused.
-FusionMethod: TypeAlias = Literal["rrf"]
+# How ranked lists or hybrid lanes are fused.
+FusionMethod: TypeAlias = Literal["rrf", "l2"]
 
 
 # Run only BM25 (`lexical`) or only vector search (`vector`). Lexical excludes
@@ -984,6 +994,10 @@ WriteCondition: TypeAlias = WriteConditionAnd | WriteConditionOr | WriteConditio
 
 # Fixed protocol identity recorded in persisted embedding settings.
 EmbeddingApiStyle: TypeAlias = Literal["openai-compatible"]
+
+
+# How hybrid search combines the dense and lexical lanes of one query.
+HybridFusion: TypeAlias = Literal["l2", "rrf"]
 
 
 # The way a text is cut into tokens.
