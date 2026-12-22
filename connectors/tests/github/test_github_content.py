@@ -356,7 +356,7 @@ def test_control_character_in_an_inline_comment_path_only_changes_the_label(gith
 
 
 def valid_document_revisions(renderer):
-    repo = Repository(1, "synthetic/repo-1", "private", 5, "Organization", False, True)
+    repo = Repository(1, "synthetic/repo-1", "private", 5, "Organization", False)
     topic = {
         "title": "\u00e9" * 500,
         "body": "Body.",
@@ -689,10 +689,60 @@ def test_a_pull_request_that_changes_during_its_read_is_handed_over_as_it_is_now
 
     github.after(second_read, apply)
     published = index.sync()
-    # A third read only when the document changed.
+    # The round that saw the document change does not count.
     rounds = [path for _, path, _ in github.requests if path == REPO + "/pulls/2/reviews"]
-    assert len(rounds) == (2 if isinstance(change, str) else 3)
+    assert len(rounds) == (2 if isinstance(change, str) else 4)
     assert published == Index(github).sync()
+
+
+@pytest.mark.parametrize("comments", ["issues", "pulls"])
+def test_a_comment_deleted_after_its_second_read_is_not_handed_over(github, index, comments):
+    """Both reads of the comments hold it; only the count of the last parent
+    says that it is gone. The rotation refreshes issue 1."""
+    github.topic(number=1)
+    github.topic(kind="pr", number=2)
+    review = github.comment(kind="pr", number=2, body="Review.", state="COMMENTED")
+    deleted = github.comments if comments == "issues" else github.inline
+    github.comment(
+        kind="pr",
+        number=2,
+        body="Soon gone.",
+        review_id=review["id"] if comments == "pulls" else None,
+    )
+    path = REPO + f"/{comments}/2/comments"
+    github.after(
+        lambda *_: [read[1] for read in github.requests].count(path) == 2,
+        deleted[1, "pr", 2].clear,
+    )
+    texts = [s["text"] for s in index.sync()["github:repo:1:pr:1002:2"]["sections"]]
+    assert len(texts) == 2 and not any("Soon gone." in text for text in texts)
+
+
+@pytest.mark.parametrize("body", ["shrinks", "grows"])
+def test_a_document_that_fits_before_and_after_a_change_is_not_quarantined(github, index, body):
+    """With the longer body the comment is over the limit; the two never are in
+    the issue together. The change comes after the first read of the comments."""
+    index.limits = replace(index.limits, document_max_bytes=128)
+    small, large = "b" * 5, "b" * 110
+    github.topic(number=1)
+    github.topic(number=2, title="T", body=large if body == "shrinks" else small)
+    if body == "grows":
+        github.comment(number=2, body="c" * 30)
+
+    def change():
+        github.topic(number=2, title="T", body=small if body == "shrinks" else large)
+        if body == "shrinks":
+            github.comment(number=2, body="c" * 30)
+        else:
+            github.comments[1, "issue", 2].clear()
+
+    github.after(lambda method, path, params: path == REPO + "/issues/2/comments", change)
+    texts = [s["text"] for s in index.sync()[ISSUE.format(102, 2)]["sections"]]
+    assert texts == (
+        ["T\n\n" + small, "synthetic-commenter (member):\n" + "c" * 30]
+        if body == "shrinks"
+        else ["T\n\n" + large]
+    )
 
 
 def test_a_comment_gone_while_another_issue_is_read_is_not_handed_over(github, index):

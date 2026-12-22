@@ -210,7 +210,9 @@ class FakeGitHub:
         result["html_url"] = (
             f"https://github.com/{name}/{'pull' if kind == 'pr' else 'issues'}/{ordinal}"
         )
+        result["comments"] = len(self.comments[key])
         if kind == "pr":
+            result["review_comments"] = len(self.inline[key])
             result["base"] = {"repo": {"id": repo_id, "pushed_at": self.pushed_at}}
             result["mergeable"] = self.mergeable
         return result

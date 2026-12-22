@@ -32,7 +32,7 @@ from ..connector import (
 from ..validate import ContractViolation
 from . import conversation, render
 from .auth import AppAuth
-from .client import ApiError, Client, ResponseLimit
+from .client import Client, ResponseLimit
 from .config import RepositoryScope, Scope, Settings
 from .feeds import (
     ConversationRef,
@@ -320,13 +320,8 @@ class GitHub(Connector[Settings, Scope]):
     def _ids(self, repo: Repository, item: RepositoryScope):
         for ref in conversations(self.client, repo, item, None):
             # Canonical binding is checked even when no body is needed.
-            try:
-                conversation.parent(self, repo, ref)
-            except ApiError as error:
-                if conversation.gone(error, repo):
-                    continue
-                raise
-            yield ref.root
+            if conversation.find(self, repo, ref) is not None:
+                yield ref.root
         if item.prose or item.code:
             commit = self.tree.head(repo, item)
             self._listing_heads[item.id] = commit
@@ -338,6 +333,8 @@ class GitHub(Connector[Settings, Scope]):
         self._missing_roots(observed or set())
         roots: set[str] = set()
         self._listing_heads: dict[int, str] = {}
+        # Known roots this pass read and found gone.
+        self._gone: set[str] = set()
         for item in self.scope.repositories:
             if item.id not in self.repos:
                 continue
@@ -353,13 +350,10 @@ class GitHub(Connector[Settings, Scope]):
                     or (ref.kind == FeedKind.PR and item.pull_requests)
                 ):
                     continue
-                try:
-                    conversation.parent(self, repo, ref)
-                except ApiError as error:
-                    if conversation.gone(error, repo):
-                        continue
-                    raise
-                roots.add(root)
+                if conversation.find(self, repo, ref) is not None:
+                    roots.add(root)
+                else:
+                    self._gone.add(root)
             current = Repository.read(self.client, item.id)
             if current != repo:
                 raise ValueError("github_repository_moved_during_listing")
@@ -410,9 +404,11 @@ class GitHub(Connector[Settings, Scope]):
         documents = [
             DocumentPermission(
                 root_id=root,
-                permission_revision=hashlib.sha256(("bind:" + root).encode()).hexdigest(),
+                permission_revision=hashlib.sha256(
+                    (("gone:" if root in self._gone else "bind:") + root).encode()
+                ).hexdigest(),
                 readers=(),
-                containers=(container(int(root.split(":")[2])),),
+                containers=() if root in self._gone else (container(int(root.split(":")[2])),),
             )
             for root in sorted(roots)
         ]

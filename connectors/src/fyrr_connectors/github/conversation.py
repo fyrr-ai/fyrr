@@ -15,10 +15,20 @@ if TYPE_CHECKING:
     from .connector import GitHub
 
 
-def gone(error: ApiError, repo: Repository) -> bool:
-    """Whether a conversation's own read says it left the repository. GitHub answers
-    410 for a deleted issue, and for every issue while the repository's Issues are off."""
-    return error.status == 404 or error.moved or (error.status == 410 and repo.has_issues)
+#: What a document takes from its parent, and the counts that a deleted comment
+#: moves: it leaves `updated_at` as it was.
+FACTS = (
+    "title",
+    "body",
+    "state",
+    "merged_at",
+    "labels",
+    "user",
+    "created_at",
+    "updated_at",
+    "comments",
+    "review_comments",
+)
 
 
 def parent(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[str, Any]:
@@ -37,6 +47,28 @@ def parent(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[st
     elif parent.get("repository_url") != connector.client.origin + repo.path:
         raise ValueError("github_object_parent_changed")
     return parent
+
+
+def find(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[str, Any] | None:
+    """The conversation's parent, or `None` when it left the repository."""
+    try:
+        return parent(connector, repo, ref)
+    except ApiError as error:
+        if error.status == 404 or error.moved:
+            return None
+        # GitHub answers 410 for a deleted issue, and for every issue while the
+        # repository's Issues are off: only one that repeats with Issues on counts.
+        if (
+            error.status != 410
+            or connector.client.get(f"/repositories/{repo.id}").get("has_issues") is not True
+        ):
+            raise
+    try:
+        return parent(connector, repo, ref)
+    except ApiError as error:
+        if error.status != 410:
+            raise
+        return None
 
 
 def part(
@@ -70,18 +102,30 @@ def part(
 def conversation(
     connector: GitHub, repo: Repository, ref: ConversationRef, before: dict[str, Any]
 ) -> render.Rendered:
+    """Reads until two rounds render the same revision. A round whose parent changed
+    does not count: after one change, in the first or the second, two are left."""
     previous = None
-    for _ in range(3):
-        current = conversation_once(connector, repo, ref, before)
-        if previous is not None and current.revision == previous.revision:
-            return current
-        previous = current
+    for _ in range(4):
+        parts = children(connector, repo, ref, before)
+        after = parent(connector, repo, ref)
+        if ("pull_request" in before) != ("pull_request" in after):
+            raise ValueError("github_object_changed_during_read")
+        # Not the whole payload: a push to the repository or a mergeability job changes it too.
+        steady = all(before.get(key) == after.get(key) for key in FACTS)
+        before = after
+        if steady:
+            current = render.conversation(
+                repo, ref, after, parts, connector.context.limits.document_max_bytes
+            )
+            if previous is not None and current.revision == previous.revision:
+                return current
+            previous = current
     raise ValueError("github_children_changed_during_read")
 
 
-def conversation_once(
+def children(
     connector: GitHub, repo: Repository, ref: ConversationRef, before: dict[str, Any]
-) -> render.Rendered:
+) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     text_bytes = len(render.opening(before, connector.context.limits.document_max_bytes).encode())
     metadata_bytes = 0
@@ -145,22 +189,14 @@ def conversation_once(
         parts
     ):
         raise ValueError("github_children_invalid")
-    after = parent(connector, repo, ref)
-    # An edit shows as another revision in the next read, see `conversation`. The
-    # whole payload also changes with a push to the repository or a mergeability job.
-    if ("pull_request" in before) != ("pull_request" in after):
-        raise ValueError("github_object_changed_during_read")
-    return render.conversation(repo, ref, after, parts, connector.context.limits.document_max_bytes)
+    return parts
 
 
 def read(connector: GitHub, repo: Repository, ref: ConversationRef) -> Upsert | Delete | None:
-    try:
-        before = parent(connector, repo, ref)
-    except ApiError as error:
-        if not gone(error, repo):
-            raise
+    before = find(connector, repo, ref)
+    if before is None:
         if Repository.read(connector.client, repo.id) != repo:
-            raise ValueError("github_repository_moved_during_read") from None
+            raise ValueError("github_repository_moved_during_read")
         if connector._lookup(ref.root):
             return Delete(root_id=ref.root, source_revision="absent")
         return None

@@ -28,7 +28,6 @@ class Repository:
     owner_id: int
     owner_type: str
     archived: bool
-    has_issues: bool
 
     @property
     def path(self) -> str:
@@ -58,15 +57,7 @@ class Repository:
             body.get("archived"), bool
         ):
             raise ValueError("github_repository_invalid")
-        return cls(
-            repo_id,
-            name,
-            visibility,
-            object_id(owner),
-            owner["type"],
-            body["archived"],
-            body.get("has_issues") is True,
-        )
+        return cls(repo_id, name, visibility, object_id(owner), owner["type"], body["archived"])
 
 
 def inventory(client: Client) -> set[int]:

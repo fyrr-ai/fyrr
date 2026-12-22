@@ -60,6 +60,23 @@ def test_an_issue_that_answers_410_is_gone_only_with_issues_on(github, index, is
         assert not github._hooks
 
 
+@pytest.mark.parametrize("path", ["content", "listed", "known"])
+def test_an_issue_that_answers_410_only_while_issues_are_off_stays(github, index, path):
+    """Issues go off after the last check of the repository and on again right
+    after the 410: the check that follows finds them on."""
+    for number in (1, 2):
+        github.topic(number=number)
+    roots = set(index.sync())
+    if path == "listed":
+        index.revisions.clear()
+    # A known issue is read again after the listing found it gone.
+    github.fail("/repos/synthetic/repo-1/issues/2", 410, times=3 if path == "known" else 1)
+    if path == "content":
+        assert index.sync() == {}
+    else:
+        assert index.listing() == roots
+
+
 def test_changed_branch_never_completes(github, index):
     github.branch(1, {"old.md": "Old."})
     github.after(
