@@ -124,6 +124,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
         sender,
         cancellations: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         slots,
+        waiters: Arc::new(tokio::sync::Semaphore::new(max_admission_waiters(cap))),
         reload,
         prewarm,
         publication,

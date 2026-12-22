@@ -354,7 +354,7 @@ at most every 5 seconds.
 - The `Host` header must equal the authority of `public_url` on every route
   except `/readyz` (`403 host_mismatch`). Requests with an `Origin` header
   are refused on every route.
-- Bodies are limited to 1 MiB, headers to 64 and 32 KiB, connections to 64
+- Bodies are limited to 1 MiB, headers to 64 and 32 KiB, connections to 256
   and a request to 301 seconds. Each canonical user and each group has
   `user_requests_per_minute` and `group_requests_per_minute` (120); over
   them, `429 rate_limited`.

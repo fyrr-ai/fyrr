@@ -1115,8 +1115,8 @@
           "type": "integer",
           "format": "uint",
           "minimum": 1,
-          "description": "Independent requests executing at once; the waiting queue has the same bound.",
-          "maximum": 16,
+          "description": "Independent requests executing native work at once per namespace; up to twice this many are admitted and HTTP bursts wait briefly in a bounded queue.",
+          "maximum": 64,
           "default": 8
         },
         "filter_count_max_rows": {

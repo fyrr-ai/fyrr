@@ -124,6 +124,27 @@ impl McpService {
         }
         response.await.unwrap_or(Err(StorageUnavailable))
     }
+    /// HTTP MCP admission helper called by `call_tool` when no `StdioAdmission`
+    /// extension is attached.
+    pub(super) async fn admit_http_mcp(
+        &self,
+        subject: Option<&str>,
+        id: RequestId,
+        claims: Arc<ResponseClaims>,
+        timing: &RequestTiming,
+    ) -> Result<Arc<Admitted>> {
+        Admitted::admit_waiting(
+            &self.slots,
+            &self.waiters,
+            &self.sender,
+            &self.cancellations,
+            claims,
+            (subject.unwrap_or("stdio").to_owned(), id),
+            timing,
+        )
+        .await
+    }
+
     /// An admitted HTTP call without an MCP request ID: the caller's
     /// disconnect, which drops `cancelled`'s guard, cancels it.
     pub(crate) async fn call_json(
@@ -137,10 +158,12 @@ impl McpService {
         if matches!(access, RequestAccess::Stdio) {
             return Err(AuthorizationUnavailable);
         }
-        response_claims.admit(&self.slots)?;
         let cancelled = CancellationToken::new();
         let _cancel_on_drop = cancelled.clone().drop_guard();
         let timing = call.timing(arrived, cancelled);
+        response_claims
+            .admit_waiting(&self.slots, &self.waiters, &self.sender, &timing)
+            .await?;
         self.run(call, access, timing, response_claims, strong, Reply::Json)
             .await
     }

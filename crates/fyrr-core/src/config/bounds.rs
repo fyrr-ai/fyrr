@@ -55,7 +55,7 @@ pub(crate) const MODEL_MAX_BYTES: u64 = 512;
 pub(crate) const PREFIX_MAX_BYTES: u64 = 4096;
 pub(crate) const INPUT_TYPE_MAX_BYTES: u64 = 128;
 pub(super) const URL_MAX_BYTES: u64 = 2048;
-pub(super) const CONCURRENCY_MAX: u64 = 16;
+pub(super) const CONCURRENCY_MAX: u64 = 64;
 pub(super) const FILTER_COUNT_MAX_ROWS: u64 = 10_000_000;
 pub(super) const NPROBES_MAX: u64 = 65536;
 /// Maximum number of indexed vectors rescored per dense candidate, including ties.

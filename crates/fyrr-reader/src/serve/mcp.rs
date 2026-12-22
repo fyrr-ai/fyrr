@@ -207,30 +207,37 @@ impl ServerHandler for McpService {
                 ));
             }
         };
-        let admission = match context.extensions.get::<StdioAdmission>() {
-            Some(reserved) => reserved.clone().ok_or(Busy),
-            None => Admitted::new(
-                &self.slots,
-                &self.cancellations,
-                prepared(&context.extensions).unwrap_or_default(),
-                (
-                    subject
-                        .as_ref()
-                        .map_or_else(|| "stdio".into(), |s| s.key.clone()),
-                    context.id.clone(),
-                ),
-                context.ct.clone(),
-            ),
-        };
-        let admitted = match admission {
-            Ok(admitted) => admitted,
-            Err(AuthorizationUnavailable) => {
-                return Err(rmcp::ErrorData::internal_error(
-                    "authorization_unavailable",
-                    None,
-                ));
+        let (admitted, timing) = match context.extensions.get::<StdioAdmission>() {
+            Some(reserved) => {
+                let admitted = match reserved.clone().ok_or(Busy) {
+                    Ok(admitted) => admitted,
+                    Err(code) => return tool_response(format_error(self.mcp_format, code, None)),
+                };
+                let timing = call.timing(arrived, admitted.token.clone());
+                (admitted, timing)
             }
-            Err(code) => return tool_response(format_error(self.mcp_format, code, None)),
+            None => {
+                let timing = call.timing(arrived, context.ct.clone());
+                let admitted = match self
+                    .admit_http_mcp(
+                        subject.as_ref().map(|s| s.key.as_str()),
+                        context.id.clone(),
+                        prepared(&context.extensions).unwrap_or_default(),
+                        &timing,
+                    )
+                    .await
+                {
+                    Ok(admitted) => admitted,
+                    Err(AuthorizationUnavailable) => {
+                        return Err(rmcp::ErrorData::internal_error(
+                            "authorization_unavailable",
+                            None,
+                        ));
+                    }
+                    Err(code) => return tool_response(format_error(self.mcp_format, code, None)),
+                };
+                (admitted, timing)
+            }
         };
         let id_bytes = if matches!(call, ToolCall::Aggregate(_)) {
             fyrr_core::limits::json_len(&context.id, fyrr_core::limits::Json::Compact)
@@ -238,7 +245,6 @@ impl ServerHandler for McpService {
             0
         };
         let tool = call.name();
-        let timing = call.timing(arrived, admitted.token.clone());
         let access = subject.map_or(RequestAccess::Stdio, RequestAccess::Authenticated);
         let result = match self.mcp_format {
             format @ (fyrr_core::config::McpFormat::Structured

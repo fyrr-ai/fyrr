@@ -8,8 +8,12 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// A connection is HTTP/1 and serves one request at a time, so this also
-/// bounds the requests in flight.
+/// bounds the requests in flight on admin and metrics listeners.
 const MAX_CONNECTIONS: usize = 64;
+/// Reader HTTP listener connection cap: accommodates `CONCURRENCY_MAX = 64`
+/// (`128` admitted + `64` namespace waiters = `192`) while leaving headroom
+/// for `/readyz`, `notifications/cancelled`, and other namespaces.
+pub(crate) const READER_MAX_CONNECTIONS: usize = 256;
 pub(crate) const MAX_HEADERS: usize = 64;
 pub(crate) const MAX_HEADER_BYTES: usize = 32 * 1024;
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,11 +68,24 @@ pub async fn serve(
     router: Router,
     stop: CancellationToken,
 ) {
-    serve_from(
+    serve_with_limit(name, listener, router, stop, MAX_CONNECTIONS).await;
+}
+
+/// [`serve`] with an explicit active-connection limit.
+pub(crate) async fn serve_with_limit(
+    name: &'static str,
+    listener: tokio::net::TcpListener,
+    router: Router,
+    stop: CancellationToken,
+    max_connections: usize,
+) {
+    serve_bounded(
         name,
         move |cx| listener.poll_accept(cx).map_ok(|(socket, _)| socket),
         router,
         stop,
+        max_connections,
+        DRAIN_TIMEOUT,
     )
     .await;
 }
