@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import quote
 
 from .._http import MAX_ENTRIES
+from ..consistency import consistent_read
 from .client import Client
 from .config import RepositoryScope
 from .feeds import Repository
@@ -85,10 +86,16 @@ class Tree:
         self.client = client
 
     def head(self, repo: Repository, scope: RepositoryScope) -> str:
-        body = self.client.get(repo.path + "/branches/" + quote(scope.branch, safe=""))
-        if body.get("name") != scope.branch or not isinstance(body.get("commit"), dict):
-            raise ValueError("github_branch_invalid")
-        return sha(body["commit"].get("sha"))
+        """The branch's commit. Two answers in a row must agree on it, as one can come from
+        a replica that is behind."""
+
+        def read() -> str:
+            body = self.client.get(repo.path + "/branches/" + quote(scope.branch, safe=""))
+            if body.get("name") != scope.branch or not isinstance(body.get("commit"), dict):
+                raise ValueError("github_branch_invalid")
+            return sha(body["commit"].get("sha"))
+
+        return consistent_read(read, error="github_branch_unstable")
 
     def files(self, repo: Repository, scope: RepositoryScope, commit: str):
         body = self.client.get(repo.path + "/git/commits/" + commit)

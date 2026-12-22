@@ -133,7 +133,10 @@ GitHub pages the collaborator list by offset, so a change between two pages
 shifts it. The connector reads each list whole, again and again, and takes it
 once two reads in a row agree. If no two of four reads agree, the list kept
 changing and the permission pass fails with `github_acl_snapshot_unstable`;
-the grants of the last good pass stay.
+the grants of the last good pass stay. The lists are read so before the
+documents are listed, and once more after it, or up to four times if they
+changed: a collaborator who joins in between can read the documents with the
+next pass, one who leaves is gone with this one.
 
 No `grp:` grants are emitted; teams are expanded to their effective
 members. The member snapshot lists every observed reader as

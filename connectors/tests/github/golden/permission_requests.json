@@ -32,6 +32,24 @@
   ],
   [
    "GET",
+   "/repos/synthetic/repo-1/collaborators",
+   {
+    "affiliation": "all",
+    "per_page": "100",
+    "page": "1"
+   }
+  ],
+  [
+   "GET",
+   "/repos/synthetic/repo-1/collaborators",
+   {
+    "affiliation": "all",
+    "per_page": "100",
+    "page": "1"
+   }
+  ],
+  [
+   "GET",
    "/repos/synthetic/repo-1/issues",
    {
     "state": "all",
@@ -48,32 +66,7 @@
   ],
   [
    "GET",
-   "/repos/synthetic/repo-1/issues/1",
-   {}
-  ],
-  [
-   "GET",
-   "/repositories/1",
-   {}
-  ],
-  [
-   "GET",
-   "/repos/synthetic/repo-1/pulls/2",
-   {}
-  ],
-  [
-   "GET",
-   "/repositories/1",
-   {}
-  ],
-  [
-   "GET",
-   "/repos/synthetic/repo-1/pulls/2",
-   {}
-  ],
-  [
-   "GET",
-   "/repositories/1",
+   "/repos/synthetic/repo-1/branches/main",
    {}
   ],
   [
@@ -95,32 +88,13 @@
   ],
   [
    "GET",
-   "/repos/synthetic/repo-1/branches/main",
-   {}
-  ],
-  [
-   "GET",
    "/repositories/1",
-   {}
-  ],
-  [
-   "GET",
-   "/repos/synthetic/repo-1/branches/main",
    {}
   ],
   [
    "GET",
    "/installation/repositories",
    {
-    "per_page": "100",
-    "page": "1"
-   }
-  ],
-  [
-   "GET",
-   "/repos/synthetic/repo-1/collaborators",
-   {
-    "affiliation": "all",
     "per_page": "100",
     "page": "1"
    }
@@ -178,6 +152,24 @@
   ],
   [
    "GET",
+   "/repos/synthetic/repo-1/collaborators",
+   {
+    "affiliation": "all",
+    "per_page": "100",
+    "page": "1"
+   }
+  ],
+  [
+   "GET",
+   "/repos/synthetic/repo-1/collaborators",
+   {
+    "affiliation": "all",
+    "per_page": "100",
+    "page": "1"
+   }
+  ],
+  [
+   "GET",
    "/repos/synthetic/repo-1/issues",
    {
     "state": "all",
@@ -194,32 +186,7 @@
   ],
   [
    "GET",
-   "/repos/synthetic/repo-1/issues/1",
-   {}
-  ],
-  [
-   "GET",
-   "/repositories/1",
-   {}
-  ],
-  [
-   "GET",
-   "/repos/synthetic/repo-1/pulls/2",
-   {}
-  ],
-  [
-   "GET",
-   "/repositories/1",
-   {}
-  ],
-  [
-   "GET",
-   "/repos/synthetic/repo-1/pulls/2",
-   {}
-  ],
-  [
-   "GET",
-   "/repositories/1",
+   "/repos/synthetic/repo-1/branches/main",
    {}
   ],
   [
@@ -241,32 +208,13 @@
   ],
   [
    "GET",
-   "/repos/synthetic/repo-1/branches/main",
-   {}
-  ],
-  [
-   "GET",
    "/repositories/1",
-   {}
-  ],
-  [
-   "GET",
-   "/repos/synthetic/repo-1/branches/main",
    {}
   ],
   [
    "GET",
    "/installation/repositories",
    {
-    "per_page": "100",
-    "page": "1"
-   }
-  ],
-  [
-   "GET",
-   "/repos/synthetic/repo-1/collaborators",
-   {
-    "affiliation": "all",
     "per_page": "100",
     "page": "1"
    }

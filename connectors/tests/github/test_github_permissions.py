@@ -88,6 +88,8 @@ def test_sync_content_makes_no_permission_statement(github, index):
     github.topic()
     github.branch(1, {"notes.md": "Notes."})
     changes = index.sync()
+    # The feed does not name the ID of a pull request that content has not read yet.
+    github.topic(kind="pr", number=2)
     assert len(changes) == 2
     assert all(
         change["readers"] == []
@@ -163,34 +165,29 @@ def test_revoked_collaborator_and_removed_repo_get_empty_grant(github, index):
 
 
 @pytest.mark.parametrize("status", [404, 410])
-@pytest.mark.parametrize("deleted", ["before", "between-two-reads"])
-def test_an_issue_found_gone_is_bound_to_nobody(github, index, status, deleted):
+def test_an_issue_found_gone_is_bound_to_nobody(github, index, status):
     """The issue is deleted before its document is. A collaborator who joins
-    now reads the others, also one the pass did not look at. An edit during the
-    pass lists the issue twice: the last read counts."""
+    now reads the others, also one the pass did not look at. The number of the
+    issue is a pull request's in the other repository."""
+    github.repo(2)
+    github.collaborator(2, 43)
+    index.scope = {"repositories": [{"id": 2, "branch": "main"}, {"id": 1, "branch": "main"}]}
+    github.branch(2, {})
     for number in (1, 2):
         github.topic(number=number)
     github.topic(kind="pr", number=3)
-    kept, gone, unread = sorted(index.sync())
+    github.topic(repo_id=2, kind="pr", number=2)
+    kept, gone, unread, other = sorted(index.sync())
     index.mode = "sync"
-    index.scope["repositories"][0]["pull_requests"] = False
+    index.scope["repositories"][1]["pull_requests"] = False
     github.collaborator(1, 41)
     (before,) = (
         d for batch in index.run("permissions") for d in batch.documents if d.root_id == gone
     )
-    issue = "/repos/synthetic/repo-1/issues/2"
-
-    def delete():
-        github.topic(number=2, body="Edited.")
-        github.fail(issue, status, times=1000)
-
-    if deleted == "before":
-        delete()
-    else:
-        github.after(lambda method, path, params: path == issue, delete)
+    del github.topics[1, "issue", 2]
+    github.fail("/repos/synthetic/repo-1/issues/2", status, times=1000)
     github.collaborator(1, 42)
     batches = list(index.run("permissions"))
-    assert not github._hooks
     readers = {g.container_id: g.readers for batch in batches for g in batch.container_grants}
     documents = {d.root_id: d for batch in batches for d in batch.documents}
     assert {
@@ -200,8 +197,28 @@ def test_an_issue_found_gone_is_bound_to_nobody(github, index, status, deleted):
         kept: ["usr:github.com:41", "usr:github.com:42"],
         gone: [],
         unread: ["usr:github.com:41", "usr:github.com:42"],
+        other: ["usr:github.com:43"],
     }
     assert documents[gone].permission_revision != before.permission_revision
+
+
+def test_who_joins_while_the_documents_are_listed_waits_for_the_next_read(github, index):
+    """The issue moves to another repository right after the feed names it. Who joins the
+    first one then never could read the issue; who leaves is gone at once."""
+    github.topic()
+    index.sync()
+    index.mode = "sync"
+    for user in (41, 43):
+        github.collaborator(1, user)
+
+    def move():
+        del github.topics[1, "issue", 1]
+        github.acls[1].pop()
+        github.collaborator(1, 42)
+
+    github.after(lambda method, path, params: path.endswith("/repo-1/issues"), move)
+    assert grants(index)["github:repo:1"].readers == ("usr:github.com:41",)
+    assert grants(index)["github:repo:1"].readers == ("usr:github.com:41", "usr:github.com:42")
 
 
 def test_authorization_frames_are_bounded_before_first_yield(github, index):
@@ -304,6 +321,21 @@ def test_a_collaborator_list_that_changes_while_paged_is_read_again(github, inde
     )
 
 
+def test_a_collaborator_list_that_changes_after_the_listing_has_four_reads(github, index):
+    """One leaves while the documents are listed, and one during each of three reads."""
+    index.mode = "sync"
+    for user in range(7, 13):
+        github.collaborator(1, user)
+
+    def leave():
+        github.acls[1].pop()
+        if len(github.acls[1]) > 2:
+            _after_first_page(github, leave)
+
+    github.after(lambda method, path, params: path.endswith("/repo-1/issues"), leave)
+    assert grants(index)["github:repo:1"].readers == ("usr:github.com:7", "usr:github.com:8")
+
+
 def test_a_collaborator_list_that_never_holds_fails_the_read(github, index):
     index.mode = "sync"
     for user in (7, 8, 9):
@@ -324,9 +356,8 @@ def test_a_collaborator_list_that_never_holds_fails_the_read(github, index):
 
 
 def test_a_removed_collaborator_is_gone_from_the_next_run_read_as_before(github, index):
-    """The permission feed reads what it read before content reads were cut
-    (#764), in the same order: the requests of both runs are pinned from
-    that code. Rewrite with FYRR_UPDATE_GOLDEN=1 only for a reviewed change."""
+    """The requests of both runs are pinned: neither reads a conversation that the feed
+    lists. Rewrite with FYRR_UPDATE_GOLDEN=1 only for a reviewed change."""
     import json
     import os
     from pathlib import Path

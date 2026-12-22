@@ -8,7 +8,6 @@ import re
 import time
 from collections.abc import Iterator
 from dataclasses import replace
-from functools import partial
 
 from .._http import MAX_ENTRIES
 from ..arrow import (
@@ -30,12 +29,11 @@ from ..connector import (
     PrincipalBatch,
     SyncKind,
 )
-from ..consistency import consistent_read
 from ..validate import ContractViolation
 from . import conversation, render
 from .auth import AppAuth
-from .client import Client, ResponseLimit
-from .config import RepositoryScope, Scope, Settings
+from .client import Client, ResponseLimit, number, object_id
+from .config import Scope, Settings
 from .feeds import (
     ConversationRef,
     Cursor,
@@ -45,9 +43,10 @@ from .feeds import (
     comment_hints,
     conversations,
     inventory,
+    listed,
     refresh_budget,
 )
-from .permissions import AccessSnapshot, container
+from .permissions import AccessSnapshot, collaborators, container
 from .tree import Tree
 
 QUARANTINE = (Section(text="\0"),)
@@ -245,11 +244,8 @@ class GitHub(Connector[Settings, Scope]):
             )
             commit = None
             if item.prose or item.code:
-                # All is read at this commit: a push meanwhile is for the next run. Two answers
-                # in a row must agree on it, as one can come from a replica that is behind.
-                commit = consistent_read(
-                    partial(self.tree.head, repo, item), error="github_branch_unstable"
-                )
+                # All is read at this commit: a push meanwhile is for the next run.
+                commit = self.tree.head(repo, item)
                 files = list(self.tree.files(repo, item, commit))
                 current = {ref.root for ref in files}
                 repository_revision = hashlib.sha256(
@@ -320,33 +316,29 @@ class GitHub(Connector[Settings, Scope]):
             state.observed.add(item.id)
         yield flush(state.encode())
 
-    def _ids(self, repo: Repository, item: RepositoryScope, roots: set[str]):
-        for ref in conversations(self.client, repo, item, None):
-            # Canonical binding is checked even when no body is needed. An edit
-            # during the pass lists a conversation again: its last read counts.
-            if conversation.find(self, repo, ref) is not None:
-                roots.add(ref.root)
-            else:
-                roots.discard(ref.root)
-        if item.prose or item.code:
-            commit = self.tree.head(repo, item)
-            self._listing_heads[item.id] = commit
-            roots.update(file.root for file in self.tree.files(repo, item, commit))
-            if self.tree.head(repo, item) != commit:
-                raise ValueError("github_branch_moved_during_listing")
-
     def _listing_ids(self, observed: set[int] | None = None) -> set[str]:
         self._missing_roots(observed or set())
         roots: set[str] = set()
-        self._listing_heads: dict[int, str] = {}
         # Known roots this pass read and found gone.
         self._gone: set[str] = set()
         for item in self.scope.repositories:
             if item.id not in self.repos:
                 continue
             repo = self.repos[item.id]
-            self._ids(repo, item, roots)
-            # Offset pagination can miss an old object as updates reorder it.
+            # The feed does not give the ID of a pull request: a known one is found by its
+            # number, one that content has not read yet is left out.
+            pulls: set[int] = set()
+            for entry in listed(self.client, repo, item, None):
+                ordinal = number(entry.get("number"))
+                if "pull_request" in entry:
+                    pulls.add(ordinal)
+                else:
+                    issue = ConversationRef(repo.id, FeedKind.ISSUE, object_id(entry), ordinal)
+                    roots.add(issue.root)
+            if item.prose or item.code:
+                commit = self.tree.head(repo, item)
+                roots.update(file.root for file in self.tree.files(repo, item, commit))
+            # What the feed does not list is gone only if GitHub says so when asked for it.
             for root in self.known:
                 ref = ConversationRef.decode(root)
                 if ref is None or ref.repo_id != item.id or root in roots:
@@ -356,7 +348,7 @@ class GitHub(Connector[Settings, Scope]):
                     or (ref.kind == FeedKind.PR and item.pull_requests)
                 ):
                     continue
-                if conversation.find(self, repo, ref) is not None:
+                if ref.number in pulls or conversation.find(self, repo, ref):
                     roots.add(root)
                 else:
                     self._gone.add(root)
@@ -365,14 +357,6 @@ class GitHub(Connector[Settings, Scope]):
                 raise ValueError("github_repository_moved_during_listing")
             if len(roots) > MAX_ENTRIES:
                 raise ValueError("github_listing_limit")
-        for item in self.scope.repositories:
-            # Check earlier repositories again after the later ones were read.
-            if (
-                item.id in self.repos
-                and (item.prose or item.code)
-                and self.tree.head(self.repos[item.id], item) != self._listing_heads[item.id]
-            ):
-                raise ValueError("github_branch_moved_during_listing")
         if inventory(self.client) != self.installed:
             raise ValueError("github_inventory_changed_during_listing")
         return roots
@@ -391,8 +375,9 @@ class GitHub(Connector[Settings, Scope]):
         self._missing_roots(state.observed)
         # Every required inventory, catalog, negative check and ACL read must
         # finish before the first permission batch is yielded.
+        before = {repo.id: collaborators(self.client, repo) for repo in self.repos.values()}
         roots = self._listing_ids(state.observed) | set(self.known)
-        access = AccessSnapshot.read(self.client, self.repos)
+        access = AccessSnapshot.read(self.client, self.repos, before)
         configured = {repo.id for repo in self.scope.repositories}
         repository_ids = configured | {int(root.split(":")[2]) for root in roots}
         grants = []
