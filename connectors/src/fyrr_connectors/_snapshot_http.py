@@ -7,7 +7,10 @@ from . import _http
 
 
 @contextmanager
-def client(origin, headers):
+def client(origin, headers, *, quota=None):
+    """`quota`: the context of a source whose API has a quota per minute. With fixed readers a
+    request waits for it. A permissions run that waits for one reader would hold up the
+    revocations of the others."""
     origin = origin.rstrip("/")
     url = urlsplit(origin)
     if (
@@ -26,15 +29,16 @@ def client(origin, headers):
     with _http.session(headers) as session:
         # Keep proxy and CA settings, but never let .netrc supply or replace credentials.
         session.auth = lambda request: request
-        yield _Client(session, origin)
+        yield _Client(session, origin, quota is not None and quota.permissions == "fixed")
 
 
 class _Client:
     """Access tokens stay on trusted API origins. Only read operations may be retried."""
 
-    def __init__(self, session, origin):
+    def __init__(self, session, origin, quota):
         self.session = session
         self.origin = origin
+        self.quota = quota
         self.pages = 0
 
     def get(self, path, *, params, rate_limit_wait=None):
@@ -60,7 +64,9 @@ class _Client:
                 and "Retry-After" not in response.headers
             ):
                 response.headers["Retry-After"] = str(rate_limit_wait(response.headers))
-            data = _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
+            data = _http.json_response(
+                response, _retry, ValueError, _http.MAX_RESPONSE, quota=self.quota
+            )
             if isinstance(data, _http.Retry):
                 return data
             return data, response.headers

@@ -153,6 +153,12 @@ Common rules for every source:
   issue whose comment restrictions changed as well leaves the index.
 - A document whose URL is over 4,096 bytes, as a long file path can be, is
   skipped, and removed if it was indexed before: no citation can hold it.
+- The `gmail`, `google-calendar`, `google-chat` and `miro` APIs have a quota
+  per minute, and their refusal need not have a `Retry-After`. With
+  `permissions = "fixed"` the connector repeats such a request up to five
+  times within about two minutes. With `permissions = "sync"` it does not: a
+  permissions run publishes its revocations when it ends, so waiting for one
+  reader would hold up those of the others.
 - A failed permission scan keeps the previous grants. For
   [Notion](notion.md#checking-each-readers-access),
   [Jira Data Center](jira-dc.md#synchronized-access),

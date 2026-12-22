@@ -54,7 +54,8 @@ def chat(monkeypatch):
                 or query != {"showDeleted": ["false"], "pageSize": ["100"]}
             ):
                 return self.send_json(400, {})
-            self.send_json(200, last if token else first)
+            page = last if token else first
+            self.send_json(429 if page.pop("limited", False) else 200, page)
 
     with Serving(Handler) as server:
         settings = {"api_endpoint": server.endpoint, "access_token": {"env": "FYRR_TEST_CHAT"}}
@@ -67,7 +68,7 @@ def fixed(settings, kind="reconcile"):
     ).documents[-1]["body"]
 
 
-def test_space_messages(chat):
+def test_space_messages(chat, monkeypatch):
     settings, views, _ = chat
     _, first, _ = views["Bearer synthetic"]
     first["messages"] = [
@@ -93,8 +94,11 @@ def test_space_messages(chat):
         "updated_at": MESSAGE["lastUpdateTime"],
         "labels": [],
     }
+    waits: list[float] = []
+    monkeypatch.setattr("time.sleep", waits.append)
+    first["limited"] = True
     result = fixed(settings)
-    assert result["complete"] and result["root_ids"] == [message["root_id"]]
+    assert result["complete"] and result["root_ids"] == [message["root_id"]] and waits == [4]
     first.clear()
     assert fixed(settings)["root_ids"] == []
 

@@ -42,7 +42,8 @@ def miro(monkeypatch):
                 or cursor not in ([], ["a+b"])
             ):
                 return self.send_json(400, {})
-            self.send_json(200, views[auth][int(bool(cursor))])
+            page = views[auth][int(bool(cursor))]
+            self.send_json(429 if page.pop("limited", False) else 200, page)
 
     with Serving(Handler) as server:
         yield (
@@ -60,7 +61,7 @@ def fixed(settings, kind="reconcile"):
     return result.documents[-1]["body"]
 
 
-def test_board_items(miro):
+def test_board_items(miro, monkeypatch):
     settings, views, _ = miro
     first, last = views["Bearer synthetic"]
     items = [
@@ -94,8 +95,11 @@ def test_board_items(miro):
     assert frame["sections"] == [{"text": "Návrh"}]
     assert shape["sections"] == [{"text": "Shape\n\nTým & 東京 🦊"}]
     assert label["sections"] == [{"text": "Text\n\nTým & 東京 🦊"}]
+    waits: list[float] = []
+    monkeypatch.setattr("time.sleep", waits.append)
+    last["limited"] = True
     result = fixed(settings)
-    assert result["complete"] and len(result["root_ids"]) == 5
+    assert result["complete"] and len(result["root_ids"]) == 5 and waits == [4]
 
 
 def test_invalid_item(miro):

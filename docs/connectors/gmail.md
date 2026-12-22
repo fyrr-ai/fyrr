@@ -62,16 +62,29 @@ Metadata includes a Gmail link and the message's
 [`internalDate`](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages)
 as `updated_at`. The root ID is `gmail:<lowercase account>:<message ID>`.
 
-Use a small, dedicated label. Avoid a busy `INBOX`. Each scan with one
-token has a limit of **10,000 HTTP requests**, including retries. For
-`N > 0` listed messages, full pages of 100 IDs except the last and no
-retries, the scan uses `2 + ceil(N / 100) + N` requests. It checks the
-account and label, lists IDs and reads each full message. That allows
-at most **9,899 messages**. Short pages or retries reduce the limit.
-An empty label still takes one list request after the two checks.
+Use a small, dedicated label of at most about **1,000 messages**. Avoid a
+busy `INBOX`. Gmail allows each user
+[6,000 quota units per minute](https://developers.google.com/workspace/gmail/api/guides/quotas)
+and a full message costs 60, so one pass reads about 100 messages per
+minute. When the quota is used up, Gmail answers 403 with the reason
+`userRateLimitExceeded` or `rateLimitExceeded`. With fixed readers the
+connector [waits for it](README.md#shared-configuration). Any other 403
+fails the scan.
 
-The scan fails if it exceeds the limit, the label is missing, the account
-or message does not match, an ID repeats or a page is malformed. Pagination
+A pass over 1,000 messages takes about 11 minutes. Reconciliation and a
+content sync with a pending deletion make two passes. `fyrr writer sync` and
+`fyrr writer serve` stop a worker after `--timeout`, by default 10 minutes,
+enough to read about 900 messages in all passes together. A stopped run
+starts again from the first message. Raise `--timeout` for a label of more
+than about 200 messages.
+
+Each pass with one token also has a limit of 10,000 HTTP requests,
+including retries. It checks the account and label, lists IDs in pages of
+up to 100 and reads each full message. An empty label still takes one list
+request after the two checks.
+
+The scan fails if it exceeds the request limit, the label is missing, the
+account or message does not match, an ID repeats or a page is malformed. Pagination
 follows the returned page tokens. The result count is an estimate. An empty
 label needs an explicit zero estimate and no continuation. Content sync
 deletes missing messages only after two scans agree on the remaining IDs.
@@ -102,7 +115,11 @@ If you cannot obtain reader-specific credentials, use fixed readers with
 an explicitly approved audience.
 
 With profiles, permissions and members each make two passes over the primary
-and reader mailboxes. Both passes must agree. Each grant requires the same
+and reader mailboxes. Both passes must agree. The connector does not wait for
+a used-up quota here, and all tokens for one mailbox from one Google Cloud
+project share it. Keep the label to about 10 messages with one reader profile
+or 5 with three, so that a content sync, a permissions and a members run fit
+into one minute. Each grant requires the same
 message text and metadata for the reader, the primary token and the indexed
 revision. A failed reader scan excludes that reader from the whole result.
 Only readers with a matching message appear as members. An empty profile

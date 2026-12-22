@@ -2,7 +2,7 @@
 
 from base64 import urlsafe_b64encode
 from dataclasses import asdict
-from itertools import product
+from itertools import product, repeat
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -25,6 +25,10 @@ def _part(kind, value, **extra):
         "body": {"size": len(data), "data": urlsafe_b64encode(data).decode().rstrip("=")},
         **extra,
     }
+
+
+def _quota(reason):
+    return {"error": {"code": 403, "errors": [{"domain": "usageLimits", "reason": reason}]}}
 
 
 @pytest.fixture
@@ -90,7 +94,7 @@ def gmail(monkeypatch):
             view = views.get(self.headers.get("Authorization"), {})
             if path not in view or query != expected:
                 return self.send_json(400, {})
-            self.send_json(200, view[path])
+            self.send_json(*(next(view.get("refusals", iter(())), None) or (200, view[path])))
 
     with Serving(Handler) as server:
         settings = {"access_token": {"env": "FYRR_GMAIL_TOKEN"}, "api_endpoint": server.endpoint}
@@ -185,6 +189,36 @@ def test_incomplete_listing_fails(gmail, path, response, error):
         sync("reconcile")
 
 
+@pytest.mark.parametrize(
+    ("refusals", "waited", "error"),
+    [
+        ([(403, _quota("userRateLimitExceeded"))] * 5, [4, 8, 16, 32, 64], None),
+        ([(403, _quota("rateLimitExceeded")), (429, {})], [4, 8], None),
+        ([(403, _quota("userRateLimitExceeded"))] * 6, [4, 8, 16, 32, 64], "rate_limited"),
+        ([(429, {}, {"Retry-After": "7"})], [7], None),
+        ([(429, {}, {"Retry-After": "soon"})], [], "rate_header_invalid"),
+        ([(429, {}, {"Retry-After": ""})], [], "rate_header_invalid"),
+        ([(403, _quota("rateLimitExceeded"), {"Retry-After": "180"})], [], "http_failure"),
+        ([(403, _quota("dailyLimitExceeded"))], [], "http_failure"),
+        ([(403, b"denied")], [], "http_failure"),
+        ([(403, b'{"error":', {"Content-Length": "150"})], [], "http_failure"),
+    ],
+)
+def test_a_used_up_quota_waits_and_other_refusals_are_final(
+    gmail, monkeypatch, refusals, waited, error
+):
+    sync, responses, *_ = gmail
+    waits = []
+    monkeypatch.setattr("time.sleep", waits.append)
+    responses["refusals"] = iter(refusals)
+    if error is None:
+        assert len(sync("content").documents[0]["body"]["changes"]) == 2
+    else:
+        with pytest.raises(ValueError, match=f"^{error}$"):
+            sync("content")
+    assert waits == waited and next(responses["refusals"], None) is None
+
+
 def test_explicit_scope():
     for account, label in [
         ("me", LABEL),
@@ -226,6 +260,7 @@ def test_reader_revisions(gmail, monkeypatch):
         "changed": {**primary, "messages/ca11": changed},
         "foreign": {**primary, "profile": {"emailAddress": "other@example.org"}},
         "partial": {**primary, TOKEN: {}},
+        "limited": {**primary, "refusals": repeat((403, _quota("rateLimitExceeded")))},
         "unreadable": {
             **primary,
             "messages/ca11": {
@@ -250,6 +285,8 @@ def test_reader_revisions(gmail, monkeypatch):
         )
         revisions[version] = {r["root_id"]: r["source_revision"] for r in rows}
 
+    waits: list[float] = []
+    monkeypatch.setattr("time.sleep", waits.append)
     first, second = [f"gmail:{ACCOUNT}:ca11", f"gmail:{ACCOUNT}:ca12"]
     assert revisions["original"][first] != revisions["changed"][first]
     views["Bearer bob"] = primary
@@ -263,7 +300,7 @@ def test_reader_revisions(gmail, monkeypatch):
             expected = tuple(
                 f"usr:profile:mail:{user}"
                 for user, state in (("alice", alice), ("bob", "original"))
-                if state not in ("foreign", "partial")
+                if state not in ("foreign", "partial", "limited")
                 and (grant.root_id == second or state == main == indexed)
             )
             assert grant.readers == expected
@@ -286,9 +323,12 @@ def test_reader_revisions(gmail, monkeypatch):
         patch.setitem(profiles[0], "access_token", settings["access_token"])
         with pytest.raises(ConfigError, match="dedicated token"):
             scan(known)
-    views["Bearer test-token"] = states["partial"]
-    with pytest.raises(ValueError, match="gmail_page_invalid"):
-        list(scan(known).content(None))
+    for state, error in (("partial", "gmail_page_invalid"), ("limited", "http_failure")):
+        views["Bearer test-token"] = states[state]
+        with pytest.raises(ValueError, match=error):
+            list(scan(known).content(None))
+    # Waiting for a quota would hold up the revocations of the other readers.
+    assert not waits
     views["Bearer test-token"] = {**primary, "messages": {"resultSizeEstimate": 0}}
     assert all(not g.readers for g in next(scan(known).permissions(None)).documents)
     deleted = next(scan(known).content(None)).changes.to_pylist()
