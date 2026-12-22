@@ -678,8 +678,9 @@ impl PreparedReader {
         .then(|| self.generation.publication.indexes.clone());
 
         // Resolve vectors and authorization predicates up front in request
-        // order before running lexical-only arms concurrently with dense or
-        // hybrid arms. Concurrent execution returns whichever lane fails first.
+        // order before running lexical-only arms concurrently with vector-only
+        // arms (and hybrid arms sequentially afterwards). Concurrent execution
+        // returns whichever lane fails first.
         let fused_sub_queries = args.members.fusion.is_some();
         let mut lexical_only_arms = Vec::new();
         let mut vector_only_arms = Vec::new();

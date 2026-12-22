@@ -639,7 +639,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
             .unwrap()
             .expect("warm floor path taken at window 51");
     assert_eq!(warm_51.len(), 51);
-    let (warm_cand, warm_fetched, _, _) = PreparedReader::lexical_lane(
+    let (warm_cand, warm_fetched, _, warm_widened) = PreparedReader::lexical_lane(
         &dataset,
         (&eligible, true),
         None,
@@ -652,7 +652,11 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
     .unwrap()
     .keys()
     .unwrap();
-    assert_eq!(warm_fetched, 51);
+    // Window 51 runs via `warm_matches`, then widens to 204 across the 200-way tie.
+    assert_eq!(
+        (warm_cand.len(), warm_fetched, warm_widened),
+        (50, 255, true)
+    );
     let cold_cand = PreparedReader::lexical_lane(
         &dataset,
         (&eligible, true),
