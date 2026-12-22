@@ -40,6 +40,28 @@ struct ManifestFiles {
     by_path: HashMap<String, Arc<Blob>>,
     // Leases and sparse files address the same entries by native blob name.
     by_name: BTreeMap<String, Arc<Blob>>,
+    /// Stable process-local identity of this publication's pin scope.
+    owner_id: u64,
+    /// Active cross-process `MirrorLease` pins held on this exact manifest.
+    /// Descriptors are cached only while at least one pin is active on this
+    /// manifest and are evicted before its final pin closes the kernel flock.
+    active_pins: AtomicUsize,
+    /// Shared per-directory epoch used to evict this scope on release or drop.
+    cache_epoch: Arc<AtomicU64>,
+}
+
+impl ManifestFiles {
+    fn release_pin(&self) {
+        if self.active_pins.fetch_sub(1, Ordering::SeqCst) == 1 {
+            OpenBlobs::shared().evict_owner(self.owner_id, &self.cache_epoch);
+        }
+    }
+}
+
+impl Drop for ManifestFiles {
+    fn drop(&mut self) {
+        OpenBlobs::shared().evict_owner(self.owner_id, &self.cache_epoch);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +138,8 @@ struct MirrorTestHooks {
     download_polls: Arc<AtomicU64>,
     /// Number of `pread` calls on `.sparse` files in `read_span`, for tests.
     sparse_reads: Arc<AtomicU64>,
+    /// Number of `open(2)` calls in `open_verified_blob`, for tests.
+    blob_opens: Arc<AtomicU64>,
 }
 
 /// The state every handle on one mirror shares.
@@ -153,6 +177,326 @@ struct Shared {
     /// while one runs, so that its copies do not take the bandwidth and the
     /// disk the request reads from.
     requests: AtomicUsize,
+    /// Per-directory invalidation epoch shared by every `Shared` pointing at
+    /// `directory` so evictions in unrelated namespaces never abort caching here.
+    cache_epoch: Arc<AtomicU64>,
+}
+
+impl Shared {
+    fn next_owner_id() -> u64 {
+        static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BlobKey {
+    owner: u64,
+    path: PathBuf,
+}
+
+trait BlobKeyRef {
+    fn parts(&self) -> (u64, &std::path::Path);
+}
+
+impl BlobKeyRef for BlobKey {
+    fn parts(&self) -> (u64, &std::path::Path) {
+        (self.owner, &self.path)
+    }
+}
+
+impl BlobKeyRef for (u64, &std::path::Path) {
+    fn parts(&self) -> (u64, &std::path::Path) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn BlobKeyRef + 'a> for BlobKey {
+    fn borrow(&self) -> &(dyn BlobKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn BlobKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn BlobKeyRef + '_ {}
+
+impl std::hash::Hash for dyn BlobKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+/// One cached read-only descriptor for a pinned, verified `.blob` file.
+struct OpenBlob {
+    file: Arc<std::fs::File>,
+    fingerprint: CachedFile,
+    digest: Arc<str>,
+    accessed: AtomicBool,
+}
+
+/// Process-wide bounded cache of open verified `.blob` descriptors so warm
+/// `pread` range reads avoid per-read `open`/`close` syscalls without letting
+/// multiple open namespaces exhaust `RLIMIT_NOFILE` or retain deleted blobs.
+struct OpenBlobs {
+    entries: RwLock<crate::lru::Lru<BlobKey, Arc<OpenBlob>>>,
+    dir_epochs: std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<AtomicU64>>>,
+    capacity: usize,
+}
+
+impl OpenBlobs {
+    const MAX_ENTRIES: usize = 256;
+    /// Reserve descriptors for sockets, locks, logs, and transient opens.
+    const FD_HEADROOM: u64 = 256;
+
+    fn capacity_for_nofile(soft_limit: Option<u64>) -> usize {
+        let Some(soft) = soft_limit else {
+            return Self::MAX_ENTRIES;
+        };
+        let usable = soft.saturating_sub(Self::FD_HEADROOM) / 4;
+        usize::try_from(usable.min(Self::MAX_ENTRIES as u64)).unwrap_or(Self::MAX_ENTRIES)
+    }
+
+    fn default_capacity() -> usize {
+        Self::capacity_for_nofile(
+            rustix::process::getrlimit(rustix::process::Resource::Nofile).current,
+        )
+    }
+
+    fn shared() -> &'static Self {
+        static SHARED: std::sync::OnceLock<OpenBlobs> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Self {
+            entries: RwLock::default(),
+            dir_epochs: std::sync::Mutex::default(),
+            capacity: Self::default_capacity(),
+        })
+    }
+
+    fn epoch_for(&self, directory: &std::path::Path) -> Arc<AtomicU64> {
+        let mut epochs = crate::sync::lock(&self.dir_epochs);
+        epochs.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = epochs.get(directory).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(AtomicU64::new(0));
+        epochs.insert(directory.to_path_buf(), Arc::downgrade(&created));
+        created
+    }
+
+    fn bump_dir_epoch(&self, directory: &std::path::Path) {
+        let epochs = crate::sync::lock(&self.dir_epochs);
+        if let Some(epoch) = epochs.get(directory).and_then(std::sync::Weak::upgrade) {
+            epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn get(&self, owner: u64, path: &std::path::Path) -> Option<Arc<OpenBlob>> {
+        if self.capacity == 0 {
+            return None;
+        }
+        let entries = self.entries.read().expect("open blobs lock");
+        let lookup: &(dyn BlobKeyRef + '_) = &(owner, path);
+        let entry = entries.peek(lookup)?.clone();
+        if !entry.accessed.load(Ordering::Relaxed) {
+            entry.accessed.store(true, Ordering::Relaxed);
+        }
+        Some(entry)
+    }
+
+    fn insert_if_current(
+        &self,
+        owner: u64,
+        path: PathBuf,
+        entry: Arc<OpenBlob>,
+        dir_epoch: &AtomicU64,
+        expected_epoch: u64,
+        active_pins: &AtomicUsize,
+    ) {
+        if self.capacity == 0 {
+            return;
+        }
+        let evicted = {
+            let mut entries = self.entries.write().expect("open blobs lock");
+            if dir_epoch.load(Ordering::Acquire) != expected_epoch
+                || active_pins.load(Ordering::Acquire) == 0
+            {
+                return;
+            }
+            // Recheck both the path and open inode under the write lock so a
+            // concurrent unlink or replacement cannot leave a stale FD cached.
+            let still_live = std::fs::symlink_metadata(&path).is_ok_and(|path_meta| {
+                MirrorStore::owned_private_file(&path_meta)
+                    && CachedFile::of(&path_meta) == entry.fingerprint
+            }) && entry
+                .file
+                .metadata()
+                .is_ok_and(|fd_meta| MirrorStore::owned_private_file(&fd_meta));
+            if !still_live {
+                return;
+            }
+            Self::insert_locked(&mut entries, BlobKey { owner, path }, entry, self.capacity)
+        };
+        drop(evicted);
+    }
+
+    fn insert_locked(
+        entries: &mut crate::lru::Lru<BlobKey, Arc<OpenBlob>>,
+        key: BlobKey,
+        entry: Arc<OpenBlob>,
+        cap: usize,
+    ) -> Vec<Arc<OpenBlob>> {
+        let mut evicted = Vec::new();
+        if cap == 0 {
+            return evicted;
+        }
+        if let Some(prev) = entries.remove(&key) {
+            evicted.push(prev);
+        }
+        let limit = entries.len();
+        let mut scans = 0;
+        while entries.len() >= cap {
+            let Some((oldest_key, oldest_val)) =
+                entries.iter().next().map(|(k, v)| (k.clone(), v.clone()))
+            else {
+                break;
+            };
+            entries.pop_oldest();
+            if scans < limit && oldest_val.accessed.swap(false, Ordering::Relaxed) {
+                entries.insert_new(oldest_key, oldest_val);
+                scans += 1;
+            } else {
+                evicted.push(oldest_val);
+            }
+        }
+        entries.insert_new(key, entry);
+        evicted
+    }
+
+    #[cfg(test)]
+    fn insert_with_cap(&self, owner: u64, path: PathBuf, entry: Arc<OpenBlob>, cap: usize) {
+        let evicted = {
+            let mut entries = self.entries.write().expect("open blobs lock");
+            Self::insert_locked(&mut entries, BlobKey { owner, path }, entry, cap)
+        };
+        drop(evicted);
+    }
+
+    fn evict(&self, path: &std::path::Path) {
+        let removed: Vec<_> = {
+            let mut entries = self.entries.write().expect("open blobs lock");
+            if let Some(dir) = path.parent() {
+                self.bump_dir_epoch(dir);
+            }
+            entries
+                .extract_if(|key, _| key.path.as_path() == path)
+                .collect()
+        };
+        drop(removed);
+    }
+
+    fn evict_if_same(&self, owner: u64, path: &std::path::Path, stale: &Arc<OpenBlob>) {
+        let removed = {
+            let mut entries = self.entries.write().expect("open blobs lock");
+            let lookup: &(dyn BlobKeyRef + '_) = &(owner, path);
+            if entries
+                .peek(lookup)
+                .is_some_and(|current| Arc::ptr_eq(current, stale))
+            {
+                if let Some(dir) = path.parent() {
+                    self.bump_dir_epoch(dir);
+                }
+                entries.remove(lookup)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+
+    fn evict_owner(&self, owner: u64, dir_epoch: &AtomicU64) {
+        let removed: Vec<_> = {
+            let mut entries = self.entries.write().expect("open blobs lock");
+            dir_epoch.fetch_add(1, Ordering::AcqRel);
+            entries.extract_if(|key, _| key.owner == owner).collect()
+        };
+        drop(removed);
+    }
+
+    /// Drop any cached descriptor in `directory` whose path or inode is no
+    /// longer a live private blob matching its cached fingerprint.
+    /// Filesystem stats and descriptor closes run outside the global write lock.
+    fn prune(&self, directory: &std::path::Path) {
+        let snapshot: Vec<(BlobKey, Arc<OpenBlob>)> = {
+            let entries = self.entries.read().expect("open blobs lock");
+            entries
+                .iter()
+                .filter(|(key, _)| key.path.starts_with(directory))
+                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .collect()
+        };
+        if snapshot.is_empty() {
+            return;
+        }
+        let stale: Vec<_> = snapshot
+            .into_iter()
+            .filter(|(key, entry)| {
+                let live = std::fs::symlink_metadata(&key.path).is_ok_and(|path_meta| {
+                    MirrorStore::owned_private_file(&path_meta)
+                        && CachedFile::of(&path_meta) == entry.fingerprint
+                }) && entry
+                    .file
+                    .metadata()
+                    .is_ok_and(|fd_meta| MirrorStore::owned_private_file(&fd_meta));
+                !live
+            })
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let mut removed = Vec::with_capacity(stale.len());
+        {
+            let mut entries = self.entries.write().expect("open blobs lock");
+            for (key, candidate) in &stale {
+                let lookup: &(dyn BlobKeyRef + '_) = &(key.owner, key.path.as_path());
+                if entries
+                    .peek(lookup)
+                    .is_some_and(|current| Arc::ptr_eq(current, candidate))
+                    && let Some(entry) = entries.remove(lookup)
+                {
+                    removed.push(entry);
+                }
+            }
+            if !removed.is_empty() {
+                self.bump_dir_epoch(directory);
+            }
+        }
+        drop(removed);
+        drop(stale);
+    }
+
+    #[cfg(test)]
+    fn contains(&self, owner: u64, path: &std::path::Path) -> bool {
+        let lookup: &(dyn BlobKeyRef + '_) = &(owner, path);
+        self.entries
+            .read()
+            .expect("open blobs lock")
+            .peek(lookup)
+            .is_some()
+    }
+
+    #[cfg(test)]
+    fn count_in(&self, directory: &std::path::Path) -> usize {
+        self.entries
+            .read()
+            .expect("open blobs lock")
+            .iter()
+            .filter(|(key, _)| key.path.starts_with(directory))
+            .count()
+    }
 }
 
 /// Holds the next write of a download, or with `publication` its next
@@ -306,9 +650,10 @@ enum Io {
     Hit,
 }
 
-/// A checksum verification memo; changing the local inode or timestamps invalidates it.
+/// A checksum verification memo; changing the local device, inode, or timestamps invalidates it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedFile {
+    dev: u64,
     inode: u64,
     size: u64,
     modified: (i64, i64),
@@ -317,6 +662,7 @@ struct CachedFile {
 impl CachedFile {
     fn of(meta: &std::fs::Metadata) -> Self {
         Self {
+            dev: meta.dev(),
             inode: meta.ino(),
             size: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),
@@ -438,12 +784,13 @@ impl Drop for MirrorRequest {
             // Serialize refcount inspection and close with release() and other
             // request drops, so concurrent final drops cannot miss one another.
             let holder = crate::sync::lock(&self.lease.holder);
-            let final_pin = holder.is_none()
-                && self
-                    .holder
-                    .as_ref()
-                    .is_some_and(|file| Arc::strong_count(file) == 1);
-            drop(self.holder.take());
+            let file = self.holder.take();
+            let final_pin =
+                holder.is_none() && file.as_ref().is_some_and(|f| Arc::strong_count(f) == 1);
+            if final_pin && let Some(files) = &self.lease.mirror.files {
+                files.release_pin();
+            }
+            drop(file);
             final_pin
         };
         if final_pin
@@ -501,9 +848,13 @@ impl MirrorLease {
         self.expiry.cancel();
         let final_pin = {
             let mut holder = crate::sync::lock(&self.holder);
-            holder
-                .take()
-                .is_some_and(|file| Arc::strong_count(&file) == 1)
+            let file = holder.take();
+            let final_pin = file.as_ref().is_some_and(|f| Arc::strong_count(f) == 1);
+            if final_pin && let Some(files) = &self.mirror.files {
+                files.release_pin();
+            }
+            drop(file);
+            final_pin
         };
         // Only sweep once the lease's final kernel flock holder drops: while
         // `MirrorRequest` clones remain, the lease stays locked and its final
@@ -675,6 +1026,7 @@ impl MirrorStore {
         let claims = directory_claims(&directory);
         let reported = ReportedBytes::of(&directory);
         let usage = watch::Usage::of(&directory);
+        let cache_epoch = OpenBlobs::shared().epoch_for(&directory);
         Ok(Self {
             shared: Arc::new(Shared {
                 #[cfg(test)]
@@ -694,6 +1046,7 @@ impl MirrorStore {
                 page_fetches: std::sync::Mutex::default(),
                 next_page_fetch_id: AtomicU64::new(0),
                 requests: AtomicUsize::new(0),
+                cache_epoch,
             }),
             counters: Arc::default(),
             target: None,
@@ -769,7 +1122,13 @@ impl MirrorStore {
             .values()
             .map(|blob| (blob.name().to_owned(), blob.clone()))
             .collect();
-        Some(ManifestFiles { by_path, by_name })
+        Some(ManifestFiles {
+            by_path,
+            by_name,
+            owner_id: Shared::next_owner_id(),
+            active_pins: AtomicUsize::new(0),
+            cache_epoch: self.shared.cache_epoch.clone(),
+        })
     }
 
     fn resolve_blob(&self, prefix: &str, path: &str) -> Option<std::borrow::Cow<'_, Blob>> {
@@ -1146,6 +1505,9 @@ impl MirrorStore {
             .await?;
         let holder = holder?;
         cancel_guard.armed = false;
+        if let Some(files) = &self.files {
+            files.active_pins.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(Arc::new(MirrorLease {
             mirror: self.clone(),
             holder: std::sync::Mutex::new(Some(Arc::new(holder))),
@@ -1246,6 +1608,7 @@ impl MirrorStore {
                 }
                 std::fs::remove_file(&file)?;
             }
+            OpenBlobs::shared().evict(&file);
             Self::remove_partial(&file.with_extension("checksum"))?;
             Self::remove_partial(&file.with_extension("proof"))?;
             self.shared
@@ -1257,6 +1620,7 @@ impl MirrorStore {
         for blob in expired_pages {
             self.remove_pages(&blob)?;
         }
+        OpenBlobs::shared().prune(&self.shared.directory);
         // The gauge follows what is left, not what was last measured.
         let _ = self.used_bytes();
         Ok(())
@@ -1379,12 +1743,69 @@ impl MirrorStore {
                 && self.cached_digest(path, &file).as_deref() == Some(expected.digest.as_str())
         })
     }
+    /// Warm local mirror reads up to this size attempt a non-blocking
+    /// `preadv2(..., RWF_NOWAIT)` directly on the verified descriptor and fall
+    /// back to `spawn_blocking` whenever pages are cold or unsupported.
+    const INLINE_READ_BYTES: usize = 256 * 1024;
+    const INLINE_READ_LIMIT: u64 = Self::INLINE_READ_BYTES as u64;
+    /// Chunk size for off-runtime `spawn_blocking` reads so multi-MiB ranges
+    /// stay a single blocking hop and avoid extra chunk copies.
+    const OFF_RUNTIME_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+    const OFF_RUNTIME_CHUNK_LIMIT: u64 = Self::OFF_RUNTIME_CHUNK_BYTES as u64;
+
+    fn try_read_nowait(file: &std::fs::File, offset: u64, len: usize) -> Option<axum::body::Bytes> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut buf = vec![0u8; len];
+            let mut slice = [std::io::IoSliceMut::new(&mut buf)];
+            match rustix::io::preadv2(file, &mut slice, offset, rustix::io::ReadWriteFlags::NOWAIT)
+            {
+                Ok(read) if read == len => Some(axum::body::Bytes::from(buf)),
+                _ => None,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (file, offset, len);
+            None
+        }
+    }
+
+    fn pinned_scope(&self, path: &std::path::Path) -> Option<&ManifestFiles> {
+        let files = self.files.as_deref()?;
+        if files.active_pins.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?;
+        files.by_name.contains_key(name).then_some(files)
+    }
+
     /// The descriptor returned here is the descriptor whose fingerprint and
     /// page-tree digest were checked against `<stem>.checksum`.
     async fn open_verified_blob(
         &self,
         path: &std::path::Path,
-    ) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata, Arc<str>)>> {
+    ) -> std::io::Result<Option<(Arc<std::fs::File>, std::fs::Metadata, Arc<str>)>> {
+        if let Some(files) = self.pinned_scope(path)
+            && let Some(entry) = OpenBlobs::shared().get(files.owner_id, path)
+        {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata)
+                    if Self::owned_private_file(&metadata)
+                        && CachedFile::of(&metadata) == entry.fingerprint =>
+                {
+                    if let Some(digest) = self.cached_digest(path, &entry.fingerprint)
+                        && digest.as_ref() == entry.digest.as_ref()
+                    {
+                        #[cfg(test)]
+                        self.shared.test.verified_read.wait_once().await;
+                        return Ok(Some((entry.file.clone(), metadata, digest)));
+                    }
+                }
+                _ => OpenBlobs::shared().evict_if_same(files.owner_id, path, &entry),
+            }
+        }
+        let cache_epoch = self.shared.cache_epoch.load(Ordering::Acquire);
         let file = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(
@@ -1392,7 +1813,11 @@ impl MirrorStore {
             )
             .open(path)
         {
-            Ok(file) => file,
+            Ok(file) => {
+                #[cfg(test)]
+                self.shared.test.blob_opens.fetch_add(1, Ordering::SeqCst);
+                file
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
@@ -1422,6 +1847,22 @@ impl MirrorStore {
                 digest
             }
         };
+        let file = Arc::new(file);
+        if let Some(files) = self.pinned_scope(path) {
+            OpenBlobs::shared().insert_if_current(
+                files.owner_id,
+                path.to_owned(),
+                Arc::new(OpenBlob {
+                    file: file.clone(),
+                    fingerprint,
+                    digest: digest.clone(),
+                    accessed: AtomicBool::new(false),
+                }),
+                &self.shared.cache_epoch,
+                cache_epoch,
+                &files.active_pins,
+            );
+        }
         #[cfg(test)]
         self.shared.test.verified_read.wait_once().await;
         Ok(Some((file, metadata, digest)))
@@ -1439,9 +1880,8 @@ impl MirrorStore {
 
     fn blob_result(
         location: &Path,
-        path: PathBuf,
         options: GetOptions,
-        file: std::fs::File,
+        file: Arc<std::fs::File>,
         metadata: std::fs::Metadata,
     ) -> Result<GetResult> {
         let meta = Self::blob_meta(location, &metadata)?;
@@ -1452,8 +1892,52 @@ impl MirrorStore {
             })?,
             None => 0..meta.size,
         };
+        let payload = if options.head || range.start == range.end {
+            GetResultPayload::Stream(futures::stream::empty().boxed())
+        } else {
+            let len = range.end.saturating_sub(range.start);
+            let inline = if len <= Self::INLINE_READ_LIMIT {
+                usize::try_from(len)
+                    .ok()
+                    .and_then(|size| Self::try_read_nowait(&file, range.start, size))
+            } else {
+                None
+            };
+            if let Some(bytes) = inline {
+                GetResultPayload::Stream(
+                    futures::stream::once(futures::future::ready(Ok(bytes))).boxed(),
+                )
+            } else {
+                let end = range.end;
+                let stream =
+                    futures::stream::unfold(Some((file, range.start)), move |state| async move {
+                        let (file, offset) = state?;
+                        if offset >= end {
+                            return None;
+                        }
+                        let want =
+                            usize::try_from((end - offset).min(Self::OFF_RUNTIME_CHUNK_LIMIT))
+                                .unwrap_or(Self::OFF_RUNTIME_CHUNK_BYTES);
+                        let handle = file.clone();
+                        let read = tokio::task::spawn_blocking(move || {
+                            let mut buf = vec![0u8; want];
+                            std::os::unix::fs::FileExt::read_exact_at(&*handle, &mut buf, offset)
+                                .map(|()| axum::body::Bytes::from(buf))
+                        })
+                        .await;
+                        match read {
+                            Ok(Ok(bytes)) => {
+                                let next = offset.saturating_add(bytes.len() as u64);
+                                Some((Ok(bytes), Some((file, next))))
+                            }
+                            _ => Some((Err(Self::failure()), None)),
+                        }
+                    });
+                GetResultPayload::Stream(stream.fuse().boxed())
+            }
+        };
         Ok(GetResult {
-            payload: GetResultPayload::File(file, path),
+            payload,
             meta,
             range,
             attributes: Default::default(),
