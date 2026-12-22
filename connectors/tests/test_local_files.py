@@ -653,6 +653,40 @@ def test_include_keeps_path_match_semantics(tmp_path: Path) -> None:
         Writer().sync([tmp_path], include=[""])
 
 
+def test_a_path_that_is_no_valid_id_gets_a_digest(tmp_path: Path) -> None:
+    import os
+    from hashlib import sha256
+
+    from fyrr_connectors import testkit
+
+    folder = "ž" * 100
+    refused = {
+        "trail.txt ": "trail",
+        "two\nlines.txt": "two lines",
+        os.fsdecode(b"caf\xe9.txt"): "caf?",
+        f"{folder}/{folder}/{folder}.txt": folder,
+    }
+    # The percent-encoded URI of the last one is over 4,096 bytes.
+    for name in ("plain.txt", *refused, "/".join([folder] * 8)):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name, errors="replace")
+
+    for paths, prefix in (([tmp_path], ""), ([tmp_path, tmp_path / folder], "0/")):
+        expected = {f"{prefix}plain.txt": "plain"}
+        for name, title in refused.items():
+            digest = sha256(os.fsencode(prefix + name)).hexdigest()
+            expected[f"sha256//{digest}"] = title
+        writer = Writer()
+        rows = {row["root_id"]: row for row in writer.sync(paths, metadata=True)}
+        assert {r: row["metadata"]["title"] for r, row in rows.items() if r in expected} == expected
+        writer.commit()
+        assert not writer.sync(paths, metadata=True)
+        scope = {"paths": [str(path) for path in paths]}
+        [listing] = testkit.run_sync("local-files", "reconcile", scope=scope).documents
+        assert sorted(listing["body"]["root_ids"]) == sorted(rows)
+
+
 def test_markdown_heading_sections(tmp_path: Path) -> None:
     from fyrr_connectors.validate import MAX_METADATA_VALUE_BYTES
 
@@ -753,6 +787,7 @@ def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
     writer.commit()
 
     (tmp_path / "input.DOCX").write_bytes(word(""))
+    (tmp_path / "plain.txt").write_bytes(b"")
     # A parser that cannot start must not turn a replacement into a delete or quarantine.
     with monkeypatch.context() as patch:
         patch.setattr(sys, "executable", "/bin/false")
@@ -760,9 +795,12 @@ def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
             writer.sync([tmp_path], include_documents=True)
     assert not writer.pending
     changes = writer.sync([tmp_path], include_documents=True)
-    assert [(row["op"], row["root_id"]) for row in changes] == [("delete", "input.DOCX")]
+    emptied = ["input.DOCX", "plain.txt"]
+    assert sorted((row["root_id"], row["op"]) for row in changes) == [
+        (root, "delete") for root in emptied
+    ]
     assert not writer.sync([tmp_path], include_documents=True)
-    assert "input.DOCX" not in writer.commit()
+    assert writer.commit().keys().isdisjoint(emptied)
 
 
 def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch, tmp_path) -> None:
@@ -861,11 +899,13 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         assert {k: v[0] for k, v in grants().items()} == none
         file.unlink()
         assert {k: v[0] for k, v in grants().items()} == none
-        doc = base / "office.docx"
-        doc.write_bytes(word("First edition"))
-        doc.chmod(0o644)
         scope["include_documents"] = True
-        changes = run("content")["changes"]
-        assert grants()[doc.name][0] == ("usr:" + user,)
-        doc.write_bytes(b"broken")
-        assert grants()[doc.name][0] == ()
+        for name in ("office.docx", os.fsdecode(b"caf\xe9.docx")):
+            doc = base / name
+            doc.write_bytes(word("First edition"))
+            doc.chmod(0o644)
+            changes = run("content")["changes"]
+            [root] = [c["root_id"] for c in changes if c["metadata"]["source_uri"] == doc.as_uri()]
+            assert grants()[root][0] == ("usr:" + user,)
+            doc.write_bytes(b"broken")
+            assert grants()[root][0] == ()

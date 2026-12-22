@@ -22,7 +22,7 @@ from fyrr_connectors.config import ConfigError
 from fyrr_connectors.smb import connector
 from fyrr_connectors.smb.config import Scope, Settings
 
-NAME = "Úvod #1.MD"
+NAME = " Úvod\u00a0👩‍💻 #1.MD"
 BODY = "\ufeffPříručka 🐇".encode()
 SETTINGS = {
     "host": "files.example.org",
@@ -48,7 +48,8 @@ def entry(name=NAME, attrs=0, size=None, version=1):
 def smb(monkeypatch):
     monkeypatch.setenv("FYRR_TEST_SMB", "primary-secret")
     listed = entry()
-    pages = [[entry(".", DIRECTORY), entry("sub.txt", DIRECTORY), entry("ignore.pdf")], [listed]]
+    names = [entry(".", DIRECTORY), entry("sub.txt", DIRECTORY), entry("ignore.pdf")]
+    pages = [[*names, entry("Screenshot 10.00.00\u202fAM.png")], [listed]]
     state: dict = {"encryption": True, "dfs": False, "body": BODY, "link": False, "change": None}
     opened = []
 
@@ -124,7 +125,7 @@ def test_direct_files_and_bounded_reads(smb, monkeypatch):
     assert change["readers"] == ["grp:testkit"]
     assert change["root_id"] == "smb:" + hashlib.sha256(uri.encode()).hexdigest()
     assert change["metadata"] == {
-        "title": NAME,
+        "title": NAME.strip(),
         "source_type": "smb-file",
         "source_uri": uri,
         "project": "Team",

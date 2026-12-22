@@ -24,7 +24,13 @@ from .connector import (
     SyncKind,
 )
 from .consistency import consistent_read
-from .validate import MAX_ID_BYTES, MAX_REVISION_BYTES, check_readers, check_text
+from .validate import (
+    MAX_ID_BYTES,
+    MAX_REVISION_BYTES,
+    MAX_URI_BYTES,
+    check_readers,
+    check_text,
+)
 
 MAX_ENTRIES = 100_000
 
@@ -57,7 +63,9 @@ class Document:
         digest = hashlib.sha256(
             json.dumps([asdict(metadata), sorted(readers)], default=str).encode()
         )
-        body = text.encode()
+        # JSON can carry half of a surrogate pair, such as an emoji cut in two.
+        body = text.encode("utf-8", "replace")
+        text = body.decode()
         digest.update(body)
         if not text.strip() or "\0" in text or len(body) > limit:
             text = "\0"
@@ -85,6 +93,8 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             check_text("root_id", doc.root_id, MAX_ID_BYTES)
             if doc.root_id in seen or len(seen) >= MAX_ENTRIES:
                 raise ValueError("invalid_snapshot")
+            if len(doc.source_uri.encode()) > MAX_URI_BYTES:
+                continue
             seen.add(doc.root_id)
             yield doc
 

@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote_to_bytes, urlsplit
 
 from . import _local_probe
 from ._files import FORMATS, FileScope, file_text, require_documents
@@ -22,7 +22,7 @@ from ._snapshot import MAX_ENTRIES, Grant, SyncedSnapshot
 from .arrow import Delete, Location, Metadata, Section, Upsert, rows_to_json
 from .config import ConfigError, ConfigModel, setting
 from .connector import ContentBatch, ContentBatcher, ListingBatch
-from .validate import MAX_METADATA_VALUE_BYTES
+from .validate import MAX_ID_BYTES, MAX_METADATA_VALUE_BYTES, MAX_URI_BYTES, check_text
 
 # Extracted text keeps tabs and line boundaries; other C0 controls become spaces.
 _CONTROLS = {code: " " for code in range(32) if code not in (9, 10, 13)}
@@ -148,10 +148,11 @@ def _compile_excludes(raw_patterns: list[str] | tuple[str, ...]) -> tuple[_Patte
 
 
 def _fit(value: str, max_bytes: int = MAX_METADATA_VALUE_BYTES) -> str | None:
-    """A contract-valid metadata/location string: Cc controls become spaces,
-    cut on a UTF-8 codepoint boundary and stripped, or None when empty."""
+    """A contract-valid metadata/location string: Cc controls become spaces and
+    lone surrogates `?`, cut on a UTF-8 codepoint boundary and stripped, or None
+    when empty."""
     spaced = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in value)
-    return spaced.encode("utf-8")[:max_bytes].decode("utf-8", "ignore").strip() or None
+    return spaced.encode("utf-8", "replace")[:max_bytes].decode("utf-8", "ignore").strip() or None
 
 
 def _decode_double_quoted(value: str) -> str | None:
@@ -376,6 +377,17 @@ def _walk(base: Path, skip_dir: Callable[[tuple[str, ...]], bool] | None = None)
         stack.extend(reversed(children))
 
 
+def _root_id(relative: str) -> str:
+    """The relative path, or its digest when the contract refuses the path as an
+    ID: a name can hold any byte but NUL and `/`, and a path 4,096 bytes."""
+    try:
+        check_text("root_id", relative, MAX_ID_BYTES)
+    except ValueError:  # Also UnicodeEncodeError: the name is not UTF-8.
+        # A relative path never holds `//`, so the digest is no other file's ID.
+        return "sha256//" + hashlib.sha256(os.fsencode(relative)).hexdigest()
+    return relative
+
+
 class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
     Settings = LocalFilesSettings
     Scope = LocalFilesScope
@@ -401,8 +413,10 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     continue
                 if excludes and any(pattern.matches_file(relative.parts) for pattern in excludes):
                     continue
+                if len(path.absolute().as_uri()) > MAX_URI_BYTES:
+                    continue
                 root = str(relative) if len(scope.paths) == 1 else f"{index}/{relative}"
-                yield root, path
+                yield _root_id(root), path
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         return self._content(cursor, skip_denied=False)
@@ -495,10 +509,6 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     text = None
                 elif extract:
                     text = file_text(path.name, data, self.context.limits.document_max_bytes)
-                    if not text:
-                        # Delete any old revision after a complete walk, like a missing file.
-                        found.remove(root)
-                        continue
                 else:
                     try:
                         # Normalize extracted text, never the bytes used for source revisions.
@@ -507,6 +517,10 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         text = data.decode("utf-8").translate(_CONTROLS)
                     except UnicodeDecodeError:
                         text = None
+                if text == "":
+                    # Delete any old revision after a complete walk, like a missing file.
+                    found.remove(root)
+                    continue
                 if text is None:
                     title = _fit(path.stem) if settings.metadata else None
                     sections = [Section(text="\0")]
@@ -579,7 +593,9 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         continue
                     if any("\0" in section["text"] for section in row["sections"]):
                         continue
-                    path = unquote(urlsplit(row["metadata"]["source_uri"]).path)
+                    uri = urlsplit(row["metadata"]["source_uri"])
+                    # The probe runs in UTF-8 mode, whatever the locale of this process.
+                    path = unquote_to_bytes(uri.path).decode("utf-8", "surrogateescape")
                     files.append(
                         (
                             path,

@@ -1488,6 +1488,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The `outlook` connector no longer rejects a whole folder with
   `outlook_visibility_invalid` if Microsoft Graph leaves out the extended
   properties of a message that has no sensitivity, hidden or private flag.
+- One ordinary file or folder no longer stops a whole source: a name with a line
+  break, a space at its end or bytes outside UTF-8 and a long path
+  (`local-files`), a macOS screenshot (`smb`), a folder that was not scanned yet
+  (`nextcloud`) and an Office file that SharePoint rewrites on download
+  (`onedrive`, `sharepoint`).
+- An emptied text file of the `local-files` connector no longer stays searchable
+  with its old text.
 - The `jira-dc` connector reads issues from Jira Data Center 10.3 and asks
   Jira to leave out issues with a security level.
 - The `dynamics-365` connector sends the OData version headers with its

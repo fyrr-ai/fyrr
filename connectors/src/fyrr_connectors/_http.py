@@ -208,6 +208,8 @@ def entries(value, error: Exception, item_type=dict):
 
 
 def read_body(response: requests.Response, limit: int, error: Exception) -> bytes:
+    # By default urllib3 1.26 takes a body shorter than its Content-Length for a whole one.
+    response.raw.enforce_content_length = True
     data = bytearray()
     for part in response.iter_content(64 << 10):
         if len(data) + len(part) > limit:

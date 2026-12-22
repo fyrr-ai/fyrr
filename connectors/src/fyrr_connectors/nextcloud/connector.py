@@ -140,7 +140,8 @@ def _files(api, folder: str, scope: Scope) -> list[tuple[str, str, str, int]]:
         kind = _children(props[_D + "resourcetype"])
         identity = _text(props[_OC + "id"])
         etag = _text(props[_D + "getetag"])
-        size = _number(props[_OC + "size"])
+        # A folder nobody has opened yet reports a negative size.
+        size = 0 if kind else _number(props[_OC + "size"])
         permissions = _text(props[_OC + "permissions"])
         if (
             not re.fullmatch(r"[0-9]{8}[a-zA-Z0-9_-]{1,120}", identity)

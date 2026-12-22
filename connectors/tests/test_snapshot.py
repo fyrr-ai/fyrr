@@ -8,6 +8,7 @@ import pytest
 
 from fyrr_connectors import NoConfig, SourceContext, testkit
 from fyrr_connectors._snapshot import Document, Snapshot
+from fyrr_connectors.arrow import document_changes
 
 
 class Scan(Snapshot):
@@ -115,6 +116,22 @@ def test_quarantine_respects_utf8_document_and_arrow_batch_limits():
     scan.context = replace(scan.context, limits=replace(scan.context.limits, max_bytes=limit))
     [batch] = scan.content(None)
     assert batch.changes.to_pylist()[0]["sections"][0]["text"] == "\0"
+    # JSON can carry half of an emoji.
+    half = Document("a", "page", "https://example.org/a", "Cut \ud83e", "\udd8a", project="\ud83e")
+    [row] = document_changes([half.upsert((), 8)]).to_pylist()
+    assert (row["title"], row["project"]) == ("Cut ?", "?")
+    assert row["sections"][0]["text"] == "Cut ?\n\n?"
+
+
+def test_a_document_without_room_for_its_url_is_skipped(monkeypatch):
+    for length, expected in ((4096, ["a", "b"]), (4097, ["b"])):
+        scan = Scan("b", "b", "b", known={})
+        page = Document("a", "page", "https://example.org/".ljust(length, "a"), "Úvod", "a")
+        others = scan.documents
+        monkeypatch.setattr(scan, "documents", lambda page=page, rest=others: [page, *rest()])
+        changes = [row for batch in scan.content(None) for row in batch.changes.to_pylist()]
+        assert [row["root_id"] for row in changes] == expected
+        assert [root for part in scan.listing(None) for root in part.root_ids] == expected
 
 
 if __name__ == "__main__":
