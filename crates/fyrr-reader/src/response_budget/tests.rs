@@ -337,6 +337,29 @@ fn a_json_answer_is_sized_by_its_body() {
         assert_eq!(cut.truncated.is_none(), max >= size, "{max}");
     }
 
+    // Single-pass JSON encoding serializes once when fitting and matches
+    // `fit_response` byte-for-byte across fitting, boundary, and overflow caps.
+    for max in [size + 1, size, size - 1, size / 2] {
+        let mut expected = out.clone();
+        fit_response(&mut expected, max, Sent::Json).unwrap();
+        let expected_bytes = serde_json::to_vec(&expected).unwrap();
+
+        let mut fast = out.clone();
+        BUDGET_SERIALIZED_BYTES.with(|count| count.set(0));
+        let fast_bytes = encode_json_response(&mut fast, Some(max)).unwrap();
+        let serialized = BUDGET_SERIALIZED_BYTES.with(|count| count.get());
+        assert_eq!(fast_bytes, expected_bytes, "max={max}");
+        assert_eq!(fast, expected, "max={max}");
+        if max >= size {
+            assert_eq!(serialized, size, "fitting JSON must serialize only once");
+        }
+    }
+    let mut impossible_json = out.clone();
+    assert_eq!(
+        encode_json_response(&mut impossible_json, Some(10)),
+        Err(ReaderError::Busy)
+    );
+
     // Compact MCP fits far more hits under the same budget, tracks interior
     // rank shifts (10 -> 9), and matches the exact serialized MCP wire bytes.
     let compact_size = sent_compact_len(&out);

@@ -99,16 +99,159 @@ fn query_terms(tokenizer: &mut dyn LanceTokenizer, query: &str) -> Result<Vec<St
     Ok(terms)
 }
 
+/// Plain-analyzer fast path for `Simple` and `Whitespace` without stemming,
+/// stop words, or ASCII folding: matches Lance's tokenizer + `RemoveLongFilter`
+/// + `LowerCaser` directly over slices without cloning the tokenizer per hit.
+struct FastPlain {
+    simple: bool,
+    max_token_bytes: usize,
+    min_term_bytes: usize,
+    max_term_bytes: usize,
+    first_ascii: [u64; 2],
+}
+
+impl FastPlain {
+    fn from_analyzer(analyzer: &Analyzer, terms: &[String]) -> Option<Self> {
+        // Exhaustive destructuring ensures any new Analyzer field is reviewed
+        // before it can silently bypass the full Lance analyzer pipeline.
+        let Analyzer {
+            tokenizer,
+            language: None,
+            stop_words: None,
+            ascii_folding: false,
+            max_token_length,
+            ngram_min_length: _,
+            ngram_max_length: _,
+            prefix_only: _,
+        } = analyzer
+        else {
+            return None;
+        };
+        if !matches!(tokenizer, Tokenizer::Simple | Tokenizer::Whitespace) {
+            return None;
+        }
+        let mut min_term_bytes = usize::MAX;
+        let mut max_term_bytes = 0usize;
+        let mut first_ascii = [0u64; 2];
+        for term in terms {
+            min_term_bytes = min_term_bytes.min(term.len());
+            max_term_bytes = max_term_bytes.max(term.len());
+            if let Some(&b) = term.as_bytes().first()
+                && b < 0x80
+            {
+                first_ascii[usize::from(b >= 64)] |= 1u64 << (b & 63);
+            }
+        }
+        Some(Self {
+            simple: *tokenizer == Tokenizer::Simple,
+            max_token_bytes: *max_token_length as usize,
+            min_term_bytes,
+            max_term_bytes,
+            first_ascii,
+        })
+    }
+
+    fn next_token(&self, text: &str, pos: &mut usize) -> Option<(usize, usize)> {
+        let bytes = text.as_bytes();
+        if self.simple {
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                if b < 0x80 {
+                    if b.is_ascii_alphanumeric() {
+                        break;
+                    }
+                    *pos += 1;
+                } else {
+                    let ch = text[*pos..].chars().next()?;
+                    if ch.is_alphanumeric() {
+                        break;
+                    }
+                    *pos += ch.len_utf8();
+                }
+            }
+            if *pos >= bytes.len() {
+                return None;
+            }
+            let start = *pos;
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                if b < 0x80 {
+                    if b.is_ascii_alphanumeric() {
+                        *pos += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let ch = text[*pos..].chars().next()?;
+                    if ch.is_alphanumeric() {
+                        *pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Some((start, *pos))
+        } else {
+            while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos >= bytes.len() {
+                return None;
+            }
+            let start = *pos;
+            while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            Some((start, *pos))
+        }
+    }
+
+    fn match_token(&self, raw: &str, terms: &[String], scratch: &mut String) -> Option<usize> {
+        if raw.len() >= self.max_token_bytes {
+            return None;
+        }
+        if raw.is_ascii() {
+            if raw.len() < self.min_term_bytes || raw.len() > self.max_term_bytes {
+                return None;
+            }
+            let first = raw.as_bytes()[0].to_ascii_lowercase();
+            if (self.first_ascii[usize::from(first >= 64)] & (1u64 << (first & 63))) == 0 {
+                return None;
+            }
+            if raw.len() <= 64 {
+                let mut buf = [0u8; 64];
+                for (dst, &src) in buf[..raw.len()].iter_mut().zip(raw.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                let lower = &buf[..raw.len()];
+                terms.binary_search_by(|t| t.as_bytes().cmp(lower)).ok()
+            } else {
+                scratch.clear();
+                scratch.push_str(raw);
+                scratch.make_ascii_lowercase();
+                terms.binary_search(scratch).ok()
+            }
+        } else {
+            scratch.clear();
+            for ch in raw.chars() {
+                scratch.extend(ch.to_lowercase());
+            }
+            terms.binary_search(scratch).ok()
+        }
+    }
+}
+
 /// The query of an excerpt: the tokens of the index analyzer, sorted and without
 /// duplicates; the bit of a term in a window is its position here.
 pub(crate) struct Terms {
     terms: Vec<String>,
     tokenizer: Box<dyn LanceTokenizer>,
     kind: Tokenizer,
+    fast: Option<FastPlain>,
 }
 impl Terms {
     /// The terms of `query` as `tokenizer`, the tokenizer of the index, cuts them;
-    /// `kind` is the tokenizer it was built with.
+    /// `analyzer` is the namespace analyzer it was built with.
     ///
     /// `fyrr_core` refuses the `ngram` tokenizer for the text at `namespace.analyzer`,
     /// in a configuration file, and in the stored settings of a namespace
@@ -118,27 +261,32 @@ impl Terms {
     /// n-gram, so selection must not be given one.
     pub(crate) fn new(
         tokenizer: &dyn LanceTokenizer,
-        kind: Tokenizer,
+        analyzer: &Analyzer,
         query: &str,
     ) -> Result<Self, String> {
         let mut tokenizer = tokenizer.box_clone();
         let terms = query_terms(tokenizer.as_mut(), query)?;
+        let fast = FastPlain::from_analyzer(analyzer, &terms);
         Ok(Self {
             terms,
             tokenizer,
-            kind,
+            kind: analyzer.tokenizer,
+            fast,
         })
     }
     pub(crate) fn select(&self, text: &str, cap: u32) -> Result<Excerpt, String> {
-        select(
-            &mut AnalyzedMatcher {
+        let mut matcher = match &self.fast {
+            Some(fast) => Matcher::Plain {
+                terms: &self.terms,
+                fast,
+                scratch: String::new(),
+            },
+            None => Matcher::Analyzed {
                 terms: &self.terms,
                 tokenizer: self.tokenizer.box_clone(),
             },
-            self.kind,
-            text,
-            cap,
-        )
+        };
+        select(&mut matcher, self.kind, text, cap)
     }
     /// Sets the match ranges of `excerpt`, a passage of `record`: the tokens of the
     /// record, as the index analyzer cuts and reduces them, that lie whole in the
@@ -196,26 +344,46 @@ impl Terms {
             )
         };
         let mut ranges = Vec::new();
-        let mut tokenizer = self.tokenizer.box_clone();
-        let mut stream = tokenizer.token_stream_for_doc(&record[head..tail]);
-        while ranges.len() < MAX_HIGHLIGHTS
-            && let Some(token) = stream.try_next()?
-        {
-            let (at, end) = (head + token.offset_from, head + token.offset_to);
-            if at < from || end > to || self.terms.binary_search(&token.text).is_err() {
-                continue;
+        let slice = &record[head..tail];
+        if let Some(fast) = &self.fast {
+            let mut pos = 0;
+            let mut scratch = String::new();
+            while ranges.len() < MAX_HIGHLIGHTS
+                && let Some((token_from, token_to)) = fast.next_token(slice, &mut pos)
+            {
+                let (at, end) = (head + token_from, head + token_to);
+                if at < from || end > to {
+                    continue;
+                }
+                if fast
+                    .match_token(&slice[token_from..token_to], &self.terms, &mut scratch)
+                    .is_some()
+                {
+                    let start = excerpt.start + codepoints(&record[from..at]);
+                    ranges.push([start, start + codepoints(&record[at..end])]);
+                }
             }
-            let start = excerpt.start + codepoints(&record[from..at]);
-            ranges.push([start, start + codepoints(&record[at..end])]);
+        } else {
+            let mut tokenizer = self.tokenizer.box_clone();
+            let mut stream = tokenizer.token_stream_for_doc(slice);
+            while ranges.len() < MAX_HIGHLIGHTS
+                && let Some(token) = stream.try_next()?
+            {
+                let (at, end) = (head + token.offset_from, head + token.offset_to);
+                if at < from || end > to || self.terms.binary_search(&token.text).is_err() {
+                    continue;
+                }
+                let start = excerpt.start + codepoints(&record[from..at]);
+                ranges.push([start, start + codepoints(&record[at..end])]);
+            }
         }
-        drop(stream);
         excerpt.highlights = Some(ranges);
         Ok(())
     }
 }
 
 fn select(
-    matcher: &mut AnalyzedMatcher<'_>,
+    matcher: &mut Matcher<'_>,
     kind: Tokenizer,
     text: &str,
     cap: u32,
@@ -240,7 +408,6 @@ fn select(
             skipped = true;
         }
     }
-    let mut covered = vec![0u64; words];
     let mut best = None;
     let mut counts = vec![0usize; matcher.terms()];
     let (mut left, mut score) = (0, 0);
@@ -325,6 +492,7 @@ fn select(
     {
         return Ok(head(text, cap));
     }
+    let mut covered = vec![0u64; words];
     matcher.fallback(text, cap, &mut covered)
 }
 
@@ -337,20 +505,45 @@ fn head(text: &str, cap: usize) -> Excerpt {
     passage(text, 0, end, 0, text[..end].chars().count())
 }
 
-struct AnalyzedMatcher<'a> {
-    terms: &'a [String],
-    tokenizer: Box<dyn LanceTokenizer>,
+enum Matcher<'a> {
+    Plain {
+        terms: &'a [String],
+        fast: &'a FastPlain,
+        scratch: String,
+    },
+    Analyzed {
+        terms: &'a [String],
+        tokenizer: Box<dyn LanceTokenizer>,
+    },
 }
-impl AnalyzedMatcher<'_> {
+impl Matcher<'_> {
     fn terms(&self) -> usize {
-        self.terms.len()
+        match self {
+            Self::Plain { terms, .. } | Self::Analyzed { terms, .. } => terms.len(),
+        }
     }
     /// Sets the bit of every term that a token of `text` equals.
     fn fill(&mut self, text: &str, bits: &mut [u64]) -> Result<(), String> {
-        let mut stream = self.tokenizer.token_stream_for_doc(text);
-        while let Some(token) = stream.try_next()? {
-            if let Ok(term) = self.terms.binary_search(&token.text) {
-                bits[term / 64] |= 1u64 << (term % 64);
+        match self {
+            Self::Plain {
+                terms,
+                fast,
+                scratch,
+            } => {
+                let mut pos = 0;
+                while let Some((from, to)) = fast.next_token(text, &mut pos) {
+                    if let Some(term) = fast.match_token(&text[from..to], terms, scratch) {
+                        bits[term / 64] |= 1u64 << (term % 64);
+                    }
+                }
+            }
+            Self::Analyzed { terms, tokenizer } => {
+                let mut stream = tokenizer.token_stream_for_doc(text);
+                while let Some(token) = stream.try_next()? {
+                    if let Ok(term) = terms.binary_search(&token.text) {
+                        bits[term / 64] |= 1u64 << (term % 64);
+                    }
+                }
             }
         }
         Ok(())
@@ -380,14 +573,30 @@ impl AnalyzedMatcher<'_> {
         };
         // The codepoint range and the term of every matching token, in order.
         let mut found = Vec::new();
-        let mut stream = self.tokenizer.token_stream_for_doc(text);
-        while let Some(token) = stream.try_next()? {
-            if let Ok(term) = self.terms.binary_search(&token.text) {
-                found.push((
-                    codepoint(token.offset_from),
-                    codepoint(token.offset_to),
-                    term,
-                ));
+        match self {
+            Self::Plain {
+                terms,
+                fast,
+                scratch,
+            } => {
+                let mut pos = 0;
+                while let Some((from, to)) = fast.next_token(text, &mut pos) {
+                    if let Some(term) = fast.match_token(&text[from..to], terms, scratch) {
+                        found.push((codepoint(from), codepoint(to), term));
+                    }
+                }
+            }
+            Self::Analyzed { terms, tokenizer } => {
+                let mut stream = tokenizer.token_stream_for_doc(text);
+                while let Some(token) = stream.try_next()? {
+                    if let Ok(term) = terms.binary_search(&token.text) {
+                        found.push((
+                            codepoint(token.offset_from),
+                            codepoint(token.offset_to),
+                            term,
+                        ));
+                    }
+                }
             }
         }
         found.sort_unstable();

@@ -245,6 +245,62 @@ fn remove_hit_size(
     size.json
 }
 
+/// Bounded JSON writer that stops immediately once the serialized output
+/// would exceed `max`, avoiding allocating an unbounded buffer on overflow.
+struct BoundedJson {
+    buf: Vec<u8>,
+    max: usize,
+    overflowed: bool,
+}
+
+impl std::io::Write for BoundedJson {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(chunk.len()) > self.max {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "response budget exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialize a JSON search answer once when it fits `max`, stopping without
+/// allocating past `max` and falling back to [`fit_response`] only on overflow.
+pub(crate) fn encode_json_response(
+    output: &mut SearchOutput,
+    max: Option<usize>,
+) -> Result<Vec<u8>> {
+    let Some(max) = max else {
+        return serialized_json(output);
+    };
+    let mut writer = BoundedJson {
+        buf: Vec::new(),
+        max,
+        overflowed: false,
+    };
+    match serde_json::to_writer(&mut writer, output) {
+        Ok(()) => {
+            #[cfg(test)]
+            BUDGET_SERIALIZED_BYTES.with(|count| count.set(count.get() + writer.buf.len()));
+            Ok(writer.buf)
+        }
+        Err(_) if writer.overflowed => {
+            #[cfg(test)]
+            BUDGET_SERIALIZED_BYTES.with(|count| count.set(count.get() + writer.buf.len()));
+            drop(writer);
+            fit_response(output, max, Sent::Json)?;
+            serialized_json(output)
+        }
+        Err(_) => Err(StorageUnavailable),
+    }
+}
+
 /// Trim authorized, ranked hits after telemetry is finalized. Each query keeps
 /// four hits while another still has a tail; text goes next, then the floor yields.
 /// Every size check includes the counters and the whole answer as `sent` sends

@@ -710,4 +710,24 @@ async fn identity_http_json_query_is_budgeted_by_its_body_on_storage() {
         "{}",
         mcp.to_string().len()
     );
+    drop(reader);
+
+    // A tighter budget trims the HTTP JSON body itself on overflow.
+    let tight_cap = size / 2;
+    let tight = root.join("budgeted-tight.toml");
+    let tight_config = std::fs::read_to_string(&worker).unwrap().replace_exactly(
+        "[reader]\n",
+        &format!("[reader]\nmax_response_bytes={tight_cap}\n"),
+        1,
+    );
+    std::fs::write(&tight, tight_config).unwrap();
+    let reader = Reader::start(&tight, &root, &issuer, 1000, 1000).await;
+    let response = post(&reader, &token, &query, &search).await;
+    assert_eq!(response.status(), 200);
+    let body = response.bytes().await.unwrap();
+    assert!(body.len() <= tight_cap, "{} > {tight_cap}", body.len());
+    let trimmed: Value = serde_json::from_slice(&body).unwrap();
+    assert!(trimmed["truncated"].is_object(), "{trimmed}");
+    let trimmed_hits = trimmed["hits"].as_array().unwrap().len();
+    assert!(trimmed_hits > 0 && trimmed_hits < 8, "{trimmed}");
 }
