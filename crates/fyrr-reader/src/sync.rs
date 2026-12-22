@@ -40,11 +40,11 @@ impl ExecutionSlot {
         })
     }
     /// Current request demand across active native turns and admitted or queued
-    /// requests (`McpService::slots`), paired with the configured concurrency cap.
-    pub(crate) fn demand(&self) -> (usize, usize) {
+    /// requests (`McpService::slots`).
+    pub(crate) fn demand(&self) -> usize {
         let active = self.cap.saturating_sub(self.pool.available_permits());
         let in_flight = (self.cap * 2).saturating_sub(self.admitted.available_permits());
-        (active.max(in_flight).max(1), self.cap)
+        active.max(in_flight).max(1)
     }
     pub(crate) fn sparse_helpers(&self) -> &Arc<std::sync::atomic::AtomicUsize> {
         &self.sparse_helpers

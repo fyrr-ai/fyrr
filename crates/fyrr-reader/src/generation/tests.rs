@@ -415,6 +415,29 @@ fn default_workers_reserve_private_row_state_and_share_native_capacity() {
     config.reader.concurrency = Some(3);
     assert_eq!(slots(&config), 3);
     assert_eq!(PreparationReservation::worker_count(&config), 6);
+
+    // A further search that does not fit never refuses a grouped result that does.
+    let pool = MemoryPool::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), 0);
+    let reservation =
+        PreparationReservation::acquire(&config, &manifest, rows, pool.permits.clone()).unwrap();
+    let claim = pages(reservation.extra_bytes as usize);
+    let free = pages(RESULT_BYTES / 2) + claim - 1;
+    pool.aggregate
+        .forget_permits(pages(RESULT_BYTES) as usize - free as usize);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let refused = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(reservation.extra_copy(&pool).is_none());
+            }
+        });
+        let refused = (0..100_000)
+            .filter(|_| pool.aggregate.try_acquire_many(free).is_err())
+            .count();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        refused
+    });
+    assert_eq!(refused, 0);
 }
 
 /// A namespace created again never reads through the session of the one it

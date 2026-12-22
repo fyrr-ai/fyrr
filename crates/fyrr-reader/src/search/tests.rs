@@ -1365,7 +1365,7 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
                 &key,
                 DistanceType::L2,
                 Instant::now(),
-                slot,
+                slot.map(|slot| (slot, 8)),
             )
             .await
             .unwrap()
@@ -1449,6 +1449,31 @@ async fn sparse_vector_scores_preserve_physical_offsets_until_a_deletion() {
     assert_eq!(queued_peak, queued_base);
     drop(_queued);
     drop(_req_permit);
+    // Twenty slots lend three requests what the eight reserved copies do: one each.
+    let native = Arc::new(tokio::sync::Semaphore::new(20));
+    let admitted_slots = Arc::new(tokio::sync::Semaphore::new(40));
+    let slot = crate::sync::ExecutionSlot::new(
+        native.clone(),
+        admitted_slots.clone(),
+        20,
+        helper_pool.clone(),
+        Arc::default(),
+        native.clone().try_acquire_owned().unwrap(),
+    );
+    let _three = admitted_slots.try_acquire_many(3).unwrap();
+    let base = metrics.num_alive_tasks();
+    let mut peak = base;
+    {
+        let mut fut = std::pin::pin!(score(&dataset, 20, Some(&slot)));
+        std::future::poll_fn(|cx| {
+            let poll = fut.as_mut().poll(cx);
+            peak = peak.max(metrics.num_alive_tasks());
+            poll
+        })
+        .await
+        .unwrap();
+    }
+    assert!(peak <= base + 1, "{peak} tasks over {base}");
 
     let full =
         RowAddrMask::from_allowed((0..768u64).map(|id| ((id / 3) << 32) | (id % 3)).collect());

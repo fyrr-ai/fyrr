@@ -765,9 +765,10 @@ async fn run_sparse_worker(work: &SparseWork, lanes: usize) -> Result<SparseScor
 /// this request's store so warm reads do not spawn per-fragment I/O loops.
 /// Under low demand on a multi-thread runtime, spare worker tasks share the
 /// fragment decode and float16 scoring work while falling back to a single
-/// task as demand rises. Lance takes logical offsets, which equal physical
-/// offsets only without deletions. The sorted, deduplicated candidates
-/// already passed the request's row mask.
+/// task as demand rises. `slot` comes with the number of reserved copies: more
+/// slots than those lend no more tasks. Lance takes logical offsets, which
+/// equal physical offsets only without deletions. The sorted, deduplicated
+/// candidates already passed the request's row mask.
 pub(super) async fn score_fragments(
     dataset: &Arc<Dataset>,
     admitted: &[u64],
@@ -775,7 +776,7 @@ pub(super) async fn score_fragments(
     key: &arrow_array::ArrayRef,
     metric: lance_linalg::distance::DistanceType,
     start: Instant,
-    slot: Option<&crate::sync::ExecutionSlot>,
+    slot: Option<(&crate::sync::ExecutionSlot, usize)>,
 ) -> Result<Option<SparseScores>> {
     use lance_core::utils::address::RowAddress;
     let manifest = dataset.manifest();
@@ -816,13 +817,12 @@ pub(super) async fn score_fragments(
         .with_scan_scheduler(scheduler)
         .with_row_address(true);
     let helpers = match slot {
-        Some(slot)
+        Some((slot, copies))
             if tokio::runtime::Handle::current().runtime_flavor()
                 == tokio::runtime::RuntimeFlavor::MultiThread =>
         {
-            let (demand, cap) = slot.demand();
-            let budget = cap.min(threads / 2).max(1);
-            borrow_sparse_helpers(slot.sparse_helpers(), demand, budget, groups.len())
+            let budget = copies.min(threads / 2).max(1);
+            borrow_sparse_helpers(slot.sparse_helpers(), slot.demand(), budget, groups.len())
         }
         _ => Vec::new(),
     };
@@ -1470,7 +1470,10 @@ impl PreparedReader {
                 &key,
                 metric,
                 sparse_start,
-                self.current.execution_slot.as_deref(),
+                self.current
+                    .execution_slot
+                    .as_deref()
+                    .map(|slot| (slot, self.namespace.config.reader.reserved_slots())),
             )
             .await?
         } else {
@@ -1594,7 +1597,7 @@ impl PreparedReader {
                 .current
                 .execution_slot
                 .as_ref()
-                .map_or(1, |s| s.demand().0);
+                .map_or(1, |s| s.demand());
             (lance_core::utils::tokio::get_num_compute_intensive_cpus() / demand)
                 .clamp(1, MAX_SPARSE_WORKERS)
         } else {

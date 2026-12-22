@@ -58,15 +58,19 @@ while all of these hold:
 
 - Fewer requests run than the process may use CPU threads, and fewer than 32.
 - The served version is warm, and the reader knows of no newer one. Opening a
-  version competes with no more than eight requests.
-- It is one search without `queries`, `sub_queries`, `contains`, `phrase`,
-  `fields`, `exact` or a reranker. Live embeddings rule out all of them.
+  version competes with no more than eight requests. A new version is warmed
+  30 seconds later at the earliest, in a moment without requests: a namespace
+  that always has a request running keeps to eight until there is one.
+- It is one search, not a listing, without `queries`, `sub_queries`,
+  `contains`, `phrase`, `fields`, `exact` or a reranker. Live embeddings rule
+  out all of them.
 - The [memory it may hold](tuning.md#reader-search-and-memory) fits.
 
 It can start before an older request that needs one of the eight. Filters,
 exact fallbacks and long unindexed tails are still scanned by at most eight
-requests at once. Set `concurrency` to let every kind of request use the same
-number, with memory reserved for each.
+requests at once. While only eight can run, the others admitted wait for them
+up to their deadline. Set `concurrency` to let every kind of request use the
+same number, with memory reserved for each.
 
 These searches can keep every CPU thread busy, which slows down a writer or
 another service on the same host. Set `concurrency = 8` there to leave CPU time

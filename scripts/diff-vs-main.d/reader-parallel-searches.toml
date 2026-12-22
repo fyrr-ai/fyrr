@@ -1,4 +1,4 @@
-# Eleven searches start together on a warm version. On a host with more than
+# Twelve searches start together on a warm version. On a host with more than
 # eight CPU threads the default `reader.concurrency` runs those beyond eight at
 # once, with the answers and the storage requests of searches that wait.
 [fixture]

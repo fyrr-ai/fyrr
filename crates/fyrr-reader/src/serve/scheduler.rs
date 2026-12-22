@@ -1351,6 +1351,10 @@ mod accounting_tests {
             // The memory of new versions and other namespaces is untouched,
             // and the copies give the rest back.
             assert_eq!(budget.permits.available_permits(), free, "{case}");
+            if started == 12 {
+                // As at shutdown.
+                scheduler.running.iter().for_each(|task| task.abort());
+            }
             while scheduler.running.next().await.is_some() {}
             assert_eq!(budget.aggregate.available_permits(), pages, "{case}");
             assert_eq!(scheduler.copies.available_permits(), 8, "{case}");

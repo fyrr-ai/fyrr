@@ -1011,6 +1011,8 @@ texts = [
   "| `version_check_interval` | `30s` |",
   "caps the effective interval at 30 s",
   "requests wait up to 2 s for that check",
+  # WARM_DELAY in crates/fyrr-reader/src/serve/scheduler/warming.rs.
+  "30 seconds later at the earliest",
   "row-state cost is **3 bytes per physical Lance row and 1 KiB per data file",
   "plus its 32 MiB base reservation",
   "| `document_max_bytes` | `8MiB` |",

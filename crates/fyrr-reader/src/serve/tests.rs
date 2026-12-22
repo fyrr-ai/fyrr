@@ -330,9 +330,9 @@ async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
     };
     // The provider answers while the lane still runs.
     let early = slot();
-    assert_eq!(early.demand(), (1, 1));
+    assert_eq!(early.demand(), 1);
     let _queued = admitted.clone().try_acquire_many_owned(2).unwrap();
-    assert_eq!(early.demand(), (2, 1));
+    assert_eq!(early.demand(), 2);
     drop(_queued);
     let (_running, mut lane) = tokio::sync::oneshot::channel::<()>();
     let (ended, ()) = ExecutionSlot::wait_beside(Some(&early), &mut lane, async {})

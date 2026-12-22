@@ -418,9 +418,13 @@ impl PreparationReservation {
         pool: &MemoryPool,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let pages = u32::try_from(self.extra_bytes.div_ceil(PAGE_BYTES)).ok()?;
+        let half = self::pages(RESULT_BYTES / 2) as usize;
+        // Taking pages only to give them back could refuse a grouped result.
+        if pool.aggregate.available_permits() < half + pages as usize {
+            return None;
+        }
         let claim = pool.aggregate.clone().try_acquire_many_owned(pages).ok()?;
-        let left = pool.aggregate.available_permits();
-        (left >= self::pages(RESULT_BYTES / 2) as usize).then_some(claim)
+        (pool.aggregate.available_permits() >= half).then_some(claim)
     }
     pub(crate) fn pool(config: &Config) -> Result<MemoryPool> {
         let cache_count =
