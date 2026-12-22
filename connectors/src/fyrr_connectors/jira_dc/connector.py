@@ -114,7 +114,9 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                     or not 0 <= size <= MAX_ENTRIES
                     or (total is not None and total != size)
                     or len(issues) != min(limit, size - len(seen))
-                    or any(data.get(key) for key in ("warningMessages", "errorMessages", "errors"))
+                    or data.get("warningMessages") not in (None, [])
+                    or data.get("errorMessages", []) != []
+                    or data.get("errors", {}) != {}
                 ):
                     raise error
                 total = size

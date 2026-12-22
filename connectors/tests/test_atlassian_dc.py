@@ -19,7 +19,7 @@ FIELDS = {
     "updated": "2026-03-01T10:00:00.000+0100",
 }
 ISSUE = {"id": "7", "key": "DOCS-7", "fields": FIELDS}
-OTHER = {"id": "8", "key": "DOCS-8", "fields": FIELDS}
+OTHER = {"id": "8", "key": "DOCS-8", "fields": {**FIELDS, "security": None}}
 SECURED = {**ISSUE, "fields": {**FIELDS, "security": {"id": "1"}}}
 SCOPE = {"project_id": 42}
 
@@ -113,8 +113,10 @@ def test_project_issues_without_security_levels(jira):
         {"total": 3},
         {"total": None},
         {"warningMessages": ["partial"]},
+        {"warningMessages": False},
         {"errorMessages": ["failed"]},
         {"errors": {"project": "invalid"}},
+        {"errors": []},
         {"nextPageToken": "more"},
         {"names": []},
         {"schema": "partial"},
