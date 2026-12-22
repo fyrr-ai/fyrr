@@ -4810,7 +4810,8 @@ async fn open_blob_cache_reuses_descriptors_bounds_entries_and_evicts_on_tamper_
             [&small[0..4], &small[12..19]]
         );
     }
-    let cache_enabled = OpenBlobs::shared().capacity > 0;
+    let cache_cap = OpenBlobs::shared().capacity;
+    let cache_enabled = cache_cap > 0;
     let owner_id = pinned_mirror.files.as_deref().unwrap().owner_id;
     if cache_enabled {
         assert_eq!(
@@ -4842,7 +4843,7 @@ async fn open_blob_cache_reuses_descriptors_bounds_entries_and_evicts_on_tamper_
         store.get(&paths[2]).await.unwrap().bytes().await.unwrap(),
         empty
     );
-    if cache_enabled {
+    if cache_cap >= 3 {
         assert_eq!(mirror.shared.test.blob_opens.load(Ordering::SeqCst), 3);
         assert_eq!(OpenBlobs::shared().count_in(&mirror.shared.directory), 3);
     }
@@ -4919,7 +4920,7 @@ async fn open_blob_cache_reuses_descriptors_bounds_entries_and_evicts_on_tamper_
         .shared
         .directory
         .join(mirror.blob_name("s3$bucket", paths[2].as_ref()).unwrap());
-    if cache_enabled {
+    if cache_cap >= 3 {
         assert!(OpenBlobs::shared().contains(owner_id, &empty_blob));
     }
     std::fs::remove_file(&empty_blob).unwrap();
@@ -5002,13 +5003,13 @@ async fn open_blob_cache_reuses_descriptors_bounds_entries_and_evicts_on_tamper_
         store_b.get(&paths[1]).await.unwrap().bytes().await.unwrap(),
         large
     );
-    if cache_enabled {
+    if cache_cap >= 2 {
         assert!(OpenBlobs::shared().contains(owner_a, &small_blob));
         assert!(OpenBlobs::shared().contains(owner_b, &large_blob));
     }
     drop(lease_a);
     assert!(!OpenBlobs::shared().contains(owner_a, &small_blob));
-    if cache_enabled {
+    if cache_cap >= 2 {
         assert!(
             OpenBlobs::shared().contains(owner_b, &large_blob),
             "releasing publication A must not evict live publication B on the same Shared"
@@ -5030,7 +5031,7 @@ async fn open_blob_cache_reuses_descriptors_bounds_entries_and_evicts_on_tamper_
     assert!(OpenBlobs::shared().contains(owner_c, &small_blob));
     drop(extra_manifest);
     assert!(!OpenBlobs::shared().contains(owner_c, &small_blob));
-    if cache_enabled {
+    if cache_cap >= 2 {
         assert!(OpenBlobs::shared().contains(owner_b, &large_blob));
     }
     let dir_path = mirror.shared.directory.clone();

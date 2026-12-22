@@ -460,11 +460,11 @@ impl OpenBlobs {
         let mut removed = Vec::with_capacity(stale.len());
         {
             let mut entries = self.entries.write().expect("open blobs lock");
-            for (key, candidate) in stale {
+            for (key, candidate) in &stale {
                 let lookup: &(dyn BlobKeyRef + '_) = &(key.owner, key.path.as_path());
                 if entries
                     .peek(lookup)
-                    .is_some_and(|current| Arc::ptr_eq(current, &candidate))
+                    .is_some_and(|current| Arc::ptr_eq(current, candidate))
                     && let Some(entry) = entries.remove(lookup)
                 {
                     removed.push(entry);
@@ -475,6 +475,7 @@ impl OpenBlobs {
             }
         }
         drop(removed);
+        drop(stale);
     }
 
     #[cfg(test)]
