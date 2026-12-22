@@ -80,10 +80,10 @@ For the same reason it excludes `GHSA-42h4-gpjh-8xhf`, `GHSA-qx47-vpjg-465w`,
 `GHSA-f3vc-4w2g-4762`, `GHSA-5pwf-qwq7-cwxj`, `GHSA-pvqx-4ghw-x6gp` and
 `GHSA-67qx-9g9r-35qr` in `domutils` (excessive CPU use and stack exhaustion on
 deeply nested or very wide documents). The fix is `domutils` 4.1.0, but cheerio
-1.2.0, the newest release, requires `domutils` ^3 and fails with version 4. The
-link checker reads only pages that the same build exported. Remove these
-exceptions once cheerio depends on a fixed `domutils`, and reassess them if it
-reads documents from elsewhere.
+1.2.0 and `cheerio-select` 2.1.0, the newest releases, require `domutils` ^3 and
+fail with version 4. The link checker reads only pages that the same build
+exported. Remove these exceptions once `bun.lock` holds no `domutils` older than
+4.1.0, and reassess them if the link checker reads documents from elsewhere.
 
 Every other advisory remains fatal.
 
