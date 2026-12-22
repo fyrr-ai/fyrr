@@ -50,7 +50,6 @@ NEEDS = {
     "servicenow": "An instance that stays without a personal login every ten days",
     "slack": "Registration behind a human check and a second member",
     "snowflake": "A paid account. The trial ends after 30 days",
-    "trello": "A second account on the test board",
     "zendesk": "A sponsored or paid account",
     "zoom": "A paid plan with cloud recording",
 }

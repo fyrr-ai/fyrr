@@ -322,8 +322,6 @@ def probe(binary, name, case, local, endpoint):
     credentials = {key: credential(name, key, local) for key in SYNCED.get(name, ())}
     if name in FIELDS:
         credentials[FIELDS[name]] = access_token(name, case["settings"], local)
-    if name == "trello":
-        credentials["api_key"] = credential(name, "api_key", local)
     with tempfile.TemporaryDirectory() as work:
         result = subprocess.run(
             [sys.executable, __file__, "--probe", name],

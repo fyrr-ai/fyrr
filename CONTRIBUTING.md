@@ -125,8 +125,7 @@ after `scripts/doctor --local`, then run
 in a mode 0600 file under `~/.config/fyrr/connectors/<provider>/<key>`.
 For example, `linear/api_key` supplies `FYRR_TEST_CONNECTOR_LINEAR_API_KEY`.
 Use `zulip-cloud` for the hosted Zulip credentials.
-For Trello, use a read-only token and its matching app key in `trello/token`
-and `trello/api_key`. For YouTrack Cloud, use a permanent YouTrack token
+For YouTrack Cloud, use a permanent YouTrack token
 in `youtrack/token` and set the service origin in `settings.api_endpoint`.
 
 Each authenticated source also needs an `expected` object alongside
@@ -193,6 +192,11 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   connection that can edit both. `notion/reader_token` is an OAuth token
   limited to the shared parent, because the only member of the test workspace
   cannot give up access. Never use such a token for a real reader.
+- **Trello** removes a second account from a private board and adds it back.
+  `trello/token` is the board owner's read-only token and `trello/admin_token`
+  the owner's write token, both for the app in `trello/api_key`. The second
+  account grants read access to another app, whose key is
+  `trello/reader_api_key`. Store that token in `trello/reader_token`.
 
 Run `connectors/.venv/bin/python scripts/live-connectors --isolated` as an
 unprivileged Linux user with Docker and OpenSSL. This step uses no hosted
