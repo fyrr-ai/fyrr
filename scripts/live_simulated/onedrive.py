@@ -20,7 +20,15 @@ def fixture(work, marker):
         "webUrl": "https://example-my.sharepoint.com/personal/alice/Documents/Notes.md",
         "lastModifiedDateTime": "2026-03-01T10:00:00Z",
     }
+    fields = {
+        "$select": "id,name,file,folder,package,remoteItem,deleted,parentReference,"
+        "size,eTag,webUrl,lastModifiedDateTime"
+    }
     return graph(
         {"drive_id": "b!docs", "folder_id": "folder"},
-        {folder + "/children": {"value": [item]}, file: item, file + "/content": marker.encode()},
+        {
+            folder + "/children": (fields, {"value": [item]}),
+            file: (fields, item),
+            file + "/content": ({}, marker.encode()),
+        },
     )
