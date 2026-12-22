@@ -38,10 +38,11 @@ permission to browse the entire project. Jira membership changes do not
 update these grants. The query asks Jira only for issues without a security
 level (`level is EMPTY`), so issues with a level stay out even when a field
 configuration hides the Security Level field. The connector also skips a
-returned issue that shows a level. It cannot see a level in a hidden field, so
-there a level that Jira has not yet added to its search index is missed until
-the next scan. If the field is hidden in every project a token can browse,
-Jira can reject the query, and the scan with that token fails.
+returned issue that shows a level. Jira answers both from its search index.
+Until a new level reaches that index, for example on another node of a
+cluster, Jira's own search and this connector still return the issue. A later
+scan then removes it. If the field is hidden in every project a token can
+browse, Jira can reject the query, and the scan with that token fails.
 
 Each `jira-dc-issue` document contains the issue key, summary and description.
 Metadata includes the issue link, numeric project ID, status and update time.

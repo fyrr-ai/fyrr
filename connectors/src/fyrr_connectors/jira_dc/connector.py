@@ -37,7 +37,7 @@ def _document(item, site: str, project: str) -> Document | None:
         fields = item["fields"]
         if fields["project"]["id"] != project:
             raise ValueError
-        # The search index can lag behind a level that was just set.
+        # Never index an issue that shows a level, even if the query let it through.
         security = fields.get("security")
         if security is not None:
             if not isinstance(security, dict) or not _valid_id(security.get("id")):
