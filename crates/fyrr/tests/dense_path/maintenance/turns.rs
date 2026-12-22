@@ -700,20 +700,25 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
         (history, due.maintenance_completed_at, late)
     };
     let (_, (history, completed, late)) = tokio::join!(lanes, progress);
-    // The round that found it late, and no other. Only a write changes the number of rows.
-    let after = self::history(&fixture.config).await;
-    let rounds: BTreeSet<_> = after
+    let mut after = self::history(&fixture.config).await;
+    after.retain(|manifest| manifest.committed_at >= late);
+    let ended = after
+        .iter()
+        .position(|manifest| manifest.maintenance_completed_at != completed)
+        .unwrap();
+    let took = after[ended].committed_at - after[0].committed_at;
+    // The first is the round that found it late: the publication before it is gone. Only a write
+    // changes the number of live rows.
+    let rounds: BTreeSet<_> = after[..ended]
         .windows(2)
-        .filter(|pair| {
-            pair[1].committed_at >= late
-                && pair[1].maintenance_completed_at == completed
-                && pair[1].stats.rows != pair[0].stats.rows
-        })
+        .filter(|pair| pair[1].stats.rows != pair[0].stats.rows)
         .map(|pair| pair[1].lineage.epoch)
+        .chain([after[0].lineage.epoch])
         .collect();
+    // The run lets another one pass after thirty seconds.
     assert!(
-        rounds.len() <= 1,
-        "{} rounds before a late run ended",
+        rounds.len() <= 1 + took.num_seconds() as usize / 30,
+        "{} rounds in {took} before a late run ended",
         rounds.len()
     );
     let indexes = publication(&fixture.config).await.1.indexes;
@@ -721,8 +726,9 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
     let indexes = indexes.len();
     let (mut most_segments, mut most_fragments, mut steps, mut most_steps) = (0, 0, 0, 0);
     let mut before = data(&begun);
-    // The publications and the new data files of each lease, of a round of writes or of a step.
-    let mut leases = BTreeMap::<u64, (usize, usize)>::new();
+    // Of each lease, of a round of writes or of a step: its first and its last publication, how many
+    // there are, and their new data files.
+    let mut leases = BTreeMap::<u64, (_, _, usize, usize)>::new();
     for manifest in history.iter().filter(|m| m.sequence > begun.sequence) {
         let mut segments = std::collections::BTreeMap::<_, usize>::new();
         for index in &manifest.indexes {
@@ -735,13 +741,28 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
         let write = now.difference(&before).next().is_some() && now.len() + 1 >= before.len();
         steps = if write { 0 } else { steps + 1 };
         most_steps = most_steps.max(steps);
-        let lease = leases.entry(manifest.lineage.epoch).or_default();
-        *lease = (lease.0 + 1, lease.1 + now.difference(&before).count());
+        let at = manifest.committed_at;
+        let lease = leases
+            .entry(manifest.lineage.epoch)
+            .or_insert((at, at, 0, 0));
+        lease.1 = at;
+        lease.2 += 1;
+        lease.3 += now.difference(&before).count();
         before = now;
     }
-    // The round of writes that leaves an index crowded lasts up to ten seconds, however many come.
-    let publications = leases.values().map(|lease| lease.0).max().unwrap();
-    let files = leases.values().map(|lease| lease.1).max().unwrap();
+    // The round of writes that leaves an index crowded lasts ten seconds and a publication, however
+    // many come.
+    let longest = leases
+        .values()
+        .map(|lease| lease.1 - lease.0)
+        .max()
+        .unwrap();
+    assert!(
+        longest.to_std().unwrap() <= 2 * TURN,
+        "a round of {longest}"
+    );
+    let publications = leases.values().map(|lease| lease.2).max().unwrap();
+    let files = leases.values().map(|lease| lease.3).max().unwrap();
     assert!(
         most_segments <= 64 + publications + indexes,
         "{most_segments} segments, {publications}"
