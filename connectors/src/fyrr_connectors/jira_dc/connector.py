@@ -37,7 +37,8 @@ def _document(item, site: str, project: str) -> Document | None:
         fields = item["fields"]
         if fields["project"]["id"] != project:
             raise ValueError
-        security = fields["security"]
+        # Never index an issue that shows a level, even if the query let it through.
+        security = fields.get("security")
         if security is not None:
             if not isinstance(security, dict) or not _valid_id(security.get("id")):
                 raise ValueError
@@ -79,12 +80,15 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
         settings = self.context.settings
         project = str(self.context.scope.project_id)
         params = {
-            "jql": f"project = {project} ORDER BY key ASC",
+            # Jira omits "security" both without a level and when the field is hidden.
+            # The order is by creation, since a new project key changes the issue keys.
+            "jql": f"project = {project} AND level is EMPTY ORDER BY created ASC, key ASC",
             "fields": "summary,description,project,status,updated,security",
-            "maxResults": 50,
+            # 50 new issues and the last one of the page before.
+            "maxResults": 51,
         }
         seen: set[str] = set()
-        total = None
+        total = last = None
         error = ValueError("jira_dc_search_invalid")
         headers = {
             "Authorization": f"Bearer {settings.api_token.reveal()}",
@@ -93,31 +97,37 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
         with client(settings.api_endpoint, headers) as api:
             site = api.origin + settings.context_path
             while True:
+                start = max(0, len(seen) - 1)
                 data = api.get(
                     settings.context_path + "/rest/api/2/search",
-                    params={**params, "startAt": len(seen)},
+                    params={**params, "startAt": start},
                 )
                 if not isinstance(data, dict) or data.keys() - _PAGE_FIELDS:
                     raise error
                 issues = entries(data.get("issues"), error)
                 size, limit = data.get("total"), data.get("maxResults")
                 if (
-                    not isinstance(data.get("names", {}), dict)
-                    or not isinstance(data.get("schema", {}), dict)
+                    not isinstance(data.get("names"), dict | None)
+                    or not isinstance(data.get("schema"), dict | None)
                     or type(data.get("startAt")) is not int
-                    or data["startAt"] != len(seen)
+                    or data["startAt"] != start
                     or type(limit) is not int
-                    or not 1 <= limit <= 50
+                    or not 1 <= limit <= 51
                     or type(size) is not int
                     or not 0 <= size <= MAX_ENTRIES
                     or (total is not None and total != size)
-                    or len(issues) != min(limit, size - len(seen))
-                    or data.get("warningMessages", []) != []
+                    or len(issues) != min(limit, size - start)
+                    or data.get("warningMessages") not in (None, [])
                     or data.get("errorMessages", []) != []
                     or data.get("errors", {}) != {}
                 ):
                     raise error
                 total = size
+                # One issue that leaves the result and one that joins it keep the total, but
+                # can hide a third one. They also move the last issue read, unless the third
+                # one gets in front of it at the same time.
+                if last and (issues.pop(0) != last or not issues):
+                    raise error
                 for item in issues:
                     identity = item.get("id")
                     if not _valid_id(identity) or identity in seen:
@@ -127,3 +137,4 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                         yield doc
                 if len(seen) == total:
                     return
+                last = issues[-1]

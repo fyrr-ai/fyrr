@@ -14,30 +14,32 @@ from fyrr_connectors.jira_dc.config import Scope, Settings
 FIELDS = {
     "summary": "Stav",
     "description": "修正",
-    "security": None,
     "project": {"id": "42"},
     "status": {"name": "Nové"},
     "updated": "2026-03-01T10:00:00.000+0100",
 }
 ISSUE = {"id": "7", "key": "DOCS-7", "fields": FIELDS}
-OTHER = {"id": "8", "key": "DOCS-8", "fields": FIELDS}
+OTHER = {"id": "8", "key": "DOCS-8", "fields": {**FIELDS, "security": None}}
 SECURED = {**ISSUE, "fields": {**FIELDS, "security": {"id": "1"}}}
+FIRST = {**SECURED, "id": "6", "key": "DOCS-6"}
 SCOPE = {"project_id": 42}
 
 
 def pages(*issues):
-    if not issues:
-        return [{"startAt": 0, "maxResults": 50, "total": 0, "issues": []}]
+    # Jira 10.3.29 sends these as null and omits "security" without a level.
+    empty = dict.fromkeys(("warningMessages", "names", "schema"))
+    # Each page after the first one repeats an issue and brings a new one.
+    pairs = [list(issues[i : i + 2]) for i in range(max(1, len(issues) - 1))]
     return [
-        {"startAt": i, "maxResults": 1, "total": len(issues), "issues": [issue]}
-        for i, issue in enumerate(issues)
+        {**empty, "startAt": i, "maxResults": 2, "total": len(issues), "issues": pair}
+        for i, pair in enumerate(pairs)
     ]
 
 
 @pytest.fixture
 def jira(monkeypatch):
     monkeypatch.setenv("FYRR_TEST_DC_TOKEN", "primary")
-    views = {"Bearer primary": pages(SECURED, OTHER)}
+    views = {"Bearer primary": pages(FIRST, SECURED, OTHER)}
     calls = []
 
     class Handler(JsonHandler):
@@ -48,8 +50,8 @@ def jira(monkeypatch):
             params = parse_qs(url.query)
             start = params.pop("startAt", [])
             expected = {
-                "maxResults": ["50"],
-                "jql": ["project = 42 ORDER BY key ASC"],
+                "maxResults": ["51"],
+                "jql": ["project = 42 AND level is EMPTY ORDER BY created ASC, key ASC"],
                 "fields": ["summary,description,project,status,updated,security"],
             }
             results = views.get(auth, [])
@@ -98,6 +100,7 @@ def test_project_issues_without_security_levels(jira):
     assert issue["readers"] == ["grp:team"]
     del settings["context_path"]
     views["Bearer primary"] = pages(SECURED)
+    views["Bearer primary"][0]["maxResults"] = 1
     listing = sync("reconcile").documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == []
 
@@ -107,25 +110,32 @@ def test_project_issues_without_security_levels(jira):
     [
         {"startAt": 0},
         {"startAt": True},
-        {"maxResults": 51},
+        {"maxResults": 52},
         {"maxResults": True},
-        {"total": 3},
+        {"maxResults": 1, "issues": [SECURED]},
+        {"total": 4},
         {"total": None},
         {"warningMessages": ["partial"]},
+        {"warningMessages": False},
         {"errorMessages": ["failed"]},
         {"errors": {"project": "invalid"}},
+        {"errors": []},
         {"nextPageToken": "more"},
         {"names": []},
         {"schema": "partial"},
         {"issues": []},
-        {"issues": [OTHER, OTHER]},
-        {"issues": [ISSUE]},
-        {"issues": [{**OTHER, "id": "08"}]},
-        {"issues": [{**OTHER, "id": str(2**63)}]},
-        {"issues": [{**OTHER, "key": "../DOCS-8"}]},
-        {"issues": [{**OTHER, "fields": {k: v for k, v in FIELDS.items() if k != "security"}}]},
+        {"issues": [SECURED]},
+        {"issues": [SECURED, SECURED]},
+        # DOCS-7 lost its level or got a new key since the first page.
+        {"issues": [ISSUE, OTHER]},
+        {"issues": [{**SECURED, "key": "NEW-7"}, OTHER]},
+        # DOCS-6 left and DOCS-9 joined since the first page. DOCS-8 would be missing.
+        {"issues": [OTHER, {**OTHER, "id": "9", "key": "DOCS-9"}]},
+        {"issues": [SECURED, {**OTHER, "id": "08"}]},
+        {"issues": [SECURED, {**OTHER, "id": str(2**63)}]},
+        {"issues": [SECURED, {**OTHER, "key": "../DOCS-8"}]},
         *[
-            {"issues": [{**OTHER, "fields": {**FIELDS, **change}}]}
+            {"issues": [SECURED, {**OTHER, "fields": {**FIELDS, **change}}]}
             for change in (
                 {"project": {"id": "43"}, "security": {"id": "1"}},
                 {"security": False},
@@ -183,7 +193,7 @@ def test_delegated_issues(jira, monkeypatch):
         "retimed": pages({**ISSUE, "fields": {**FIELDS, "updated": "2026-03-01T09:00:00.001Z"}}),
         "secured": pages(SECURED),
         "absent": pages(),
-        "partial": pages(ISSUE, OTHER),
+        "partial": pages(FIRST, ISSUE, OTHER),
     }
     states["partial"][1]["issues"] = []
     revisions = {}
