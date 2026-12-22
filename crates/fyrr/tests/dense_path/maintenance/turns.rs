@@ -707,15 +707,14 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
         .position(|manifest| manifest.maintenance_completed_at != completed)
         .unwrap();
     let took = after[ended].committed_at - after[0].committed_at;
-    // The first is the round that found it late: the publication before it is gone. Only a write
-    // changes the number of live rows.
+    // Only a write changes the number of live rows. Whether the first publication was one cannot
+    // be seen: the one before it is gone.
     let rounds: BTreeSet<_> = after[..ended]
         .windows(2)
         .filter(|pair| pair[1].stats.rows != pair[0].stats.rows)
         .map(|pair| pair[1].lineage.epoch)
-        .chain([after[0].lineage.epoch])
         .collect();
-    // The run lets another one pass after thirty seconds.
+    // One finds it late, and the run lets another one pass after thirty seconds.
     assert!(
         rounds.len() <= 1 + took.num_seconds() as usize / 30,
         "{} rounds in {took} before a late run ended",
