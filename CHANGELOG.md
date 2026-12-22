@@ -1618,6 +1618,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   and retried after one second. The metrics and administration listeners share the same
   accept loop ([#768](https://github.com/fyrr-ai/fyrr/issues/768)).
 
+- One deleted issue no longer stops a `github` source. GitHub answers 410 for it, which
+  failed every listing and permissions pass and in time the content pass. Its document is
+  now removed, and until then the next permissions pass leaves it without readers. A push to
+  the repository while a pull request is read no longer fails the content pass.
 - A GitHub permission pass reads each repository's collaborator list as one consistent
   snapshot: GitHub pages it by offset, so a change between two pages could shift it. The
   list is read again until two reads agree; if none of four do, the pass fails with

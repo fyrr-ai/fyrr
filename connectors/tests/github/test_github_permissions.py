@@ -162,6 +162,48 @@ def test_revoked_collaborator_and_removed_repo_get_empty_grant(github, index):
     assert grants(index)["github:repo:1"].readers == ()
 
 
+@pytest.mark.parametrize("status", [404, 410])
+@pytest.mark.parametrize("deleted", ["before", "between-two-reads"])
+def test_an_issue_found_gone_is_bound_to_nobody(github, index, status, deleted):
+    """The issue is deleted before its document is. A collaborator who joins
+    now reads the others, also one the pass did not look at. An edit during the
+    pass lists the issue twice: the last read counts."""
+    for number in (1, 2):
+        github.topic(number=number)
+    github.topic(kind="pr", number=3)
+    kept, gone, unread = sorted(index.sync())
+    index.mode = "sync"
+    index.scope["repositories"][0]["pull_requests"] = False
+    github.collaborator(1, 41)
+    (before,) = (
+        d for batch in index.run("permissions") for d in batch.documents if d.root_id == gone
+    )
+    issue = "/repos/synthetic/repo-1/issues/2"
+
+    def delete():
+        github.topic(number=2, body="Edited.")
+        github.fail(issue, status, times=1000)
+
+    if deleted == "before":
+        delete()
+    else:
+        github.after(lambda method, path, params: path == issue, delete)
+    github.collaborator(1, 42)
+    batches = list(index.run("permissions"))
+    assert not github._hooks
+    readers = {g.container_id: g.readers for batch in batches for g in batch.container_grants}
+    documents = {d.root_id: d for batch in batches for d in batch.documents}
+    assert {
+        root: [*document.readers, *(r for c in document.containers for r in readers[c])]
+        for root, document in documents.items()
+    } == {
+        kept: ["usr:github.com:41", "usr:github.com:42"],
+        gone: [],
+        unread: ["usr:github.com:41", "usr:github.com:42"],
+    }
+    assert documents[gone].permission_revision != before.permission_revision
+
+
 def test_authorization_frames_are_bounded_before_first_yield(github, index):
     index.mode = "sync"
     for user in range(1, 20):

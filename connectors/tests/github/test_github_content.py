@@ -618,10 +618,11 @@ def test_a_comment_deleted_during_a_read_is_not_handed_over(github, index):
     assert not any("Soon deleted." in text for text in texts)
 
 
-def test_an_issue_converted_while_another_comment_is_resolved_stays_an_issue(github, index):
+@pytest.mark.parametrize("during", ["/issues/2", "/issues/1/comments"])
+def test_an_issue_converted_during_a_run_stays_an_issue(github, index, during):
     """With `pull_requests = false`, issue 1 becomes a pull request while the
-    parent of a comment on issue 2 is read. Issue 1 was read before that: its
-    issue text is what is handed over."""
+    parent of a comment on issue 2 is read, or during its own read. The text of
+    the pull request is not handed over as the issue."""
     index.scope["repositories"][0]["pull_requests"] = False
     for number in (1, 2, 3):
         github.topic(number=number, body=f"Issue {number}.")
@@ -640,16 +641,108 @@ def test_an_issue_converted_while_another_comment_is_resolved_stays_an_issue(git
 
     reads = []
 
-    def comment_parent(method, path, params):
-        if path == REPO + "/issues/2":
+    def first_read(method, path, params):
+        if path == REPO + during:
             reads.append(1)
-        return path == REPO + "/issues/2" and len(reads) == 1
+        return path == REPO + during and len(reads) == 1
 
-    github.after(comment_parent, convert)
+    github.after(first_read, convert)
     with contextlib.suppress(ValueError, ApiError):
         index.sync()
     texts = [s["text"] for s in index.published[ISSUE.format(101, 1)]["sections"]]
     assert not any("Pull request only." in text for text in texts)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"title": "New"},
+        {"body": "New."},
+        {"state": "closed"},
+        {"labels": [{"name": "new"}]},
+        {"user": {"id": 9, "login": "new"}},
+        "pushed_at",
+        "mergeable",
+    ],
+    ids=lambda change: change if isinstance(change, str) else next(iter(change)),
+)
+def test_a_pull_request_that_changes_during_its_read_is_handed_over_as_it_is_now(
+    github, index, change
+):
+    """The change comes between two reads of the parent. A push to the repository
+    or a mergeability job changes the payload, not the document. The rotation
+    refreshes issue 1, not the pull request."""
+    github.topic(number=1)
+    github.topic(kind="pr", number=2)
+    reads = []
+
+    def second_read(method, path, params):
+        if path == REPO + "/pulls/2/reviews":
+            reads.append(1)
+        return path == REPO + "/pulls/2/reviews" and len(reads) == 2
+
+    def apply():
+        if isinstance(change, str):
+            setattr(github, change, "2026-01-02T00:00:00Z" if change == "pushed_at" else True)
+        else:
+            github.topic(kind="pr", number=2, **change)
+
+    github.after(second_read, apply)
+    published = index.sync()
+    # The round that saw the document change does not count.
+    rounds = [path for _, path, _ in github.requests if path == REPO + "/pulls/2/reviews"]
+    assert len(rounds) == (2 if isinstance(change, str) else 4)
+    assert published == Index(github).sync()
+
+
+@pytest.mark.parametrize("comments", ["issues", "pulls"])
+def test_a_comment_deleted_after_its_second_read_is_not_handed_over(github, index, comments):
+    """Both reads of the comments hold it; only the count of the last parent
+    says that it is gone. The rotation refreshes issue 1."""
+    github.topic(number=1)
+    github.topic(kind="pr", number=2)
+    review = github.comment(kind="pr", number=2, body="Review.", state="COMMENTED")
+    deleted = github.comments if comments == "issues" else github.inline
+    github.comment(
+        kind="pr",
+        number=2,
+        body="Soon gone.",
+        review_id=review["id"] if comments == "pulls" else None,
+    )
+    path = REPO + f"/{comments}/2/comments"
+    github.after(
+        lambda *_: [read[1] for read in github.requests].count(path) == 2,
+        deleted[1, "pr", 2].clear,
+    )
+    texts = [s["text"] for s in index.sync()["github:repo:1:pr:1002:2"]["sections"]]
+    assert len(texts) == 2 and not any("Soon gone." in text for text in texts)
+
+
+@pytest.mark.parametrize("body", ["shrinks", "grows"])
+def test_a_document_that_fits_before_and_after_a_change_is_not_quarantined(github, index, body):
+    """With the longer body the comment is over the limit; the two never are in
+    the issue together. The change comes after the first read of the comments."""
+    index.limits = replace(index.limits, document_max_bytes=128)
+    small, large = "b" * 5, "b" * 110
+    github.topic(number=1)
+    github.topic(number=2, title="T", body=large if body == "shrinks" else small)
+    if body == "grows":
+        github.comment(number=2, body="c" * 30)
+
+    def change():
+        github.topic(number=2, title="T", body=small if body == "shrinks" else large)
+        if body == "shrinks":
+            github.comment(number=2, body="c" * 30)
+        else:
+            github.comments[1, "issue", 2].clear()
+
+    github.after(lambda method, path, params: path == REPO + "/issues/2/comments", change)
+    texts = [s["text"] for s in index.sync()[ISSUE.format(102, 2)]["sections"]]
+    assert texts == (
+        ["T\n\n" + small, "synthetic-commenter (member):\n" + "c" * 30]
+        if body == "shrinks"
+        else ["T\n\n" + large]
+    )
 
 
 def test_a_comment_gone_while_another_issue_is_read_is_not_handed_over(github, index):
