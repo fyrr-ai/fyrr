@@ -6,7 +6,7 @@ import os
 import tomllib
 from pathlib import Path
 
-from live_catalog import FIELDS, GROUPS, PUBLIC
+from live_catalog import FIELDS, GROUPS, PUBLIC, SYNCED
 
 # Only count test scopes with managed credentials. Other static keys stay
 # provisional until their lifetime is verified for the test account.
@@ -40,9 +40,8 @@ NEEDS = {
     "linear": "Confirm personal API key expiry",
     "miro": "Verified test account and private board",
     "monday": "Verified account and a board with readable columns",
-    "notion": "Write access to test pages and an independent reader with renewable access",
+    "notion": "Confirm the lifetime of the reader's OAuth token",
     "s3": "Test AWS IAM and bucket access separately from RustFS",
-    "salesforce": "Restricted records and personal OAuth for a non-admin reader",
     "servicenow": "Knowledge API, test article permissions and a separate reader",
     "slack": "Verified workspace, bot authorization and test channel",
     "snowflake": "Test warehouse, renewable role access and a seeded view",
@@ -69,7 +68,8 @@ def main():
     groups = json.loads(os.environ["ISOLATED"] or "{}") or {}
     missing = "MISSING (no result)"
     external_results = {
-        name: external_results.get(name) or missing for name in FIELDS.keys() | PUBLIC.keys()
+        name: external_results.get(name) or missing
+        for name in FIELDS.keys() | PUBLIC.keys() | SYNCED.keys()
     }
     for group, providers in GROUPS.items():
         results = json.loads(groups.get(group) or "{}")

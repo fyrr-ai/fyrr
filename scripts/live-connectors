@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 import requests
-from live_catalog import FIELDS, GROUPS, ISOLATED, PUBLIC
+from live_catalog import FIELDS, GROUPS, ISOLATED, PUBLIC, SYNCED
 
 from fyrr_connectors import testkit
 from fyrr_connectors.jira.members import user_id
@@ -23,12 +23,6 @@ ROOT = Path(__file__).resolve().parents[1]
 QUICKSTART = ROOT / "examples/quickstart"
 CONFIG = Path.home() / ".config/fyrr"
 OAUTH = {
-    "salesforce": (
-        r"https://[a-zA-Z0-9-]+\.develop\.my\.salesforce\.com",
-        "/services/oauth2/token",
-        "consumer_key",
-        "consumer_secret",
-    ),
     "servicenow": (
         r"https://[a-zA-Z0-9-]+\.service-now\.com",
         "/oauth_token.do",
@@ -74,10 +68,7 @@ def access_token(provider, settings, local):
             response = session.post(origin + path, data=form, allow_redirects=False, timeout=25)
         if response.status_code != 200:
             raise PermissionError
-        result = response.json()
-        if result.get("instance_url", origin) != origin:
-            raise ValueError
-        return result["access_token"]
+        return response.json()["access_token"]
     if provider == "zulip":
         if not re.fullmatch(r"https://[a-z0-9-]+\.zulipchat\.com", settings["api_endpoint"]):
             raise ValueError
@@ -100,6 +91,24 @@ def toml(value):
 
 
 def check(binary, name, case, credentials, work, endpoint):
+    if name in SYNCED:
+        module = importlib.import_module("live_accounts." + name.replace("-", "_"))
+        query, root = case["expected"]["query"], case["expected"]["root_id"]
+        with module.account(case, credentials) as (settings, scope, env, reader, revoke, restore):
+            return exercise(
+                binary,
+                name,
+                settings,
+                scope,
+                env,
+                work,
+                endpoint,
+                reader,
+                query,
+                root,
+                revoke,
+                restore,
+            )
     settings, scope = case["settings"], case["scope"]
     env = {}
     reader = None
@@ -210,7 +219,8 @@ def exercise(
     cli("writer", "commit")
     if hits():
         raise AssertionError("unexpected outsider result")
-    if name in {"discord", "confluence"}:
+    reader_list = revoke is None and name in {"discord", "confluence"}
+    if reader_list:
         # Change only this disposable index's reader list, never the upstream account.
         def revoke():
             identity("me", reader, exclude=True)
@@ -231,7 +241,7 @@ def exercise(
         cli("writer", "sync", "live", "--kind", "permissions")
         cli("writer", "commit")
         visible()
-        if name in {"discord", "confluence"}:
+        if reader_list:
             return "PASS (reader list revoked and restored)"
         return "PASS (synced, revoked, restored)"
     if name == "s3":
@@ -266,7 +276,7 @@ def isolated(binary, name, endpoint):
 
 def probe(binary, name, case, local, endpoint):
     # Send just this account to the child via stdin. Never echo SDK or CLI output.
-    credentials = {}
+    credentials = {key: credential(name, key, local) for key in SYNCED.get(name, ())}
     if name in FIELDS:
         credentials[FIELDS[name]] = access_token(name, case["settings"], local)
     if name == "trello":
@@ -284,6 +294,7 @@ def probe(binary, name, case, local, endpoint):
         return "FAIL (probe)"
     status = json.loads(result.stdout)
     if status not in {
+        "PASS (synced, revoked, restored)",
         "PASS (reader list revoked and restored)",
         "OBSERVED (public search)",
         "PASS (fixed)",
@@ -320,6 +331,7 @@ def main():
         help="run all disposable services or one group",
     )
     parser.add_argument("--local", action="store_true", help="use private Fyrr test files")
+    parser.add_argument("--only", help="run a single external probe")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/fyrr")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -351,8 +363,10 @@ def main():
         names = (
             GROUPS.get(args.isolated, ISOLATED)
             if args.isolated
-            else sorted(PUBLIC.keys() | FIELDS.keys())
+            else sorted(PUBLIC.keys() | FIELDS.keys() | SYNCED.keys())
         )
+        if args.only:
+            names = [args.only]
         for name in names:
             try:
                 if args.isolated:

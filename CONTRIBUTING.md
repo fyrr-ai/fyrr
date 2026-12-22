@@ -131,7 +131,7 @@ in `youtrack/token` and set the service origin in `settings.api_endpoint`.
 Each authenticated source also needs an `expected` object alongside
 `settings` and `scope`. Set `root_id` to a stable test document and `query`
 to words that retrieve it. Retain one private test record on each test board
-or channel. The workflow never writes to hosted accounts. A missing record,
+or channel. The workflow never edits hosted records. A missing record,
 empty source or failed check fails the job and emits a GitHub Actions error.
 Changing public feeds are reported as observations. The run summary checks
 each configured probe against the live catalog and fails on missing results.
@@ -142,6 +142,22 @@ The CLI builds a temporary index and searches as both an allowed and an
 excluded reader. Fixed grants exercise local filtering. Discord and Confluence
 also remove and restore the account in the disposable source's reader list.
 This does not change remote membership.
+
+Connectors listed in `SYNCED` have a module in `scripts/live_accounts`. It
+removes one reader's access at the provider and restores it on exit. The
+record itself stays the same. Add `--only <provider>` to repeat one check.
+
+- **Salesforce** deletes and creates the share of one private record for a
+  read-only user. The entry also needs a `reader` object with that user's
+  `user_id` and `username`. The user signs in with the OAuth JWT bearer flow.
+  Replace `salesforce/reader_private_key` and the certificate of the Fyrr
+  Reader app before the certificate expires in December 2036.
+- **Notion** moves one page between a parent that the reader can open and one
+  it cannot. The entry also needs a `parents` object with their page IDs as
+  `shared` and `private`. `notion/writer_token` belongs to an internal
+  connection that can edit both. `notion/reader_token` is an OAuth token
+  limited to the shared parent, because the only member of the test workspace
+  cannot give up access. Never use such a token for a real reader.
 
 Run `connectors/.venv/bin/python scripts/live-connectors --isolated` as an
 unprivileged Linux user with Docker and OpenSSL. This step uses no hosted
