@@ -31,7 +31,6 @@ NEEDS = {
     "bitbucket": "A second Atlassian account in the test workspace",
     "clickup": "A second member with a token",
     "coda": "A new sign-in behind a human check and a second account",
-    "confluence-dc": "A disposable server under the Atlassian terms",
     "discord": "A second person in the test server. Bots cannot be readers",
     "dropbox": "A new sign-in behind a human check and a second account",
     "dynamics-365": "A paid Microsoft tenant",

@@ -7,8 +7,14 @@ GROUPS = {
     "discourse": ("discourse",),
     "zulip": ("zulip",),
     "youtrack": ("youtrack",),
+    "confluence-dc": ("confluence-dc",),
 }
 ISOLATED = tuple(name for group in GROUPS.values() for name in group)
+# Starting these servers accepts the vendor's terms.
+TERMS = {
+    "confluence-dc": "FYRR_ACCEPT_ATLASSIAN_DC_TERMS",
+    "youtrack": "FYRR_ACCEPT_YOUTRACK_TERMS",
+}
 PUBLIC = {
     "web": "https://fyrr.dev",
     "zendesk": "https://support.zendesk.com",

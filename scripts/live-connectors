@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import requests
-from live_catalog import FIELDS, GROUPS, ISOLATED, PUBLIC, SYNCED
+from live_catalog import FIELDS, GROUPS, ISOLATED, PUBLIC, SYNCED, TERMS
 
 from fyrr_connectors import testkit
 
@@ -408,12 +408,8 @@ def main():
         if args.only:
             names = [args.only]
         for name in names:
-            if (
-                name == "youtrack"
-                and args.isolated == "all"
-                and os.getenv("FYRR_ACCEPT_YOUTRACK_TERMS") != "1"
-            ):
-                print("youtrack SKIPPED (requires consent for unattended setup)", flush=True)
+            if args.isolated == "all" and name in TERMS and os.getenv(TERMS[name]) != "1":
+                print(name, "SKIPPED (requires consent for unattended setup)", flush=True)
                 continue
             try:
                 if args.isolated:
