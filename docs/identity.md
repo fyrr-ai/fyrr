@@ -21,7 +21,7 @@ in the [security model](security.md).
 | --- | --- | --- |
 | `stdio_user` | absent | The subject of the stdio MCP transport (one process, one identity). |
 | `stdio_readers` | `[]` | Reader tokens (`usr:<id>`, `grp:<id>`) of the stdio subject. |
-| `hashing_key` | required | Namespace HMAC key, `{ env = "VAR" }`; the same value on every writer and reader. Only hashed reader tokens and [principal](architecture.md#terms) keys enter the published artifacts and rows. |
+| `hashing_key` | required | Namespace HMAC key, `{ env = "VAR" }`; the same value on every writer and reader. Only hashed reader tokens and [principal](architecture.md#terms) keys enter the published artifacts and rows. After a change, the `readers` that the [write API](http-api.md#write-documents) stored before it match nobody until the documents are written again. |
 | `encryption_key` | absent | 32 random bytes as 64 hexadecimal characters, `{ env = "VAR" }`; a separate secret from `hashing_key`. Encrypts persisted identity inputs (directory snapshots, membership, SCIM state, stored credentials). `config check` requires it with a `permissions = "sync"` source, a `snapshot` or `keycloak` directory, or writer administration. |
 | `max_tokens_per_user` | `5000` | 1–8192. A subject with more reader tokens gets `authorization_unavailable`; other subjects are unaffected. |
 | `max_state_bytes` | `16MiB` | 1 MiB to 256 MiB. The most the encrypted SCIM state may hold, as JSON; see [directory sizes](#directory-sizes). |
@@ -95,10 +95,10 @@ not need either, so removing the last key still publishes and revokes it.
 | `provider` | `none` | `none`, `snapshot`, `keycloak` or `scim`. |
 | `sync_interval` | `15m` | Pull interval of `writer serve` for the `keycloak` and `snapshot` providers. SCIM pushes need none. |
 | `credentials` | absent | `{ env = "VAR" }`: a Keycloak admin bearer token, a Keycloak client secret when `client_id` is set, or the SCIM [provider](architecture.md#terms) credential. |
-| `endpoint` | absent | Keycloak base URL (HTTPS, or explicitly allowed loopback). |
+| `endpoint` | absent | Keycloak base URL: HTTPS, or HTTP to a loopback address such as `127.0.0.1`. HTTP to a name such as `localhost` is refused. |
 | `realm` | absent | Keycloak requires a nonempty realm of at most 256 bytes. |
 | `client_id` | absent | Optional Keycloak service-account client. |
-| `issuer` | absent | Issuer under which the directory binds OIDC subjects; required for SCIM. For Keycloak use HTTPS or loopback HTTP. A Keycloak directory without it uses `<endpoint>/realms/<realm>`. |
+| `issuer` | absent | Issuer under which the directory binds OIDC subjects; required for SCIM. For Keycloak use HTTPS or, as for `endpoint`, HTTP to a loopback address. A Keycloak directory without it uses `<endpoint>/realms/<realm>`. |
 | `verified_domains` | `[]` | Corporate e-mail domains accepted for canonical users; required for SCIM and Keycloak. Slack and Jira sources without `settings.corporate_domains` use the same list. |
 | `snapshot_file` | absent | A complete directory snapshot file for `provider = "snapshot"`. |
 | `max_clock_skew` | `10m` | How far the clock of the machine that builds `snapshot_file` may run ahead of the writer's. At most `24h`. A copy behind a recovery gate takes the file for a directory read after the copy only when its `built_at` is later than the latest of the copy (`copied_at`), its rights (`rights_as_of`) and the directory it carried, by more than this ([Backup and copy](operations.md#backup-and-copy)). |
@@ -127,6 +127,19 @@ Keycloak counts the organization groups of a user and does not list them. When
 the list holds fewer groups than the count, the pull reads both once more. If
 nothing changed, the user gets the listed groups. Otherwise the pull fails with
 `directory_pull_incomplete`.
+
+Keycloak also lists users of a federated directory such as LDAP that it does
+not store and leaves out of the count. When the user list and the count differ,
+the pull reads the list once more and keeps the users that have the same ID in
+both reads. With *Import Users* off, these include the federated users. A user
+whom Keycloak cannot store has another ID in each read and is left out. If the
+two reads do not name the same users, a page of the second does not continue the
+one before, or the kept users that Keycloak stores are not as many as it counted,
+the pull fails with `directory_pull_incomplete`.
+While Keycloak cannot reach the federated directory, it does not list users that
+it does not store, and lists the others as disabled unless they are in its user
+cache. A pull in that time can take their access away: they get
+`authorization_unavailable` until a later pull finds them again.
 
 An address in `verified_domains` that several enabled accounts have verified
 (the realm setting *Duplicate emails*) maps to none of them. Their requests get

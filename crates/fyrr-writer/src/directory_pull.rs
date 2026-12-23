@@ -376,6 +376,80 @@ fn add_listed(ids: &mut BTreeSet<String>, page: &[Value], count: usize) -> Resul
     }
     Ok(())
 }
+/// The users that Keycloak lists, whose count was `count` before.
+///
+/// Keycloak counts the users that it stores and lists those of a federated
+/// directory such as LDAP as well. One that it does not store because imports
+/// are off keeps its id, which begins with `f:`. One that it fails to store, or
+/// that another failure rolls back, gets a new id in every read and has no other
+/// request answered. When list and count differ, the whole list is therefore
+/// read once more, and the users in both reads stand as the second has them.
+///
+/// No count covers the federated users, and when somebody leaves between two
+/// pages, the next one can lack a user who was there all along. In the second
+/// read every page therefore begins with the last user of the page before, and
+/// both reads must list the same users, each once. Those that stand must include
+/// as many stored ones as Keycloak counted. Anything else fails the pull, also
+/// when LDAP answered only one of the reads: without its users, an address they
+/// share with a local account would map.
+async fn listed_users(api: &KeycloakRead, count: usize) -> Result<Vec<Value>> {
+    let listed = api.pages(&["users"], USER_FIELDS).await?;
+    if listed.len() == count {
+        return Ok(listed);
+    }
+    let (ids, listed_first) = ids_and_keys(&listed)?;
+    drop(listed);
+    let url = append(&api.base, &["users"])?;
+    let mut users = Vec::<Value>::new();
+    loop {
+        let read = users.len();
+        let first = read.saturating_sub(1);
+        let mut page = api.page(&url, first, USER_FIELDS).await?.into_iter();
+        if let Some(last) = users.last() {
+            let again = page.next();
+            if again.as_ref().map(key).transpose()? != Some(key(last)?) {
+                return Err(WriterError::DirectoryPullIncomplete);
+            }
+        }
+        users.extend(page);
+        if users.len() == read {
+            break;
+        }
+        if users.len() > 100_000 {
+            return Err(WriterError::DirectoryPullLimit);
+        }
+    }
+    let (mut both, listed_again) = ids_and_keys(&users)?;
+    both.retain(|id| ids.contains(id));
+    let stored = both.iter().filter(|id| !id.starts_with("f:")).count();
+    if listed_again != listed_first || stored != count {
+        return Err(WriterError::DirectoryPullIncomplete);
+    }
+    users.retain(|user| user["id"].as_str().is_some_and(|id| both.contains(id)));
+    Ok(users)
+}
+/// What tells in another page or read that a user is the same: the id of a
+/// federated user, which names its provider, and the name of any other.
+fn key(user: &Value) -> Result<&str> {
+    let id = text(user, "id")?;
+    if id.starts_with("f:") {
+        return Ok(id);
+    }
+    text(user, "username")
+}
+/// The ids of `users`, each of which must be listed once, and their keys in order.
+fn ids_and_keys(users: &[Value]) -> Result<(BTreeSet<String>, Vec<String>)> {
+    let mut ids = BTreeSet::new();
+    let mut keys = Vec::with_capacity(users.len());
+    for user in users {
+        if !ids.insert(text(user, "id")?.to_owned()) {
+            return Err(WriterError::DirectoryPullIncomplete);
+        }
+        keys.push(key(user)?.to_owned());
+    }
+    keys.sort_unstable();
+    Ok((ids, keys))
+}
 /// Reads the group tree level by level from `top`, reading the children of up
 /// to `MEMBERSHIP_READS` groups at once while enforcing the 100,000 group cap,
 /// duplicate/cycle rejection and the 1,000,000 edge limit as each page arrives.
@@ -428,7 +502,7 @@ fn kept(entry: &mut Value, keep: &[&str]) {
     }
 }
 /// The fields of a Keycloak user that the pull reads.
-const USER_FIELDS: &[&str] = &["id", "email", "enabled", "emailVerified"];
+const USER_FIELDS: &[&str] = &["id", "username", "email", "enabled", "emailVerified"];
 /// The field of a Keycloak group that the pull reads.
 const GROUP_FIELDS: &[&str] = &["id"];
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -515,10 +589,7 @@ async fn keycloak(
     {
         return Err(WriterError::DirectoryPullLimit);
     }
-    let users = api.pages(&["users"], USER_FIELDS).await?;
-    if users.len() != user_count {
-        return Err(WriterError::DirectoryPullIncomplete);
-    }
+    let users = listed_users(&api, user_count).await?;
     let mut snapshot = base(config, "keycloak");
     let user_keys = keycloak_users(config, &issuer, &users, &mut snapshot)?;
     drop(users);
@@ -950,7 +1021,7 @@ fn keycloak_users(
 mod tests {
     use super::*;
 
-    /// `USER_FIELDS` are the fields `keycloak_users` reads: a user in Keycloak's
+    /// `USER_FIELDS` hold the fields `keycloak_users` reads: a user in Keycloak's
     /// full representation gives the same directory user with the other fields
     /// dropped, and one that is not active, disabled or unverified, too.
     #[test]
@@ -1171,16 +1242,30 @@ mod tests {
     /// that does not fit a page is read again before another count. A list that
     /// holds fewer groups than the count stands when a second read of both finds
     /// the same. Anything else that disagrees fails the pull as incomplete.
+    ///
+    /// A list of users as long as its count is read once. Of any other the users
+    /// in two reads stand, with the fields of the second, if both list the same
+    /// and those that Keycloak stores are as many as it counted.
     #[tokio::test]
-    async fn memberships_are_one_page_or_pages_between_two_counts() {
+    async fn memberships_and_users_are_checked_against_their_counts() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        // The groups `ids`, those from 900 on left out of their page as an
-        // organization group would be if Keycloak left it out after paging.
-        let page = |ids: &[usize], first: usize| {
+        // The entries `ids` of read `walk`. Those from 300 on are LDAP users who
+        // are not stored, from 600 on users under a new id in each `request`.
+        // Those from 900 on are left out of their page, as an organization group
+        // would be if Keycloak left it out after paging, and as a user who is
+        // gone from LDAP is.
+        let page = |ids: &[usize], first: usize, walk: usize, request: usize| {
             let end = ids.len().min(first + 100);
             let page = ids[first.min(end)..end].iter().filter(|n| **n < 900);
-            page.map(|n| serde_json::json!({"id": format!("g{n:03}"), "name": "x"}))
-                .collect::<Value>()
+            page.map(|n| {
+                let id = match n {
+                    0..300 => format!("g{n:03}"),
+                    300..600 => format!("f:ldap:{n}"),
+                    _ => format!("{n}-{request}"),
+                };
+                serde_json::json!({"id": id, "username": (n % 100).to_string(), "email": walk})
+            })
+            .collect::<Value>()
         };
         let to = |held: usize| (0..held).collect::<Vec<_>>();
         // 99 groups, one that is left out, and 50 more on the second page.
@@ -1189,8 +1274,61 @@ mod tests {
         // between them.
         let swapped = [to(100), vec![101]].concat();
         let incomplete = Err(WriterError::DirectoryPullIncomplete);
+        // One stored user and LDAP users 300 to 399, of whom 300 left after the
+        // first page: the next one begins too late for 399.
+        let left = [vec![0], (300..399).collect()].concat();
+        // The same of users, whose list is checked against one count before it.
+        let users = [
+            (vec![to(3)], vec![3], Ok(3), 1),
+            // LDAP users that are not stored, on one page and on several.
+            (vec![vec![0, 1, 300]], vec![2], Ok(3), 3),
+            (
+                vec![[to(130), (300..420).collect()].concat()],
+                vec![130],
+                Ok(250),
+                7,
+            ),
+            // A user whom Keycloak fails to store.
+            (vec![vec![0, 1, 600]], vec![2], Ok(2), 3),
+            // LDAP answered only one of the reads, and another LDAP with the same
+            // names the other one.
+            (vec![vec![0, 300], vec![0]], vec![1], incomplete, 3),
+            (vec![vec![0, 300], vec![0, 400]], vec![1], incomplete, 3),
+            (
+                vec![vec![0, 300], vec![0, 300, 301]],
+                vec![1],
+                incomplete,
+                3,
+            ),
+            // The same with one whom Keycloak fails to store.
+            (vec![vec![0, 600], vec![0]], vec![1], incomplete, 3),
+            // One left between the pages of the first read.
+            (
+                vec![left.clone(), [vec![0], (301..400).collect()].concat()],
+                vec![1],
+                incomplete,
+                4,
+            ),
+            // The same between the pages of both reads.
+            (
+                vec![left.clone(), left, [vec![0], (301..400).collect()].concat()],
+                vec![1],
+                incomplete,
+                4,
+            ),
+            // The first read ended at a page that is not full before the last one.
+            (vec![short_first.clone()], vec![149], incomplete, 4),
+            // Fewer or more stored ones than the count, and one stored anew.
+            (vec![vec![0, 300]], vec![3], incomplete, 3),
+            (vec![vec![0, 1, 300]], vec![1], incomplete, 3),
+            (vec![vec![0, 300, 600]], vec![2], incomplete, 3),
+            // Listed twice in the first read, and in the second.
+            (vec![vec![0, 0, 1]], vec![2], incomplete, 1),
+            (vec![vec![0, 600], vec![0, 0]], vec![1], incomplete, 3),
+        ];
         // (groups at each read of the list from its start, counts in order,
-        // expected, pages read); the last list answers every later read.
+        // expected, pages read); the last list answers every later read, and the
+        // next one the pages that begin with the last entry of the page before.
         let cases = [
             (vec![to(0)], vec![0], Ok(0), 1),
             (vec![to(2)], vec![2], Ok(2), 1),
@@ -1227,7 +1365,8 @@ mod tests {
             (vec![to(101)], vec![100], incomplete, 3),
             (vec![vec![1, 1]], vec![2], incomplete, 1),
         ];
-        for (at, (lists, counts, expected, pages)) in cases.into_iter().enumerate() {
+        let groups = cases.len();
+        for (at, (lists, counts, expected, pages)) in cases.into_iter().chain(users).enumerate() {
             let expected_counts = counts.len();
             let walks = std::sync::Arc::new(AtomicUsize::new(0));
             let paged = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1239,17 +1378,28 @@ mod tests {
                         let n = counted.fetch_add(1, Ordering::SeqCst);
                         return (200, serde_json::json!({ "count": counts[n] }));
                     }
-                    paged.fetch_add(1, Ordering::SeqCst);
+                    let request = paged.fetch_add(1, Ordering::SeqCst);
                     let first: usize = query["first"].parse().unwrap();
                     if first == 0 {
                         walks.fetch_add(1, Ordering::SeqCst);
                     }
-                    let walk = walks.load(Ordering::SeqCst).min(lists.len());
-                    (200, page(&lists[walk - 1], first))
+                    let walk = walks.load(Ordering::SeqCst);
+                    let list = (walk + usize::from(!first.is_multiple_of(100))).min(lists.len());
+                    (200, page(&lists[list - 1], first, walk, request))
                 }
             })
             .await;
-            let read = memberships(&api, "u").await.map(|ids| ids.len());
+            let read = if at < groups {
+                memberships(&api, "u").await.map(|ids| ids.len())
+            } else {
+                let count = api.count(&["users", "count"]).await.unwrap();
+                let users = listed_users(&api, count).await;
+                users.map(|users| {
+                    let last = walks.load(Ordering::SeqCst);
+                    assert!(users.iter().all(|user| user["email"] == last), "case {at}");
+                    users.len()
+                })
+            };
             server.abort();
             assert_eq!(read, expected, "case {at}");
             assert_eq!(paged.load(Ordering::SeqCst), pages, "pages of case {at}");

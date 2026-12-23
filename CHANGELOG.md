@@ -1537,6 +1537,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   group or because two enabled accounts share a verified address. Until then no
   revocation of the realm landed. A shared address now
   [maps to neither account](docs/identity.md#identitydirectory).
+- A Keycloak directory pull no longer fails because the realm lists LDAP users
+  that Keycloak does not store. Until then, removed members and disabled users
+  of the whole realm kept their access. With *Import Users* off, LDAP users are
+  now published. A user whom Keycloak cannot store, such as one of two with the
+  same e-mail, is [left out](docs/identity.md#identitydirectory).
 - The `jira-dc` connector reads issues from Jira Data Center 10.3 and asks
   Jira to leave out issues with a security level.
 - An issue created during a sync no longer fails the `jira-dc` connector. The

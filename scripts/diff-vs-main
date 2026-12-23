@@ -323,11 +323,12 @@ class Keycloak(http.server.ThreadingHTTPServer):
     `[fixture.keycloak]`: `users` users `u00000`… (`user-N@example.test`, enabled
     and verified), `groups` top-level groups `g000`… with `children` child groups
     each (`g000c0`…, without children), and user N in groups N % groups and
-    7N % groups. Each membership request is answered `delay_ms` late, and each
-    read of a group's children `group_delay_ms` late; the service pulls every
-    `sync_interval` (15 min unless given). With `token_seconds`, the provider
-    issues service account tokens and reports that lifetime in seconds. A
-    step's `keycloak_events` change it, delay or refuse a
+    7N % groups. The last `uncounted` users (`f:ldap:u00038`…) are listed and left out
+    of the count, as Keycloak does with LDAP users that it does not store. Each
+    membership request is answered `delay_ms` late, and each read of a group's children
+    `group_delay_ms` late; the service pulls every `sync_interval` (15 min unless
+    given). With `token_seconds`, the provider issues service account tokens and reports
+    that lifetime in seconds. A step's `keycloak_events` change it, delay or refuse a
     request while the pull runs; its requests are counted by kind, and its
     membership reads measured: the most users read at once and the most earlier
     users unfinished when a user's reads start (`keycloak.users in flight`,
@@ -341,9 +342,11 @@ class Keycloak(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), KeycloakHandler)
         self.lock = threading.Lock()
         size = realm.get("groups", 4)
+        self.uncounted = realm.get("uncounted", 0)
+        stored = realm.get("users", 20) - self.uncounted
         self.users = [
             {
-                "id": f"u{n:05d}",
+                "id": f"u{n:05d}" if n < stored else f"f:ldap:u{n:05d}",
                 "username": f"user-{n}@example.test",
                 "email": f"user-{n}@example.test",
                 "enabled": True,
@@ -361,8 +364,8 @@ class Keycloak(http.server.ThreadingHTTPServer):
             for g in self.groups
         }
         self.members = {
-            f"u{n:05d}": {f"g{n % size:03d}", f"g{7 * n % size:03d}"}
-            for n in range(len(self.users))
+            user["id"]: {f"g{n % size:03d}", f"g{7 * n % size:03d}"}
+            for n, user in enumerate(self.users)
         }
         self.delay = realm.get("delay_ms", 0) / 1000
         self.group_delay = realm.get("group_delay_ms", 0) / 1000
@@ -527,7 +530,7 @@ class KeycloakHandler(http.server.BaseHTTPRequestHandler):
         page = lambda items: items[first : first + size]  # noqa: E731
         with server.lock:
             if kind == "users count":
-                return 200, len(server.users)
+                return 200, len(server.users) - server.uncounted
             if kind == "groups count":
                 every = len(server.groups) + sum(map(len, server.children.values()))
                 return 200, {"count": every if query.get("top") == "false" else len(server.groups)}
@@ -2255,6 +2258,7 @@ SCENARIO = {
         "keycloak": dict.fromkeys(
             [
                 "users",
+                "uncounted",
                 "groups",
                 "children",
                 "delay_ms",
