@@ -116,7 +116,7 @@ about 2U + G + U/100 + 7 requests: the user and group counts before and after
 the read, the pages of users and of top-level groups, one read of each group's
 children, and one membership page followed by a count per user. A user in 100
 groups or more has its membership pages read between two counts of them instead,
-which must agree with the pages. Up to 16 users, or the children of up to 16
+which must agree. Up to 16 users, or the children of up to 16
 groups, are read at once; each user's own reads stay in order, and the first
 user that fails, in user order, fails the pull. A request that times out, loses
 its connection or is answered 5xx or 429 is tried 3 more times, after 0.25 s,
@@ -154,7 +154,7 @@ earlier `401` or any `403` fails the pull. The original `--timeout` covers all
 exchanges.
 
 A token supplied directly or issued without a usable lifetime must last
-for the whole read. Partial or failed pulls publish no directory snapshot.
+for the whole read. A failed pull publishes no directory snapshot.
 
 ### Other directory providers
 

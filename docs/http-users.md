@@ -173,8 +173,8 @@ of `writer serve` ends a Keycloak pull's reads and releases the namespace lease;
 a snapshot file being read is read to its end first, and a publication under
 way is finished, before the service exits.
 [Scheduling](deployment.md#scheduling) shows the cron alternative. Every enabled
-user with a verified e-mail in `verified_domains` becomes a
-[canonical user](architecture.md#terms).
+user with a verified e-mail in `verified_domains` that no other enabled user has
+becomes a [canonical user](architecture.md#terms).
 
 Start the reader on the reader host, behind a TLS-terminating proxy that
 keeps the public `Host` header:

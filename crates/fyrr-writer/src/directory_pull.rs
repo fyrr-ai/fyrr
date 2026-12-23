@@ -322,8 +322,8 @@ impl KeycloakRead {
 /// groups. Each user's own reads stay in order.
 const MEMBERSHIP_READS: usize = 16;
 /// The groups of user `id` that Keycloak lists. They are checked against the
-/// count of them read after the first page. A list that does not fit one page
-/// is read again from its start, with the count read again after it.
+/// count of them read after the first page. A list that may not fit one page
+/// is read again from its start instead, with the count read again after it.
 ///
 /// Keycloak counts organization groups and leaves them out of the list. A list
 /// that holds fewer groups than the count therefore stands when a second read
@@ -333,11 +333,13 @@ async fn memberships(api: &KeycloakRead, id: &str) -> Result<BTreeSet<String>> {
     let url = append(&api.base, &["users", id, "groups"])?;
     let page = api.page(&url, 0, GROUP_FIELDS).await?;
     let count = api.count(&["users", id, "groups", "count"]).await?;
-    let mut ids = BTreeSet::new();
-    add_listed(&mut ids, &page, count)?;
-    if page.len() == PAGE || count > PAGE {
-        ids = listed_again(api, id, count).await?;
-    }
+    let ids = if page.len() == PAGE || count > PAGE {
+        listed_again(api, id, count).await?
+    } else {
+        let mut ids = BTreeSet::new();
+        add_listed(&mut ids, &page, count)?;
+        ids
+    };
     if ids.len() < count && listed_again(api, id, count).await? != ids {
         return Err(WriterError::DirectoryPullIncomplete);
     }
@@ -1190,6 +1192,8 @@ mod tests {
             (vec![to(150)], vec![150, 150], Ok(150), 3),
             (vec![to(150)], vec![150, 149], incomplete, 3),
             (vec![to(100)], vec![100, 100], Ok(100), 3),
+            // One left after the first page, before the count.
+            (vec![to(100), to(99)], vec![99, 99], Ok(99), 2),
             // Fewer than the count, twice alike.
             (vec![to(0)], vec![1, 1], Ok(0), 2),
             (vec![to(2)], vec![3, 3], Ok(2), 2),
