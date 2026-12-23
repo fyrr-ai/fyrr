@@ -2,7 +2,12 @@
 //! the writer's administration.
 
 use axum::Router;
+use axum::body::{Body, HttpBody};
+use axum::extract::Request;
+use futures::StreamExt;
 use std::io::ErrorKind;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +22,10 @@ pub(crate) const READER_MAX_CONNECTIONS: usize = 256;
 pub(crate) const MAX_HEADERS: usize = 64;
 pub(crate) const MAX_HEADER_BYTES: usize = 32 * 1024;
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the rest of a body is read once its request is answered: as nginx
+/// does (`lingering_time`), with [`IO_TIMEOUT`] as its `lingering_timeout`.
+const REST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The pause after an accept error that is not one peer's.
 #[cfg(not(test))]
@@ -181,7 +190,11 @@ async fn serve_connection(
     let _permit = permit;
     let _ = socket.set_nodelay(true);
     let io = hyper_util::rt::TokioIo::new(WriteStall::new(socket));
-    let service = hyper_util::service::TowerToHyperService::new(router);
+    let router = hyper_util::service::TowerToHyperService::new(router);
+    let rest = Arc::new(tokio::sync::Mutex::new(()));
+    let service = hyper::service::service_fn(|request: hyper::Request<_>| {
+        answer(router.clone(), request.map(Body::new), rest.clone())
+    });
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .max_buf_size(MAX_HEADER_BYTES)
@@ -194,8 +207,108 @@ async fn serve_connection(
         _ = &mut connection => return,
         () = drain.cancelled() => {},
     }
+    // hyper would close a connection at once whose last answer is sent, also
+    // while the rest of the body arrives. Any other takes no further request,
+    // so the lock comes first: one more poll of the connection could take one.
+    tokio::select! {
+        biased;
+        _ = rest.lock() => {},
+        _ = &mut connection => return,
+    }
     connection.as_mut().graceful_shutdown();
     let _ = connection.await;
+}
+
+/// A request's body, which [`answer`] takes back once the handler has
+/// dropped it, and whether the handler has asked for any of it.
+struct Lent(Arc<Mutex<(Body, bool)>>);
+
+impl Lent {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Body, bool)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl HttpBody for Lent {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let mut lent = self.lock();
+        lent.1 = true;
+        Pin::new(&mut lent.0).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.lock().0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.lock().0.size_hint()
+    }
+}
+
+/// Whether hyper closes the connection after a message of this `version` with
+/// these `headers`.
+fn ends(version: axum::http::Version, headers: &axum::http::HeaderMap) -> bool {
+    let has = |token| {
+        let values = headers.get_all(axum::http::header::CONNECTION).iter();
+        values
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|value| value.trim().eq_ignore_ascii_case(token))
+    };
+    has("close") || version == axum::http::Version::HTTP_10 && !has("keep-alive")
+}
+
+/// Answers `request`, and leaves what the handler did not read of its body to
+/// a task that reads and drops it: hyper closes a connection with an unread
+/// body, and a client that is still sending would get a reset instead of the
+/// answer. The task holds `rest` if this is the last answer of the connection,
+/// so nothing else asks for it. It ends with the body, with the connection,
+/// after [`REST_TIMEOUT`] or after [`IO_TIMEOUT`] without data. Once the answer
+/// is sent, hyper may not tell the end of the body: of a connection that is
+/// kept, the task then ends with one of the others. A client that waits for
+/// `100 Continue` sends nothing unless asked, so nothing is asked of it if the
+/// handler did not ask.
+async fn answer(
+    router: hyper_util::service::TowerToHyperService<Router>,
+    request: Request,
+    rest: Arc<tokio::sync::Mutex<()>>,
+) -> Result<axum::response::Response, std::convert::Infallible> {
+    use hyper::service::Service;
+
+    if request.body().is_end_stream() {
+        return router.call(request).await;
+    }
+    let waits = request.headers().contains_key(axum::http::header::EXPECT);
+    let last = ends(request.version(), request.headers());
+    let (parts, body) = request.into_parts();
+    let body = Arc::new(Mutex::new((body, false)));
+    let lent = Body::new(Lent(body.clone()));
+    let response = router.call(Request::from_parts(parts, lent)).await?;
+    // None: a task of the handler, or the response, still reads it.
+    if let Some(body) = Arc::into_inner(body) {
+        let (body, asked) = body.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if !body.is_end_stream() && (asked || !waits) {
+            let last = last || ends(response.version(), response.headers());
+            let reading = last.then(|| rest.try_lock_owned());
+            tokio::spawn(async move {
+                let _reading = reading;
+                let mut body = body.into_data_stream();
+                let _ = tokio::time::timeout(REST_TIMEOUT, async {
+                    while let Ok(Some(Ok(_))) = tokio::time::timeout(IO_TIMEOUT, body.next()).await
+                    {
+                    }
+                })
+                .await;
+            });
+        }
+    }
+    Ok(response)
 }
 
 /// A connection whose writes fail with `TimedOut` once one makes no progress
@@ -649,6 +762,108 @@ mod tests {
             .await
             .expect("shutdown hung past drain timeout")
             .unwrap();
+    }
+
+    /// A client that is still sending a large body gets the answer of a handler
+    /// that refused without reading, and can send the rest, also when the
+    /// listener stops meanwhile. The stop waits for no more than that, and a
+    /// request behind the body gets no answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_reaches_a_client_that_is_still_sending() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let half = vec![b' '; 8 << 20];
+        for (connection, body, end) in [
+            ("close", "Content-Length: 16777216\r\n\r\n", ""),
+            (
+                "keep-alive",
+                "Content-Length: 16777216\r\n\r\n",
+                "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            ),
+            (
+                "keep-alive",
+                "Transfer-Encoding: chunked\r\n\r\n1000000\r\n",
+                "\r\n0\r\nTrailer: x\r\n\r\n",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let stop = CancellationToken::new();
+            let router = Router::new().fallback(|| async { axum::http::StatusCode::FORBIDDEN });
+            let task = tokio::spawn(serve("test", listener, router, stop.clone()));
+            let head =
+                format!("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: {connection}\r\n{body}");
+            client.write_all(head.as_bytes()).await.unwrap();
+            client.write_all(&half).await.unwrap();
+            let mut status = [0; 13];
+            client.read_exact(&mut status).await.unwrap();
+            assert_eq!(&status, b"HTTP/1.1 403 ");
+            stop.cancel();
+            let stopped = std::time::Instant::now();
+            while tokio::net::TcpStream::connect(addr).await.is_ok() {}
+            client.write_all(&half).await.unwrap();
+            client.write_all(end.as_bytes()).await.unwrap();
+            // A reset if the request behind the body was not read.
+            let mut answer = Vec::new();
+            let _ = client.read_to_end(&mut answer).await;
+            let answer = String::from_utf8(answer).unwrap();
+            assert!(!answer.contains("HTTP/1.1"), "answered after the stop");
+            task.await.unwrap();
+            assert!(stopped.elapsed() < IO_TIMEOUT, "{body}: the stop waited");
+        }
+    }
+
+    /// An answer never waits for a body that does not end, and the body is
+    /// read, and held, only within the bounds.
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_of_a_body_is_read_within_bounds() {
+        // The handler drops the body, asks for a part of it, or leaves it to a task.
+        let router = Router::new()
+            .route("/drop", get(|| async {}))
+            .route(
+                "/ask",
+                get(|request: Request| async {
+                    let mut body = request.into_body().into_data_stream();
+                    assert!(futures::poll!(body.next()).is_pending());
+                }),
+            )
+            .route(
+                "/task",
+                get(|request: Request| async {
+                    tokio::spawn(async move {
+                        let _body = request;
+                        tokio::time::sleep(2 * REST_TIMEOUT).await;
+                    });
+                }),
+            );
+        let router = hyper_util::service::TowerToHyperService::new(router);
+        let (silent, trickle) = (Duration::MAX, Duration::from_secs(4));
+        for (path, header, pause, held) in [
+            ("/drop", "x", silent, IO_TIMEOUT),
+            ("/drop", "x", trickle, REST_TIMEOUT),
+            ("/drop", "expect", silent, Duration::ZERO),
+            ("/ask", "expect", silent, IO_TIMEOUT),
+            ("/task", "x", silent, 2 * REST_TIMEOUT),
+        ] {
+            let dropped = CancellationToken::new();
+            let chunks =
+                futures::stream::unfold(dropped.clone().drop_guard(), move |guard| async move {
+                    tokio::time::sleep(pause).await;
+                    Some((Ok::<_, std::io::Error>("x"), guard))
+                });
+            let request = Request::builder()
+                .uri(path)
+                .header(header, "100-continue")
+                .body(Body::from_stream(chunks))
+                .unwrap();
+            let began = tokio::time::Instant::now();
+            let response = answer(router.clone(), request, Arc::default()).await;
+            assert_eq!(response.unwrap().status(), 200);
+            assert_eq!(began.elapsed(), Duration::ZERO, "{path} {header} {pause:?}");
+            dropped.cancelled().await;
+            assert_eq!(began.elapsed(), held, "{path} {header} {pause:?}");
+        }
     }
 
     /// A peer that sends a request and never reads the response loses the

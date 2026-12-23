@@ -1079,6 +1079,7 @@ The listener bounds every route, `/mcp` included:
 | Body | 1 MiB | `413 invalid_argument`. |
 | Headers | 64 fields, 32 KiB | `431` (see below). |
 | Header read, and each write of the response | 5 s without progress | The connection is closed; a client that stops reading its response loses it. |
+| The rest of a body, once its request is answered | 30 s in all, 5 s without data | The answer is sent at once, and what the server did not need of the body is read and dropped, so that a client that is still sending gets the answer. For a body announced with `Expect: 100-continue` that the server did not ask for, it neither sends `100 Continue` nor waits for the rest: such a client has to wait for the answer before it sends. Beyond the limit the connection is closed, and a client that still sends can see a reset. |
 | Requests per user and per group | `user_requests_per_minute`, `group_requests_per_minute` (default 120) | `429 rate_limited`. |
 | Deadline | `deadline_ms`, default 10 s, at most 300 s | `408 deadline_exceeded`. |
 
@@ -1192,6 +1193,10 @@ The defaults are 1,000 rows and 8 MiB per body. A repeated ID starts a new
 request. Send each request with `write` and check its result before continuing.
 Earlier requests stay committed if a later request fails. Keep changes that
 must appear together in a single `write`.
+
+A writer process takes at most 8 requests for `/documents` and `/write-key` at
+once and answers a ninth `503 busy` immediately, with nothing written. A write
+whose client went away counts until it is finished.
 
 The process that takes a request publishes it. The requests for a namespace that
 wait at once share one publication, in the order they came to the committer, up
