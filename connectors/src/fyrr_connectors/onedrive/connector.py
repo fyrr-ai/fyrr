@@ -22,7 +22,7 @@ _DOWNLOAD = re.compile(
 )
 _FIELDS = {
     "$select": "id,name,file,folder,package,remoteItem,deleted,parentReference,"
-    "size,eTag,webUrl,lastModifiedDateTime"
+    "size,eTag,webUrl,lastModifiedDateTime,malware"
 }
 
 
@@ -34,6 +34,7 @@ class _File:
     etag: str
     url: str
     updated: datetime
+    malware: bool
 
 
 def _file(item, scope: Scope) -> _File | None:
@@ -83,7 +84,9 @@ def _file(item, scope: Scope) -> _File | None:
             raise ValueError
     except ValueError:
         raise ValueError("onedrive_metadata_invalid") from None
-    return _File(identity, name, size, etag, url, updated)
+    # Graph marks an infected file with any non-null value, also an empty object.
+    malware = item.get("malware") is not None
+    return _File(identity, name, size, etag, url, updated, malware)
 
 
 def _read(api, session, url, retry, size, limit, *, redirect=False):
@@ -139,9 +142,12 @@ def folder_files(api, scope: Scope, document_limit: int) -> Iterator[tuple[_File
         if file is None:
             continue
         path = f"{base}/{file.identity}"
-        text = "\0"  # Quarantine oversized files and invalid UTF-8.
+        text = "\0"  # Quarantine infected and oversized files and invalid UTF-8.
         # SharePoint can rewrite a file on download, so its bytes need not match its size.
-        data = _fetch(api, f"{path}/content", file.size, limit) if file.size <= limit else None
+        # Microsoft can refuse the download of a file it marked as malware.
+        data = None
+        if not file.malware and file.size <= limit:
+            data = _fetch(api, f"{path}/content", file.size, limit)
         if data is not None:
             if file.name.lower().endswith(FORMATS):
                 text = file_text(file.name, data, limit)
