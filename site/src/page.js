@@ -84,7 +84,7 @@
 
   /* ---------- the comparison: data-squares squares, wrapped to the width of the row ---------- */
   function drawSquares(c) {
-    var n = +c.dataset.squares, pitch = 12, side = 10, columns = Math.floor((c.clientWidth + pitch - side) / pitch);
+    var n = +c.dataset.squares, pitch = 14, side = 12, columns = Math.floor((c.clientWidth + pitch - side) / pitch);
     if (columns < 1) return;
     c.width = c.clientWidth;
     c.height = Math.ceil(n / columns) * pitch - (pitch - side);

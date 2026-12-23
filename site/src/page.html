@@ -13,23 +13,23 @@
   .under { position: absolute; inset: 0; overflow: hidden; background: var(--paper); }
   .under canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; image-rendering: crisp-edges; }
   .map-labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
-  .hero { position: relative; z-index: 2; display: flex; flex-direction: column; justify-content: flex-end; height: max(440px, 100vh); height: max(440px, 100svh); padding: 0 var(--gutter); pointer-events: none; }
-  .hero-row { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; width: 100%; max-width: 1200px; margin: 0 auto; }
-  .hero-text { max-width: 560px; padding: 32px 40px 40px; background: var(--paper); pointer-events: auto; animation: rise 1s .9s cubic-bezier(.2, .7, .2, 1) both; }
-  .caption { font-size: 52px; line-height: 1.06; font-weight: 400; letter-spacing: -.04em; text-wrap: balance; }
-  .hero-text .sub { max-width: 44ch; }
-  .hero-text .buttons { margin-top: 24px; }
-  .scale { flex: none; display: flex; flex-flow: column; gap: 6px; min-width: 132px; margin-bottom: 24px; padding: 10px 12px 8px; background: var(--paper); }
+  .hero { position: relative; z-index: 2; display: flex; flex-direction: column; justify-content: flex-end; height: max(380px, 100vh); height: max(380px, 100svh); padding: clamp(16px, 2.8vw, 40px); pointer-events: none; }
+  .hero-row { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; }
+  .hero-text { padding: 8px 12px 10px; background: var(--paper); pointer-events: auto; animation: rise 1s .9s cubic-bezier(.2, .7, .2, 1) both; }
+  .caption { font-size: 32px; line-height: 1.19; font-weight: 400; letter-spacing: -.04em; text-wrap: balance; }
+  .hero-text .sub { max-width: none; margin-top: 2px; font-size: 16px; line-height: 24px; letter-spacing: -.01em; }
+  .scale { flex: none; display: flex; flex-flow: column; gap: 6px; min-width: 132px; padding: 10px 12px 8px; background: var(--paper); }
   .scale-bar { display: flex; height: 4px; border: 1px solid var(--fg); }
   .scale-bar i { flex: 1; }
   .scale-bar i:nth-child(odd) { background: var(--fg); }
   .scale-labels { display: flex; justify-content: space-between; font-size: 11px; line-height: 1; letter-spacing: .02em; }
   .scale-title { font-size: 11px; line-height: 1; text-transform: uppercase; letter-spacing: .08em; }
 
-  /* ===== the pictures: pixel art in the inks of the map, always shown at a whole number of pixels ===== */
+  /* ===== the pictures: pixel art in the inks and the grain of the map, 2 CSS px per pixel ===== */
   main .wrap { max-width: 1200px; }
   main .sub { max-width: 64ch; text-wrap: pretty; }
   main img { display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
+  #how .buttons { margin-top: 40px; }
   .cols { display: grid; grid-template-columns: repeat(var(--n, 3), minmax(0, 1fr)); gap: 40px 24px; }
   .cols img { width: 384px; height: auto; margin-bottom: 24px; }
   .cols h3 { font-size: 22px; line-height: 28px; font-weight: 500; letter-spacing: -.02em; }
@@ -37,20 +37,17 @@
   .after { max-width: 80ch; margin-top: 40px; font-size: 17px; line-height: 26px; color: var(--fg-muted); text-wrap: pretty; }
   .after a, .sub a { color: var(--fg); text-decoration: underline; text-underline-offset: 3px; }
 
-  /* ===== the comparison: a full screen in the blue of the sea, one square is the time fyrr needed ===== */
+  /* ===== the comparison: a full screen in the blue of the sea, one square is what fyrr needs ===== */
   .blue { padding-block: 72px; display: flex; align-items: center; min-height: 100vh; min-height: 100svh; background: #1c34c8; color: #fff; --fg: #fff; --fg-muted: #d5dbff; --fg-dim: #b9c3ff; }
   .blue .wrap { width: 100%; }
-  .blue .head { margin-bottom: 40px; }
   .blue .sub { max-width: none; }
-  .squares { display: grid; gap: 18px; }
-  .squares li { display: grid; grid-template-columns: 112px 128px minmax(0, 1fr); font-size: 20px; line-height: 10px; letter-spacing: -.02em; }
+  .blue .cols h3 { padding-bottom: 12px; border-bottom: 1px solid #5f74e6; }
+  .blue .cols p { margin-top: 20px; font-size: 15px; line-height: 22px; }
+  .squares li { display: flex; flex-wrap: wrap; justify-content: space-between; margin-top: 16px; font-size: 18px; line-height: 24px; letter-spacing: -.01em; }
   .squares b { font-weight: 400; }
-  .squares canvas { display: block; width: 100%; height: 10px; color: #fff; image-rendering: pixelated; image-rendering: crisp-edges; }
+  .squares canvas { display: block; width: 100%; height: 12px; margin-top: 4px; color: #fff; image-rendering: pixelated; image-rendering: crisp-edges; }
   .squares .is-fyrr, .squares .is-fyrr canvas { color: var(--yellow); }
-  .facts { margin-top: 40px; }
-  .facts b { display: block; font-size: 32px; line-height: 40px; font-weight: 400; letter-spacing: -.04em; }
-  .facts p { margin-top: 0; font-size: 16px; line-height: 24px; }
-  .blue .after { max-width: none; margin-top: 28px; font-size: 16px; line-height: 24px; }
+  .blue .after { max-width: 96ch; margin-top: 48px; }
 
   /* ===== who sees what ===== */
   .access { width: 100%; margin-bottom: 56px; border-collapse: collapse; table-layout: fixed; font-size: 18px; line-height: 26px; }
@@ -60,7 +57,7 @@
   .access thead th { padding-top: 0; border: 0; vertical-align: bottom; font-weight: 500; }
   .access th:first-child { width: 40%; }
   .access small { display: block; font-size: 15px; line-height: 22px; font-weight: 400; color: var(--fg-muted); }
-  .access thead img { width: 96px; height: 96px; margin-bottom: 12px; }
+  .access thead img { width: 64px; height: 64px; margin-bottom: 12px; }
   .access td { color: var(--yellow); }
   .access td img { display: inline-block; width: 32px; height: 32px; margin: 0 8px 0 -6px; vertical-align: middle; }
   .access .no { color: var(--fg-dim); }
@@ -68,60 +65,39 @@
   /* ===== coding agents: text beside an example ===== */
   .split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 80px; align-items: center; }
   .split p + p { margin-top: 16px; }
-  .trace li { display: grid; grid-template-columns: 72px minmax(0, 1fr); padding: 16px 0; font-size: 20px; line-height: 26px; letter-spacing: -.02em; }
-  .trace img { grid-row: span 2; width: 48px; height: 48px; }
+  .trace li { display: grid; grid-template-columns: 56px minmax(0, 1fr); padding: 16px 0; font-size: 20px; line-height: 26px; letter-spacing: -.02em; }
+  .trace img { grid-row: span 2; width: 32px; height: 32px; margin-top: 8px; }
   .trace small { font-size: 16px; line-height: 24px; letter-spacing: 0; color: var(--fg-muted); }
-
-  /* ===== the price: one coin is what fyrr costs ===== */
-  .coins { --p: 36px; display: grid; gap: 12px; margin-top: 32px; }
-  .coins li { display: flex; align-items: center; font-size: 20px; line-height: 32px; letter-spacing: -.02em; }
-  .coins span { width: 88px; }
-  .coins i { width: calc(var(--p) * var(--c)); height: 32px; margin-right: 16px; background: url(/art/coin.png) 0 50% / var(--p) auto; image-rendering: pixelated; }
-  .coins .is-fyrr { color: var(--yellow); }
-  .price { margin-top: 64px; }
-  .price h3 { max-width: none; font-weight: 400; }
 
   /* ===== connectors ===== */
   .apps li { font-size: 16px; line-height: 28px; color: var(--fg-dim); }
   .apps h3 { margin-bottom: 8px; font-size: 16px; color: var(--fg-muted); }
   .apps .on { color: var(--fg); }
 
-  @media (max-width: 1279px) { .cols img { width: 256px; } }
+  @media (max-width: 1279px) { .cols img { width: 100%; } }
   @media (max-width: 991px) {
     .cols { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .pics { grid-template-columns: minmax(0, 1fr); }
     .pics li { display: grid; grid-template-columns: 256px minmax(0, 1fr); column-gap: 32px; align-content: start; grid-template-rows: auto 1fr; }
     .pics img { grid-row: span 2; margin: 0; }
     .split { grid-template-columns: minmax(0, 1fr); gap: 40px; }
-    .coins { --p: 27px; }
   }
   @media (max-width: 640px) {
-    .hero { padding: 0; }
-    .hero-text { max-width: none; width: 100%; padding: 24px 20px 8px; }
-    .caption { font-size: 34px; }
-    .hero-text .sub { margin-top: 12px; }
-    .hero-text .buttons { margin-top: 20px; }
-    .hero-text .btn { padding-inline: 12px; }
+    .caption { font-size: 24px; }
+    .hero-text .sub { font-size: 15px; line-height: 21px; }
     .scale { display: none; }
-    .cols:not(.facts, .apps) { grid-template-columns: minmax(0, 1fr); }
+    .cols:not(.apps) { grid-template-columns: minmax(0, 1fr); }
     .cols { gap: 28px 20px; }
     .pics { gap: 48px; }
     .pics li { display: block; }
     .pics img { width: 100%; margin-bottom: 20px; }
     .blue { padding-block: 64px; }
-    .squares li { grid-template-columns: 1fr auto; gap: 8px; font-size: 18px; line-height: 20px; }
-    .squares canvas { grid-column: 1 / -1; }
-    .facts b { font-size: 28px; line-height: 36px; }
     .after { margin-top: 28px; }
     .access { margin-bottom: 40px; font-size: 15px; line-height: 20px; }
     .access small { font-size: 13px; line-height: 18px; }
     .access :is(th, td) { padding: 12px 8px 12px 0; }
     .access th:first-child { width: 37%; }
-    .access thead img { width: 64px; height: 64px; }
     .access td img { display: block; margin: 0 0 4px -6px; }
-    .coins li { flex-wrap: wrap; line-height: 24px; }
-    .coins span { width: auto; margin-right: 8px; }
-    .coins i { order: 1; flex: none; width: calc(5% * var(--c)); height: 20px; margin: 4px calc(100% - 5% * var(--c)) 0 0; background-size: calc(100% / var(--c)) auto; }
     .apps li { font-size: 15px; line-height: 26px; }
   }
   @media (prefers-reduced-motion: reduce) { .hero-text { animation: none; } }
@@ -137,10 +113,6 @@
       <div class="hero-text" id="hero-text">
         <h1 class="caption">Navigate your islands of knowledge.</h1>
         <p class="sub">Open source search over your company&rsquo;s chats, tickets, docs and code. For people and AI agents.</p>
-        <div class="buttons">
-          <a href="/docs/quickstart" class="btn btn--primary">Run the quickstart</a>
-          <a href="https://github.com/fyrr-ai/fyrr" class="btn">View on GitHub</a>
-        </div>
       </div>
       <div class="scale" id="scale" aria-label="Scale: tokens">
         <div class="scale-bar"><i></i><i></i><i></i><i></i></div>
@@ -158,34 +130,31 @@
       <h2 class="title">Ask the whole company.<br>Without asking the whole company.</h2>
     </div>
     <ol class="cols pics">
-      <li><img src="/art/apps.png" width="128" height="80" alt=""><h3>1. Connect your apps</h3><p>fyrr copies your chats, tickets, docs and code, and the rules for who may read them. It syncs again on the schedule you set.</p></li>
-      <li><img src="/art/bucket.png" width="128" height="80" alt=""><h3>2. Keep it in one bucket</h3><p>Text, search index and access rules are files in your own S3 bucket. A folder on your computer works too.</p></li>
-      <li><img src="/art/ask.png" width="128" height="80" alt=""><h3>3. Ask in the AI app you use</h3><p>Claude, Cursor or your own agent searches fyrr over MCP and answers from your documents.</p></li>
+      <li><img src="/art/apps.png" width="192" height="104" alt=""><h3>1. Connect your apps</h3><p>fyrr copies your chats, tickets, docs and code, and the rules for who may read them. It syncs again on the schedule you set.</p></li>
+      <li><img src="/art/bucket.png" width="192" height="104" alt=""><h3>2. Keep it in one bucket</h3><p>Text, search index and access rules are files in your own S3 bucket. A folder on your computer works too.</p></li>
+      <li><img src="/art/ask.png" width="192" height="104" alt=""><h3>3. Ask in the AI app you use</h3><p>Claude, Cursor or your own agent searches fyrr over MCP and answers from your documents.</p></li>
     </ol>
+    <div class="buttons">
+      <a href="/docs/quickstart" class="btn btn--primary">Run the quickstart</a>
+      <a href="https://github.com/fyrr-ai/fyrr" class="btn">View on GitHub</a>
+    </div>
   </div>
 </section>
 
 <section class="section blue" id="numbers">
   <div class="wrap">
     <div class="head">
-      <h2 class="title">10,000 documents<br>indexed in 9 seconds.</h2>
-      <p class="sub">One square is the time fyrr needed. Same documents, same computer, embeddings computed in advance for all five.</p>
+      <h2 class="title">Finds just as much.<br>Needs far less.</h2>
+      <p class="sub">94.8% of the right documents were in fyrr&rsquo;s first ten results. Onyx, another open source search, had 94.5%.<br>One square is what fyrr needs.</p>
     </div>
-    <ol class="squares">
-      <li class="is-fyrr"><span>fyrr</span><b>9 seconds</b><canvas data-squares="1" aria-hidden="true"></canvas></li>
-      <li><span>Onyx</span><b>6 minutes</b><canvas data-squares="41" aria-hidden="true"></canvas></li>
-      <li><span>PipesHub</span><b>16 minutes</b><canvas data-squares="100" aria-hidden="true"></canvas></li>
-      <li><span>Dify</span><b>53 minutes</b><canvas data-squares="341" aria-hidden="true"></canvas></li>
-      <li><span>RAGFlow</span><b>3 hours</b><canvas data-squares="1149" aria-hidden="true"></canvas></li>
-    </ol>
-    <ul class="cols facts" style="--n:4">
-      <li><b>16 ms</b><p>for one search, once the question is embedded. The others took 43 to 483 ms.</p></li>
-      <li><b>0.1 GB</b><p>of memory when idle. The others used 4 to 10 GB.</p></li>
-      <li><b>94.8%</b><p>of the right documents in the first ten results. As good as Onyx, with 94.5%.</p></li>
-      <li><b>20 minutes</b><p>for 1 million documents. Onyx took 13.6 hours.</p></li>
-    </ul>
-    <p class="after">With the embedding model included, 20,000 documents took fyrr 11.2 minutes and Onyx 16.6, and a new question takes fyrr 263 ms. <a href="/compare">Full comparison</a></p>
-    <p class="note">Speed and memory: MS MARCO passages on an i9-12900H, December 2026, Onyx 5.2.9, PipesHub 1.3.0, Dify 1.21.0, RAGFlow 1.1.0. Right documents: recall@10 on EnterpriseRAG-Bench, 235 questions, 20,000 documents.</p>
+    <div class="cols" style="--n:4">
+      <div><h3>Cost a month</h3><ol class="squares"><li class="is-fyrr"><span>fyrr</span><b>$42</b><canvas data-squares="1" aria-hidden="true"></canvas></li><li><span>Onyx</span><b>$858</b><canvas data-squares="20" aria-hidden="true"></canvas></li></ol><p>Our estimate for a small production setup. We have not estimated the others.</p></div>
+      <div><h3>Time for one search</h3><ol class="squares"><li class="is-fyrr"><span>fyrr</span><b>16 ms</b><canvas data-squares="1" aria-hidden="true"></canvas></li><li><span>Dify</span><b>43 ms</b><canvas data-squares="3" aria-hidden="true"></canvas></li><li><span>Onyx</span><b>70 ms</b><canvas data-squares="4" aria-hidden="true"></canvas></li><li><span>PipesHub</span><b>125 ms</b><canvas data-squares="8" aria-hidden="true"></canvas></li><li><span>RAGFlow</span><b>483 ms</b><canvas data-squares="30" aria-hidden="true"></canvas></li></ol><p>Once the question is embedded. With the embedding model, a new question took fyrr 263 ms and Onyx 423.</p></div>
+      <div><h3>Memory when idle</h3><ol class="squares"><li class="is-fyrr"><span>fyrr</span><b>0.1 GB</b><canvas data-squares="1" aria-hidden="true"></canvas></li><li><span>Dify</span><b>4 GB</b><canvas data-squares="40" aria-hidden="true"></canvas></li><li><span>RAGFlow</span><b>6 GB</b><canvas data-squares="60" aria-hidden="true"></canvas></li><li><span>PipesHub</span><b>7 GB</b><canvas data-squares="70" aria-hidden="true"></canvas></li><li><span>Onyx</span><b>10 GB</b><canvas data-squares="100" aria-hidden="true"></canvas></li></ol><p>With 10,000 documents indexed.</p></div>
+      <div><h3>Services to keep running</h3><ol class="squares"><li class="is-fyrr"><span>fyrr</span><b>1</b><canvas data-squares="1" aria-hidden="true"></canvas></li><li><span>PipesHub</span><b>6</b><canvas data-squares="6" aria-hidden="true"></canvas></li><li><span>RAGFlow</span><b>6</b><canvas data-squares="6" aria-hidden="true"></canvas></li><li><span>Onyx</span><b>12</b><canvas data-squares="12" aria-hidden="true"></canvas></li><li><span>Dify</span><b>15</b><canvas data-squares="15" aria-hidden="true"></canvas></li></ol><p>For one person or a team, fyrr needs none.</p></div>
+    </div>
+    <p class="after">Indexing 10,000 documents took fyrr 9 seconds and the others 6 minutes to 3 hours, with embeddings computed in advance. With the embedding model, 20,000 documents took fyrr 11.2 minutes and Onyx 16.6. <a href="/compare">Full comparison</a></p>
+    <p class="note">Search, memory, services and indexing of 10,000 documents: MS MARCO passages on an i9-12900H, December 2026, Onyx 5.2.9, PipesHub 1.3.0, Dify 1.21.0, RAGFlow 1.1.0. Everything else: EnterpriseRAG-Bench, 235 questions, 20,000 documents, Onyx 5.1.2.</p>
   </div>
 </section>
 
@@ -238,18 +207,11 @@
       <p class="sub">No search cluster and no queue either. The sync job runs on any Linux machine you have.</p>
     </div>
     <ul class="cols pics">
-      <li><img src="/art/you.png" width="128" height="56" alt=""><h3>Just you: no server</h3><p>Your notes, files and repos in a local folder, searched by your own agent.</p></li>
-      <li><img src="/art/team.png" width="128" height="56" alt=""><h3>Your team: no server</h3><p>One shared bucket. Whoever can open the bucket can read all of it, so share only what the team may see.</p></li>
-      <li><img src="/art/company.png" width="128" height="56" alt=""><h3>The company: one server</h3><p>It sits behind your company login and gives each person only what they may read.</p></li>
+      <li><img src="/art/you.png" width="192" height="84" alt=""><h3>Just you: no server</h3><p>Your notes, files and repos in a local folder, searched by your own agent.</p></li>
+      <li><img src="/art/team.png" width="192" height="84" alt=""><h3>Your team: no server</h3><p>One shared bucket. Whoever can open the bucket can read all of it, so share only what the team may see.</p></li>
+      <li><img src="/art/company.png" width="192" height="84" alt=""><h3>The company: one server</h3><p>It sits behind your company login and gives each person only what they may read.</p></li>
     </ul>
-    <div class="price">
-      <h3 class="sub">What a small production setup costs a month, by our estimate</h3>
-      <ul class="coins">
-        <li class="is-fyrr"><span>fyrr</span><i style="--c:1"></i>$42</li>
-        <li><span>Onyx</span><i style="--c:20"></i>$858</li>
-      </ul>
-      <p class="after">Onyx keeps 12 services running. <a href="/compare">How we estimated it</a> or <a href="/docs/deployment">how to deploy fyrr</a></p>
-    </div>
+    <p class="after"><a href="/docs/deployment">How to deploy fyrr</a></p>
   </div>
 </section>
 
