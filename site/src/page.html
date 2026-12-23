@@ -70,6 +70,24 @@
   .trace li { padding: 10px 0; font-size: 20px; line-height: 26px; letter-spacing: -.02em; }
   .trace small { display: block; font-size: 16px; line-height: 24px; letter-spacing: 0; color: var(--fg-muted); }
 
+  /* ===== the parts of the system ===== */
+  .pxd { position: relative; display: none; width: 100%; height: auto; overflow: visible; }
+  .pxd--wide { display: block; max-width: 1120px; margin-top: -24px; }
+  .pxd--tall { max-width: 420px; }
+  .pxd text { font-family: var(--font); fill: var(--fg); }
+  .px-chip { fill: #000; stroke: #3a3a3a; }
+  .px-box { fill: var(--panel); stroke: #4a4a4a; }
+  .px-zone { fill: none; stroke: #5a5a5a; stroke-dasharray: 2 4; }
+  .px-line { fill: none; stroke: #6a6a6a; stroke-dasharray: 2 2; }
+  .px-dash { fill: none; stroke: #4a4a4a; stroke-dasharray: 2 4; }
+  .px-packet { fill: var(--yellow); }
+  .px-cap { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+  .px-dim { fill: var(--fg-muted) !important; }
+  .px-title { font-size: 14px; }
+  .px-big { font-size: 20px; letter-spacing: -.02em; }
+  .px-n { fill: var(--yellow) !important; font-size: 13px; }
+  .px-sub { fill: #8a8a8a !important; font-size: 11px; }
+
   /* ===== connectors ===== */
   .apps li { font-size: 16px; line-height: 28px; color: var(--fg-dim); }
   .apps h3 { margin-bottom: 8px; font-size: 16px; color: var(--fg-muted); }
@@ -77,6 +95,8 @@
 
   @media (max-width: 1199px) { .split { grid-template-columns: minmax(0, 1fr); gap: 40px; } }
   @media (max-width: 991px) {
+    .pxd--wide { display: none; }
+    .pxd--tall { display: block; }
     .cols { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .strip { grid-template-columns: minmax(0, 1fr); }
     .strip li { display: grid; grid-template-columns: 336px minmax(0, 1fr); column-gap: 32px; align-content: start; grid-template-rows: auto 1fr; }
@@ -90,14 +110,19 @@
     .cols { gap: 28px 20px; }
     .strip { gap: 40px; }
     .strip li { display: block; }
-    .strip li img { max-width: 384px; margin-bottom: 20px; }
+    .strip li img, .strip li:last-child img { max-width: 384px; margin-bottom: 20px; }
     .blue { padding-block: 64px; }
     .after { margin-top: 28px; }
-    .access { margin-bottom: 40px; font-size: 15px; line-height: 20px; }
-    .access small { font-size: 13px; line-height: 18px; }
-    .access :is(th, td) { padding: 12px 8px 12px 0; }
-    .access th:first-child { width: 37%; }
-    .access td img { display: block; margin: 0 0 4px -6px; }
+    .scene { width: 320px; }
+    .access, .access :is(thead, tbody, caption) { display: block; }
+    .access { margin-bottom: 40px; }
+    .access tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 14px 0; border-top: 1px solid var(--line); }
+    .access thead tr { padding-top: 0; border: 0; }
+    .access :is(th, td, thead th) { padding: 0; border: 0; }
+    .access th:first-child { grid-column: 1 / -1; width: auto; margin-bottom: 8px; }
+    .access thead th:first-child { display: none; }
+    .access td { font-size: 16px; }
+    .access td img { margin-right: 2px; }
     .apps li { font-size: 15px; line-height: 26px; }
   }
   @media (prefers-reduced-motion: reduce) { .hero-text { animation: none; } }
@@ -164,14 +189,14 @@
       <h2 class="title">Same question.<br>Everyone finds only what they may read.</h2>
       <p class="sub">For a whole company, one server checks every search against the access rules.</p>
     </div>
-    <table class="access">
+    <table class="access" role="table">
       <caption>Example: <q>Why did we stop retrying failed payments?</q></caption>
-      <thead><tr><th scope="col">Document</th><th scope="col"><img src="/art/ada.png" width="120" height="40" alt="">Ada<small>Engineer</small></th><th scope="col"><img src="/art/grace.png" width="120" height="40" alt="">Grace<small>Finance</small></th><th scope="col"><img src="/art/agent.png" width="120" height="40" alt="">AI agent<small>Fixes bugs</small></th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Jira ticket<small>Card charged twice after a timeout</small></th><td><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td><img src="/art/found.png" width="16" height="16" alt="">Found</td></tr>
-        <tr><th scope="row">GitHub pull request<small>Retry only when the bank says no</small></th><td><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td><img src="/art/found.png" width="16" height="16" alt="">Found</td></tr>
-        <tr><th scope="row">Slack thread<small>Customers are angry about double charges</small></th><td><img src="/art/found.png" width="16" height="16" alt="">Found</td><td><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td></tr>
-        <tr><th scope="row">Finance report<small>What the double charges cost us</small></th><td class="no"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td></tr>
+      <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Document</th><th scope="col" role="columnheader"><img src="/art/ada.png" width="120" height="40" alt="">Ada<small>Engineer</small></th><th scope="col" role="columnheader"><img src="/art/grace.png" width="120" height="40" alt="">Grace<small>Finance</small></th><th scope="col" role="columnheader"><img src="/art/agent.png" width="120" height="40" alt="">AI agent<small>Fixes bugs</small></th></tr></thead>
+      <tbody role="rowgroup">
+        <tr role="row"><th scope="row" role="rowheader">Jira ticket<small>Card charged twice after a timeout</small></th><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no" role="cell"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td></tr>
+        <tr role="row"><th scope="row" role="rowheader">GitHub pull request<small>Retry only when the bank says no</small></th><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no" role="cell"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td></tr>
+        <tr role="row"><th scope="row" role="rowheader">Slack thread<small>Customers are angry about double charges</small></th><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no" role="cell"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td></tr>
+        <tr role="row"><th scope="row" role="rowheader">Finance report<small>What the double charges cost us</small></th><td class="no" role="cell"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no" role="cell"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td></tr>
       </tbody>
     </table>
     <ul class="cols">
@@ -192,7 +217,7 @@
       <p class="after"><a href="/docs/software-factory">Set it up for your agents</a></p>
     </div>
     <div>
-      <img class="scene" src="/art/agents.png" width="280" height="66" alt="">
+      <picture><source media="(max-width: 640px)" srcset="/art/agents-phone.png" width="160" height="66"><img class="scene" src="/art/agents.png" width="280" height="66" alt=""></picture>
       <ol class="trace">
         <li>1. Gets a ticket<small>Card charged twice after a timeout</small></li>
         <li>2. Searches fyrr<small>&ldquo;card charged twice after a timeout&rdquo;</small></li>
@@ -203,11 +228,22 @@
   </div>
 </section>
 
-<section class="section" id="run">
+<section class="section" id="serverless">
   <div class="wrap">
     <div class="head">
       <h2 class="title">No database. Just a bucket.</h2>
-      <p class="sub">No search cluster and no queue either. The sync job runs on any Linux machine you have.</p>
+      <p class="sub">Everything fyrr knows lives as files in one S3 bucket. Small teams run nothing around the clock; a whole company adds one small service.</p>
+    </div>
+    <svg class="pxd pxd--wide" data-mode="base" viewBox="0 0 1120 300" shape-rendering="crispEdges" role="img" aria-label="Your tools feed any number of writers; they publish to one S3 bucket that holds the whole index; any number of readers serve agents over MCP. Writers and readers call an embeddings API. No database, cluster or queue."><defs><pattern id="wbase-dy" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#ffea5d"/><rect x="2" y="2" width="2" height="2" fill="#ffea5d"/></pattern><pattern id="wbase-dg" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#3a3a3a"/><rect x="2" y="2" width="2" height="2" fill="#3a3a3a"/></pattern></defs><rect x="12" y="100" width="150" height="58" fill="url(#wbase-dg)"/><rect x="6" y="106" width="150" height="58" fill="url(#wbase-dg)"/><rect class="px-box" x="0" y="112" width="150" height="58"/><text class="px-title" x="14" y="136">Your company data</text><text class="px-sub" x="14" y="154">via connectors</text><path class="px-line" d="M150 141H196"/><rect class="px-zone" x="176" y="60" width="768" height="160"/><rect x="190" y="54" width="96" height="14" fill="#000"/><text class="px-cap px-dim" x="197" y="65">YOUR CLOUD</text><rect x="210" y="100" width="170" height="58" fill="url(#wbase-dg)"/><rect x="204" y="106" width="170" height="58" fill="url(#wbase-dg)"/><rect class="px-box" x="198" y="112" width="170" height="58"/><text class="px-title" x="212" y="136">Writer</text><text class="px-sub" x="212" y="154">reads your apps</text><text class="px-n" x="356" y="136" text-anchor="end">×N</text><path class="px-line" d="M368 141H420"/><rect x="422" y="86" width="274" height="110" fill="url(#wbase-dy)"/><rect x="422" y="86" width="274" height="110" fill="none" stroke="#ffea5d" stroke-width="2"/><rect x="438" y="104" width="134" height="34" fill="#000"/><text class="px-big" x="448" y="128">S3 bucket</text><rect x="438" y="146" width="242" height="40" fill="#000"/><text class="px-sub" x="448" y="162">content · vectors · full-text index</text><text class="px-sub" x="448" y="178">permissions · every version</text><path class="px-line" d="M696 141H748"/><rect x="762" y="100" width="170" height="58" fill="url(#wbase-dg)"/><rect x="756" y="106" width="170" height="58" fill="url(#wbase-dg)"/><rect class="px-box" x="750" y="112" width="170" height="58"/><text class="px-title" x="764" y="136">Reader</text><text class="px-sub" x="764" y="154">answers searches</text><text class="px-n" x="908" y="136" text-anchor="end">×N</text><path class="px-line" d="M920 141H970"/><rect class="px-box" x="970" y="112" width="150" height="58"/><text class="px-title" x="984" y="136">Agents</text><text class="px-sub" x="984" y="154">any AI agent</text><path class="px-dash" d="M283 170V268H470M835 170V268H650"/><rect class="px-chip" x="470" y="250" width="180" height="36"/><text class="px-cap" x="560" y="266" text-anchor="middle">Embedding model</text><text class="px-sub" x="560" y="280" text-anchor="middle">the AI model you choose</text><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M150 141H196" dur="1.0s" begin="0s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M150 141H196" dur="1.0s" begin="0.5s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M368 141H420" dur="1.2s" begin="0.3s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M368 141H420" dur="1.2s" begin="0.9s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M696 141H748" dur="1.2s" begin="0.6s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M696 141H748" dur="1.2s" begin="1.2s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M920 141H970" dur="1.0s" begin="0.2s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M970 141H920" dur="1.0s" begin="0.7s" repeatCount="indefinite" calcMode="linear"/></rect></svg>
+    <svg class="pxd pxd--tall" data-mode="base" viewBox="0 0 360 620" shape-rendering="crispEdges" role="img" aria-label="Your tools feed any number of writers; they publish to one S3 bucket that holds the whole index; any number of readers serve agents over MCP. Writers and readers call an embeddings API. No database, cluster or queue."><defs><pattern id="tbase-dy" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#ffea5d"/><rect x="2" y="2" width="2" height="2" fill="#ffea5d"/></pattern><pattern id="tbase-dg" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#3a3a3a"/><rect x="2" y="2" width="2" height="2" fill="#3a3a3a"/></pattern></defs><rect x="72" y="8" width="240" height="58" fill="url(#tbase-dg)"/><rect x="66" y="14" width="240" height="58" fill="url(#tbase-dg)"/><rect class="px-box" x="60" y="20" width="240" height="58"/><text class="px-title" x="74" y="44">Your company data</text><text class="px-sub" x="74" y="62">any source, any connector</text><path class="px-line" d="M180 78V118"/><rect x="72" y="120" width="240" height="58" fill="url(#tbase-dg)"/><rect x="66" y="126" width="240" height="58" fill="url(#tbase-dg)"/><rect class="px-box" x="60" y="132" width="240" height="58"/><text class="px-title" x="74" y="156">Writer</text><text class="px-sub" x="74" y="174">reads your apps</text><text class="px-n" x="288" y="156" text-anchor="end">×N</text><path class="px-line" d="M180 190V226"/><rect x="20" y="228" width="320" height="112" fill="url(#tbase-dy)"/><rect x="20" y="228" width="320" height="112" fill="none" stroke="#ffea5d" stroke-width="2"/><rect x="36" y="246" width="134" height="34" fill="#000"/><text class="px-big" x="46" y="270">S3 bucket</text><rect x="36" y="288" width="288" height="40" fill="#000"/><text class="px-sub" x="46" y="304">content · vectors · full-text index</text><text class="px-sub" x="46" y="320">permissions · every version</text><path class="px-line" d="M180 340V386"/><rect x="72" y="388" width="240" height="58" fill="url(#tbase-dg)"/><rect x="66" y="394" width="240" height="58" fill="url(#tbase-dg)"/><rect class="px-box" x="60" y="400" width="240" height="58"/><text class="px-title" x="74" y="424">Reader</text><text class="px-sub" x="74" y="442">answers searches</text><text class="px-n" x="288" y="424" text-anchor="end">×N</text><path class="px-line" d="M180 458V494"/><rect class="px-box" x="60" y="494" width="240" height="58"/><text class="px-title" x="74" y="518">Agents</text><text class="px-sub" x="74" y="536">any AI agent</text><rect class="px-chip" x="60" y="574" width="240" height="40"/><text class="px-cap" x="180" y="591" text-anchor="middle">Embedding model</text><text class="px-sub" x="180" y="606" text-anchor="middle">the AI model you choose</text><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M180 78V118" dur="1.0s" begin="0s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M180 190V218" dur="0.9s" begin="0.4s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M180 350V386" dur="0.9s" begin="0.2s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M180 458V494" dur="0.8s" begin="0.6s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M180 494V458" dur="0.8s" begin="0.1s" repeatCount="indefinite" calcMode="linear"/></rect></svg>
+    <p class="after"><a href="/docs/architecture">How fyrr works</a></p>
+  </div>
+</section>
+
+<section class="section" id="teams">
+  <div class="wrap">
+    <div class="head">
+      <h2 class="title">From one laptop to the whole company.</h2>
     </div>
     <ul class="cols strip">
       <li><img src="/art/run-1.png" width="204" height="66" alt=""><h3>Just you: no server</h3><p>Your notes, files and repos in a local folder, searched by your own agent.</p></li>
