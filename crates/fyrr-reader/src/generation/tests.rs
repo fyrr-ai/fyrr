@@ -415,6 +415,8 @@ fn default_workers_reserve_private_row_state_and_share_native_capacity() {
     config.reader.concurrency = Some(3);
     assert_eq!(slots(&config), 3);
     assert_eq!(PreparationReservation::worker_count(&config), 6);
+    config.embedding.reader_live = false;
+    assert_eq!(slots(&config), 3);
 
     // A further search that does not fit never refuses a grouped result that does.
     let pool = MemoryPool::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), 0);
