@@ -51,7 +51,8 @@ def test_selected_pages(site, monkeypatch):
     )
     run, replies, calls, origin = site
     page = """<html><head><meta charset="utf-8"><title> Čas &amp; 東京 </title>
-        <base href="https://elsewhere.example/"><style>hidden</style></head>
+        <base href="https://elsewhere.example/"><style>hidden</style>
+        <script>"<!-- <script></script> --> hidden"</script></head>
         <body><h1>Úvod</h1><p>🦊 <a href="/more">A&amp;B</a></p>
         <script>hidden</script><noscript>hidden</noscript><template>hidden</template>
         <div hidden><div>hidden</div>still hidden</div><img hidden src="/logo">
@@ -70,7 +71,7 @@ def test_selected_pages(site, monkeypatch):
     path = "/docs/%C4%8Das/"
     replies[path] = (
         200,
-        b'<meta name="robots" content="nofollow, max-image-preview:none"><p>Notes</p>',
+        b'<head><meta name="robots" content="nofollow, max-image-preview:none">\n<p>Notes</p>',
         {"Content-Type": "text/html"},
     )
     result = run("/", "/docs/čas/")

@@ -50,9 +50,10 @@ def _check_type(value: str) -> None:
 
 
 class _Page(_Article):
-    def __init__(self):
+    def __init__(self, skip_head):
         super().__init__()
         self.title = StringIO()
+        self.skip_head = skip_head
         self.in_title = self.in_head = self.blocked = False
 
     def handle_startendtag(self, tag, attrs):
@@ -87,7 +88,7 @@ class _Page(_Article):
         elif tag == "title":
             self.in_title = True
         elif tag in ("head", "body"):
-            self.in_head = tag == "head"
+            self.in_head = self.skip_head and tag == "head"
         else:
             super().handle_starttag(tag, attrs)
 
@@ -151,10 +152,15 @@ class Web(PublicSnapshot[Settings, Scope]):
                     continue
                 if b"\0" in data:
                     raise ValueError("web_page_invalid")
-                page = _Page()
                 try:
-                    page.feed(data.decode("utf-8-sig"))
-                    page.close()
+                    html = data.decode("utf-8-sig")
+                    # HTML may leave out </head> and <body>: then the head holds the text.
+                    for skip_head in (True, False):
+                        page = _Page(skip_head)
+                        page.feed(html)
+                        page.close()
+                        if not page.in_head:
+                            break
                 except UnicodeDecodeError:
                     raise ValueError("web_charset_invalid") from None
                 except AssertionError:
@@ -164,7 +170,7 @@ class Web(PublicSnapshot[Settings, Scope]):
                 body = "\n".join(
                     line.strip() for line in page.out.getvalue().splitlines() if line.strip()
                 )
-                if page.hidden or page.in_title or page.in_head or not body:
+                if page.hidden or page.in_title or not body:
                     raise ValueError("web_page_invalid")
                 yield Document(
                     root_id="web:" + path,
