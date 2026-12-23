@@ -14,7 +14,7 @@
   function mountChart(cfg) {
     var m = { state: null, stop: null, visible: false, key: '' };
     function avoidRects() {
-      var base = cfg.under.getBoundingClientRect(), out = cfg.header ? [[0, 0, base.width, 48]] : [];
+      var base = cfg.under.getBoundingClientRect(), out = cfg.header ? [[0, 0, base.width, document.querySelector('.header').offsetHeight]] : [];
       cfg.keepOut.forEach(function (el) {
         var w = el.offsetWidth, h = el.offsetHeight;
         if (!w || !h) return;
