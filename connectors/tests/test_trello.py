@@ -70,8 +70,14 @@ def fixed(settings, kind="reconcile"):
 
 def test_visible_cards(trello):
     settings, board, views, *_ = trello
-    views["primary"].append({**OTHER, "closed": True})
-    [card] = fixed(settings, "content")["changes"]
+    views["primary"] += [
+        {**OTHER, "closed": True},
+        {**CARD, "id": "d" * 24, "name": ""},
+        {**OTHER, "id": "e" * 24, "name": " "},
+    ]
+    [card, *unnamed] = fixed(settings, "content")["changes"]
+    titles = [other["metadata"]["title"] for other in unnamed]
+    assert titles == ["Card AbC12345", "Card " + "e" * 24]
     assert card["root_id"] == f"trello:card:{CARD['id']}"
     assert card["readers"] == ["grp:testkit"]
     assert card["sections"] == [{"text": "Vývoj\n\nDořešit 🦊"}]
@@ -84,7 +90,8 @@ def test_visible_cards(trello):
         "labels": [],
     }
     result = fixed(settings)
-    assert result["complete"] and result["root_ids"] == [card["root_id"]]
+    assert result["complete"]
+    assert result["root_ids"] == [other["root_id"] for other in (card, *unnamed)]
     board["closed"] = True
     assert fixed(settings)["root_ids"] == []
 

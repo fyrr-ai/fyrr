@@ -66,7 +66,7 @@ def _article(row, scope: Scope, site: str) -> Document | None:
         not isinstance(title, str)
         or not title.strip()
         or not isinstance(description, str | None)
-        or not isinstance(body, str)
+        or not isinstance(body, str | None)
         or type(stamp) is not int
         or not 0 < stamp <= 253402300799
         or _site(url) != site
@@ -77,7 +77,7 @@ def _article(row, scope: Scope, site: str) -> Document | None:
         "intercom-article",
         url,
         title,
-        "\n\n".join(part for part in (description, text(body)) if part),
+        "\n\n".join(part for part in (description, text(body or "")) if part),
         project=str(scope.collection_id),
         updated_at=datetime.fromtimestamp(stamp, UTC),
     )
