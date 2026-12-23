@@ -164,13 +164,14 @@ def test_bad_search_result(jira, last):
 @pytest.mark.parametrize(
     ("totals", "date", "created", "passes"),
     [
-        ((3, 4, 4), DATE, "2026-03-02T10:00:00.000+0100", True),
-        # An index that Jira is still filling grows by older issues.
-        ((3, 4, 4), DATE, "2026-03-02T09:59:59.999+0100", False),
-        ((3, 4, 4), DATE, "2026-03-02T10:00:00.000", False),
+        ((3, 4, 4), DATE, "2026-03-02T10:00:01.000+0100", True),
+        # An index that Jira is still filling grows by older issues. The first
+        # total can count one created in the second that the header names.
+        ((3, 4, 4), DATE, "2026-03-02T10:00:00.999+0100", False),
+        ((3, 4, 4), DATE, "2026-03-02T10:00:01.000", False),
         ((3, 4, 4), DATE, None, False),
-        ((3, 4, 4), None, "2026-03-02T10:00:00.000+0100", False),
-        ((4, 3), DATE, "2026-03-02T10:00:00.000+0100", False),
+        ((3, 4, 4), None, "2026-03-02T10:00:01.000+0100", False),
+        ((4, 3), DATE, "2026-03-02T10:00:01.000+0100", False),
     ],
 )
 def test_total_that_changes_during_a_scan(jira, totals, date, created, passes):

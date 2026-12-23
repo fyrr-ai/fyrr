@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 
 from .._delegated import DelegatedSnapshot
@@ -33,11 +33,13 @@ def _valid_id(value) -> bool:
     )
 
 
-def _created_since(item, began: str) -> bool:
+def _created_after(item, began: str) -> bool:
     try:
         created = datetime.fromisoformat(item["fields"]["created"])
-        return created >= parsedate_to_datetime(began)
-    except (TypeError, KeyError, ValueError):
+        # The header has whole seconds: the first total can count an issue
+        # created later in that second.
+        return created >= parsedate_to_datetime(began) + timedelta(seconds=1)
+    except (TypeError, KeyError, ValueError, OverflowError):
         return False
 
 
@@ -147,7 +149,7 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                         raise error
                     # New issues join at the end. Older ones that make the total grow come from
                     # an index that Jira is still filling, and more can be missing.
-                    if len(seen) >= first and not _created_since(item, began):
+                    if len(seen) >= first and not _created_after(item, began):
                         raise error
                     seen.add(identity)
                     if doc := _document(item, site, project):
