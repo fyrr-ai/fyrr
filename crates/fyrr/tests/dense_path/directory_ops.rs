@@ -1114,7 +1114,8 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
     assert!(output.status.success(), "{}", report(&output));
     let a = super::directory::artifact(&commit).await.1;
     assert_eq!(a.principals.len(), 1);
-    assert!(a.principals[0].groups.is_empty());
+    // The two groups of the source stay, `child` and `parent` of Keycloak go.
+    assert_eq!(a.principals[0].groups.len(), 2);
     assert_eq!(
         client
             .put(format!("{base}/users/{uid}"))
