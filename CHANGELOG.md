@@ -1773,6 +1773,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `fyrr reader search` works with `[reader.http]` in the file: it searches as
   `identity.stdio_user`, as `reader serve` without HTTP does. It always ended with
   `authorization_unavailable`.
+- Maintenance no longer removes the text of documents whose readers were not read
+  yet. In the first sync of a large source with `permissions = "sync"`, that hit
+  every document published before the permissions. With `google-drive` and
+  `notion` such documents stayed missing. To get them back, run
+  `fyrr writer sync SOURCE --kind content --full` once.
 - After a purge of a source an idle tick of `fyrr writer serve` looks for late envelopes
   of it by their names. It read every envelope of the log for that, each tick.
 - A `429` of `POST /admin/refresh` says `Retry-After: 5`, its own window, not 60.

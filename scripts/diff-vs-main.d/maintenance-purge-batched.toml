@@ -197,3 +197,7 @@ why = "#1098: same hits and requests, two fewer bytes for the shorter version"
 [[expect]]
 match = '^maintain the section revokes \| state\.status\.warnings: \["physical_purge_deadline_at_risk"\] -> \[\]$'
 why = "#1098: the shorter history now fits the 64-manifest purge probe"
+
+[[expect]]
+match = '^(?:maintain with a revoke of d after its first publication \| request(?: GET ok dataset\.lance/data/\{hex\}\.lance: 129 -> 131|s by kind GET dataset\.lance: 601 -> 603)|maintain the section revokes \| request(?: GET ok dataset\.lance/data/\{hex\}\.lance: 40 -> 42|s by kind GET dataset\.lance: 381 -> 383))$'
+why = "each scan that finds denied rows reads their metadata_json too, which tells whether a permissions read has named their readers"

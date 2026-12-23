@@ -71,6 +71,9 @@ root_pages = ["11111111-2222-3333-4444-555555555555"]
 ```
 
 Repeat the profile table per reader. An empty list grants nobody access.
+Maintenance removes the text of pages that no profile can read. To serve them
+to a profile that you add later, sync permissions and members, commit, then run
+`fyrr writer sync SOURCE --kind content --full` once.
 With profiles, `api_endpoint` must use HTTPS except on loopback.
 Each permissions or members run checks the profile owner and reads the
 trees twice under the integration and each personal token. The reader

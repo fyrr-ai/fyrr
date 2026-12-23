@@ -516,7 +516,7 @@ async fn probe_old_files(
     Ok((probed, overflow))
 }
 
-/// A bounded, conservative warning, with no source/document identifiers or counts.
+/// A conservative warning, bounded in time, with no source/document identifiers or counts.
 pub(crate) async fn purge_warnings(
     config: &Config,
     head: &ServingHead,
@@ -542,23 +542,31 @@ pub(crate) async fn purge_warnings(
         let dataset = pinned(config, head).await?;
         // `empty`, not `array_length`: Lance reads the lengths of a list by a path
         // of its own, which opens every data file once more.
-        let rows = dataset
+        let mut stream = dataset
             .scan()
-            .project(&["metadata_json", "source_revision"])?
+            .project(&["source_id", "metadata_json"])?
             // `starts_with`, not `LIKE`, whose `_` would match any character.
             .filter(&format!(
                 "empty(readers) AND NOT starts_with(source_id, '{}')",
                 fyrr_core::connector::STATE_SOURCE_PREFIX
             ))?
-            .limit(Some(64), None)?
-            .try_into_batch()
+            .try_into_stream()
             .await?;
-        if rows.num_rows() == 64 {
-            return Ok(true);
+        let (mut denied, mut revoked_at) = (0, BTreeSet::new());
+        while let Some(rows) = stream.try_next().await? {
+            let sources = apply::strings(&rows, "source_id")?;
+            for row in 0..rows.num_rows() {
+                let state = apply::state(&rows, row)?;
+                let source = config.sources.iter().find(|s| s.id == sources.value(row));
+                if source.is_none_or(|source| !crate::maintenance::waits(source, &state)) {
+                    denied += 1;
+                    revoked_at.insert(state.publication_sequence);
+                }
+            }
+            if denied >= 64 {
+                return Ok(true);
+            }
         }
-        let revoked_at: BTreeSet<_> = (0..rows.num_rows())
-            .map(|row| apply::state(&rows, row).map(|s| s.publication_sequence))
-            .collect::<Result<_, _>>()?;
         let mut probes = 0;
         let files: BTreeSet<_> = current.files.iter().map(|f| f.path.clone()).collect();
         let cut = fyrr_storage::history_cut(store.as_ref(), &root).await?;

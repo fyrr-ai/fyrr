@@ -28,6 +28,22 @@ impl DocumentState {
         self.publication_sequence = sequence;
         self.permission = Some(PermissionState::default());
     }
+
+    /// Whether no permissions read has named the readers of the document's
+    /// content yet, or only those of another revision of it, as opposed to one
+    /// that said that nobody reads it.
+    pub(crate) fn awaits_permissions(&self) -> bool {
+        self.permission.as_ref().is_none_or(|permission| {
+            if permission.readers.is_empty() {
+                matches!(
+                    permission.revision.as_deref(),
+                    None | Some(super::REQUIRE_PROOF)
+                )
+            } else {
+                permission.readers_for(self.revision.as_deref()).is_empty()
+            }
+        })
+    }
 }
 /// Separate permission revision inside DocumentState, including for a not-yet-ingested root.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

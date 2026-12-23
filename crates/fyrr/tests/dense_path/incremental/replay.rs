@@ -45,6 +45,8 @@ const REVOKED_BEFORE: &str = "revoked-before";
 const REVOKED_AFTER: &str = "revoked-after";
 /// No permissions read names the document before the delete.
 const NEVER_NAMED: &str = "never-named";
+/// A permissions read proves it for a revision that content has not read.
+const AHEAD: &str = "ahead";
 /// The content has an order.
 const ORDERED: &str = "ordered";
 const DOCUMENTS: [&str; 6] = [
@@ -493,11 +495,12 @@ async fn incremental_a_returned_document_is_not_served_to_its_old_readers_on_sto
     }
 }
 
-/// Maintenance takes the text of a returned document that still waits for its
-/// rights, as of a new one: once it is granted, a read from the start serves it.
+/// Maintenance leaves the text of a returned document that waits for its rights, as of a
+/// new one. It takes that of a document that nobody may read: once it is granted, a read
+/// from the start serves it.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_returned_document_purged_before_its_rights_is_read_again_on_storage() {
+async fn incremental_maintenance_purges_no_document_that_waits_for_its_rights_on_storage() {
     // The source cursor counts logical changes. After loss the same changes
     // may have new envelope IDs, so match the manifest to the confirmed ID.
     async fn commit_observed(run: &Run, trace: &mut Vec<Value>) {
@@ -534,11 +537,44 @@ async fn incremental_a_returned_document_purged_before_its_rights_is_read_again_
     commit_observed(&run, &mut trace).await;
     lose_content_cursor(&run.worker).await;
     trace.push(json!({"action":"LoseCursor"}));
-    run.content(json!([content(SYNCED, 5)]));
+    // The new ones require a proof, as the content of a scan does.
+    let scanned = |id| {
+        let mut change = content(id, 5);
+        change["permission_revision"] = json!("fyrr:require-proof:v1");
+        change["texts"] = json!(vec!["fixture document 2"; 32]);
+        // Each section needs a location of its own, which the provider gives with these.
+        change["section_readers"] = json!(vec![false; 32]);
+        change
+    };
+    run.content(json!([
+        content(SYNCED, 5),
+        scanned(NEVER_NAMED),
+        scanned(AHEAD)
+    ]));
     trace.push(json!({"action":"Recover"}));
     commit_observed(&run, &mut trace).await;
     record_trace("SyncReplay", json!(trace));
-    assert_eq!(served(&run.rows().await, SYNCED), Some(Vec::new()));
+    run.permissions(named([AHEAD], "fyrr:proof:v1:r2:acl", &["grp:group"]));
+    publish(&run.commit);
+    command(&run.commit, &["writer", "maintain"]);
+    // Over 64 rows that nobody may read warn, if they do not wait.
+    assert_eq!(
+        command(&run.commit, &["writer", "status"])["warnings"],
+        json!([])
+    );
+    let mut rights = named([SYNCED], "p2", &[]);
+    rights.extend(named(
+        [NEVER_NAMED, AHEAD],
+        "fyrr:proof:v1:r1:acl",
+        &["grp:group"],
+    ));
+    run.permissions(rights);
+    publish(&run.commit);
+    let rows = run.rows().await;
+    assert_eq!(served(&rows, SYNCED), Some(Vec::new()));
+    for id in [NEVER_NAMED, AHEAD] {
+        assert_eq!(served(&rows, id).unwrap().len(), 1, "{id}");
+    }
     command(&run.commit, &["writer", "maintain"]);
     // Permission scans need the purged revision for reauthorization. The
     // content lookup must still miss, so the provider refetches the text.
@@ -550,7 +586,9 @@ async fn incremental_a_returned_document_purged_before_its_rights_is_read_again_
     let seen: Value =
         serde_json::from_slice(&std::fs::read(run.root.join("revisions-seen.json")).unwrap())
             .unwrap();
-    assert_eq!(seen, json!({"lookup":{}, "next":[[SYNCED,"r1"]]}));
+    assert_eq!(seen["lookup"], json!({}));
+    let next = seen["next"].as_array().unwrap();
+    assert!(next.contains(&json!([SYNCED, "r1"])), "{next:?}");
     publish(&run.commit);
     assert_eq!(served(&run.rows().await, SYNCED), None);
     run.log = vec![json!([content(SYNCED, 5)])];
@@ -560,31 +598,14 @@ async fn incremental_a_returned_document_purged_before_its_rights_is_read_again_
     assert_eq!(served(&run.rows().await, SYNCED).unwrap().len(), 1);
 }
 
-/// How the text of a document was purged before the permissions read that its
-/// marker holds.
-#[derive(Clone, Copy, Debug)]
-enum Purged {
-    /// A permissions read took its readers.
-    Revoked,
-    /// It returned after a delete and waited for its readers.
-    Returned,
-}
-
 /// `SYNCED` and `STATED` are purged and their markers hold a reader.
-async fn purged(how: Purged) -> Run {
+async fn purged() -> Run {
     const BOTH: [&str; 2] = [SYNCED, STATED];
     let mut run = Run::new(true);
     run.content(json!([content(SYNCED, 5), content(STATED, 5)]));
     run.permissions(named(BOTH, "p1", &["grp:group"]));
     publish(&run.commit);
-    match how {
-        Purged::Revoked => run.permissions(named(BOTH, "p2", &[])),
-        Purged::Returned => {
-            run.gone(Gone::Listing, &BOTH);
-            publish(&run.commit);
-            run.content(json!([content(SYNCED, 6), content(STATED, 6)]));
-        }
-    }
+    run.permissions(named(BOTH, "p2", &[]));
     publish(&run.commit);
     for id in BOTH {
         assert_eq!(served(&run.rows().await, id), Some(Vec::new()), "{id}");
@@ -604,15 +625,14 @@ async fn purged(how: Purged) -> Run {
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_purged_document_that_is_gone_returns_hidden_on_storage() {
-    for (how, gone, again) in [
-        (Purged::Revoked, Gone::Log, Return),
-        (Purged::Revoked, Gone::Listing, Return),
-        (Purged::Revoked, Gone::Listing, Full),
-        (Purged::Returned, Gone::Listing, Full),
-        (Purged::Revoked, Gone::Listing, Copied),
+    for (gone, again) in [
+        (Gone::Log, Return),
+        (Gone::Listing, Return),
+        (Gone::Listing, Full),
+        (Gone::Listing, Copied),
     ] {
-        let mut run = purged(how).await;
-        let case = format!("{how:?} {gone:?} {again:?}");
+        let mut run = purged().await;
+        let case = format!("{gone:?} {again:?}");
         run.gone(gone, &[SYNCED]);
         publish(&run.commit);
         // Maintenance and the next listing leave the marker of a deleted document.
@@ -647,7 +667,7 @@ async fn incremental_a_purged_document_that_is_gone_returns_hidden_on_storage() 
         command(&run.commit, &["writer", "verify"]);
     }
     // A purge of the source takes the marker too.
-    let mut run = purged(Purged::Revoked).await;
+    let mut run = purged().await;
     run.gone(Gone::Listing, &[SYNCED]);
     publish(&run.commit);
     let markers = fyrr_writer::apply::state_source("incremental");
@@ -693,6 +713,8 @@ async fn incremental_a_listing_ends_the_rights_of_purged_documents_in_steps_on_s
     command(&run.commit, &["writer", "maintain"]);
     run.permissions(named(GONE, "p3", &["grp:group"]));
     run.content(json!([content(NEWER, 5)]));
+    publish(&run.commit);
+    run.permissions(named([NEWER], "p2", &[]));
     publish(&run.commit);
     command(&run.commit, &["writer", "maintain"]);
     assert!(roots(&run.rows().await).is_empty(), "purged");

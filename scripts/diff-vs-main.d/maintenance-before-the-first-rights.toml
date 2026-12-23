@@ -1,0 +1,48 @@
+# Content of a synced source is published and maintained before its first permissions
+# read, as in the first sync of a large source. The connector sends no unchanged
+# document again, so its text has to be there once the read names readers. Main
+# removed it.
+
+[fixture]
+documents = 2
+
+[[expect]]
+match = '^search it \| report\[0\]: .* -> .*"root_id": "a"'
+why = "`a` is found once its readers are known"
+required = true
+
+[[expect]]
+match = '^(maintain before the rights|read the rights|commit the rights|search it) \|'
+why = "maintenance leaves the text of `a` until a permissions read has named its readers"
+
+[[step]]
+name = "publish a without rights"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", readers = [], texts = ["fixture document 0"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "maintain before the rights"
+host = "commit"
+run = ["writer", "maintain"]
+
+[[step]]
+name = "read the rights"
+input = { epoch = 2, permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit the rights"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "search it"
+run = ["reader", "search", "fixture document 0"]
+snapshot = false
