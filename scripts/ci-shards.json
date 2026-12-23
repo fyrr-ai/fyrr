@@ -1242,13 +1242,13 @@
       "shard": 2,
       "seconds": 36.3
     },
-    "full:fyrr:test:integration/dense_path::incremental::replay::incremental_a_returned_document_purged_before_its_rights_is_read_again_on_storage": {
-      "shard": 4,
-      "seconds": 32.5
-    },
     "full:fyrr:test:integration/dense_path::incremental::replay::incremental_a_superseded_listing_ends_no_rights_on_storage": {
       "shard": 5,
       "seconds": 21.9
+    },
+    "full:fyrr:test:integration/dense_path::incremental::replay::incremental_maintenance_purges_no_document_that_waits_for_its_rights_on_storage": {
+      "shard": 4,
+      "seconds": 32.5
     },
     "full:fyrr:test:integration/dense_path::incremental::replay::incremental_scan_grants_match_the_served_revision_on_storage": {
       "shard": 3,

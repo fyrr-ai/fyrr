@@ -34,6 +34,7 @@ use due::{crowded, lacks_index, merge_skipped, skip_merge};
 use index::{build_indexes, fragment_rows, index_segments, merge_once, merge_tier};
 #[cfg(test)]
 use purge::purged;
+pub(crate) use purge::waits;
 use purge::{PURGE_ROOTS, purge_denied};
 pub(crate) use restore::{restore, restore_missing_head};
 use text::text_step;

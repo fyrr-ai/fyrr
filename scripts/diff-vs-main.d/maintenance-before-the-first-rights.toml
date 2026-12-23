@@ -7,7 +7,12 @@
 documents = 2
 
 [[expect]]
-match = '^(maintain before the rights|read the rights|commit the rights|search it) \|'
+match = '^search it \|'
+why = "the text of `a` is there once its readers are known"
+required = true
+
+[[expect]]
+match = '^(maintain before the rights|read the rights|commit the rights) \|'
 why = "maintenance leaves the text of `a` until a permissions read has named its readers"
 
 [[step]]

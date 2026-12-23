@@ -45,6 +45,8 @@ const REVOKED_BEFORE: &str = "revoked-before";
 const REVOKED_AFTER: &str = "revoked-after";
 /// No permissions read names the document before the delete.
 const NEVER_NAMED: &str = "never-named";
+/// A permissions read proves it for a revision that content has not read.
+const AHEAD: &str = "ahead";
 /// The content has an order.
 const ORDERED: &str = "ordered";
 const DOCUMENTS: [&str; 6] = [
@@ -535,21 +537,42 @@ async fn incremental_maintenance_purges_no_document_that_waits_for_its_rights_on
     commit_observed(&run, &mut trace).await;
     lose_content_cursor(&run.worker).await;
     trace.push(json!({"action":"LoseCursor"}));
-    // The new one requires a proof, as the content of a scan does.
-    let mut unnamed = content(NEVER_NAMED, 5);
-    unnamed["permission_revision"] = json!("fyrr:require-proof:v1");
-    run.content(json!([content(SYNCED, 5), unnamed]));
+    // The new ones require a proof, as the content of a scan does.
+    let scanned = |id| {
+        let mut change = content(id, 5);
+        change["permission_revision"] = json!("fyrr:require-proof:v1");
+        change["texts"] = json!(vec!["fixture document 2"; 32]);
+        change
+    };
+    run.content(json!([
+        content(SYNCED, 5),
+        scanned(NEVER_NAMED),
+        scanned(AHEAD)
+    ]));
     trace.push(json!({"action":"Recover"}));
     commit_observed(&run, &mut trace).await;
     record_trace("SyncReplay", json!(trace));
+    run.permissions(named([AHEAD], "fyrr:proof:v1:r2:acl", &["grp:group"]));
+    publish(&run.commit);
     command(&run.commit, &["writer", "maintain"]);
+    // Over 64 rows that nobody may read warn, if they do not wait.
+    assert_eq!(
+        command(&run.commit, &["writer", "status"])["warnings"],
+        json!([])
+    );
     let mut rights = named([SYNCED], "p2", &[]);
-    rights.extend(named([NEVER_NAMED], "fyrr:proof:v1:r1:acl", &["grp:group"]));
+    rights.extend(named(
+        [NEVER_NAMED, AHEAD],
+        "fyrr:proof:v1:r1:acl",
+        &["grp:group"],
+    ));
     run.permissions(rights);
     publish(&run.commit);
     let rows = run.rows().await;
     assert_eq!(served(&rows, SYNCED), Some(Vec::new()));
-    assert_eq!(served(&rows, NEVER_NAMED).unwrap().len(), 1);
+    for id in [NEVER_NAMED, AHEAD] {
+        assert_eq!(served(&rows, id).unwrap().len(), 1, "{id}");
+    }
     command(&run.commit, &["writer", "maintain"]);
     // Permission scans need the purged revision for reauthorization. The
     // content lookup must still miss, so the provider refetches the text.

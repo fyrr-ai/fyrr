@@ -70,18 +70,26 @@ pub(super) async fn purge_denied(
     Ok(false)
 }
 
+/// Whether maintenance keeps a document of `source` that nobody may read, as one that
+/// still waits for a permissions read: a connector that reads only what changed would
+/// not send its text again after the grant.
+pub(crate) fn waits(
+    source: &fyrr_core::config::SourceConfig,
+    state: &apply::DocumentState,
+) -> bool {
+    source.permissions == fyrr_core::config::PermissionsMode::Sync && state.awaits_permissions()
+}
+
 /// The first `most` distinct roots of `source` with a row that nobody may read, in scan
-/// order. In a `fixed` source, called with no readers, that is every root. In a `sync`
-/// source, a document that still waits for a permissions read is left out: a connector
-/// that reads only what changed would not send its text again after the grant.
+/// order, without those of a document that [`waits`]. In a `fixed` source, called with no
+/// readers, that is every root.
 pub(super) async fn denied_roots(
     dataset: &Dataset,
     source: &fyrr_core::config::SourceConfig,
     most: usize,
 ) -> Result<Vec<String>> {
-    let sync = source.permissions == fyrr_core::config::PermissionsMode::Sync;
     let mut filter = format!("source_id = {}", fyrr_storage::sql(&source.id));
-    if sync {
+    if source.permissions == fyrr_core::config::PermissionsMode::Sync {
         filter.push_str(" AND empty(readers)");
     }
     let mut scan = dataset.scan();
@@ -103,8 +111,8 @@ pub(super) async fn denied_roots(
         for (row, root) in apply::strings(&rows, "root_id")?.iter().enumerate() {
             if roots.len() < most
                 && let Some(root) = root
+                && !waits(source, &apply::state(&rows, row)?)
                 && seen.insert(root.to_owned())
-                && !(sync && apply::state(&rows, row)?.awaits_permissions())
             {
                 roots.push(root.to_owned());
             }
