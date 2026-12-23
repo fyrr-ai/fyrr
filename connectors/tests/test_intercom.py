@@ -113,6 +113,9 @@ def test_only_public_articles(intercom):
     assert article["metadata"]["source_uri"] == "https://help.example.org/articles/7"
     assert article["sections"][0]["text"] == "Přehled\n\nSummary\n\n修正 & 🦊"
     assert article["readers"] == ["grp:team"]
+    data["article"].update(description=None, body=None)
+    [article] = sync("content").documents[0]["body"]["changes"]
+    assert article["sections"][0]["text"] == "Přehled"
     data["article"]["help_center_audience"] = "all_users"
     result = sync("reconcile").documents[-1]["body"]
     assert result["complete"] and result["root_ids"] == []

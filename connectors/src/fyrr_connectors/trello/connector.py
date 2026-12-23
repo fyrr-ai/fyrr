@@ -42,7 +42,6 @@ def _card(item, board: str, seen: set[str]) -> Document | None:
         if (
             item["closed"] is not False
             or (link is not None and not re.fullmatch(r"[a-zA-Z0-9]+", link))
-            or not title
             or not isinstance(item["desc"], str)
             or updated.tzinfo is None
         ):
@@ -54,7 +53,8 @@ def _card(item, board: str, seen: set[str]) -> Document | None:
         f"trello:card:{identity}",
         "trello-card",
         f"https://trello.com/c/{link}" if link else f"https://api.trello.com/1/cards/{identity}",
-        title,
+        # The API creates cards without a name.
+        title or f"Card {link or identity}",
         item["desc"],
         project=board,
         updated_at=updated,

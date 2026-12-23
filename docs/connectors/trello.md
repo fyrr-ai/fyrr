@@ -41,9 +41,11 @@ board_id = "5abbe4b7ddc1b351ef961414"
 ## Documents and limits
 
 Each `trello-card` has the root ID `trello:card:<card-id>`. The card name
-precedes its Markdown description. The board ID becomes `project` and the
-last activity time becomes `updated_at`. Comments, checklists, members
-and attachment contents are excluded.
+precedes its Markdown description. The API also creates cards without a name:
+such a card is titled `Card <short link>`, or `Card <card-id>` if it has no
+short link. The board ID becomes `project` and the last activity time becomes
+`updated_at`. Comments, checklists, members and attachment contents are
+excluded.
 
 The [visible filter](https://developer.atlassian.com/cloud/trello/guides/rest-api/nested-resources/)
 excludes cards in archived lists. Each pass reads the board and, if open,
