@@ -25,7 +25,7 @@ async function page(template: string, root: string, current: Parameters<typeof r
   }
   return html;
 }
-await writeFile('dist/index.html', await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'fog.js', 'page.js']));
+await writeFile('dist/index.html', await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'page.js']));
 await mkdir('dist/compare', { recursive: true });
 if (comparison.benchmark.evidence_archive) {
   const archive = comparison.benchmark.evidence_archive as { url: string };
@@ -83,6 +83,7 @@ await writeFile('.banner/index.html', (await read('banner.html')).replace('<!--H
 await cp('src/chart.js', '.banner/chart.js');
 await cp('src/live.js', '.banner/live.js');
 await cp('src/og.png', 'dist/og.png');
+await cp('src/art', 'dist/art', { recursive: true });
 await cp('src/_headers', 'dist/_headers');
 // What crawlers and agents read first: robots.txt, the sitemap and llms.txt, from the same navigation as the docs.
 const docsPages = navigation.flatMap(([group, items]) => items.map(([file, title]) =>
