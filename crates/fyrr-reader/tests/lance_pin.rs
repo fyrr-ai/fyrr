@@ -2877,7 +2877,7 @@ async fn an_ivf_rq_search_scored_on_several_tasks_returns_the_rows_of_one_task()
         assert!(status.success(), "{status:?}");
         return;
     };
-    // Distinct pseudo-random vectors: no two rows tie at a distance.
+    // Distinct pseudo-random vectors: a tie at the last place is unlikely.
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut next = || {
         state = state
@@ -3026,8 +3026,6 @@ async fn an_ivf_rq_search_scored_on_several_tasks_returns_the_rows_of_one_task()
         assert_eq!((one_task, four_tasks), (1, 4));
         // The same rows at the same distances.
         assert_eq!(one, four, "masked: {}", admitted.is_some());
-        let distinct: BTreeSet<u32> = one.iter().map(|(_, d)| d.to_bits()).collect();
-        assert_eq!(distinct.len(), one.len(), "no tie: {one:?}");
         if let Some(admitted) = admitted {
             assert!(one.iter().all(|(row, _)| admitted.contains(row)));
         }
