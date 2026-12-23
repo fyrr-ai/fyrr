@@ -1,11 +1,12 @@
 """Revision callbacks of the content entry point: a root the effective view
 does not hold is asked for once, until the run changes it."""
 
-import contextlib
+import json
 from dataclasses import replace
 
 import pytest
 
+from fyrr_connectors.github import connector
 from fyrr_connectors.github.client import ApiError
 
 
@@ -60,10 +61,10 @@ def test_a_new_file_is_looked_up_once(github, index, lookup_only):
 
 
 def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
-    """A one-shot 404 queues a delete; a later read in the same run that finds
-    the issue unchanged publishes it again. The delete would stand otherwise:
-    the issue is then no longer refreshed, nor listed once its update is older
-    than the listing's overlap. An issue that stays 404 is deleted."""
+    """A one-shot 404 is no delete. It would stand if the run hands it over
+    before it reads the issue again: the issue is then no longer refreshed, nor
+    listed once its update is older than the listing's overlap. An issue that
+    stays 404 is deleted."""
     github.topic(body="Issue body.")
     github.comment(body="A comment.")
     github.topic(number=2, body="Other issue.")
@@ -79,7 +80,7 @@ def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
 
     github.fail("/repos/synthetic/repo-1/issues/1", 404, times=1)
     changes = later(1)
-    assert issue not in changes or changes[issue]["op"] == "upsert"
+    assert issue not in changes
     assert index.published[issue] == published
     for run in (2, 3):
         later(run)
@@ -116,8 +117,8 @@ def test_a_repository_check_that_answers_404_fails_the_run(github, index, times)
 
 
 def test_two_transient_404s_keep_an_issue_the_listing_and_a_comment_name(github, index):
-    """The comment's read of its parent answers 404 and fails the run: two
-    transient 404s delete nothing."""
+    """The first read takes both 404s for a delete; the one the comment asks for
+    finds the issue and takes the delete back."""
     github.topic(body="Issue body.")
     index.sync()
     issue = "github:repo:1:issue:101:1"
@@ -125,13 +126,89 @@ def test_two_transient_404s_keep_an_issue_the_listing_and_a_comment_name(github,
     github.topic(body="Issue body.")
     github.comment(body="New comment.")
     github.fail("/repos/synthetic/repo-1/issues/1", 404, times=2)
-    # A run that fails keeps the issue too.
-    with contextlib.suppress(ApiError):
-        index.sync()
-    assert issue in index.published
+    assert index.sync()[issue]["op"] == "upsert"
 
 
-@pytest.mark.parametrize("status", [404, 410])
+@pytest.mark.parametrize(
+    ("path", "denied"),
+    [
+        ("repo-1/issues/5/comments", [2, 3]),
+        ("repo-1/branches/main", [2, 3, 1]),
+        ("repo-2/branches/main", [2, 3, 1]),
+        ("repo-1/issues/6/comments", [2, 3, 1, 4]),
+    ],
+)
+def test_what_a_run_that_fails_was_denied_is_asked_for_first(
+    github, index, monkeypatch, path, denied
+):
+    """Once: a new issue, a known one, one named by a comment that is deleted since, and one that
+    only the rotation reads."""
+    monkeypatch.setattr(connector, "refresh_budget", lambda count, elapsed: count)
+    github.page_size = 100
+    index.scope["repositories"].append({"id": 2, "branch": "main"})
+    github.repo(2)
+    github.branch(2, {})
+    for number in (1, 3, 4, 6):
+        github.topic(number=number)
+    comment = github.comment(number=1)
+    index.sync()
+    github._tick += 180
+    second = github.stamp()
+    for number in (2, 3, 5):
+        github.topic(number=number, body="Edited.", updated_at=second)
+    comment.update(updated_at=github.stamp())
+    github._tick += 180
+
+    def failed(*paths, times=1000):
+        for gone in paths:
+            github.fail("/repos/synthetic/" + gone, 404, times=times)
+        with pytest.raises(ApiError, match="404"):
+            index.sync()
+        state = json.loads(index.cursor)
+        # The next run begins with the first repository again.
+        index.cursor = json.dumps({key: state[key] for key in state if key != "turn"})
+        return [int(root.split(":")[-1]) for root in state.get("denied", [])]
+
+    # The run that is denied issue 2 begins where this one stopped, right before it.
+    assert failed("repo-1/issues/2/comments", times=1) == []
+    issue = "/repos/synthetic/repo-1/issues/1"
+    # Not when the walk asks for the comment's parent.
+    github.after(lambda _, path, __: path == issue, lambda: github.fail(issue, 404, times=1000))
+    assert failed("repo-1/issues/2", "repo-1/issues/3", "repo-1/issues/4", path) == denied
+    # Denied again they are gone, and the runs that fail get on. If the repository's Issues are
+    # off by now, they get on too, but that says nothing of an issue.
+    cursor, faults, github._hooks = index.cursor, github._faults, []
+    for status in (410, 404):
+        index.cursor, github.repos[1]["has_issues"] = cursor, status == 404
+        for fault in faults:
+            fault["status"] = 404 if fault["path"].endswith(path) else status
+        assert failed() == (denied if status == 410 else [])
+    index.cursor, github._faults = cursor, []
+    github.comments[1, "issue", 1].clear()
+    # A run that fails at one of them keeps it, and so does one that passes without an answer.
+    assert failed("repo-1/issues/3/comments", times=1) == denied[1:]
+    github.repos[1]["has_issues"] = False
+    github.fail("/repos/synthetic/repo-1/issues/3", 410)
+    index.sync()
+    assert json.loads(index.cursor)["denied"] == ["github:repo:1:issue:103:3"]
+    # The answer may come later in the run, from the feed.
+    github.fail("/repos/synthetic/repo-1/issues/3", 410)
+    github.topic(number=3, body="Edited again.", updated_at=github.stamp())
+    index.sync()
+    assert len(index.published) == 6 and "denied" not in index.cursor
+    # The cursor has room for one here: it stays while another repository is denied one.
+    monkeypatch.setattr(connector, "DENIED", 1)
+    github._tick += 180
+    assert failed("repo-1/issues/2", "repo-1/issues/3", "repo-1/issues/5/comments") == [3]
+    github._faults = []
+    github.topic(2)
+    github.fail("/repos/synthetic/repo-2/issues/1", 404, times=2)
+    index.cursor = json.dumps({**json.loads(index.cursor), "turn": 1})
+    index.sync()
+    assert "github:repo:1:issue:103:3" in index.published
+
+
+@pytest.mark.parametrize("status", [301, 404, 410])
 @pytest.mark.parametrize(
     ("path", "outcome"),
     [
@@ -142,7 +219,8 @@ def test_two_transient_404s_keep_an_issue_the_listing_and_a_comment_name(github,
     ],
 )
 def test_a_404_or_410_means_the_same_at_each_read_path(github, index, path, outcome, status):
-    """A conversation that answers 404 or 410 from then on, named once in a run:
+    """A conversation that answers 404 or 410, or 301 to another repository, from then on, named
+    once in a run:
     a comment on it, the listing (as an issue or a pull request), or only
     its refresh. A run that read it at each mention fails or deletes it the
     same way."""
@@ -151,6 +229,7 @@ def test_a_404_or_410_means_the_same_at_each_read_path(github, index, path, outc
     github.topic(kind="pr", number=4)
     index.sync()
     github._tick += 180
+    moved = {"Location": f"{github.origin}/repos/synthetic/repo-2/issues/9"}
     # The refresh reads issue 2 in the next run, and nothing else.
     target = {
         "comment": "/issues/1",
@@ -164,18 +243,24 @@ def test_a_404_or_410_means_the_same_at_each_read_path(github, index, path, outc
         "/issues/2": "github:repo:1:issue:102:2",
     }[target]
     if path == "comment":
+        # Past the listing's overlap, which names the issue too.
+        index.sync()
+        github._tick += 180
         github.comment(number=1, body="New.")
     elif path == "listed-issue":
         github.topic(number=1)
     elif path == "listed-pull-request":
         github.topic(kind="pr", number=4)
-    github.fail("/repos/synthetic/repo-1" + target, status, times=1000)
+    github.fail("/repos/synthetic/repo-1" + target, status, times=1000, headers=moved)
+    github.requests.clear()
     if outcome == "fails":
         with pytest.raises(ApiError):
             index.sync()
         assert root in index.published
     else:
-        assert index.sync()[root]["op"] == "delete"
+        assert index.sync()[root]["op"] == "delete" and "denied" not in index.cursor
+        asked = [path for _, path, _ in github.requests]
+        assert asked.count("/repos/synthetic/repo-1" + target) == (1 if status == 301 else 2)
 
 
 def test_a_404_on_the_check_after_the_comments_fails_the_run(github, index):

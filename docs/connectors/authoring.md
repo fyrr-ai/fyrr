@@ -362,7 +362,9 @@ catalogs in `ConfirmedFacts`.
 Cursors are opaque strings of at most 16 KiB. Put only positions in them
 (timestamps, IDs, page tokens, digests); never [principals](../architecture.md#terms), text or secrets.
 Yield intermediate batches with the previous safe cursor and advance only
-when a pass completed; a changed scope must restart from `None`.
+when a pass completed; a changed scope must restart from `None`. A cursor may
+also say how far an unfinished pass came, if the next run goes on from there and
+the documents handed over so far stand without the rest.
 
 ## Limits and failures
 

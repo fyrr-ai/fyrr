@@ -54,18 +54,21 @@ def checked(
     return parent
 
 
-def find(connector: GitHub, repo: Repository, ref: ConversationRef) -> dict[str, Any] | None:
-    """The conversation's parent, or `None` when it left the repository."""
+def find(
+    connector: GitHub, repo: Repository, ref: ConversationRef, *, twice: bool = False
+) -> dict[str, Any] | None:
+    """The conversation's parent, or `None` when it left the repository: with `twice`, after a
+    second 404."""
     for _ in range(2):
         try:
             found = fetch(connector, repo, ref)
         except ApiError as error:
-            if error.status == 404 or error.moved:
+            if error.moved or (error.status == 404 and not twice):
                 return None
             # GitHub answers 410 for a deleted issue, and for every issue while the
             # repository's Issues are off: only two in a row, each with Issues on
             # right after it, count.
-            if (
+            if error.status != 404 and (
                 error.status != 410
                 or connector.client.get(f"/repositories/{repo.id}").get("has_issues") is not True
             ):
@@ -198,7 +201,8 @@ def children(
 
 
 def read(connector: GitHub, repo: Repository, ref: ConversationRef) -> Upsert | Delete | None:
-    before = find(connector, repo, ref)
+    # A 404 can pass, and its delete be published before the run reads the conversation again.
+    before = find(connector, repo, ref, twice=True)
     if before is None:
         if Repository.read(connector.client, repo.id) != repo:
             raise ValueError("github_repository_moved_during_read")

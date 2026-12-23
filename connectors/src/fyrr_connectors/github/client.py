@@ -87,6 +87,16 @@ def delay(headers: Mapping[str, str], status: int, attempt: int) -> float:
     return 60 * 2**attempt if status in (403, 429) else min(2**attempt, 30)
 
 
+def quota(headers: Mapping[str, str]) -> tuple[int, int, float]:
+    """The requests of an hour, how many are left, and when all of them are back; zeros if the
+    answer does not say."""
+    try:
+        limit, left = int(headers["X-RateLimit-Limit"]), int(headers["X-RateLimit-Remaining"])
+        return limit, left, float(headers["X-RateLimit-Reset"])
+    except (KeyError, ValueError):
+        return 0, 0, 0
+
+
 class Client:
     def __init__(self, origin: str):
         self.origin = origin.rstrip("/")
@@ -98,6 +108,22 @@ class Client:
         # A rate limit that ran out on an answer and resets later than the wait
         # budget: the answer stands, and the next call fails with it.
         self._limited: ValueError | None = None
+        self._limit, self._left, self.reset = quota({})
+        # The answers since the last reset, and the reset that ends their hour.
+        self._used, self._window = 0, 0.0
+
+    def low(self, share: float, spent: int) -> bool:
+        """Whether less is left than `share` of an hour's requests for each hour until all are
+        back, that is longer away than a call may wait, and it is this source that used them:
+        as many in this run, or an earlier one stopped for them before the same reset, which is
+        `spent`. What others use it cannot save."""
+        rest = self.reset - time.time()
+        keep = share * self._limit * rest / 3600
+        return (
+            rest > WAIT_BUDGET
+            and self._left < keep
+            and (abs(self.reset - spent) <= WAIT_BUDGET or self._used >= keep)
+        )
 
     def request(
         self,
@@ -135,6 +161,13 @@ class Client:
         ) as response:
             status = response.status_code
             response_headers = response.headers
+            if token is None:
+                self._limit, self._left, self.reset = quota(response_headers)
+                # Two answers can name the same reset some seconds apart; one without a word
+                # of it is not a new hour.
+                if self.reset and abs(self.reset - self._window) > WAIT_BUDGET:
+                    self._used, self._window = 0, self.reset
+                self._used += 1
             data = _http.read_body(response, _http.MAX_RESPONSE, ResponseLimit())
             date = response_headers.get("Date")
             if date:
@@ -195,7 +228,8 @@ class Client:
     def updated(
         self, path: str, params, *, repository: int | None = None
     ) -> Iterator[list[dict[str, Any]]]:
-        """Seek by timestamp, replaying the boundary; never offset a mutable feed."""
+        """Seek by timestamp, replaying the boundary; never offset a mutable feed. Entries come
+        by second and ID: those of a page's last second only with the page that has all of them."""
         arguments = {**params, "per_page": 100, "page": 1}
         boundary = None
         seen = set()
@@ -210,8 +244,19 @@ class Client:
                 stamps.append(stamp)
             if stamps != sorted(stamps):
                 raise ValueError("github_updated_order_invalid")
+            more = _http.next_link(
+                headers,
+                self.origin,
+                path,
+                ValueError("github_paging_invalid"),
+                by_id(path, repository),
+            )
             fresh = []
-            for item in entries:
+            for stamp, item in sorted(
+                zip(stamps, entries, strict=True), key=lambda pair: (pair[0], object_id(pair[1]))
+            ):
+                if more is not None and stamp == stamps[-1]:
+                    break
                 key = (
                     object_id(item),
                     hashlib.sha256(json.dumps(item, sort_keys=True).encode()).digest(),
@@ -222,16 +267,7 @@ class Client:
                 if len(seen) > _http.MAX_ENTRIES:
                     raise ValueError("github_listing_limit")
             yield fresh
-            if (
-                _http.next_link(
-                    headers,
-                    self.origin,
-                    path,
-                    ValueError("github_paging_invalid"),
-                    by_id(path, repository),
-                )
-                is None
-            ):
+            if more is None:
                 return
             if not stamps or (boundary is not None and stamps[-1] <= boundary):
                 # The API offers no ID key within a >page-sized timestamp tie.
