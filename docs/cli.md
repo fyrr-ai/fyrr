@@ -118,6 +118,6 @@ See [provider installation and discovery](deployment.md#providers-in-the-image).
 | `copy_source_changed` | The source was deleted and created again while it was copied. Nothing was published. |
 | `hashing_key_mismatch` | The `identity.hashing_key` of `--to-config` is not the source's. Nothing was written. |
 | `recovery_not_pending` | `writer namespace recovery`: no recovery gate is closed, or, for `confirm --directory`, the directory is not SCIM, the gate does not wait for it, or the directory the identity holds was not read since the copy or does not name `scim`, or it holds no SCIM state and is not empty. Nothing was written. |
-| `namespace_deleting` | Objects that are not a copy's own remain under the namespace's prefix in the destination, as after a deletion that did not finish. Run `writer namespace delete` for it first. |
+| `namespace_deleting` | Another copy writes to the destination: wait until it ends. Or one was killed: run the copy again after a minute. Or objects that are not a copy's own remain under the namespace's prefix, as after a deletion that did not finish: complete the deletion first. |
 | `namespace_exists` | The destination already holds the namespace. |
 | `namespace_not_published` | The source has no content yet. |

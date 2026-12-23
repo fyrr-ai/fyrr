@@ -265,7 +265,10 @@ plan for:
 Connectors reuse permission and membership snapshots read during a sync run,
 so a rights change at the source during that run may still leave old grants
 in its publication. Revocation takes effect after the next successful sync
-of that source that reads the changed rights and a commit publishes them;
+of that source that reads the changed rights and a commit publishes them.
+Members are published even while the permission reads of a source fail or its
+permissions wait: whoever joins one of its groups then also reads the documents
+that the group has lost since the last published permissions;
 Keycloak membership changes similarly need a successful directory pull and
 commit. A pull reads the memberships of up to 16 users at once, so a change
 that lands during a pull may reach a user only at the next pull: that user's

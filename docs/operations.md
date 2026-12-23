@@ -471,7 +471,7 @@ A persistent directory read error can keep the writer from reaching later
 entries. Check the directory and its permissions if failures repeat.
 Where a bucket policy limits `s3:ListBucket` to one namespace, the service
 still maintains the configured namespace and those written through it.
-Run `writer maintain` for the others.
+Run `writer maintain` for each of the others, with a configuration that names it.
 
 ### What a delete leaves, and until when
 
@@ -607,7 +607,9 @@ it. Status reads only a regular file, so it never takes what a pull of a FIFO
 would read: for a FIFO, a missing file or one it cannot parse it says
 `snapshot_unverified`, with the `cause`. The head is written last, so a copy
 that was interrupted is no namespace at all; run the same command again and it
-removes what is left and starts over. A copy that finished fails with
+removes what is left and starts over. After a copy whose process was killed it
+fails with `namespace_deleting` for up to a minute, until the claim of that copy
+has expired. A copy that finished fails with
 `namespace_exists` when run again; run one copy to a destination at a time.
 
 A backup is a scheduled copy into a storage of its own, and its retention is
@@ -663,7 +665,13 @@ What the recovery needs, besides the two configuration files:
 - `identity.hashing_key`: the same in both files.
 - `identity.encryption_key`, when the copy carries sealed snapshots (the
   members a source read, or a directory): the source's opens them and the
-  destination's seals them again. Grants alone need no key. Without a key,
+  destination's seals them again. So a copy is also the way to change the key: give
+  the destination another one. Do not change it in place: a directory pull, a
+  members read, `writer commit` or `writer maintain` can then fail with
+  `encryption_key_rotated` when it opens an existing snapshot. A members read can
+  still seal a new snapshot with the new key, and commits cannot go on with either
+  key then.
+  Grants alone need no key. Without a key,
   a destination configuration with a `permissions = "sync"` source, a snapshot
   or Keycloak directory, or `[writer.serve.admin]` is refused when it is
   loaded, with a configuration error naming `identity.encryption_key`. One
@@ -685,7 +693,7 @@ The sequence, with the backup's configuration `backup.toml` and the copy's
 
 1. `fyrr --config backup.toml writer namespace copy --to-config restored.toml`.
    Its `recovery` names the reads the gate requires. A copy that stopped leaves
-   no namespace: run the same command again.
+   no namespace: run the same command again, a minute later if it was killed.
 2. `fyrr --config restored.toml writer status` lists each read still pending
    under `recovery.pending`, with the reason it waits (table below).
 3. Make each read from `restored.toml`:
@@ -891,7 +899,10 @@ applied), a broken listing chain holds its listings, so that none deletes a
 document; a broken permissions chain
 holds its permissions, content and listings, so no revocation is skipped; a
 broken members chain, while a members envelope of it waits or one does not parse,
-holds everything of its source, so nothing is published past a removal. The
+holds everything of its source, so nothing is published past a removal. While
+permissions wait, members are still published: whoever joins a group of the
+source then reads what the group could read by the last published permissions,
+also documents that it has lost since. The
 other sources go on: the content that waits counts toward the bound of its own source
 only (`content_backpressure`, [writer.commit](reader-writer.md#writercommit)).
 `fyrr writer status` lists it in `blocked_sources`, and the committer logs

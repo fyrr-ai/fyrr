@@ -624,7 +624,7 @@ texts = [
   "`attribute_value_too_large` (a `string` over 4096 bytes)",
   "A list of at most 1024 words of 1–64 bytes",
   "One deadline for every provider call of a search (1ms–300s).",
-  "| `memory_max_bytes` | `2304MiB` | Memory budget for native caches, publication preparation and requests. Must exceed both 128 MiB and `dedup_max_bytes`. |",
+  "| `memory_max_bytes` | `2304MiB` | Memory budget for native caches, publication preparation and requests. Must exceed both 128 MiB and `dedup_max_bytes`.",
   "| `dedup_max_bytes` | `128MiB` | Process-wide limit for [document deduplication](http-api.md#aggregate). At least 4 KiB, rounded down to whole 4 KiB pages. |",
   "The preparation accounting allows each prepared reader 3 bytes per physical Lance row and 1 KiB per data file",
   "`32 MiB + (3 * R + 1024 * F) * (1 + C * (1 + reader_live))` bytes",
