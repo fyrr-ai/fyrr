@@ -67,14 +67,17 @@ class Feed:
     shared: bool = False
     peers: frozenset[str] = frozenset()
     #: Of a shared drive under `sync`: its first user with the highest `rank`,
-    #: and that rank.
+    #: that rank, and whether the feed's user can edit the drive too.
     editor: str = ""
     rank: int = 0
+    edits: bool = False
 
     @property
     def users(self) -> tuple[str, ...]:
-        """Who is asked for a file's permission list, the feed's user last."""
-        return tuple(dict.fromkeys((self.editor or self.subject, self.subject)))
+        """Who is asked for a file's permission list, in this order: a user of the
+        feed who cannot edit the drive would be refused most lists."""
+        users = (self.subject, self.editor or self.subject)
+        return tuple(dict.fromkeys(users if self.edits else reversed(users)))
 
     def asked(self, members: bool) -> str:
         """Stands for what a permission sync could learn of a shared drive:
@@ -199,6 +202,7 @@ def discover(client: Client, scope: Scope, users: Sequence[str], sync: bool) -> 
                             subject=user,
                             drive_id=drive["id"],
                             name=drive.get("name"),
+                            edits=rank(drive) > 0,
                         ),
                     )
                     if rank(drive) > feed.rank:

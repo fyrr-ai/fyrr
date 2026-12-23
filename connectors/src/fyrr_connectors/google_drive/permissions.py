@@ -22,7 +22,7 @@ from .export import clean
 
 PERMISSION_FIELDS = (
     "id,type,emailAddress,domain,allowFileDiscovery,deleted,expirationTime,view,"
-    "permissionDetails(inherited,inheritedFrom)"
+    "permissionDetails(inherited,inheritedFrom,permissionType)"
 )
 #: The principal ID part of a token stays well inside the contract's limit.
 MAX_PRINCIPAL_BYTES = 320
@@ -104,13 +104,16 @@ def readers(
 
 
 def elsewhere(permissions: Iterable[Mapping[str, Any]], drive_id: str | None) -> bool:
-    """Whether nobody has the file as a member of the shared drive `drive_id`. Of a
-    file in it at least the drive's managers have: no folder shuts them out."""
-    return not any(
-        detail.get("inheritedFrom") == drive_id
+    """Whether a list is not that of a file in the shared drive `drive_id`. Such a file is
+    open to members of this drive, at least to its managers, whom no folder shuts out,
+    and to none of another drive: the file may have moved between two pages."""
+    drives = {
+        detail.get("inheritedFrom")
         for permission in permissions
         for detail in permission.get("permissionDetails") or ()
-    )
+        if detail.get("permissionType") == "member"
+    }
+    return drives - {None} != {drive_id}
 
 
 def revision(tokens: Iterable[str], containers: Iterable[str] = ()) -> str:

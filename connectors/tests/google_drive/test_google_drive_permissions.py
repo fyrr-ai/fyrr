@@ -99,9 +99,16 @@ def test_shared_drive_members_stay_off_the_rows() -> None:
         False,
     )
     assert readers([member, guest]) == ([f"usr:{ALICE}", f"usr:{CAROL}"], False)
-    # One member is enough to show that the file is in the drive.
-    assert not elsewhere([guest, member], "drive-eng")
-    assert elsewhere([unstated, guest, from_folder], "drive-eng")
+
+    # A file that left the drive has no member of it, or a later page names another drive.
+    def of(kind: str, item: str | None) -> dict:
+        detail = {"permissionType": kind, "inherited": True, "inheritedFrom": item}
+        return _p("user", BOB, permissionDetails=[detail])
+
+    here, through_folder = of("member", "drive-eng"), of("file", "folder")
+    assert not elsewhere([guest, here, through_folder, of("member", None)], "drive-eng")
+    assert elsewhere([guest, through_folder], "drive-eng")
+    assert elsewhere([here, of("member", "drive-ops")], "drive-eng")
     assert revision(["b", "a"], ["d"]) == revision(["a", "b"], ["d"]) != revision(["a", "b"])
 
 
@@ -368,17 +375,31 @@ def test_a_folder_with_limited_access_is_told_by_who_can_edit_it(
     documents, _ = index.permissions(**scope)
     assert _state(documents) == {"secret": ([f"usr:{ALICE}"], [])}
 
-    # Alice may only view it from now on: nobody in scope can tell its readers.
+    # Both may only view it from now on: nobody in scope can tell its readers.
     drive.unshare("vault", f"p-{ALICE}")
-    drive.share("vault", type="user", emailAddress=ALICE)
+    for user in (ALICE, BOB):
+        drive.share("vault", type="user", emailAddress=user)
     documents, _ = index.permissions(**scope)
     assert _state(documents) == {"secret": ([], [])}
     assert index.permissions(**scope) == ({}, {})
     # A manager can.
     _role(drive, BOB, "organizer")
     documents, _ = index.permissions(**scope)
-    assert _state(documents) == {"secret": ([f"usr:{ALICE}"], [])}
+    viewers = ([f"usr:{ALICE}", f"usr:{BOB}"], [])
+    assert _state(documents) == {"secret": viewers}
     assert index.permissions(**scope) == ({}, {})
+
+    # Alice, who reads the drive, edits it now: Bob is asked only for what she is refused.
+    _role(drive, ALICE, "writer")
+    drive.put("open", b"Body.", drive="drive-eng")
+    drive.touch("secret")
+    drive.requests.clear()
+    documents, _ = index.permissions(**scope)
+    assert _state(documents) == {"open": ([], ["drive-eng"]), "secret": viewers}
+    asked = {
+        (path.split("/")[-2], user) for user, path, _ in drive.requests if "/permissions" in path
+    }
+    assert asked - {("drive-eng", ADMIN)} == {("open", ALICE), ("secret", ALICE), ("secret", BOB)}
 
 
 def test_another_organizations_drive_has_no_members(drive: FakeDrive, index: Index) -> None:

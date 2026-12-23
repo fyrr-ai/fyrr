@@ -63,28 +63,37 @@ def test_a_member_who_joins_after_a_refresh_is_no_direct_reader(drive, index):
     assert "usr:carol@example.com" not in docs["open"].readers
 
 
+@pytest.mark.parametrize("role", ["reader", "writer"])
 @pytest.mark.parametrize(
-    "home, alice, told",
+    "home, alice, told, after",
     [
-        ("b", None, None),
-        ("b", "writer", [ALICE, BOB, "carol@example.com"]),
-        ("b", "reader", []),
-        # Nobody manages this one: the list names no drive at all.
-        ("box", None, None),
-        (None, None, None),
+        ("b", None, None, "/changes"),
+        # Between two pages of the list.
+        ("b", None, None, "/doc/permissions"),
+        ("b", "writer", [ALICE, BOB, "carol@example.com"], "/changes"),
+        ("b", "reader", [], "/changes"),
+        # Bob does not know this one.
+        ("c", "writer", [ALICE], "/changes"),
+        # Nobody manages it: the list of a file in this folder names no drive at all.
+        ("box", None, None, "/changes"),
+        (None, None, None, "/changes"),
     ],
 )
-def test_a_file_that_leaves_has_the_readers_its_feeds_user_is_told(drive, index, home, alice, told):
-    """Alice reads drive `a`. Bob, its manager, is asked for the permission list, but
-    he knows the file's new place too, another drive or his own: no later pass
+def test_a_file_that_leaves_has_the_readers_its_feeds_user_is_told(
+    drive, index, home, alice, told, after, role
+):
+    """Alice reads drive `a`. Bob, its manager, may be asked for the permission list,
+    but he knows the file's new place too, another drive or his own: no later pass
     follows the readers there."""
+    drive.page_size = 1
     for name in ("a", "b"):
         drive.drive(name, name, [BOB])
-    drive.join("a", type="user", emailAddress=ALICE)
+    drive.join("a", role, type="user", emailAddress=ALICE)
     drive.join("b", type="user", emailAddress="carol@example.com")
-    if alice:
-        drive.join("b", alice, type="user", emailAddress=ALICE)
     drive.drive("c", "c", [])
+    to = "c" if home == "box" else home
+    if alice:
+        drive.join(to, alice, type="user", emailAddress=ALICE)
     drive.put("box", drive="c", mime=FOLDER)
     drive.touch("box", limited=True)
     drive.share("box", type="user", emailAddress=BOB, role="writer")
@@ -94,12 +103,11 @@ def test_a_file_that_leaves_has_the_readers_its_feeds_user_is_told(drive, index,
     drive.touch("doc")
 
     def leave() -> None:
-        to = "c" if home == "box" else home
         drive.move("doc", drive=to, owner=None if home else BOB, parent=home)
         if home is None:
             drive.share("doc", type="user", emailAddress=BOB, role="owner")
 
-    drive.after(lambda path, _: path.endswith("/changes"), leave)
+    drive.after(lambda path, _: path.endswith(after), leave)
     docs, _ = index.permissions(**scope)
     assert {name: list(doc.readers) for name, doc in docs.items()} == (
         {} if told is None else {"doc": [f"usr:{user}" for user in told]}

@@ -66,25 +66,30 @@ def file_permissions(
     connector: GoogleDrive, feed: Feed, file_id: str
 ) -> list[dict[str, Any]] | None:
     """The file's complete permission list; None when it vanished since the
-    change was read, empty when a shared drive refuses it to all of the feed's
-    `users`. Any other failed read raises: nothing is derived from it."""
-    refused, manager = False, feed.rank == MANAGER
+    change was read, empty when a shared drive refuses it to the feed's user and
+    no other of its `users` can tell it. Any other failed read raises: nothing is
+    derived from it."""
+    refused = []
     for user in feed.users:
         try:
             listed = listed_permissions(connector, user, file_id)
+            # Of a file that left the drive since the change was read, the editor may
+            # know the new place, but no later pass follows it here: only what the
+            # feed's user is told counts.
             if user == feed.subject or not elsewhere(listed, feed.drive_id):
                 return listed
-            # The file may have left the drive since the change was read. The editor may
-            # know the new place, but no later pass follows it here: only what the feed's
-            # user is told counts.
-            manager = False
         except ApiError as error:
-            refused = error.status == 403 and error.reason == "insufficientFilePermissions"
-            if error.transient or not (error.status == 404 or (refused and feed.drive_id)):
+            refusal = error.status == 403 and error.reason == "insufficientFilePermissions"
+            if error.transient or not (error.status == 404 or (refusal and feed.drive_id)):
                 raise
-            if refused and user == feed.subject and manager:
-                raise  # A manager sees every list: the next read asks who is one then.
-    return [] if refused else None
+            if refusal:
+                refused.append(user)
+            elif user == feed.subject:
+                return None
+    if feed.rank == MANAGER and feed.editor in refused:
+        # A manager sees every list: the next read asks who is one then.
+        raise ApiError(403, "insufficientFilePermissions")
+    return []
 
 
 def confirm_editor(connector: GoogleDrive, feed: Feed) -> None:
