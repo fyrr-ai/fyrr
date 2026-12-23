@@ -104,6 +104,14 @@ def test_a_file_that_keeps_an_older_time_is_sent(root: Path, monkeypatch) -> Non
         patch.setattr(connector, "_files", lambda: listed)
         restored.rename(root / "renamed.md")
         assert sent() == [("upsert", "manuals/restore.md", cursor)]
+        # Nor does a directory in the place of a file, or a file in that of a directory.
+        restored.mkdir()
+        (root / "manuals").rename(root / "moved")
+        (root / "manuals").touch()
+        assert sent() == []
+    restored.rmdir()
+    (root / "manuals").unlink()
+    (root / "moved").rename(root / "manuals")
     (root / "renamed.md").rename(restored)
     # Without text there is something to delete only if fyrr has the document.
     for path in (restored, root / "manuals" / "restore.md"):

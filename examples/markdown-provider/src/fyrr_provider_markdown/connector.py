@@ -291,7 +291,7 @@ class MarkdownConnector(Connector[Settings, Scope]):
                 continue
             try:
                 change = self._document(relative, path, uri)
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
                 continue
             if older and known.get(relative) == change.source_revision:
                 continue
