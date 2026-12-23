@@ -123,9 +123,16 @@ and a writer that runs on its own.
 
 ## Downloadable binaries
 
-Download `fyrr` (and `fyrr-reader`) for your platform and run it: the
-binaries are dynamically linked Linux executables for x86-64
-(`linux-x86_64`) and 64-bit ARM (`linux-aarch64`), and need nothing but the
+A release has `fyrr` and `fyrr-reader` for x86-64 (`linux-x86_64`) and 64-bit
+ARM (`linux-aarch64`). Download the file for your platform and `SHA256SUMS`,
+check it and install it as `fyrr`:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+sudo install -m 0755 'fyrr-<version>-linux-x86_64' /usr/local/bin/fyrr
+```
+
+The binaries are dynamically linked Linux executables and need nothing but the
 system C library. Neither contains a connector or a Python interpreter, so
 `fyrr --version`, `fyrr reader serve`, `fyrr config check` for a
 configuration without sources and every other command that does not run a
@@ -140,7 +147,8 @@ all required libraries must also be available.
 To sync from a source, install the connector SDK into a Python virtual
 environment and let `fyrr` find it. This fyrr needs the SDK wheel of its
 own release, which ships next to the binaries
-(`fyrr_connectors-<version>-py3-none-any.whl`). Install that wheel, not the
+(`fyrr_connectors-<version>-py3-none-any.whl`, with the version of the SDK).
+Install that wheel, not the
 package from the index (the host refuses an SDK that speaks another
 provider-host protocol), with the extras of the provider types you use:
 
