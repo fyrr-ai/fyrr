@@ -31,7 +31,9 @@
   main img { display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
   #how .buttons { margin-top: 40px; }
   .cols { display: grid; grid-template-columns: repeat(var(--n, 3), minmax(0, 1fr)); gap: 40px 24px; }
-  .cols img { width: 384px; height: auto; margin-bottom: 24px; }
+  .strip img { width: calc(100% + 24px); height: 132px; margin-bottom: 28px; object-fit: cover; object-position: left; }   /* one picture across the gaps of the columns; narrow columns cut open sea */
+  .strip li:last-child img { width: 100%; }
+  .scene { width: 100%; max-width: 560px; height: 132px; margin-bottom: 20px; object-fit: cover; object-position: left; }
   .cols h3 { font-size: 22px; line-height: 28px; font-weight: 500; letter-spacing: -.02em; }
   .cols p { max-width: 40ch; margin-top: 6px; font-size: 17px; line-height: 26px; color: var(--fg-muted); text-wrap: pretty; }
   .after { max-width: 80ch; margin-top: 40px; font-size: 17px; line-height: 26px; color: var(--fg-muted); text-wrap: pretty; }
@@ -54,33 +56,31 @@
   .access caption { padding-bottom: 24px; text-align: left; font-size: 20px; line-height: 28px; color: var(--fg-muted); }
   .access caption q { color: var(--fg); }
   .access :is(th, td) { padding: 14px 16px 14px 0; border-top: 1px solid var(--line); text-align: left; vertical-align: middle; font-weight: 400; }
-  .access thead th { padding-top: 0; border: 0; vertical-align: bottom; font-weight: 500; }
+  .access thead th { padding: 0 0 14px; border: 0; vertical-align: bottom; font-weight: 500; }
   .access th:first-child { width: 40%; }
   .access small { display: block; font-size: 15px; line-height: 22px; font-weight: 400; color: var(--fg-muted); }
-  .access thead img { width: 64px; height: 64px; margin-bottom: 12px; }
+  .access thead img { width: 100%; height: 80px; margin-bottom: 12px; object-fit: cover; object-position: left; }
   .access td { color: var(--yellow); }
   .access td img { display: inline-block; width: 32px; height: 32px; margin: 0 8px 0 -6px; vertical-align: middle; }
   .access .no { color: var(--fg-dim); }
 
   /* ===== coding agents: text beside an example ===== */
-  .split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 80px; align-items: center; }
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) 560px; gap: 72px; align-items: center; }
   .split p + p { margin-top: 16px; }
-  .trace li { display: grid; grid-template-columns: 56px minmax(0, 1fr); padding: 16px 0; font-size: 20px; line-height: 26px; letter-spacing: -.02em; }
-  .trace img { grid-row: span 2; width: 32px; height: 32px; margin-top: 8px; }
-  .trace small { font-size: 16px; line-height: 24px; letter-spacing: 0; color: var(--fg-muted); }
+  .trace li { padding: 10px 0; font-size: 20px; line-height: 26px; letter-spacing: -.02em; }
+  .trace small { display: block; font-size: 16px; line-height: 24px; letter-spacing: 0; color: var(--fg-muted); }
 
   /* ===== connectors ===== */
   .apps li { font-size: 16px; line-height: 28px; color: var(--fg-dim); }
   .apps h3 { margin-bottom: 8px; font-size: 16px; color: var(--fg-muted); }
   .apps .on { color: var(--fg); }
 
-  @media (max-width: 1279px) { .cols img { width: 100%; } }
+  @media (max-width: 1199px) { .split { grid-template-columns: minmax(0, 1fr); gap: 40px; } }
   @media (max-width: 991px) {
     .cols { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .pics { grid-template-columns: minmax(0, 1fr); }
-    .pics li { display: grid; grid-template-columns: 256px minmax(0, 1fr); column-gap: 32px; align-content: start; grid-template-rows: auto 1fr; }
-    .pics img { grid-row: span 2; margin: 0; }
-    .split { grid-template-columns: minmax(0, 1fr); gap: 40px; }
+    .strip { grid-template-columns: minmax(0, 1fr); }
+    .strip li { display: grid; grid-template-columns: 336px minmax(0, 1fr); column-gap: 32px; align-content: start; grid-template-rows: auto 1fr; }
+    .strip li img, .strip li:last-child img { grid-row: span 2; width: 100%; margin: 0; }
   }
   @media (max-width: 640px) {
     .caption { font-size: 24px; }
@@ -88,9 +88,9 @@
     .scale { display: none; }
     .cols:not(.apps) { grid-template-columns: minmax(0, 1fr); }
     .cols { gap: 28px 20px; }
-    .pics { gap: 48px; }
-    .pics li { display: block; }
-    .pics img { width: 100%; margin-bottom: 20px; }
+    .strip { gap: 40px; }
+    .strip li { display: block; }
+    .strip li img { max-width: 384px; margin-bottom: 20px; }
     .blue { padding-block: 64px; }
     .after { margin-top: 28px; }
     .access { margin-bottom: 40px; font-size: 15px; line-height: 20px; }
@@ -129,10 +129,10 @@
     <div class="head">
       <h2 class="title">Ask the whole company.<br>Without asking the whole company.</h2>
     </div>
-    <ol class="cols pics">
-      <li><img src="/art/apps.png" width="192" height="104" alt=""><h3>1. Connect your apps</h3><p>fyrr copies your chats, tickets, docs and code, and the rules for who may read them. It syncs again on the schedule you set.</p></li>
-      <li><img src="/art/bucket.png" width="192" height="104" alt=""><h3>2. Keep it in one bucket</h3><p>Text, search index and access rules are files in your own S3 bucket. A folder on your computer works too.</p></li>
-      <li><img src="/art/ask.png" width="192" height="104" alt=""><h3>3. Ask in the AI app you use</h3><p>Claude, Cursor or your own agent searches fyrr over MCP and answers from your documents.</p></li>
+    <ol class="cols strip">
+      <li><img src="/art/how-1.png" width="204" height="66" alt=""><h3>1. Connect your apps</h3><p>fyrr copies your chats, tickets, docs and code, and the rules for who may read them. It syncs again on the schedule you set.</p></li>
+      <li><img src="/art/how-2.png" width="204" height="66" alt=""><h3>2. Keep it in one bucket</h3><p>Text, search index and access rules are files in your own S3 bucket. A folder on your computer works too.</p></li>
+      <li><img src="/art/how-3.png" width="192" height="66" alt=""><h3>3. Ask in the AI app you use</h3><p>Claude, Cursor or your own agent searches fyrr over MCP and answers from your documents.</p></li>
     </ol>
     <div class="buttons">
       <a href="/docs/quickstart" class="btn btn--primary">Run the quickstart</a>
@@ -166,7 +166,7 @@
     </div>
     <table class="access">
       <caption>Example: <q>Why did we stop retrying failed payments?</q></caption>
-      <thead><tr><th scope="col">Document</th><th scope="col"><img src="/art/ada.png" width="32" height="32" alt="">Ada<small>Engineer</small></th><th scope="col"><img src="/art/grace.png" width="32" height="32" alt="">Grace<small>Finance</small></th><th scope="col"><img src="/art/agent.png" width="32" height="32" alt="">AI agent<small>Fixes bugs</small></th></tr></thead>
+      <thead><tr><th scope="col">Document</th><th scope="col"><img src="/art/ada.png" width="120" height="40" alt="">Ada<small>Engineer</small></th><th scope="col"><img src="/art/grace.png" width="120" height="40" alt="">Grace<small>Finance</small></th><th scope="col"><img src="/art/agent.png" width="120" height="40" alt="">AI agent<small>Fixes bugs</small></th></tr></thead>
       <tbody>
         <tr><th scope="row">Jira ticket<small>Card charged twice after a timeout</small></th><td><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td><img src="/art/found.png" width="16" height="16" alt="">Found</td></tr>
         <tr><th scope="row">GitHub pull request<small>Retry only when the bank says no</small></th><td><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td><img src="/art/found.png" width="16" height="16" alt="">Found</td></tr>
@@ -191,12 +191,15 @@
       <p class="sub">Run as many agents as you like. Each one searches the bucket directly, so there is no server to grow.</p>
       <p class="after"><a href="/docs/software-factory">Set it up for your agents</a></p>
     </div>
-    <ol class="trace">
-      <li><img src="/art/ticket.png" width="16" height="16" alt="">Gets a ticket<small>Card charged twice after a timeout</small></li>
-      <li><img src="/art/search.png" width="16" height="16" alt="">Searches fyrr<small>&ldquo;card charged twice after a timeout&rdquo;</small></li>
-      <li><img src="/art/found.png" width="16" height="16" alt="">Finds what was already decided<small>Pull request 1881: Retry only when the bank says no</small></li>
-      <li><img src="/art/fix.png" width="16" height="16" alt="">Writes the right fix<small>payments/retry.rs</small></li>
-    </ol>
+    <div>
+      <img class="scene" src="/art/agents.png" width="280" height="66" alt="">
+      <ol class="trace">
+        <li>1. Gets a ticket<small>Card charged twice after a timeout</small></li>
+        <li>2. Searches fyrr<small>&ldquo;card charged twice after a timeout&rdquo;</small></li>
+        <li>3. Finds what was already decided<small>Pull request 1881: Retry only when the bank says no</small></li>
+        <li>4. Writes the right fix<small>payments/retry.rs</small></li>
+      </ol>
+    </div>
   </div>
 </section>
 
@@ -206,10 +209,10 @@
       <h2 class="title">No database. Just a bucket.</h2>
       <p class="sub">No search cluster and no queue either. The sync job runs on any Linux machine you have.</p>
     </div>
-    <ul class="cols pics">
-      <li><img src="/art/you.png" width="192" height="84" alt=""><h3>Just you: no server</h3><p>Your notes, files and repos in a local folder, searched by your own agent.</p></li>
-      <li><img src="/art/team.png" width="192" height="84" alt=""><h3>Your team: no server</h3><p>One shared bucket. Whoever can open the bucket can read all of it, so share only what the team may see.</p></li>
-      <li><img src="/art/company.png" width="192" height="84" alt=""><h3>The company: one server</h3><p>It sits behind your company login and gives each person only what they may read.</p></li>
+    <ul class="cols strip">
+      <li><img src="/art/run-1.png" width="204" height="66" alt=""><h3>Just you: no server</h3><p>Your notes, files and repos in a local folder, searched by your own agent.</p></li>
+      <li><img src="/art/run-2.png" width="204" height="66" alt=""><h3>Your team: no server</h3><p>One shared bucket. Whoever can open the bucket can read all of it, so share only what the team may see.</p></li>
+      <li><img src="/art/run-3.png" width="192" height="66" alt=""><h3>The company: one server</h3><p>It sits behind your company login and gives each person only what they may read.</p></li>
     </ul>
     <p class="after"><a href="/docs/deployment">How to deploy fyrr</a></p>
   </div>
