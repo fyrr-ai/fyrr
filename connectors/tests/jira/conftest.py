@@ -8,9 +8,10 @@ def jira(monkeypatch):
     from fyrr_connectors.jira import client
 
     world = FakeJira()
-    original = client.session
+    original, monotonic = client.session, client.time.monotonic
     monkeypatch.setattr(client, "session", lambda: world.attach(original()))
     monkeypatch.setattr(client.time, "sleep", world.sleeps.append)
+    monkeypatch.setattr(client.time, "monotonic", lambda: monotonic() + sum(world.sleeps))
     monkeypatch.setenv("FYRR_TEST_JIRA_TOKEN", world.token)
     return world
 

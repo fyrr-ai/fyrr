@@ -36,13 +36,17 @@ class Cursor:
     updated: int = 0
     marker: int = 0
     step: int = 0
+    #: When the unfinished pass began. An earlier build also left a time here that means nothing.
     start: int = 0
     full: int = 0
     policies: str = ""
     holder_types: str = ""
+    #: The last issue the unfinished pass handed over; 0, and not written, when there is none.
+    position: int = 0
 
     def encode(self):
-        value = json.dumps(self.__dict__, sort_keys=True, separators=(",", ":"))
+        body = {key: value for key, value in self.__dict__.items() if value or key != "position"}
+        value = json.dumps(body, sort_keys=True, separators=(",", ":"))
         if len(value.encode()) > MAX_CURSOR_BYTES:
             raise ValueError("jira_cursor_limit")
         return value
@@ -58,12 +62,14 @@ class Cursor:
             body = json.loads(value)
         except (ValueError, TypeError):
             raise ValueError("jira_cursor_invalid") from None
+        if isinstance(body, dict):
+            body.setdefault("position", 0)
         if (
             not isinstance(body, dict)
             or set(body) != set(cls(key).__dict__)
             or any(
                 type(body[k]) is not int or not 0 <= body[k] < 10**18
-                for k in ("updated", "marker", "step", "start", "full")
+                for k in ("updated", "marker", "step", "start", "full", "position")
             )
             or not isinstance(body["scope"], str)
             or not isinstance(body["policies"], str)
@@ -80,14 +86,14 @@ class Cursor:
 
 
 def rotation(ids, marker, elapsed):
+    """The share of `ids` that is due after `elapsed` seconds, all of them in 12
+    hours, in the order that starts behind `marker`."""
     ids = sorted(ids)
     if not ids:
-        return [], 0, True
+        return []
     budget = min(len(ids), max(1, (len(ids) * max(1, elapsed) + 43199) // 43200))
     after = [v for v in ids if v > marker]
-    ordered = after + [v for v in ids if v <= marker]
-    selected = ordered[:budget]
-    return selected, selected[-1], budget == len(ids) or len(after) <= budget
+    return (after + [v for v in ids if v <= marker])[:budget]
 
 
 class BindingRevisionLimit(ValueError):

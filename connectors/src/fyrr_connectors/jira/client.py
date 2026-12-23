@@ -1,5 +1,10 @@
-"""Bounded serial REST with native token discovery and checked full snapshots."""
+"""Bounded REST with native token discovery and checked full snapshots. The threads
+of a run share one client: each has its session, a rate limit holds all of them, and
+for a while after it they send one request at a time."""
 
+import math
+import threading
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
@@ -17,6 +22,16 @@ class ApiError(_http.ApiError):
         return self.status == 404
 
 
+#: Seconds after a rate limit in which one request at a time is sent. A limit that is
+#: back within as many seconds after them keeps it so until the run ends.
+ALONE_SECONDS = 60
+RETRY = _http.RetryPolicy(jitter=True, status_errors=((401, "auth_failure"),))
+
+
+class Limited(Exception):
+    """A request that has to go alone."""
+
+
 class Client:
     def __init__(self, settings):
         self.settings = settings
@@ -25,10 +40,44 @@ class Client:
             if settings.api_endpoint
             else "https://api.atlassian.com/ex/jira/" + settings.cloud_id
         )
-        self.session = session()
+        self.sessions = threading.local()
         self.token = settings.api_token.reveal()
         self.now = int(datetime.now(UTC).timestamp())
-        self.rate_wait = 0.0
+        #: How many requests are on their way, and whether that is one that goes alone.
+        self.gate = threading.Condition()
+        self.flying, self.single = 0, False
+        #: Instants of the monotonic clock: no request starts before the first, and up to
+        #: the second each goes alone.
+        self.resume = self.alone = -math.inf
+
+    def _pause(self, seconds):
+        with self.gate:
+            now = time.monotonic()
+            self.resume = max(self.resume, now + seconds)
+            back = self.alone <= now < self.alone + ALONE_SECONDS
+            self.alone = math.inf if back else max(self.alone, self.resume + ALONE_SECONDS)
+
+    @contextmanager
+    def _turn(self):
+        """Lets a request through and says whether it goes alone. Then no other one is on
+        its way until it is through: they would use up the limit that it waits for, and
+        could still be told to wait longer."""
+        with self.gate:
+            self.gate.wait_for(
+                lambda: not self.flying or (not self.single and time.monotonic() >= self.alone)
+            )
+            alone = self.single = time.monotonic() < self.alone
+            self.flying += 1
+        try:
+            if alone and (wait := self.resume - time.monotonic()) > 0:
+                if wait > RETRY.budget:
+                    raise ApiError("rate_wait_budget")
+                time.sleep(wait)
+            yield alone
+        finally:
+            with self.gate:
+                self.flying -= 1
+                self.gate.notify_all()
 
     def call(self, path, *, method="GET", params=None, body=None, public=False):
         if not path.startswith("/") or ".." in path or "?" in path or "#" in path:
@@ -38,18 +87,22 @@ class Client:
             if public
             else self.origin + "/rest/api/3" + path
         )
-        wait, self.rate_wait = self.rate_wait, 0
+        while True:
+            with self._turn() as alone:
+                try:
+                    return self._call(method, url, params, body, public, alone)
+                except Limited:
+                    pass
 
-        return self._call(method, url, params, body, public, _initial_wait=wait)
-
-    @_http.retry(
-        _http.RetryPolicy(jitter=True, status_errors=((401, "auth_failure"),)),
-        lambda: ApiError("transport_failure"),
-        lambda: ApiError("rate_wait_budget"),
-    )
-    def _call(self, method, url, params, body, public, *, _retry):
+    @_http.retry(RETRY, lambda: ApiError("transport_failure"), lambda: ApiError("rate_wait_budget"))
+    def _call(self, method, url, params, body, public, alone, *, _retry):
+        if not alone and time.monotonic() < self.alone:
+            raise Limited
+        if not hasattr(self.sessions, "opened"):
+            self.sessions.opened = session()
+        token = None if public else self.token
         with _http.response(
-            self.session, method, url, None if public else self.token, params=params, json=body
+            self.sessions.opened, method, url, token, params=params, json=body
         ) as response:
             body = _http.json_response(
                 response,
@@ -59,7 +112,12 @@ class Client:
                 lambda status, code: ApiError(code, status),
             )
             if isinstance(body, _http.Retry):
+                if body.wait is not None:
+                    self._pause(body.wait)
+                    if not alone:
+                        raise Limited
                 return body
+            now = self.now
             if response.headers.get("Date"):
                 try:
                     clock = parsedate_to_datetime(response.headers["Date"])
@@ -67,7 +125,7 @@ class Client:
                     raise ApiError("clock_header_invalid") from None
                 if clock.tzinfo is None:
                     raise ApiError("clock_header_invalid")
-                self.now = int(clock.timestamp())
+                now = self.now = int(clock.timestamp())
             if response.headers.get("X-RateLimit-Remaining") == "0":
                 try:
                     reset = datetime.fromisoformat(
@@ -75,7 +133,7 @@ class Client:
                     )
                     if reset.tzinfo is None:
                         raise ValueError
-                    self.rate_wait = max(0, reset.timestamp() - self.now)
+                    self._pause(max(0, reset.timestamp() - now))
                 except (KeyError, ValueError):
                     raise ApiError("rate_header_invalid") from None
             return body

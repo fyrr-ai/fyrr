@@ -4,6 +4,7 @@ import copy
 import json
 import re
 import sys
+import threading
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from pathlib import Path
@@ -33,6 +34,7 @@ class FakeJira:
         self.page_size = 2
         self.requests = []
         self.sleeps = []
+        self.guard = threading.Lock()
         self.hooks = []
         self.faults = []
         self.projects = {}
@@ -338,7 +340,12 @@ class FakeJira:
             )
         raise KeyError
 
-    def handle(self, method, url, params, body, auth):
+    def handle(self, *request):
+        # One request at a time: the connector's readers ask at once.
+        with self.guard:
+            return self.respond(*request)
+
+    def respond(self, method, url, params, body, auth):
         path = urlsplit(url).path
         if "/rest/api/3" in path:
             path = path.split("/rest/api/3", 1)[1]

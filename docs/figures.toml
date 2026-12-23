@@ -396,6 +396,10 @@ texts = [
   "Bounded JQL (8 KiB), IDs, lists, document depth and response sizes.",
 ]
 
+[[example]]
+doc = "docs/connectors/jira.md"
+texts = ["At 200 ms a request,"]
+
 [[limit]]
 doc = "docs/connectors/notion.md"
 texts = ["Responses stop at 16 MiB, lists at 10,000 pages of up to 100 entries"]

@@ -114,7 +114,18 @@ key changes, project renames and moves keep their identity.
 - Issues are discovered through the enhanced search API ordered by ID
   with a two-minute `updated` overlap and a full rescan every 12 hours; comment edits and deletions that do not touch
   the parent are caught by a rotation over published issues targeting 12
-  hours. A project that leaves the scope, is archived or deleted loses its
+  hours. Changed issues are read before the rotation's share.
+- A content sync that is stopped, by `--timeout` for example, goes on where it
+  was: each batch carries the ID of the last issue handed over, or the place
+  of the rotation. While nothing changed, that place is saved once a minute. An
+  issue that returned behind it is read first. One that changed behind it is
+  read again at the end, and so is one with restricted comments. Another change
+  that does not touch `updated` is left to the rotation. During a full rescan of
+  a large source new issues, which have the highest IDs, arrive last.
+  While a sync is unfinished, a fyrr older than this behavior refuses its
+  cursor (`jira_cursor_invalid`): after such a downgrade run
+  `fyrr writer sync <source> --kind content --full`.
+- A project that leaves the scope, is archived or deleted loses its
   grants and its documents at the next complete listing. The same holds for
   one the account may no longer browse. The other projects go on. Take a
   deleted project out of `scope.projects`: Jira answers for it as for a wrong
@@ -190,9 +201,20 @@ directory call is made.
   project or JQL scope within that bound; split larger scopes into separate
   sources. A source above the limit cannot complete reconciliation, so its
   listing never authorizes deletions.
-- Serial requests honoring 429 `Retry-After` and the rate-limit headers;
-  six attempts with bounded backoff per request. No writes, webhooks or
+- Up to eight issues are read at once. A 429 `Retry-After` or a used-up
+  rate-limit header holds all requests of the run, which are then sent one at a
+  time for a minute, or until the run ends if the limit is back within the next
+  minute; six attempts with bounded backoff per request. No writes, webhooks or
   audit-log dependency.
+- An issue takes four requests, six with `scope.jql`. At 200 ms a request,
+  1,000 issues take about two minutes, three with `scope.jql`. A content sync
+  may take several runs. A permissions read may not: it is published as a whole
+  or not at all, and reads every issue the first time and every 12 hours. The
+  default `--timeout` of 10 minutes is enough for about 5,000 issues. For a
+  larger source give `fyrr writer sync` or `fyrr writer serve` a `--timeout` of
+  two minutes for each 1,000 issues, or three. The first members read takes as
+  long as a permissions read; later ones read only issues that are not in the
+  index, changed ones and the rotation's share.
 - Bounded JQL (8 KiB), IDs, lists, document depth and response sizes.
   Offset-paged catalogs (comments, users, members) are read as one checked
   snapshot and reread once on movement; instability fails the pass.
