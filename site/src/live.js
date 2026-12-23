@@ -112,4 +112,5 @@
   }
 
   global.startLive = startLive;
+  global.drawShip = (ctx, x, y, flip) => sprite(ctx, SHIP, x, y, flip);
 })(window);

@@ -8,6 +8,9 @@
 <meta property="og:description" content="Blazing-fast, serverless context layer for software factories and AI agents. No database. Just a bucket.">
 <style>
 /*BASE*/
+  @font-face { font-family: Familjen; src: url(/fonts/familjen.woff2) format('woff2'); font-weight: 400 700; font-display: swap; }
+  :root { --font: Familjen, GeistSans, "Geist Fallback", sans-serif; }
+
   /* ===== hero: the chart fills the first screen ===== */
   .hero-wrapper { position: relative; overflow: hidden; }
   .under { position: absolute; inset: 0; overflow: hidden; background: var(--paper); }
@@ -17,153 +20,182 @@
   .hero-row { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; }
   .hero-text { padding: 8px 12px 10px; background: var(--paper); pointer-events: auto; animation: rise 1s .9s cubic-bezier(.2, .7, .2, 1) both; }
   .caption { font-size: 32px; line-height: 1.19; font-weight: 400; letter-spacing: -.04em; text-wrap: balance; }
-  .hero-text .sub { max-width: none; margin-top: 2px; font-size: 16px; line-height: 24px; letter-spacing: -.01em; }
   .scale { flex: none; display: flex; flex-flow: column; gap: 6px; min-width: 132px; padding: 10px 12px 8px; background: var(--paper); }
   .scale-bar { display: flex; height: 4px; border: 1px solid var(--fg); }
   .scale-bar i { flex: 1; }
   .scale-bar i:nth-child(odd) { background: var(--fg); }
   .scale-labels { display: flex; justify-content: space-between; font-size: 11px; line-height: 1; letter-spacing: .02em; }
   .scale-title { font-size: 11px; line-height: 1; text-transform: uppercase; letter-spacing: .08em; }
+  @media (max-width: 640px) { .caption { font-size: 24px; } .scale { display: none; } }
+  @media (prefers-reduced-motion: reduce) { .hero-text { animation: none; } }
 
-  /* ===== the pictures: pixel art in the inks and the grain of the map, 2 CSS px per pixel ===== */
-  main .wrap { max-width: 1200px; margin-left: round(down, max(0px, 50% - 600px), 1px); }   /* never starts on half a pixel */
-  main .title { font-size: clamp(40px, 5vw, 68px); font-weight: 500; }
-  main .split .title { font-size: clamp(40px, 4.4vw, 56px); }
-  @media (max-width: 640px) { main .title, main .split .title { font-size: min(8.5vw, 40px); } }
-  main .sub { max-width: 64ch; text-wrap: pretty; }
-  main img { display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
-  .cols { display: grid; grid-template-columns: repeat(var(--n, 3), minmax(0, 1fr)); gap: 40px 24px; }
-  .strip img { width: calc(100% + 24px); height: 132px; margin-bottom: 28px; object-fit: cover; object-position: left; }   /* one picture across the gaps of the columns; narrow columns cut open sea */
-  .strip li:last-child img { width: 100%; max-width: 384px; }
-  @media (min-width: 992px) { .strip { grid-template-columns: repeat(2, round(down, (100% - 47px) / 3, 16px)) minmax(0, 1fr); } }   /* the grain of the sea repeats every 16 px, so it runs on from one picture to the next */
-  .scene { width: 100%; max-width: 560px; height: 132px; margin-bottom: 20px; object-fit: cover; object-position: left; }
-  .cols h3 { font-size: 22px; line-height: 28px; font-weight: 500; letter-spacing: -.02em; }
-  .cols p { max-width: 40ch; margin-top: 6px; font-size: 17px; line-height: 26px; color: var(--fg-muted); text-wrap: pretty; }
-  .after { max-width: 80ch; margin-top: 40px; font-size: 17px; line-height: 26px; color: var(--fg-muted); text-wrap: pretty; }
-  .after a, .sub a { color: var(--fg); text-decoration: underline; text-underline-offset: 3px; }
+  /* ===== a screen: one topic, as high as the window ===== */
+  .screen { position: relative; display: flex; flex-direction: column; justify-content: center; min-height: 100vh; min-height: 100svh; padding: 88px max(40px, calc(50vw - 640px)); overflow: clip; background: #000; color: #fff; font-weight: 500; letter-spacing: -.01em; }
+  .screen > canvas { position: absolute; left: 0; image-rendering: pixelated; image-rendering: crisp-edges; }   /* a coast, drawn by coast.js */
+  .screen > :not(canvas) { position: relative; }
+  .screen .top { top: 0; }
+  .screen .bottom { bottom: 0; }
+  .screen h2, #start .title { font-size: 48px; line-height: 1.2; font-weight: 600; letter-spacing: -.035em; }
+  .screen h2 span { display: block; color: #7f7f84; }
+  .face { display: block; flex: none; image-rendering: pixelated; image-rendering: crisp-edges; }
+  #start { --gutter: max(40px, calc(50vw - 640px)); }
+  #start .wrap { max-width: 1280px; }
+  @media (max-width: 1240px), (max-height: 800px) { .screen h2, #start .title { font-size: 44px; } }
+  @media (max-width: 860px) { .screen { padding-inline: 20px; } .screen h2, #start .title { font-size: min(34px, 8.8vw); } #start { --gutter: 20px; } }
 
-  /* ===== what fyrr does: only words, a rest between the map and the blue screen ===== */
-  #how { padding-block: 160px; }
-  #how .sub { max-width: none; }
-  .steps { margin-top: 88px; }
-  .steps li { padding-top: 20px; border-top: 1px solid var(--line); }
-  #how .buttons { margin-top: 48px; }
-  @media (max-width: 991px) { #how { padding-block: 112px; } .steps { margin-top: 56px; } }
+  /* ===== what fyrr is: white says what, grey says how, yellow is the result ===== */
+  .say { padding-bottom: 200px; }
+  .say p { max-width: 960px; font-size: 48px; line-height: 1.2; font-weight: 600; letter-spacing: -.035em; color: #f5f5f5; }
+  .say p > span { color: #7f7f84; }
+  .say p > b { font-weight: 600; white-space: nowrap; color: var(--yellow); }
+  .marks { position: relative; top: .01em; display: inline-flex; align-items: center; height: 1.16em; margin: 0 .04em 0 .02em; vertical-align: top; letter-spacing: 0; }
+  .marks > * { display: flex; align-items: center; justify-content: center; width: .98em; height: .98em; margin-left: -.17em; border: 1px solid #3a3a3d; border-radius: 50%; background: #161618; font-style: normal; }
+  .marks > :first-child { margin-left: 0; }
+  .marks img { width: .5em; height: .5em; }
+  .marks small { font-size: .36em; line-height: 1; letter-spacing: -.02em; color: #f5f5f5; }
+  @media (max-width: 1240px) { .say p { font-size: 44px; } }
+  @media (max-width: 860px) { .say { padding-block: 72px 176px; } .say p { font-size: min(34px, 8.8vw); } }
 
-  /* ===== the comparison: a full screen in the blue of the sea, one square is what fyrr needs ===== */
-  .blue { padding-block: 72px; display: flex; align-items: center; min-height: 100vh; min-height: 100svh; background: #1c34c8; color: #fff; --fg: #fff; --fg-muted: #d5dbff; --fg-dim: #b9c3ff; }
-  .blue .wrap { width: 100%; }
-  .blue .sub { max-width: none; }
-  .blue .cols h3 { padding-bottom: 12px; border-bottom: 1px solid #5f74e6; }
-  .blue .cols p { margin-top: 20px; font-size: 15px; line-height: 22px; }
-  .squares li { display: flex; flex-wrap: wrap; justify-content: space-between; margin-top: 16px; font-size: 18px; line-height: 24px; letter-spacing: -.01em; }
-  .squares b { font-weight: 400; }
-  .squares canvas { display: block; width: 100%; height: 12px; margin-top: 4px; color: #fff; image-rendering: pixelated; image-rendering: crisp-edges; }
-  .squares .is-fyrr, .squares .is-fyrr canvas { color: var(--yellow); }
-  .blue .after { max-width: 96ch; margin-top: 48px; }
-
-  /* ===== who sees what ===== */
-  .access { width: 100%; margin-bottom: 56px; border-collapse: collapse; table-layout: fixed; font-size: 18px; line-height: 26px; }
-  .access caption { padding-bottom: 24px; text-align: left; font-size: 20px; line-height: 28px; color: var(--fg-muted); }
-  .access caption q { color: var(--fg); }
-  .access :is(th, td) { padding: 14px 16px 14px 0; border-top: 1px solid var(--line); text-align: left; vertical-align: middle; font-weight: 400; }
-  .access thead th { padding: 0 0 14px; border: 0; vertical-align: bottom; font-weight: 500; }
-  .access th:first-child { width: 40%; }
-  .access small { display: block; font-size: 15px; line-height: 22px; font-weight: 400; color: var(--fg-muted); }
-  .access thead img { width: 100%; height: 80px; margin-bottom: 12px; object-fit: cover; object-position: left; }
-  .access td { color: var(--yellow); }
-  .access td img { display: inline-block; width: 32px; height: 32px; margin: 0 8px 0 -6px; vertical-align: middle; }
-  .access .no { color: var(--fg-dim); }
-
-  /* ===== coding agents: text beside an example ===== */
-  .split { display: grid; grid-template-columns: minmax(0, 1fr) 560px; gap: 72px; align-items: center; }
-  .split p + p { margin-top: 16px; }
-  .trace li { padding: 10px 0; font-size: 20px; line-height: 26px; letter-spacing: -.02em; }
-  .trace small { display: block; font-size: 16px; line-height: 24px; letter-spacing: 0; color: var(--fg-muted); }
-
-  /* ===== the parts of the system: everything sits on the 2 px grid of the map. A dotted line has a dot every 6 px,
-     and the sizes below put a dot on every corner and crossing; round() keeps that true at every width ===== */
-  .arch { --dot: #6a6a6a; --card: #4a4a4a; --node: 190px; --dots-x: linear-gradient(90deg, var(--dot) 2px, transparent 0); --dots-y: linear-gradient(var(--dot) 2px, transparent 0);
-    position: relative; display: grid; grid-template: 26px 142px 26px / 170px var(--node) minmax(0, 1fr) var(--node) 170px; column-gap: 50px; align-items: center; width: 100%; width: round(down, 100%, 12px); padding: 8px 0 82px; font-size: 16px; line-height: 20px; letter-spacing: -.01em; }
-  .arch small { display: block; font-size: 13px; line-height: 18px; letter-spacing: 0; color: var(--fg-muted); }
-  .arch-box, .arch-bucket { position: relative; grid-row: 2; }
-  .arch-zone { position: absolute; inset: 8px 194px auto; height: 194px; background: var(--dots-x) 0 0 / 6px 2px repeat-x, var(--dots-x) 0 100% / 6px 2px repeat-x, var(--dots-y) 0 0 / 2px 6px repeat-y, var(--dots-y) 100% 0 / 2px 6px repeat-y; }
-  .arch-zone span { position: absolute; top: -8px; left: 18px; padding: 0 8px; background: var(--paper); font-size: 12px; line-height: 18px; letter-spacing: .08em; text-transform: uppercase; color: var(--fg-muted); }
-  .arch-box { height: 70px; padding: 12px; white-space: nowrap; border: 2px solid var(--card); background: var(--panel); }
-  .arch-box small { margin-top: 4px; }
-  .arch-box i { position: absolute; top: 12px; right: 12px; font-style: normal; font-size: 14px; color: var(--yellow); }
-  .many::before { --line: linear-gradient(var(--card) 0 0); --fill: linear-gradient(var(--panel) 0 0); content: ''; position: absolute; z-index: 1; inset: -14px 4px auto; height: 12px;   /* the edges of two more behind it */
-    background: var(--line) 0 6px / 100% 2px no-repeat, var(--line) 0 100% / 2px 6px no-repeat, var(--line) 100% 100% / 2px 6px no-repeat, var(--fill) 0 100% / 100% 6px no-repeat,
-      var(--line) 50% 0 / calc(100% - 12px) 2px no-repeat, var(--line) 6px 0 / 2px 6px no-repeat, var(--line) calc(100% - 6px) 0 / 2px 6px no-repeat, var(--fill) 50% 0 / calc(100% - 12px) 6px no-repeat; }
-  .arch-bucket { height: 142px; padding: 12px; border: 2px solid var(--yellow); background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4' shape-rendering='crispEdges'%3E%3Cpath fill='%23ffea5d' d='M0 0h2v2H0zM2 2h2v2H2z'/%3E%3C/svg%3E") 0 0 / 4px; }
-  .arch-bucket :is(b, small) { display: block; background: #000; }
-  .arch-bucket b { width: 136px; padding: 8px 12px; font-size: 24px; line-height: 28px; font-weight: 400; letter-spacing: -.02em; }
-  .arch-bucket small { margin-top: 12px; padding: 11px 12px; white-space: nowrap; }
-  .arch-model { position: absolute; top: 226px; left: calc(50% - 116px); width: 232px; height: 58px; padding: 9px 0; border: 2px solid var(--card); box-shadow: 2px 0 var(--paper), -2px 0 var(--paper); background: var(--paper); text-align: center; }
-  .arch-model span { display: block; font-size: 12px; line-height: 18px; letter-spacing: .08em; text-transform: uppercase; }
-  .arch::before { content: ''; position: absolute; inset: 146px calc(219px + var(--node) / 2) auto; height: 110px; background: var(--dots-y) 0 0 / 2px 6px repeat-y, var(--dots-y) 100% 0 / 2px 6px repeat-y, var(--dots-x) 0 100% / 6px 2px repeat-x; }   /* from the writer and the reader down to the model */
-  .arch :is(.arch-box, .arch-bucket):not(:nth-child(6))::after { --end: 2px; content: ''; position: absolute; top: calc(50% - 3px); left: calc(100% + 2px); width: 50px; height: 6px;   /* one yellow dot walks from the data to the agents */
-    background: linear-gradient(var(--yellow) 0 0) -8px 0 / 6px 6px no-repeat, linear-gradient(var(--paper) 0 0) 0 0 / 2px 100% no-repeat, linear-gradient(var(--paper) 0 0) 100% 0 / var(--end) 100% no-repeat, var(--dots-x) 0 2px / 6px 2px repeat-x; animation: arch-x 5s calc(var(--i) * 1s - 5s) steps(9) infinite; }
-  .arch > :nth-child(2) { --i: 0; } .arch > :nth-child(3) { --i: 1; } .arch > :nth-child(4) { --i: 2; } .arch > :nth-child(5) { --i: 3; }
-  @keyframes arch-x { 0% { background-position: -2px 0, 0 0, 100% 0, 0 2px; } 20%, 100% { background-position: 52px 0, 0 0, 100% 0, 0 2px; } }
-  @keyframes arch-y { 0% { background-position: 0 -2px, 0 0, 0 100%, 2px 0; } 20%, 100% { background-position: 0 52px, 0 0, 0 100%, 2px 0; } }
-
-  /* ===== connectors: the lighthouse finds a document on every island ===== */
-  #connectors { overflow: hidden; }
-  #connectors .head { margin-bottom: 24px; }
-  #connectors canvas { display: block; width: 1400px; height: 464px; margin: 0 0 32px round(down, 50% - 700px, 1px); image-rendering: pixelated; image-rendering: crisp-edges; }
-  @media (max-width: 1099px) { #connectors canvas { width: 400px; margin-left: round(down, 50% - 200px, 1px); } }
-  .apps li { font-size: 16px; line-height: 28px; color: var(--fg-dim); }
-  .apps h3 { margin-bottom: 8px; font-size: 16px; color: var(--fg-muted); }
-  .apps .on { color: var(--fg); }
-
-  @media (max-width: 1243px) { .arch { --node: 142px; } }
-  @media (max-width: 1147px) {   /* the same parts under each other; the line to the model runs down the right side */
-    .arch { grid-template: 70px 70px 142px 70px 70px 58px / minmax(0, 1fr); gap: 50px 0; width: calc(100% - 2px); width: calc(round(down, 100% - 2px, 12px) + 2px); max-width: 482px; padding: 12px 26px 0; }
-    .arch-box, .arch-bucket { grid-row: auto; }
-    .arch-zone { inset: 106px 0 auto; height: 434px; }
-    .arch-model { position: relative; inset: auto; width: auto; margin: -12px 0 12px; }
-    .arch::before { --tap: linear-gradient(var(--dot) 0 0); inset: 166px 12px auto auto; width: 8px; height: 536px; background: var(--dots-y) 100% 0 / 2px 6px repeat-y, var(--tap) 0 0 / 2px 2px no-repeat, var(--tap) 0 312px / 2px 2px no-repeat, var(--tap) 0 100% / 2px 2px no-repeat; }
-    .arch :is(.arch-box, .arch-bucket):not(:nth-child(6))::after { top: calc(100% + 2px); left: calc(50% - 3px); width: 6px; height: 50px; background: linear-gradient(var(--yellow) 0 0) 0 -8px / 6px 6px no-repeat, linear-gradient(var(--paper) 0 0) 0 0 / 100% 2px no-repeat, linear-gradient(var(--paper) 0 0) 0 100% / 100% var(--end) no-repeat, var(--dots-y) 2px 0 / 2px 6px repeat-y; animation-name: arch-y; }
-    .arch > :is(:nth-child(2), :nth-child(4))::after { --end: 14px !important; }
+  /* ===== five products at the size the reader sets; table.js fills it ===== */
+  .versus { padding-block: 80px 32px; background: #1c34c8; }
+  .versus h2 span { color: #c3ccff; }
+  .sizes { margin-top: 36px; }
+  .sizes label { display: grid; grid-template-columns: 170px 100px minmax(0, 1fr); gap: 0 32px; align-items: center; height: 44px; font-size: 18px; }
+  .sizes output { font-size: 22px; font-weight: 600; letter-spacing: -.02em; text-align: right; color: var(--yellow); }
+  .sizes input { appearance: none; width: 100%; height: 44px; margin: 0; background: none; cursor: ew-resize; touch-action: pan-y; }
+  .sizes input::-webkit-slider-runnable-track { height: 20px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4' shape-rendering='crispEdges'%3E%3Cpath fill='%235f74ea' d='M0 0h2v2H0zM2 2h2v2H2z'/%3E%3C/svg%3E"); }
+  .sizes input::-moz-range-track { height: 20px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4' shape-rendering='crispEdges'%3E%3Cpath fill='%235f74ea' d='M0 0h2v2H0zM2 2h2v2H2z'/%3E%3C/svg%3E"); }
+  .sizes input::-webkit-slider-thumb { appearance: none; width: 28px; height: 28px; margin-top: -4px; border: 0; background: var(--yellow); }
+  .sizes input::-moz-range-thumb { width: 28px; height: 28px; border: 0; border-radius: 0; background: var(--yellow); }
+  .versus table { width: calc(100% + 40px); margin: 24px -20px 0; border-collapse: collapse; table-layout: fixed; }
+  .versus :is(th, td) { padding: 0 20px 0 0; text-align: left; vertical-align: top; font-weight: 500; }
+  .versus tr > :first-child { width: 17%; padding-left: 20px; }
+  .versus thead :is(th, td) { padding-bottom: 12px; font-size: 18px; line-height: 24px; }
+  .versus tbody :is(th, td) { height: 76px; padding-top: 12px; font-size: 22px; line-height: 28px; font-weight: 600; letter-spacing: -.02em; }
+  .versus small { display: block; font-size: 16px; line-height: 22px; font-weight: 500; letter-spacing: -.01em; }
+  .versus i { display: block; width: var(--w, 0); min-width: 6px; height: 8px; margin-top: 8px; background: #93a4ff; }
+  .versus .guess i { background: repeating-linear-gradient(90deg, #93a4ff 0 4px, transparent 4px 8px); }
+  .versus .none i { visibility: hidden; }
+  .versus tbody tr:first-child { background: var(--yellow); color: #000; }
+  .versus tbody tr:first-child i { background: #000; }
+  .fine { max-width: 1040px; margin-top: 20px; font-size: 14px; line-height: 20px; text-wrap: pretty; }
+  .screen a:not(.all) { text-decoration: underline; text-underline-offset: 4px; }
+  @media (max-width: 1240px), (max-height: 840px) {
+    .versus { padding-block: 64px 16px; }
+    .sizes { margin-top: 18px; } .sizes label, .sizes input { height: 36px; }
+    .versus table { margin-top: 14px; }
+    .versus thead :is(th, td) { padding-bottom: 8px; font-size: 16px; line-height: 20px; }
+    .versus tbody :is(th, td) { height: 62px; padding-top: 8px; font-size: 19px; line-height: 24px; } .versus small { font-size: 14px; line-height: 20px; }
+    .fine { margin-top: 12px; font-size: 13px; line-height: 17px; }
   }
-  @media (min-width: 960px) and (max-width: 1147px) {   /* room for the words next to it */
-    #serverless .wrap { display: grid; grid-template: auto 1fr / minmax(0, 1fr) 482px; column-gap: 40px; }
-    .arch { grid-area: 1 / 2 / 3 / 3; }
-    #serverless .after { margin-top: 0; }
+  @media (max-width: 860px) {   /* the same table in two halves */
+    .versus { padding-block: 60px 14px; }
+    .sizes { margin-top: 10px; } .sizes label { grid-template-columns: 1fr auto; height: 50px; font-size: 16px; } .sizes output { font-size: 18px; } .sizes input { grid-column: 1 / -1; height: 26px; } .sizes input::-webkit-slider-runnable-track { height: 14px; } .sizes input::-moz-range-track { height: 14px; } .sizes input::-webkit-slider-thumb { width: 24px; height: 24px; margin-top: -5px; } .sizes input::-moz-range-thumb { width: 24px; height: 24px; }
+    .versus table { width: calc(100% + 24px); margin: 10px -12px 0; }
+    .versus :is(th, td) { padding-right: 10px; } .versus tr > :first-child { width: 28%; padding-left: 12px; }
+    .versus thead :is(th, td) { padding-bottom: 4px; font-size: 14px; line-height: 18px; }
+    .versus tbody :is(th, td) { height: 38px; padding-top: 5px; font-size: 16px; line-height: 19px; } .versus small { display: none; } .versus i { height: 5px; margin-top: 3px; }
+    .fine { margin-top: 10px; font-size: 11px; line-height: 14px; }
   }
-  @media (max-width: 1199px) { .split { grid-template-columns: minmax(0, 1fr); gap: 40px; } }
-  @media (max-width: 991px) {
-    .cols { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .strip { grid-template-columns: minmax(0, 1fr); }
-    .strip li { display: grid; grid-template-columns: 336px minmax(0, 1fr); column-gap: 32px; align-content: start; grid-template-rows: auto 1fr; }
-    .strip li img, .strip li:last-child img { grid-row: span 2; width: 100%; margin: 0; }
+
+  /* ===== who finds what: one question, three readers; what they may not read is a grey bar ===== */
+  .access { --gap: 32px; --line: #8c8c91; min-height: 116vh; min-height: 116svh; padding-block: 230px; }
+  .ask { align-self: center; margin-top: 56px; padding: 18px 30px 19px; background: var(--yellow); color: #000; font-size: 25px; line-height: 1.3; font-weight: 600; letter-spacing: -.02em; }
+  .fork { height: 68px; }   /* the lines from the question to the three cards */
+  .fork::before { content: ''; position: absolute; inset: 0 auto 14px calc(50% - 1px); width: 2px; background: var(--line); }
+  .fork::after { content: ''; position: absolute; inset: 28px calc((100% - 2 * var(--gap)) / 6 - 1px) 14px; border: solid var(--line); border-width: 2px 2px 0; }
+  .finds { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); font-size: 19px; line-height: 1.3; }
+  .finds > li { position: relative; padding: 26px 28px 22px; background: #19191c; }
+  .finds > li::before { content: ''; position: absolute; left: calc(50% - 7px); top: -16px; border: solid transparent; border-width: 10px 7px 0; border-top-color: var(--line); }
+  .finds header { display: flex; align-items: center; gap: 18px; }
+  .finds h3 { font-size: 23px; line-height: 30px; font-weight: 600; letter-spacing: -.02em; }
+  .finds small { display: block; font-size: 16px; line-height: 24px; color: #b9b9bd; }
+  .finds header b { align-self: flex-start; margin: 4px 0 0 auto; font-weight: 500; font-size: 18px; line-height: 30px; color: var(--yellow); }
+  .finds ul { margin-top: 18px; }
+  .finds ul li { display: flex; align-items: center; gap: 14px; height: 46px; white-space: nowrap; }
+  .finds ul img { width: 24px; height: 24px; }
+  .finds .no::before { content: ''; width: calc(var(--n) * 9px + 38px); height: 22px; background: #333338; }
+  @media (max-width: 1240px), (max-height: 800px) { .access { --gap: 24px; padding-block: 200px; } .ask { margin-top: 34px; padding-block: 13px 14px; } .fork { height: 56px; } .fork::after { top: 20px; } .finds > li { padding: 20px 22px 14px; } .finds ul { margin-top: 10px; } .finds ul li { height: 38px; } }
+  @media (max-width: 1240px) { .ask { font-size: 22px; } .finds { font-size: 17px; } .finds ul li { gap: 10px; } .finds ul img { width: 20px; height: 20px; } .finds .no::before { width: calc(var(--n) * 8px + 30px); height: 20px; } }
+  @media (max-width: 860px) {   /* the cards below each other, the line runs down their left side */
+    .access { --gap: 12px; padding-block: 160px; } .ask { align-self: stretch; margin: 24px 0 var(--gap); padding: 12px 14px 13px; font-size: 18px; line-height: 23px; } .fork { display: none; }
+    .finds { grid-template-columns: minmax(0, 1fr); padding-left: 30px; font-size: 16px; } .finds > li { display: grid; grid-template-columns: 48px 1fr; gap: 0 14px; padding: 12px 14px 10px; } .finds header { display: contents; } .finds .face { grid-row: 1 / 3; align-self: center; } .finds header div { display: flex; align-items: baseline; gap: 8px; } .finds h3 { font-size: 18px; line-height: 24px; } .finds small { font-size: 15px; } .finds header b { display: none; }
+    .finds ul { margin-top: 2px; } .finds ul li { height: 25px; } .finds ul img { width: 16px; height: 16px; } .finds .no::before { width: calc(var(--n) * 7px + 26px); height: 14px; }
+    .finds > li::before { top: calc(50% - 6px); left: -13px; border-width: 6px 0 6px 9px; border-color: transparent transparent transparent var(--line); }
+    .finds > li::after { content: ''; position: absolute; left: -20px; top: calc(-50% - var(--gap) - 1px); bottom: calc(50% - 1px); width: 8px; border: solid var(--line); border-width: 0 0 2px 2px; } .finds > li:first-child::after { top: calc(0px - var(--gap)); }
   }
-  @media (max-width: 640px) {
-    .caption { font-size: 24px; }
-    .hero-text .sub { font-size: 15px; line-height: 21px; }
-    .scale { display: none; }
-    .cols:not(.apps) { grid-template-columns: minmax(0, 1fr); }
-    .cols { gap: 28px 20px; }
-    .strip { gap: 40px; }
-    .strip li { display: block; }
-    .strip li img, .strip li:last-child img { max-width: 384px; margin-bottom: 20px; }
-    .blue { padding-block: 64px; }
-    .after { margin-top: 28px; }
-    .scene { max-width: 320px; }
-    .access, .access :is(thead, tbody, caption) { display: block; }
-    .access { margin-bottom: 40px; }
-    .access tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-columns: repeat(2, round(down, 100% / 3, 16px)) minmax(0, 1fr); padding: 14px 0; border-top: 1px solid var(--line); }
-    .access thead tr { padding-top: 0; border: 0; }
-    .access :is(th, td, thead th) { padding: 0; border: 0; }
-    .access th:first-child { grid-column: 1 / -1; width: auto; margin-bottom: 8px; }
-    .access thead th:first-child { display: none; }
-    .access td { font-size: 16px; }
-    .access td img { margin-right: 2px; }
-    .apps li { font-size: 15px; line-height: 26px; }
+
+  /* ===== the parts of the system: black cards around a yellow bucket, your cloud is the darker field ===== */
+  .bucket { padding-block: 88px 56px; background: #cd261c; }
+  .bucket h2 span { color: #ffc4ba; }
+  .arch { --h: 100px; display: grid; grid-template: 268px 52px 72px / 196px 76px 196px 44px minmax(0, 1fr) 44px 196px 76px 196px; align-items: center; margin-top: 56px; line-height: 1.3; }
+  .arch > * { grid-row: 1; min-width: 0; }
+  .arch b { display: block; font-size: 23px; line-height: 30px; font-weight: 600; letter-spacing: -.02em; }
+  .zone { grid-column: 3 / 8; align-self: stretch; margin: 0 -28px; padding: 12px 28px; background: #a51a12; color: #ffc4ba; }
+  .card { position: relative; height: var(--h); padding: 20px 22px; background: #000; white-space: nowrap; }
+  .card small { font-size: 16px; line-height: 24px; color: #b9b9bd; }
+  .card i { position: absolute; top: 24px; right: 20px; font-style: normal; font-size: 18px; color: var(--yellow); }
+  .cache { position: absolute; inset: 100% 0 auto; height: 42px; padding: 0 22px; background: #2b2b2f; line-height: 41px; }
+  .s3 { padding: 20px 26px 22px; background: var(--yellow); color: #000; }
+  .s3 b { margin-bottom: 8px; font-size: 28px; line-height: 34px; }
+  .s3 span { display: block; font-size: 17px; line-height: 25px; }
+  .to { position: relative; height: 2px; margin: 0 14px 0 6px; background: #fff; }
+  .to::after { content: ''; position: absolute; right: -8px; top: -6px; border: solid transparent; border-width: 7px 0 7px 10px; border-left-color: #fff; }
+  .arch .model { grid-area: 3 / 4 / 4 / 7; justify-self: center; width: 300px; height: 72px; padding: 11px 0; text-align: center; }
+  .model b { font-size: 19px; line-height: 26px; }
+  .model small { display: block; }
+  .arch .calls { grid-area: 1 / 3 / 4 / 8; align-self: stretch; margin: calc(134px + var(--h) / 2) 97px 35px; border: solid #fff; border-width: 0 2px 2px; }   /* writer and reader call the model */
+  .c1 { grid-column: 1; } .c2 { grid-column: 2; } .c3 { grid-column: 3; } .c4 { grid-column: 4; } .c5 { grid-column: 5; } .c6 { grid-column: 6; } .c7 { grid-column: 7; } .c8 { grid-column: 8; } .c9 { grid-column: 9; }
+  @media (max-width: 1279px), (max-height: 800px) { .arch { margin-top: 36px; } }
+  @media (max-width: 1279px) { .bucket h2 { font-size: 44px; } }
+  @media (max-width: 1240px) { .arch { --h: 84px; grid-template-columns: 146px 56px 146px 32px minmax(0, 1fr) 32px 146px 56px 146px; } .zone { margin: 0 -18px; padding: 10px 18px; } .card { padding: 16px; } .arch b { font-size: 19px; line-height: 26px; } .card small { font-size: 14px; } .cache { height: 36px; padding: 0 16px; font-size: 13px; line-height: 35px; } .card i { top: 19px; right: 14px; font-size: 15px; } .s3 { padding: 18px 18px 20px; } .s3 b { font-size: 23px; } .s3 span { font-size: 15px; } .arch .calls { margin-inline: 72px; } }
+  @media (max-width: 860px) {   /* the same parts below each other; the line to the model runs down the right side */
+    .bucket { padding-block: 66px 24px; } .bucket h2 { font-size: min(34px, 8.8vw); }
+    .arch { --h: 46px; grid-template: 46px 54px 46px 22px auto 22px 74px 38px 46px 12px 46px / minmax(0, 1fr) 22px; max-width: 480px; margin-top: 20px; }
+    .arch > :nth-child(n) { grid-column: 1; } .c2 { grid-row: 2; } .c3 { grid-row: 3; } .c4 { grid-row: 4; } .c5 { grid-row: 5; } .c6 { grid-row: 6; } .c7 { grid-row: 7; align-self: start; } .c8 { grid-row: 8; } .c9 { grid-row: 9; }
+    .arch > .zone { grid-area: 2 / 1 / 9 / 3; margin: 24px -10px 20px; padding: 7px 10px; text-align: right; font-size: 14px; }
+    .card { display: flex; align-items: center; justify-content: space-between; padding: 0 14px; } .arch b { font-size: 18px; } .card small { font-size: 15px; } .card i { position: static; margin: 0 auto 0 8px; } .s3 { display: grid; grid-template-columns: 1fr 1fr; padding: 12px 14px 14px; } .s3 b { grid-column: 1 / 3; margin-bottom: 4px; font-size: 20px; line-height: 26px; } .s3 span { line-height: 21px; }
+    .to { justify-self: center; align-self: stretch; width: 2px; height: auto; margin: 3px 0 9px; } .to::after { inset: auto -5px -6px auto; border-width: 8px 6px 0; border-color: #fff transparent transparent; }
+    .arch > .model { grid-area: 11 / 1 / 12 / 2; justify-self: stretch; width: auto; height: 46px; padding: 0 14px; text-align: left; } .arch .model b { font-size: 16px; }
+    .arch > .calls { grid-area: 3 / 2 / 12 / 3; margin: 22px 9px 22px 0; border-width: 2px 2px 2px 0; } .cache { height: 28px; padding: 0 14px; font-size: 14px; line-height: 27px; } .c7::after { content: ''; position: absolute; left: 100%; top: 22px; width: 12px; height: 2px; background: #fff; }
   }
-  @media (max-width: 350px) { .arch-bucket small { font-size: 11px; } }
-  @media (prefers-reduced-motion: reduce) { .hero-text, .arch ::after { animation: none !important; } }
+
+  /* ===== three setups: who asks, through what, from where ===== */
+  .teams { --line: #8c8c91; min-height: 116vh; min-height: 116svh; padding-block: 240px 120px; }
+  .setups { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px; margin-top: 56px; font-size: 18px; line-height: 1.4; }
+  .setups > li { padding: 24px 28px 26px; background: #19191c; }
+  .setups header { display: flex; justify-content: space-between; align-items: baseline; }
+  .setups h3 { font-size: 23px; line-height: 30px; font-weight: 600; letter-spacing: -.02em; }
+  .setups header b { font-weight: 500; color: var(--yellow); }
+  .setups p { margin-top: 20px; color: #b9b9bd; text-wrap: pretty; }
+  .way { display: flex; flex-direction: column; margin-top: 26px; }
+  .crew { display: flex; justify-content: center; gap: 12px; height: 48px; }
+  .down { position: relative; flex: none; align-self: center; width: 2px; height: 22px; margin: 8px 0 14px; background: var(--line); }
+  .down::after { content: ''; position: absolute; left: -6px; bottom: -8px; border: solid transparent; border-width: 10px 7px 0; border-top-color: var(--line); }
+  .down.far { height: 116px; }
+  .box { display: flex; align-items: center; justify-content: center; height: 50px; background: var(--yellow); color: #000; font-weight: 600; font-size: 19px; letter-spacing: -.02em; }
+  .box.server { background: #fff; }
+  @media (max-width: 1240px), (max-height: 800px) { .teams { padding-block: 200px 90px; } .setups { gap: 24px; margin-top: 34px; font-size: 16px; } .setups > li { padding: 18px 20px 20px; } .way { margin-top: 16px; } .setups p { margin-top: 14px; } .box { height: 42px; font-size: 17px; } .down { height: 16px; } .down.far { height: 96px; } }
+  @media (max-width: 1240px) { .crew img:nth-child(n+5) { display: none; } }
+  @media (max-width: 1080px) { .crew img:nth-child(n+4) { display: none; } }
+  @media (max-width: 860px) {   /* each setup reads from left to right */
+    .teams { padding-block: 170px 60px; } .setups { grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 24px; } .setups > li { padding: 14px 16px 16px; } .setups h3 { font-size: 19px; line-height: 26px; } .setups p { margin-top: 10px; font-size: 15px; }
+    .way { flex-direction: row; align-items: center; margin-top: 8px; } .crew { gap: 8px; } .crew img:nth-child(n+3) { display: none; } .box { flex: 1 1 0; height: 44px; font-size: 15px; line-height: 17px; text-align: center; } .setups > :not(:last-child) .box { min-width: 88px; }
+    .down, .down.far { flex: 0 0 14px; width: 14px; height: 2px; margin: 0 12px 0 6px; } .down.far { flex: 1 1 14px; } .setups > :last-child .down { flex-basis: 8px; margin: 0 10px 0 4px; } .down::after { inset: auto -8px -5px auto; border-width: 6px 0 6px 9px; border-color: transparent transparent transparent var(--line); }
+  }
+  @media (max-width: 380px) { .setups > :last-child .box { font-size: 13px; line-height: 15px; } }
+
+  /* ===== connectors: the best known apps, the full list is in the docs ===== */
+  .sand { height: 56px; overflow: clip; background: #000; }   /* a bar of sand keeps two black screens apart */
+  .sand canvas { display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
+  .apps { padding-block: 88px 72px; }
+  .tiles { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 16px; margin-top: 56px; }
+  .tiles li { display: grid; place-items: center; height: 124px; background: #19191c; }
+  .tiles .all { display: grid; place-items: center; width: 100%; height: 100%; background: var(--yellow); color: #000; font-size: 28px; line-height: 1; font-weight: 600; letter-spacing: -.02em; }
+  .apps p { margin-top: 28px; font-size: 18px; line-height: 1.45; color: #b9b9bd; }
+  .apps p a { color: #fff; }
+  @media (max-width: 1240px), (max-height: 800px) { .tiles { gap: 12px; margin-top: 36px; } .tiles li { height: 100px; } .tiles img { width: 38px; height: 38px; } .apps p { margin-top: 22px; font-size: 16px; } }
+  @media (max-width: 860px) { .apps { padding-block: 76px 40px; } .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 24px; } .tiles li { height: 72px; } .tiles img { width: 32px; height: 32px; } .tiles .all { font-size: 21px; } .apps p { margin-top: 18px; font-size: 15px; } }
 </style>
 </head>
 <body>
@@ -175,7 +207,6 @@
     <div class="hero-row">
       <div class="hero-text" id="hero-text">
         <h1 class="caption">Navigate your islands of knowledge.</h1>
-        <p class="sub">Open source search over your company&rsquo;s chats, tickets, docs and code. For people and AI agents.</p>
       </div>
       <div class="scale" id="scale" aria-label="Scale: tokens">
         <div class="scale-bar"><i></i><i></i><i></i><i></i></div>
@@ -187,130 +218,94 @@
 </div>
 
 <main>
-<section class="section" id="how">
-  <div class="wrap">
-    <h2 class="title">fyrr lets your AI search your company.</h2>
-    <p class="sub">One question, and it looks in Slack, GitHub, Jira and Notion at once.<br>You get only what you may read.</p>
-    <ol class="cols steps">
-      <li><h3>1. Connect your apps</h3><p>fyrr copies documents and access rules.</p></li>
-      <li><h3>2. Run fyrr</h3><p>One bucket. No database.</p></li>
-      <li><h3>3. Ask</h3><p>In Claude, Cursor or any agent.</p></li>
-    </ol>
-    <div class="buttons"><a href="/docs/quickstart" class="btn btn--primary">Run the quickstart</a></div>
+<section class="screen say" id="how">
+  <canvas class="bottom" aria-hidden="true"></canvas>
+  <p>fyrr is open source full&#8209;text and vector search for teams and their agents: blazing fast, scalable and cheap. <span>Connect <span class="marks" role="img" aria-label="Slack, Notion, Jira, Google Drive and 53 more"><i><img src="/art/logos/slack.svg" alt=""></i><i><img src="/art/logos/notion.svg" alt=""></i><i><img src="/art/logos/jira.svg" alt=""></i><i><img src="/art/logos/google-drive.svg" alt=""></i><i><small>+53</small></i></span> apps, index them in your own S3 bucket and get the right context&nbsp;in&nbsp;</span><b>~15&nbsp;ms.</b></p>
+</section>
+
+<section class="screen versus" id="numbers">
+  <h2>How fyrr compares. <span>Slide to your size.</span></h2>
+  <div class="sizes">
+    <label>Documents <output></output><input type="range" id="docs" min="0" max="300" value="100"></label>
+    <label>Searches a month <output></output><input type="range" id="asks" min="0" max="200" value="100"></label>
+  </div>
+  <div class="runs"></div>
+  <p class="fine">Price is our estimate from AWS list prices. Speed is measured on an i9&#8209;12900H with MS MARCO passages and interpolated between our runs; ~ is an estimate past the largest one. fyrr finds 94.8% of the right documents in the first ten results, Onyx 94.5%. <a href="/compare">Full comparison</a></p>
+</section>
+
+<section class="screen access" id="access">
+  <canvas class="top" aria-hidden="true"></canvas><canvas class="bottom" aria-hidden="true"></canvas>
+  <h2>Everyone finds only what they may read. <span>fyrr respects the permissions from your apps.</span></h2>
+  <p class="ask">Why did we stop retrying failed payments?</p>
+  <div class="fork" aria-hidden="true"></div>
+  <ul class="finds">
+    <li><header><img class="face" src="/art/ada.png" width="48" height="48" alt=""><div><h3>Ada</h3><small>engineer</small></div><b>2 found</b></header>
+      <ul><li><img src="/art/logos/github.svg" alt="GitHub">Stop payment retries</li><li><img src="/art/logos/slack.svg" alt="Slack">Cards charged twice</li><li class="no" role="img" aria-label="Hidden" style="--n:15"></li></ul></li>
+    <li><header><img class="face" src="/art/grace.png" width="48" height="48" alt=""><div><h3>Grace</h3><small>finance</small></div><b>2 found</b></header>
+      <ul><li class="no" role="img" aria-label="Hidden" style="--n:20"></li><li><img src="/art/logos/slack.svg" alt="Slack">Cards charged twice</li><li><img src="/art/logos/google-drive.svg" alt="Google Drive">Cost of refunds</li></ul></li>
+    <li><header><img class="face" src="/art/agent.png" width="48" height="48" alt=""><div><h3>Agent</h3><small>fixes bugs</small></div><b>1 found</b></header>
+      <ul><li><img src="/art/logos/github.svg" alt="GitHub">Stop payment retries</li><li class="no" role="img" aria-label="Hidden" style="--n:19"></li><li class="no" role="img" aria-label="Hidden" style="--n:15"></li></ul></li>
+  </ul>
+</section>
+
+<section class="screen bucket" id="serverless">
+  <h2>No database. Just a bucket. <span>Kill any server. Nothing is lost.</span></h2>
+  <div class="arch" role="img" aria-label="Your apps feed any number of writers. Writers publish to one S3 bucket with the content, vectors, full-text index, permissions and every version. Any number of readers answer your agents from it, each with a cache on SSD and in memory. Writers and readers call the embedding model you choose. Writers, bucket and readers run in your cloud.">
+    <div class="zone">Your cloud</div><div class="calls"></div>
+    <div class="card c1"><b>Your apps</b><small>via connectors</small></div><div class="to c2"></div>
+    <div class="card c3"><b>Writer</b><i>×N</i><small>reads your apps</small></div><div class="to c4"></div>
+    <div class="s3 c5"><b>S3 bucket</b><span>content</span><span>vectors</span><span>full-text index</span><span>permissions</span><span>every version</span></div><div class="to c6"></div>
+    <div class="card c7"><b>Reader</b><i>×N</i><small>answers searches</small><span class="cache">SSD + memory cache</span></div><div class="to c8"></div>
+    <div class="card c9"><b>Your agents</b><small>any AI agent</small></div>
+    <div class="card model"><b>Embedding model</b><small>the one you choose</small></div>
   </div>
 </section>
 
-<section class="section blue" id="numbers">
-  <div class="wrap">
-    <div class="head">
-      <h2 class="title">Finds just as much.<br>Needs far less.</h2>
-      <p class="sub">94.8% of the right documents were in fyrr&rsquo;s first ten results. Onyx, another open source search, had 94.5%.<br>One square is what fyrr needs.</p>
-    </div>
-    <div class="cols" style="--n:4">
-      <div><h3>Cost a month</h3><ol class="squares"><li class="is-fyrr"><span>fyrr</span><b>$42</b><canvas data-squares="1" aria-hidden="true"></canvas></li><li><span>Onyx</span><b>$858</b><canvas data-squares="20" aria-hidden="true"></canvas></li></ol><p>Our estimate for a small production setup. We have not estimated the others.</p></div>
-      <div><h3>Time for one search</h3><ol class="squares"><li class="is-fyrr"><span>fyrr</span><b>16 ms</b><canvas data-squares="1" aria-hidden="true"></canvas></li><li><span>Dify</span><b>43 ms</b><canvas data-squares="3" aria-hidden="true"></canvas></li><li><span>Onyx</span><b>70 ms</b><canvas data-squares="4" aria-hidden="true"></canvas></li><li><span>PipesHub</span><b>125 ms</b><canvas data-squares="8" aria-hidden="true"></canvas></li><li><span>RAGFlow</span><b>483 ms</b><canvas data-squares="30" aria-hidden="true"></canvas></li></ol><p>Once the question is embedded. With the embedding model, a new question took fyrr 263 ms and Onyx 423.</p></div>
-      <div><h3>Memory when idle</h3><ol class="squares"><li class="is-fyrr"><span>fyrr</span><b>0.1 GB</b><canvas data-squares="1" aria-hidden="true"></canvas></li><li><span>Dify</span><b>4 GB</b><canvas data-squares="40" aria-hidden="true"></canvas></li><li><span>RAGFlow</span><b>6 GB</b><canvas data-squares="60" aria-hidden="true"></canvas></li><li><span>PipesHub</span><b>7 GB</b><canvas data-squares="70" aria-hidden="true"></canvas></li><li><span>Onyx</span><b>10 GB</b><canvas data-squares="100" aria-hidden="true"></canvas></li></ol><p>With 10,000 documents indexed.</p></div>
-      <div><h3>Services to keep running</h3><ol class="squares"><li class="is-fyrr"><span>fyrr</span><b>1</b><canvas data-squares="1" aria-hidden="true"></canvas></li><li><span>PipesHub</span><b>6</b><canvas data-squares="6" aria-hidden="true"></canvas></li><li><span>RAGFlow</span><b>6</b><canvas data-squares="6" aria-hidden="true"></canvas></li><li><span>Onyx</span><b>12</b><canvas data-squares="12" aria-hidden="true"></canvas></li><li><span>Dify</span><b>15</b><canvas data-squares="15" aria-hidden="true"></canvas></li></ol><p>For one person or a team, fyrr needs none.</p></div>
-    </div>
-    <p class="after"><a href="/compare">Full comparison</a></p>
-    <p class="note">Search, memory and services: 10,000 MS MARCO passages on an i9-12900H, December 2026, Onyx 5.2.9, PipesHub 1.3.0, Dify 1.21.0, RAGFlow 1.1.0. Everything else: EnterpriseRAG-Bench, 235 questions, 20,000 documents, Onyx 5.1.2.</p>
-  </div>
+<section class="screen teams" id="teams">
+  <canvas class="top" aria-hidden="true"></canvas>
+  <h2>From one laptop to the whole company. <span>No server until everyone joins.</span></h2>
+  <ul class="setups">
+    <li><header><h3>Just you</h3><b>no server</b></header>
+      <div class="way"><div class="crew"><img class="face" src="/art/ada.png" width="48" height="48" alt=""></div><i class="down far"></i><div class="box">A folder</div></div><p>Your notes, files and repos, on your own laptop.</p></li>
+    <li><header><h3>Your team</h3><b>no server</b></header>
+      <div class="way"><div class="crew"><img class="face" src="/art/ada.png" width="48" height="48" alt=""><img class="face" src="/art/max.png" width="48" height="48" alt=""><img class="face" src="/art/grace.png" width="48" height="48" alt=""></div><i class="down far"></i><div class="box">S3 bucket</div></div><p>One shared bucket. Everyone who can open it can read all of it.</p></li>
+    <li><header><h3>The company</h3><b>one server</b></header>
+      <div class="way"><div class="crew"><img class="face" src="/art/ada.png" width="48" height="48" alt=""><img class="face" src="/art/sam.png" width="48" height="48" alt=""><img class="face" src="/art/max.png" width="48" height="48" alt=""><img class="face" src="/art/grace.png" width="48" height="48" alt=""><img class="face" src="/art/agent.png" width="48" height="48" alt=""></div><i class="down"></i><div class="box server">fyrr server</div><i class="down"></i><div class="box">S3 bucket</div></div><p>It checks your company login. Everyone finds only what they may read.</p></li>
+  </ul>
 </section>
 
-<section class="section" id="access">
-  <div class="wrap">
-    <div class="head">
-      <h2 class="title">Same question.<br>Everyone finds only what they may read.</h2>
-      <p class="sub">For a whole company, one server checks every search against the access rules.</p>
-    </div>
-    <table class="access" role="table">
-      <caption>Example: <q>Why did we stop retrying failed payments?</q></caption>
-      <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Document</th><th scope="col" role="columnheader"><img src="/art/ada.png" width="120" height="40" alt="">Ada<small>Engineer</small></th><th scope="col" role="columnheader"><img src="/art/grace.png" width="120" height="40" alt="">Grace<small>Finance</small></th><th scope="col" role="columnheader"><img src="/art/agent.png" width="120" height="40" alt="">AI agent<small>Fixes bugs</small></th></tr></thead>
-      <tbody role="rowgroup">
-        <tr role="row"><th scope="row" role="rowheader">Jira ticket<small>Card charged twice after a timeout</small></th><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no" role="cell"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td></tr>
-        <tr role="row"><th scope="row" role="rowheader">GitHub pull request<small>Retry only when the bank says no</small></th><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no" role="cell"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td></tr>
-        <tr role="row"><th scope="row" role="rowheader">Slack thread<small>Customers are angry about double charges</small></th><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no" role="cell"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td></tr>
-        <tr role="row"><th scope="row" role="rowheader">Finance report<small>What the double charges cost us</small></th><td class="no" role="cell"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td><td role="cell"><img src="/art/found.png" width="16" height="16" alt="">Found</td><td class="no" role="cell"><img src="/art/hidden.png" width="16" height="16" alt="">Hidden</td></tr>
-      </tbody>
-    </table>
-    <ul class="cols">
-      <li><h3>Rules come from your apps</h3><p>fyrr copies who may read each document, or you set it yourself.</p></li>
-      <li><h3>Hidden means hidden</h3><p>A forbidden document looks like one that does not exist. Without rules, fyrr does not answer.</p></li>
-      <li><h3>Your data stays with you</h3><p>Text goes only to the embedding model you choose and to the AI app that asks.</p></li>
-    </ul>
-    <p class="after"><a href="/docs/security">Read the security model</a></p>
-  </div>
+<div class="sand" aria-hidden="true"><canvas></canvas><canvas></canvas></div>
+<section class="screen apps" id="connectors">
+  <h2>57 connectors. <span>Missing one? Write it in Python.</span></h2>
+  <ul class="tiles">
+    <li><img src="/art/logos/slack.svg" width="44" height="44" alt="Slack"></li>
+    <li><img src="/art/logos/microsoft-teams.svg" width="44" height="44" alt="Microsoft Teams"></li>
+    <li><img src="/art/logos/gmail.svg" width="44" height="44" alt="Gmail"></li>
+    <li><img src="/art/logos/google-calendar.svg" width="44" height="44" alt="Google Calendar"></li>
+    <li><img src="/art/logos/google-drive.svg" width="44" height="44" alt="Google Drive"></li>
+    <li><img src="/art/logos/onedrive.svg" width="44" height="44" alt="OneDrive"></li>
+    <li><img src="/art/logos/dropbox.svg" width="44" height="44" alt="Dropbox"></li>
+    <li><img src="/art/logos/notion.svg" width="44" height="44" alt="Notion"></li>
+    <li><img src="/art/logos/confluence.svg" width="44" height="44" alt="Confluence"></li>
+    <li><img src="/art/logos/jira.svg" width="44" height="44" alt="Jira"></li>
+    <li><img src="/art/logos/github.svg" width="44" height="44" alt="GitHub"></li>
+    <li><img src="/art/logos/gitlab.svg" width="44" height="44" alt="GitLab"></li>
+    <li><img src="/art/logos/bitbucket.svg" width="44" height="44" alt="Bitbucket"></li>
+    <li><img src="/art/logos/linear.svg" width="44" height="44" alt="Linear"></li>
+    <li><img src="/art/logos/asana.svg" width="44" height="44" alt="Asana"></li>
+    <li><img src="/art/logos/trello.svg" width="44" height="44" alt="Trello"></li>
+    <li><img src="/art/logos/salesforce.svg" width="44" height="44" alt="Salesforce"></li>
+    <li><img src="/art/logos/zendesk.svg" width="44" height="44" alt="Zendesk"></li>
+    <li><img src="/art/logos/intercom.svg" width="44" height="44" alt="Intercom"></li>
+    <li><img src="/art/logos/discord.svg" width="44" height="44" alt="Discord"></li>
+    <li><img src="/art/logos/airtable.svg" width="44" height="44" alt="Airtable"></li>
+    <li><img src="/art/logos/snowflake.svg" width="44" height="44" alt="Snowflake"></li>
+    <li><img src="/art/logos/postgresql.svg" width="44" height="44" alt="PostgreSQL"></li>
+    <li><a class="all" href="/docs/connectors" aria-label="34 more connectors">+34</a></li>
+  </ul>
+  <p>29 are tested daily against the real app, the others only against simulated APIs. <a href="/docs/connectors">See all 57</a></p>
 </section>
-
-<section class="section" id="agents">
-  <div class="wrap split">
-    <div>
-      <h2 class="title">Coding agents know your code. fyrr gives them the rest.</h2>
-      <p class="sub">Why a ticket exists, what the team agreed, what was already tried. Run as many agents as you like: each one searches the bucket directly.</p>
-      <p class="after"><a href="/docs/software-factory">Set it up for your agents</a></p>
-    </div>
-    <div>
-      <picture><source media="(max-width: 640px)" srcset="/art/agents-phone.png" width="160" height="66"><img class="scene" src="/art/agents.png" width="280" height="66" alt=""></picture>
-      <ol class="trace">
-        <li>1. Gets a ticket<small>Card charged twice after a timeout</small></li>
-        <li>2. Searches fyrr<small>&ldquo;card charged twice after a timeout&rdquo;</small></li>
-        <li>3. Finds what was already decided<small>Pull request 1881: Retry only when the bank says no</small></li>
-        <li>4. Writes the right fix<small>payments/retry.rs</small></li>
-      </ol>
-    </div>
-  </div>
-</section>
-
-<section class="section" id="serverless">
-  <div class="wrap">
-    <div class="head">
-      <h2 class="title">No database. Just a bucket.</h2>
-      <p class="sub">Everything fyrr knows lives as files in one S3 bucket.</p>
-    </div>
-    <div class="arch" role="img" aria-label="Your tools feed any number of writers; they publish to one S3 bucket that holds the whole index; any number of readers serve agents over MCP. Writers and readers call an embeddings API. No database, cluster or queue.">
-      <div class="arch-zone"><span>Your cloud</span></div>
-      <div class="arch-box many">Your company data<small>via connectors</small></div>
-      <div class="arch-box many">Writer<i>&times;N</i><small>reads your apps</small></div>
-      <div class="arch-bucket"><b>S3 bucket</b><small>content &middot; vectors &middot; full-text index<br>permissions &middot; every version</small></div>
-      <div class="arch-box many">Reader<i>&times;N</i><small>answers searches</small></div>
-      <div class="arch-box">Agents<small>any AI agent</small></div>
-      <div class="arch-model"><span>Embedding model</span><small>the AI model you choose</small></div>
-    </div>
-    <p class="after"><a href="/docs/architecture">How fyrr works</a></p>
-  </div>
-</section>
-
-<section class="section" id="teams">
-  <div class="wrap">
-    <div class="head">
-      <h2 class="title">From one laptop to the whole company.</h2>
-    </div>
-    <ul class="cols strip">
-      <li><img src="/art/run-1.png" width="204" height="66" alt=""><h3>Just you: no server</h3><p>Your notes, files and repos in a local folder, searched by your own agent.</p></li>
-      <li><img src="/art/run-2.png" width="204" height="66" alt=""><h3>Your team: no server</h3><p>One shared bucket. Whoever can open the bucket can read all of it, so share only what the team may see.</p></li>
-      <li><img src="/art/run-3.png" width="192" height="66" alt=""><h3>The company: one server</h3><p>It sits behind your company login and gives each person only what they may read.</p></li>
-    </ul>
-    <p class="after"><a href="/docs/deployment">How to deploy fyrr</a></p>
-  </div>
-</section>
-
-<section class="section" id="connectors">
-  <div class="wrap">
-    <div class="head">
-      <h2 class="title">57 connectors.</h2>
-      <p class="sub">The 29 in white are checked every day against a real service, including who may read what. The others are tested only against simulated APIs, so try them on test data first.</p>
-    </div>
-    <canvas id="light" role="img" aria-label="fyrr is a lighthouse in a dark sea. Its light goes from island to island, Jira, Slack, Notion and GitHub, and finds a document on each."></canvas>
-    <div class="cols apps" style="--n:5">
-      <div><h3>Chat, mail, calendar</h3><ul><li>Slack</li><li>Microsoft Teams</li><li>Google Chat</li><li>Discord</li><li class="on">Discourse</li><li class="on">Zulip</li><li>Zoom</li><li>Gmail</li><li>Outlook</li><li class="on">IMAP</li><li>Google Calendar</li><li>Outlook Calendar</li></ul></div>
-      <div><h3>Docs and wikis</h3><ul><li class="on">Notion</li><li class="on">Confluence Cloud</li><li class="on">Confluence Data Center</li><li>SharePoint</li><li>OneNote</li><li class="on">Coda</li><li>GitBook</li><li>Guru</li><li class="on">Outline</li><li class="on">BookStack</li><li class="on">MediaWiki</li><li>Miro</li></ul></div>
-      <div><h3>Code and tickets</h3><ul><li>GitHub</li><li class="on">GitLab</li><li class="on">Bitbucket</li><li>Azure DevOps</li><li class="on">Jira Cloud</li><li class="on">Jira Data Center</li><li class="on">Linear</li><li class="on">YouTrack</li><li class="on">Asana</li><li class="on">ClickUp</li><li class="on">monday.com</li><li class="on">Trello</li></ul></div>
-      <div><h3>Files</h3><ul><li class="on">Local files</li><li>Google Drive</li><li>OneDrive</li><li>Dropbox</li><li class="on">Box</li><li class="on">Nextcloud</li><li class="on">SMB</li><li>S3</li><li>Google Cloud Storage</li><li>Azure Blob Storage</li></ul></div>
-      <div><h3>Customers and data</h3><ul><li class="on">Salesforce</li><li class="on">HubSpot</li><li>Zendesk</li><li>Intercom</li><li>ServiceNow</li><li>Dynamics 365</li><li>Snowflake</li><li class="on">PostgreSQL</li><li>Airtable</li><li class="on">Web pages</li><li class="on">RSS and Atom</li></ul></div>
-    </div>
-    <p class="after"><a href="/docs/connectors">See what each one reads</a> or <a href="/docs/connectors/authoring">write your own in Python</a></p>
-  </div>
-</section>
+<div class="sand" aria-hidden="true"><canvas></canvas><canvas></canvas></div>
 
 <!--END-->
 </main>

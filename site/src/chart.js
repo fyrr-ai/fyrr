@@ -511,4 +511,5 @@
   }
 
   global.createChart = createChart;
+  global.chartGrain = { makeNoise, BAYER };   // coast.js draws with the same noise and dots
 })(window);

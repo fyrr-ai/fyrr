@@ -1,4 +1,4 @@
-/* page.js — wires the hero chart to the page and draws the squares of the comparison. */
+/* page.js — wires the hero chart to the page. */
 (function () {
   'use strict';
   /* Shared reveal, footer and motion rules live in site.js. */
@@ -81,22 +81,4 @@
   new IntersectionObserver(function (entries) {
     if (heroReady) hero.show(entries[0].isIntersecting); else hero.visible = entries[0].isIntersecting;
   }, { rootMargin: '100px 0px' }).observe(wrapper);
-
-  whileVisible(document.getElementById('light'), function (el) { return startLight(el); });
-
-  /* ---------- the comparison: data-squares squares, wrapped to the width of the row ---------- */
-  function drawSquares(c) {
-    var n = +c.dataset.squares, pitch = 14, side = 12, columns = Math.floor((c.clientWidth + pitch - side) / pitch);
-    if (columns < 1) return;
-    c.width = c.clientWidth;
-    c.height = Math.ceil(n / columns) * pitch - (pitch - side);
-    c.style.height = c.height + 'px';
-    var ctx = c.getContext('2d');
-    ctx.fillStyle = getComputedStyle(c).color;
-    for (var i = 0; i < n; i++) ctx.fillRect(i % columns * pitch, Math.floor(i / columns) * pitch, side, side);
-  }
-  var squares = document.querySelectorAll('[data-squares]');
-  function drawAll() { squares.forEach(function (c) { if (c.width !== c.clientWidth) drawSquares(c); }); }
-  drawAll();
-  window.addEventListener('resize', drawAll);
 })();
