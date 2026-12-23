@@ -325,14 +325,16 @@ const MEMBERSHIP_READS: usize = 16;
 /// count of them read after the first page. A list that may not fit one page
 /// is read again from its start instead, with the count read again after it.
 ///
-/// Keycloak counts organization groups and leaves them out of the list. A list
-/// that holds fewer groups than the count therefore stands when a second read
-/// of both finds the same, and any difference fails the pull as incomplete. So
-/// do more groups than the count and a group listed twice.
+/// Keycloak counts organization groups and leaves them out of the list. Fewer
+/// groups than the count, on the first page or in all, therefore stand when
+/// one more read of the whole list and of the count finds the same. Any
+/// difference fails the pull as incomplete. So do more groups than the count
+/// and a group listed twice.
 async fn memberships(api: &KeycloakRead, id: &str) -> Result<BTreeSet<String>> {
     let url = append(&api.base, &["users", id, "groups"])?;
     let page = api.page(&url, 0, GROUP_FIELDS).await?;
     let count = api.count(&["users", id, "groups", "count"]).await?;
+    let short = page.len() < count.min(PAGE);
     let ids = if page.len() == PAGE || count > PAGE {
         listed_again(api, id, count).await?
     } else {
@@ -340,7 +342,7 @@ async fn memberships(api: &KeycloakRead, id: &str) -> Result<BTreeSet<String>> {
         add_listed(&mut ids, &page, count)?;
         ids
     };
-    if ids.len() < count && listed_again(api, id, count).await? != ids {
+    if (short || ids.len() < count) && listed_again(api, id, count).await? != ids {
         return Err(WriterError::DirectoryPullIncomplete);
     }
     Ok(ids)
@@ -1183,6 +1185,9 @@ mod tests {
         let to = |held: usize| (0..held).collect::<Vec<_>>();
         // 99 groups, one that is left out, and 50 more on the second page.
         let short_first = [to(99), vec![900], (100..150).collect()].concat();
+        // The two pages of groups 0 to 100 when the user leaves 0 and joins 101
+        // between them.
+        let swapped = [to(100), vec![101]].concat();
         let incomplete = Err(WriterError::DirectoryPullIncomplete);
         // (groups at each read of the list from its start, counts in order,
         // expected, pages read); the last list answers every later read.
@@ -1206,6 +1211,14 @@ mod tests {
             (
                 vec![to(150), to(149), to(150)],
                 vec![150, 150, 150],
+                incomplete,
+                5,
+            ),
+            // Two joined between the first page and the count. The next read is
+            // as long as the count, but its pages do not belong together.
+            (
+                vec![to(99), swapped, (1..102).collect()],
+                vec![101, 101, 101],
                 incomplete,
                 5,
             ),

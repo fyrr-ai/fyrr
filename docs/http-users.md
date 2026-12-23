@@ -174,7 +174,7 @@ a snapshot file being read is read to its end first, and a publication under
 way is finished, before the service exits.
 [Scheduling](deployment.md#scheduling) shows the cron alternative. Every enabled
 user with a verified e-mail in `verified_domains` that no other enabled user has
-becomes a [canonical user](architecture.md#terms).
+verified becomes a [canonical user](architecture.md#terms).
 
 Start the reader on the reader host, behind a TLS-terminating proxy that
 keeps the public `Host` header:
@@ -294,7 +294,7 @@ curl https://fyrr.example.com/mcp \
 | Symptom | Cause and fix |
 | --- | --- |
 | `401 unauthorized` | The token failed a [token rule](#tokens): usually the audience (`fyrr:read` is not a default scope of the sign-in client, or its Audience mapper does not add `fyrr` to the access token), an expired token, or a token from another realm. Decode it and compare `iss`, `aud`, `scope` and `typ`. |
-| `503 authorization_unavailable` | The token is valid but its subject is not bound: the user is not yet in a published directory pull, is disabled, has no verified e-mail in `verified_domains`, or shares that e-mail with another enabled account. It also means the keys could not be fetched. Check `fyrr writer status`. |
+| `503 authorization_unavailable` | The token is valid but its subject is not bound: the user is not yet in a published directory pull, is disabled, has no verified e-mail in `verified_domains`, or another enabled account has verified the same e-mail. It also means the keys could not be fetched. Check `fyrr writer status`. |
 | A user is missing although the e-mail looks right | Keycloak does not mark it verified. Users federated from LDAP need *Trust Email* on the LDAP provider, or a verified flag set by an administrator. |
 | Two users with the same e-mail both get `503 authorization_unavailable` | The realm allows *Duplicate emails*, and an address that several enabled accounts have verified maps to none of them. Give each its own address: the next pull maps them. With all but one disabled that one can sign in again, but accounts of a source with this address link to nobody while a disabled account has it verified. |
 | `403 host_mismatch` | The proxy does not pass the public `Host`: set `proxy_set_header Host $host`. The reader logs `http refused code=host_mismatch`. |
