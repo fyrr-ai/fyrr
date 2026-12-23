@@ -22,6 +22,8 @@ ARTICLE = {
     "updated_at": "2026-03-01T10:00:00Z",
 }
 
+GONE = (404, {"error": "RecordNotFound", "description": "Not found"})
+
 
 def page(*articles, more=False, cursor=None):
     return {"articles": articles, "meta": {"has_more": more, "after_cursor": cursor}}
@@ -42,7 +44,8 @@ def zendesk(monkeypatch):
             pages = replies.get(self.headers.get("Authorization"))
             if not pages:
                 return self.send_json(400, {})
-            self.send_json(200, pages.pop(0))
+            reply = pages.pop(0)
+            self.send_json(*(reply if isinstance(reply, tuple) else (200, reply)))
 
     with Serving(Handler) as server:
 
@@ -119,6 +122,9 @@ def test_public_articles(zendesk):
     pages[1] = page({**ARTICLE, "user_segment_ids": [4]})
     listing = run("reconcile", *pages, *pages, sections=(42, 43)).documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == [other["root_id"]]
+    pages = [GONE, page(second)]
+    listing = run("reconcile", *pages, *pages, sections=(42, 43)).documents[-1]["body"]
+    assert listing["complete"] and listing["root_ids"] == [other["root_id"]]
 
 
 def test_anonymous_access(zendesk):
@@ -139,6 +145,11 @@ def test_anonymous_access(zendesk):
         [grant] = next(synced(settings, scope, known).permissions(None)).documents
         assert grant.readers == expected
         assert not replies[None]
+    # A deleted section leaves the grants of the others.
+    replies[None] = [GONE, page(ARTICLE)] * 2
+    both = scope | {"section_ids": [43, 42]}
+    [grant] = next(synced(settings, both, known).permissions(None)).documents
+    assert grant.readers == ("usr:public:desk",)
     replies[None] = [page(ARTICLE), page()]
     with pytest.raises(ValueError, match="unstable_permissions"):
         next(synced(settings, scope, known).permissions(None))
@@ -167,11 +178,17 @@ def test_anonymous_access(zendesk):
             ],
             "pagination_invalid",
         ),
+        ([None], "pagination_invalid"),
+        # Only Zendesk's own answer to the first request means that the section is gone.
+        ([page(ARTICLE, more=True, cursor="a"), GONE], "http_failure"),
+        ([(404, {"error": "InvalidEndpoint"})], "http_failure"),
+        ([(404, b"No help desk")], "http_failure"),
+        ([(403, GONE[1])], "http_failure"),
     ],
 )
 def test_incomplete_listing_fails(zendesk, pages, reason):
     run, _, _, _ = zendesk
-    with pytest.raises(ValueError, match=f"^zendesk_{reason}$"):
+    with pytest.raises(ValueError, match=f"^(zendesk_)?{reason}$"):
         run("reconcile", *pages, *pages)
 
 

@@ -1569,6 +1569,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - A deleted channel that stays in `scope.include` by its ID no longer stops a
   `slack` source once its documents are gone. Each sync kind skips a channel
   that it opened before. An ID that it never opened still fails the sync.
+- A deleted Help Center section no longer stops the other sections of a `zendesk`
+  source. No change or deletion arrived any more, and with
+  `permissions = "sync"` nobody could read any of the articles.
 - If the configuration changes a source to `fixed` or removes it without
   retirement, its stored member and permission reads stop granting access
   at the next commit that applies the configuration or publication of a
