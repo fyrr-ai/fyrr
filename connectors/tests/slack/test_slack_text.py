@@ -1,8 +1,6 @@
 """Window text rendered once, and what that changes."""
 
 from fyrr_connectors.connector import Limits
-from fyrr_connectors.slack.connector import root
-from fyrr_connectors.slack.feeds import timestamp
 
 
 def bodies(published):
@@ -44,24 +42,6 @@ def test_typed_mentions_within_the_bound_as_typed_are_published(slack, slack_ind
     slack.post(text="&lt;@U001&gt;" * 6, seconds=600)
     slack_index.sync()
     assert bodies(slack_index.published) == "Příliš žluťoučký kůň\n" + "<@U001>" * 6
-
-
-def test_a_stale_replacement_keeps_the_old_window_in_the_listing(slack, slack_index):
-    """The old window's first message is deleted and its replacement published;
-    the replacement then goes stale (the mentioned user's name changes): the
-    listing keeps the old window, as long as its replacement is not current."""
-    slack.user("U002", profile={"display_name": "A &amp;lt; B"})
-    first = slack.post(text="Old root", seconds=1)["ts"]
-    slack.post(text="<@U002>", seconds=10)
-    for _ in range(8):
-        slack.post(text="More recent window", seconds=600)
-    slack_index.sync()
-    old = root("T001", "C001", "window", timestamp(first))
-    slack.remove("C001", first)
-    slack.clock += 86400 * 1_000_000
-    slack_index.sync()
-    slack.user("U002", profile={"display_name": "A &amp;amp;lt; B"})
-    assert old in slack_index.listing()
 
 
 def test_a_thread_is_rendered_once_from_its_raw_messages(slack, slack_index):

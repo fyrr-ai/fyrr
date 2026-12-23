@@ -1,150 +1,77 @@
 """The full-ID listing of a Slack source: the published roots that are still
-backed by a live window, thread or channel, read until two passes agree."""
+backed by a live message or channel, read until two passes agree."""
 
 from __future__ import annotations
 
-import re
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
+from collections import defaultdict
 from typing import TYPE_CHECKING
 
-from .._http import MAX_ENTRIES
-from ..arrow import Upsert
-from . import threads
 from .client import ApiError
-from .feeds import Channel, catalog, history
-from .windows import build
+from .feeds import catalog, history
 
 if TYPE_CHECKING:
     from .connector import Slack
 
 
-def listing_channel(connector: Slack, channel, latest):
-    from .connector import decode, root
-
+def listing_channel(connector: Slack, channel, published):
+    """Those of the channel's `published` roots, by kind, time and end, that its history backs.
+    A window stays while a message whose author counts is within its bounds, a thread while its
+    parent is there and is such a message or has replies. Whether any of them has a text is for
+    the content sync, which removes the document if none has."""
+    # As far as the newest published message, if the clock is behind it.
+    latest = max([connector.client.now, *(end or stamp for _, _, stamp, end in published)])
     payloads = history(connector.client, channel, 0, latest)
-    known_threads = set(connector._refs(channel, "thread"))
-    messages = connector._messages(payloads, known_threads)
-    # Without the published bounds: an old window that others replace is not listed again. One
-    # that keeps its bounds, but would not get them here, is found below.
-    windows = list(build(messages, (), connector._rendered))
-    roots = {
-        root(connector.identity.workspace, channel.id, "window", item.start) for item in windows
+    eligible = sorted(item.ts for item in connector._messages(payloads, ()) if item.eligible)
+    answered = {stamp for stamp, body in payloads.items() if body.get("reply_count")}
+
+    def between(start, end):
+        position = bisect_left(eligible, start)
+        return position < len(eligible) and eligible[position] <= end
+
+    def live(kind, stamp, end):
+        if kind == "thread":
+            return between(stamp, stamp) or stamp in answered
+        return end is None or between(stamp, end)
+
+    return {key for key, *root in published if live(*root)}
+
+
+def check_channels(connector: Slack):
+    """Reads the channels again, after what was read of them: one that is lost by now is
+    out of scope, and one that changed fails the pass."""
+    current, gone = catalog(connector.client, connector.scope, connector.known_ids, connector.seen)
+    connector.gone.update(gone)
+    # An authoritative loss during this pass remains out of scope even
+    # if conversations.list still returns its stale public metadata.
+    current = {key: value for key, value in current.items() if key not in connector.gone}
+    connector.channels = {
+        key: value for key, value in connector.channels.items() if key not in gone
     }
-    for stamp in sorted(
-        {item.thread for item in messages if item.thread is not None} | known_threads
-    ):
-        thread = threads.read(
-            connector.client,
-            channel,
-            stamp,
-            connector.scope.bots,
-            connector.context.limits.document_max_bytes,
-        )
-        if thread and any(item.eligible for item in thread.messages):
-            roots.add(root(connector.identity.workspace, channel.id, "thread", stamp))
-    # A re-keyed span or a new thread does not justify deleting its old
-    # published window until the canonical replacement is acknowledged.
-    candidates = {
-        root(connector.identity.workspace, channel.id, "window", item.start): connector._change(
-            channel, "window", item.start, item.messages
-        )
-        for item in windows
-    }
-    ordered = sorted((item for item in messages if item.eligible), key=lambda item: item.ts)
-    stamps = [item.ts for item in ordered]
-    owners = {
-        item.ts: root(connector.identity.workspace, channel.id, "window", window.start)
-        for window in windows
-        for item in window.messages
-    }
-    examined = 0
-    for key in connector.known:
-        parts = decode(key, connector.identity.workspace)
-        if not parts or parts[:2] != (channel.id, "window") or key in roots:
-            continue
-        match = re.fullmatch(r"[0-9a-f]{64}:([0-9]{1,18})", connector.known[key])
-        if not match:
-            roots.add(key)  # Unknown old span: no destructive inference.
-            continue
-        end = int(match[1])
-        live = ordered[bisect_left(stamps, parts[2]) : bisect_right(stamps, end)]
-        examined += len(live)
-        if examined > MAX_ENTRIES:
-            raise ValueError("slack_replacement_scan_limit")
-        replacements = {owners[item.ts] for item in live if item.ts in owners}
-        for stamp in {item.thread for item in live if item.thread is not None}:
-            thread = threads.read(
-                connector.client,
-                channel,
-                stamp,
-                connector.scope.bots,
-                connector.context.limits.document_max_bytes,
-            )
-            target = root(connector.identity.workspace, channel.id, "thread", stamp)
-            if thread:
-                candidates[target] = connector._change(channel, "thread", stamp, thread.messages)
-                replacements.add(target)
-        if live and (
-            not replacements
-            or any(
-                target not in candidates
-                or not isinstance(candidates[target], Upsert)
-                or any(section.text == "\0" for section in candidates[target].sections)
-                or connector.known.get(target) != candidates[target].source_revision
-                for target in replacements
-            )
-        ):
-            roots.add(key)
-    # A pending root born after the listing's as-of fence cannot be deleted.
-    for key in connector.known:
-        parts = decode(key, connector.identity.workspace)
-        if (
-            parts
-            and parts[0] == channel.id
-            and parts[2] > latest
-            and history(connector.client, channel, parts[2], parts[2])
-        ):
-            roots.add(key)
-    if Channel.read(connector.client, channel.id) != channel:
-        raise ValueError("slack_channel_changed_during_listing")
-    return roots
+    if current != connector.channels:
+        raise ValueError("slack_catalog_changed_during_listing")
 
 
 def listing_ids(connector: Slack):
+    from .connector import decode, published_end
+
+    published = defaultdict(list)
+    for key, revision in connector.known.items():
+        if parts := decode(key, connector.identity.workspace):
+            published[parts[0]].append((key, *parts[1:], published_end(revision)))
     previous = None
-    latest = connector.client.now
     for _ in range(3):
         roots = set()
         for identity, channel in list(connector.channels.items()):
             try:
-                roots.update(listing_channel(connector, channel, latest))
+                roots.update(listing_channel(connector, channel, published[identity]))
             except ApiError as error:
                 if not error.gone or identity not in connector.known_ids:
                     raise
                 connector.channels.pop(identity)
                 connector.gone.add(identity)
-        for identity, channel in list(connector.channels.items()):
-            try:
-                if Channel.read(connector.client, identity) != channel:
-                    raise ValueError("slack_channel_changed_during_listing")
-            except ApiError as error:
-                if not error.gone or identity not in connector.known_ids:
-                    raise
-                connector.channels.pop(identity)
-                connector.gone.add(identity)
-        current, gone = catalog(
-            connector.client, connector.scope, connector.known_ids, connector.seen
-        )
-        connector.gone.update(gone)
-        # An authoritative loss during this pass remains out of scope even
-        # if conversations.list still returns its stale public metadata.
-        current = {key: value for key, value in current.items() if key not in connector.gone}
-        connector.channels = {
-            key: value for key, value in connector.channels.items() if key not in gone
-        }
+        check_channels(connector)
         roots = {key for key in roots if key.split(":")[2] not in connector.gone}
-        if current != connector.channels:
-            raise ValueError("slack_catalog_changed_during_listing")
         if roots == previous:
             return roots
         previous = roots

@@ -1,9 +1,8 @@
 # Slack (#930), the upgrade: main's connector publishes ten windows, then a
 # replacement for the oldest, whose first message was deleted, while the old
-# window waits for the listing. Right after the upgrade the listing keeps the
-# old window (the replacement's revision is main's, not FORMAT 2's) until a
-# content run publishes the replacement again, then drops it. Owner decision
-# (6 Dec): accepted, about one rotation (12 h) later than on main.
+# window waits for the listing. The listing goes by the channel's history: it
+# keeps the old window, as one of its messages is still there. The next content
+# run whose rotation comes to it removes it, up to 12 hours later than on main.
 
 storage = ["local"]
 

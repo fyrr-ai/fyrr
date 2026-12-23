@@ -578,17 +578,21 @@ def test_a_first_rotation_that_was_stopped_is_due_from_the_first_read_on(slack, 
     assert len(slack_index.sync()) == 1
 
 
-def test_a_window_that_another_one_replaced_is_not_listed(slack, slack_index):
+def test_a_window_that_another_one_replaced_goes_with_the_rotation(slack, slack_index):
     """A former version gave a window a new key when its first message was deleted, and left
-    the old one, with that message, to the listing."""
+    the old one, with that message, to the listing. That one keeps both."""
     first = slack.post(text="Deleted.")
     slack.post(text="Stays.")
-    (old,) = slack_index.sync()
+    slack_index.sync()
     slack.remove("C001", first["ts"])
     replacement = Index(slack)
     replacement.sync()
     slack_index.revisions |= replacement.revisions
-    assert old not in slack_index.listing()
+    assert slack_index.listing() == slack_index.revisions.keys()
+    slack.clock += 12 * HOUR
+    slack_index.sync()
+    assert len(slack_index.revisions) == 1
+    assert "Deleted." not in str(slack_index.published)
 
 
 def test_the_rotation_does_not_read_what_is_new_again(slack, slack_index):

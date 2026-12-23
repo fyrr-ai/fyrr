@@ -47,7 +47,7 @@ from .feeds import (
     history,
     rotation,
 )
-from .listing import listing_ids
+from .listing import check_channels, listing_ids
 from .permissions import AccessSnapshot, container
 from .windows import Message, build, merged, signs
 
@@ -707,9 +707,7 @@ class Slack(Connector[Settings, Scope]):
         if self.context.permissions == "fixed":
             return
         access = self._access(cursor)
-        roots = listing_ids(self) | set(self.known)
-        if len(roots) > MAX_ENTRIES:
-            raise ValueError("slack_permission_snapshot_limit")
+        check_channels(self)
         grants = {
             container(self.identity.workspace, key): values if key in self.channels else ()
             for key, values in access.readers.items()
@@ -718,7 +716,8 @@ class Slack(Connector[Settings, Scope]):
         for identity in self.gone:
             grants.setdefault(container(self.identity.workspace, identity), ())
         documents = []
-        for key in sorted(roots):
+        # A document's rights are those of its channel, which its ID names.
+        for key in sorted(self.known):
             pieces = key.split(":")
             binding = (
                 container(pieces[1], pieces[2])

@@ -260,40 +260,6 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(slac
     assert len(sizes) == 2 and max(sizes) <= limit
 
 
-def test_a_channel_that_changes_after_its_last_thread_read_fails_the_listing(slack, slack_index):
-    """C001 turns private right after the listing read its last thread, and is
-    public again while C002 is read: only the read of C001 after its last
-    thread sees the change, and the listing fails before anything is handed
-    over."""
-    slack.channel("C002", "design")
-    parent = slack.post("C001", seconds=400)
-    slack.post("C001", "Reply.", thread=parent["ts"])
-    slack.post("C002", seconds=400)
-    slack_index.sync()
-    reads = []
-
-    def after_last_thread(method, params):
-        # A thread's second history read of its parent: its last read.
-        if (
-            method == "conversations.history"
-            and params.get("channel") == "C001"
-            and params["oldest"] == params["latest"]
-        ):
-            reads.append(1)
-            return len(reads) == 2
-        return False
-
-    slack.after(after_last_thread, lambda: slack.channels["C001"].update(is_private=True))
-    slack.after(
-        lambda method, params: (
-            method == "conversations.history" and params.get("channel") == "C002"
-        ),
-        lambda: slack.channels["C001"].update(is_private=False),
-    )
-    with pytest.raises(ValueError, match="changed_during"):
-        next(slack_index.run("reconcile"))
-
-
 def test_a_channel_named_by_id_lost_before_its_first_hand_over_is_published_and_recovers(
     slack, slack_index
 ):
@@ -417,6 +383,38 @@ def test_a_message_that_reads_invalid_once_counts_in_the_next_run(slack, slack_i
     assert [section["text"] for change in changes.values() for section in change["sections"]] == [
         "Valid again."
     ]
+
+
+def test_the_listing_goes_by_the_history(slack, slack_index):
+    """What a message is left for stays, and no thread is read for it. The listing leaves out
+    what lost its messages, before the content sync does."""
+    parents = [slack.post(text="Question.", bot=n > 2, seconds=60)["ts"] for n in range(6)]
+    replies = [slack.post(text="Answer.", thread=parent)["ts"] for parent in parents]
+    windows = [
+        [slack.post(text=f"Message {n}.", seconds=400 if not n else 1) for n in range(3)]
+        for _ in range(3)
+    ]
+    slack_index.sync()
+    keys = sorted(slack_index.published, key=lambda key: key.split(":")[4])
+    assert len(keys) == 9
+    for message in (*windows[0], *windows[2][:2]):
+        slack.remove("C001", message["ts"])
+    for reply in (0, 3):  # The answer to a person, whose question stays, and to a bot.
+        slack.remove("C001", replies[reply])
+    for question in (1, 4):
+        slack.remove("C001", replies[question])
+        slack.remove("C001", parents[question])
+    parent = next(item for item in slack.messages["C001"] if item["ts"] == parents[2])
+    parent.update(subtype="tombstone", text="This message was deleted.")
+    slack.requests.clear()
+    left = [keys[n] for n in (0, 2, 5, 7, 8)]
+    assert sorted(slack_index.listing(), key=lambda key: key.split(":")[4]) == left
+    assert not [method for method, _ in slack.requests if method.endswith("replies")]
+    slack.clock -= 24 * HOUR  # Behind every message.
+    assert sorted(slack_index.listing(), key=lambda key: key.split(":")[4]) == left
+    # Without a known end, a window's messages are not known.
+    slack_index.revisions[keys[6]] = "a" * 64
+    assert keys[6] in slack_index.listing()
 
 
 def test_a_published_window_id_with_a_leading_zero_does_not_stop_the_listing(slack, slack_index):
