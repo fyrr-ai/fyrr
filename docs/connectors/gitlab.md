@@ -95,6 +95,8 @@ Each scan reads both lists in creation order, 100 records per page.
 Preserve GitLab's [pagination headers](https://docs.gitlab.com/api/rest/#pagination),
 including `X-Page` and `X-Next-Page` (empty on the last page). A project
 mismatch, ambiguous visibility or inconsistent pagination fails the scan.
+Issues and merge requests created during the scan join at the end and do not
+fail it. A total that shrinks does.
 Each list can contain up to 100,000 distinct records. The combined
 document limit is 100,000 indexed records. Duplicate IDs within a list
 abort the scan, including duplicates of hidden records. Deletion requires

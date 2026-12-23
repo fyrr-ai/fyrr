@@ -65,7 +65,8 @@ drafts, additional books and retries. The [BookStack API](https://demo.bookstack
 defaults to 180 requests per minute per user. Check the configured rate
 and allow for two passes per account in each permission and member run.
 
-A changed total, an empty batch before the end, unexpected list fields,
+Pages created during the scan join at the end of a book and do not fail it.
+A total that shrinks, an empty batch before the end, unexpected list fields,
 an HTTP `Link` header or a mismatch between the listed and returned page or book IDs aborts the scan.
 A failed scan can leave older content searchable. Deletion requires two
 complete scans that both miss the page and a writer commit.

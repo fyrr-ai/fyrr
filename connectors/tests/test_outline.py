@@ -138,6 +138,10 @@ def test_published_collection(outline):
         "project": COLLECTION,
         "labels": [],
     }
+    # The last document joined at the end after the first page.
+    grown = [page(FIRST, total=26), page([{**FIRST[0], "id": COLLECTION}, DOCUMENT], 25, 27)]
+    listing = run("reconcile", *grown, *grown).documents[-1]["body"]
+    assert listing["complete"] and len(listing["root_ids"]) == 27
     renamed = page([{**DOCUMENT, "title": "Guide", "url": "/doc/guide-0123456789"}])
     listing = run("reconcile", renamed, renamed).documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == [doc["root_id"]]
@@ -180,7 +184,7 @@ def test_invalid_document_aborts_listing(outline, changes, error):
         ([page([DOCUMENT], total=True)], "pagination"),
         ([page([DOCUMENT], total=2)], "pagination"),
         ([page([DOCUMENT], offset=1)], "pagination"),
-        ([page(FIRST, total=26), page([], offset=25, total=25)], "pagination"),
+        ([page(FIRST, total=27), page([DOCUMENT], offset=25, total=26)], "pagination"),
     ],
 )
 def test_incomplete_listing_fails(outline, pages, error):
@@ -247,6 +251,10 @@ def test_per_document_readers(outline, monkeypatch):
         next(
             run("permissions", *responses, listing, page([active]), page([], total=1), known=known)
         )
+    # The users are not in the order they joined.
+    grown = [page(hidden, total=26), page([active, {**active, "id": COLLECTION}], 25, 27)]
+    with pytest.raises(ValueError, match="outline_pagination_invalid"):
+        next(run("permissions", listing, *grown, known=known))
 
     calls.clear()
     with monkeypatch.context() as patch:

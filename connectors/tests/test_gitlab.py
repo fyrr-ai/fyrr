@@ -104,8 +104,11 @@ def test_project_documents_and_visibility(gitlab):
     sync, respond, issue, mr = gitlab
     hidden = [{**issue, "id": n, "confidential": True, "title": "secret"} for n in range(8, 108)]
     next_url = urlsplit(issue["web_url"]).netloc + "/api/v4/projects/42/issues?page=2"
-    respond("issues", hidden, **{"X-Next-Page": "2", "Link": f'<http://{next_url}>; rel="next"'})
-    respond("issues", [issue], page=2, **{"X-Total": "101", "X-Total-Pages": "2"})
+    link = {"X-Next-Page": "2", "Link": f'<http://{next_url}>; rel="next"'}
+    respond("issues", hidden, **link, **{"X-Total": "101", "X-Total-Pages": "2"})
+    # Issue 108 joined at the end after the first page.
+    joined = {**hidden[0], "id": 108}
+    respond("issues", [issue, joined], page=2, **{"X-Total": "102", "X-Total-Pages": "2"})
     respond("merge_requests", [mr, {**mr, "id": 8, "internal": True, "title": "secret"}])
     content = sync("content")
     first, second = [row for part in content.documents for row in part["body"]["changes"]]
@@ -117,6 +120,9 @@ def test_project_documents_and_visibility(gitlab):
     assert second["sections"][0]["text"] == "Fix"
     assert first["readers"] == second["readers"] == ["grp:dev"]
 
+    respond("issues", hidden, **link, **{"X-Total": "103"})
+    with pytest.raises(ValueError, match="gitlab_paging_invalid"):
+        sync("reconcile")
     foreign = '<https://other.invalid/api/v4/projects/42/issues?page=2>; rel="next"'
     respond("issues", hidden, **{"X-Next-Page": "2", "Link": foreign})
     with pytest.raises(ValueError, match="gitlab_paging_invalid"):
@@ -143,6 +149,7 @@ def test_project_documents_and_visibility(gitlab):
         ("issues", {}, {"X-Page": "2"}, "paging_invalid"),
         ("issues", {}, {"X-Total-Pages": "2"}, "paging_invalid"),
         ("issues", {}, {"X-Total": "2"}, "paging_invalid"),
+        ("issues", {}, {"X-Total": "one"}, "paging_invalid"),
     ],
 )
 def test_incomplete_listing_fails(gitlab, feed, change, headers, reason):
@@ -216,6 +223,11 @@ def test_project_roles_and_feature_gates(gitlab):
     respond("", project)
     last.append(last[0])
     with pytest.raises(ValueError, match="gitlab_identity_invalid"):
+        grants()
+    # The members are not in the order they joined.
+    respond("members/all", first, **{"X-Next-Page": "2", "X-Total": "101"})
+    respond("members/all", last, page=2, **{"X-Total": "102"})
+    with pytest.raises(ValueError, match="gitlab_paging_invalid"):
         grants()
 
     # Compare both permission passes to the published revision and native reader set.

@@ -1496,6 +1496,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   event fail `outlook-calendar`. Microsoft Graph then repeats an item on the next
   page. The busier the folder, the fewer permission syncs passed, and a reader
   could lose all messages until the next one.
+- An issue, merge request, page, document or article created during a sync no
+  longer fails the `gitlab`, `bookstack`, `outline` and `servicenow` connectors.
+  The busier and larger the source, the fewer syncs passed.
 - With `permissions = "fixed"`, the `gmail`, `google-calendar`, `google-chat`
   and `miro` connectors wait when a
   [quota per minute](docs/connectors/README.md#shared-configuration) is used

@@ -75,10 +75,12 @@ def servicenow(monkeypatch):
 def test_published_articles(servicenow):
     run, calls, origin = servicenow
     start = datetime.now(UTC).date()
-    result = run("content", page(FULL, 101), page([ARTICLE], 101))
+    # The second count covers only the rows after the first page. One of them joined since.
+    joined = {**ARTICLE, "sys_id": "a" * 32}
+    result = run("content", page(FULL, 101), page([joined, ARTICLE], 2))
     rows = result.documents[0]["body"]["changes"]
     assert [row["root_id"] for row in rows] == [
-        f"servicenow:{a['sys_id']}" for a in [*FULL, ARTICLE]
+        f"servicenow:{a['sys_id']}" for a in [*FULL, joined, ARTICLE]
     ]
     assert rows[-1]["readers"] == ["grp:support"]
     assert rows[-1]["sections"][0]["text"] == "Přístup\n\ndéjà & 東京\n🦊"
@@ -90,17 +92,18 @@ def test_published_articles(servicenow):
         "status": "published",
         "labels": [],
     }
-    assert [call["sysparm_offset"] for call in calls] == [["0"], ["100"]]
-    query = calls[0]["sysparm_query"]
-    assert query in [
+    assert [call["sysparm_query"] for call in calls] in [
         [
-            f"kb_knowledge_base={BASE}^active=true^workflow_state=published"
-            f"^valid_to>={day}^ORDERBYsys_id"
+            [
+                f"kb_knowledge_base={BASE}^active=true^workflow_state=published"
+                f"^valid_to>={day}{after}^ORDERBYsys_id"
+            ]
+            for after in ("", f"^sys_id>{FULL[-1]['sys_id']}")
         ]
         for day in (start, datetime.now(UTC).date())
     ]
     for call in calls:
-        assert call["sysparm_query"] == query
+        assert "sysparm_offset" not in call
         assert call["sysparm_limit"] == ["100"]
         assert set(call["sysparm_fields"][0].split(",")) == ARTICLE.keys()
         assert call["sysparm_exclude_reference_link"] == ["true"]
@@ -130,8 +133,10 @@ def test_published_articles(servicenow):
         ([page([{**ARTICLE, "errors": ["partial"]}], 1)], "pagination"),
         ([page([ARTICLE], 2)], "pagination"),
         ([page([ARTICLE], 0)], "pagination"),
-        ([page(FULL, 101), page([ARTICLE], 102)], "pagination"),
-        ([page(FULL, 101), page([FULL[0]], 101)], "pagination"),
+        ([page(FULL, 101), page([ARTICLE], 2)], "pagination"),
+        ([page(FULL, 101), page([FULL[0]], 1)], "pagination"),
+        ([page(FULL, 102), page([ARTICLE], 1)], "pagination"),
+        ([page(FULL, 101), page([], 0)], "pagination"),
     ],
 )
 def test_incomplete_listing_fails(servicenow, pages, reason):
@@ -255,8 +260,8 @@ def delegated(monkeypatch):
             user = self.headers["Authorization"].removeprefix("Bearer ")
             path = url.path.split("/")[-1]
             calls.append((user, path))
-            if path != ARTICLE["sys_id"] and parse_qs(url.query)["sysparm_offset"] != ["0"]:
-                calls.append((user, "unexpected offset"))
+            if "^sys_id>" in parse_qs(url.query).get("sysparm_query", [""])[0]:
+                calls.append((user, "unexpected page"))
             if path == "sys_user":
                 assert parse_qs(url.query)["sysparm_query"] == [
                     "sys_id=javascript:gs.getUserID()^active=true^ORDERBYsys_id"
@@ -338,7 +343,7 @@ def test_personal_incidents(delegated):
             proof = f"fyrr:proof:v1:{revisions[root]}:"
             assert grant.permission_revision.startswith(proof) == bool(expected)
 
-    assert ("alice", "unexpected offset") not in calls
+    assert ("alice", "unexpected page") not in calls
     known = published["full"]
     views["primary"] = primary | pages["partial"]
     with pytest.raises(ValueError, match="servicenow_pagination_invalid"):

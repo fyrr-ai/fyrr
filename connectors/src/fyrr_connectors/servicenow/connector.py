@@ -48,17 +48,17 @@ def _article(row, origin: str, base: str, today: date) -> Document:
 
 def _rows(client, table: str, query: str, fields: str) -> Iterator[dict]:
     params = {
-        "sysparm_query": f"{query}^ORDERBYsys_id",
         "sysparm_fields": fields,
         "sysparm_exclude_reference_link": "true",
         "sysparm_suppress_pagination_header": "true",
         "sysparm_limit": _LIMIT,
     }
-    offset = 0
-    total = None
+    read = total = 0
     previous = ""
     while True:
-        params["sysparm_offset"] = offset
+        # A new row can land anywhere in this order. An offset would then repeat or skip one.
+        after = f"^sys_id>{previous}" if previous else ""
+        params["sysparm_query"] = f"{query}{after}^ORDERBYsys_id"
         data, headers = client.get_with_headers(f"/api/now/table/{table}", params=params)
         error = ValueError("servicenow_pagination_invalid")
         count = headers.get("X-Total-Count", "")
@@ -69,16 +69,15 @@ def _rows(client, table: str, query: str, fields: str) -> Iterator[dict]:
         ):
             raise error
         rows = entries(data.get("result"), error)
-        if total is None:
-            total = int(count)
+        left = int(count)
         # The limit applies before ACL checks. A short page cannot prove absence.
         if (
-            total > MAX_ENTRIES
-            or int(count) != total
-            or len(rows) != min(_LIMIT, total - offset)
+            not total <= read + left <= MAX_ENTRIES
+            or len(rows) != min(_LIMIT, left)
             or "Link" in headers
         ):
             raise error
+        total = read + left
         for row in rows:
             if row.keys() & {"error", "errors", "partial", "warnings"}:
                 raise error
@@ -91,8 +90,8 @@ def _rows(client, table: str, query: str, fields: str) -> Iterator[dict]:
                 raise error
             previous = identity
             yield row
-        offset += len(rows)
-        if offset == total:
+        read += len(rows)
+        if read == total:
             return
 
 

@@ -74,7 +74,7 @@ def fixed(settings, kind):
 
 
 def test_selected_pages(bookstack):
-    settings, _, calls = bookstack
+    settings, views, calls = bookstack
     [page] = fixed(settings, "content")["changes"]
     assert calls == [
         (PRIMARY, key) for key in [("42", "0"), ("42", "1"), "/api/pages/7", ("51", "0")]
@@ -90,6 +90,8 @@ def test_selected_pages(bookstack):
         "updated_at": DETAIL["updated_at"],
         "labels": [],
     }
+    # A draft joined at the end after the first batch.
+    views[PRIMARY]["42", "1"] = {"total": 3, "data": [PAGE, {**DRAFT, "id": 8}]}
     listing = fixed(settings, "reconcile")
     assert listing["complete"] and listing["root_ids"] == [page["root_id"]]
 
@@ -99,7 +101,7 @@ def test_selected_pages(bookstack):
     [
         (("42", "0"), {"total": True}, "pagination_invalid"),
         (("42", "0"), {"errors": ["partial"]}, "pagination_invalid"),
-        (("42", "1"), {"total": 3}, "pagination_invalid"),
+        (("42", "0"), {"total": 3}, "pagination_invalid"),
         (("42", "1"), {"data": []}, "pagination_invalid"),
         (("42", "1"), {"data": [DRAFT]}, "pagination_invalid"),
         (("42", "1"), {"data": [{**PAGE, "book_id": 51}]}, "book_mismatch"),
