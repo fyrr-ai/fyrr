@@ -42,21 +42,13 @@
   .after { max-width: 80ch; margin-top: 40px; font-size: 17px; line-height: 26px; color: var(--fg-muted); text-wrap: pretty; }
   .after a, .sub a { color: var(--fg); text-decoration: underline; text-underline-offset: 3px; }
 
-  /* ===== the three steps: one lighthouse finds the answer among the islands ===== */
-  #how { padding-block: 72px; overflow: hidden; }
-  #how canvas { display: block; width: 1400px; height: 464px; margin: 0 0 16px round(down, 50% - 700px, 1px); image-rendering: pixelated; image-rendering: crisp-edges; }
-  .steps { display: flex; justify-content: space-between; align-items: center; gap: 24px; }
-  .steps h3 { font-size: 26px; line-height: 32px; font-weight: 500; letter-spacing: -.03em; }
-  .steps p { margin-top: 4px; font-size: 17px; line-height: 26px; color: var(--fg-muted); }
-  @media (max-width: 1099px) {   /* the small picture, and the steps next to it */
-    .story { display: grid; grid-template-columns: 400px minmax(0, 1fr); gap: 48px; align-items: center; margin-top: 24px; }
-    #how canvas { width: 400px; margin: 0; }
-    .steps { flex-direction: column; align-items: flex-start; }
-  }
-  @media (max-width: 699px) {
-    .story { display: block; margin-top: 8px; }
-    #how canvas { margin: 0 0 8px round(down, 50% - 200px, 1px); }
-  }
+  /* ===== what fyrr does: only words, a rest between the map and the blue screen ===== */
+  #how { padding-block: 160px; }
+  #how .sub { max-width: none; }
+  .steps { margin-top: 88px; }
+  .steps li { padding-top: 20px; border-top: 1px solid var(--line); }
+  #how .buttons { margin-top: 48px; }
+  @media (max-width: 991px) { #how { padding-block: 112px; } .steps { margin-top: 56px; } }
 
   /* ===== the comparison: a full screen in the blue of the sea, one square is what fyrr needs ===== */
   .blue { padding-block: 72px; display: flex; align-items: center; min-height: 100vh; min-height: 100svh; background: #1c34c8; color: #fff; --fg: #fff; --fg-muted: #d5dbff; --fg-dim: #b9c3ff; }
@@ -116,7 +108,11 @@
   @keyframes arch-x { 0% { background-position: -2px 0, 0 0, 100% 0, 0 2px; } 20%, 100% { background-position: 52px 0, 0 0, 100% 0, 0 2px; } }
   @keyframes arch-y { 0% { background-position: 0 -2px, 0 0, 0 100%, 2px 0; } 20%, 100% { background-position: 0 52px, 0 0, 0 100%, 2px 0; } }
 
-  /* ===== connectors ===== */
+  /* ===== connectors: the lighthouse finds a document on every island ===== */
+  #connectors { overflow: hidden; }
+  #connectors .head { margin-bottom: 24px; }
+  #connectors canvas { display: block; width: 1400px; height: 464px; margin: 0 0 32px round(down, 50% - 700px, 1px); image-rendering: pixelated; image-rendering: crisp-edges; }
+  @media (max-width: 1099px) { #connectors canvas { width: 400px; margin-left: round(down, 50% - 200px, 1px); } }
   .apps li { font-size: 16px; line-height: 28px; color: var(--fg-dim); }
   .apps h3 { margin-bottom: 8px; font-size: 16px; color: var(--fg-muted); }
   .apps .on { color: var(--fg); }
@@ -193,17 +189,14 @@
 <main>
 <section class="section" id="how">
   <div class="wrap">
-    <p class="eyebrow">Set it up in three steps</p>
-    <h2 class="title">Ask the whole company.<br>Without asking the whole company.</h2>
-    <div class="story">
-      <canvas id="light" role="img" aria-label="fyrr is a lighthouse in a dark sea. Its light goes from island to island, Jira, Slack, Notion and GitHub, and finds a document on each."></canvas>
-      <ol class="steps">
-        <li><h3>1. Connect your apps</h3><p>Slack, GitHub, Jira, Notion.</p></li>
-        <li><h3>2. Run fyrr</h3><p>One bucket. No database.</p></li>
-        <li><h3>3. Ask</h3><p>In Claude, Cursor or any agent.</p></li>
-        <li><a href="/docs/quickstart" class="btn btn--primary">Run the quickstart</a></li>
-      </ol>
-    </div>
+    <h2 class="title">fyrr lets your AI search your company.</h2>
+    <p class="sub">One question, and it looks in Slack, GitHub, Jira and Notion at once.<br>You get only what you may read.</p>
+    <ol class="cols steps">
+      <li><h3>1. Connect your apps</h3><p>fyrr copies documents and access rules.</p></li>
+      <li><h3>2. Run fyrr</h3><p>One bucket. No database.</p></li>
+      <li><h3>3. Ask</h3><p>In Claude, Cursor or any agent.</p></li>
+    </ol>
+    <div class="buttons"><a href="/docs/quickstart" class="btn btn--primary">Run the quickstart</a></div>
   </div>
 </section>
 
@@ -307,6 +300,7 @@
       <h2 class="title">57 connectors.</h2>
       <p class="sub">The 29 in white are checked every day against a real service, including who may read what. The others are tested only against simulated APIs, so try them on test data first.</p>
     </div>
+    <canvas id="light" role="img" aria-label="fyrr is a lighthouse in a dark sea. Its light goes from island to island, Jira, Slack, Notion and GitHub, and finds a document on each."></canvas>
     <div class="cols apps" style="--n:5">
       <div><h3>Chat, mail, calendar</h3><ul><li>Slack</li><li>Microsoft Teams</li><li>Google Chat</li><li>Discord</li><li class="on">Discourse</li><li class="on">Zulip</li><li>Zoom</li><li>Gmail</li><li>Outlook</li><li class="on">IMAP</li><li>Google Calendar</li><li>Outlook Calendar</li></ul></div>
       <div><h3>Docs and wikis</h3><ul><li class="on">Notion</li><li class="on">Confluence Cloud</li><li class="on">Confluence Data Center</li><li>SharePoint</li><li>OneNote</li><li class="on">Coda</li><li>GitBook</li><li>Guru</li><li class="on">Outline</li><li class="on">BookStack</li><li class="on">MediaWiki</li><li>Miro</li></ul></div>
