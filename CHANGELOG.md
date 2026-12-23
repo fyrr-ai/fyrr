@@ -1570,6 +1570,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   zones can receive access to the same revision. Documents previously indexed
   with a nonzero offset get a new revision once. For synchronized access, run
   a content sync followed by a permissions sync to renew those grants.
+- A content sync of a `github` source that needs more requests than GitHub allows in
+  an hour no longer starts over each time. The first sync of a repository with some
+  hundred pull requests, or the one after a long outage, never finished. A sync now
+  hands over what it has read on the way and
+  [the next one goes on](docs/connectors/github.md#limits), also after a stop at
+  `--timeout`, and it leaves requests to the permission reads.
 - The `jira` connector no longer finds changes late when its account's time
   zone is not UTC. The first sync of each kind after the upgrade is a full
   rescan.

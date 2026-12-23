@@ -346,11 +346,12 @@ class FakeGitHub:
                 if route == "issues" and kind == "pr":
                     topic["id"] = self.issue_ids.get((repo_id, ordinal), 2000 + ordinal)
                     topic["pull_request"] = {}
-                if params.get("since") and topic["updated_at"] < params["since"]:
+                if params.get("since") and topic["updated_at"] <= params["since"]:
                     continue
                 entries.append(topic)
             entries.sort(
-                key=lambda entry: (entry["updated_at"], entry["id"]),
+                # GitHub names no order within a second.
+                key=lambda entry: (entry["updated_at"], -entry["id"]),
                 reverse=params.get("direction") == "desc",
             )
             entries, paging = self._page(entries, path, params)
@@ -367,9 +368,9 @@ class FakeGitHub:
                         )
                     )
             if params.get("since"):
-                entries = [entry for entry in entries if entry["updated_at"] >= params["since"]]
+                entries = [entry for entry in entries if entry["updated_at"] > params["since"]]
             if params.get("sort") == "updated":
-                entries.sort(key=lambda entry: (entry["updated_at"], entry["id"]))
+                entries.sort(key=lambda entry: (entry["updated_at"], -entry["id"]))
             entries, paging = self._page(entries, path, params)
             return 200, entries, paging
         if tail[0] in ("issues", "pulls") and len(tail) >= 2 and tail[1].isdigit():

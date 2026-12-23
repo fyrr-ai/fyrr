@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import re
 import time
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import UTC, datetime
+from itertools import chain
+from operator import itemgetter
 
 from .._http import MAX_ENTRIES
 from ..arrow import (
@@ -32,8 +36,8 @@ from ..connector import (
 from ..validate import ContractViolation
 from . import conversation, render
 from .auth import AppAuth
-from .client import Client, ResponseLimit, number, object_id
-from .config import Scope, Settings
+from .client import ApiError, Client, ResponseLimit, number, object_id
+from .config import RepositoryScope, Scope, Settings
 from .feeds import (
     ConversationRef,
     Cursor,
@@ -50,6 +54,13 @@ from .permissions import AccessSnapshot, collaborators, container
 from .tree import Tree
 
 QUARANTINE = (Section(text="\0"),)
+#: Seconds after which a run first hands over what it has read: it can be killed at any time.
+HAND_OVER = 60
+#: The share of an hour's requests that content leaves to the permission and member reads, and
+#: its rotation to the feeds and the files, for the rest of the hour.
+SPARE = 0.1
+#: The conversations that the cursor names at most as denied. One of 64 repositories fits.
+DENIED = 32
 _RENDERED = re.compile(r"[0-9a-f]{64}")
 
 
@@ -89,6 +100,8 @@ class GitHub(Connector[Settings, Scope]):
         # Roots without a revision: those the effective view lacks, until this
         # run upserts one, and those this run deletes.
         self.missed: set[str] = set()
+        # Roots the effective view lacked, whatever this run did to them.
+        self.new: set[str] = set()
         if self.context.next_revisions:
             while entries := self.context.next_revisions():
                 self.known.update(entries)
@@ -101,6 +114,7 @@ class GitHub(Connector[Settings, Scope]):
             self.known.update(found)
             if root not in found:
                 self.missed.add(root)
+                self.new.add(root)
         return self.known.get(root)
 
     def _missing_roots(self, observed: set[int]):
@@ -134,22 +148,57 @@ class GitHub(Connector[Settings, Scope]):
         )
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        started = time.monotonic()
         self._open()
+        # Moves with the reads: what it says is done is pending or handed over.
         state = Cursor.decode(cursor, self.scope)
         self._missing_roots(state.observed)
-        state.repos = {key: value for key, value in state.repos.items() if key in self.installed}
-        durable = cursor or Cursor(state.fingerprint).encode()
+        state.repos = {key: state.repos.get(key, RepoCursor()) for key in self.repos}
+        kept = state.encode()
         pending: dict[str, Upsert | Delete] = {}
         limits = self.context.limits
+        spare = SPARE if self.context.permissions == "sync" else 0
+        reads, due = 0, float(HAND_OVER)
+        # fyrr takes one change of a new document from a run: these had theirs.
+        handed: set[str] = set()
+        # What the last run was denied, and this one was told nothing of.
+        unanswered: set[str] = set()
+        # When the feeds of each repository were read, and the seconds that its files and its
+        # rotation took after that.
+        asked: dict[int, int] = {}
+        took: dict[int, int] = {}
 
         # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
         weights: dict[str, int] = {}
 
-        def flush(frontier: str) -> ContentBatch:
-            batch = ContentBatch(changes=document_changes(pending.values()), cursor=frontier)
+        def flush() -> ContentBatch:
+            nonlocal kept
+            kept = state.encode()
+            batch = ContentBatch(changes=document_changes(pending.values()), cursor=kept)
+            handed.update(self.new & pending.keys())
             pending.clear()
             weights.clear()
             return batch
+
+        def clock() -> int:
+            return int(self.client.server_time.timestamp())
+
+        def low(share: float) -> bool:
+            """Whether a run that has read something leaves the rest of the hour's requests."""
+            return reads > 0 and self.client.low(share, state.spent)
+
+        def pause(place: bool = True) -> Iterator[ContentBatch]:
+            """Called before a read: ends a run when GitHub's hourly limit is near, and hands
+            over what a long one has: changes, or with `place` only how far it is."""
+            nonlocal reads, due
+            if low(spare):
+                state.spent = int(self.client.reset)
+                raise ValueError("github_rate_wait_budget")
+            reads += 1
+            age = time.monotonic() - started
+            if age >= due and (pending or (place and state.encode() != kept)):
+                due = 2 * age
+                yield flush()
 
         def hand(change: Upsert | Delete | None):
             if change is None:
@@ -186,7 +235,9 @@ class GitHub(Connector[Settings, Scope]):
                 len(candidate) > limits.max_rows
                 or batch_bytes(candidate.values(), bound, limits.max_bytes) > limits.max_bytes
             ):
-                yield flush(durable)
+                yield flush()
+                if change.root_id in handed:
+                    return
             pending[change.root_id] = change
             weights[change.root_id] = weight
             if isinstance(change, Upsert):
@@ -198,20 +249,131 @@ class GitHub(Connector[Settings, Scope]):
                 self.known.pop(change.root_id, None)
                 self.missed.add(change.root_id)
 
-        for item in self.scope.repositories:
-            if item.id not in self.repos:
-                continue
-            repo = self.repos[item.id]
-            previous = state.repos.get(item.id, RepoCursor())
-            frontier = self.client.server_time.isoformat()
-            refs = list(conversations(self.client, repo, item, previous.since))
-            if len(refs) > MAX_ENTRIES:
-                raise ValueError("github_conversation_limit")
-            # Hints are not deduplicated: a later canonical read can contradict an earlier one.
-            for ref in refs:
-                yield from hand(conversation.read(self, repo, ref))
-            for ref in comment_hints(self.client, repo, item, previous.since):
-                yield from hand(conversation.read(self, repo, ref))
+        def read(repo: Repository, ref: ConversationRef) -> Iterator[ContentBatch]:
+            change = conversation.read(self, repo, ref)
+            unanswered.discard(ref.root)
+            if not isinstance(change, Upsert) and ref.root not in state.denied:
+                # Those of former runs stay: they are asked for again.
+                state.denied = [*state.denied, ref.root][:DENIED]
+            yield from hand(change)
+
+        def repository(item: RepositoryScope) -> Iterator[ContentBatch]:
+            repo, place = self.repos[item.id], state.repos[item.id]
+            begun = clock()
+            # First what the last run was denied. An answer counts, so no source stops here.
+            for root in list(state.denied):
+                ref = ConversationRef.decode(root)
+                if ref is not None and ref.repo_id == item.id:
+                    yield from pause()
+                    try:
+                        yield from read(repo, ref)
+                    except ApiError as error:
+                        # The repository's Issues are off: that says nothing of this one.
+                        if error.status != 410:
+                            raise
+                        unanswered.add(root)
+                    else:
+                        state.denied.remove(root)
+            # A walk that goes on does not go back to what it has passed: one more finds what
+            # changed there since. It counts from here, so that the next run finds the changes
+            # of what is in `handed`.
+            for start in (place.walk[0], begun) if place.walk else (begun,):
+                # Hints are not deduplicated: a later canonical read can contradict an earlier
+                # one.
+                for hint, after in chain(
+                    conversations(self.client, repo, item, place),
+                    comment_hints(self.client, repo, item, place),
+                ):
+                    yield from pause()
+                    if hint is not None and hint.root not in handed:
+                        yield from read(repo, hint)
+                    place.walk = (start, *after)
+                # The next walk lists what changed since this one began, in whichever run.
+                place.since = datetime.fromtimestamp(start, UTC).isoformat()
+                place.walk = ()
+            commit, asked[item.id] = None, clock()
+            if item.prose or item.code:
+                # All is read at this commit: a push meanwhile is for the next run.
+                commit = self.tree.head(repo, item)
+                files = list(self.tree.files(repo, item, commit))
+                current = {ref.root for ref in files}
+                repository_revision = hashlib.sha256(
+                    json.dumps(
+                        [render.FILE_FORMAT, repo.name, repo.visibility, repo.archived]
+                    ).encode()
+                ).hexdigest()[:32]
+                numbered = list(enumerate(files, 1))
+                # From where the last run stopped: a file that leaves no revision is read in
+                # each run, and must not keep it from the others.
+                parts = [numbered[place.file :]]
+                if place.file:
+                    parts.append(numbered[: place.file])
+                for part in parts:
+                    acquired: list[Upsert | Delete] = []
+                    for following, file in part:
+                        # Without the commit: a push reads again only the files it changes.
+                        stamp = f"{file.blob}:{repository_revision}"
+                        known = self._lookup(file.root)
+                        if _stamped(known, stamp) if known else not file.size:
+                            continue
+                        if not acquired:
+                            # Without a change the time until the next hand-over is for files.
+                            yield from pause(False)
+                        try:
+                            if file.size > limits.document_max_bytes:
+                                raise render.InvalidDocument
+                            body = self.tree.blob(repo, file)
+                            # Only the latest commit of the file is read.
+                            commits = self.client.pages(
+                                repo.path + "/commits",
+                                {"sha": commit, "path": file.path, "per_page": 1},
+                                repository=repo.id,
+                            )
+                            latest = next(commits, [])
+                            rendered = render.file(
+                                repo,
+                                file,
+                                body,
+                                latest[0] if latest else None,
+                                limits.document_max_bytes,
+                            )
+                            change = (
+                                self._upsert(file.root, rendered)
+                                if rendered.sections
+                                else Delete(root_id=file.root, source_revision=rendered.revision)
+                            )
+                            if isinstance(change, Upsert):
+                                change = replace(
+                                    change, source_revision=change.source_revision + ":" + stamp
+                                )
+                        except (render.InvalidDocument, ResponseLimit):
+                            change = self._bad(file.root, repo, "github-file", file.blob)
+                        acquired.append(change)
+                        # Also when a hand-over is due: a slow run would else end in the
+                        # middle of the same eight each time.
+                        if len(acquired) == 8 or time.monotonic() - started >= due:
+                            repo.verify(self.client)
+                            for prepared in acquired:
+                                yield from hand(prepared)
+                            acquired.clear()
+                            place.file = following
+                    if acquired:
+                        repo.verify(self.client)
+                        for prepared in acquired:
+                            yield from hand(prepared)
+                    repo.verify(self.client)
+                    for root in list(self.known):
+                        if root.startswith(f"github:repo:{item.id}:file:") and root not in current:
+                            yield from hand(Delete(root_id=root, source_revision=commit))
+                    place.file = 0
+            place.commit = commit
+            state.observed.add(item.id)
+            took[item.id] = clock() - asked[item.id]
+
+        def again(item: RepositoryScope) -> Iterator[tuple[int, Repository, ConversationRef]]:
+            """What the rotation reads of a repository in this run, and since when each is due.
+            Asking for the next one says that this one is read."""
+            repo, place = self.repos[item.id], state.repos[item.id]
             refresh = sorted(
                 (
                     ref
@@ -225,96 +387,61 @@ class GitHub(Connector[Settings, Scope]):
                 ),
                 key=lambda ref: (ref.id, int(ref.kind == FeedKind.PR)),
             )
-            rotate = previous.rotate
-            now = int(self.client.server_time.timestamp())
-            elapsed = (
-                max(1, now - previous.refresh_step) if previous.refresh_step is not None else 900
-            )
+            now = asked[item.id]
+            if place.refresh_step is None:
+                # From here it waits like the others, if this run does not come to it.
+                place.refresh_step = now - 900
+            elapsed = max(1, now - place.refresh_step)
             budget = refresh_budget(len(refresh), elapsed)
-            remaining = [ref for ref in refresh if (ref.id, int(ref.kind == FeedKind.PR)) > rotate]
+            remaining = [
+                ref for ref in refresh if (ref.id, int(ref.kind == FeedKind.PR)) > place.rotate
+            ]
             # Fill the budget across the wrap: a short tail must not add a poll.
             candidates = (remaining + refresh[: max(0, budget - len(remaining))])[:budget]
-            for ref in candidates:
-                yield from hand(conversation.read(self, repo, ref))
-            completed = budget >= len(remaining)
-            next_rotate = (
-                (candidates[-1].id, int(candidates[-1].kind == FeedKind.PR))
-                if candidates and budget != len(remaining)
-                else (0, 0)
-            )
-            commit = None
-            if item.prose or item.code:
-                # All is read at this commit: a push meanwhile is for the next run.
-                commit = self.tree.head(repo, item)
-                files = list(self.tree.files(repo, item, commit))
-                current = {ref.root for ref in files}
-                repository_revision = hashlib.sha256(
-                    json.dumps(
-                        [render.FILE_FORMAT, repo.name, repo.visibility, repo.archived]
-                    ).encode()
-                ).hexdigest()[:32]
-                acquired = []
-                for file in files:
-                    # Without the commit: a push reads again only the files it changes.
-                    stamp = f"{file.blob}:{repository_revision}"
-                    known = self._lookup(file.root)
-                    if _stamped(known, stamp) if known else not file.size:
-                        continue
-                    try:
-                        if file.size > limits.document_max_bytes:
-                            raise render.InvalidDocument
-                        body = self.tree.blob(repo, file)
-                        # Only the latest commit of the file is read.
-                        commits = self.client.pages(
-                            repo.path + "/commits",
-                            {"sha": commit, "path": file.path, "per_page": 1},
-                            repository=repo.id,
-                        )
-                        latest = next(commits, [])
-                        rendered = render.file(
-                            repo,
-                            file,
-                            body,
-                            latest[0] if latest else None,
-                            limits.document_max_bytes,
-                        )
-                        change = (
-                            self._upsert(file.root, rendered)
-                            if rendered.sections
-                            else Delete(root_id=file.root, source_revision=rendered.revision)
-                        )
-                        if isinstance(change, Upsert):
-                            change = replace(
-                                change, source_revision=change.source_revision + ":" + stamp
-                            )
-                    except (render.InvalidDocument, ResponseLimit):
-                        change = self._bad(file.root, repo, "github-file", file.blob)
-                    acquired.append(change)
-                    if len(acquired) == 8:
-                        repo.verify(self.client)
-                        for prepared in acquired:
-                            yield from hand(prepared)
-                        acquired.clear()
-                if acquired:
-                    repo.verify(self.client)
-                    for prepared in acquired:
-                        yield from hand(prepared)
-                repo.verify(self.client)
-                for root in list(self.known):
-                    if root.startswith(f"github:repo:{item.id}:file:") and root not in current:
-                        yield from hand(Delete(root_id=root, source_revision=commit))
-            finished = int(self.client.server_time.timestamp())
-            state.repos[item.id] = RepoCursor(
-                frontier,
-                commit,
-                next_rotate,
-                finished,
-                finished
-                if completed
-                else (previous.rotation_start if previous.rotation_start is not None else now),
-            )
-            state.observed.add(item.id)
-        yield flush(state.encode())
+            for done, ref in enumerate(candidates):
+                yield now - elapsed + elapsed * done // budget, repo, ref
+                place.rotate = (ref.id, int(ref.kind == FeedKind.PR))
+                # What a run leaves of its budget stays due.
+                place.refresh_step = now - elapsed + elapsed * (done + 1) // budget
+            # The time that this repository took itself does not count, that of others does.
+            place.refresh_step = now + took[item.id]
+            if budget == len(remaining):
+                place.rotate = (0, 0)
+            if budget >= len(remaining):
+                place.rotation_start = place.refresh_step
+            elif place.rotation_start is None:
+                place.rotation_start = now
+
+        order = [item for item in self.scope.repositories if item.id in self.repos]
+        ids = [item.id for item in order]
+        first = ids.index(state.turn) + 1 if state.turn in ids else 0
+        order = order[first:] + order[:first]
+        # The first walk through a repository can take hours: it comes after the others.
+        new = [item for item in order if state.repos[item.id].since is None]
+        try:
+            for part in ([item for item in order if item not in new], new):
+                for item in part:
+                    # A run that stops here leaves the next one to the others.
+                    state.turn = item.id if order[1:] else None
+                    yield from repository(item)
+                state.turn = None
+                # Then the rotation: what is due the longest comes first, in whichever repository.
+                for _, repo, ref in heapq.merge(*map(again, part), key=itemgetter(0)):
+                    if low(spare + SPARE):
+                        # The rest is for what the next runs find changed: they go on from here.
+                        break
+                    before = clock()
+                    yield from pause()
+                    if ref.root not in handed:
+                        yield from read(repo, ref)
+                    took[repo.id] += clock() - before
+            # Now a conversation that GitHub denied is gone.
+            state.denied = sorted(unanswered)
+        except Exception:
+            if pending or state.encode() != kept:
+                yield flush()
+            raise
+        yield flush()
 
     def _listing_ids(self, observed: set[int] | None = None) -> set[str]:
         self._missing_roots(observed or set())

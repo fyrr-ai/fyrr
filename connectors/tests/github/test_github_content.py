@@ -100,12 +100,27 @@ def test_ack_and_replay_uses_pending_revision_view(github, index):
     assert len(rows_to_json(first.changes)) == 1
     index.apply(first)
     prior = json.loads(index.cursor)
-    assert prior["repos"] == {}, "the pass watermark has not advanced"
+    assert prior["repos"]["1"]["since"] is None, "the pass watermark has not advanced"
     stream.close()
     changes = index.sync()
     assert len(index.published) == 4
     assert len([change for change in changes.values() if change["op"] == "upsert"]) == 3
     assert json.loads(index.cursor)["repos"]["1"]["since"]
+
+
+def test_what_a_stopped_sync_had_passed_is_listed_again(github, index):
+    """GitHub may list a change after a newer one: the walk after the one that was stopped goes
+    back to an hour before that one began."""
+    github._tick += 60
+    for ordinal in (2, 3):
+        github.topic(number=ordinal)
+    index.limits = replace(index.limits, max_rows=1)
+    index.apply(next(index.run()))
+    github.topic(number=1, updated_at="2026-01-01T00:30:00+00:00")
+    index.sync()
+    assert ISSUE.format(102, 2) in index.published
+    index.sync()
+    assert len(index.published) == 3
 
 
 @pytest.mark.parametrize(
@@ -142,6 +157,14 @@ def test_child_listing_failure_is_not_a_delete(github, index):
     with pytest.raises(ApiError):
         index.sync()
     assert index.cursor == old_cursor and index.published
+    # Nor does the rotation take the conversation for read.
+    github._tick += 180
+    index.sync()
+    github._tick += 180
+    github.fail("/repos/synthetic/repo-1/issues/1/comments", 404)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert json.loads(index.cursor)["repos"]["1"]["rotate"] == [0, 0] and index.published
 
 
 def test_golden_sdk_arrow_and_cursors(github):
@@ -506,6 +529,39 @@ def test_a_refresh_due_reads_a_conversation_a_feed_read_earlier(github, index, c
         assert index.published[root]["sections"][0]["text"].endswith("Edited.")
     else:
         assert root not in index.published
+
+
+@pytest.mark.parametrize(
+    ("known", "limits", "size"),
+    [(False, {"max_rows": 4}, 1), (True, {"max_rows": 1}, 1), (False, {"max_bytes": 6000}, 400)],
+    ids=["new", "known", "new-and-large"],
+)
+def test_an_issue_that_changes_after_its_read_is_read_again(github, index, known, limits, size):
+    """The feed lists it again on a later page. But fyrr takes a second change of a new
+    document that was handed over only with the next run, also when it is the size of this
+    change that hands over the first."""
+    for number in range(1, 7):
+        github.topic(number=number, body="Text. " * size if number == 3 else "Text.")
+    if known:
+        index.sync()
+        github._tick += 180
+        for number in range(1, 7):
+            github.topic(number=number, body="New.")
+    index.limits = replace(index.limits, **limits)
+
+    def change():
+        github.topic(number=2, body="Edited." * size)
+        # The rotation reads this one in the first run.
+        github.topics[1, "issue", 1]["body"] = "Edited, but not listed."
+
+    github.after(lambda method, path, params: path == REPO + "/issues/3", change)
+    batches = index.run(cursor=index.cursor)
+    roots = [change["root_id"] for batch in batches for change in index.apply(batch)]
+    assert [roots.count(ISSUE.format(100 + n, n)) for n in (1, 2)] == [1, 2 if known else 1]
+    if not known:
+        index.sync()
+    text = index.published[ISSUE.format(102, 2)]["sections"][0]["text"]
+    assert text.endswith("Edited.")
 
 
 def test_a_listed_pull_request_that_answers_404_is_left_to_its_refresh(github, index):

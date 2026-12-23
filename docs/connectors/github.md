@@ -156,6 +156,19 @@ member call is made.
 - Responses are capped at 16 MiB; 10,000 pages per feed; 100,000 entries
   per tree or collaborator list; 64 repositories per source. Reaching a
   bound fails the pass; nothing is silently skipped.
+- GitHub allows an app installation at least
+  [5,000 requests an hour](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api),
+  shared by all that use it, so a GitHub App of its own is best for fyrr. A
+  content sync takes about eight for an issue, fourteen for a pull request and
+  two for a file. So the first sync of a large repository takes several hours: a
+  run hands over what it has read after a minute, then each time its age has
+  doubled, and when it ends with `github_rate_wait_budget`. The next one goes on
+  from there by itself, also after a stop at `--timeout`. `--full` starts over.
+  Under `sync` it leaves a tenth of the hour's requests to the permission and
+  member reads. A permission read takes about 13 for each repository and two for
+  every hundred of its issues and pull requests. Up to about 60 each, four of
+  them an hour pass; above that fewer do until the sync is done, with 360 only
+  one.
 - A timestamp tie larger than one API page cannot be paged by ID and fails
   the pass (`github_updated_tie_limit`).
 - Cursors hold numeric IDs, timestamps and digests only.

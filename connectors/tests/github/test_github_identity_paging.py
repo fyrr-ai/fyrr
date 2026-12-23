@@ -57,7 +57,8 @@ def test_file_reads_recheck_repository_identity_before_yield(github, index):
 
     github.after(lambda method, path, params: "/git/trees/" in path, rename)
     with pytest.raises(ValueError, match="repository_changed"):
-        next(index.run())
+        index.sync()
+    assert index.published == {}
 
 
 def test_a_next_link_by_repository_id_or_by_name_is_followed(github, index):
