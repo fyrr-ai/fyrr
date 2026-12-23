@@ -1954,7 +1954,7 @@ mod tests {
             assert_eq!(read.users[0] == snapshot.users[0], mapped, "{enabled}");
             for at in if mapped { vec![9] } else { vec![0, 9] } {
                 assert!(!read.users[at].active, "{enabled}, {at}");
-                assert_eq!(read.users[at].aliases, [ada_key.clone()]);
+                assert_eq!(read.users[at].aliases, [ada_key.as_str()]);
             }
         }
     }
