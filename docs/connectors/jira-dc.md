@@ -53,14 +53,15 @@ The query uses the configured numeric project ID and sorts by creation time.
 It accepts up to 100,000 issues without a security level. Pages contain up to
 51 issues. Each page repeats the last issue of the page before, and the scan
 fails if that issue changed or moved. Issues created during the scan join
-at the end and do not fail it. A total that shrinks, or that grows by an
-issue created before the scan, does: Jira may still be filling its index.
-The scan compares the creation time with the `Date` header of the first
-page, so a proxy must pass that header on, or set it by a clock that agrees
-with Jira's. Search warnings, unexpected response fields, missing totals,
-partial pages, duplicate IDs and project mismatches also fail the scan. A
-deleted, moved or newly secured issue may stay visible until two complete scans
-miss it and the writer publishes the deletion.
+at the end and do not fail it, except in the second of the first page. A
+total that shrinks, or that grows by an issue created before the scan, does:
+Jira may still be filling its index. The scan compares the creation time with
+the `Date` header of the first page, so a proxy must pass that header on, or
+set it by a clock that agrees with Jira's. Search warnings, unexpected
+response fields, missing totals, partial pages, duplicate IDs and project
+mismatches also fail the scan. A deleted, moved or newly secured issue may
+stay visible until two complete scans miss it and the writer publishes the
+deletion.
 
 ## Synchronized access
 
