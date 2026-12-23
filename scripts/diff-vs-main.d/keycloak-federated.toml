@@ -1,0 +1,31 @@
+# A realm lists 40 users and counts 38, as Keycloak does with LDAP users that it
+# does not store. Main refuses every pull of it, so no removal lands. The head
+# reads the list a second time and publishes the users in both reads.
+[fixture]
+documents = 8
+keycloak = { users = 40, uncounted = 2, groups = 5 }
+
+[[expect]]
+match = '^(first pull|pull after a removal) \| exit: 1 -> 0$'
+why = "main fails with directory_pull_incomplete, the head publishes"
+
+[[expect]]
+match = '^(first pull|pull after a removal) \| keycloak\.GET users page: 1 -> 3$'
+why = "the list is read again until a page adds nobody"
+
+[[expect]]
+match = '^(first pull|pull after a removal) \| (report(\[\d+\])?|messages\[\d+\]|state\.\S+|history\S*|keycloak\.\S.*|request \S+ \S+ \S+|requests by kind \S+ \S+): '
+why = "the head finishes the pull and publishes the directory"
+
+[[step]]
+name = "first pull"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+want = { base = 1, head = 0 }
+
+[[step]]
+name = "pull after a removal"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+want = { base = 1, head = 0 }
+keycloak_events = [{ path = "/users/count$", do = "remove", user = "f:ldap:u00039", group = "g004" }]

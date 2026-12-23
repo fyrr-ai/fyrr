@@ -120,6 +120,7 @@ append = "\n[reader.http]\nlisten = '127.0.0.1:{port2}'\n"          # appended t
                               # {unusable_jwks} serves an RSA key with an undecodable modulus
 env = { FYRR_TEST_KEY = "..." }        # more environment for every process
 keycloak = { users = 40, groups = 5, delay_ms = 20 }  # a fake Keycloak realm and [identity.directory] on every host
+                              # `uncounted = 2`: the last 2 users are listed but not counted
 fake = { script = "jira/fake_jira.py", source = "[[sources]] … api_endpoint = '{endpoint}' …" }
                               # a synthetic connector API of connectors/tests, and its source on every host
 copy = true                   # a `copy` host: the commit host's configuration on storage of its
