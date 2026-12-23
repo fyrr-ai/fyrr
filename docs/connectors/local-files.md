@@ -164,7 +164,7 @@ the selection twice, so use small scopes.
   `include`, began matching `exclude`, or became a symlink. The complete
   listing at `intervals.reconcile` catches any it missed.
 - An unreadable non-excluded directory, or an entry whose type cannot be read,
-  fails the content sync with `source_unavailable` and deletes nothing.
+  fails the content sync (`provider_failure`) and deletes nothing.
 
 ## Limits
 

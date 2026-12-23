@@ -176,6 +176,10 @@ for the whole read. A failed pull publishes no directory snapshot.
   (`issuer`, `subject`) in the custom user extension
   `urn:fyrr:params:scim:schemas:extension:identity:2.0:User` and support
   conditional writes.
+  The reader token of a group is `grp:scim:<id>`; the answer to
+  `POST /scim/v2/Groups` gives the `id`. A group that is created again gets a
+  new one, also in a copy of the namespace: change the token wherever `readers`
+  names it.
   If a commit, a write turn, a maintenance step or another change holds
   the namespace lease, a change returns `503` with `Retry-After: 1` at
   once and publishes nothing. The provider should retry after one second.

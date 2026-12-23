@@ -4,7 +4,7 @@
 >
 > - How to watch a running deployment: `fyrr writer status`,
 >   `fyrr reader check`, `/readyz` and the telemetry in every successful tool
->   response.
+>   response of the default format.
 > - How readers pick up new versions, what `fyrr writer maintain` does, and
 >   how to restore, retire or purge.
 > - How an operator queries the served version with DuckDB, around every
@@ -36,8 +36,9 @@ Setting a deployment up (topology, images, scheduling) is in
   `metrics_listen` address is configured.
 - [Vector recall](#vector-recall) says how closely the vector index agrees with
   an exact search, measured on request.
-- Every successful MCP tool response carries stage timings and S3 request counts in
-  `metadata.telemetry`.
+- Every successful MCP tool response in the default `structured` format carries
+  S3 request counts in `metadata.telemetry`. All tools but `search` report
+  stage timings there, too.
 - A tool call or JSON route answered under a code other than its internal one
   (most often `storage_unavailable` for a failed embedding of an exact search,
   a publication or a configuration fault) logs one line on stderr with both
@@ -516,8 +517,8 @@ fyrr writer restore PUBLICATION_ID      # new version from that point
 The ID of the publication that is served now is the `publication_id` that
 `fyrr writer commit` and `fyrr reader check` print, that the
 [namespace report](http-api.md#namespace-report) answers and that the
-[metadata](mcp-tools.md#response-metadata) of every successful reader response
-carries. A document write, `fyrr writer serve` and `fyrr writer maintain` name no
+[metadata](mcp-tools.md#response-metadata) of a reader response in the default
+`structured` format carries. A document write, `fyrr writer serve` and `fyrr writer maintain` name no
 publication: record the ID before a change that you may want to undo.
 
 No command prints the ID of an older publication. Its manifest is the object
@@ -676,7 +677,8 @@ What the recovery needs, besides the two configuration files:
 - The directory: for Keycloak, the pull's client credentials; for a snapshot
   file, a file built more than `identity.directory.max_clock_skew` after the
   copy (see above); for SCIM, the identity
-  provider provisioning the copy again.
+  provider provisioning the copy again, which
+  [gives its groups new reader tokens](identity.md#other-directory-providers).
 
 The sequence, with the backup's configuration `backup.toml` and the copy's
 `restored.toml`:
@@ -1126,7 +1128,8 @@ fyrr --config fyrr-next.toml reader check
 
 With a SCIM directory, provision users and groups into the new namespace
 through `writer serve` with its administration listener before
-`reader check`.
+`reader check`. Its groups have
+[new reader tokens](identity.md#other-directory-providers) there.
 
 Then point writers and readers at the new file. Keep the old file for
 cleanup: first copy every namespace object byte-for-byte into an export

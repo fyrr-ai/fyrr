@@ -7,8 +7,8 @@
 >   ticket, the pull requests, the threads and the docs behind a task.
 > - Each agent runs its own reader against one bucket. Readers never
 >   coordinate, so a larger fleet needs no extra service.
-> - Every response names the publication it read. Store it with the run and
->   you can tell later what the agent knew.
+> - Every successful response in the default format names the publication it
+>   read. Store it with the run and you can tell later what the agent knew.
 
 ## What the agents get
 
@@ -34,12 +34,14 @@ tickets, pull requests, threads and documents nobody linked. At the start of
 a task, search once with the ticket's title and its body as two queries:
 
 ```json
-{ "queries": ["<ticket title>", "<ticket body, first 4,096 characters>"], "limit": 20 }
+{ "queries": ["<ticket title>", "<start of the ticket body, at most 4,096 bytes>"], "limit": 20 }
 ```
 
 Title and body together find more than either alone, and each document comes
-back once. The agent then reads what looks relevant with `fetch` and searches
-on from there.
+back once. A longer or a blank text refuses the whole search: cut the body by
+its bytes in UTF-8, at the end of a character, and search a ticket without a
+body with its title as `query`. The agent then reads what looks relevant with
+`fetch` and searches on from there.
 
 To read a ticket the current one names, look it up by key: `search` with
 `attributes: [{"key": "jira.key", "values": ["PROJ-123"]}]`, no `query` and
@@ -110,7 +112,8 @@ a source is a command.
 
 ## Know what an agent knew
 
-Every successful response carries `publication_id` and `committed_at` in its
+Every successful response in the default `structured` format carries
+`publication_id` and `committed_at` in its
 [metadata](mcp-tools.md#response-metadata). Write them to the run log next to
 the change the agent produced. When nobody reads the diff, this is the record of
 which tickets and decisions the agent could see.

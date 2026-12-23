@@ -17,8 +17,9 @@ generated from the Rust types and compared in CI. Terms such as publication
 and pin are defined in [How fyrr works](architecture.md#terms).
 
 Every tool definition carries the MCP contract version in
-`_meta["fyrr/schema_version"]`; every successful response carries it in
-`metadata.schema_version` (currently `4.1`). Returned text is data, not instructions.
+`_meta["fyrr/schema_version"]`; every successful response in the default
+`structured` format carries it in `metadata.schema_version` (currently `4.1`).
+Returned text is data, not instructions.
 
 ## Transport
 
@@ -75,9 +76,9 @@ message that names one of its own members twice, such as `id` or one it does
 not know, is no valid request: it is answered with HTTP 400 and the JSON-RPC
 error `-32600`. Over stdio rmcp parses the message before the reader sees it:
 of a member repeated inside `arguments` the last one counts, and a call whose
-params name one of their own members twice, such as `name`, is answered with
-a JSON-RPC error (`-32601` for `name`), not with a tool error. Byte limits (`x-maxUtf8Bytes`) are enforced on every
-string before admission, next to the character limits.
+params have `name` or `arguments` twice is answered with the JSON-RPC error
+`-32602`, not with a tool error. Byte limits (`x-maxUtf8Bytes`) are enforced on
+every string before admission, next to the character limits.
 
 ## `search`
 
@@ -87,12 +88,12 @@ empty result is not an error. Scores only order results.
 
 | Argument | Meaning |
 | --- | --- |
-| `query` | 1–4096 characters. Omit it to search by `vector`, or to list by `updated_at` (then `order` must be `updated_at`) or by `order_by`. |
-| `queries` | 2–16 query texts of 1–4096 characters each instead of `query`. `limit` is then per query; hits are interleaved by rank and query index and deduplicated across queries, up to `namespace.retrieval.max_documents`. |
+| `query` | 1–4096 bytes of UTF-8 text, not only white space. Omit it to search by `vector`, or to list by `updated_at` (then `order` must be `updated_at`) or by `order_by`. |
+| `queries` | 2–16 query texts of 1–4096 bytes instead of `query`, each with the same rules. `limit` is then per query; hits are interleaved by rank and query index and deduplicated across queries, up to `namespace.retrieval.max_documents`. |
 | `vector` | A query vector with 1–8192 components matching the selected vector's dimensions. It replaces the embedding of `query`. Alone, it searches only the dense lane without making an embedding call. A vector of another dimension, with a non-finite number, or all zeros (at 16-bit precision) is `invalid_argument`. Not with `queries` or `order_by`. |
 | `exact` | `true` scores every document that passes the filters and the caller's permissions instead of probing the vector index. At most 100000 such rows, else `invalid_argument`; `deadline_ms` also bounds it. With `query` and no `vector`, the text must embed: if it cannot, the search fails instead of answering from the text alone. Needs `query`, `queries` or `vector`. |
 | `vectors` | 1–32 query vectors, each with 1–8192 components matching the dimensions of a `multi` `vector_attribute`, searched as one multi-vector query (see [`namespace.vectors`](tuning.md#namespacevectors)); instead of `vector`, which a `multi` attribute refuses as `vectors` refuses any other attribute. Needs `vector_attribute`. |
-| `vector_attribute` | 1–128 characters: the named vector attribute the dense search reads, as declared in [`namespace.vectors`](tuning.md#namespacevectors); default the built-in `vector`. A text is embedded by the namespace's model only for an attribute that names a `string` attribute it is embedded from: for another, send `vector`, or the request is `invalid_argument`, as it is for a name the namespace does not declare and for a `vector` of another dimension than the attribute's. Needs `query`, `queries` or `vector`. A row with no vector in the attribute is not returned. |
+| `vector_attribute` | 1–128 characters: the named vector attribute the dense search reads, as declared in [`namespace.vectors`](tuning.md#namespacevectors); default the built-in vector, which has no name to send (`vector` is refused). A text is embedded by the namespace's model only for an attribute that names a `string` attribute it is embedded from: for another, send `vector`, or the request is `invalid_argument`, as it is for a name the namespace does not declare and for a `vector` of another dimension than the attribute's. Needs `query`, `queries` or `vector`. A row with no vector in the attribute is not returned. |
 | `limit` | 1–1000 documents, default 50. With `query` at most 75, and with `queries` it is per query, default and maximum 20. Only a listing (without `query` and `queries`) goes beyond 75, and `offset + limit` stays within 1000. |
 | `offset` | 0–999: documents a listing (without `query` and `queries`) skips. See [Paging and scanning](#paging-and-scanning). |
 | `output` | `metadata`, `excerpt` (default) or `content`: what text each hit carries. |
@@ -406,8 +407,9 @@ the reader offers these two tools and no others, over stdio and over
 Streamable HTTP with the same per-request authentication.
 `fixtures/mcp/tools-list-chatgpt.json` is its exact `tools/list` response,
 generated from the Rust types like the one above. Each reply carries
-`structuredContent` and the same JSON in `content[0].text`, but no
-`metadata`; errors are the structured errors [below](#errors).
+`structuredContent` and the same JSON in `content[0].text`, but not the
+[response metadata](#response-metadata); errors are the structured errors
+[below](#errors).
 
 `search` takes `query` (1–4096 UTF-8 bytes) and runs the fyrr `search` of
 that query alone, with its default limit and no text per hit. It returns
@@ -454,10 +456,12 @@ a key of the arguments.
 - An array or an object where the schema has none is named where it is, such as
   `exclude[0]`; at the top of the arguments nothing is named.
 - Inside `filter`, the member a condition lacks is named, such as `filter.value`;
-  any other fault of the filter tree names `filter`.
+  any other fault of the filter tree names `filter`. A `field` that the
+  namespace does not declare is found later and names nothing.
 - `member` is also left out for a `fetch` with none of its lookups, an unknown
   tool, and, over Streamable HTTP, a member named twice. Over stdio rmcp keeps
-  the last of repeated members, and the call is checked with that one.
+  the last of the members repeated inside `arguments`, and the call is checked
+  with that one.
 
 The table includes the HTTP-only `rate_limited` code.
 

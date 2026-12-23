@@ -31,7 +31,8 @@ spec:
           args: ["--config", "/etc/fyrr/fyrr.toml", "writer", "serve"]
           {{- include "fyrr.containerSecurity" . | nindent 10 }}
           env:
-            # The writer's vector cache defaults to $XDG_CACHE_HOME/fyrr/writer-embeddings.
+            # The writer's vector cache defaults to $XDG_CACHE_HOME/fyrr/writer-embeddings,
+            # and its scratch space is beside it.
             - name: XDG_CACHE_HOME
               value: /cache
             {{- with .Values.writer.env }}
@@ -55,7 +56,7 @@ spec:
             - name: config
               mountPath: /etc/fyrr
               readOnly: true
-            # Scratch space of maintenance and of the provider workers.
+            # Temporary files of the connectors.
             - name: scratch
               mountPath: /tmp
             - name: cache

@@ -163,7 +163,7 @@ async with AsyncClient(reader_url, writer_url, api_key=key) as client:
 | `write(namespace, request)` | `POST /v1/namespaces/{namespace}/documents` | writer |
 | `iter_namespace_pages(prefix="", *, page_size=1000)` | `GET /v1/namespaces`, in storage order | reader |
 | `iter_namespaces(prefix="", *, page_size=1000)` | `GET /v1/namespaces`, sorted by name | reader |
-| `iter_documents(namespace, filter=None, page_size=1000, consistency=None)` | `query`, by the document key | reader |
+| `iter_documents(namespace, *, filter=None, page_size=1000, consistency=None)` | `query`, by the document key | reader |
 
 The key is stripped of surrounding whitespace, so one read from a file works;
 a key with a space, a control character or a non-ASCII character is refused
