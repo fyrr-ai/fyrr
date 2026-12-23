@@ -876,7 +876,7 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
         client
             .post(format!("{endpoint}/admin/realms"))
             .bearer_auth(fresh_token().await)
-            .json(&json!({"realm":realm,"enabled":true,"sslRequired":"none"}))
+            .json(&json!({"realm":realm,"enabled":true,"sslRequired":"none","organizationsEnabled":true,"duplicateEmailsAllowed":true,"loginWithEmailAllowed":false}))
             .send()
             .await
             .unwrap()
@@ -986,7 +986,8 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
     assert_eq!(state(&commit).await.identity, before.identity);
     assert_eq!(hit_count(&mut mcp), 2);
     // A valid HTTP short page is not completion: retain real Keycloak counts,
-    // but truncate a directory page. No publication may result.
+    // but truncate a directory page. No publication may result. Memberships
+    // are truncated once: a second read that finds the same list lets it stand.
     for truncated in ["users", "groups", "memberships"] {
         use std::sync::{
             Arc,
@@ -1005,6 +1006,11 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
             };
             if request.starts_with("GET ") && truncate && response.starts_with(b"HTTP/1.1 200") {
                 super::boundary::rewrite_ok_body(response, |body| {
+                    if select == "memberships"
+                        && (body.as_slice() == b"[]" || captured.load(Ordering::SeqCst))
+                    {
+                        return false;
+                    }
                     captured.store(true, Ordering::SeqCst);
                     *body = b"[]".to_vec();
                     true
@@ -1054,6 +1060,61 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
             .success()
     );
     assert_eq!(state(&commit).await.identity, before.identity);
+    // Keycloak counts an organization group among a user's groups and does not
+    // list it, and two accounts have one address. A removed membership lands all
+    // the same, and so does the disabled user after it.
+    let create = async |path: &str, body: Value| {
+        let response = client
+            .post(format!("{base}/{path}"))
+            .bearer_auth(fresh_token().await)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{path}");
+        let location = response.headers().get("location");
+        location.map(|url| url.to_str().unwrap().rsplit('/').next().unwrap().to_owned())
+    };
+    for name in ["twin-a", "twin-b"] {
+        let twin = json!({"username":name,"email":"twin@example.test","emailVerified":true,"enabled":true});
+        create("users", twin).await;
+    }
+    let organization = json!({"name":"org","domains":[{"name":"example.test"}]});
+    let organization = create("organizations", organization).await.unwrap();
+    let organization = format!("organizations/{organization}");
+    create(&format!("{organization}/members"), json!(uid)).await;
+    let groups = format!("{organization}/groups");
+    let group = create(&groups, json!({"name":"team"})).await.unwrap();
+    for (method, path) in [
+        (
+            Method::PUT,
+            format!("{organization}/groups/{group}/members/{uid}"),
+        ),
+        (Method::DELETE, format!("users/{uid}/groups/{child}")),
+    ] {
+        let response = client
+            .request(method, format!("{base}/{path}"))
+            .bearer_auth(fresh_token().await)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204, "{path}");
+    }
+    let counted: Value = client
+        .get(format!("{base}/users/{uid}/groups/count"))
+        .bearer_auth(fresh_token().await)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(counted["count"], 1);
+    let output = directory_command(&commit, Some(&fresh_token().await));
+    assert!(output.status.success(), "{}", report(&output));
+    let a = super::directory::artifact(&commit).await.1;
+    assert_eq!(a.principals.len(), 1);
+    assert!(a.principals[0].groups.is_empty());
     assert_eq!(
         client
             .put(format!("{base}/users/{uid}"))

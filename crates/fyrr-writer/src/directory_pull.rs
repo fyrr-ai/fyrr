@@ -321,35 +321,56 @@ impl KeycloakRead {
 /// Reads in flight at once: the memberships of users, or the children of
 /// groups. Each user's own reads stay in order.
 const MEMBERSHIP_READS: usize = 16;
-/// The groups of user `id`. A first page that is not full is checked against a
-/// single count read after it, catching truncated answers and mid-read changes.
-/// A full first page is read again from its start between two counts, which
-/// must equal what the pages hold.
-async fn memberships(api: &KeycloakRead, id: &str) -> Result<Vec<String>> {
-    let parts = ["users", id, "groups"];
-    let counted = ["users", id, "groups", "count"];
-    let first = api
-        .page(&append(&api.base, &parts)?, 0, GROUP_FIELDS)
-        .await?;
-    let (memberships, count) = if first.len() < PAGE {
-        let count = api.count(&counted).await?;
-        (first, count)
-    } else {
-        let count = api.count(&counted).await?;
-        let memberships = api.pages(&parts, GROUP_FIELDS).await?;
-        if api.count(&counted).await? != count {
-            return Err(WriterError::DirectoryPullIncomplete);
-        }
-        (memberships, count)
-    };
-    let ids = memberships
-        .iter()
-        .map(|g| text(g, "id").map(str::to_owned))
-        .collect::<Result<Vec<_>, _>>()?;
-    if ids.iter().collect::<BTreeSet<_>>().len() != count || memberships.len() != count {
+/// The groups of user `id` that Keycloak lists. They are checked against the
+/// count of them read after the first page. A list that does not fit one page
+/// is read again from its start, with the count read again after it.
+///
+/// Keycloak counts organization groups and leaves them out of the list. A list
+/// that holds fewer groups than the count therefore stands when a second read
+/// of both finds the same, and any difference fails the pull as incomplete. So
+/// do more groups than the count and a group listed twice.
+async fn memberships(api: &KeycloakRead, id: &str) -> Result<BTreeSet<String>> {
+    let url = append(&api.base, &["users", id, "groups"])?;
+    let page = api.page(&url, 0, GROUP_FIELDS).await?;
+    let count = api.count(&["users", id, "groups", "count"]).await?;
+    let mut ids = BTreeSet::new();
+    add_listed(&mut ids, &page, count)?;
+    if page.len() == PAGE || count > PAGE {
+        ids = listed_again(api, id, count).await?;
+    }
+    if ids.len() < count && listed_again(api, id, count).await? != ids {
         return Err(WriterError::DirectoryPullIncomplete);
     }
     Ok(ids)
+}
+/// Every group that Keycloak lists for user `id`, whose count was `count` before
+/// and must be after. A page that is not full ends the list only past the count:
+/// before it, the page may be short because groups were left out of it.
+async fn listed_again(api: &KeycloakRead, id: &str, count: usize) -> Result<BTreeSet<String>> {
+    let url = append(&api.base, &["users", id, "groups"])?;
+    let mut ids = BTreeSet::new();
+    let mut first = 0;
+    loop {
+        let page = api.page(&url, first, GROUP_FIELDS).await?;
+        add_listed(&mut ids, &page, count)?;
+        first += PAGE;
+        if page.len() < PAGE && first >= count {
+            break;
+        }
+    }
+    if api.count(&["users", id, "groups", "count"]).await? != count {
+        return Err(WriterError::DirectoryPullIncomplete);
+    }
+    Ok(ids)
+}
+/// Adds the groups of `page` to `ids`: each once, and at most `count` in all.
+fn add_listed(ids: &mut BTreeSet<String>, page: &[Value], count: usize) -> Result<()> {
+    for group in page {
+        if !ids.insert(text(group, "id")?.to_owned()) || ids.len() > count {
+            return Err(WriterError::DirectoryPullIncomplete);
+        }
+    }
+    Ok(())
 }
 /// Reads the group tree level by level from `top`, reading the children of up
 /// to `MEMBERSHIP_READS` groups at once while enforcing the 100,000 group cap,
@@ -865,6 +886,8 @@ fn least_size(
         .saturating_add(per_group.saturating_mul(groups as u64))
 }
 
+/// The directory users of `users`. An address belongs to the one enabled account
+/// that has it verified. An address that several of them have belongs to none.
 fn keycloak_users(
     config: &Config,
     issuer: &str,
@@ -874,30 +897,37 @@ fn keycloak_users(
     let mut user_keys = BTreeMap::new();
     let mut ids = BTreeSet::new();
     let hasher = Hasher::new(config);
+    let enabled = |raw: &Value| raw["enabled"].as_bool() == Some(true);
+    // The verified corporate address of an account.
+    let address = |raw: &Value| {
+        raw["email"]
+            .as_str()
+            .filter(|_| raw["emailVerified"].as_bool() == Some(true))
+            .filter(|e| e.len() <= 4096)
+            .filter(|e| corporate(config, e))
+            .map(str::to_lowercase)
+    };
+    let mut accounts = BTreeMap::<String, usize>::new();
+    for email in users.iter().filter(|raw| enabled(raw)).filter_map(address) {
+        *accounts.entry(email).or_default() += 1;
+    }
     for raw in users {
         let id = text(raw, "id")?;
         if !ids.insert(id) {
             return Err(failed(PullCause::DuplicateId));
         }
-        let email = raw["email"]
-            .as_str()
-            .filter(|e| e.len() <= 4096)
-            .filter(|e| corporate(config, e))
-            .map(str::to_lowercase);
-        let enabled = raw["enabled"].as_bool() == Some(true);
-        let verified = raw["emailVerified"].as_bool() == Some(true);
-        let (principal, active, aliases) = match email {
-            Some(email) if enabled && verified => (email, true, Vec::new()),
-            // Preserve verified corporate email on a disabled account as an
-            // alias so `DirectoryResolver` still detects collisions with an
-            // active account sharing that email, without colliding on `key`
-            // or `token`.
-            Some(email) if verified => (
+        let (principal, active, aliases) = match address(raw) {
+            Some(email) if enabled(raw) && accounts[&email] == 1 => (email, true, Vec::new()),
+            // Preserve the verified corporate email of a disabled account, or
+            // of one that shares it with another enabled account, as an alias
+            // so `DirectoryResolver` still detects collisions on that email,
+            // without colliding on `key` or `token`.
+            Some(email) => (
                 format!("unmapped-keycloak:{id}"),
                 false,
                 vec![hasher.principal("key", &email)?],
             ),
-            _ => (format!("unmapped-keycloak:{id}"), false, Vec::new()),
+            None => (format!("unmapped-keycloak:{id}"), false, Vec::new()),
         };
         let key = hasher.principal("key", &principal)?;
         user_keys.insert(id.to_owned(), key.clone());
@@ -1133,58 +1163,82 @@ mod tests {
         (api, server)
     }
 
-    /// A user's first page that is not full is checked against one count read
-    /// after it (catching truncated responses and duplicate IDs). A full first
-    /// page is read again between two counts: pages that hold fewer than the
-    /// count, or counts that differ, fail the pull as incomplete.
+    /// A user's one page is checked against one count read after it, and a list
+    /// that does not fit a page is read again before another count. A list that
+    /// holds fewer groups than the count stands when a second read of both finds
+    /// the same. Anything else that disagrees fails the pull as incomplete.
     #[tokio::test]
     async fn memberships_are_one_page_or_pages_between_two_counts() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let group = |n: usize| serde_json::json!({"id": format!("g{n:03}"), "name": "x"});
-        // (groups on pages, counts in order, expected)
-        let cases: [(usize, &[usize], Result<usize>); 8] = [
-            (0, &[0], Ok(0)),
-            (0, &[1], Err(WriterError::DirectoryPullIncomplete)),
-            (2, &[2], Ok(2)),
-            (2, &[3], Err(WriterError::DirectoryPullIncomplete)),
-            (150, &[150, 150], Ok(150)),
-            (150, &[151, 151], Err(WriterError::DirectoryPullIncomplete)),
-            (150, &[150, 149], Err(WriterError::DirectoryPullIncomplete)),
-            (100, &[100, 100], Ok(100)),
+        // The groups `ids`, those from 900 on left out of their page as an
+        // organization group would be if Keycloak left it out after paging.
+        let page = |ids: &[usize], first: usize| {
+            let end = ids.len().min(first + 100);
+            let page = ids[first.min(end)..end].iter().filter(|n| **n < 900);
+            page.map(|n| serde_json::json!({"id": format!("g{n:03}"), "name": "x"}))
+                .collect::<Value>()
+        };
+        let to = |held: usize| (0..held).collect::<Vec<_>>();
+        // 99 groups, one that is left out, and 50 more on the second page.
+        let short_first = [to(99), vec![900], (100..150).collect()].concat();
+        let incomplete = Err(WriterError::DirectoryPullIncomplete);
+        // (groups at each read of the list from its start, counts in order,
+        // expected, pages read); the last list answers every later read.
+        let cases = [
+            (vec![to(0)], vec![0], Ok(0), 1),
+            (vec![to(2)], vec![2], Ok(2), 1),
+            (vec![to(150)], vec![150, 150], Ok(150), 3),
+            (vec![to(150)], vec![150, 149], incomplete, 3),
+            (vec![to(100)], vec![100, 100], Ok(100), 3),
+            // Fewer than the count, twice alike.
+            (vec![to(0)], vec![1, 1], Ok(0), 2),
+            (vec![to(2)], vec![3, 3], Ok(2), 2),
+            (vec![to(150)], vec![151, 151, 151], Ok(150), 5),
+            (vec![short_first], vec![150, 150, 150], Ok(149), 5),
+            // Fewer than the count, and the second read differs.
+            (vec![to(0), to(1)], vec![1, 1], incomplete, 2),
+            (vec![to(2), vec![0, 2]], vec![3, 3], incomplete, 2),
+            (vec![to(2)], vec![3, 2], incomplete, 2),
+            (
+                vec![to(150), to(149), to(150)],
+                vec![150, 150, 150],
+                incomplete,
+                5,
+            ),
+            // More than the count, and a group listed twice.
+            (vec![to(2)], vec![1], incomplete, 1),
+            (vec![to(101)], vec![100], incomplete, 3),
+            (vec![vec![1, 1]], vec![2], incomplete, 1),
         ];
-        for (held, counts, expected) in cases {
+        for (at, (lists, counts, expected, pages)) in cases.into_iter().enumerate() {
+            let expected_counts = counts.len();
+            let walks = std::sync::Arc::new(AtomicUsize::new(0));
+            let paged = std::sync::Arc::new(AtomicUsize::new(0));
             let counted = std::sync::Arc::new(AtomicUsize::new(0));
-            let counts = counts.to_vec();
             let (api, server) = api_of({
-                let counted = counted.clone();
+                let (walks, paged, counted) = (walks.clone(), paged.clone(), counted.clone());
                 move |path, query| {
                     if path.ends_with("/count") {
                         let n = counted.fetch_add(1, Ordering::SeqCst);
                         return (200, serde_json::json!({ "count": counts[n] }));
                     }
+                    paged.fetch_add(1, Ordering::SeqCst);
                     let first: usize = query["first"].parse().unwrap();
-                    (200, (first..held.min(first + 100)).map(group).collect())
+                    if first == 0 {
+                        walks.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let walk = walks.load(Ordering::SeqCst).min(lists.len());
+                    (200, page(&lists[walk - 1], first))
                 }
             })
             .await;
             let read = memberships(&api, "u").await.map(|ids| ids.len());
             server.abort();
-            assert_eq!(read, expected, "{held} groups");
-            let reads = counted.load(Ordering::SeqCst);
-            assert_eq!(reads, if held < 100 { 1 } else { 2 }, "{held} groups");
+            assert_eq!(read, expected, "case {at}");
+            assert_eq!(paged.load(Ordering::SeqCst), pages, "pages of case {at}");
+            let counted = counted.load(Ordering::SeqCst);
+            assert_eq!(counted, expected_counts, "counts of case {at}");
         }
-        // The same group twice on a page is not two memberships even when the count is 2.
-        let (api, server) = api_of(move |path, _| {
-            if path.ends_with("/count") {
-                (200, serde_json::json!({ "count": 2 }))
-            } else {
-                (200, Value::Array(vec![group(1), group(1)]))
-            }
-        })
-        .await;
-        let twice = memberships(&api, "u").await;
-        server.abort();
-        assert_eq!(twice, Err(WriterError::DirectoryPullIncomplete));
     }
 
     /// The concurrent group children walk builds nested groups in order and
@@ -1775,8 +1829,8 @@ mod tests {
 
     /// `corporate` requires a single `@` with non-empty local and domain parts
     /// free of ASCII whitespace and control characters, and `keycloak_users`
-    /// keeps disabled, unverified and non-corporate duplicate emails from
-    /// colliding on `key` or `token`.
+    /// keeps disabled, unverified, non-corporate and shared emails from colliding
+    /// on `key` or `token`.
     #[test]
     fn corporate_requires_a_strict_single_at_email_and_keycloak_avoids_inactive_collisions() {
         let mut config = fyrr_core::config::parse(
@@ -1887,11 +1941,21 @@ mod tests {
             Some(grace_key)
         );
 
-        // Two *active* verified corporate users sharing an email still collide and fail validation.
-        let mut duplicate_active = raw;
-        duplicate_active.push(user("u10", "ada@example.test", true, true));
-        let mut bad = base(&config, "keycloak");
-        keycloak_users(&config, issuer, &duplicate_active, &mut bad).unwrap();
-        assert!(bad.validate().is_err());
+        // An address that two enabled accounts have verified maps to neither, and
+        // the others stay as they are. It maps again once one of them is disabled.
+        let mut shared = raw;
+        shared.push(user("u10", "ADA@example.test", true, true));
+        for (enabled, mapped) in [(true, false), (false, true)] {
+            shared[9]["enabled"] = enabled.into();
+            let mut read = base(&config, "keycloak");
+            keycloak_users(&config, issuer, &shared, &mut read).unwrap();
+            read.validate().unwrap();
+            assert_eq!(read.users[1..9], snapshot.users[1..], "{enabled}");
+            assert_eq!(read.users[0] == snapshot.users[0], mapped, "{enabled}");
+            for at in if mapped { vec![9] } else { vec![0, 9] } {
+                assert!(!read.users[at].active, "{enabled}, {at}");
+                assert_eq!(read.users[at].aliases, [ada_key.clone()]);
+            }
+        }
     }
 }

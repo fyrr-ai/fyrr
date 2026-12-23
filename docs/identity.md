@@ -123,6 +123,16 @@ its connection or is answered 5xx or 429 is tried 3 more times, after 0.25 s,
 0.5 s and 1 s (or `Retry-After`, capped at 30 s, when sent), before it fails
 the pull. The whole pull, retries included, uses `--timeout` (default `10m`).
 
+Keycloak counts the organization groups of a user and does not list them. When
+the list holds fewer groups than the count, the pull reads both once more. If
+nothing changed, the user gets the listed groups. Otherwise the pull fails with
+`directory_pull_incomplete`.
+
+An address in `verified_domains` that several enabled accounts have verified
+(the realm setting *Duplicate emails*) maps to none of them. Their requests get
+`503 authorization_unavailable`, and the other users are published. Once a
+single enabled account has the address, the next pull maps it again.
+
 Keycloak counts can detect a short page but cannot give all requests a
 common point in time. If a group moves from user A to user B after the
 writer checks A and before it reads B, the publication can grant the group
