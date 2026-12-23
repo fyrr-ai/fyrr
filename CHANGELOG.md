@@ -1723,6 +1723,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `409 namespace_not_empty`) when a listed object is not removed by a delete, as the
   folder marker `x/` on S3. It listed and deleted it without end.
 - A permissions read that changes nothing writes its cursor once less.
+- A source whose content sync is stopped at `--timeout`, or whose worker
+  crashes, still has its permissions and members read: `fyrr writer sync` starts
+  one more worker for them at once, and `fyrr writer serve` reads them first when
+  it retries the source. Before, they waited until a content sync finished in
+  time.
 - A commit of many small connector envelopes with distinct documents takes time in
   proportion to them, not to their square: what they change is read back in one scan for
   1,000 documents of a source, not one for each envelope, and those of a group are one

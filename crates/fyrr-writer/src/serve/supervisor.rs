@@ -3,6 +3,7 @@ use crate::WriterError;
 use crate::worker::{Diagnostic, Job, Outcome, Running};
 use chrono::{DateTime, TimeDelta, Utc};
 use fyrr_core::config::{Config, SourceConfig};
+use fyrr_core::connector::SyncKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -15,7 +16,7 @@ enum Due {
     Stale,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Schedule {
     due: Due,
     // Head changes wake successful sources but never bypass failure backoff.
@@ -23,6 +24,10 @@ struct Schedule {
     failures: u32,
     // A spawn failure counts for health but does not advance the retry backoff.
     reported_failed: bool,
+    // What the source's worker reads: every kind if empty. When one ended
+    // without a report, the retry begins with a worker of the rights alone,
+    // which content that is stopped each time would keep from being read.
+    kinds: Vec<SyncKind>,
 }
 
 impl Schedule {
@@ -42,15 +47,28 @@ impl Schedule {
         source: &SourceConfig,
         now: DateTime<Utc>,
         result: std::io::Result<Option<Outcome>>,
+        reported: bool,
     ) {
         let failed = !matches!(&result, Ok(Some(outcome)) if outcome.failure().is_none());
-        self.report_failure(failed);
-        self.failures = if failed {
-            self.failures.saturating_add(1)
+        let read = std::mem::take(&mut self.kinds);
+        let rights_alone = !read.is_empty();
+        if !reported {
+            self.kinds = crate::sync::unread_rights(source, &read);
+        }
+        // A worker of the rights alone is no turn of the source: the whole
+        // source follows at once, or when the lease of a killed read is over.
+        let failures = if rights_alone {
+            1
         } else {
-            0
+            self.report_failure(failed);
+            self.failures = if failed {
+                self.failures.saturating_add(1)
+            } else {
+                0
+            };
+            self.failures
         };
-        let due = if matches!(self.due, Due::Stale) {
+        let due = if matches!(self.due, Due::Stale) || (rights_alone && !failed) {
             now
         } else if let Ok(Some(outcome)) = &result
             && !failed
@@ -64,7 +82,7 @@ impl Schedule {
                 .into_iter()
                 .flatten()
                 .fold(i.content.min(i.reconcile), Ord::min);
-            now + TimeDelta::from_std(retry_delay(shortest.as_duration(), self.failures))
+            now + TimeDelta::from_std(retry_delay(shortest.as_duration(), failures))
                 .unwrap_or_default()
         };
         self.due = Due::At(due);
@@ -92,6 +110,7 @@ pub(super) fn run(
             started: 0,
             failures: 0,
             reported_failed: false,
+            kinds: Vec::new(),
         };
         count
     ];
@@ -114,14 +133,17 @@ pub(super) fn run(
             Ok(None) => true,
             result => {
                 let source = &config.sources[*i];
+                let line = match &result {
+                    Ok(Some(outcome)) => outcome.result_line(),
+                    _ => None,
+                };
+                let report = line.and_then(|line| crate::sync::prepared_report(&source.id, line));
                 if let Some(reads) = &mut reads
-                    && let Ok(Some(outcome)) = &result
-                    && let Some(line) = outcome.result_line()
-                    && let Some(report) = crate::sync::prepared_report(&source.id, line)
+                    && let Some(report) = &report
                 {
-                    reads.observe(*i, &report, fyrr_core::clock::now());
+                    reads.observe(*i, report, fyrr_core::clock::now());
                 }
-                schedules[*i].finish(source, now, result);
+                schedules[*i].finish(source, now, result, report.is_some());
                 false
             }
         });
@@ -142,7 +164,7 @@ pub(super) fn run(
             let job = Job::Sync {
                 config: path.to_owned(),
                 source: source.id.clone(),
-                kinds: Vec::new(),
+                kinds: schedule.kinds.clone(),
                 prepare: true,
                 embedding_cap,
                 full: false,

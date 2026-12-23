@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use std::sync::LazyLock;
 
-use fyrr_core::config::{Config, LoadedConfig, SOURCE_ID_PATTERN, Severity, SourceConfig};
+use fyrr_core::config::{
+    Config, LoadedConfig, PermissionsMode, SOURCE_ID_PATTERN, Severity, SourceConfig,
+};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::exit;
 use serde::{Deserialize, Serialize};
@@ -358,6 +360,7 @@ fn discover_matching(
             } else {
                 entry["error"] = serde_json::json!({"type": "metadata_worker_failure"});
             }
+            None
         },
     );
     providers::parse_discovery(
@@ -550,12 +553,33 @@ fn plan<'a>(source: &'a SourceConfig, discovery: &Discovery, requested: &[SyncKi
     }
 }
 
+/// The kinds that the worker after the one of a source, which read `kinds`
+/// (every kind if empty), reads alone if that one ended without a report:
+/// permissions and members. They come after content, so a content read stopped
+/// at the timeout each time would keep them, and every loss of access, from
+/// being read. None if that worker had nothing else to read.
+pub(crate) fn unread_rights(source: &SourceConfig, kinds: &[SyncKind]) -> Vec<SyncKind> {
+    let kinds: &[_] = if kinds.is_empty() {
+        &SyncKind::ALL
+    } else {
+        kinds
+    };
+    let rights = kinds.iter().copied().filter(|kind| kind.is_authorization());
+    let rights: Vec<_> = rights.collect();
+    if source.permissions != PermissionsMode::Sync || rights.len() == kinds.len() {
+        return Vec::new();
+    }
+    rights
+}
+
+/// Runs `jobs`, at most `limit` at once. A job that `finish` returns for a
+/// worker that ended is the next to start, under the same index.
 fn worker_pool(
     limit: usize,
     timeout: Duration,
     memory: u64,
     jobs: Vec<Job>,
-    mut finish: impl FnMut(usize, Result<Outcome, String>),
+    mut finish: impl FnMut(usize, Result<Outcome, String>) -> Option<Job>,
 ) {
     let mut pending: VecDeque<_> = jobs.into_iter().enumerate().collect();
     let mut running = Vec::new();
@@ -566,18 +590,26 @@ fn worker_pool(
             };
             match Running::spawn_with_memory(&job, timeout, memory) {
                 Ok(worker) => running.push((index, worker)),
-                Err(_) => finish(index, Err(WriterError::WorkerFailure.into())),
+                Err(_) => {
+                    finish(index, Err(WriterError::WorkerFailure.into()));
+                }
             }
         }
         let mut still = Vec::with_capacity(running.len());
         for (index, mut worker) in running {
-            match worker.poll() {
-                Ok(None) => still.push((index, worker)),
-                Ok(Some(outcome)) => finish(index, Ok(outcome)),
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                    finish(index, Ok(Outcome::TimedOut(timeout)));
+            let ended = match worker.poll() {
+                Ok(None) => {
+                    still.push((index, worker));
+                    continue;
                 }
-                Err(_) => finish(index, Err(WriterError::WorkerFailure.into())),
+                Ok(Some(outcome)) => Ok(outcome),
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    Ok(Outcome::TimedOut(timeout))
+                }
+                Err(_) => Err(WriterError::WorkerFailure.into()),
+            };
+            if let Some(job) = finish(index, ended) {
+                pending.push_front((index, job));
             }
         }
         running = still;
@@ -605,6 +637,7 @@ fn run_workers(plans: &[Plan<'_>], options: &SyncOptions<'_>) -> Vec<SourceRepor
                     error: Some(Diagnostic::WorkerFailure),
                 },
             };
+            None
         },
     );
     reports
@@ -770,25 +803,28 @@ pub(crate) fn prepared(
         return code;
     }
     let sources: Vec<_> = selected.collect();
+    let prepare = |source: &SourceConfig, kinds: &[SyncKind]| {
+        sync_job(
+            options,
+            source,
+            kinds,
+            JobMode::Prepare {
+                embedding_cap: loaded
+                    .config
+                    .embedding
+                    .spend
+                    .as_ref()
+                    .map(|spend| spend.limit_microusd / sources.len() as u64),
+                full,
+                due,
+            },
+        )
+    };
+    // What each source's current worker reads.
+    let mut kinds = vec![options.kinds.to_vec(); sources.len()];
     let jobs = sources
         .iter()
-        .map(|source| {
-            sync_job(
-                options,
-                source,
-                options.kinds,
-                JobMode::Prepare {
-                    embedding_cap: loaded
-                        .config
-                        .embedding
-                        .spend
-                        .as_ref()
-                        .map(|spend| spend.limit_microusd / sources.len() as u64),
-                    full,
-                    due,
-                },
-            )
-        })
+        .map(|source| prepare(source, options.kinds))
         .collect();
     let mut failed = false;
     worker_pool(
@@ -797,26 +833,25 @@ pub(crate) fn prepared(
         options.memory,
         jobs,
         |index, outcome| {
-            let Ok(outcome) = outcome else {
-                failed = true;
-                eprintln!("error: worker_failure");
-                return;
-            };
-            if let Outcome::TimedOut(timeout) = &outcome {
-                failed = true;
+            let source = sources[index];
+            if let Ok(outcome) = &outcome
+                && let Some((line, report_failed)) = prepared_outcome(&source.id, outcome)
+            {
+                failed |= report_failed;
+                println!("{line}");
+                return None;
+            }
+            failed = true;
+            if let Ok(Outcome::TimedOut(timeout)) = &outcome {
                 eprintln!(
                     "error: worker_failure: timeout after {}ms; increase --timeout",
                     timeout.as_millis()
                 );
-                return;
-            }
-            if let Some((line, report_failed)) = prepared_outcome(&sources[index].id, &outcome) {
-                failed |= report_failed;
-                println!("{line}");
             } else {
-                failed = true;
                 eprintln!("error: worker_failure");
             }
+            kinds[index] = unread_rights(source, &kinds[index]);
+            (!kinds[index].is_empty()).then(|| prepare(source, &kinds[index]))
         },
     );
     if failed {
@@ -872,6 +907,29 @@ mod report_tests {
 
     fn value(printed: String) -> serde_json::Value {
         serde_json::from_str(&printed).unwrap()
+    }
+
+    /// The rights another worker reads, by the kinds of the one that ended.
+    #[test]
+    fn unread_rights_are_the_requested_ones_of_a_synced_source() {
+        use SyncKind::{Content, Members, Permissions, Reconcile};
+        let source = |permissions: &str| -> SourceConfig {
+            let source = json!({"id":"s","type":"t","permissions":permissions});
+            serde_json::from_value(source).unwrap()
+        };
+        let cases: [(&[SyncKind], &[SyncKind]); 6] = [
+            (&[], &[Permissions, Members]),
+            (&[Content, Members, Permissions], &[Members, Permissions]),
+            (&[Reconcile, Members], &[Members]),
+            (&[Content], &[]),
+            // That worker had only them to read: no third one follows.
+            (&[Permissions, Members], &[]),
+            (&[Permissions], &[]),
+        ];
+        for (ended, unread) in cases {
+            assert_eq!(unread_rights(&source("sync"), ended), unread);
+            assert_eq!(unread_rights(&source("fixed"), ended), []);
+        }
     }
 
     /// What `writer sync` prints of a worker's report, byte for byte: the

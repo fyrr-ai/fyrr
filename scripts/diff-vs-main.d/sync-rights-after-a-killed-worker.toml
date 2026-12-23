@@ -1,0 +1,40 @@
+# The worker of a synced source is killed in the content, the first kind it reads.
+# Another worker reads the permissions at once, so the next commit takes the reader
+# from `a`. On main the permissions wait for a run whose content ends.
+
+storage = ["local"]
+
+[fixture]
+documents = 2
+
+[[expect]]
+match = '^a loses its reader, killed in the content \|'
+why = "a second worker reads the permissions and members that the killed one left unread"
+
+[[expect]]
+match = '^commit what was read \|'
+why = "the commit has the permissions, which take the reader from `a`"
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "a loses its reader, killed in the content"
+input = { epoch = 2, content = [[{ id = "b", revision = "r1", texts = ["fixture document 1"] }]], permissions = [[{ id = "a", revision = "p2", readers = [] }]] }
+run = ["writer", "sync", "incremental"]
+want = 1
+snapshot = false
+events = [{ phase = "after", method = "PUT", path = "envelopes/env:incremental/content/", nth = 1, do = "crash" }]
+
+[[step]]
+name = "commit what was read"
+host = "commit"
+run = ["writer", "commit"]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -489,6 +490,9 @@ class ReviewConnector(Connector):
             os._exit(17)
         if mode == "fds":
             _report_descriptors(data["fd_report"])
+        if mode == "kill-worker":
+            os.kill(os.getppid(), signal.SIGKILL)
+            time.sleep(60)
         if mode.startswith("child-"):
             child = subprocess.Popen(
                 ["/bin/sleep", "60"], start_new_session=data.get("detached", False)
@@ -569,6 +573,15 @@ class ReviewConnector(Connector):
         yield ContentBatch(changes=pa.RecordBatch.from_pylist([row], schema=schema), cursor="done")
         if mode == "timeout-resume":
             time.sleep(60)
+
+    def permissions(self, cursor: str | None) -> Iterator[PermissionBatch]:
+        # The one read that finds the `kill` file dies, too.
+        kill = Path(self.context.scope.fixture).with_name("kill")
+        if kill.exists():
+            kill.unlink()
+            os.kill(os.getppid(), signal.SIGKILL)
+            time.sleep(60)
+        yield PermissionBatch(cursor="read")
 
 
 def review_info() -> dict:
