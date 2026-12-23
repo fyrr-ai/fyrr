@@ -2,14 +2,17 @@
 
 Content: one document per file, ordered by (modification time, path), in
 batches of at most `batch_size` and the writer's row and byte limits; the
-cursor after a batch is the last file's `mtime_ns:path`, so a later sync
-resumes after it. A file without text (empty or headings only) is sent as a
-delete; one whose row alone is over a batch's bytes is sent as an invalid
-document (a single `"\\0"` section), which fyrr quarantines. Front-matter
-values and headings are cut to the metadata limits (1,024 bytes, 32 labels),
-control characters becoming spaces; lines end only at `\\n`, `\\r\\n` and
-`\\r`. A file without a title or heading takes its stem, then its root ID. A
-directory over the attribute limit, or with surrounding whitespace, gets no
+cursor after a batch is the place, `mtime_ns:path`, of the newest file sent so
+far, so a later sync resumes after it. A file that was renamed, or copied or
+put back with its time, can have a place before the cursor: it is sent if fyrr
+does not have its revision. One that is gone when it is read is skipped.
+A file without text (empty or headings only) is sent as a delete; one whose
+row alone is over a batch's bytes is sent as an invalid document (a single
+`"\\0"` section), which fyrr quarantines. Front-matter values and headings
+are cut to the metadata limits (1,024 bytes, 32 labels), control characters
+becoming spaces; lines end only at `\\n`, `\\r\\n` and `\\r`. A file
+without a title or heading takes its stem, then its root ID. A directory over
+the attribute limit, or with surrounding whitespace, gets no
 `markdown.directory` attribute; a file whose URI is over 4,096 bytes is sent
 as an invalid document. Removed files
 are not seen by content syncs; the full-ID listing (reconcile) lists every
@@ -278,11 +281,20 @@ class MarkdownConnector(Connector[Settings, Scope]):
             after = (int(cursor_mtime), relative)
         # A batch holds at most `batch_size` changes and the writer's limits.
         batcher = ContentBatcher(self.context.limits, max_rows=self.context.settings.batch_size)
-        last = ""
-        for mtime, relative, path, uri in self._files():
-            if after is not None and (mtime, relative) <= after:
+        last = cursor or ""
+        files = self._files()
+        lookup = self.context.lookup_revisions
+        known = lookup([relative for _, relative, _, _ in files]) if after and lookup else {}
+        for mtime, relative, path, uri in files:
+            older = after is not None and (mtime, relative) <= after
+            if older and lookup is None:
                 continue
-            change = self._document(relative, path, uri)
+            try:
+                change = self._document(relative, path, uri)
+            except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+                continue
+            if older and known.get(relative) == change.source_revision:
+                continue
             encoded = batcher.encode(change)
             if batcher.oversized(encoded) and isinstance(change, Upsert):
                 # Its own row is over a batch, say of many short sections: it is sent
@@ -293,7 +305,8 @@ class MarkdownConnector(Connector[Settings, Scope]):
             if not batcher.fits(encoded):
                 yield ContentBatch(changes=batcher.take()[1], cursor=last)
             batcher.add(encoded)
-            last = f"{mtime}:{relative}"
+            if not older:
+                last = f"{mtime}:{relative}"
             if batcher.full:
                 yield ContentBatch(changes=batcher.take()[1], cursor=last)
         if batcher:
