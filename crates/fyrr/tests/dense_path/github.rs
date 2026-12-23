@@ -61,12 +61,13 @@ async fn github_fixed_replay_quarantine_scope_and_reconcile_on_storage() {
     publish(&commit);
     assert_eq!(
         source_roots(&worker, "github").await,
-        vec!["github:repo:1:issue:101:1"]
+        vec!["github:repo:1:issue:101:1", "github:repo:1:issue:102:2"],
+        "what the failed read had is kept"
     );
     let report = synced(&worker, &fake, &["--kind", "content"]);
     assert_eq!(
-        report["paid_calls"], 2,
-        "only the two novel document inputs are embedded"
+        report["paid_calls"], 1,
+        "only the one novel document input is embedded"
     );
     publish(&commit);
     assert_eq!(source_roots(&worker, "github").await.len(), 3);

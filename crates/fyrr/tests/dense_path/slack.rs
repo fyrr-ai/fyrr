@@ -114,13 +114,14 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
         message["ts"].as_str().unwrap().replace('.', "")
     );
     super::directory::link_account(&worker, "slack", "slack.com:T001:U001").await;
+    // In the default order: the permission read covers what content handed over.
     let every_kind = [
+        "--kind",
+        "content",
         "--kind",
         "permissions",
         "--kind",
         "members",
-        "--kind",
-        "content",
     ];
     // The fixture negotiates 2 entries per batch: two users and the workspace
     // group, or two windows and their channel grant, need two batches.
