@@ -99,9 +99,9 @@ def test_shared_drive_members_stay_off_the_rows() -> None:
         False,
     )
     assert readers([member, guest]) == ([f"usr:{ALICE}", f"usr:{CAROL}"], False)
-    # That a member's origin is not stated is no sign that the file left the drive.
-    unstated["permissionDetails"] = [{"permissionType": "member", "inherited": True}]
-    assert not elsewhere([member, unstated, guest, from_folder], "drive-eng")
+    # One member is enough to show that the file is in the drive.
+    assert not elsewhere([guest, member], "drive-eng")
+    assert elsewhere([unstated, guest, from_folder], "drive-eng")
     assert revision(["b", "a"], ["d"]) == revision(["a", "b"], ["d"]) != revision(["a", "b"])
 
 

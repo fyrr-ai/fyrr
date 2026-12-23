@@ -63,34 +63,46 @@ def test_a_member_who_joins_after_a_refresh_is_no_direct_reader(drive, index):
     assert "usr:carol@example.com" not in docs["open"].readers
 
 
-@pytest.mark.parametrize("home, known", [("b", False), ("b", True), (None, False)])
-def test_a_file_that_leaves_has_the_readers_its_feeds_user_is_told(drive, index, home, known):
+@pytest.mark.parametrize(
+    "home, alice, told",
+    [
+        ("b", None, None),
+        ("b", "writer", [ALICE, BOB, "carol@example.com"]),
+        ("b", "reader", []),
+        # Nobody manages this one: the list names no drive at all.
+        ("box", None, None),
+        (None, None, None),
+    ],
+)
+def test_a_file_that_leaves_has_the_readers_its_feeds_user_is_told(drive, index, home, alice, told):
     """Alice reads drive `a`. Bob, its manager, is asked for the permission list, but
     he knows the file's new place too, another drive or his own: no later pass
     follows the readers there."""
-    carol = "carol@example.com"
     for name in ("a", "b"):
         drive.drive(name, name, [BOB])
     drive.join("a", type="user", emailAddress=ALICE)
-    drive.join("b", type="user", emailAddress=carol)
-    if known:
-        drive.join("b", "writer", type="user", emailAddress=ALICE)
+    drive.join("b", type="user", emailAddress="carol@example.com")
+    if alice:
+        drive.join("b", alice, type="user", emailAddress=ALICE)
+    drive.drive("c", "c", [])
+    drive.put("box", drive="c", mime=FOLDER)
+    drive.touch("box", limited=True)
+    drive.share("box", type="user", emailAddress=BOB, role="writer")
     drive.put("doc", b"Body", drive="a")
     scope = dict(owners=[ALICE, BOB], shared_drives=["a"], my_drive=False)
     index.permissions(**scope)
     drive.touch("doc")
 
     def leave() -> None:
-        drive.move("doc", drive=home, owner=None if home else BOB, parent=home)
+        to = "c" if home == "box" else home
+        drive.move("doc", drive=to, owner=None if home else BOB, parent=home)
         if home is None:
             drive.share("doc", type="user", emailAddress=BOB, role="owner")
-            drive.share("doc", type="user", emailAddress=carol)
 
     drive.after(lambda path, _: path.endswith("/changes"), leave)
     docs, _ = index.permissions(**scope)
-    told = [f"usr:{user}" for user in (ALICE, BOB, carol)]
     assert {name: list(doc.readers) for name, doc in docs.items()} == (
-        {"doc": told} if known else {}
+        {} if told is None else {"doc": [f"usr:{user}" for user in told]}
     )
 
 

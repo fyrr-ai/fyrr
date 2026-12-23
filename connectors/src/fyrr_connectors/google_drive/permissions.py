@@ -21,8 +21,8 @@ from .bounds import Budget
 from .export import clean
 
 PERMISSION_FIELDS = (
-    "id,type,role,emailAddress,domain,allowFileDiscovery,deleted,expirationTime,view,"
-    "permissionDetails(inherited,inheritedFrom,permissionType)"
+    "id,type,emailAddress,domain,allowFileDiscovery,deleted,expirationTime,view,"
+    "permissionDetails(inherited,inheritedFrom)"
 )
 #: The principal ID part of a token stays well inside the contract's limit.
 MAX_PRINCIPAL_BYTES = 320
@@ -104,16 +104,12 @@ def readers(
 
 
 def elsewhere(permissions: Iterable[Mapping[str, Any]], drive_id: str | None) -> bool:
-    """Whether a file is no longer in the shared drive `drive_id`: somebody owns
-    it, or it is open to the members of another one."""
-    return any(
-        permission.get("role") == "owner"
-        or any(
-            detail.get("permissionType") == "member"
-            and detail.get("inheritedFrom") not in (None, drive_id)
-            for detail in permission.get("permissionDetails") or ()
-        )
+    """Whether nobody has the file as a member of the shared drive `drive_id`. Of a
+    file in it at least the drive's managers have: no folder shuts them out."""
+    return not any(
+        detail.get("inheritedFrom") == drive_id
         for permission in permissions
+        for detail in permission.get("permissionDetails") or ()
     )
 
 
