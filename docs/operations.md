@@ -281,13 +281,14 @@ removes one revoked document root per bounded step and publishes that step
 before continuing. A large revoke
 therefore needs multiple publications; permission changes are drained
 between steps.
-A document that is new or returns after a delete has no readers until a
-permissions read names them. Maintenance keeps its text until then. It removes
-the text of a document that a permissions read left without readers. When a
-later one names readers again, most connectors send the text again on their
-own. `google-drive` and `notion` read only what changed: there the document is
-served again after its next change or `fyrr writer sync --full` of the source's
-content.
+A document has no readers until a permissions read names them when it is new,
+returns after a delete or its own content took away the last of them.
+Maintenance keeps its text until then. It removes the text of a document that
+a permissions read left without readers. When a later one names readers again,
+most connectors send the text again on their own. `google-drive` and `notion`
+read only what changed: there it returns with
+`fyrr writer sync SOURCE --kind content --full`, run once that permissions
+read is committed.
 
 ### Sidecars
 
