@@ -39,7 +39,7 @@ pub enum WriterCommand {
         /// source's connection type uses.
         #[arg(long = "kind", value_parser = parse_kind)]
         kinds: Vec<SyncKind>,
-        /// Time limit per source; its worker is killed when it passes.
+        /// Time limit of each worker, which is killed when it passes.
         #[arg(long, default_value = "10m")]
         timeout: ConfigDuration,
         /// Run only sync kinds whose configured interval is due.

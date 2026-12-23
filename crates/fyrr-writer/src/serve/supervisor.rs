@@ -3,6 +3,7 @@ use crate::WriterError;
 use crate::worker::{Diagnostic, Job, Outcome, Running};
 use chrono::{DateTime, TimeDelta, Utc};
 use fyrr_core::config::{Config, SourceConfig};
+use fyrr_core::connector::SyncKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -15,7 +16,7 @@ enum Due {
     Stale,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Schedule {
     due: Due,
     // Head changes wake successful sources but never bypass failure backoff.
@@ -23,6 +24,10 @@ struct Schedule {
     failures: u32,
     // A spawn failure counts for health but does not advance the retry backoff.
     reported_failed: bool,
+    // What the source's worker reads: every kind if empty. When one ended
+    // without a report, the retry begins with a worker of the rights alone,
+    // which content that is stopped each time would keep from being read.
+    kinds: Vec<SyncKind>,
 }
 
 impl Schedule {
@@ -42,15 +47,28 @@ impl Schedule {
         source: &SourceConfig,
         now: DateTime<Utc>,
         result: std::io::Result<Option<Outcome>>,
+        reported: bool,
     ) {
         let failed = !matches!(&result, Ok(Some(outcome)) if outcome.failure().is_none());
-        self.report_failure(failed);
-        self.failures = if failed {
-            self.failures.saturating_add(1)
+        let read = std::mem::take(&mut self.kinds);
+        let rights_alone = !read.is_empty();
+        if !reported {
+            self.kinds = crate::sync::unread_rights(source, &read);
+        }
+        // A worker of the rights alone is no turn of the source: the whole
+        // source follows at once, or after the first delay if it failed.
+        let failures = if rights_alone {
+            1
         } else {
-            0
+            self.report_failure(failed);
+            self.failures = if failed {
+                self.failures.saturating_add(1)
+            } else {
+                0
+            };
+            self.failures
         };
-        let due = if matches!(self.due, Due::Stale) {
+        let due = if matches!(self.due, Due::Stale) || (rights_alone && !failed) {
             now
         } else if let Ok(Some(outcome)) = &result
             && !failed
@@ -64,8 +82,13 @@ impl Schedule {
                 .into_iter()
                 .flatten()
                 .fold(i.content.min(i.reconcile), Ord::min);
-            now + TimeDelta::from_std(retry_delay(shortest.as_duration(), self.failures))
-                .unwrap_or_default()
+            let mut delay = retry_delay(shortest.as_duration(), failures);
+            if !reported && (rights_alone || !self.kinds.is_empty()) {
+                // The worker may have left behind the lease of the rights that
+                // the next one reads.
+                delay = delay.max(fyrr_storage::lease_ttl());
+            }
+            now + TimeDelta::from_std(delay).unwrap_or_default()
         };
         self.due = Due::At(due);
         if failed {
@@ -92,6 +115,7 @@ pub(super) fn run(
             started: 0,
             failures: 0,
             reported_failed: false,
+            kinds: Vec::new(),
         };
         count
     ];
@@ -114,14 +138,17 @@ pub(super) fn run(
             Ok(None) => true,
             result => {
                 let source = &config.sources[*i];
+                let line = match &result {
+                    Ok(Some(outcome)) => outcome.result_line(),
+                    _ => None,
+                };
+                let report = line.and_then(|line| crate::sync::prepared_report(&source.id, line));
                 if let Some(reads) = &mut reads
-                    && let Ok(Some(outcome)) = &result
-                    && let Some(line) = outcome.result_line()
-                    && let Some(report) = crate::sync::prepared_report(&source.id, line)
+                    && let Some(report) = &report
                 {
-                    reads.observe(*i, &report, fyrr_core::clock::now());
+                    reads.observe(*i, report, fyrr_core::clock::now());
                 }
-                schedules[*i].finish(source, now, result);
+                schedules[*i].finish(source, now, result, report.is_some());
                 false
             }
         });
@@ -142,7 +169,7 @@ pub(super) fn run(
             let job = Job::Sync {
                 config: path.to_owned(),
                 source: source.id.clone(),
-                kinds: Vec::new(),
+                kinds: schedule.kinds.clone(),
                 prepare: true,
                 embedding_cap,
                 full: false,
@@ -260,7 +287,7 @@ fn next_due(outcome: &Outcome) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, failed_line, failure, retry_delay};
+    use super::{Due, Outcome, Schedule, SourceConfig, failed_line, failure, retry_delay};
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
     use std::time::Duration;
@@ -360,5 +387,57 @@ mod tests {
             Duration::from_secs(10)
         );
         assert_eq!(retry_delay(interval, u32::MAX), interval);
+    }
+
+    /// The rights are read alone after a worker that was killed, when the lease
+    /// that it may have left is over, however short the source's intervals are.
+    #[test]
+    fn the_rights_wait_for_the_lease_of_a_killed_worker() {
+        type Ended = std::io::Result<Option<Outcome>>;
+        let source = |permissions: &str| -> SourceConfig {
+            serde_json::from_value(serde_json::json!({
+                "id": "s",
+                "type": "t",
+                "permissions": permissions,
+                "intervals": {"content": "35s", "permissions": "15m"},
+            }))
+            .unwrap()
+        };
+        let killed = || -> Ended { Ok(Some(Outcome::TimedOut(Duration::from_secs(1)))) };
+        let exited = |code: i32| -> Ended {
+            Ok(Some(Outcome::Exited {
+                status: ExitStatus::from_raw(code << 8),
+                result: b"{}".to_vec(),
+            }))
+        };
+        // How a worker ended and whether it reported. Then the seconds until the
+        // next one, whether that reads the rights alone, and the failures.
+        let synced = vec![
+            (killed(), false, 60, true, 1),
+            (killed(), false, 60, false, 1),
+            (killed(), false, 60, true, 2),
+            (exited(0), true, 0, false, 2),
+            (exited(1), true, 35, false, 3),
+        ];
+        let fixed = vec![(killed(), false, 35, false, 1)];
+        let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        for (permissions, turns) in [("sync", synced), ("fixed", fixed)] {
+            let mut schedule = Schedule {
+                due: Due::Running,
+                started: 0,
+                failures: 0,
+                reported_failed: false,
+                kinds: Vec::new(),
+            };
+            for (result, reported, wait, rights_alone, failures) in turns {
+                schedule.finish(&source(permissions), now, result, reported);
+                let Due::At(due) = schedule.due else {
+                    panic!("no next worker");
+                };
+                assert_eq!((due - now).num_seconds(), wait, "{permissions}, {failures}");
+                assert_eq!(!schedule.kinds.is_empty(), rights_alone);
+                assert_eq!(schedule.failures, failures);
+            }
+        }
     }
 }

@@ -281,15 +281,17 @@ fn retried_after(log: &Path, count: usize, failure: &Failure, delay: i64) -> Fai
     retry
 }
 
-/// The content cursor in the namespace's storage, once a worker has saved one.
-fn saved_cursor(storage: &Path) -> Option<serde_json::Value> {
+/// The source's cursor of `kind` in the namespace's storage, once a worker has
+/// saved one.
+fn saved_cursor(storage: &Path, kind: &str) -> Option<serde_json::Value> {
+    let cursor = format!("cursors/fixture-{kind}.json");
     let mut stack = vec![storage.to_owned()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.ends_with("cursors/fixture-content.json") {
+            } else if path.ends_with(&cursor) {
                 return Some(serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap());
             }
         }
@@ -406,7 +408,7 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
     fixture.sandbox.input("heal", "");
     hold_until_retry(3, &failed, 240);
     let storage = fixture.sandbox.output().join("storage");
-    let cursor = || saved_cursor(&storage).unwrap_or_default();
+    let cursor = || saved_cursor(&storage, "content").unwrap_or_default();
     wait_until("the recovered source runs", REAL_TIME, POLL, || {
         let saved = cursor();
         (saved["cursor"] == "printed").then_some(()).ok_or(saved)
@@ -445,6 +447,67 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
             .iter()
             .map(|failure| (&failure.source, &failure.code))
             .collect::<Vec<_>>()
+    );
+}
+
+/// A worker that ends without a report in a source's content leaves the
+/// permissions, which come after it, unread: a worker of their own reads them,
+/// for `writer sync` at once and in the service when it retries the source.
+#[test]
+#[ignore = "real service, workers and local storage; scripts/ci"]
+fn permissions_are_read_when_the_worker_ends_in_the_content() {
+    let fixture = Fixture::new("sentinel-review", "kill-worker");
+    let text = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace_exactly(
+            "permissions='fixed'\nreaders=['grp:fixture']",
+            "permissions='sync'\nintervals={ permissions='15m' }",
+            1,
+        );
+    std::fs::write(&fixture.config, text).unwrap();
+    let output = fixture.run(&["writer", "sync"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: worker_failure\n"
+    );
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(&printed).expect(&printed);
+    assert_eq!(report["kinds"].as_array().unwrap().len(), 1, "{printed}");
+    assert_eq!(report["kinds"][0]["kind"], "permissions");
+    assert_eq!(report["kinds"][0]["stats"]["cursor_advanced"], true);
+
+    // In the service that worker is killed too, once: the whole source waits
+    // for the lease of its read.
+    fyrr_core::clock::advance(std::time::Duration::from_secs(16 * 60)).unwrap();
+    fixture.sandbox.input("kill", "");
+    let log = fixture.sandbox.output().join("service.log");
+    let _service = Service(
+        fixture
+            .sandbox
+            .configured_command(&fixture.config, ["writer", "serve", "--jobs", "1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let content = wait_for_failures(&log, 1);
+    assert_eq!(content.code, "worker_failure");
+    let rights = retried_after(&log, 1, &content, 60);
+    let content = retried_after(&log, 2, &rights, 60);
+    hold_until_retry(3, &content, 120);
+    let storage = fixture.sandbox.output().join("storage");
+    wait_until("the permissions are read", REAL_TIME, POLL, || {
+        let saved = saved_cursor(&storage, "permissions").unwrap_or_default();
+        let at: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(saved["updated_at"].clone()).unwrap();
+        (at >= content.retry_at).then_some(()).ok_or(saved)
+    });
+    // Then the whole source, at once.
+    let content = wait_for_failures(&log, 4);
+    assert_eq!(
+        content.retry_at - content.at,
+        chrono::TimeDelta::seconds(240)
     );
 }
 

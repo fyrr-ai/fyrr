@@ -416,5 +416,8 @@ fyrr writer commit
 
 A timeout exits 1 with `worker_failure: timeout after <N>ms; increase --timeout`.
 Only the configured duration is printed; provider exceptions remain private.
+The permissions and members of a source with `permissions = "sync"` are then read
+by a worker of their own, at once or, in `fyrr writer serve`, when it retries the
+source: a content sync that takes many runs does not hold up a revocation.
 Restart with a larger timeout after the lease expires; do not delete pending
 envelopes or the vector cache.
