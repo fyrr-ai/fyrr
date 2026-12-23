@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 from .._http import MAX_ENTRIES
 from ..validate import MAX_CURSOR_BYTES
@@ -120,20 +120,37 @@ def decode_seen(text, workspace):
     return set(seen) if owner == workspace else set()
 
 
-def with_seen(text, seen):
-    """The cursor `text` with this `Cursor.seen`, or as it is where that has no room."""
-    noted = json.dumps({**json.loads(text), "seen": seen}, sort_keys=True, separators=(",", ":"))
-    return noted if seen and len(noted.encode()) <= MAX_CURSOR_BYTES else text
-
-
 @dataclass
 class ChannelCursor:
     since: int = 0
+    #: The time in the channel up to which the present sweep has read, or 0 for its beginning.
     windows: int = 0
     threads: int = 0
     step: int = 0
+    #: Changes until then in what is before the first published window are found. Never after
+    #: the beginning of the present sweep.
     start: int = 0
     anchors: list[list[int]] = field(default_factory=list)
+    #: From when on the next news look for changes in threads, if not from `since`. If they go
+    #: on with those of a run that was stopped, also when the first such run began.
+    look: list[int] = field(default_factory=list)
+    #: When the sweep before the present one began, and when the present one did. All of the
+    #: channel was looked through since the former: by that sweep, or by the news behind its end.
+    sweeps: list[int] = field(default_factory=list)
+    #: No document of the channel was ever handed over.
+    empty: bool = False
+
+    def until(self, clock):
+        """The same with no time of a run after `clock`, as Slack's can be behind that of the last
+        run. The anchors and the rotation markers are left unchanged."""
+        return replace(
+            self,
+            since=min(self.since, clock),
+            step=min(self.step, clock),
+            start=min(self.start, clock),
+            look=[min(item, clock) for item in self.look],
+            sweeps=[min(item, clock) for item in self.sweeps],
+        )
 
 
 @dataclass
@@ -145,9 +162,14 @@ class Cursor:
 
     @classmethod
     def decode(cls, text, scope, workspace=""):
-        fingerprint = hashlib.sha256(
-            json.dumps([asdict(scope), WINDOW_GAP_SECONDS, workspace], sort_keys=True).encode()
-        ).hexdigest()
+        # What a channel's documents depend on beside the channel. Cursors were once
+        # marked with the whole scope.
+        fingerprint, former = (
+            hashlib.sha256(
+                json.dumps([part, WINDOW_GAP_SECONDS, workspace], sort_keys=True).encode()
+            ).hexdigest()
+            for part in (scope.bots, asdict(scope))
+        )
         result = cls(fingerprint)
         if text is None:
             return result
@@ -164,13 +186,11 @@ class Cursor:
             ):
                 raise ValueError
             result.seen = body.get("seen", "")
-            if body["scope"] != fingerprint:
+            if body["scope"] not in (fingerprint, former):
                 return result
             count = 0
             for identity, value in body["channels"].items():
                 channel_id(identity)
-                if set(value) != {"since", "windows", "threads", "step", "start", "anchors"}:
-                    raise ValueError
                 for key in ("since", "windows", "threads", "step", "start"):
                     if (
                         not isinstance(value[key], int)
@@ -178,24 +198,34 @@ class Cursor:
                         or not 0 <= value[key] < 10**18
                     ):
                         raise ValueError
-                anchors = value["anchors"]
-                if (
-                    not isinstance(anchors, list)
-                    or len(anchors) > PER_CHANNEL_ANCHORS
-                    or any(
-                        not isinstance(pair, list)
-                        or len(pair) != 2
+                if not isinstance(value.get("empty", False), bool):
+                    raise ValueError
+                anchors = value.get("anchors", [])
+                if not isinstance(anchors, list) or len(anchors) > PER_CHANNEL_ANCHORS:
+                    raise ValueError
+                for times, sizes in (
+                    *((pair, (2,)) for pair in anchors),
+                    (value.get("look", []), (0, 1, 2)),
+                    (value.get("sweeps", []), (0, 2)),
+                ):
+                    if (
+                        not isinstance(times, list)
+                        or len(times) not in sizes
                         or any(
                             not isinstance(n, int) or isinstance(n, bool) or not 0 <= n < 10**18
-                            for n in pair
+                            for n in times
                         )
-                        or pair[0] > pair[1]
-                        for pair in anchors
-                    )
-                ):
-                    raise ValueError
+                        or times != sorted(times)
+                    ):
+                        raise ValueError
                 count += len(anchors)
-                result.channels[identity] = ChannelCursor(**value)
+                place = ChannelCursor(**value)
+                if not place.sweeps:
+                    # An older version: each window had a turn within `TARGET` before the last
+                    # rotation, or, while the news began within it, within twice that.
+                    since = max(0, place.step - 2 * TARGET) if place.step else place.start
+                    place.sweeps, place.start = [since, since], min(place.start, since)
+                result.channels[identity] = place
             if count > TOTAL_ANCHORS:
                 raise ValueError
             return result
@@ -203,24 +233,30 @@ class Cursor:
             raise ValueError("slack_cursor_invalid") from None
 
     def encode(self):
-        # Fair bounded allocation, independent of a channel's lifetime.
-        count = 0
-        allocation = min(PER_CHANNEL_ANCHORS, TOTAL_ANCHORS // max(1, len(self.channels)))
-        for item in self.channels.values():
-            item.anchors = item.anchors[-allocation:]
-            count += len(item.anchors)
-        result = json.dumps(
-            {
-                "v": 1,
-                "scope": self.scope,
-                "channels": {key: asdict(value) for key, value in sorted(self.channels.items())},
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        if len(result.encode()) > MAX_CURSOR_BYTES:
-            raise ValueError("slack_cursor_limit")
-        return with_seen(result, self.seen)
+        # Fair bounded allocation, independent of a channel's lifetime. What is left without
+        # anchors fits for 64 channels, with `seen` unless their identifiers are long.
+        most = min(PER_CHANNEL_ANCHORS, TOTAL_ANCHORS // max(1, len(self.channels)))
+        for seen in (self.seen, ""):
+            for allocation in range(most, -1, -1):
+                if len(result := self._encoded(allocation, seen)) <= MAX_CURSOR_BYTES:
+                    return result
+        raise ValueError("slack_cursor_limit")
+
+    def _encoded(self, allocation, seen):
+        """The state with as many anchors for each channel, in ASCII."""
+        channels = {}
+        for key, value in self.channels.items():
+            part = asdict(value)
+            part["anchors"] = part["anchors"][-allocation:] if allocation else []
+            channels[key] = {
+                name: held
+                for name, held in part.items()
+                if held or name not in ("anchors", "look", "sweeps", "empty")
+            }
+        body = {"v": 1, "scope": self.scope, "channels": channels}
+        if seen:
+            body["seen"] = seen
+        return json.dumps(body, sort_keys=True, separators=(",", ":"))
 
 
 def rotation(values, marker, elapsed):
@@ -228,11 +264,11 @@ def rotation(values, marker, elapsed):
     budget = (len(values) + polls - 1) // polls
     tail = [value for value in values if value > marker]
     selected = (tail + values[: max(0, budget - len(tail))])[:budget]
-    complete = budget >= len(tail)
-    return selected, (selected[-1] if selected and budget != len(tail) else 0), complete
+    return selected, (selected[-1] if selected and budget != len(tail) else 0)
 
 
-def history(client, channel, oldest, latest):
+def history(client, channel, oldest, latest, most=None):
+    """The messages from `oldest` to `latest`; with `most`, about as many of the newest."""
     result = {}
     for entries in client.pages(
         "conversations.history",
@@ -251,4 +287,6 @@ def history(client, channel, oldest, latest):
             result[stamp] = body
             if len(result) > MAX_ENTRIES:
                 raise ValueError("slack_history_limit")
+        if most and len(result) >= most:
+            break
     return result

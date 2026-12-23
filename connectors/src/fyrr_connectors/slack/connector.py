@@ -4,8 +4,11 @@ import hashlib
 import json
 import re
 import time
-from bisect import insort
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from dataclasses import replace
+from functools import partial
+from heapq import merge, nlargest
 
 from .._http import MAX_ENTRIES
 from ..arrow import (
@@ -33,6 +36,8 @@ from .auth import Identity
 from .client import ApiError, Client
 from .config import Scope, Settings
 from .feeds import (
+    PER_CHANNEL_ANCHORS,
+    TARGET,
     Channel,
     ChannelCursor,
     Cursor,
@@ -41,15 +46,20 @@ from .feeds import (
     encode_seen,
     history,
     rotation,
-    with_seen,
 )
 from .listing import listing_ids
 from .permissions import AccessSnapshot, container
-from .windows import Message, WindowAnchor, build
+from .windows import Message, build, merged, signs
 
-#: How far before a run's edge a window it reads in part may begin to be
-#: completed: the hour the run reads anyway, so its extra read is at most that.
-EXTENSION = 3600_000_000
+#: What a run reads again before the time its cursor names.
+OVERLAP = 3600_000_000
+#: Seconds after which a run hands over what it has read; then after twice the time.
+HAND_OVER = 60
+#: The most threads that a run reads again without a sign of a change, beside those whose turn
+#: it is, and the most before the first published window.
+AGAIN = 100
+#: The most messages that a run lists before the first published window.
+EARLY = 10_000
 
 
 def root(workspace, channel, kind, stamp):
@@ -63,6 +73,16 @@ def decode(value, workspace):
     if match and match[1] == workspace:
         return match[2], match[3], int(match[4])
     return None
+
+
+def published_end(revision):
+    """The newest message time in a window's revision, or None."""
+    match = re.fullmatch(r"[0-9a-f]{64}:([0-9]{1,18})", revision)
+    return int(match[1]) if match else None
+
+
+def quarantined(change):
+    return isinstance(change, Upsert) and any(section.text == "\0" for section in change.sections)
 
 
 class Slack(Connector[Settings, Scope]):
@@ -82,20 +102,18 @@ class Slack(Connector[Settings, Scope]):
                 self.known.update(page)
                 if len(self.known) > MAX_ENTRIES:
                     raise ValueError("slack_revision_view_limit")
-        # One pass over the published roots: the channels that have one, and for
-        # a channel the cursor lacks, its newest window stamps, the most a seed
-        # takes. The identity read below is of this workspace.
-        seeds_max = 8
+        # One pass over the published roots. The identity read below is of this workspace.
         live: set[str] = set()
-        windows: dict[str, list[int]] = {}
-        for key in self.known:
+        self.roots: dict[tuple[str, str], set[int]] = {}
+        #: The first and the last message time of each window, by channel and start.
+        self.ledger: dict[str, dict[int, list[int]]] = defaultdict(dict)
+        for key, revision in self.known.items():
             if parts := decode(key, self.settings.workspace_id):
                 live.add(parts[0])
-                if parts[1] == "window" and parts[0] not in self.state.channels:
-                    newest = windows.setdefault(parts[0], [])
-                    if parts[2] not in newest and (len(newest) < seeds_max or parts[2] > newest[0]):
-                        insort(newest, parts[2])
-                        del newest[:-seeds_max]
+                self.roots.setdefault(parts[:2], set()).add(parts[2])
+                end = published_end(revision) if parts[1] == "window" else None
+                if end is not None and parts[2] <= end < 10**18:
+                    self.ledger[parts[0]][parts[2]] = [parts[2], end]
         self.known_ids = live | set(self.state.channels)
         self.client = Client(self.settings.api_endpoint, self.settings.token.reveal())
         self.identity = Identity.read(self.client, self.settings)
@@ -104,39 +122,43 @@ class Slack(Connector[Settings, Scope]):
         self.seen = decode_seen(remembered[0], self.identity.workspace)
         self.channels, self.gone = catalog(self.client, self.scope, self.known_ids, self.seen)
         self.note = encode_seen(self.identity.workspace, self.seen)
-        allocation = min(seeds_max, 64 // max(1, len(self.channels)))
-        for channel in self.channels.values():
-            if channel.id not in self.state.channels:
-                seeds = []
-                for stamp in windows.get(channel.id, [])[-allocation:]:
-                    revision = self.known[
-                        root(self.identity.workspace, channel.id, "window", stamp)
-                    ]
-                    match = re.fullmatch(r"[0-9a-f]{64}:([0-9]{1,18})", revision)
-                    if match and stamp <= int(match[1]) < 10**18:
-                        seeds.append([stamp, int(match[1])])
-                self.state.channels[channel.id] = ChannelCursor(anchors=seeds)
-        # A frontier can skip history only while this channel has live roots.
+        #: The channels of which a document is published, waits, or is handed over.
+        self.filled = live
+        # A frontier can skip history only while this channel has live roots, or never had
+        # any: a listing may have removed them while the channel was out of scope.
         self.state.channels = {
             key: value
             for key, value in self.state.channels.items()
-            if key in self.channels and key in live
+            if key in self.channels and (key in live or value.empty)
         }
+        #: The channels read before that had no document when the run began. `_early` reads
+        #: all of them in each run, also when they get one.
+        self.blank = {key for key, value in self.state.channels.items() if value.empty}
+        # The cursor also has windows that are not published, such as a quarantined one.
+        for identity, state in self.state.channels.items():
+            for start, end in state.anchors:
+                published = self.ledger[identity].get(start, (start, end))
+                self.ledger[identity][start] = [start, max(end, published[1])]
         self.migrations = {}
-        #: Windows a content run read in part, completed at its end (`_complete`).
-        self.partial = []
-        #: Whether a completion failed this run: none is tried after it.
-        self.partial_failed = False
+        #: The threads that a content run read.
+        self.read = set()
+        #: Threads that a content run met without a sign of a change, for its end.
+        self.later: dict[str, set[int]] = defaultdict(set)
+        #: The threads without a document that the news of a channel did not read, but a sweep
+        #: has to: each after the time of its first message.
+        self.tail: dict[str, list[tuple[int, int]]] = {}
+        #: Channels with messages read since the channel itself was last read.
+        self.unchecked = set()
+        #: Where a content run began to read each channel's messages.
+        self.edges = {}
+        self.users = {}
         self.names = {}
         self.labels = {key: item.name for key, item in self.channels.items()}
 
-    def _name(self, user):
-        if user is None:
-            return None
-        if not isinstance(user, str) or not re.fullmatch(r"[UW][A-Z0-9]{2,31}", user):
-            raise render.InvalidDocument
-        if user not in self.names:
-            if len(self.names) >= MAX_ENTRIES:
+    def _user(self, user):
+        """The user's profile and real name, and whether it is a bot, asked once in a run."""
+        if user not in self.users:
+            if len(self.users) >= MAX_ENTRIES:
                 raise ValueError("slack_name_cache_limit")
             try:
                 body = self.client.get("users.info", user=user).get("user")
@@ -146,42 +168,54 @@ class Slack(Connector[Settings, Scope]):
                 body = {}
             if not isinstance(body, dict) or body.get("id", user) != user:
                 raise ValueError("slack_user_identity_invalid")
-            profile = body.get("profile", {})
+            self.users[user] = body.get("profile", {}), body.get("real_name"), body.get("is_bot")
+        return self.users[user]
+
+    def _name(self, user):
+        if user is None:
+            return None
+        if not isinstance(user, str) or not re.fullmatch(r"[UW][A-Z0-9]{2,31}", user):
+            raise render.InvalidDocument
+        if user not in self.names:
+            profile, real_name, _ = self._user(user)
             if not isinstance(profile, dict):
                 raise render.InvalidDocument
-            self.names[user] = render.display(profile.get("display_name") or body.get("real_name"))
+            self.names[user] = render.display(profile.get("display_name") or real_name)
         return self.names[user]
 
+    def _answered(self, parent):
+        """Whether an edit can give the thread its first document: somebody whose messages
+        count may have replied, such as with a file and no text. The parent does not show it."""
+
+        def bot(user):
+            return user.startswith("B") or self._user(user)[2] is True
+
+        who = parent.repliers
+        return who is None or self.scope.bots or not all(map(bot, who))
+
     def _refs(self, channel, kind):
-        return sorted(
-            {
-                parts[2]
-                for key in self.known
-                if (parts := decode(key, self.identity.workspace))
-                and parts[:2] == (channel.id, kind)
-            }
-        )
+        """The published windows or threads of the channel, as the run found them."""
+        return sorted(self.roots.get((channel.id, kind), ()))
 
     def _messages(self, payloads, known_threads):
         result = []
         for body in payloads.values():
             item = Message.parse(body, self.scope.bots)
             if item is not None:
-                if item.eligible:
-                    try:
-                        item = replace(
-                            item, body=render.mentions(item.body, self._name, self.labels)
-                        )
-                    except render.InvalidDocument:
-                        item = replace(item, body="\0")
                 if item.ts in known_threads:
                     item = replace(item, thread=item.ts)
                 result.append(item)
         return result
 
+    def _rendered(self, item):
+        try:
+            return replace(item, body=render.mentions(item.body, self._name, self.labels))
+        except render.InvalidDocument:
+            return replace(item, body="\0")
+
     def _change(self, channel, kind, stamp, messages):
-        """The change of a window or a thread. A window's messages were
-        rendered when they were parsed (`_messages`) and are taken as they are."""
+        """The change of a window or a thread. A window's messages are
+        rendered already (`_rendered`) and are taken as they are."""
         identity = root(self.identity.workspace, channel.id, kind, stamp)
         try:
             rendered = render.document(
@@ -223,154 +257,332 @@ class Slack(Connector[Settings, Scope]):
             readers=self.context.readers if self.context.permissions == "fixed" else (),
         )
 
-    def _content_channel(self, channel, previous):
-        frontier = self.client.now
-        known_windows, known_threads = self._refs(channel, "window"), self._refs(channel, "thread")
-        positions = {stamp: index for index, stamp in enumerate(known_windows)}
-        elapsed = max(1, frontier - previous.step) if previous.step else 900_000_000
-        selected, wmarker, wcomplete = rotation(known_windows, previous.windows, elapsed)
-        thread_scan, tmarker, tcomplete = rotation(known_threads, previous.threads, elapsed)
-        anchors = [WindowAnchor(*pair) for pair in previous.anchors]
-        tail = max((pair[0] for pair in previous.anchors), default=previous.since)
-        oldest = min(tail, max(0, previous.since - 3600_000_000)) if previous.since else 0
-        payloads = history(self.client, channel, oldest, frontier)
-        for stamp in selected:
-            position = positions[stamp]
-            end = known_windows[position + 1] - 1 if position + 1 < len(known_windows) else frontier
-            payloads.update(history(self.client, channel, stamp, end))
-        messages = self._messages(payloads, known_threads)
-        windows = build(messages, anchors)
-        # Tracked empty windows can be deleted authoritatively. Beyond the ledger
-        # cap, a lost first timestamp is re-keyed and its orphan waits for listing.
-        scanned = [(oldest, frontier)] + [
-            (
-                stamp,
-                known_windows[positions[stamp] + 1] - 1
-                if positions[stamp] + 1 < len(known_windows)
-                else frontier,
-            )
-            for stamp in selected
-        ]
-        changes = [self._change(channel, "window", item.start, item.messages) for item in windows]
-        # A window that began before the edge and that no range read in full
-        # is rebuilt from the edge on, without its earlier messages: emitted as
-        # it is, as main does, and completed after the run read the rest.
-        crossing = {
-            anchor.start
-            for anchor in anchors
-            if anchor.start < oldest <= anchor.end
-            and not any(start <= anchor.start and anchor.end <= end for start, end in scanned)
-        }
-        partial = [
-            (channel, oldest, anchors, known_threads, item)
-            for item in windows
-            if item.start in crossing
-        ]
-        for anchor in anchors:
-            if any(
-                start <= anchor.start and anchor.end <= end for start, end in scanned
-            ) and not any(
-                anchor.start <= item.ts <= anchor.end
-                for item in messages
-                if item.eligible and item.thread is None
-            ):
-                changes.append(
-                    Delete(
-                        root_id=root(self.identity.workspace, channel.id, "window", anchor.start),
-                        source_revision="empty",
-                    )
-                )
-        discovered = {item.thread for item in messages if item.thread is not None}
-        for anchor in anchors:
-            targets = {
-                root(self.identity.workspace, channel.id, "thread", item.thread)
-                for item in messages
-                if item.thread is not None and anchor.start <= item.ts <= anchor.end
-            }
-            if targets:
-                self.migrations[
-                    root(self.identity.workspace, channel.id, "window", anchor.start)
-                ] = targets
-        thread_changes = []
-        for stamp in sorted(discovered | set(thread_scan)):
-            thread = threads.read(
-                self.client, channel, stamp, self.scope.bots, self.context.limits.document_max_bytes
-            )
-            thread_changes.append(
-                self._change(channel, "thread", stamp, thread.messages)
-                if thread
-                else Delete(
-                    root_id=root(self.identity.workspace, channel.id, "thread", stamp),
-                    source_revision="empty",
-                )
-            )
-        if Channel.read(self.client, channel.id) != channel:
-            raise ValueError("slack_channel_changed_during_read")
-        ledger = {pair[0]: pair for pair in previous.anchors}
-        for item in windows:
-            ledger[item.start] = [item.start, item.end]
-        return (
-            thread_changes + changes,
-            partial,
-            ChannelCursor(
-                frontier,
-                wmarker,
-                tmarker,
-                self.client.now,
-                self.client.now if wcomplete and tcomplete else (previous.start or frontier),
-                [ledger[key] for key in sorted(ledger)],
-            ),
+    def _thread(self, channel, stamp):
+        thread = threads.read(
+            self.client, channel, stamp, self.scope.bots, self.context.limits.document_max_bytes
         )
+        identity = root(self.identity.workspace, channel.id, "thread", stamp)
+        self.read.add(identity)
+        self.unchecked.add(channel.id)
+        if thread is None:
+            return Delete(root_id=identity, source_revision="empty")
+        return self._change(channel, "thread", stamp, thread.messages)
 
-    def _complete(self, channel, oldest, anchors, known_threads, window):
-        """`window` with its messages before the run's edge `oldest`, read now,
-        at the end of the run, if it began at most `EXTENSION` before the edge.
-        None, and the window stays as the run emitted it, where that read fails,
-        the channel changed, or the rebuilt window does not hold every message
-        of `window` alone."""
-        if oldest - window.start > EXTENSION:
-            return None
-        # Its reads never wait: a rate limit or a server error ends it at once.
-        self.client.patient = False
-        try:
-            earlier = self._messages(
-                history(self.client, channel, window.start, oldest - 1), known_threads
+    def _parts(self, channel, low, high, look, news=None):
+        """The changes that the messages from `low` to `high` make, in parts in the order of
+        time, each with the time of the next: all before it is in this part or an earlier one.
+        A part holds the threads within its windows, as they are and as they were published,
+        then the new windows, then the others: a message never leaves its window before the
+        document that it moves to is there.
+        A published window is within the range as a whole or not at all.
+
+        Of the threads, those are read that show a change since `look` and those that must become
+        a document. An edited or deleted reply does not show: `later` gets the other published
+        ones, of which a run reads some. The other ones without a document that an edit can give
+        one are read, too.
+        `news` is from when on threads are for `later`, all that is left of those as well, and
+        since when a change is for the sweep, too: those go to `tail`."""
+        ledger = self.ledger[channel.id]
+        own = sorted(span for span in ledger.values() if low <= span[0] <= high)
+        known_threads = set(self._refs(channel, "thread"))
+        messages = self._messages(history(self.client, channel, low, high), known_threads)
+        self.unchecked.add(channel.id)
+        found: dict[int, int] = {}
+        for item in messages:
+            if item.thread is not None:
+                found[item.thread] = min(item.ts, found.get(item.thread, item.ts))
+        # The messages that a thread's document shows, and a window's no more.
+        shown = sorted((m.ts, m.thread) for m in messages if m.thread is not None and m.shown)
+        built: dict[int, int] = {}
+        published = self.roots.get((channel.id, "window"), set())
+
+        def windows():
+            for item in build(messages, own, self._rendered):
+                built[item.start] = item.end
+                ledger[item.start] = [item.start, item.end]
+                make = partial(self._change, channel, "window", item.start, item.messages)
+                yield item.start, 2 if item.start in published else 1, item.end, make
+
+        def emptied(start, end, stamps):
+            """The delete of a window that has no message left, or whose messages are in others."""
+            if start in built:
+                return None
+            identity = root(self.identity.workspace, channel.id, "window", start)
+            self.migrations[identity] = {
+                *(root(self.identity.workspace, channel.id, "thread", stamp) for stamp in stamps),
+                *(
+                    root(self.identity.workspace, channel.id, "window", first)
+                    for first, last in built.items()
+                    if first <= end and start <= last
+                ),
+            }
+            return Delete(root_id=identity, source_revision="empty")
+
+        spans = []
+        for start, end in own:
+            if end > high:
+                continue
+            stamps = {
+                thread
+                for _, thread in shown[
+                    bisect_left(shown, (start, 0)) : bisect_right(shown, (end, end))
+                ]
+            }
+            spans.append((start, 3, end, partial(emptied, start, end, stamps)))
+        changed = signs(messages)
+        due = {thread for _, thread in shown} - known_threads
+        due |= {thread for thread, sign in changed.items() if sign >= look}
+        rest = changed.keys() - due
+        open_ones = {m.ts for m in messages if m.ts in rest - known_threads and self._answered(m)}
+        again = rest & known_threads
+        if news is None:
+            due |= open_ones
+        else:
+            recent, since = news
+            again = {thread for thread in again | open_ones if found[thread] >= recent}
+            self.tail[channel.id] = sorted(
+                (found[thread], thread)
+                for thread in rest - known_threads
+                if thread in open_ones or changed[thread] >= since
             )
-            if Channel.read(self.client, channel.id) != channel:
-                return None
-            rebuilt = build(earlier + list(window.messages), anchors)
-            held = {item.ts for item in window.messages}
-            owners = [item for item in rebuilt if held & {m.ts for m in item.messages}]
-            if len(owners) != 1 or owners[0].start != window.start:
-                return None
-            if not held <= {m.ts for m in owners[0].messages}:
-                return None
-            # The names of authors who wrote before the edge only are read here.
-            return self._change(channel, "window", window.start, owners[0].messages)
-        except (ApiError, ValueError):
-            # Slack refused or did not answer: no further completion this run.
-            self.partial_failed = True
-            return None
-        finally:
-            self.client.patient = True
+        self.later[channel.id] |= again
+        reads = sorted(
+            (found[thread], 0, found[thread], partial(self._thread, channel, thread))
+            for thread in due
+            if root(self.identity.workspace, channel.id, "thread", thread) not in self.read
+        )
+        part: list = []
+        reach = 0
+        for start, rank, end, make in merge(reads, windows(), spans, key=lambda item: item[:2]):
+            if part and start > reach:
+                yield start, self._made(part)
+                part = []
+            part.append((rank, make))
+            reach = max(reach, end)
+        yield high, self._made(part)
+
+    def _made(self, part):
+        for _, make in sorted(part, key=lambda item: item[0]):
+            if (change := make()) is not None:
+                yield change
+
+    def _news(self, channel, hand):
+        """Hands over what is new since the channel's cursor, oldest first."""
+        frontier = self.client.now
+        new = ChannelCursor(start=frontier, sweeps=[frontier, frontier])
+        previous = self.state.channels.get(channel.id, new).until(frontier)
+        ledger = self.ledger[channel.id]
+        tail = max((pair[0] for pair in previous.anchors), default=previous.since)
+        recent = min(tail, max(0, previous.since - OVERLAP)) if previous.since else 0
+        # A window is read whole: from its start on where the recent messages begin within it,
+        # and to its end where the clock, which can be behind that of the last run, is within it.
+        spans = merged(ledger.values())
+        oldest = next((start for start, end in spans if start <= recent <= end), recent)
+        latest = next((end for start, end in spans if start <= frontier <= end), frontier)
+        self.edges[channel.id] = oldest
+        # A run that goes on where another one was stopped looks for the same changes. What
+        # changed since the first one, before the place where this one goes on, is for the next.
+        look, *going_on = previous.look or [previous.since]
+        first = going_on[0] if going_on else frontier
+        begun = replace(previous, look=[look, first])
+        news = recent, max(0, previous.sweeps[0] - OVERLAP)
+        for rest, changes in self._parts(channel, oldest, latest, max(0, look - OVERLAP), news):
+            # Stopped here, the next run reads from `rest` on. Without anchors, which would
+            # make it begin at the last window again.
+            place = replace(begun, since=min(rest + OVERLAP, frontier), anchors=[])
+            yield from hand(channel, changes, place)
+        anchors = [ledger[key] for key in sorted(ledger)[-PER_CHANNEL_ANCHORS:]]
+        place = replace(begun, since=frontier, anchors=anchors, look=[])
+        if going_on:
+            place = replace(place, look=[first])
+        yield from hand(channel, (), place)
+
+    def _rotation(self, channel, hand):
+        """Hands over what changed in the published threads that are due, and goes on with the
+        sweep: from the first published window to where the news began, by as many windows as
+        are due. It goes by time, so that it leaves nothing out if a window is deleted."""
+        place = self.state.channels[channel.id]
+        # The first rotation is due from the first read on, which can be some runs ago.
+        step = place.step or place.start - 900_000_000
+        elapsed = min(TARGET, max(1, place.since - step))
+        edge = self.edges[channel.id]
+        spans = merged(self.ledger[channel.id].values())
+        refs = self._refs(channel, "window")
+        scan, tmarker = rotation(self._refs(channel, "thread"), place.threads, elapsed)
+        # The windows that the news read have no turn, as the sweep ends before them. The time
+        # just before the first window has one, where a sweep begins: so a few windows are read
+        # as often as if the newest had its turn. The first sweep of all begins at the window,
+        # and so does one whose first window is gone.
+        first = min([edge, *refs])
+        turns = [first - 1, *(start for start in refs if start < edge)] if refs else []
+        at = max(place.windows, first - (place.windows == first - 1))
+        windows, _ = rotation(turns, at - 1, elapsed)
+        ahead = sum(start >= at for start in turns)
+        #: Where this run began: what a second sweep does not read again.
+        begun = None
+
+        def sweep(high):
+            """Reads on up to `high`."""
+            nonlocal place, begun
+            low = first if place.windows in (0, first - 1) else place.windows
+            # A window that became longer since is read whole.
+            low = next((start for start, end in spans if start < low <= end), low)
+            begun = low if begun is None else begun
+            if low < high:
+                look = max(0, place.sweeps[0] - OVERLAP)
+                for rest, part in self._parts(channel, low, high - 1, look):
+                    place = replace(place, windows=rest)
+                    yield from hand(channel, part, place)
+            place = replace(place, windows=max(place.windows, high))
+
+        def turn():
+            """Ends the sweep, with what the news of this run left to it, and begins the next."""
+            nonlocal place
+            yield from sweep(edge)
+            for begin, thread in self.tail[channel.id]:
+                if begin >= place.windows:
+                    place = replace(place, windows=begin)
+                    yield from self._read(channel, hand, [thread], place)
+            sweeps = [place.sweeps[1], place.since]
+            place = replace(place, sweeps=sweeps, windows=max(0, first - 1))
+            yield from hand(channel, (), place)
+
+        # Both kinds in step: at any point, the share of each that is done is the share of
+        # the elapsed time that the next run need not cover again.
+        due = [
+            ((index + 1) * elapsed // len(stamps), kind, index, stamp)
+            for kind, stamps in (("threads", scan), ("windows", windows))
+            for index, stamp in enumerate(stamps)
+        ]
+        for covered, kind, index, stamp in sorted(due):
+            if kind == "threads":
+                yield from self._read(channel, hand, [stamp], place)
+                place = replace(place, threads=stamp)
+            else:
+                if index == ahead:
+                    yield from turn()
+                after = (start for start, _ in spans if stamp < start < edge)
+                yield from sweep(min(next(after, edge), begun if index >= ahead else edge))
+            place = replace(place, step=place.since - elapsed + covered)
+            yield from hand(channel, (), place)
+        # Without a window, a sweep is due every `TARGET`.
+        if channel.id in self.blank:
+            tmarker = place.threads
+            place = replace(place, sweeps=[place.since] * 2)
+        elif len(windows) == ahead if refs else place.since - place.sweeps[1] >= TARGET:
+            yield from turn()
+        yield from hand(channel, (), replace(place, threads=tmarker, step=self.client.now))
+
+    def _read(self, channel, hand, stamps, place):
+        """Hands over the threads that this run has not read."""
+        for stamp in stamps:
+            if root(self.identity.workspace, channel.id, "thread", stamp) not in self.read:
+                yield from hand(channel, map(partial(self._thread, channel), [stamp]), place)
+
+    def _again(self, channel, hand):
+        """Hands over what changed without a sign in the newest threads of all channels. Each
+        has its own turn in the rotation, so a run that is stopped here has nothing to repeat."""
+        newest = nlargest(AGAIN, (stamp for stamps in self.later.values() for stamp in stamps))
+        stamps = sorted(self.later[channel.id].intersection(newest))
+        yield from self._read(channel, hand, stamps, self.state.channels[channel.id])
+
+    def _early(self, channel, hand):
+        """Hands over the threads that got their first document before the first published
+        window, where no sweep comes: a first reply to a message that is in none.
+        If that window is deleted, what follows it was looked through by the last sweep as a
+        whole, or will be by the present one: so `start` stays behind the beginning of that.
+        In a channel without a document, those that an edit can give one take turns here."""
+        place = self.state.channels[channel.id]
+        high = min([self.edges[channel.id], *self._refs(channel, "window")]) - 1
+        if high < 0:
+            return
+        known_threads = set(self._refs(channel, "thread"))
+        try:
+            payloads = history(self.client, channel, 0, high, EARLY)
+        except ApiError as error:
+            if error.code != "history_limited":
+                raise
+            payloads = {}
+        messages = self._messages(payloads, known_threads)
+        unread = {
+            thread: sign for thread, sign in signs(messages).items() if thread not in known_threads
+        }
+        due = sorted(
+            (sign, thread) for thread, sign in unread.items() if sign >= place.start - OVERLAP
+        )
+        begun = place.sweeps[1]
+        # In the order of the changes: a run that is stopped, or has enough, is at the last one.
+        for sign, thread in due[:AGAIN]:
+            place = replace(place, start=min(sign + OVERLAP, begun))
+            yield from self._read(channel, hand, [thread], place)
+        if len(due) <= AGAIN:
+            place = replace(place, start=begun)
+            rest = unread.keys() - {thread for _, thread in due}
+            quiet = sorted(m.ts for m in messages if m.ts in rest and self._answered(m))
+            if channel.id in self.blank:
+                turn = bisect_right(quiet, place.threads)
+                for thread in (quiet[turn:] + quiet[:turn])[:AGAIN]:
+                    place = replace(place, threads=thread)
+                    yield from self._read(channel, hand, [thread], place)
+            else:
+                self.later[channel.id].update(quiet)
+            yield from hand(channel, (), place)
+
+    def _waiting(self, channels):
+        """The channels whose time before the first published window is due: those that had no
+        document, of which it was all there is, and the one of the others that waited longest,
+        if a sweep began since. Each sweep that takes some time, so that it is every `TARGET`."""
+        places = {item.id: self.state.channels[item.id] for item in channels}
+        behind = [
+            (place.start, key)
+            for key, place in places.items()
+            if key not in self.blank and place.sweeps[1] - place.start >= TARGET // 2
+        ]
+        longest = min(behind, default=(0, None))[1]
+        return [item for item in channels if item.id == longest or item.id in self.blank]
 
     def content(self, cursor):
         self._open(cursor)
         self.state.seen = self.note
-        # An interrupted run keeps the scope and the frontiers it started from.
-        durable = with_seen(cursor or Cursor(self.state.scope).encode(), self.note)
         pending: dict[str, Upsert | Delete] = {}
         # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
         weights: dict[str, int] = {}
         acknowledged = set(self.known)
+        bad = set()
+        kept = self.state.encode()
+        began = time.monotonic()
+        due: float = HAND_OVER
 
-        def flush(end):
-            batch = ContentBatch(changes=document_changes(pending.values()), cursor=end)
+        def lose(identity, error):
+            """The channel is gone: nothing more of it is handed over."""
+            if not error.gone or identity not in self.known_ids:
+                raise error
+            self.gone.add(identity)
+            self.channels.pop(identity, None)
+            for key in [key for key in pending if key.split(":")[2] == identity]:
+                del pending[key], weights[key]
+
+        def flush():
+            nonlocal kept
+            for identity in sorted(self.unchecked & {key.split(":")[2] for key in pending}):
+                self.unchecked.discard(identity)
+                try:
+                    if Channel.read(self.client, identity) != self.channels[identity]:
+                        raise ValueError("slack_channel_changed_during_read")
+                except ApiError as error:
+                    lose(identity, error)
+            self.state.channels = {
+                key: value for key, value in self.state.channels.items() if key in self.channels
+            }
+            kept = self.state.encode()
+            batch = ContentBatch(changes=document_changes(pending.values()), cursor=kept)
             pending.clear()
             weights.clear()
             return batch
 
-        def take(change, bad):
+        def take(change):
+            if quarantined(change):
+                bad.add(change.root_id)
             if (
                 isinstance(change, Upsert)
                 and self.known.get(change.root_id) == change.source_revision
@@ -389,9 +601,6 @@ class Slack(Connector[Settings, Scope]):
                     metadata=Metadata(source_uri=self.identity.url, source_type="slack-document"),
                     sections=(Section(text="\0"),),
                 )
-            if isinstance(change, Upsert) and any(
-                section.text == "\0" for section in change.sections
-            ):
                 bad.add(change.root_id)
             encoded = document_changes([change])
             if encoded.get_total_buffer_size() > self.context.limits.max_bytes:
@@ -418,80 +627,60 @@ class Slack(Connector[Settings, Scope]):
             if targets - acknowledged and (
                 not targets.issubset(pending)
                 or any(
-                    not isinstance(prepared := pending[key], Upsert)
-                    or any(section.text == "\0" for section in prepared.sections)
+                    not isinstance(prepared := pending[key], Upsert) or quarantined(prepared)
                     for key in targets
                 )
                 or over()
             ):
                 return
             if pending and over():
-                yield flush(durable)
+                yield flush()
+            if change.root_id.split(":")[2] not in self.channels:
+                return
             pending[change.root_id] = change
             weights[change.root_id] = weight
             if isinstance(change, Upsert):
+                self.filled.add(change.root_id.split(":")[2])
                 self.known[change.root_id] = change.source_revision
             else:
                 self.known.pop(change.root_id, None)
 
-        for identity, channel in list(self.channels.items()):
-            try:
-                changes, partial, state = self._content_channel(
-                    channel, self.state.channels.get(identity, ChannelCursor())
-                )
-            except ApiError as error:
-                if not error.gone or identity not in self.known_ids:
-                    raise
-                self.gone.add(identity)
-                self.channels.pop(identity)
-                continue
-            bad = {
-                change.root_id
-                for change in changes
-                if isinstance(change, Upsert)
-                and any(section.text == "\0" for section in change.sections)
-            }
-            # What a window read in part was published as before the run.
-            prior = {
-                key: self.known.get(key)
-                for key in (
-                    root(self.identity.workspace, item[0].id, "window", item[4].start)
-                    for item in partial
-                )
-            }
+        def hand(channel, changes, place):
+            """Takes the changes, notes that the channel is read up to `place`, and from time to
+            time hands over what there is: a run can be stopped at any moment."""
+            nonlocal due
             for change in changes:
-                yield from take(change, bad)
-            self.state.channels[identity] = state
-            self.partial += [(item, prior) for item in partial]
-        # The windows read in part, emitted as main emits them, are completed
-        # after everything else: a further revision of each, or nothing where
-        # the read fails or its channel left the run.
-        for partial, prior in self.partial:
-            if self.partial_failed:
-                break
-            if partial[0].id not in self.channels:
-                continue
-            change = self._complete(*partial)
-            if change is None or (
-                isinstance(change, Upsert)
-                and any(section.text == "\0" for section in change.sections)
-            ):
-                continue
-            if change.source_revision == prior[change.root_id] and change.root_id in pending:
-                # Completed as published before the run, and the run's own
-                # change not handed over yet: nothing changed.
-                del pending[change.root_id], weights[change.root_id]
-                self.known[change.root_id] = change.source_revision
-                continue
-            yield from take(change, set())
-        self.state.channels = {
-            key: value for key, value in self.state.channels.items() if key in self.channels
-        }
-        yield flush(self.state.encode())
+                yield from take(change)
+            empty = channel.id not in self.filled
+            self.state.channels[channel.id] = replace(place, empty=empty)
+            elapsed = time.monotonic() - began
+            if elapsed >= due and (pending or self.state.encode() != kept):
+                due = 2 * elapsed
+                yield flush()
+
+        def place(channel):
+            state = self.state.channels.get(channel.id, ChannelCursor())
+            return not state.step, state.since
+
+        # What is new in every channel comes before the rotation of any, and the first read
+        # of a channel, which can take several runs, after what is new in the others. The
+        # channel read longest ago is first, so that no channel waits for the same others in
+        # each run that is stopped.
+        order = sorted(self.channels.values(), key=place)
+        for read in (self._news, self._rotation, self._early, self._again):
+            channels = [channel for channel in order if channel.id in self.channels]
+            if read == self._early:
+                channels = self._waiting(channels)
+            for channel in channels:
+                if channel.id not in self.channels:
+                    continue
+                try:
+                    yield from read(channel, hand)
+                except ApiError as error:
+                    lose(channel.id, error)
+        yield flush()
 
     def listing(self, cursor):
-        # Reconcile has its own cursor. Published root anchors are not a content
-        # cursor: reconstruct the bounded seed ledger from live first messages.
         self._open(token=cursor)
         yield from self.listing_batches(
             cursor,

@@ -1,10 +1,8 @@
 # Slack (#929): a window that began before a run's recent-history edge (an
-# hour before the last run's frontier) and ends after it is completed from its
-# anchor at the end of the run, if it began at most an hour before the edge;
-# on main it is republished from the edge on, without its earlier messages.
-# Everything else the run emits, and when, must be main's: the old window the
-# rotation reads in full and finds empty is deleted, and an edit of a newer
-# window is published, in the same runs as on main.
+# hour before the last run's frontier) and ends after it is read from its start
+# on and published whole, never from the edge on. The old window that the
+# rotation finds empty is deleted, and an edit of a newer window is published,
+# in the same runs as on main.
 
 storage = ["local"]
 
@@ -27,14 +25,6 @@ api_endpoint = "{endpoint}"
 [sources.scope]
 include = ["*"]
 """
-
-[[expect]]
-match = '^commit the (second|third) sync \| state\.history: .*rows=27 files=104 deletions=1 env:slack/content/2/0.* -> .*rows=35 files=104 deletions=1 env:slack/content/2/0'
-why = "the eight messages of A before the edge are eight more rows"
-
-[[expect]]
-match = '^second sync \| report\[0\]: .*"sections": 17, "text_bytes": 157, .* -> .*"sections": 25, "text_bytes": 221, '
-why = "the run emits A's eight messages before the edge; the same deletes and upserts as main"
 
 [[step]]
 name = "six old windows, window A across the coming edge, window B"

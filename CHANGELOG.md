@@ -1604,6 +1604,22 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - A deleted Help Center section no longer stops the other sections of a `zendesk`
   source. No change or deletion arrived any more, and with
   `permissions = "sync"` nobody could read any of the articles.
+- A content sync of a `slack` source that does not fit into `--timeout` no longer
+  starts over each time. The first sync of channels with several hundred
+  threads, or the one after an outage of some hours, never finished. Now
+  [the next sync goes on](docs/connectors/slack.md#documents) where the last one
+  was stopped, and a change of `scope` reads only the added channels in full.
+- A `slack` source no longer loses the earlier part of a conversation of more
+  than about an hour for up to 12 hours, and no longer publishes parts of
+  a conversation twice if it has more than 32 channels. The first reply to
+  a message that is in no document, such as one of a bot with `bots = false`, is
+  now found however late it comes, [usually in half a day, with 64 channels in
+  about a day](docs/connectors/slack.md#documents).
+- A content sync of a `slack` source reads a thread when it
+  [shows something new](docs/connectors/slack.md#documents), and not each time.
+  A channel with several hundred threads after its last other message, such as
+  those of a bot, took all of `--timeout` in every sync, and old edits and
+  deletions were no longer found.
 - If the configuration changes a source to `fixed` or removes it without
   retirement, its stored member and permission reads stop granting access
   at the next commit that applies the configuration or publication of a
