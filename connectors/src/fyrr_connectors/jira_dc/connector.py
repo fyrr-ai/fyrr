@@ -2,7 +2,8 @@
 
 import re
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 
 from .._delegated import DelegatedSnapshot
 from .._http import MAX_ENTRIES, entries
@@ -30,6 +31,16 @@ def _valid_id(value) -> bool:
         and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None
         and int(value) < 2**63
     )
+
+
+def _created_after(item, began: str) -> bool:
+    try:
+        created = datetime.fromisoformat(item["fields"]["created"])
+        # The header has whole seconds: the first total can count an issue
+        # created later in that second.
+        return created >= parsedate_to_datetime(began) + timedelta(seconds=1)
+    except (TypeError, KeyError, ValueError, OverflowError):
+        return False
 
 
 def _document(item, site: str, project: str) -> Document | None:
@@ -84,12 +95,13 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
             # Jira omits "security" both without a level and when the field is hidden.
             # The order is by creation, since a new project key changes the issue keys.
             "jql": f"project = {project} AND level is EMPTY ORDER BY created ASC, key ASC",
-            "fields": "summary,description,project,status,updated,security",
+            "fields": "summary,description,project,status,created,updated,security",
             # 50 new issues and the last one of the page before.
             "maxResults": 51,
         }
         seen: set[str] = set()
-        total = last = None
+        first = total = 0
+        began, last = "", None
         error = ValueError("jira_dc_search_invalid")
         headers = {
             "Authorization": f"Bearer {settings.api_token.reveal()}",
@@ -99,7 +111,7 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
             site = api.origin + settings.context_path
             while True:
                 start = max(0, len(seen) - 1)
-                data = api.get(
+                data, response_headers = api.get_with_headers(
                     settings.context_path + "/rest/api/2/search",
                     params={**params, "startAt": start},
                 )
@@ -116,13 +128,15 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                     or not 1 <= limit <= 51
                     or type(size) is not int
                     or not 0 <= size <= MAX_ENTRIES
-                    or (total is not None and total != size)
+                    or size < total
                     or len(issues) != min(limit, size - start)
                     or data.get("warningMessages") not in (None, [])
                     or data.get("errorMessages", []) != []
                     or data.get("errors", {}) != {}
                 ):
                     raise error
+                if last is None:
+                    first, began = size, response_headers.get("Date", "")
                 total = size
                 # One issue that leaves the result and one that joins it keep the total, but
                 # can hide a third one. They also move the last issue read, unless the third
@@ -132,6 +146,10 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                 for item in issues:
                     identity = item.get("id")
                     if not _valid_id(identity) or identity in seen:
+                        raise error
+                    # New issues join at the end. Older ones that make the total grow come from
+                    # an index that Jira is still filling, and more can be missing.
+                    if len(seen) >= first and not _created_after(item, began):
                         raise error
                     seen.add(identity)
                     if doc := _document(item, site, project):

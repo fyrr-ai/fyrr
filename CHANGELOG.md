@@ -1521,6 +1521,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   during a content sync no longer fails it.
 - The `jira-dc` connector reads issues from Jira Data Center 10.3 and asks
   Jira to leave out issues with a security level.
+- An issue created during a sync no longer fails the `jira-dc` connector. The
+  busier the project, the fewer permission syncs passed, and a reader could lose
+  all issues until the next one.
 - The `dynamics-365` connector sends the OData version headers with its
   identity check, too. Microsoft asks for them on every Dataverse request.
 - One ordinary item no longer stops a whole source: an all-day event next to the
