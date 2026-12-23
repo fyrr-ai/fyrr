@@ -1,13 +1,17 @@
 """Bounded API/config/text checks, with synthetic values only."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 
 from fyrr_connectors.config import ConfigError
+from fyrr_connectors.jira import client
 from fyrr_connectors.jira.adf import ADFError, text
 from fyrr_connectors.jira.client import ApiError
-from fyrr_connectors.jira.config import Scope
+from fyrr_connectors.jira.config import Scope, Settings
 from fyrr_connectors.jira.feeds import Cursor, IssueBinding
 
 
@@ -44,6 +48,10 @@ def test_jira_cursor_contains_only_numeric_progress_and_hashes():
     state = Cursor("2:" + "f" * 64, updated=1, step=2, start=3, full=4)
     assert Cursor.decode(state.encode(), "f" * 64) == state
     assert Cursor.decode(state.encode(), "e" * 64) == Cursor("2:" + "e" * 64)
+    # Only an unfinished pass writes the position, which earlier builds refuse.
+    assert "position" not in state.encode()
+    state.position = 101
+    assert Cursor.decode(state.encode(), "f" * 64) == state
     binding = IssueBinding(1, 2, True, (("role", "10"), ("group", "g1")))
     assert IssueBinding.from_revision(binding.revision("a" * 64)) == binding
 
@@ -119,20 +127,106 @@ def test_jira_rate_limit_retry_after(jira, jira_index):
     jira.issue(101)
     jira.fail("/serverInfo", 429, headers={"Retry-After": "7"})
     jira_index.sync()
-    assert len(jira.sleeps) == 1
-    assert 7 <= jira.sleeps[0] <= 8
+    assert [round(seconds) for seconds in jira.sleeps] == [7]
 
 
-def test_jira_rate_wait_at_and_over_the_budget(jira, jira_index):
-    # A wait that fills the budget leaves no time for the next attempt; a longer one is
-    # refused when the header is read. Neither sleeps.
+def test_jira_after_a_rate_limit_one_request_at_a_time_is_sent(jira, jira_index, monkeypatch):
+    shared = client.Client(Settings.parse(jira_index.settings))
+    paths, handle = ["/serverInfo", "/applicationrole", "/project/1"], jira.handle
+    clock, sent, inside, rest = [0.0], [], [], []
+    order, moment = threading.Lock(), threading.Event()
+    three, two = (threading.Barrier(count, timeout=5) for count in (3, 2))
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    def answer(method, url, *request):
+        with order:
+            inside.append(url)
+            sent.append((url, round(clock[0]), len(inside)))
+            number, now = len(sent), clock[0]
+        if number <= 3:
+            three.wait()
+            # The first is refused while the others are on their way.
+            moment.wait(0.05 * (number - 1))
+        elif now == 67:
+            # The minute ends while this one is on its way.
+            clock[0] = 68
+            rest.extend(pool.submit(shared.call, path) for path in paths[1:])
+            moment.wait(0.05)
+        elif now == 68:
+            two.wait()
+        with order:
+            inside.remove(url)
+        if number > 4:
+            return handle(method, url, *request)
+        return 429, {}, {"Retry-After": str([2, 3, 1, 5][number - 1])}
+
+    monkeypatch.setattr(client.time, "sleep", sleep)
+    monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr("random.uniform", lambda low, high: low)
+    jira.handle = answer
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(shared.call, paths))
+        # The longest wait holds all of them, then one keeps its turn until it is through.
+        at = [(now, together) for _, now, together in sent]
+        assert at == [(0, 1), (0, 2), (0, 3), (3, 1), (8, 1), (8, 1), (8, 1)]
+        assert sent[3][0] == sent[4][0]
+        # A minute after the wait they go together again, once no one goes alone.
+        clock[0] = 67
+        shared.call(paths[0])
+        for task in rest:
+            task.result()
+        assert [(now, together) for _, now, together in sent[7:9]] == [(67, 1), (68, 1)]
+    # A limit that is back within the next minute keeps them apart until the run ends.
+    for refused, later, alone in [(128, 188, False), (247, 1e9, True), (1e9, 2e9, True)]:
+        clock[0] = refused
+        shared._pause(0)
+        clock[0] = later
+        with shared._turn() as turn:
+            assert turn is alone
+
+
+def test_jira_rate_wait_at_and_over_the_budget(jira, jira_index, monkeypatch):
+    # A wait that fills the budget is waited out. A longer one is refused when the header
+    # is read, or before the next request if another answer used up the limit.
+    monkeypatch.setattr(client.time, "monotonic", lambda: sum(jira.sleeps))
     jira.fail("/serverInfo", 429, headers={"Retry-After": "300"})
-    with pytest.raises(ApiError, match="rate_wait_budget"):
-        jira_index.sync()
+    jira_index.sync()
     jira.fail("/serverInfo", 429, headers={"Retry-After": "301"})
     with pytest.raises(ApiError, match="rate_header_invalid"):
         jira_index.sync()
-    assert jira.sleeps == []
+    shared, others = client.Client(Settings.parse(jira_index.settings)), [7]
+    shared._pause(301)
+    with pytest.raises(ApiError, match="rate_wait_budget"):
+        shared.call("/serverInfo")
+    assert [round(seconds) for seconds in jira.sleeps] == [300]
+
+    def sleep(seconds):
+        jira.sleeps.append(seconds)
+        if others:
+            shared._pause(others.pop())
+
+    monkeypatch.setattr(client.time, "sleep", sleep)
+    monkeypatch.setattr("random.uniform", lambda low, high: low)
+    # Another one is refused while this one waits to be repeated after a failure.
+    jira.sleeps[:] = [1000]
+    jira.fail("/serverInfo", 503)
+    shared.call("/serverInfo")
+    assert [round(seconds) for seconds in jira.sleeps] == [1000, 1, 7]
+    # What all of them wait for takes nothing of the time that a request has.
+    reset = datetime.fromtimestamp(jira.clock + 295, UTC).isoformat()
+    used_up = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset}
+    shared.now = jira.clock
+    jira.fail("/serverInfo", 200, headers=used_up)
+    jira.fail("/serverInfo", 429, headers={"Retry-After": "9"})
+    shared.call("/serverInfo")
+    shared.call("/serverInfo")
+    assert [round(seconds) for seconds in jira.sleeps[3:]] == [295, 9]
+    # Its sixth refusal is the last one.
+    jira.fail("/serverInfo", 429, times=6, headers={"Retry-After": "1"})
+    with pytest.raises(ApiError, match="rate_limited"):
+        shared.call("/serverInfo")
 
 
 @pytest.mark.parametrize("status", [401, 403, 302])
@@ -225,7 +319,6 @@ def test_jira_ambiguous_clock_header_fails_before_any_cursor(jira, jira_index, d
 
 def test_jira_a_clock_header_out_of_range_fails_with_its_code(jira, jira_index, monkeypatch):
     """Python 3.11 and 3.12 raise OverflowError for a year past 2**31."""
-    from fyrr_connectors.jira import client
 
     def overflow(value):
         raise OverflowError("timestamp out of range")

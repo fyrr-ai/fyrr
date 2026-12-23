@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from .client import ApiError, number
 from .comments import Comment
+from .feeds import stamp
 
 if TYPE_CHECKING:
     from .connector import Jira
@@ -61,7 +62,9 @@ def fetch(connector: Jira, identity, queued_project=None):
             or matches[0]["fields"]["updated"] != issue["fields"]["updated"]
         ):
             raise ValueError("jira_scope_membership_unproven")
-    project = connector._project(project_id, known=identity in connector.ids)
+    # Several issues are read at once: one of the readers reads their project.
+    with connector.lock:
+        project = connector._project(project_id, known=identity in connector.ids)
     if project is None:
         return None
     return issue
@@ -78,6 +81,17 @@ def canonical(connector: Jira, identity, queued_project=None):
     return after, comments
 
 
+def _since(lower):
+    """The start of a search for what changed since `lower`: whole minutes that
+    overlap the previous pass."""
+    return max(0, lower - 120) // 60 * 60
+
+
+def moved(hint, lower):
+    """Whether a search for the changes since `lower` finds the issue of `hint`."""
+    return stamp(hint["fields"]["updated"]) >= _since(lower)
+
+
 def query(connector: Jira, lower=0, upper=None, extra=""):
     query = "(" + connector.scope.query() + ")"
     if connector.scope.issue_types:
@@ -85,9 +99,8 @@ def query(connector: Jira, lower=0, upper=None, extra=""):
     if connector.scope.labels:
         query += " AND labels in (" + ",".join(json.dumps(v) for v in connector.scope.labels) + ")"
     # Milliseconds since the epoch: Jira reads a quoted date in the account's time zone.
-    # The bounds are whole minutes and overlap the previous pass.
     if lower:
-        query += f" AND updated >= {max(0, lower - 120) // 60 * 60000}"
+        query += f" AND updated >= {_since(lower) * 1000}"
     if upper is not None:
         query += f" AND updated <= {(upper + 60) // 60 * 60000}"
     if extra:

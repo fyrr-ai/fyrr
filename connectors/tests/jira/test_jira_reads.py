@@ -6,7 +6,9 @@ shared)."""
 import json
 import os
 import re
+import threading
 from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -125,6 +127,77 @@ def test_jira_a_run_reads_each_project_and_catalog_once(jira, jira_index):
     assert listing["/issue/N"] == 100
     assert listing["/project/N"] == 3
     assert listing["/search/jql"] == 4
+
+
+def _issues_read(jira, jira_index, kind, cursor):
+    """The issues a run reads, and the cursor it ends with."""
+    del jira.requests[:]
+    batches = list(jira_index.run(kind, cursor))
+    reads = {path.split("/")[2] for _, path, _ in jira.requests if path.startswith("/issue/")}
+    return {int(identity) for identity in reads}, batches[-1].cursor
+
+
+@pytest.mark.parametrize("kind", ["content", "permissions", "members"])
+def test_jira_a_full_pass_of_members_leaves_known_issues_to_the_rotation(jira, jira_index, kind):
+    """Twelve hours of runs, one every hour; then the full pass is due. That
+    of members reads what is unknown or changed and its share of the rotation.
+    Content and permissions read every issue: permissions name one that
+    returned with an old `updated`, which content brought back just before
+    them, and fail on an issue whose restricted comment went silently until
+    content has read it."""
+    jira_index.mode = "sync"
+    _workspace(jira, issues=48)
+    jira.archive(1003)
+    jira.archive(1005)
+    jira.clock += 300
+    jira_index.sync()
+    _, cursor = _issues_read(jira, jira_index, kind, None)
+    for _ in range(11):
+        jira.clock += 3600
+        jira_index.sync()
+        read, cursor = _issues_read(jira, jira_index, kind, cursor)
+        assert len(read) == 4
+    jira.unarchive(1003)
+    jira.delete_comment(1010, 5010)
+    # Dated a minute before the last run, whose search did not show it yet.
+    late = datetime.fromtimestamp(jira.clock - 60, UTC).isoformat()
+    jira.issues[1041]["fields"]["updated"] = late
+    jira.edit(1040)
+    jira.clock += 3600
+    if kind != "content":
+        jira_index.sync()
+    jira.unarchive(1005)
+    jira.after(lambda method, path, *_: path == "/search/jql", lambda: jira.edit(1042))
+    read, _ = _issues_read(jira, jira_index, kind, cursor)
+    if kind == "members":
+        assert {1005, 1040, 1041, 1042} <= read and 1003 not in read
+        assert len(read) <= 8
+    else:
+        assert read == set(range(1000, 1048))
+
+
+def test_jira_eight_issues_are_read_at_once_and_handed_over_in_order(jira, jira_index):
+    """Their project, which a JQL scope does not name, is read once."""
+    for issue in range(101, 109):
+        jira.issue(issue)
+    jira_index.scope = {"jql": "project = 1"}
+    together, handle, begun = threading.Barrier(8, timeout=5), jira.handle, set()
+
+    def meeting(method, url, *request):
+        if re.search(r"/issue/\d+$", url) and url not in begun:
+            begun.add(url)
+            together.wait()
+        if url.endswith("/project/1"):
+            # Time for the other readers to ask for it, too.
+            threading.Event().wait(0.05)
+        return handle(method, url, *request)
+
+    jira.handle = meeting
+    (changes, _) = list(jira_index.run())
+    roots = [row["root_id"].rsplit(":", 1)[1] for row in rows_to_json(changes.changes)]
+    assert roots == [str(issue) for issue in range(101, 109)]
+    # And again before each of the two batches.
+    assert _counts(jira)["/project/N"] == 3
 
 
 def _two_projects(jira):

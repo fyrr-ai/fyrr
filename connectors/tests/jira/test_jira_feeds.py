@@ -32,23 +32,248 @@ def access_reads(index):
         assert list(index.run(kind))
 
 
-def test_jira_ack_replay_and_final_cursor_only(jira, jira_index):
-    for identity in range(101, 105):
+def issue_reads(jira):
+    """The issues read since the last call, each once."""
+    reads = {int(p.split("/")[2]) for _, p, _ in jira.requests if p.startswith("/issue/")}
+    jira.requests.clear()
+    return sorted(reads)
+
+
+def killed(index, batches):
+    """A content sync whose worker is killed after some batches."""
+    stream = index.run(cursor=index.cursor)
+    for _ in range(batches):
+        index.apply(next(stream))
+    stream.close()
+
+
+def test_jira_ack_replay_and_a_first_pass_that_goes_on(jira, jira_index):
+    for identity in range(101, 107):
         jira.issue(identity)
+    jira.clock += 300
     jira_index.limits = replace(jira_index.limits, max_rows=1)
     stream = jira_index.run()
     first = next(stream)
-    before = json.loads(first.cursor)
-    assert before["updated"] == 0
-    first_rows = rows_to_json(first.changes)
     stream.close()
-    replay = list(jira_index.run())
-    assert rows_to_json(replay[0].changes) == first_rows
-    assert all(json.loads(b.cursor)["updated"] == 0 for b in replay[:-1])
-    assert json.loads(replay[-1].cursor)["updated"] > 0
-    for batch in replay:
-        jira_index.apply(batch)
+    replay = next(jira_index.run())
+    assert (rows_to_json(replay.changes), replay.cursor) == (
+        rows_to_json(first.changes),
+        first.cursor,
+    )
+    killed(jira_index, 2)
+    jira.clock += 3600
+    issue_reads(jira)
+    killed(jira_index, 2)
+    assert issue_reads(jira) == [103, 104]
+    # An issue behind the position is read again once the pass is through, if it changed.
+    jira.edit(104, summary="Edited meanwhile.")
+    # The rotation has the first two of four, for the time since the pass began. The pass
+    # has read 101, and does not list 102 any more.
+    jira.delete(102)
+    jira.clock += 7200
+    jira_index.sync()
+    assert issue_reads(jira) == [102, 104, 105, 106]
+    assert len(jira_index.published) == 5 and "Edited meanwhile." in text(jira_index)
+    assert "position" not in jira_index.cursor
+    # The next search for unknown issues is due 12 hours after the pass began.
+    assert json.loads(jira_index.cursor)["full"] < jira.clock - 10800
+
+
+def test_jira_an_issue_that_returns_behind_the_place_is_read_in_the_pass(jira, jira_index):
+    for identity in (101, 102, 103, 104):
+        jira.issue(identity)
+    jira.archive(101)
+    jira.archive(102)
+    jira.clock += 300
+    jira_index.limits = replace(jira_index.limits, max_rows=1)
+    killed(jira_index, 1)
+    jira.unarchive(102)
+    killed(jira_index, 1)
+    # The issue that returned comes first, and the place stays.
+    assert json.loads(jira_index.cursor)["position"] == 103
+    jira.after(lambda method, path, params, body: path == "/issue/104", lambda: jira.unarchive(101))
+    issue_reads(jira)
+    jira_index.sync()
+    assert issue_reads(jira) == [101, 104]
     assert len(jira_index.published) == 4
+
+
+def test_jira_a_place_does_not_outlive_its_pass(jira, jira_index):
+    jira_index.limits = replace(jira_index.limits, max_rows=1)
+    for identity in (101, 102):
+        jira.issue(identity)
+    # Nothing is left behind the place.
+    killed(jira_index, 1)
+    assert json.loads(jira_index.cursor)["position"] == 101
+    jira.delete(102)
+    jira_index.sync()
+    assert "position" not in jira_index.cursor
+    # Changes during a run are the next pass: a worker killed in them leaves no place in this one.
+    for identity in (101, 102, 103):
+        jira.issue(identity)
+    jira.after(
+        lambda method, path, params, body: path == "/issue/103",
+        lambda: [jira.edit(identity, summary="Again.") for identity in (101, 102)],
+    )
+    killed(jira_index, 4)
+    assert "Again." in text(jira_index) and "position" not in jira_index.cursor
+
+
+def test_jira_a_full_pass_over_several_runs_reads_each_issue_once(jira, jira_index):
+    for identity in range(101, 108):
+        jira.issue(identity)
+    jira.clock += 300
+    jira_index.sync()
+    jira_index.limits = replace(jira_index.limits, max_rows=1)
+    # An outage of 30 hours, then a change that Jira does not date.
+    jira.clock += 108000
+    for issue in jira.issues.values():
+        issue["fields"]["summary"] = "Changed."
+    jira.delete(106)
+    issue_reads(jira)
+    killed(jira_index, 3)
+    jira.issue(108)
+    jira.clock += 3600
+    issue_reads(jira)
+    jira_index.sync()
+    # The rotation's share is every issue after the outage, also one that is not listed.
+    assert issue_reads(jira) == [104, 105, 106, 107, 108]
+    assert not any(root.endswith(":106") for root in jira_index.published)
+    assert text(jira_index).count("Changed.") == 6
+    assert json.loads(jira_index.cursor)["full"] < jira.clock - 3600 + 60
+
+
+def test_jira_a_pass_that_goes_on_reads_restricted_comments_again(jira, jira_index):
+    """One that went without a new `updated` after an earlier run of the pass
+    read its issue; every permissions read fails until content has seen it."""
+    jira_index.mode = "sync"
+    for identity in range(101, 109):
+        jira.issue(identity)
+    for identity in (101, 102, 103, 108):
+        restricted(jira, identity, GROUP_IDS[:2])
+    jira.clock += 300
+    jira_index.limits = replace(jira_index.limits, max_rows=3)
+    killed(jira_index, 2)
+    jira.delete_comment(102, 201)
+    issue_reads(jira)
+    # The issues read again have batches of their own, behind the last one of the pass.
+    stopped = replace(jira_index, revisions=dict(jira_index.revisions), published={})
+    killed(stopped, 1)
+    ended = json.loads(stopped.cursor)
+    assert "position" not in ended and ended["full"] and ended["marker"] == ended["step"] == 0
+    assert issue_reads(jira) == [107, 108]
+    # Stopped there, the pass is not started again: 101 is the share of the rotation.
+    stopped.sync()
+    assert issue_reads(jira) == [101]
+    unfinished = jira_index.cursor
+    batches = list(jira_index.run(cursor=unfinished))
+    assert issue_reads(jira) == [101, 102, 103, 107, 108]
+    changed = [[row["root_id"][-3:] for row in jira_index.apply(batch)] for batch in batches]
+    assert changed == [["107", "108"], ["102"], []]
+    # The place of the rotation moves for its own issues alone.
+    middle, final = (json.loads(batch.cursor) for batch in batches[1:])
+    assert "position" not in middle and middle["marker"] == middle["step"] == 0
+    assert (final["marker"], final["step"]) == (101, jira.clock)
+    records = {d.root_id: d for b in jira_index.run("permissions") for d in b.documents}
+    first, second = (
+        [s["readers"] for s in item["sections"] if s["text"].endswith("\nComment.")]
+        for root, item in jira_index.published.items()
+        if root[-3:] in ("102", "103")
+    )
+    assert len(second) == 2 and first == second[1:]
+    left, both = (records[root].readers for root in records if root[-3:] in ("102", "103"))
+    assert sorted(left) == first[0] and sorted(both) == sorted(second[0] + second[1])
+    # The end of a pass that found nothing changed is handed over before them, too.
+    jira_index.cursor = unfinished
+    issue_reads(jira)
+    killed(jira_index, 1)
+    assert "position" not in jira_index.cursor and issue_reads(jira) == [107, 108]
+    # Neither the rest of the pass nor the share of the rotation is read again.
+    jira_index.limits = replace(jira_index.limits, max_rows=1)
+    assert len(list(jira_index.run(cursor=unfinished))) == 2
+    reads = [path for _, path, _ in jira.requests]
+    assert [reads.count(f"/issue/{identity}") for identity in (101, 102, 103, 108)] == [2] * 4
+    # A pass over the changes alone reads those that belong to it.
+    jira.edit(103)
+    jira.edit(107)
+    jira.clock += 300
+    issue_reads(jira)
+    jira_index.cursor = json.dumps({**final, "start": jira.clock, "position": 106})
+    jira_index.sync()
+    assert issue_reads(jira) == [102, 103, 107]
+    jira.edit(107)
+    jira_index.sync()
+    assert len(list(jira_index.run(cursor=jira_index.cursor))) == 1
+    # A pass with nothing else left reads them, too, before what the rotation has to find.
+    jira.delete(107)
+    jira.delete(108)
+    jira.delete_comment(102, 202)
+    jira.clock += 43200
+    issue_reads(jira)
+    jira_index.cursor = unfinished
+    jira_index.sync()
+    reads = [path for _, path, _ in jira.requests if path.startswith("/issue/1")]
+    order = list(dict.fromkeys(path.split("/")[2] for path in reads))
+    assert order == ["101", "102", "103", "107", "108"]
+    access_reads(jira_index)
+
+
+def test_jira_changes_arrive_over_several_runs_and_before_the_rotation(jira, jira_index):
+    for identity in range(101, 113):
+        jira.issue(identity)
+    jira.clock += 300
+    jira_index.sync()
+    jira_index.limits = replace(jira_index.limits, max_rows=2)
+    turned = json.loads(jira_index.cursor)["step"]
+    # An outage of almost eight hours, then every issue changes; Jira dates 108 to 112 alone.
+    jira.clock += 28700
+    for identity in range(101, 113):
+        jira.issues[identity]["fields"]["summary"] = "Changed."
+        if identity > 107:
+            jira.edit(identity)
+    issue_reads(jira)
+    killed(jira_index, 1)
+    assert issue_reads(jira) == [108, 109]
+    killed(jira_index, 3)
+    assert issue_reads(jira) == [101, 102, 103, 110, 111, 112]
+    # Three of the eight known issues that were due are three eighths of the time.
+    state = json.loads(jira_index.cursor)
+    assert state["marker"] == 103
+    assert state["step"] == turned + (jira.clock - turned) * 3 // 8
+    jira_index.sync()
+    assert text(jira_index).count("Changed.") == 12
+
+
+def test_jira_no_batch_for_a_cursor_that_the_last_change_carried(jira, jira_index):
+    for identity in range(101, 105):
+        jira.issue(identity)
+    jira.clock += 300
+    jira_index.sync()
+    jira.clock += 28800
+    for issue in jira.issues.values():
+        issue["fields"]["summary"] = "Changed."
+    batches = list(jira_index.run(cursor=jira_index.cursor))
+    assert [len(jira_index.apply(batch)) for batch in batches] == [3]
+
+
+def test_jira_a_run_without_changes_hands_over_its_cursor_each_minute(jira, jira_index):
+    for identity in range(101, 109):
+        jira.issue(identity)
+    jira.clock += 300
+    jira_index.sync()
+    jira_index.limits = replace(jira_index.limits, max_rows=1)
+    jira.clock += 43000
+    answer = jira.answer
+
+    def slow(path, *request):
+        # Twenty seconds for an issue, whose comments are read twice.
+        jira.sleeps.extend([10] if path.endswith("/comment") else [])
+        return answer(path, *request)
+
+    jira.answer = slow
+    batches = list(jira_index.run(cursor=jira_index.cursor))
+    assert [json.loads(batch.cursor)["marker"] for batch in batches] == [103, 106, 108]
+    assert not any(rows_to_json(batch.changes) for batch in batches)
 
 
 @pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo", "America/Los_Angeles"])

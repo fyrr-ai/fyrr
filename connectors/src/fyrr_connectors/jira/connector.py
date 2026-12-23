@@ -2,9 +2,12 @@
 
 import hashlib
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial, wraps
 
-from .._http import MAX_ENTRIES
+from .._http import MAX_ENTRIES, time
 from ..arrow import Delete, Metadata, Section, Upsert, document_changes
 from ..connector import (
     Connector,
@@ -33,17 +36,46 @@ from .projects import Project, lead
 
 #: Issue IDs one search reconciles (`reconcileIssues` takes at most 50).
 RECONCILE_IDS = 50
+#: Issues read at once, and before anything of them is handed over.
+READERS = 8
+READ_IDS = 100
+#: Seconds between two full passes, and for a round of the rotation.
+RESCAN = 43200
+#: Seconds without a change after which a content batch carries the cursor alone.
+CURSOR_SECONDS = 60
+
+
+def _pooled(operation):
+    """A sync with the threads that read its issues."""
+
+    @wraps(operation)
+    def run(self, cursor):
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(READERS)
+        try:
+            yield from operation(self, cursor)
+        finally:
+            self.pool.shutdown(cancel_futures=True)
+
+    return run
 
 
 def _mark(hint):
     """What a search answer says of an issue that its binding depends on."""
     fields = hint["fields"]
-    return fields["updated"], number(fields["project"]["id"]), render.number_level(fields)
+    return fields["updated"], *_binding(hint)
+
+
+def _binding(issue):
+    fields = issue["fields"]
+    return number(fields["project"]["id"]), render.number_level(fields)
 
 
 class Jira(Connector[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+    lock: threading.Lock
+    pool: ThreadPoolExecutor
 
     def _open(self, cursor=None, content=False):
         self.settings, self.scope = self.context.settings, self.context.scope
@@ -167,6 +199,18 @@ class Jira(Connector[Settings, Scope]):
             return bool(binding.targets) or any(c.restricted for c in comments)
         return binding.visibility != visibility_signature(comments)
 
+    def _readings(self, hints):
+        """Each issue of `hints` and its comments, read by the pool, in the order of `hints`."""
+
+        def read(item):
+            identity, hint = item
+            project = number(hint["fields"]["project"]["id"]) if hint else None
+            return identity, hint, *issues.canonical(self, identity, project)
+
+        items = list(hints.items())
+        for offset in range(0, len(items), READ_IDS):
+            yield from self.pool.map(read, items[offset : offset + READ_IDS])
+
     def _change(self, issue, comments):
         identity = number(issue["id"])
         project = self.projects[number(issue["fields"]["project"]["id"])]
@@ -247,34 +291,42 @@ class Jira(Connector[Settings, Scope]):
             )
         return encoded
 
+    @_pooled
     def content(self, cursor):
         self._open(cursor, content=True)
-        durable = cursor or Cursor(self.state.scope).encode()
+        state = self.state
+        durable = cursor or Cursor(state.scope).encode()
         upper = self.client.now
-        rotated, marker, complete = rotation(
-            self.ids, self.state.marker, upper - self.state.step if self.state.step else 900
-        )
-        full = not self.state.full or upper - self.state.full >= 43200
-        lower = 0 if full else self.state.updated
-        candidates = issues.candidates(self, lower, upper)
-        for identity in rotated:
-            candidates.setdefault(identity, None)
+        # An unfinished pass goes on behind the last issue it handed over.
+        began, reached = (state.start, state.position) if state.position else (upper, 0)
+        full = began if not state.full or began - state.full >= RESCAN else 0
+        lower = 0 if full else state.updated
+        found = issues.candidates(self, lower, upper)
+        # Handed over by an earlier run of this pass. One that is not published has returned since.
+        passed = {identity for identity in found if identity <= reached and identity in self.ids}
+        candidates = {identity: hint for identity, hint in found.items() if identity not in passed}
+        turned = state.step or began - 900
+        rotated = rotation(self.ids, state.marker, upper - turned)
+        rechecked = [identity for identity in rotated if identity not in found]
+        parts = [sorted(candidates) + rechecked]
+        # Permissions fail on a restricted comment that went silently after an earlier run
+        # read its issue. What a stopped run leaves of these is the rotation's.
+        again = [i for i in sorted(passed) if self._restrictions_changed(i, ())]
+        if again:
+            parts = [sorted(candidates), again, rechecked]
+        last = max(candidates, default=0)
         observed = {}
-        width = min(100, self.context.limits.max_rows)
+        width = min(READ_IDS, self.context.limits.max_rows)
         batcher = ContentBatcher(self.context.limits, max_rows=width)
-        for _ in range(3):
-            identities = sorted(candidates)
-            for offset in range(0, len(identities), width):
-                chunk = identities[offset : offset + width]
-                hints = {identity: candidates[identity] for identity in chunk}
+        handed, sent = time.monotonic(), None
+        for sweep in range(3):
+            for chunk in (
+                part[n : n + width] for part in parts for n in range(0, len(part), width)
+            ):
+                hints = {identity: candidates.get(identity) for identity in chunk}
                 readings = {}
                 for _ in range(3):
-                    for identity, hint in hints.items():
-                        issue, comments = issues.canonical(
-                            self,
-                            identity,
-                            number(hint["fields"]["project"]["id"]) if hint else None,
-                        )
+                    for identity, hint, issue, comments in self._readings(hints):
                         readings[identity] = (issue, comments)
                         if issue or hint:
                             updated = (issue or hint)["fields"]["updated"]
@@ -319,32 +371,46 @@ class Jira(Connector[Settings, Scope]):
                         self.known.pop(change.root_id, None)
                     elif change.sections[0].text != "\0":
                         self.known[change.root_id] = change.source_revision
-                if batcher:
+                due = False
+                # What changes meanwhile is left to the next pass, with a place of its own.
+                if not sweep:
+                    due = time.monotonic() - handed >= CURSOR_SECONDS
+                    if chunk[-1] in candidates and chunk[-1] < last:
+                        state.start, state.position = began, max(reached, chunk[-1])
+                    else:
+                        # No issue read again may keep the pass from ending.
+                        due = due or (len(parts) > 1 and chunk[-1] == last)
+                        state.updated, state.start, state.position = began, 0, 0
+                        state.full = full or state.full
+                    if chunk[-1] in rechecked:
+                        turn = rotated.index(chunk[-1]) + 1
+                        state.marker = chunk[-1]
+                        state.step = turned + (upper - turned) * turn // len(rotated)
+                    durable = state.encode()
+                if batcher or due:
                     self._confirm()
                     yield ContentBatch(changes=batcher.take()[1], cursor=durable)
-            catchup = issues.candidates(self, lower, self.client.now)
+                    handed, sent = time.monotonic(), durable
             candidates = {
                 identity: item
-                for identity, item in catchup.items()
+                for identity, item in issues.candidates(self, lower, self.client.now).items()
                 if observed.get(identity) != item["fields"]["updated"]
+                and (identity not in passed or issues.moved(item, began))
             }
             if not candidates:
                 break
+            parts = [sorted(candidates)]
         else:
             raise ValueError("jira_discovery_did_not_converge")
-        if full:
-            self.state.full = upper
-        self.state.updated = upper
-        self.state.marker = marker
-        self.state.step = self.client.now
-        if complete:
-            self.state.start = self.client.now
-        elif not self.state.start:
-            self.state.start = upper
+        state.updated, state.start, state.position = upper, 0, 0
+        state.full = full or state.full
+        state.marker, state.step = rotated[-1] if rotated else 0, self.client.now
         # Unchanged issues were passed over on the cached reads too.
         self._confirm()
-        yield ContentBatch(changes=document_changes([]), cursor=self.state.encode())
+        if state.encode() != sent:
+            yield ContentBatch(changes=document_changes([]), cursor=state.encode())
 
+    @_pooled
     def listing(self, cursor):
         self._open()
         previous = None
@@ -353,7 +419,6 @@ class Jira(Connector[Settings, Scope]):
         roots = set()
         for _ in range(3):
             census = issues.candidates(self, upper=self.client.now)
-            bindings = {}
             hints = {identity: _mark(hint) for identity, hint in census.items()}
             # Search can lag. An issue whose hint did not move since the pass
             # before read it is taken as it was only when a search reconciled
@@ -367,35 +432,20 @@ class Jira(Connector[Settings, Scope]):
                     identity = number(item["id"])
                     if identity in before and before[identity][0] == _mark(item):
                         unchanged.add(identity)
-            for identity, hint in census.items():
-                if identity in unchanged:
-                    bindings[identity] = before[identity][1]
-                    continue
-                issue = issues.fetch(self, identity, number(hint["fields"]["project"]["id"]))
+            bindings = {identity: before[identity][1] for identity in unchanged}
+            found = [identity for identity in census if identity not in unchanged]
+            projects = [number(census[identity]["fields"]["project"]["id"]) for identity in found]
+            reads = self.pool.map(partial(issues.fetch, self), found, projects)
+            for identity, issue in zip(found, reads, strict=True):
                 if issue:
-                    bindings[identity] = (
-                        number(issue["fields"]["project"]["id"]),
-                        render.number_level(issue["fields"]),
-                    )
+                    bindings[identity] = _binding(issue)
             # Independently check every missing acknowledged/pending root.
-            for identity in self.ids.keys() - bindings.keys():
-                issue = issues.fetch(self, identity)
+            missing = sorted(self.ids.keys() - bindings.keys())
+            for identity, issue in zip(
+                missing, self.pool.map(self._unlisted, missing), strict=True
+            ):
                 if issue:
-                    match = list(
-                        self.client.search(
-                            issues.query(self, extra=f"id = {identity}"), reconcile=(identity,)
-                        )
-                    )
-                    if match:
-                        bindings[identity] = (
-                            number(issue["fields"]["project"]["id"]),
-                            render.number_level(issue["fields"]),
-                        )
-                    # Enhanced search reconciles this specific ID, and a direct read
-                    # answers for an archived issue too; verify the canonical binding
-                    # did not change around the negative answer.
-                    elif issues.fetch(self, identity) != issue:
-                        raise ValueError("jira_listing_membership_unproven")
+                    bindings[identity] = _binding(issue)
             # A project that moved during the pass leaves nothing of it to reuse.
             held = self._projects_held()
             if held and bindings == previous:
@@ -408,6 +458,21 @@ class Jira(Connector[Settings, Scope]):
         yield from self.listing_batches(
             cursor, sorted(roots), lambda: self.context.next_revisions is not None
         )
+
+    def _unlisted(self, identity):
+        """The issue that a search did not find, if it is in the source after all."""
+        issue = issues.fetch(self, identity)
+        if issue is None:
+            return None
+        query = issues.query(self, extra=f"id = {identity}")
+        if list(self.client.search(query, reconcile=(identity,))):
+            return issue
+        # Enhanced search reconciles this specific ID, and a direct read
+        # answers for an archived issue too; verify the canonical binding
+        # did not change around the negative answer.
+        if issues.fetch(self, identity) != issue:
+            raise ValueError("jira_listing_membership_unproven")
+        return None
 
     def _graph(self):
         if self.graph is None:
@@ -451,7 +516,7 @@ class Jira(Connector[Settings, Scope]):
                 targets.append((comment.id, *target))
         return tuple(targets), dynamic, tuple(sorted(groups))
 
-    def _access(self, cursor):
+    def _access(self, cursor, members=False):
         self._open(cursor)
         graph = self._graph()
         descriptors = {
@@ -462,10 +527,21 @@ class Jira(Connector[Settings, Scope]):
         before_hash = graph.membership_hash()
         holder_types = graph.holder_type_hash()
         upper = self.client.now
-        full = not self.state.full or upper - self.state.full >= 43200
-        lower = 0 if full else self.state.updated
-        candidates = issues.candidates(self, lower, upper)
-        rotated, marker, complete = rotation(
+        full = not self.state.full or upper - self.state.full >= RESCAN
+        since = self.state.updated
+        lower = 0 if full else since
+
+        def due(identity, hint):
+            # The groups of a published issue come from its binding, which content keeps.
+            # Permissions read all: one that returned with an old `updated` has no reader yet.
+            return not members or identity not in self.ids or issues.moved(hint, since)
+
+        candidates = {
+            identity: hint
+            for identity, hint in issues.candidates(self, lower, upper).items()
+            if due(identity, hint)
+        }
+        rotated = rotation(
             self.ids, self.state.marker, upper - self.state.step if self.state.step else 900
         )
         for identity in rotated:
@@ -473,7 +549,7 @@ class Jira(Connector[Settings, Scope]):
         # A policy change must revoke direct users now, not on the next rotation.
         if self.state.policies != before_hash or self.state.holder_types != holder_types:
             self._access_revoked(graph, descriptors, projects, candidates, holder_types)
-        documents = self._access_documents(graph, candidates, lower)
+        documents = self._access_documents(graph, candidates, lower, due)
         for identity, binding in descriptors.items():
             if binding and binding.project in self.gone:
                 documents[identity] = DocumentPermission(
@@ -490,10 +566,8 @@ class Jira(Connector[Settings, Scope]):
         self.state.updated = upper
         if full:
             self.state.full = upper
-        self.state.marker = marker
+        self.state.marker = rotated[-1] if rotated else 0
         self.state.step = self.client.now
-        if complete or not self.state.start:
-            self.state.start = self.client.now
         self.state.policies = graph.membership_hash()
         self.state.holder_types = holder_types
         return (
@@ -582,16 +656,13 @@ class Jira(Connector[Settings, Scope]):
                     )
                 )
 
-    def _access_documents(self, graph, candidates, lower):
+    def _access_documents(self, graph, candidates, lower, due):
         """The permissions of the issues of `candidates`, each read canonically,
         and of those changed meanwhile, until a read finds none changed."""
         observed = {}
         documents = {}
         for _ in range(3):
-            for identity, hint in candidates.items():
-                issue, comments = issues.canonical(
-                    self, identity, number(hint["fields"]["project"]["id"]) if hint else None
-                )
+            for identity, hint, issue, comments in self._readings(candidates):
                 if issue:
                     if self._restrictions_changed(identity, comments):
                         raise ValueError("jira_published_visibility_stale")
@@ -635,7 +706,8 @@ class Jira(Connector[Settings, Scope]):
             late = {
                 identity: item
                 for identity, item in catchup.items()
-                if identity not in observed or observed[identity] != item["fields"]["updated"]
+                if observed.get(identity) != item["fields"]["updated"]
+                and (identity in observed or due(identity, item))
             }
             if not late:
                 break
@@ -659,6 +731,7 @@ class Jira(Connector[Settings, Scope]):
             )
         return grants
 
+    @_pooled
     def permissions(self, cursor):
         if self.context.permissions == "fixed":
             return
@@ -682,10 +755,11 @@ class Jira(Connector[Settings, Scope]):
             raise ValueError("jira_snapshot_envelope_limit") from error
         yield from batches
 
+    @_pooled
     def members(self, cursor):
         if self.context.permissions == "fixed":
             return
-        _, _, groups, users = self._access(cursor)
+        _, _, groups, users = self._access(cursor, members=True)
         snapshot = digest(
             [self.state.encode(), [g.__dict__ for g in groups], [u.__dict__ for u in users]]
         )

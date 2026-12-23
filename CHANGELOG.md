@@ -1497,6 +1497,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   or is deleted meanwhile. A folder in constant use never synced. A message
   above 16 MiB is now quarantined, where it stopped the whole folder with
   `imap_literal_limit`.
+- The `jira` connector finishes sources of more than about 750 issues. A content
+  sync stopped by `--timeout` started over, so issues behind that point never
+  arrived, and twelve hours after a complete sync no change, deletion or
+  revocation did. It now goes on where it was stopped, and eight issues are read
+  at once. A permissions read is still published as a whole: above about 5,000
+  issues it needs a [longer timeout](docs/connectors/jira.md#limits).
 - The `outlook` connector no longer rejects a whole folder with
   `outlook_visibility_invalid` if Microsoft Graph leaves out the extended
   properties of a message that has no sensitivity, hidden or private flag.
