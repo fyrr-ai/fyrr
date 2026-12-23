@@ -136,6 +136,9 @@ class GoogleDrive(Connector[Settings, Scope]):
         self._folders = Folders(self._client, scope.folders)
         #: The domain's shared drives, once a drive's members were refused.
         self._domain_drives: frozenset[str] | None = None
+        #: Whether the user of a shared drive's feed was refused a permission list: from
+        #: then on a user who can edit the drive is asked first.
+        self._refused = False
 
     def _directory(self, path: str, key: str, **params: Any) -> Iterator[dict[str, Any]]:
         """Every entry of a Directory list, read as the administrator."""

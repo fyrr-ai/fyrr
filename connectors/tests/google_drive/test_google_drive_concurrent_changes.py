@@ -82,9 +82,9 @@ def test_a_member_who_joins_after_a_refresh_is_no_direct_reader(drive, index):
 def test_a_file_that_leaves_has_the_readers_its_feeds_user_is_told(
     drive, index, home, alice, told, after, role
 ):
-    """Alice reads drive `a`. Bob, its manager, may be asked for the permission list,
-    but he knows the file's new place too, another drive or his own: no later pass
-    follows the readers there."""
+    """Alice reads drive `a`. Bob, its manager, is asked for the permission lists once she
+    is refused one, but he knows the file's new place too, another drive or his own: no
+    later pass follows the readers there."""
     drive.page_size = 1
     for name in ("a", "b"):
         drive.drive(name, name, [BOB])
@@ -97,19 +97,23 @@ def test_a_file_that_leaves_has_the_readers_its_feeds_user_is_told(
     drive.put("box", drive="c", mime=FOLDER)
     drive.touch("box", limited=True)
     drive.share("box", type="user", emailAddress=BOB, role="writer")
-    drive.put("doc", b"Body", drive="a")
+    for name in ("other", "doc"):
+        drive.put(name, b"Body", drive="a")
     scope = dict(owners=[ALICE, BOB], shared_drives=["a"], my_drive=False)
     index.permissions(**scope)
-    drive.touch("doc")
+    for name in ("other", "doc"):
+        drive.touch(name)
 
     def leave() -> None:
         drive.move("doc", drive=to, owner=None if home else BOB, parent=home)
         if home is None:
             drive.share("doc", type="user", emailAddress=BOB, role="owner")
 
-    drive.after(lambda path, _: path.endswith(after), leave)
+    # Each change comes with a page of its own, this file's with the second one.
+    now = iter([False, True] if after == "/changes" else [True])
+    drive.after(lambda path, _: path.endswith(after) and next(now), leave)
     docs, _ = index.permissions(**scope)
-    assert {name: list(doc.readers) for name, doc in docs.items()} == (
+    assert {name: list(doc.readers) for name, doc in docs.items()} == {"other": []} | (
         {} if told is None else {"doc": [f"usr:{user}" for user in told]}
     )
 

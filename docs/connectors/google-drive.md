@@ -124,8 +124,8 @@ who is a member. Files in a folder with
 that this user cannot open are not indexed. Google shows a file's permission
 list [only to those who can edit it](https://developers.google.com/workspace/drive/api/guides/ref-roles).
 When this user is refused, it is asked for as the first manager of the drive in
-scope, without one as the first editor. That one is asked first when this user
-can only view the drive.
+scope, without one as the first editor. After the first refusal that one is
+asked first for the rest of the pass.
 
 - A file whose list is refused to both has no readers. With only viewers in
   scope those are the files that are new or change, except one that the reading

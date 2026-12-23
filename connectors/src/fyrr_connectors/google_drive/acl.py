@@ -69,8 +69,10 @@ def file_permissions(
     change was read, empty when a shared drive refuses it to the feed's user and
     no other of its `users` can tell it. Any other failed read raises: nothing is
     derived from it."""
-    refused = []
-    for user in feed.users:
+    refused, users = [], feed.users
+    if connector._refused:
+        users = users[::-1]
+    for user in users:
         try:
             listed = listed_permissions(connector, user, file_id)
             # Of a file that left the drive since the change was read, the editor may
@@ -84,8 +86,10 @@ def file_permissions(
                 raise
             if refusal:
                 refused.append(user)
-            elif user == feed.subject:
-                return None
+            if user == feed.subject:
+                if not refusal:
+                    return None
+                connector._refused = True
     if feed.rank == MANAGER and feed.editor in refused:
         # A manager sees every list: the next read asks who is one then.
         raise ApiError(403, "insufficientFilePermissions")

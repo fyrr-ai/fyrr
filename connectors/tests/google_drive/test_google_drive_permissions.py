@@ -360,6 +360,14 @@ def test_a_folder_with_limited_access_is_told_by_who_can_edit_it(
 ) -> None:
     """It is open to the managers of the drive and to those it is shared with:
     Alice, who views the drive, but not Bob, who edits it."""
+
+    def asked() -> list[tuple[str, str]]:
+        """Whose permission list was asked for as whom, in this order."""
+        lists = [(path, user) for user, path, _ in drive.requests if "/permissions" in path]
+        drive.requests.clear()
+        return [(path.split("/")[-2], user) for path, user in dict.fromkeys(lists) if user != ADMIN]
+
+    drive.page_size = 1
     drive.drive("drive-eng", "Engineering", [])
     drive.join("drive-eng", type="user", emailAddress=ALICE)
     drive.join("drive-eng", "writer", type="user", emailAddress=BOB)
@@ -371,6 +379,7 @@ def test_a_folder_with_limited_access_is_told_by_who_can_edit_it(
     scope = {"my_drive": False, "shared_with_me": False}
     documents, _ = index.permissions(**scope)
     assert _state(documents) == {"secret": ([f"usr:{ALICE}", f"usr:{CAROL}"], [])}
+    assert asked() == [("secret", ALICE)]
     drive.unshare("secret", f"p-{CAROL}")
     documents, _ = index.permissions(**scope)
     assert _state(documents) == {"secret": ([f"usr:{ALICE}"], [])}
@@ -389,17 +398,16 @@ def test_a_folder_with_limited_access_is_told_by_who_can_edit_it(
     assert _state(documents) == {"secret": viewers}
     assert index.permissions(**scope) == ({}, {})
 
-    # Alice, who reads the drive, edits it now: Bob is asked only for what she is refused.
-    _role(drive, ALICE, "writer")
-    drive.put("open", b"Body.", drive="drive-eng")
+    # Alice, who reads the drive, is asked until she is refused, in every pass again.
     drive.touch("secret")
-    drive.requests.clear()
+    drive.put("open", b"Body.", drive="drive-eng")
+    asked()
     documents, _ = index.permissions(**scope)
     assert _state(documents) == {"open": ([], ["drive-eng"]), "secret": viewers}
-    asked = {
-        (path.split("/")[-2], user) for user, path, _ in drive.requests if "/permissions" in path
-    }
-    assert asked - {("drive-eng", ADMIN)} == {("open", ALICE), ("secret", ALICE), ("secret", BOB)}
+    assert asked() == [("secret", ALICE), ("secret", BOB), ("open", BOB)]
+    drive.touch("open")
+    index.permissions(**scope)
+    assert asked() == [("open", ALICE), ("open", BOB)]
 
 
 def test_another_organizations_drive_has_no_members(drive: FakeDrive, index: Index) -> None:
