@@ -2550,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "fyrr-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arrow-schema",
  "base64 0.23.1",
@@ -2584,7 +2584,7 @@ dependencies = [
 
 [[package]]
 name = "fyrr-reader"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-row",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "fyrr-storage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2655,7 +2655,7 @@ dependencies = [
 
 [[package]]
 name = "fyrr-writer"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",

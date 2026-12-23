@@ -40,9 +40,9 @@ By default, the embedding server auto-detects physical CPU cores
 
 ## Start and search
 
-The example targets the 0.2.0 image. Before that release, or to test a
-checkout, [build the image locally](#use-a-local-build) first. Run the
-remaining commands from `examples/local-cache`.
+The example uses the 0.2.0 image. To test a checkout instead,
+[build the image locally](#use-a-local-build) first. Run the remaining
+commands from `examples/local-cache`.
 
 ```sh
 docker compose up --wait
