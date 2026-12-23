@@ -130,6 +130,11 @@ class FakeSlack:
             },
         }
 
+    def replier(self, reply):
+        """How Slack names who wrote a reply: a bot without a user by its own ID."""
+        user = self.users.get(reply["user"], {})
+        return reply["bot_id"] if "bot_id" in reply and not user.get("is_bot") else reply["user"]
+
     def handle(self, method, params, token):
         with self._lock:
             self.requests.append((method, dict(params)))
@@ -161,7 +166,8 @@ class FakeSlack:
             return self._page(list(self.users.values()), params, "members")
         if method == "users.info":
             user = self.users.get(params.get("user"))
-            return {"ok": True, "user": user} if user else {"ok": False, "error": "user_not_found"}
+            hidden = "user_not_visible" if params.get("user") in self.users else "user_not_found"
+            return {"ok": True, "user": user} if user else {"ok": False, "error": hidden}
         if method == "conversations.list":
             return self._page(list(self.channels.values()), params, "channels")
         channel = params.get("channel")
@@ -179,14 +185,20 @@ class FakeSlack:
                 if reply.get("thread_ts") == item["ts"] and reply["ts"] != item["ts"]
             ]
             if replies:
-                item.update(reply_count=len(replies), thread_ts=item["ts"])
+                latest = max((reply["ts"] for reply in replies), key=micros)
+                item.update(reply_count=len(replies), thread_ts=item["ts"], latest_reply=latest)
+                users = {self.replier(reply): None for reply in replies}
+                item.update(reply_users=[*users][:5], reply_users_count=len(users))
         if method == "conversations.history":
             low, high = micros(params["oldest"]), micros(params["latest"])
             messages = [
                 item
                 for item in messages
                 if low <= micros(item["ts"]) <= high
-                and item.get("thread_ts", item["ts"]) == item["ts"]
+                and (
+                    item.get("thread_ts", item["ts"]) == item["ts"]
+                    or item.get("subtype") == "thread_broadcast"
+                )
             ]
             messages.sort(key=lambda item: item["ts"], reverse=True)
         elif method == "conversations.replies":

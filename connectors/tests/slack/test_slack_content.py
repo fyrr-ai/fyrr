@@ -1,7 +1,7 @@
 """Fixed windows/threads, authoritative scope, ack, listing and quarantine."""
 
-import json
 from dataclasses import replace
+from itertools import chain, count
 from pathlib import Path
 
 import pytest
@@ -9,10 +9,12 @@ from slack_kit import Index
 
 from fyrr_connectors import testkit
 from fyrr_connectors.arrow import rows_to_json
-from fyrr_connectors.connector import Limits
 from fyrr_connectors.provider import provider_info
-from fyrr_connectors.slack import Slack
+from fyrr_connectors.slack import Slack, connector
 from fyrr_connectors.slack.client import ApiError
+from fyrr_connectors.slack.connector import root
+from fyrr_connectors.slack.feeds import TARGET, timestamp
+from fyrr_connectors.slack.windows import Message, build
 
 
 def bodies(changes):
@@ -82,16 +84,21 @@ def test_slack_quarantine_keeps_last_good_and_recovers(slack, slack_index, inval
     assert bodies(slack_index.sync()) == "Recovered."
 
 
-def test_slack_ack_cursor_and_replay_use_pending_revisions(slack, slack_index):
+@pytest.mark.parametrize(("seconds", "again"), [(4000, False), (400, True)])
+def test_slack_ack_cursor_and_replay_use_pending_revisions(slack, slack_index, seconds, again):
     for _ in range(3):
-        slack.post(text="Part.", seconds=400)
+        slack.post(text="Part.", seconds=seconds)
     slack_index.limits = replace(slack_index.limits, max_rows=1)
     stream = slack_index.run()
     first = next(stream)
     slack_index.apply(first)
-    assert json.loads(first.cursor)["channels"] == {}
     stream.close()
-    slack_index.sync()
+    slack.requests.clear()
+    assert len(slack_index.sync()) == 2
+    # The first window was kept: the next run reads from the second on, and the last hour.
+    read = [params["oldest"] for method, params in slack.requests if "history" in method]
+    parts = [message["ts"] >= read[0] for message in slack.messages["C001"]]
+    assert parts == [again, True, True]
     assert len(slack_index.published) == 3
     assert all("@" not in batch for batch in [slack_index.cursor])
 
@@ -154,6 +161,26 @@ def test_slack_window_units_split_before_16_kib(slack, slack_index):
         sum(len(s["text"].encode()) for s in item["sections"]) <= 16384
         for item in slack_index.published.values()
     )
+
+
+@pytest.mark.parametrize(
+    "minutes, spans, windows",
+    [
+        ([0, 1, 2, 3], [(0, 1), (2, 3)], [(0, [0, 1]), (2, [2, 3])]),
+        ([0, 1, 4, 5], [(2, 3)], [(0, [0, 1]), (4, [4, 5])]),  # Its messages are deleted.
+        ([0, 1, 8, 9], [(0, 9)], [(0, [0, 1]), (8, [8, 9])]),
+        ([7, 8], [(0, 9), (3, 5)], [(0, [7, 8])]),
+        ([7, 8], [(0, 5), (3, 9)], [(0, [7, 8])]),
+        ([7, 8], [(0, 5), (5, 9)], [(0, [7, 8])]),
+    ],
+)
+def test_a_window_keeps_its_published_bounds(minutes, spans, windows):
+    messages = [Message(n * 60_000_000, "Text.", "U001", None, None, False, True) for n in minutes]
+    built = build(messages, [[n * 60_000_000 for n in span] for span in spans])
+    assert [
+        (item.start // 60_000_000, [part.ts // 60_000_000 for part in item.messages])
+        for item in built
+    ] == windows
 
 
 def test_slack_content_golden(slack):
@@ -316,8 +343,6 @@ def test_a_named_channel_without_documents_is_remembered_until_it_is_deleted(
             slack.post(seconds=3600)
         first, *rest = slack_index.run(cursor=start)
         assert rest
-        # The old order, restored now, goes on from its own frontiers.
-        assert start is None or first.cursor == start
         slack_index.apply(first)
     del slack.channels["C002"]
     slack_index.sync()
@@ -375,9 +400,9 @@ def test_a_valid_history_entry_after_an_invalid_one_of_the_same_ts_counts(slack,
     ]
 
 
-def test_a_message_invalid_in_one_history_range_and_valid_in_the_next_counts(slack, slack_index):
-    """A message reads invalid in the run's first history range and valid in
-    the next one, which covers it too: the valid entry counts."""
+def test_a_message_that_reads_invalid_once_counts_in_the_next_run(slack, slack_index):
+    """A message reads invalid in the run's first history range: the run fails, and the
+    next one, which reads it valid, publishes it."""
     message = slack.post(text="Initially valid.")
     slack_index.sync()
     slack.clock += 900 * 1_000_000
@@ -386,6 +411,8 @@ def test_a_message_invalid_in_one_history_range_and_valid_in_the_next_counts(sla
         lambda method, params: method == "conversations.history" and params["channel"] == "C001",
         lambda: message.update(text="Valid again.", reply_count=0),
     )
+    with pytest.raises(ValueError, match="reply_count_invalid"):
+        slack_index.sync()
     changes = slack_index.sync()
     assert [section["text"] for change in changes.values() for section in change["sections"]] == [
         "Valid again."
@@ -395,8 +422,6 @@ def test_a_message_invalid_in_one_history_range_and_valid_in_the_next_counts(sla
 def test_a_published_window_id_with_a_leading_zero_does_not_stop_the_listing(slack, slack_index):
     """A published window root whose stamp has a leading zero names the same
     window: the listing reads it by the key it was published under."""
-    from fyrr_connectors.slack.connector import root
-    from fyrr_connectors.slack.feeds import timestamp
 
     slack.page_size = 100
     oldest = slack.post()
@@ -410,243 +435,374 @@ def test_a_published_window_id_with_a_leading_zero_does_not_stop_the_listing(sla
     assert slack_index.listing()
 
 
-def test_a_window_across_the_recent_history_edge_is_rebuilt_from_its_anchor(slack, slack_index):
-    """Window A spans the hour before the last run's frontier, window B is
-    newer. Older windows come first in the rotation, so the next run reads
-    A only from the recent history: from A's anchor, A keeps every message."""
+@pytest.mark.parametrize("count", [20, 45])
+def test_a_window_across_the_recent_history_edge_is_read_whole(slack, slack_index, count):
+    """Window A begins one or two hours before the last run's frontier, window B is newer.
+    Older windows and threads come first in the rotation: the next run reads A from its
+    start on, and no thread within A that it knows."""
     for n in range(6):
-        slack.post(text=f"Old {n}.", seconds=2400)
+        parent = slack.post(text=f"Old question {n}.", seconds=2400)["ts"]
+        slack.post(text=f"Old answer {n}.", thread=parent)
+        slack.post(text=f"Old {n}.")
     early = [slack.post(text="Early 0.", seconds=2400)["ts"]]
-    early += [slack.post(text=f"Early {n}.", seconds=180)["ts"] for n in range(1, 20)]
-    slack.post(text="Late 0.", seconds=1200)
-    for n in range(1, 5):
-        slack.post(text=f"Late {n}.", seconds=60)
+    within = slack.post(text="Question.")["ts"]
+    slack.post(text="Answer.", thread=within)
+    early += [slack.post(text=f"Early {n}.", seconds=180)["ts"] for n in range(1, count)]
+    slack.post(text="Late.", seconds=1200)
     slack_index.sync()
-    windows = sorted(key for key in slack_index.revisions if ":window:" in key)
-    assert len(windows) == 8
-    before = bodies({windows[6]: slack_index.published[windows[6]]})
-    assert all(f"Early {n}." in before for n in range(20))
-    slack.edit("C001", early[-1], "Early 19, edited.")
+    window = root("T001", "C001", "window", timestamp(early[0]))
+    before = bodies({window: slack_index.published[window]})
+    assert all(f"Early {n}." in before for n in range(count))
+    slack.edit("C001", early[-1], "Edited.")
+    slack.requests.clear()
+    assert list(slack_index.sync()) == [window]
+    after = bodies({window: slack_index.published[window]})
+    assert after == before.replace(f"Early {count - 1}.", "Edited.")
+    assert within not in {params.get("ts") for _, params in slack.requests}
+    # Without its first message, the window keeps its key, and the listing keeps it.
+    slack.remove("C001", early[0])
+    assert list(slack_index.sync()) == [window]
+    assert slack_index.listing() >= set(slack_index.revisions)
+
+
+def test_a_window_published_in_pieces_is_whole_again(slack, slack_index):
+    """Of 33 channels, one has three conversations, and the cursor holds only the newest one.
+    A quiet run changes nothing, and pieces of the older ones, from a former run, go."""
+    for n in range(2, 34):
+        slack.channel(f"C{n:03}", f"channel-{n}")
+        slack.post(f"C{n:03}", "Quiet.")
+    old = [slack.post(text=f"Old {n}.", seconds=180)["ts"] for n in range(30)]
+    slack.clock += 9000 * 1_000_000
+    first = [slack.post(text=f"First {n}.", seconds=180)["ts"] for n in range(30)]
+    slack.post(text="Second.", seconds=600)
     slack_index.sync()
-    after = bodies({windows[6]: slack_index.published[windows[6]]})
-    assert all(f"Early {n}." in after for n in range(19)), after
-    assert "Early 19, edited." in after
-
-
-def crossing_edge(slack, early_gap=180, count=20):
-    """Six old windows, window A across the coming edge, a newer window B:
-    the stamps of the old windows' messages, of A's and of B's."""
-    old = [slack.post(text=f"Old {n}.", seconds=2400)["ts"] for n in range(6)]
-    early = [slack.post(text="Early 0.", seconds=2400)["ts"]]
-    early += [slack.post(text=f"Early {n}.", seconds=early_gap)["ts"] for n in range(1, count)]
-    late = [slack.post(text="Late 0.", seconds=1200)["ts"]]
-    late += [slack.post(text=f"Late {n}.", seconds=60)["ts"] for n in range(1, 5)]
-    return old, early, late
-
-
-def test_a_failed_read_before_the_edge_delays_nothing_else(slack, slack_index, monkeypatch):
-    """The read of A before the edge is refused with a wait over the budget:
-    the run still deletes the old window it read in full and publishes B's
-    edit, and A keeps what the run read."""
-    old, early, late = crossing_edge(slack)
+    whole = dict(slack_index.revisions)
+    slack.clock += 900 * 1_000_000
+    assert slack_index.sync() == {}
+    for wait, talk in ((0, first), (TARGET, old)):
+        piece = root("T001", "C001", "window", timestamp(talk[20]))
+        slack_index.revisions[piece] = "a" * 64 + f":{timestamp(talk[-1])}"
+        slack.clock += wait
+        slack_index.sync()
+        assert slack_index.revisions == whole
+    # A revision without a last message time gives no bounds, and the window is read again.
+    slack_index.revisions[root("T001", "C001", "window", timestamp(old[0]))] = "b" * 64
+    slack.clock += TARGET
     slack_index.sync()
-    old_window = next(k for k in slack_index.revisions if k.endswith(old[0].replace(".", "")))
-    slack.remove("C001", old[0])
-    slack.edit("C001", late[-1], "Late 4, edited.")
-    original = slack.handle
+    assert slack_index.revisions == whole
 
-    def refused(method, params, token):
-        if method == "conversations.history" and params.get("oldest") == early[0]:
-            slack.fail(method, status=429, headers={"Retry-After": "301"})
-        return original(method, params, token)
 
-    monkeypatch.setattr(slack, "handle", refused)
+def test_a_late_first_reply_to_an_unpublished_message_is_found(slack, slack_index):
+    """Only a bot posts in the channel, and it is not read; a person replies hours later. No
+    published window stands before the message. The time before it is read twice a day."""
+    seen = slack.post(text="Alert.", bot=True)["ts"]
+    slack.post(text="Seen.", thread=seen)
+    late = slack.post(text="Alert.", bot=True)["ts"]
     slack_index.sync()
-    assert old_window not in slack_index.revisions
-    assert "Late 4, edited." in bodies(slack_index.published)
-
-
-def test_a_window_that_began_over_an_hour_before_the_edge_is_read_as_before(slack, slack_index):
-    """A spans more than an hour before the edge: the run reads nothing before
-    the edge."""
-    early = crossing_edge(slack, early_gap=290, count=30)[1]
+    slack.clock += 6 * 3600 * 1_000_000
     slack_index.sync()
-    slack.edit("C001", early[-1], "Early 19, edited.")
+    slack.post(text="Late.", thread=late)
+    assert slack_index.sync() == {}
+    slack.clock += 6 * 3600 * 1_000_000
+    assert "Late." in bodies(slack_index.sync())
     slack.requests.clear()
     slack_index.sync()
-    starts = {params.get("oldest") for method, params in slack.requests if "history" in method}
-    assert early[0] not in starts
+    assert not [params for _, params in slack.requests if params.get("oldest") == "0.000000"]
 
 
-def test_a_channel_gone_at_its_check_completes_no_window(slack, slack_index, monkeypatch):
-    """The channel is gone when the run checks it after its reads: the run
-    emits nothing of it, A keeps its revision, and no completion follows."""
-    old, early, _late = crossing_edge(slack)
+HOUR = 3600 * 1_000_000
+
+
+def reads(slack, slack_index):
+    """The threads that a run reads."""
+    slack.requests.clear()
     slack_index.sync()
-    window = next(k for k in slack_index.revisions if k.endswith(early[0].replace(".", "")))
-    before = slack_index.revisions[window]
-    slack.edit("C001", early[-1], "Early 19, edited.")
-    original = slack.handle
-    state = {"rotated": False}
+    return {params["ts"] for method, params in slack.requests if method.endswith("replies")}
 
-    def gone(method, params, token):
-        if method == "conversations.history" and params.get("oldest") == old[0]:
-            state["rotated"] = True
-        elif method == "conversations.info" and state["rotated"]:
-            slack.channels.pop("C001", None)
-        return original(method, params, token)
 
-    monkeypatch.setattr(slack, "handle", gone)
+@pytest.mark.parametrize("place", ["behind a message", "alone", "before a message"])
+def test_a_thread_is_read_when_it_shows_something_new(slack, slack_index, monkeypatch, place):
+    """Four threads that make no document, three of bots and one below a file of a person, get
+    nothing new, or a reply of a bot or of a person, wherever they are. Without the time of the
+    last reply, all of them are read."""
+    if place == "behind a message":
+        slack.post(text="First.")
+    parents = [slack.post(text="Alert.", bot=True, seconds=600)["ts"] for _ in range(3)]
+    parents.append(slack.post(text="", subtype="file_share", seconds=600)["ts"])
+    for parent in parents:
+        slack.post(text="Done.", thread=parent, bot=True)
+    if place == "before a message":
+        slack.post(text="Last.", seconds=600)
+    slack.clock += 2 * HOUR
+    assert reads(slack, slack_index) == set(parents)
+    slack.clock += HOUR // 4
+    assert reads(slack, slack_index) == set()
+    slack.post(text="Next.")
+    assert reads(slack, slack_index) == set()
+    slack.clock += 13 * HOUR
+    assert reads(slack, slack_index) == set()
+    slack.post(text="Again.", thread=parents[1], bot=True)
+    slack.post(text="Seen.", thread=parents[2])
+    slack.clock += 13 * HOUR
+    assert reads(slack, slack_index) == set(parents[1:3])
+    assert "Seen." in bodies(slack_index.published)
+    answer = slack.handle
+
+    def handle(method, params, token):
+        status, body, headers = answer(method, params, token)
+        for item in body.get("messages", ()):
+            item.pop("latest_reply", None)
+        return status, body, headers
+
+    monkeypatch.setattr(slack, "handle", handle)
+    slack.clock += 13 * HOUR
+    assert reads(slack, slack_index) == set(parents)
+
+
+def test_a_run_reads_the_newest_published_threads_again(slack, slack_index, monkeypatch):
+    """An edited reply shows only in its thread. A run reads two threads of all channels again,
+    beside those whose turn it is, and after 12 hours every one was read."""
+    monkeypatch.setattr(connector, "AGAIN", 2)
+    slack.channel("C002", "design")
+    answers = {}
+    for channel in ("C001", "C002"):
+        slack.post(channel, "First.", seconds=2 * 3600)
+        for _ in range(4):
+            parent = slack.post(channel, "Question.", seconds=60)["ts"]
+            answers[parent] = channel, slack.post(channel, "Answer.", thread=parent)["ts"]
     slack_index.sync()
-    assert slack_index.revisions[window] == before
-
-
-def test_a_failed_completion_keeps_main_order_in_one_row_batches(slack, slack_index, monkeypatch):
-    """One change a batch, and the read of A before the edge refused on its
-    fourth page: A, B's edit and the old window's delete come in main's order."""
-    old, early, late = crossing_edge(slack)
+    slack.clock += 2 * HOUR
     slack_index.sync()
-    cursor = slack_index.cursor
-    slack_index.limits = Limits(max_rows=1, max_bytes=1 << 20, document_max_bytes=1 << 16)
-    slack.remove("C001", old[0])
-    slack.edit("C001", early[-1], "Early 19, edited.")
-    slack.edit("C001", late[-1], "Late 4, edited.")
-    original = slack.handle
-
-    def refused(method, params, token):
-        if (
-            method == "conversations.history"
-            and params.get("oldest") == early[0]
-            and params.get("cursor") == "6"
-        ):
-            slack.fail(method, status=429, headers={"Retry-After": "301"})
-        return original(method, params, token)
-
-    monkeypatch.setattr(slack, "handle", refused)
-    order = [
-        [(change["op"], change["root_id"].rsplit(":", 1)[1]) for change in rows_to_json(b.changes)]
-        for b in slack_index.run(cursor=cursor)
-    ]
-    assert [c for batch in order for c in batch] == [
-        ("upsert", early[0].replace(".", "")),
-        ("upsert", late[0].replace(".", "")),
-        ("delete", old[0].replace(".", "")),
-    ]
-
-
-def test_a_name_unreadable_for_the_completion_adds_nothing(slack, slack_index, monkeypatch):
-    """A's first message is by an author nobody wrote after the edge, and
-    reading their name fails in the next run: the run still deletes the old
-    window and publishes B's edit."""
-    slack.user("U009", profile={"display_name": "Early author"})
-    old = [slack.post(text=f"Old {n}.", seconds=2400)["ts"] for n in range(6)]
-    slack.post(text="Early 0.", seconds=2400, user="U009")
-    for n in range(1, 20):
-        slack.post(text=f"Early {n}.", seconds=180)
-    slack.post(text="Late 0.", seconds=1200)
-    late = slack.post(text="Late 1.", seconds=60)["ts"]
+    for channel, answer in answers.values():
+        slack.edit(channel, answer, "Edited.")
+    slack.clock += HOUR // 4
+    turns = {sorted(answers)[1], sorted(answers)[5]}
+    assert reads(slack, slack_index) == turns | set(sorted(answers)[-2:])
+    slack.clock += 12 * HOUR
     slack_index.sync()
-    slack.remove("C001", old[0])
-    slack.edit("C001", late, "Late 1, edited.")
-    original = slack.handle
+    assert bodies(slack_index.published).count("Edited.") == len(answers)
+    # An edited parent shows, however many threads are newer.
+    slack.edit("C001", min(answers), "Edited, too.")
+    assert "Edited, too." in bodies(slack_index.sync())
 
-    def refused(method, params, token):
-        if method == "users.info" and params.get("user") == "U009":
-            slack.fail(method, code="fatal_error")
-        return original(method, params, token)
 
-    monkeypatch.setattr(slack, "handle", refused)
+def test_a_thread_with_an_invalid_reply_is_read_until_it_is_valid(slack, slack_index):
+    slack.post(text="First.")
+    parent = slack.post(text="Question.")["ts"]
+    reply = slack.post(text="\0", thread=parent)
+    slack.post(text="Last.", seconds=2 * 3600)
     slack_index.sync()
-    assert not any(key.endswith(old[0].replace(".", "")) for key in slack_index.revisions)
-    assert "Late 1, edited." in bodies(slack_index.published)
-
-
-def test_a_rate_limited_completion_waits_for_nothing(slack, slack_index, monkeypatch):
-    """The read of A before the edge answers 429 with a two-minute wait: the
-    run waits for nothing and ends with B's edit and the old window's delete."""
-    old, early, late = crossing_edge(slack)
+    assert bodies(slack_index.published).split() == ["First.", "Last."]
+    reply["text"] = "Valid."
+    slack.clock += 12 * HOUR
     slack_index.sync()
-    slack.remove("C001", old[0])
-    slack.edit("C001", late[-1], "Late 4, edited.")
-    original = slack.handle
+    assert "Valid." in bodies(slack_index.published)
 
-    def limited(method, params, token):
-        if method == "conversations.history" and params.get("oldest") == early[0]:
-            slack.fail(method, status=429, headers={"Retry-After": "120"})
-        return original(method, params, token)
 
-    monkeypatch.setattr(slack, "handle", limited)
+@pytest.mark.parametrize("place", ["behind a message", "between two", "before a message"])
+@pytest.mark.parametrize(
+    ("bots", "repliers", "found"),
+    [
+        pytest.param(False, ["U00B", "U001"], True, id="a person after a bot"),
+        pytest.param(False, ["U00B", "B001"], False, id="bots"),
+        pytest.param(False, [*(f"B00{n}" for n in range(6))], True, id="more than are named"),
+        pytest.param(False, ["U00H"], True, id="somebody Slack hides"),
+        pytest.param(True, ["B001"], True, id="bots that count"),
+    ],
+)
+def test_an_edit_gives_a_thread_its_first_text(slack, slack_index, place, bots, repliers, found):
+    """All replies to a bot's file are files without a text, until one gets some. The parent
+    does not show the edit, only who replied, which is asked once in a run for each user."""
+    slack.user("U00B", is_bot=True)
+    slack.users["U00H"] = None
+    slack_index.scope["bots"] = bots
+    for _ in range({"behind a message": 12, "between two": 1, "before a message": 0}[place]):
+        slack.post(text="First.", seconds=600)
+    parents = [slack.post(text="", bot=True, seconds=60)["ts"] for _ in range(3)]
+    for parent in parents:
+        for user in repliers:
+            reply = slack.post(text="", thread=parent, user=user, bot=user not in ("U001", "U00H"))
+            if user.startswith("B"):
+                reply.update(user="U001", bot_id=user)
+    if place != "behind a message":
+        slack.post(text="Last.", seconds=600)
+    slack.clock += 2 * HOUR
     slack_index.sync()
-    assert slack.sleeps == []
-    assert not any(key.endswith(old[0].replace(".", "")) for key in slack_index.revisions)
-    assert "Late 4, edited." in bodies(slack_index.published)
+    reply["text"] = "Edited."
+    slack.clock += (12 if place == "before a message" else 2) * HOUR
+    assert reads(slack, slack_index) == (set(parents) if found else set())
+    asked = [params["user"] for method, params in slack.requests if method == "users.info"]
+    assert asked.count("U00B") == ("U00B" in repliers) and len(asked) == len(set(asked))
+    assert ("Edited." in bodies(slack_index.published)) == (bots or user.startswith("U"))
+    if place == "before a message":  # They take no turn of a published thread.
+        assert '"threads":0' in slack_index.cursor
 
 
-def test_a_quiet_run_emits_nothing_for_a_completed_window(slack, slack_index):
-    """A is completed once; a later run that finds it unchanged takes back the
-    run's own change of it and emits nothing for it."""
-    early = crossing_edge(slack)[1]
+def test_a_thread_is_handed_over_once_in_a_run(slack, slack_index):
+    """The news read a thread of before the first window, whose reply is in the channel, too."""
+    alert = slack.post(text="Alert.", bot=True)["ts"]
+    slack.post(text="First.", seconds=8000)
     slack_index.sync()
-    slack.edit("C001", early[-1], "Early 19, edited.")
-    assert any(key.endswith(early[0].replace(".", "")) for key in slack_index.sync())
-    assert not any(key.endswith(early[0].replace(".", "")) for key in slack_index.sync())
-
-
-def test_a_completion_that_cannot_connect_waits_for_nothing(slack, slack_index, monkeypatch):
-    """The read of A before the edge cannot connect: no retry, no wait, and the
-    run ends with B's edit and the old window's delete."""
-    import requests
-
-    old, early, late = crossing_edge(slack)
+    slack.post(text="Seen.", thread=alert, subtype="thread_broadcast", seconds=50_000)
+    slack.requests.clear()
     slack_index.sync()
-    slack.remove("C001", old[0])
-    slack.edit("C001", late[-1], "Late 4, edited.")
-    original = slack.handle
-    refused = []
+    assert [p["ts"] for method, p in slack.requests if method.endswith("replies")] == [alert]
+    assert {p["oldest"] for _, p in slack.requests if "oldest" in p} >= {"0.000000"}
 
-    def unreachable(method, params, token):
-        if method == "conversations.history" and params.get("oldest") == early[0]:
-            refused.append(params)
-            raise requests.ConnectionError("synthetic connection failure")
-        return original(method, params, token)
 
-    monkeypatch.setattr(slack, "handle", unreachable)
+def test_a_channel_without_a_document_is_looked_through_in_every_run(slack, slack_index):
+    """The first reply to an old alert is found at once, also beside the first message of
+    a person, and so are all messages when the channel comes back after a listing that removed
+    its documents."""
+    alerts = [slack.post(text="Alert.", bot=True)["ts"] for _ in range(3)]
     slack_index.sync()
-    assert len(refused) == 1 and slack.sleeps == []
-    assert not any(key.endswith(old[0].replace(".", "")) for key in slack_index.revisions)
-    assert "Late 4, edited." in bodies(slack_index.published)
-
-
-def test_after_a_failed_completion_no_other_is_tried(slack, slack_index, monkeypatch):
-    """Two channels, each with a window across the edge: the first completion
-    cannot connect, and the second is not tried in that run."""
-    import requests
-
-    slack.channel("C002", "second")
-
-    def both(text, seconds):
-        ts = slack.post("C001", text, seconds=seconds)["ts"]
-        slack.post("C002", text, ts=ts)
-        return ts
-
-    for n in range(6):
-        both(f"Old {n}.", 2400)
-    first = both("Early 0.", 2400)
-    for n in range(1, 20):
-        both(f"Early {n}.", 180)
-    both("Late 0.", 1200)
-    for n in range(1, 5):
-        both(f"Late {n}.", 60)
+    slack.clock += 5 * HOUR
+    slack.post(text="Done.", thread=alerts[1], bot=True)
+    assert reads(slack, slack_index) == {alerts[1]}
+    slack.clock += 2 * HOUR
+    assert reads(slack, slack_index) == {alerts[1]}
+    slack.clock += 2 * HOUR
+    assert reads(slack, slack_index) == set()
+    slack.post(text="First.")
+    slack.post(text="Seen.", thread=alerts[0])
+    assert reads(slack, slack_index) == {alerts[0]}
+    assert len(slack_index.published) == 2
+    channel = slack.channels.pop("C001")
+    assert not slack_index.listing()
+    slack_index.revisions.clear()
+    slack_index.published.clear()
+    slack.channels["C001"] = channel
     slack_index.sync()
-    original = slack.handle
-    tried = []
+    assert "Seen." in bodies(slack_index.published)
 
-    def unreachable(method, params, token):
-        if method == "conversations.history" and params.get("oldest") == first:
-            tried.append(params["channel"])
-            raise requests.ConnectionError("synthetic connection failure")
-        return original(method, params, token)
 
-    monkeypatch.setattr(slack, "handle", unreachable)
+def test_many_threads_in_a_channel_without_a_document_take_turns(slack, slack_index, monkeypatch):
+    """Two in a run of five, each with a file of a person: an edit of any is found."""
+    monkeypatch.setattr(connector, "AGAIN", 2)
+    alerts = [slack.post(text="Alert.", bot=True, seconds=60)["ts"] for _ in range(5)]
+    files = [slack.post(text="", thread=alert) for alert in alerts]
+    slack.clock += 2 * HOUR
     slack_index.sync()
-    assert len(tried) == 1 and slack.sleeps == []
+    first, second, third, fourth, fifth = alerts
+    for turn in ({first, second}, {third, fourth}, {fifth, first}):
+        slack.clock += HOUR
+        assert reads(slack, slack_index) == turn
+    files[2]["text"] = "Seen."
+    slack_index.sync()
+    assert "Seen." in bodies(slack_index.published)
+
+
+def test_late_replies_before_the_first_window_are_read_in_their_order(
+    slack, slack_index, monkeypatch
+):
+    """Two threads in a run, of the channel that waited longest."""
+    monkeypatch.setattr(connector, "AGAIN", 2)
+    slack.channel("C002", "design")
+    alerts = {
+        channel: [slack.post(channel, "Alert.", bot=True, seconds=60)["ts"] for _ in range(5)]
+        for channel in ("C001", "C002")
+    }
+    for channel in alerts:
+        slack.post(channel, "Window.", seconds=9000)
+    slack_index.sync()
+    for channel, stamps in alerts.items():
+        for stamp in reversed(stamps):
+            slack.post(channel, "Seen.", thread=stamp, seconds=1200)
+    found = []
+    for _ in range(6):
+        slack.clock += 12 * HOUR
+        found.append(sorted(reads(slack, slack_index) - {*chain(*found)}))
+    first, second = alerts["C001"], alerts["C002"]
+    assert found == [first[3:], second[3:], first[1:3], first[:1], second[1:3], second[:1]]
+
+
+@pytest.mark.parametrize("reason", ["too long", "hidden by the plan", "an outage"])
+def test_a_time_before_the_first_window_that_slack_does_not_list_is_skipped(
+    slack, slack_index, monkeypatch, reason
+):
+    slack.page_size = 1
+    alerts = [slack.post(text="Alert.", bot=True)["ts"] for _ in range(4)]
+    slack.post(text="Window.", seconds=9000)
+    slack_index.sync()
+    for alert in alerts:
+        slack.post(text="Seen.", thread=alert)
+    slack.clock += 12 * HOUR
+    answer, asked = slack.handle, []
+
+    def handle(method, params, token):
+        status, body, headers = answer(method, params, token)
+        if params.get("oldest") == "0.000000":
+            asked.append(params)
+            body = {**body, "is_limited": reason == "hidden by the plan"}
+            if reason == "an outage":
+                body = {"ok": False, "error": "fatal_error"}
+        return status, body, headers
+
+    monkeypatch.setattr(slack, "handle", handle)
+    monkeypatch.setattr(connector, "EARLY", 2)
+    slack.post(text="News.")
+    if reason == "an outage":
+        with pytest.raises(ApiError, match="slack_failure"):
+            slack_index.sync()
+        return
+    found = 2 if reason == "too long" else 0
+    assert bodies(slack_index.sync()).split() == ["News.", *["Seen."] * found]
+    assert len(asked) == (2 if found else 1)
+    asked.clear()
+    slack_index.sync()
+    assert not asked
+
+
+def test_a_thread_read_in_the_rotation_is_handed_over_after_a_check(slack, slack_index):
+    """Three of five threads are due. The channel is renamed after the last one was read, and
+    after its first check."""
+    parents = [slack.post(text="Question.", seconds=60)["ts"] for _ in range(5)]
+    answers = [slack.post(text="Answer.", thread=parent)["ts"] for parent in parents]
+    slack.clock += 2 * 3600 * 1_000_000
+    slack_index.sync()
+    slack.clock += 5 * 3600 * 1_000_000
+    for answer in answers:
+        slack.edit("C001", answer, "Edited.")
+    slack_index.limits = replace(slack_index.limits, max_rows=1)
+
+    def renamed():
+        slack.after(
+            lambda method, params: method == "conversations.info",
+            lambda: slack.channels["C001"].update(name="renamed"),
+        )
+
+    slack.after(lambda method, params: params.get("ts") == parents[2], renamed)
+    with pytest.raises(ValueError, match="slack_channel_changed_during_read"):
+        slack_index.sync()
+    assert "Answer." in bodies(slack_index.published)
+
+
+@pytest.mark.parametrize("threads", [0, 3])
+def test_a_channel_gone_at_its_check_hands_over_nothing(slack, slack_index, monkeypatch, threads):
+    """Gone after the history was read, or among the threads that a run reads again and, as it
+    takes so long, hands over one by one: after the first of them was read."""
+    edited = slack.post(text="Before.")["ts"]
+    parents = [slack.post(text="Question.", seconds=60)["ts"] for _ in range(threads)]
+    answers = [slack.post(text="Answer.", thread=parent)["ts"] for parent in parents]
+    slack_index.sync()
+    slack.clock += 2 * HOUR
+    slack_index.sync()
+    before = dict(slack_index.revisions)
+    steps = count()
+    monkeypatch.setattr(connector.time, "monotonic", lambda: 3 ** next(steps))
+    # The one between them has its turn in the rotation.
+    for message in answers[::2] or [edited]:
+        slack.edit("C001", message, "Edited.")
+
+    def gone(last):
+        slack.after(
+            lambda method, params: method == "conversations." + last,
+            lambda: slack.channels.pop("C001"),
+        )
+
+    if threads:
+        slack.after(lambda method, params: params.get("ts") == parents[0], lambda: gone("info"))
+    else:
+        gone("history")
+    assert slack_index.sync() == {}
+    assert slack_index.revisions == before

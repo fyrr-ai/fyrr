@@ -11,20 +11,22 @@ from .._http import MAX_ENTRIES
 from ..arrow import Upsert
 from . import threads
 from .client import ApiError
-from .feeds import Channel, ChannelCursor, catalog, history
-from .windows import WindowAnchor, build
+from .feeds import Channel, catalog, history
+from .windows import build
 
 if TYPE_CHECKING:
     from .connector import Slack
 
 
-def listing_channel(connector: Slack, channel, state, latest):
+def listing_channel(connector: Slack, channel, latest):
     from .connector import decode, root
 
     payloads = history(connector.client, channel, 0, latest)
     known_threads = set(connector._refs(channel, "thread"))
     messages = connector._messages(payloads, known_threads)
-    windows = build(messages, [WindowAnchor(*a) for a in state.anchors])
+    # Without the published bounds: an old window that others replace is not listed again. One
+    # that keeps its bounds, but would not get them here, is found below.
+    windows = list(build(messages, (), connector._rendered))
     roots = {
         root(connector.identity.workspace, channel.id, "window", item.start) for item in windows
     }
@@ -115,14 +117,7 @@ def listing_ids(connector: Slack):
         roots = set()
         for identity, channel in list(connector.channels.items()):
             try:
-                roots.update(
-                    listing_channel(
-                        connector,
-                        channel,
-                        connector.state.channels.get(identity, ChannelCursor()),
-                        latest,
-                    )
-                )
+                roots.update(listing_channel(connector, channel, latest))
             except ApiError as error:
                 if not error.gone or identity not in connector.known_ids:
                     raise

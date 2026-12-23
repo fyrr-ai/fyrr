@@ -58,20 +58,45 @@ include_shared = false                   # Slack Connect / shared channels; fixe
 - A **window** is one document of consecutive non-thread messages in a
   channel, split where the gap exceeds 5 minutes or the text
   exceeds 16 KiB, keyed by the first message's timestamp
-  (`slack:<workspace>:<channel>:window:<ts>`). Window boundaries are kept in
-  the cursor, so edits and deletions never merge or re-key neighbouring
-  windows.
+  (`slack:<workspace>:<channel>:window:<ts>`). A published window keeps its
+  boundaries, so edits and deletions never merge or re-key neighbouring
+  windows, and it is always read whole.
 - A **thread** is one document of the parent and all replies
   (`slack:<workspace>:<channel>:thread:<parent ts>`), reread in full when
-  it changes.
+  it shows a change: a new reply or an edited parent.
 - Messages render as plain text with author, time and a permalink
   location; user and channel mentions are resolved to names where the
   token can see them. Join, leave, topic and other system messages are
   dropped. Files, attachments, canvases and unfurls are not fetched.
 - History is read by creation time with an overlap. Old edits, deletions
   and new replies on old parents are found by a rotation over published
-  windows and threads targeting 12 hours; large workspaces or strict rate
-  tiers extend that.
+  windows and threads targeting 12 hours; large workspaces, channels that grow
+  fast or strict rate tiers extend that.
+- Slack does not show at the parent that a reply was edited or deleted. Each sync
+  reads the newest 100 threads again that it meets, for all channels together; the
+  others follow with the rotation. A thread that is in no document takes part if
+  somebody who may be no bot replied, as an edit can give such a reply its first
+  text. In a channel without a document, 100 more of these take turns.
+- What is before a channel's first published window is looked through about every 6
+  to 12 hours while the channel is quiet, one channel in a sync. It takes longer in
+  a channel that grows fast and with many channels: about a day for 64 at the default
+  interval. In a channel without a document each sync does. This finds the first
+  reply to a message that is in no document, such as one of a bot with
+  `bots = false`: at most 100 threads in a sync, the oldest reply first, among the
+  newest 10,000 messages there. An older message, or one that the Slack plan hides,
+  is not found, nor is the first reply below a deleted message that is in no
+  document. The threads there that only an edit can give a text count among the
+  newest 100 above, so such a sync can read 200 threads, about 800 requests.
+- A content sync reads what is new in the channels first, then channels it never
+  read whole, then the rotation. It hands over what it has read after a minute,
+  and again each time twice as long has passed. The next sync continues one that
+  was stopped at `--timeout`, so the first sync of a large workspace, or the one
+  after a long outage, can take several runs. `--full` is not for repeating: it
+  starts over.
+- Changing which channels are read (`include`, `exclude`, `channel_types`,
+  `include_shared`) reads only the added channels in full. The name of an added
+  or removed channel, where a message mentions it, follows with the rotation.
+  Changing `bots` reads every channel again.
 - An archived channel stays readable. A channel the token can no longer
   open (`channel_not_found`, `not_in_channel`) leaves the scope: its grants
   are emptied and its documents removed at the next complete listing.
@@ -126,6 +151,12 @@ modes. Shared channels are the operator's responsibility.
   per minute, which makes large scopes slow.
 - At most 100,000 messages or identities per run and 10,000 pages per
   feed; reaching a bound fails the pass.
+- A content sync takes about four requests for each thread that it reads and one
+  for 100 messages. Every run lists the messages of a channel that it has not
+  read yet, so a channel's whole history must be listed within one `--timeout`:
+  100,000 messages are 1,000 requests. A window is read together with the threads
+  that began within it, so a conversation without a gap of 5 minutes and with more
+  than about a hundred threads can need a longer one.
 - The cursor keeps at most 8 window anchors per channel and 64 in total;
-  older boundaries are recomputed deterministically from the messages.
+  other boundaries come from the published windows.
 - No DM, file, search or Events API support.

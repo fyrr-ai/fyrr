@@ -1,6 +1,8 @@
-# Slack (#930): an old window waits for the listing while its replacement is
-# published; the replacement then goes stale (the mentioned user's name
-# changes). The listing keeps the old window, as on main.
+# Slack (#930): the first message of an old window, which the cursor does not
+# hold, is deleted. On main, a second window replaces it and it waits for the
+# listing, which keeps it as the replacement goes stale (the mentioned user's
+# name changes). The head knows every published window: this one keeps its key
+# and loses the message at once.
 
 storage = ["local"]
 
@@ -27,6 +29,10 @@ include = ["*"]
 [[expect]]
 match = '^(first sync|sync the replacement) \| report\[0\]: '
 why = "the windows' text as typed (bytes)"
+
+[[expect]]
+match = '^(sync the replacement|commit the replacement with the orphan still present|reconcile with a stale replacement|commit the listing with a stale replacement) \| '
+why = "one window without the deleted message in place of two, one of them with it"
 
 [[step]]
 name = "post an old window and eight newer ones"

@@ -5,7 +5,7 @@
     "kind": "content",
     "cursor": {
       "start": null,
-      "end": "{\"channels\":{\"C001\":{\"anchors\":[[1767225601000000,1767225601000000]],\"since\":1767225602000000,\"start\":1767225602000000,\"step\":1767225602000000,\"threads\":0,\"windows\":0}},\"scope\":\"874edd1b80a170bf4cccea220c509fe4d7e8efb7ab06dc32f9b795b21f88f16e\",\"v\":1}"
+      "end": "{\"channels\":{\"C001\":{\"anchors\":[[1767225601000000,1767225601000000]],\"since\":1767225602000000,\"start\":1767225602000000,\"step\":1767225602000000,\"sweeps\":[1767225602000000,1767225602000000],\"threads\":0,\"windows\":0}},\"scope\":\"2537d40c029198edcb6246424d24290e081cf7e404965d45bb8e0e472d0736af\",\"v\":1}"
     },
     "body": {
       "type": "document_changes",
