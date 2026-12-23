@@ -126,6 +126,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - **Breaking:** the configuration refuses the source IDs `container`, `grp` and
   `usr` with "is reserved". They are the first part of reader and container
   tokens that no source scopes, so a source cannot take them.
+- **Breaking:** `identity.max_tokens_per_user` is at most 8192. A configuration
+  with a larger value fails `config check`; before, there was no upper limit.
 - **Breaking:** `identity.stdio_readers` entries must be `usr:<id>` or
   `grp:<id>`, as a key's `readers` are. A literal `<source>:grp:<id>` or
   `container:<source>:<id>` is refused; `grp:<id>` already counts under every

@@ -250,8 +250,9 @@ helm install fyrr deploy/helm/fyrr --values my-values.yaml
   holds and reads no storage. Before the namespace's first content
   publication a reader answers every request, `/readyz` included, `503
   publication_unavailable` and looks again every `version_check_interval`;
-  it does not exit. A reader whose scheduler fails exits, and the
-  kubelet restarts it; there is no liveness probe. The
+  it does not exit. Until `writer namespace create` has run, it exits with
+  `storage_unavailable`, and the kubelet restarts it after a growing pause. A
+  reader whose scheduler fails exits as well; there is no liveness probe. The
   `Service` forwards that port. On `SIGTERM` a reader drains its requests for
   up to 302 s, within a grace period of 305 s
   (`reader.terminationGracePeriodSeconds`). A memory limit in
