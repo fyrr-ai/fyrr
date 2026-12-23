@@ -39,6 +39,9 @@ DOC = "application/vnd.google-apps.document"
 SHEET = "application/vnd.google-apps.spreadsheet"
 SLIDES = "application/vnd.google-apps.presentation"
 FOLDER = "application/vnd.google-apps.folder"
+#: From the least access to the most; who has one of `EDITORS` sees who else has access.
+ROLES = ["reader", "commenter", "writer", "fileOrganizer", "organizer", "owner"]
+EDITORS = ROLES[2:]
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 ADMIN = "admin@example.com"
 TOKEN_PATH = "/token"
@@ -97,8 +100,10 @@ class FakeDrive:
     def group(self, email: str, *members: tuple[str, str]) -> None:
         self.groups[email] = [{"email": member, "type": kind} for member, kind in members]
 
-    def drive(self, drive_id: str, name: str, members: list[str]) -> None:
+    def drive(self, drive_id: str, name: str, members: list[str], foreign: bool = False) -> None:
+        """`foreign`: another organization's drive, which `ADMIN` does not administer."""
         self.drives[drive_id] = {
+            "foreign": foreign,
             "id": drive_id,
             "name": name,
             "members": set(members),
@@ -133,6 +138,10 @@ class FakeDrive:
         file["version"] += 1
         self._log(file, before)
 
+    @staticmethod
+    def _edits(subject: str, grants: list[dict[str, Any]]) -> bool:
+        return any(g.get("emailAddress") == subject and g["role"] in EDITORS for g in grants)
+
     def _effective(self, file: dict[str, Any]) -> list[dict[str, Any]]:
         """The file's permissions as Drive lists them: its own, those of its
         folders and, unless a folder limits access, its shared drive's."""
@@ -141,10 +150,10 @@ class FakeDrive:
         def add(grant: dict[str, Any], source: str | None) -> None:
             """`source`: the folder or drive the grant is inherited from, if any."""
             entry = found.setdefault(grant["id"], {**grant, "permissionDetails": []})
-            detail = (
-                {"inherited": True, "inheritedFrom": source} if source else {"inherited": False}
-            )
-            entry["permissionDetails"].append(detail)
+            entry["role"] = max(entry["role"], grant["role"], key=ROLES.index)
+            kind = "member" if source and source == file["drive"] else "file"
+            detail = {"permissionType": kind, "inherited": bool(source), "inheritedFrom": source}
+            entry["permissionDetails"].append({k: v for k, v in detail.items() if v is not None})
 
         limited, item = False, file
         for inherited in (False, *[True] * 50):
@@ -258,7 +267,7 @@ class FakeDrive:
 
     def _visible(self, subject: str, file: dict[str, Any]) -> bool:
         if file["drive"]:
-            return subject in self.drives[file["drive"]]["members"]
+            return any(g.get("emailAddress") == subject for g in self._effective(file))
         return subject in self._feeds(file)
 
     def _resource(self, subject: str, file: dict[str, Any], fields: str) -> dict[str, Any]:
@@ -285,12 +294,21 @@ class FakeDrive:
                 resource["permissions"] = effective[: self.inline_permissions]
         return {key: value for key, value in resource.items() if re.search(rf"\b{key}\b", fields)}
 
+    def _drive(self, subject: str, drive: dict[str, Any], fields: str) -> dict[str, Any]:
+        resource: dict[str, Any] = {"id": drive["id"], "name": drive["name"]}
+        if "capabilities" in fields:
+            manages = any(
+                grant.get("emailAddress") == subject and grant["role"] == "organizer"
+                for grant in drive["grants"]
+            )
+            edits = self._edits(subject, drive["grants"])
+            resource["capabilities"] = {"canEdit": edits, "canManageMembers": manages}
+        return resource
+
     def _matches(self, subject: str, file: dict[str, Any], params: dict[str, str]) -> bool:
         query = params.get("q", "")
-        if params.get("corpora") == "drive":
-            if file["drive"] != params["driveId"]:
-                return False
-        elif file["drive"] or not self._visible(subject, file):
+        drive = params["driveId"] if params.get("corpora") == "drive" else None
+        if file["drive"] != drive or not self._visible(subject, file):
             return False
         if "trashed = false" in query and file["trashed"]:
             return False
@@ -352,13 +370,21 @@ class FakeDrive:
             page, following = self._page(items, params)
             body: dict[str, Any] = {key: page}
         elif (path := path.removeprefix("/drive/v3/")) == "drives":
-            mine = [
-                {"id": drive["id"], "name": drive["name"]}
+            admin = params.get("useDomainAdminAccess") == "true"
+            if admin and subject != ADMIN:
+                return 403, _error("forbidden")
+            found = [
+                drive
                 for drive in self.drives.values()
-                if subject in drive["members"]
+                if (not drive["foreign"] if admin else subject in drive["members"])
             ]
-            page, following = self._page(mine, params)
-            body = {"drives": page}
+            page, following = self._page(found, params)
+            body = {"drives": [self._drive(subject, drive, fields) for drive in page]}
+        elif path.startswith("drives/"):
+            drive = self.drives[path.split("/")[1]]
+            if subject not in drive["members"]:
+                return 404, _error("notFound")
+            return 200, self._drive(subject, drive, fields)
         elif path == "files":
             found = [f for f in self.files.values() if self._matches(subject, f, params)]
             page, following = self._page(found, params)
@@ -377,19 +403,28 @@ class FakeDrive:
             item = path.split("/")[1]
             file = self.files.get(item)
             if item in self.drives:
-                admin = subject == ADMIN and params.get("useDomainAdminAccess") == "true"
+                admin = (
+                    subject == ADMIN
+                    and params.get("useDomainAdminAccess") == "true"
+                    and not self.drives[item]["foreign"]
+                )
                 if not admin and subject not in self.drives[item]["members"]:
                     return 404, _error("notFound")
                 listed = [
-                    {**grant, "permissionDetails": [{"inherited": False}]}
+                    {
+                        **grant,
+                        "permissionDetails": [{"permissionType": "member", "inherited": False}],
+                    }
                     for grant in self.drives[item]["grants"]
                 ]
             elif file is not None and self._visible(subject, file):
                 listed = self._effective(file)
+                if not self._edits(subject, listed):
+                    return 403, _error("insufficientFilePermissions")
             else:
                 return 404, _error("notFound")
             page, following = self._page(listed, params)
-            body = {"permissions": page}
+            body = {"permissions": _asked(page, fields)}
         elif path.endswith("/export") or (
             path.startswith("files/")
             and params.get("alt") == "media"
@@ -423,6 +458,16 @@ class FakeDrive:
             "removed": False,
             "file": self._resource(subject, file, fields),
         }
+
+
+def _asked(value: Any, fields: str) -> Any:
+    """What the names in `fields` leave of an answer."""
+    if isinstance(value, list):
+        return [_asked(item, fields) for item in value]
+    if isinstance(value, dict):
+        names = re.findall(r"\w+", fields)
+        return {name: _asked(value[name], fields) for name in names if name in value}
+    return value
 
 
 def _error(reason: str, location: str = "") -> dict[str, Any]:

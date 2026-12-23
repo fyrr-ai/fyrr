@@ -22,7 +22,7 @@ from .export import clean
 
 PERMISSION_FIELDS = (
     "id,type,emailAddress,domain,allowFileDiscovery,deleted,expirationTime,view,"
-    "permissionDetails(inherited,inheritedFrom)"
+    "permissionDetails(inherited,inheritedFrom,permissionType)"
 )
 #: The principal ID part of a token stays well inside the contract's limit.
 MAX_PRINCIPAL_BYTES = 320
@@ -64,7 +64,8 @@ def readers(
     when every member is on the file as membership; that an ID is present is
     no evidence. Without it (a limited-access folder) the memberships the
     file still shows are dropped rather than frozen onto the rows, and so is
-    a member's permission whose origin the API does not give.
+    a member's permission whose origin the API does not give. An empty `drive`
+    has unknown members: only what the API calls the file's own counts.
     """
 
     def details(permission: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
@@ -86,7 +87,11 @@ def readers(
         permission
         for permission in permissions
         if drive is None
-        or (permission.get("id") not in drive and not any(map(from_drive, details(permission))))
+        or (
+            drive
+            and permission.get("id") not in drive
+            and not any(map(from_drive, details(permission)))
+        )
         or any(map(granted, details(permission)))
     ]
     members = {
@@ -94,8 +99,21 @@ def readers(
         for permission in permissions
         if any(map(from_drive, details(permission)))
     }
-    inherits = drive is not None and drive_id is not None and drive <= members
+    inherits = bool(drive and drive_id and drive <= members)
     return sorted({token for token in map(reader, own) if token}), inherits
+
+
+def elsewhere(permissions: Iterable[Mapping[str, Any]], drive_id: str | None) -> bool:
+    """Whether a list is not that of a file in the shared drive `drive_id`. Such a file is
+    open to members of this drive, at least to its managers, whom no folder shuts out,
+    and to none of another drive: the file may have moved between two pages."""
+    drives = {
+        detail.get("inheritedFrom")
+        for permission in permissions
+        for detail in permission.get("permissionDetails") or ()
+        if detail.get("permissionType") == "member"
+    }
+    return drives - {None} != {drive_id}
 
 
 def revision(tokens: Iterable[str], containers: Iterable[str] = ()) -> str:

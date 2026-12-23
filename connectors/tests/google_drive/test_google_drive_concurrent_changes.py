@@ -63,6 +63,61 @@ def test_a_member_who_joins_after_a_refresh_is_no_direct_reader(drive, index):
     assert "usr:carol@example.com" not in docs["open"].readers
 
 
+@pytest.mark.parametrize("role", ["reader", "writer"])
+@pytest.mark.parametrize(
+    "home, alice, told, after",
+    [
+        ("b", None, None, "/changes"),
+        # Between two pages of the list.
+        ("b", None, None, "/doc/permissions"),
+        ("b", "writer", [ALICE, BOB, "carol@example.com"], "/changes"),
+        ("b", "reader", [], "/changes"),
+        # Bob does not know this one.
+        ("c", "writer", [ALICE], "/changes"),
+        # Nobody manages it: the list of a file in this folder names no drive at all.
+        ("box", None, None, "/changes"),
+        (None, None, None, "/changes"),
+    ],
+)
+def test_a_file_that_leaves_has_the_readers_its_feeds_user_is_told(
+    drive, index, home, alice, told, after, role
+):
+    """Alice reads drive `a`. Bob, its manager, is asked for the permission lists once she
+    is refused one, but he knows the file's new place too, another drive or his own: no
+    later pass follows the readers there."""
+    drive.page_size = 1
+    for name in ("a", "b"):
+        drive.drive(name, name, [BOB])
+    drive.join("a", role, type="user", emailAddress=ALICE)
+    drive.join("b", type="user", emailAddress="carol@example.com")
+    drive.drive("c", "c", [])
+    to = "c" if home == "box" else home
+    if alice:
+        drive.join(to, alice, type="user", emailAddress=ALICE)
+    drive.put("box", drive="c", mime=FOLDER)
+    drive.touch("box", limited=True)
+    drive.share("box", type="user", emailAddress=BOB, role="writer")
+    for name in ("other", "doc"):
+        drive.put(name, b"Body", drive="a")
+    scope = dict(owners=[ALICE, BOB], shared_drives=["a"], my_drive=False)
+    index.permissions(**scope)
+    for name in ("other", "doc"):
+        drive.touch(name)
+
+    def leave() -> None:
+        drive.move("doc", drive=to, owner=None if home else BOB, parent=home)
+        if home is None:
+            drive.share("doc", type="user", emailAddress=BOB, role="owner")
+
+    # Each change comes with a page of its own, this file's with the second one.
+    now = iter([False, True] if after == "/changes" else [True])
+    drive.after(lambda path, _: path.endswith(after) and next(now), leave)
+    docs, _ = index.permissions(**scope)
+    assert {name: list(doc.readers) for name, doc in docs.items()} == {"other": []} | (
+        {} if told is None else {"doc": [f"usr:{user}" for user in told]}
+    )
+
+
 def _delay_first_until_second(drive, first, second, revoke):
     """Hold the read of `first` until `second` was read (or briefly), then
     revoke: in main's order the revoke reaches the later read."""

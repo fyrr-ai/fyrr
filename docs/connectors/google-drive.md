@@ -14,7 +14,9 @@
 2. Authorize the OAuth scope `https://www.googleapis.com/auth/drive.readonly`;
    for `sync` also `admin.directory.user.readonly` and
    `admin.directory.group.readonly`, and name an administrator in
-   `settings.admin_email` whom the sync impersonates for the Directory.
+   `settings.admin_email` whom the sync impersonates for the Directory and
+   for the members of shared drives. The administrator needs the
+   [Drive and Docs privilege](https://developers.google.com/workspace/drive/api/guides/manage-shareddrives#manage-administrators).
 3. Put the service-account key JSON in an environment variable.
 
 ## Configuration
@@ -113,7 +115,35 @@ Under `sync`, each in-scope file's complete permission list is read
 | `domain` link-only; `anyone` | nobody |
 | deleted, expiring or view-restricted permissions | nobody |
 | shared-drive membership | the drive as a container grant, only when the API shows every member's access inherited from the drive and no limited-access folder sits above the file; otherwise membership grants are dropped (over-restricted) |
-| unreadable or partial permission list | the permission pass fails ([failure handling](README.md#shared-configuration)) |
+| permission list of a file in a shared drive that Google refuses to everyone asked (`403 insufficientFilePermissions`) | nobody |
+| any other unreadable or partial permission list | the permission pass fails ([failure handling](README.md#shared-configuration)) |
+
+A shared drive and its files are read as the first user in scope, by address,
+who is a member. Files in a folder with
+[limited access](https://developers.google.com/workspace/drive/api/guides/limited-expansive-access)
+that this user cannot open are not indexed. Google shows a file's permission
+list [only to those who can edit it](https://developers.google.com/workspace/drive/api/guides/ref-roles).
+When this user is refused, it is asked for as the first manager of the drive in
+scope, without one as the first editor. After the first refusal that one is
+asked first for the rest of the pass.
+
+- A file whose list is refused to both has no readers. With only viewers in
+  scope those are the files that are new or change, except one that the reading
+  user can edit. With an editor they are files in folders with limited access;
+  if nobody at all manages the drive, only the reading user's answer counts for
+  those. A file that does not change keeps the readers last read.
+- Once a manager or another editor is in scope, the next permission pass reads
+  the whole drive again, with a request for each file, and the files return.
+- The pass fails when a manager and the reading user are refused, or when the
+  editor lost the role meanwhile. The next one chooses again.
+
+Keep a manager of every shared drive in scope: a manager is shown all lists.
+
+The administrator reads the members of a shared drive. A drive of another
+organization, which a user in scope may be a member of, does not show them:
+its container grant is empty, and only who has access to a file directly or
+through a folder can find it. If the administrator may not read the members
+of a drive of the own domain, the permission pass fails.
 
 The member snapshot comes from the Directory: users by lower-cased primary
 e-mail, marked verified corporate (so they link to the canonical directory
