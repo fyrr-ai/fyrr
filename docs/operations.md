@@ -112,7 +112,7 @@ their own failures.
 | writer | `fyrr_writer_commit_duration_seconds` | Histogram of the duration of the rounds that published; a round may publish several groups. |
 | writer | `fyrr_writer_oldest_source_read_timestamp_seconds{kind}` | Oldest known successful upstream read in Unix seconds for `permissions` or `members`, zero when none is known. |
 | writer | `fyrr_writer_missing_source_reads{kind}` | Number of active sources with no known successful read of that kind. |
-| writer | `fyrr_writer_failed_sources` | Number of sources whose latest scheduled worker failed to start or finish successfully. Each counts once until a worker succeeds. Starts at zero on restart. A successful worker can have changes still waiting for publication. |
+| writer | `fyrr_writer_failed_sources` | Number of sources whose latest scheduled worker failed to start or finish successfully. Each counts once until a worker succeeds that reads every kind that is due, not only the permissions and members after a killed one. Starts at zero on restart. A successful worker can have changes still waiting for publication. |
 | writer | `fyrr_writer_pending_envelopes` | Envelopes waiting, summed over the namespaces the writer committed, each as of its last read; an idle round does not read them again. |
 | writer | `fyrr_writer_maintenance_steps_total{step}` | Maintenance steps done: `compaction` or `index_merge`. |
 | writer | `fyrr_writer_rejected_envelopes_total` | Envelopes the committer rejected. |
