@@ -257,7 +257,7 @@ impl Default for ReaderConfig {
     fn default() -> Self {
         Self {
             http: None,
-            concurrency: default_concurrency(),
+            concurrency: None,
             filter_count_max_rows: default_filter_rows(),
             nprobes: None,
             probe_widening: default_probe_widening(),

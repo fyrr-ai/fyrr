@@ -43,7 +43,6 @@
     "reader": {
       "$ref": "#/$defs/ReaderConfig",
       "default": {
-        "concurrency": 8,
         "filter_count_max_rows": 1000000,
         "probe_widening": 0.35,
         "mirror_max_bytes": 8589934592,
@@ -1137,12 +1136,14 @@
           ]
         },
         "concurrency": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint",
           "minimum": 1,
-          "description": "Independent requests executing native work at once per namespace; up to twice this many are admitted and HTTP bursts wait briefly in a bounded queue.",
-          "maximum": 64,
-          "default": 8
+          "description": "Independent requests executing native work at once per namespace; up to twice this many are admitted and HTTP bursts wait briefly in a bounded queue. Omit for one per CPU thread, at least 8 and at most 32, or 8 with `embedding.reader_live`.",
+          "maximum": 64
         },
         "filter_count_max_rows": {
           "type": "integer",

@@ -48,7 +48,7 @@ pub(super) const MAX_ADMISSION_WAIT: Duration = Duration::from_millis(800);
 /// `CONCURRENCY_MAX = 64` (128 admitted + 64 waiting = 192), so one saturated
 /// namespace always leaves listener headroom for `/readyz`,
 /// `notifications/cancelled`, and other namespaces while still absorbing 64
-/// concurrent clients at default `concurrency = 8` (16 admitted + 48 waiting).
+/// concurrent clients at `concurrency = 8` (16 admitted + 48 waiting).
 pub(super) fn max_admission_waiters(cap: usize) -> usize {
     cap.saturating_mul(4).clamp(48, 64)
 }

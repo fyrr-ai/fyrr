@@ -630,6 +630,7 @@ texts = [
   "The shared authorization cache has a separate 128 MiB allowance.",
   "the greater of 128 MiB and `dedup_max_bytes`.",
   "Allow up to another 256 MiB outside `memory_max_bytes`",
+  "Each claims 4 MiB, 1,200 stored vectors and the row state of one prepared reader",
   "charged on demand in 4 KiB pages",
   "Lance's default partition size is 2 GiB of builder memory",
   "fit one step into one segment: 300 MB with the default",
@@ -683,6 +684,16 @@ values = [
   { expr = "(3 * 1_000_000 + 1024) * 9 / 2**20", format = ".2f" },
   "(3 * 1_000_000 + 1024) * 17",
   { expr = "(3 * 1_000_000 + 1024) * 17 / 2**20", format = ".2f" },
+]
+
+# `EXTRA_COPY_BYTES`, `RESCORED_ROWS` vectors and the row state, in half of
+# `RESULT_BYTES` (crates/fyrr-reader/src/generation.rs).
+[[derived]]
+doc = "docs/tuning.md"
+text = "At 1,000,000 rows of 1,024 `f16` dimensions that is {} MiB, which lets {} more searches run than the eight."
+values = [
+  { expr = "(4 * 2**20 + 1200 * 1024 * 2 + 3 * 1_000_000 + 1024) / 2**20", format = ".1f" },
+  { expr = "128 * 2**20 // (4 * 2**20 + 1200 * 1024 * 2 + 3 * 1_000_000 + 1024)" },
 ]
 
 [[derived]]
@@ -1000,6 +1011,8 @@ texts = [
   "| `version_check_interval` | `30s` |",
   "caps the effective interval at 30 s",
   "requests wait up to 2 s for that check",
+  # WARM_DELAY in crates/fyrr-reader/src/serve/scheduler/warming.rs.
+  "30 seconds later at the earliest",
   "row-state cost is **3 bytes per physical Lance row and 1 KiB per data file",
   "plus its 32 MiB base reservation",
   "| `document_max_bytes` | `8MiB` |",

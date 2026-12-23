@@ -37,6 +37,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- `reader.concurrency` now defaults to one request per CPU thread, at least 8
+  and at most 32, instead of 8. [Beyond eight](docs/reader-writer.md#searches-beyond-eight)
+  in a namespace only single searches of a warm version run. They take up to
+  half of the 256 MiB that `aggregate` results share. Namespaces with live
+  embeddings and hosts with up to eight threads keep eight. Set
+  `concurrency = 8` to keep the previous limit.
 - [Namespace listings](docs/http-api.md#listing-namespaces) send the more
   specific of the requested prefix and the API key's prefix to S3. Bucket
   policies restricted to the exact `namespaces/` prefix must also permit

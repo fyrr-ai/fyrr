@@ -374,9 +374,6 @@ pub(super) fn masked_fragments(
     (fragments.len() == count).then_some(fragments)
 }
 
-/// The rows a search rescores: the deepest pool a tie expands to.
-pub(super) const RESCORED_ROWS: u64 = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64;
-
 /// The vectors of a batch of Lance's own vector search when it scans rows flat,
 /// about 1 MiB of them and from 64 to 1,024, and the batches it decodes ahead of
 /// the distances (`batch_readahead`). Measured on 3,000,000 rows of 128
@@ -768,9 +765,10 @@ async fn run_sparse_worker(work: &SparseWork, lanes: usize) -> Result<SparseScor
 /// this request's store so warm reads do not spawn per-fragment I/O loops.
 /// Under low demand on a multi-thread runtime, spare worker tasks share the
 /// fragment decode and float16 scoring work while falling back to a single
-/// task as demand rises. Lance takes logical offsets, which equal physical
-/// offsets only without deletions. The sorted, deduplicated candidates
-/// already passed the request's row mask.
+/// task as demand rises. `slot` comes with the number of reserved copies: more
+/// slots than those lend no more tasks. Lance takes logical offsets, which
+/// equal physical offsets only without deletions. The sorted, deduplicated
+/// candidates already passed the request's row mask.
 pub(super) async fn score_fragments(
     dataset: &Arc<Dataset>,
     admitted: &[u64],
@@ -778,7 +776,7 @@ pub(super) async fn score_fragments(
     key: &arrow_array::ArrayRef,
     metric: lance_linalg::distance::DistanceType,
     start: Instant,
-    slot: Option<&crate::sync::ExecutionSlot>,
+    slot: Option<(&crate::sync::ExecutionSlot, usize)>,
 ) -> Result<Option<SparseScores>> {
     use lance_core::utils::address::RowAddress;
     let manifest = dataset.manifest();
@@ -819,13 +817,12 @@ pub(super) async fn score_fragments(
         .with_scan_scheduler(scheduler)
         .with_row_address(true);
     let helpers = match slot {
-        Some(slot)
+        Some((slot, copies))
             if tokio::runtime::Handle::current().runtime_flavor()
                 == tokio::runtime::RuntimeFlavor::MultiThread =>
         {
-            let (demand, cap) = slot.demand();
-            let budget = cap.min(threads / 2).max(1);
-            borrow_sparse_helpers(slot.sparse_helpers(), demand, budget, groups.len())
+            let budget = copies.min(threads / 2).max(1);
+            borrow_sparse_helpers(slot.sparse_helpers(), slot.demand(), budget, groups.len())
         }
         _ => Vec::new(),
     };
@@ -1473,7 +1470,10 @@ impl PreparedReader {
                 &key,
                 metric,
                 sparse_start,
-                self.current.execution_slot.as_deref(),
+                self.current
+                    .execution_slot
+                    .as_deref()
+                    .map(|slot| (slot, self.namespace.config.reader.reserved_slots())),
             )
             .await?
         } else {
@@ -1542,6 +1542,12 @@ impl PreparedReader {
         let manifest = self.dataset.manifest();
         let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus();
         let count = admitted.size_hint().0;
+        // A long unindexed tail decodes a batch ahead on every thread.
+        let _turn = if count > tie_bound {
+            Some(self.scan_turn().await?)
+        } else {
+            None
+        };
         let width = if manifest.uses_stable_row_ids() || count > tie_bound {
             1
         } else {
@@ -1591,7 +1597,7 @@ impl PreparedReader {
                 .current
                 .execution_slot
                 .as_ref()
-                .map_or(1, |s| s.demand().0);
+                .map_or(1, |s| s.demand());
             (lance_core::utils::tokio::get_num_compute_intensive_cpus() / demand)
                 .clamp(1, MAX_SPARSE_WORKERS)
         } else {
@@ -1814,6 +1820,7 @@ impl PreparedReader {
         // index answers for flat, too.
         let attribute = (column != "vector").then_some(column);
         let (batch_rows, holds) = self.flat_scan(attribute)?;
+        let _turn = self.scan_turn().await?;
         let _flat = match self.current.response_claim {
             Some(_) => Some(self.namespace.budget.try_claim(holds).ok_or(Busy)?),
             None => None,

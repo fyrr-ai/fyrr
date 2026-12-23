@@ -478,6 +478,7 @@ impl PreparedReader {
         self.test_hooks.filter_scan.wait_once().await;
         let admitted = self.rows.eligible();
         self.broad_filter(admitted, "filter", filter, || async {
+            let _turn = self.scan_turn().await?;
             Self::filter_rows(&self.dataset, &predicate, admitted)
                 .await
                 .map(RowAddrMask::from_allowed)

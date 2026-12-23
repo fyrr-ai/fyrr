@@ -392,7 +392,10 @@ fn default_workers_reserve_private_row_state_and_share_native_capacity() {
         "../../../../fixtures/contracts/content-manifest/manifest.json"
     ))
     .unwrap();
-    assert_eq!(config.reader.concurrency, 8);
+    // The host's CPU threads raise the slots, never what an open has to reserve.
+    let slots = PreparationReservation::execution_slots;
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    assert_eq!(slots(&config), cpus.clamp(8, 32));
     let rows = 20_000;
     // One data file: one fragment.
     let slot = rows * 3 + 1024;
@@ -403,11 +406,40 @@ fn default_workers_reserve_private_row_state_and_share_native_capacity() {
         base + 9 * slot
     );
     config.embedding.reader_live = true;
+    assert_eq!(slots(&config), 8);
     assert_eq!(PreparationReservation::worker_count(&config), 16);
     assert_eq!(
         PreparationReservation::cold_bytes(&config, &manifest, rows),
         base + 17 * slot
     );
+    config.reader.concurrency = Some(3);
+    assert_eq!(slots(&config), 3);
+    assert_eq!(PreparationReservation::worker_count(&config), 6);
+    config.embedding.reader_live = false;
+    assert_eq!(slots(&config), 3);
+
+    // A further search that does not fit never refuses a grouped result that does.
+    let pool = MemoryPool::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), 0);
+    let reservation =
+        PreparationReservation::acquire(&config, &manifest, rows, pool.permits.clone()).unwrap();
+    let claim = u32::try_from(reservation.extra_bytes.div_ceil(PAGE_BYTES)).unwrap();
+    let free = pages(RESULT_BYTES / 2) + claim - 1;
+    pool.aggregate
+        .forget_permits(pages(RESULT_BYTES) as usize - free as usize);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let refused = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(reservation.extra_copy(&pool).is_none());
+            }
+        });
+        let refused = (0..100_000)
+            .filter(|_| pool.aggregate.try_acquire_many(free).is_err())
+            .count();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        refused
+    });
+    assert_eq!(refused, 0);
 }
 
 /// A namespace created again never reads through the session of the one it
