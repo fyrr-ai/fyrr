@@ -23,6 +23,7 @@ OTHER = {"id": "8", "key": "DOCS-8", "fields": {**FIELDS, "security": None}}
 SECURED = {**ISSUE, "fields": {**FIELDS, "security": {"id": "1"}}}
 FIRST = {**SECURED, "id": "6", "key": "DOCS-6"}
 SCOPE = {"project_id": 42}
+DATE = "Mon, 02 Mar 2026 09:00:00 GMT"
 
 
 def pages(*issues):
@@ -52,7 +53,7 @@ def jira(monkeypatch):
             expected = {
                 "maxResults": ["51"],
                 "jql": ["project = 42 AND level is EMPTY ORDER BY created ASC, key ASC"],
-                "fields": ["summary,description,project,status,updated,security"],
+                "fields": ["summary,description,project,status,created,updated,security"],
             }
             results = views.get(auth, [])
             if (
@@ -63,7 +64,9 @@ def jira(monkeypatch):
                 or int(start[0]) >= len(results)
             ):
                 return self.send_json(400, {})
-            self.send_json(200, results[int(start[0])])
+            page = dict(results[int(start[0])])
+            date = page.pop("Date", None)
+            self.send_json(200, page, {"Date": date} if date else None)
 
     with Serving(Handler) as server:
         settings = {
@@ -117,7 +120,6 @@ def test_project_issues_without_security_levels(jira):
         {"maxResults": 52},
         {"maxResults": True},
         {"maxResults": 1, "issues": [SECURED]},
-        {"total": 4},
         {"total": None},
         {"warningMessages": ["partial"]},
         {"warningMessages": False},
@@ -157,6 +159,35 @@ def test_bad_search_result(jira, last):
     views["Bearer primary"][1].update(last)
     with pytest.raises(ValueError, match=r"^jira_dc_(issue|search)_invalid$"):
         sync("reconcile")
+
+
+@pytest.mark.parametrize(
+    ("totals", "date", "created", "passes"),
+    [
+        ((3, 4, 4), DATE, "2026-03-02T10:00:00.000+0100", True),
+        # An index that Jira is still filling grows by older issues.
+        ((3, 4, 4), DATE, "2026-03-02T09:59:59.999+0100", False),
+        ((3, 4, 4), DATE, "2026-03-02T10:00:00.000", False),
+        ((3, 4, 4), DATE, None, False),
+        ((3, 4, 4), None, "2026-03-02T10:00:00.000+0100", False),
+        ((4, 3), DATE, "2026-03-02T10:00:00.000+0100", False),
+    ],
+)
+def test_total_that_changes_during_a_scan(jira, totals, date, created, passes):
+    sync, views, *_ = jira
+    joined = {**OTHER, "id": "9", "key": "DOCS-9", "fields": {**FIELDS, "created": created}}
+    results = pages(FIRST, SECURED, OTHER, joined)
+    results[0]["Date"] = date
+    for page, total in zip(results, totals, strict=False):
+        page["total"] = total
+    views["Bearer primary"] = results
+    if passes:
+        listing = sync("reconcile").documents[-1]["body"]
+        assert listing["complete"]
+        assert listing["root_ids"] == ["jira-dc:issue:8", "jira-dc:issue:9"]
+    else:
+        with pytest.raises(ValueError, match=r"^jira_dc_search_invalid$"):
+            sync("reconcile")
 
 
 def test_project_settings(jira):
