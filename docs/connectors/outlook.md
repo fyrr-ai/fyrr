@@ -81,6 +81,9 @@ or incomplete collection on a non-draft, a malformed flag or a folder
 mismatch stops the scan. These checks do not enforce Microsoft Purview
 sensitivity labels.
 
+If mail arrives during a scan, Graph repeats a message on the next page. The
+connector reads it once.
+
 Messages that move out of scope, become hidden or are deleted leave the
 index after two complete scans miss them and the writer
 commits. A failed primary scan leaves prior grants in place.

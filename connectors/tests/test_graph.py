@@ -67,3 +67,33 @@ def test_graph_continuations_keep_the_token_on_the_selected_collection(monkeypat
             with pytest.raises(ValueError, match="http_failure"):
                 client.get("/redirect", params=None)
             assert calls == [("/redirect", "Bearer test-token")]
+
+
+@pytest.mark.parametrize(
+    ("following", "read"),
+    [
+        ("def", "abcdef"),
+        ("cde", "abcde"),
+        ("bcd", "abcd"),
+        ("|cde", "abcde"),
+        ("cde|def", "abcdef"),
+        # The rest is handed on for the scan to refuse: a changed copy, the same item twice
+        # in a page and a page that comes again.
+        ("Cde", "abcCde"),
+        ("ccd", "abccd"),
+        ("abc", "abcabc"),
+    ],
+)
+def test_new_items_move_the_end_of_a_page_to_the_next(following, read):
+    """One letter is one item, in upper case after a change. `|` ends a page."""
+
+    class Client:
+        origin = "https://graph.example"
+
+        def get(self, target, *, params):
+            page = {"value": [{"id": c.lower(), "text": c} for c in answers.pop(0)]}
+            link = f"{self.origin}/m?$skip={len(answers)}"
+            return page | ({"@odata.nextLink": link} if answers else {})
+
+    answers = ["abc", *following.split("|")]
+    assert "".join(item["text"] for item in pages(Client(), "/m")) == read

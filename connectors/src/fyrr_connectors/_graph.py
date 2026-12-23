@@ -38,6 +38,7 @@ def pages(client, path: str, *, params=None) -> Iterator[dict]:
 
     origin = urlsplit(client.origin)
     seen: set[str] = set()
+    previous: list[dict] = []
     count = 0
     target = path
     while True:
@@ -53,6 +54,11 @@ def pages(client, path: str, *, params=None) -> Iterator[dict]:
         count += len(items)
         if count > MAX_ENTRIES:
             raise ValueError("graph_response_invalid")
+        # Graph pages some collections, such as mail, by the number of items to skip. New ones
+        # at the front move the end of a page to the start of the next. A whole page that
+        # comes again is no such shift.
+        moved = next((n for n in range(1, len(previous)) if previous[-n:] == items[:n]), 0)
+        previous, items = items or previous, items[moved:]
         if "@odata.nextLink" not in data:
             yield from items
             return
