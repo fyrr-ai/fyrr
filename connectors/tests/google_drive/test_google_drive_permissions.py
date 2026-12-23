@@ -84,6 +84,13 @@ def test_shared_drive_members_stay_off_the_rows() -> None:
         tokens, inherits = mapped(member, granted)
         assert not inherits
         assert tokens == (["grp:eng@example.com"] if other in (direct, folder) else [])
+    # The members of the drive are unknown: neither they nor a permission of no
+    # stated origin reach the rows, and nothing is inherited.
+    unstated = _p("user", BOB)
+    assert readers([member, unstated, guest, from_folder], frozenset(), "drive-eng") == (
+        ["grp:ops@example.com", f"usr:{CAROL}"],
+        False,
+    )
     assert readers([member, guest]) == ([f"usr:{ALICE}", f"usr:{CAROL}"], False)
     assert revision(["b", "a"], ["d"]) == revision(["a", "b"], ["d"]) != revision(["a", "b"])
 
@@ -266,6 +273,150 @@ def test_an_unreadable_ancestor_refuses_the_container(drive: FakeDrive, index: I
     assert _state(documents) == {"doc-boxed": ([], [])}
 
 
+def _role(drive: FakeDrive, user: str, role: str) -> None:
+    drive.leave("drive-eng", f"p-{user}")
+    drive.join("drive-eng", role, type="user", emailAddress=user)
+
+
+def test_an_editor_is_asked_who_may_read_a_shared_drives_files(
+    drive: FakeDrive, index: Index
+) -> None:
+    """A viewer may not list a file's permissions. Alice, first by address, is
+    one: Bob is asked while he can edit the drive."""
+    drive.drive("drive-eng", "Engineering", [BOB])
+    drive.join("drive-eng", type="user", emailAddress=ALICE)
+    for name in ("doc", "quiet"):
+        drive.put(name, b"Body.", drive="drive-eng")
+        drive.share(name, type="user", emailAddress=CAROL)
+    drive.put("private", b"Private.", owner=ALICE, shared_with=(BOB,))
+    shared = ([f"usr:{CAROL}"], ["drive-eng"])
+    documents, _ = index.permissions()
+    assert _state(documents) == {
+        "doc": shared,
+        "quiet": shared,
+        "private": ([f"usr:{ALICE}", f"usr:{BOB}"], []),
+    }
+
+    # The last editor becomes a viewer: a file that changes is hidden until its
+    # readers are known, and the revocations of the pass land.
+    _role(drive, BOB, "commenter")
+    drive.touch("doc")
+    drive.unshare("private", f"p-{BOB}")
+    documents, grants = index.permissions()
+    assert _state(documents) == {"doc": ([], []), "private": ([f"usr:{ALICE}"], [])}
+    assert documents["doc"].permission_revision == "fyrr:require-proof:v1"
+    assert grants == {}
+    assert index.permissions() == ({}, {}), "nobody else can tell: it is not asked for again"
+    # An editor comes back. No file reports it: the drive is listed again.
+    _role(drive, BOB, "writer")
+    documents, _ = index.permissions()
+    assert _state(documents) == {"doc": shared, "quiet": shared}
+    drive.requests.clear()
+    assert index.permissions() == ({}, {})
+    read = {user for user, _, params in drive.requests if params.get("driveId") == "drive-eng"}
+    assert read == {ALICE}, "what changed is read as the first user"
+
+    # Bob loses the role, or leaves, right after the changes were read. Another
+    # may be asked in the next pass, so this one hides nothing: it fails.
+    for role, change in (
+        ("organizer", lambda: _role(drive, BOB, "reader")),
+        ("writer", lambda: _role(drive, BOB, "reader")),
+        ("writer", lambda: drive.leave("drive-eng", f"p-{BOB}")),
+    ):
+        _role(drive, BOB, role)
+        index.permissions()
+        drive.touch("doc")
+        drive.after(lambda path, params: path.endswith("/changes") and "driveId" in params, change)
+        with pytest.raises(ApiError, match=r"drive_api_40[34]_"):
+            index.permissions()
+    # Nor does it take a refusal for another reason as said of the file.
+    _role(drive, BOB, "writer")
+    drive.fail(lambda path, _: path.endswith("doc/permissions"), 403, "forbidden")
+    with pytest.raises(ApiError, match="drive_api_403_forbidden"):
+        index.permissions()
+    documents, _ = index.permissions()
+    assert _state(documents) == {"doc": shared}
+
+
+def test_a_folder_with_limited_access_is_told_by_who_can_edit_it(
+    drive: FakeDrive, index: Index
+) -> None:
+    """It is open to the managers of the drive and to those it is shared with:
+    Alice, who views the drive, but not Bob, who edits it."""
+    drive.drive("drive-eng", "Engineering", [])
+    drive.join("drive-eng", type="user", emailAddress=ALICE)
+    drive.join("drive-eng", "writer", type="user", emailAddress=BOB)
+    drive.put("vault", drive="drive-eng", mime=FOLDER)
+    drive.files["vault"]["limited"] = True
+    drive.share("vault", type="user", emailAddress=ALICE, role="writer")
+    drive.put("secret", b"Body.", drive="drive-eng", parent="vault")
+    drive.share("secret", type="user", emailAddress=CAROL)
+    scope = {"my_drive": False, "shared_with_me": False}
+    documents, _ = index.permissions(**scope)
+    assert _state(documents) == {"secret": ([f"usr:{ALICE}", f"usr:{CAROL}"], [])}
+    drive.unshare("secret", f"p-{CAROL}")
+    documents, _ = index.permissions(**scope)
+    assert _state(documents) == {"secret": ([f"usr:{ALICE}"], [])}
+
+    # Alice may only view it from now on: nobody in scope can tell its readers.
+    drive.unshare("vault", f"p-{ALICE}")
+    drive.share("vault", type="user", emailAddress=ALICE)
+    documents, _ = index.permissions(**scope)
+    assert _state(documents) == {"secret": ([], [])}
+    assert index.permissions(**scope) == ({}, {})
+    # A manager can.
+    _role(drive, BOB, "organizer")
+    documents, _ = index.permissions(**scope)
+    assert _state(documents) == {"secret": ([f"usr:{ALICE}"], [])}
+    assert index.permissions(**scope) == ({}, {})
+
+
+def test_another_organizations_drive_has_no_members(drive: FakeDrive, index: Index) -> None:
+    """Its members are for its own administrator to read. It hides itself
+    and leaves the other drives' revocations alone."""
+    drive.drive("drive-eng", "Engineering", [ALICE, BOB])
+    for name in ("drive-partner", "drive-supplier"):
+        drive.drive(name, name, ["boss@partner.example", BOB], foreign=name == "drive-supplier")
+    drive.put("doc", b"Body.", drive="drive-partner")
+    drive.share("doc", type="user", emailAddress=CAROL)
+    drive.put("quiet", b"Body.", drive="drive-partner")
+    documents, grants = index.permissions()
+    here = {
+        "doc": ([f"usr:{CAROL}"], ["drive-partner"]),
+        "quiet": ([], ["drive-partner"]),
+    }
+    assert _state(documents) == here
+    members = [f"usr:{BOB}", "usr:boss@partner.example"]
+    assert {drive_id: list(grant.readers) for drive_id, grant in grants.items()} == {
+        "drive-eng": [f"usr:{ALICE}", f"usr:{BOB}"],
+        "drive-partner": members,
+        "drive-supplier": [],
+    }
+
+    drive.drives["drive-partner"]["foreign"] = True
+    drive.touch("doc")
+    drive.leave("drive-eng", f"p-{ALICE}")
+    drive.requests.clear()
+    documents, grants = index.permissions()
+    assert _state(documents) == {"doc": ([f"usr:{CAROL}"], [])}
+    assert {drive_id: list(grant.readers) for drive_id, grant in grants.items()} == {
+        "drive-eng": [f"usr:{BOB}"],
+        "drive-partner": [],
+    }
+    asked = [path for user, path, _ in drive.requests if user == ADMIN and "/drive/" in path]
+    names = ("drive-eng", "drive-partner", "drive-supplier")
+    assert sorted(asked) == [
+        "/drive/v3/drives",
+        *(f"/drive/v3/files/{name}/permissions" for name in names),
+    ]
+    assert index.permissions() == ({}, {})
+
+    drive.drives["drive-partner"]["foreign"] = False
+    documents, grants = index.permissions()
+    assert _state(documents) == here
+    assert list(grants["drive-partner"].readers) == members
+
+
 def test_long_and_cut_permission_lists_are_read_to_the_end(drive: FakeDrive, index: Index) -> None:
     drive.drive("drive-eng", "Engineering", [ALICE])
     drive.put("deck", pptx([["x"]]), drive="drive-eng", mime=SLIDES)
@@ -295,6 +446,14 @@ def test_long_and_cut_permission_lists_are_read_to_the_end(drive: FakeDrive, ind
             403,
             "insufficientFilePermissions",
         ),
+        # A file in a user's own Drive: its owner may always read the list.
+        (
+            lambda path, params: path.endswith("doc-plan/permissions"),
+            403,
+            "insufficientFilePermissions",
+        ),
+        # The administrator lost the privilege: refused for every drive.
+        (lambda path, params: "useDomainAdminAccess" in params, 403, "forbidden"),
         (lambda path, params: path.endswith("deck-roadmap/permissions"), 429, "rateLimitExceeded"),
         (
             lambda path, params: (
@@ -312,6 +471,7 @@ def test_a_failed_or_partial_permission_read_yields_nothing_from_it(
     _world(drive)
     for number in range(3):
         drive.share("deck-roadmap", type="user", emailAddress=f"guest{number}@example.com")
+    drive.inline_permissions = 1
     drive.fail(failing, status, reason, times=99)
     documents: dict = {}
     with pytest.raises(ApiError):

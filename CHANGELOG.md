@@ -1659,6 +1659,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   ([#966](https://github.com/fyrr-ai/fyrr/issues/966)).
 - A Notion wiki that contains a database no longer stops its source with
   `notion_response_invalid`. The database is read like one on a page.
+- Two ordinary shared drives no longer stop every permission sync of the
+  `google-drive` connector, and with it every revocation: one whose first member
+  by address cannot edit it, and one of another organization. In the first, file
+  permissions are now [asked for as a manager or an editor](docs/connectors/google-drive.md#permissions);
+  the second has no members for fyrr.
 - The Notion connector publishes the pages beneath a synced block when a copy of that block
   comes before it on the same page: a content sync that renders the page found them only
   by search before ([#934](https://github.com/fyrr-ai/fyrr/issues/934)).

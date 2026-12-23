@@ -164,6 +164,7 @@ def test_a_fixed_connection_makes_no_permission_or_directory_request(
         resource = path.removeprefix("/drive/v3/")
         assert resource in allowed or resource.startswith("files/"), path
         assert "permission" not in f"{path} {params}".lower()
+        assert "capabilities" not in params.get("fields", ""), "the first who lists a drive"
     for changes in index.batches:
         for change in changes.values():
             assert change["readers"] == (["grp:staff"] if change["op"] == "upsert" else [])

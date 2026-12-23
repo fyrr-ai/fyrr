@@ -134,6 +134,8 @@ class GoogleDrive(Connector[Settings, Scope]):
         self._mime_types = {MIME_TYPES[extension] for extension in scope.extensions}
         self._client = Client(settings.service_account.reveal(), settings.api_endpoint)
         self._folders = Folders(self._client, scope.folders)
+        #: The domain's shared drives, once a drive's members were refused.
+        self._domain_drives: frozenset[str] | None = None
 
     def _directory(self, path: str, key: str, **params: Any) -> Iterator[dict[str, Any]]:
         """Every entry of a Directory list, read as the administrator."""
@@ -165,7 +167,7 @@ class GoogleDrive(Connector[Settings, Scope]):
                 if not (user.get("suspended") or user.get("archived"))
             ]
             users = [user for user in active if not users or user in users]
-        return discover(self._client, scope, users)
+        return discover(self._client, scope, users, self._sync)
 
     def _published(self, roots: list[str]) -> dict[str, str] | None:
         """Published and pending revisions of `roots`; None without the worker."""
@@ -408,6 +410,7 @@ class GoogleDrive(Connector[Settings, Scope]):
                 members = acl.drive_permissions(self, feed.drive_id)
                 drives[feed.drive_id] = frozenset(member["id"] for member in members)
                 tokens, _ = readers(members)
+                state.follow(feed, bool(members))
                 if state.grants.get(feed.drive_id) != revision(tokens):
                     state.grants[feed.drive_id] = revision(tokens)
                     grants.append(
@@ -444,9 +447,10 @@ class GoogleDrive(Connector[Settings, Scope]):
                 lambda rows, part, last: PermissionBatch(container_grants=rows, cursor=durable),
             )
             sent = durable
-        # A user's last feed: a shared drive is read as a user listed before it.
-        last = {feed.subject: feed for feed in feeds}
+        # A user's last feed: a shared drive is read as users listed before it.
+        last = {user: feed for feed in feeds for user in feed.users}
         for feed in feeds:
+            refused = False
             for files, step in pages(
                 self._client, feed, state, self._mime_types, PERMISSION_FILE_FIELDS
             ):
@@ -466,14 +470,21 @@ class GoogleDrive(Connector[Settings, Scope]):
                     )
                     for document in read:
                         if document is not None:
+                            if feed.drive_id and document.permission_revision == acl.UNREAD:
+                                refused = True
+                                members_known = bool(drives[feed.drive_id])
+                                state.unread[feed.drive_id] = feed.asked(members_known)
                             if len(pending) >= LOOKUP_ROWS:
                                 yield from flush()
                             pending[document.root_id] = document
                 step()
                 durable = state.encode()
-            if last[feed.subject] is feed:
-                # Every read as the feed's user has ended: its sessions close.
-                self._client.release(feed.subject)
+            if refused and feed.rank:
+                acl.confirm_editor(self, feed)
+            for user in feed.users:
+                if last[user] is feed:
+                    # Every read as the user has ended: its sessions close.
+                    self._client.release(user)
         if pending or durable != sent:
             yield from flush()
 

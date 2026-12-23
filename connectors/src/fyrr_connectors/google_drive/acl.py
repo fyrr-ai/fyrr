@@ -6,11 +6,16 @@ from typing import TYPE_CHECKING, Any
 
 from ..connector import DocumentPermission
 from .client import ApiError
-from .feeds import Feed
+from .feeds import CAPABILITIES, MANAGER, PAGE_SIZE, Feed, rank
 from .permissions import PERMISSION_FIELDS, readers, revision
 
 if TYPE_CHECKING:
     from .connector import GoogleDrive
+
+
+#: The permission revision of a file whose readers nobody in scope can tell. It has
+#: none, but maintenance keeps its text: a later read may name them.
+UNREAD = "fyrr:require-proof:v1"
 
 
 def listed_permissions(
@@ -29,30 +34,79 @@ def listed_permissions(
 
 
 def drive_permissions(connector: GoogleDrive, drive_id: str) -> list[dict[str, Any]]:
-    return listed_permissions(connector, connector._admin, drive_id, useDomainAdminAccess="true")
+    """The drive's members, read as the administrator; none for a drive of
+    another organization, whose members its own administrator alone may read."""
+    try:
+        return listed_permissions(
+            connector, connector._admin, drive_id, useDomainAdminAccess="true"
+        )
+    except ApiError as error:
+        if error.transient or error.status not in (403, 404):
+            raise
+        if connector._domain_drives is None:
+            # Raises too if the administrator lost the privilege: no drive is hidden then.
+            pages = connector._client.pages(
+                connector._admin,
+                "drives",
+                useDomainAdminAccess="true",
+                pageSize=PAGE_SIZE,
+                fields="nextPageToken,drives(id)",
+            )
+            connector._domain_drives = frozenset(
+                drive["id"] for page in pages for drive in page.get("drives", [])
+            )
+        if drive_id in connector._domain_drives:
+            raise
+        return []
+
+
+def file_permissions(
+    connector: GoogleDrive, feed: Feed, file_id: str
+) -> list[dict[str, Any]] | None:
+    """The file's complete permission list; None when it vanished since the
+    change was read, empty when a shared drive refuses it to all of the feed's
+    `users`. Any other failed read raises: nothing is derived from it."""
+    refused = False
+    for user in feed.users:
+        try:
+            return listed_permissions(connector, user, file_id)
+        except ApiError as error:
+            refused = error.status == 403 and error.reason == "insufficientFilePermissions"
+            if error.transient or not (error.status == 404 or (refused and feed.drive_id)):
+                raise
+            if refused and user == feed.subject and feed.rank == MANAGER:
+                raise  # A manager sees every list: the next read asks who is one then.
+    return [] if refused else None
+
+
+def confirm_editor(connector: GoogleDrive, feed: Feed) -> None:
+    """Raise if the feed's editor lost the role while files were refused: the
+    next read asks another. An editor is refused the files of a folder with
+    limited access that is shared with that user to view."""
+    path = f"drives/{feed.drive_id}"
+    if rank(connector._client.get(feed.editor, path, fields=CAPABILITIES)) < feed.rank:
+        raise ApiError(403, "insufficientFilePermissions")
 
 
 def document_permission(
     connector: GoogleDrive, feed: Feed, file: dict[str, Any], drives: dict[str, frozenset[str]]
 ) -> DocumentPermission | None:
-    """The file's readers; None when it vanished since the change was
-    read. Any other failed read raises: nothing is derived from it."""
+    """The file's readers; None when it vanished since the change was read."""
     listed = file.get("permissions")
     if (
         feed.drive_id is not None
         or listed is None
         or {p.get("id") for p in listed} != set(file.get("permissionIds") or ())
     ):
-        try:
-            listed = listed_permissions(connector, feed.subject, file["id"])
-        except ApiError as error:
-            if error.transient or error.status != 404:
-                raise
+        listed = file_permissions(connector, feed, file["id"])
+        if listed is None:
             return None
+        if not listed:
+            return DocumentPermission(root_id=file["id"], permission_revision=UNREAD, readers=())
     with connector._drives_lock:
         drive = drives.get(feed.drive_id or "")
         tokens, inherits = readers(listed, drive, feed.drive_id)
-        if drive is not None and not inherits:
+        if drive and not inherits:
             # A member left since the drive was read, or a limited-access folder.
             drive = drives[feed.drive_id or ""] = frozenset(
                 permission["id"] for permission in drive_permissions(connector, feed.drive_id or "")

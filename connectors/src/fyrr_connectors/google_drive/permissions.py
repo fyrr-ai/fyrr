@@ -64,7 +64,8 @@ def readers(
     when every member is on the file as membership; that an ID is present is
     no evidence. Without it (a limited-access folder) the memberships the
     file still shows are dropped rather than frozen onto the rows, and so is
-    a member's permission whose origin the API does not give.
+    a member's permission whose origin the API does not give. An empty `drive`
+    has unknown members: only what the API calls the file's own counts.
     """
 
     def details(permission: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
@@ -86,7 +87,11 @@ def readers(
         permission
         for permission in permissions
         if drive is None
-        or (permission.get("id") not in drive and not any(map(from_drive, details(permission))))
+        or (
+            drive
+            and permission.get("id") not in drive
+            and not any(map(from_drive, details(permission)))
+        )
         or any(map(granted, details(permission)))
     ]
     members = {
@@ -94,7 +99,7 @@ def readers(
         for permission in permissions
         if any(map(from_drive, details(permission)))
     }
-    inherits = drive is not None and drive_id is not None and drive <= members
+    inherits = bool(drive and drive_id and drive <= members)
     return sorted({token for token in map(reader, own) if token}), inherits
 
 

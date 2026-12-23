@@ -17,7 +17,7 @@ import json
 import threading
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 
@@ -32,8 +32,24 @@ FILE_FIELDS = (
     "id,name,mimeType,trashed,parents,driveId,version,createdTime,modifiedTime,"
     "ownedByMe,owners(emailAddress),lastModifyingUser(emailAddress)"
 )
+#: What tells the managers and the editors of a shared drive.
+CAPABILITIES = "capabilities(canManageMembers,canEdit)"
+MANAGER = 2
 #: A parent chain longer than this is treated as out of scope.
 MAX_DEPTH = 100
+
+
+def _digest(users: str) -> str:
+    """Stands for users in the stored cursor: it holds no addresses."""
+    return hashlib.sha256(users.encode()).hexdigest()[:16]
+
+
+def rank(drive: dict[str, Any]) -> int:
+    """Whose permission lists Google shows to the user who read `drive`: 2, a
+    `MANAGER`: those of all files; 1, an editor: of the files that user sees;
+    0, a viewer: of the files shared with that user to edit."""
+    can = drive.get("capabilities", {})
+    return sum(can.get(name) is True for name in ("canManageMembers", "canEdit"))
 
 
 @dataclass(frozen=True)
@@ -50,6 +66,20 @@ class Feed:
     #: `peers`: users whose own feed takes the files they own.
     shared: bool = False
     peers: frozenset[str] = frozenset()
+    #: Of a shared drive under `sync`: its first user with the highest `rank`,
+    #: and that rank.
+    editor: str = ""
+    rank: int = 0
+
+    @property
+    def users(self) -> tuple[str, ...]:
+        """Who is asked for a file's permission list, the feed's user last."""
+        return tuple(dict.fromkeys((self.editor or self.subject, self.subject)))
+
+    def asked(self, members: bool) -> str:
+        """Stands for what a permission sync could learn of a shared drive:
+        from whom, and with its `members` known or not."""
+        return _digest(f"{self.users}{self.rank}{members}")[:8]
 
     def owns(self, file: dict[str, Any]) -> bool:
         """Whether this feed reports `file`."""
@@ -82,6 +112,9 @@ class Cursor:
     listing: tuple[str, str, str | None] | None = None
     #: Permission sync only: the grant revision last handed over per shared drive.
     grants: dict[str, str] = field(default_factory=dict)
+    #: Permission sync only: `Feed.asked` of each shared drive with files whose
+    #: readers are not known.
+    unread: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def decode(cls, text: str | None) -> Cursor:
@@ -96,12 +129,15 @@ class Cursor:
                 feeds=dict(state["feeds"]),
                 listing=tuple(listing) if listing else None,
                 grants=dict(state["grants"]),
+                unread=dict(state.get("unread", {})),
             )
         except (ValueError, KeyError, TypeError, zlib.error):
             raise ValueError("google_drive_cursor_invalid") from None
 
     def encode(self) -> str:
         state = {"v": 1, "feeds": self.feeds, "listing": self.listing, "grants": self.grants}
+        if self.unread:
+            state["unread"] = self.unread
         packed = json.dumps(state, separators=(",", ":"), sort_keys=True).encode()
         text = base64.urlsafe_b64encode(zlib.compress(packed, 9)).decode()
         if len(text) > MAX_CURSOR_BYTES:
@@ -116,16 +152,28 @@ class Cursor:
         if self.listing is not None and self.listing[0] not in keys:
             self.listing = None
         self.grants = {key: value for key, value in self.grants.items() if f"d:{key}" in keys}
+        self.unread = {key: value for key, value in self.unread.items() if f"d:{key}" in keys}
+
+    def follow(self, feed: Feed, members: bool) -> None:
+        """Go on with a shared drive in a permission sync, its `members` known
+        or not. The readers it does not know yet may be known now that others
+        are asked: the drive is listed again. Not when these are all viewers:
+        they could tell fewer than before."""
+        drive_id, asked = feed.drive_id or "", feed.asked(members)
+        if feed.rank and self.unread.get(drive_id, asked) != asked:
+            del self.unread[drive_id]
+            self.feeds.pop(feed.key, None)
+        if not members:
+            self.unread.setdefault(drive_id, asked)
 
 
-def discover(client: Client, scope: Scope, users: Sequence[str]) -> list[Feed]:
+def discover(client: Client, scope: Scope, users: Sequence[str], sync: bool) -> list[Feed]:
     """The feeds of the scope, in a stable order. A shared drive is read
     through the first user who lists it."""
     users = sorted({user.strip().lower() for user in users})
-    # The stored cursor holds feed keys: a digest keeps addresses out of it.
     feeds = [
         Feed(
-            key=f"u:{hashlib.sha256(user.encode()).hexdigest()[:16]}",
+            key=f"u:{_digest(user)}",
             subject=user,
             owned=scope.my_drive,
             shared=scope.shared_with_me,
@@ -136,14 +184,15 @@ def discover(client: Client, scope: Scope, users: Sequence[str]) -> list[Feed]:
     ]
     wanted = set(scope.shared_drives)
     drives: dict[str, Feed] = {}
+    fields = f"id,name,{CAPABILITIES}" if sync else "id,name"
     for user in users if wanted else ():
         pages = client.pages(
-            user, "drives", pageSize=PAGE_SIZE, fields="nextPageToken,drives(id,name)"
+            user, "drives", pageSize=PAGE_SIZE, fields=f"nextPageToken,drives({fields})"
         )
         for page in pages:
             for drive in page.get("drives", []):
                 if ALL_DRIVES in wanted or drive["id"] in wanted:
-                    drives.setdefault(
+                    feed = drives.setdefault(
                         drive["id"],
                         Feed(
                             key=f"d:{drive['id']}",
@@ -152,6 +201,8 @@ def discover(client: Client, scope: Scope, users: Sequence[str]) -> list[Feed]:
                             name=drive.get("name"),
                         ),
                     )
+                    if rank(drive) > feed.rank:
+                        drives[drive["id"]] = replace(feed, editor=user, rank=rank(drive))
     return feeds + [drives[drive_id] for drive_id in sorted(drives)]
 
 
