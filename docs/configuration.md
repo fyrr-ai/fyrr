@@ -66,6 +66,13 @@ different ones.
 All keys but `uri` configure S3 access; with a `file://` URI, `config check`
 refuses each of them, also one that repeats its default.
 
+An S3-compatible service must honor `If-None-Match: *` and `If-Match` on PUT:
+the namespace lease and the serving head are replaced only under these
+conditions. Creating or copying a namespace checks both and fails with
+`conditional_put_unsupported` where one is not honored. A namespace that
+already exists is not checked. Deleting a namespace also needs `If-Match`
+[on DELETE](operations.md#upgrades).
+
 S3 uses explicit credential references or `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY` and optional `AWS_SESSION_TOKEN`. Without static
 credentials, it tries web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` and

@@ -160,6 +160,7 @@ writer_errors! {
     DocumentInvalid => ("document_invalid", false),
     DocumentRevisionMissing => ("document_revision_missing", false),
     ConditionalDeleteUnsupported => ("conditional_delete_unsupported", false),
+    ConditionalPutUnsupported => ("conditional_put_unsupported", false),
     FilterInvalid => ("filter_invalid", false),
     FilterMatchesTooMany => ("filter_matches_too_many", false),
     ExportInvalid => ("export_invalid", false),
@@ -360,6 +361,8 @@ pub enum StorageCause {
     NotFound,
     PermissionDenied,
     Unauthenticated,
+    /// The store does not implement a conditional PUT.
+    NotImplemented,
     Unavailable,
     /// The writer's local scratch space (`TMPDIR`) could not be used.
     Scratch,
@@ -372,6 +375,7 @@ impl StorageCause {
             Self::NotFound => "not_found",
             Self::PermissionDenied => "permission_denied",
             Self::Unauthenticated => "unauthenticated",
+            Self::NotImplemented => "not_implemented",
             Self::Unavailable => "storage_unavailable",
             Self::Scratch => "scratch",
         }

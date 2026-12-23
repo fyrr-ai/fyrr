@@ -54,3 +54,7 @@ why = "take_over and purge reuse the fence version written by the caller instead
 [[expect]]
 match = '^paused delete \| (messages\[0\]: "error: namespace_changed" -> "error: storage_unavailable"|request(s by kind)? GET( ok)? head\.json: 3 -> 2)$'
 why = "removing purge's initial fence re-read shifts the first-batch fence check from GET #5 to GET #4"
+
+[[expect]]
+match = '^(create|paused delete > reuse) \| (request PUT (already_exists|precondition) identity/1-\{hex\}\.json: 0 -> 1|requests by kind PUT identity: 1 -> 3)$'
+why = "creating a namespace on S3 puts its identity twice more, to prove that the store honors If-None-Match and If-Match"
