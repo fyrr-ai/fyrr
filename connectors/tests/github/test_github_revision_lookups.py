@@ -44,19 +44,15 @@ def test_a_new_file_is_looked_up_once(github, index, lookup_only):
     assert len(calls) == (16 if lookup_only else 0)
 
     # Ten files go and four come: each new one is asked for once. The six kept
-    # files are published again, their latest commit having changed.
+    # files are not published again.
     calls.clear()
     moved = {k: v for k, v in files.items() if not k.startswith("docs/note0")}
     github.branch(1, moved | {f"docs/extra{n}.md": f"# Extra {n}" for n in range(4)})
     changes = index.sync()
     ops = sorted(change["op"] for change in changes.values())
     # Only the view lists the files that went.
-    assert ops == ["delete"] * (0 if lookup_only else 10) + ["upsert"] * 10
-    new = sorted(
-        root
-        for root, change in changes.items()
-        if change["op"] == "upsert" and change["metadata"]["title"].startswith("docs/extra")
-    )
+    assert ops == ["delete"] * (0 if lookup_only else 10) + ["upsert"] * 4
+    new = sorted(root for root, change in changes.items() if change["op"] == "upsert")
     asked = [root for call in calls for root in call]
     assert len(set(asked)) == len(asked) and set(new) <= set(asked)
     # Without the view the six kept files are asked for too.

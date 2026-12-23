@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import Iterator
 from dataclasses import replace
+from functools import partial
 
 from .._http import MAX_ENTRIES
 from ..arrow import (
@@ -29,6 +30,7 @@ from ..connector import (
     PrincipalBatch,
     SyncKind,
 )
+from ..consistency import consistent_read
 from ..validate import ContractViolation
 from . import conversation, render
 from .auth import AppAuth
@@ -243,7 +245,11 @@ class GitHub(Connector[Settings, Scope]):
             )
             commit = None
             if item.prose or item.code:
-                commit = self.tree.head(repo, item)
+                # All is read at this commit: a push meanwhile is for the next run. Two answers
+                # in a row must agree on it, as one can come from a replica that is behind.
+                commit = consistent_read(
+                    partial(self.tree.head, repo, item), error="github_branch_unstable"
+                )
                 files = list(self.tree.files(repo, item, commit))
                 current = {ref.root for ref in files}
                 repository_revision = hashlib.sha256(
@@ -253,9 +259,10 @@ class GitHub(Connector[Settings, Scope]):
                 ).hexdigest()[:32]
                 acquired = []
                 for file in files:
-                    stamp = f"{file.blob}:{repository_revision}:{file.commit}"
+                    # Without the commit: a push reads again only the files it changes.
+                    stamp = f"{file.blob}:{repository_revision}"
                     known = self._lookup(file.root)
-                    if known and _stamped(known, stamp):
+                    if _stamped(known, stamp) if known else not file.size:
                         continue
                     try:
                         if file.size > limits.document_max_bytes:
@@ -296,11 +303,7 @@ class GitHub(Connector[Settings, Scope]):
                     repo.verify(self.client)
                     for prepared in acquired:
                         yield from hand(prepared)
-                if (
-                    self.tree.head(repo, item) != commit
-                    or Repository.read(self.client, repo.id) != repo
-                ):
-                    raise ValueError("github_branch_moved_during_read")
+                repo.verify(self.client)
                 for root in list(self.known):
                     if root.startswith(f"github:repo:{item.id}:file:") and root not in current:
                         yield from hand(Delete(root_id=root, source_revision=commit))

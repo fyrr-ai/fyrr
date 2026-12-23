@@ -192,7 +192,8 @@ def test_oversized_aggregate_stops_accumulating_and_continues(github, index):
 
 
 def test_changed_files_request_count(github, index):
-    github.branch(1, {f"file-{number}.md": "Prose." for number in range(10)})
+    files = {f"file-{number}.md": "Prose." for number in range(10)} | {"empty.md": ""}
+    github.branch(1, files)
     index.sync()
     blobs = sum("/git/blobs/" in path for _, path, _ in github.requests)
     commits = sum(path.endswith("/commits") for _, path, _ in github.requests)
@@ -207,6 +208,35 @@ def test_changed_files_request_count(github, index):
     # One commit, the latest, per changed file.
     pages = [params for _, path, params in github.requests if path.endswith("/commits")]
     assert {page["per_page"] for page in pages} == {"1"}
+
+    # A push has only the files it changes read again. One during a run is for the next.
+    github.requests.clear()
+    files |= {"file-3.md": "Changed.", "file-4.md": ""}
+    pushed = github.branch(1, files)
+    github.after(
+        lambda method, path, params: "/git/trees/" in path,
+        lambda: github.branch(1, files | {"file-5.md": "Changed."}),
+    )
+    first, second = index.sync(), index.sync()
+    assert {root: change["op"] for root, change in first.items()} == {
+        file_root("file-3.md"): "upsert",
+        file_root("file-4.md"): "delete",
+    }
+    assert list(second) == [file_root("file-5.md")]
+    assert sum("/git/blobs/" in path for _, path, _ in github.requests) == 3
+
+    # One answer of a replica that is behind does not bring the older files back.
+    newest, github.heads[1, "main"] = github.heads[1, "main"], pushed
+    github.after(
+        lambda method, path, params: "/branches/" in path,
+        lambda: github.heads.update({(1, "main"): newest}),
+    )
+    assert index.sync() == {}
+
+    # The repository's name is in the document of every file.
+    github.repos[1]["full_name"] = "synthetic/renamed"
+    projects = [change["metadata"]["project"] for change in index.sync().values()]
+    assert projects == ["synthetic/renamed"] * 9
 
 
 def test_title_opens_the_first_section_so_it_is_searchable(github, index):
