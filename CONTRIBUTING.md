@@ -397,7 +397,9 @@ the writer's `local storage` rows, and to the reader's rows whose cases run that
 code too: all three for `writer commit`, group commit, its lease, namespace
 create and delete, publication and syncing a source; `reader requests` for
 the writer service, its write API, direct commit and schema checks. Namespace copy selects only the writer's rows. The
-Keycloak directory pull selects `external: keycloak`. The test
+Keycloak directory pull selects `external: keycloak`. A connector that has a row
+(`local: github`, `local: google-drive`, `local: jira`, `local: notion`,
+`local: slack`) selects it. The test
 modules `scripts/ci-cases.json` gives each of
 those rows select that row, and the harness they share
 (`crates/fyrr/tests/dense_path.rs` and `dense_path/harness/`, where every helper

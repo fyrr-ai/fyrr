@@ -5,8 +5,8 @@ Reads changed paths, one per line (`git diff --name-only` output), or with
 `-z` separated by NUL (`git diff --name-only -z`, which leaves paths that are
 not ASCII unquoted), and prints the step name of each selected row, one per
 line, for `scripts/ci --step=...`.
-A path that no pattern names selects nothing, so a change to the docs or the
-connectors selects no row.
+A path that no pattern names selects nothing, so a change to the docs or to a
+connector without a row selects no row.
 
 The map is short on purpose: it names the code whose breakage only full-tier
 rows have caught. The test modules each of those rows runs cases from, as
@@ -154,6 +154,13 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-writer/src/commit.rs", LIFECYCLE),
     ("crates/fyrr-writer/src/commit/group.rs", LIFECYCLE),
     ("crates/fyrr-writer/src/commit/indexes.rs", LIFECYCLE),
+    # The connectors that have a row: only it syncs them through the writer,
+    # publishes and searches.
+    ("connectors/src/fyrr_connectors/github/*", ("local: github",)),
+    ("connectors/src/fyrr_connectors/google_drive/*", ("local: google-drive",)),
+    ("connectors/src/fyrr_connectors/jira/*", ("local: jira",)),
+    ("connectors/src/fyrr_connectors/notion/*", ("local: notion",)),
+    ("connectors/src/fyrr_connectors/slack/*", ("local: slack",)),
 )
 # Changes to the workflow, build action or shard table exercise every row.
 SOURCES += tuple(
