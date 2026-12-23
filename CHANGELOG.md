@@ -1631,6 +1631,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   new secret of a rotated API key continued the earlier secret's cursors. It is
   now `stale_cursor`, as is an HTTP cursor issued by an earlier build. Fetch the
   first page again. Stdio cursors are unchanged.
+- The example provider `markdown-dir` sends a file that was renamed, copied or put
+  back with an older modification time. No content sync sent such a file before, so
+  the text of a renamed one was gone from the index after the next listing.
 - The connector SDK testkit accepts nullable `anyOf` in schemas with secret
   fields. It reports the location of unsupported forms such as other
   `anyOf` branches, `$anchor`, `$dynamicAnchor`, a nested `$id` or a `%` in

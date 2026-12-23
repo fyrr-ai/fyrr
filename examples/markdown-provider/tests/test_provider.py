@@ -3,10 +3,13 @@
 import json
 import os
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from fyrr_connectors import Limits, testkit
+from fyrr_connectors import Limits, SourceContext, testkit
+
+from fyrr_provider_markdown.connector import MarkdownConnector, Scope, Settings
 
 DATA = Path(__file__).parent / "data"
 GOLDEN = Path(__file__).parent / "golden"
@@ -56,6 +59,57 @@ def test_content_resumes_after_its_cursor(root: Path) -> None:
     assert [change["root_id"] for change in resumed.documents[0]["body"]["changes"]] == [
         first.documents[1]["body"]["changes"][0]["root_id"]
     ]
+
+
+def test_a_file_that_keeps_an_older_time_is_sent(root: Path, monkeypatch) -> None:
+    first = testkit.run_sync("markdown-dir", "content", scope={"root": str(root)})
+    cursor = first.documents[-1]["cursor"]["end"]
+    changes = first.documents[0]["body"]["changes"]
+    known = {change["root_id"]: change["source_revision"] for change in changes}
+    context = SourceContext(
+        source_id="docs",
+        permissions="fixed",
+        readers=("grp:testkit",),
+        settings=Settings(batch_size=1),
+        scope=Scope(root=str(root)),
+        limits=testkit.DEFAULT_LIMITS,
+        lookup_revisions=lambda roots: {key: known[key] for key in roots if key in known},
+    )
+    connector = MarkdownConnector(context)
+
+    def sent() -> list[tuple[str, str, str]]:
+        return [
+            (row["op"], row["root_id"], batch.cursor)
+            for batch in connector.content(cursor)
+            for row in batch.changes.to_pylist()
+        ]
+
+    assert sent() == []
+    # A directory is renamed, and an earlier version of a file is put back with its time.
+    (root / "guides").rename(root / "manuals")
+    restored = root / "onboarding.md"
+    restored.write_text("An earlier version.\n", encoding="utf-8")
+    os.utime(restored, (1_759_000_000, 1_759_000_000))
+    assert sent() == [
+        ("upsert", "onboarding.md", cursor),
+        ("upsert", "manuals/restore.md", cursor),
+    ]
+    # Without the lookup of revisions no file before the cursor is read.
+    without = MarkdownConnector(replace(context, lookup_revisions=None))
+    monkeypatch.setattr(without, "_document", None)
+    assert list(without.content(cursor)) == []
+    # A file that is renamed after it was listed does not stop the others.
+    listed = connector._files()
+    with monkeypatch.context() as patch:
+        patch.setattr(connector, "_files", lambda: listed)
+        restored.rename(root / "renamed.md")
+        assert sent() == [("upsert", "manuals/restore.md", cursor)]
+    (root / "renamed.md").rename(restored)
+    # Without text there is something to delete only if fyrr has the document.
+    for path in (restored, root / "manuals" / "restore.md"):
+        path.write_text("", encoding="utf-8")
+        os.utime(path, (1_759_000_000, 1_759_000_000))
+    assert sent() == [("delete", "onboarding.md", cursor)]
 
 
 def _changes(result: testkit.SyncResult) -> list[tuple[str, str, list[str]]]:
