@@ -1676,6 +1676,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   list is read again until two reads agree; if none of four do, the pass fails with
   `github_acl_snapshot_unstable` and the last good grants stay
   ([GitHub](docs/connectors/github.md#permissions)).
+- Permission reads and complete listings of a `github` source no longer ask for each
+  issue and pull request: the repository's list already names them. With some hundred
+  pull requests these reads could use up GitHub's hourly limit and never finish, and
+  nobody could read a source with `permissions = "sync"`. A push while they run no
+  longer makes them fail. A collaborator who joins during a permission read gets access
+  with the next one.
 - A row of a multi-vector attribute counts as its vectors, not as one. A request of several
   queries reserves memory for the rows it may rescore at the longest list a row of the
   attribute has held, which each publication now records (`longest_lists`), where rows of

@@ -39,6 +39,7 @@ def test_an_issue_that_answers_410_is_gone_only_with_issues_on(github, index, is
     for number in (1, 2):
         github.topic(number=number)
     kept, deleted = sorted(index.sync())
+    del github.topics[1, "issue", 2]
     github.fail("/repos/synthetic/repo-1/issues/2", 410, times=1000)
 
     def switch(value):
@@ -67,37 +68,33 @@ def test_an_issue_that_answers_410_is_gone_only_with_issues_on(github, index, is
         assert not github._hooks
 
 
-@pytest.mark.parametrize("path", ["content", "listed", "known"])
-def test_an_issue_that_answers_410_only_while_issues_are_off_stays(github, index, path):
+def test_an_issue_that_answers_410_only_while_issues_are_off_stays(github, index):
     """Issues go off after the last check of the repository and on again right
     after the 410: the check that follows finds them on."""
-    for number in (1, 2):
-        github.topic(number=number)
-    roots = set(index.sync())
-    if path == "listed":
-        index.revisions.clear()
-    # A known issue is read again after the listing found it gone.
-    github.fail("/repos/synthetic/repo-1/issues/2", 410, times=3 if path == "known" else 1)
-    if path == "content":
-        assert index.sync() == {}
-    else:
-        assert index.listing() == roots
+    github.topic()
+    index.sync()
+    github.fail("/repos/synthetic/repo-1/issues/1", 410, times=1)
+    assert index.sync() == {}
 
 
-def test_changed_branch_never_completes(github, index):
+@pytest.mark.parametrize(("during", "seen"), [("/branches/", True), ("/git/trees/", False)])
+def test_a_push_during_a_listing_is_for_the_next(github, index, during, seen):
+    """One right after the first answer about the branch shows in the second."""
     github.branch(1, {"old.md": "Old."})
+    before = index.listing()
     github.after(
-        lambda method, path, params: "/git/trees/" in path,
+        lambda method, path, params: during in path,
         lambda: github.branch(1, {"new.md": "New."}),
     )
-    with pytest.raises(ValueError, match="branch_moved"):
-        list(index.run("reconcile"))
+    assert (index.listing() != before) == seen
+    assert not index.listing() & before
 
 
-def test_changed_repository_locator_never_completes(github, index):
+@pytest.mark.parametrize("during", ["/repo-1/issues", "/git/trees/"])
+def test_changed_repository_locator_never_completes(github, index, during):
     github.topic()
     github.after(
-        lambda method, path, params: path.endswith("/issues"),
+        lambda method, path, params: during in path,
         lambda: github.repos[1].update(full_name="synthetic/renamed"),
     )
     with pytest.raises((ApiError, ValueError)):
@@ -168,10 +165,12 @@ def test_fetched_comment_parent_is_verified(github, index, monkeypatch):
         index.sync()
 
 
-def test_offset_race_does_not_delete_missing_published_issue(github, index, monkeypatch):
+@pytest.mark.parametrize("gone", [0, 1])
+def test_offset_race_does_not_delete_missing_published_issue(github, index, monkeypatch, gone):
     for ordinal in range(1, 5):
         github.topic(number=ordinal)
     original_roots = set(index.sync())
+    github.fail("/repos/synthetic/repo-1/issues/2", 410, times=gone)
     original = github._answer
 
     def answer(method, path, params):

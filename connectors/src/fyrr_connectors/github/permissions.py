@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import chain
 
 from .._http import MAX_ENTRIES
 from ..connector import SourceUser
@@ -19,12 +20,18 @@ def container(repo_id: int) -> str:
     return f"github:repo:{repo_id}"
 
 
-def collaborators(client: Client, repo: Repository) -> dict[int, bool]:
+def collaborators(
+    client: Client, repo: Repository, before: dict[int, bool] | None = None
+) -> dict[int, bool]:
     """Whether each listed collaborator may read `repo`, from every page. The
     list is paged by offset: a change between two pages shifts it, so a single
     read can keep an entry that is gone and miss one that is there. Two
     complete reads in a row that agree are taken; `github_acl_snapshot_unstable`
-    if none do within `COLLABORATOR_READS`."""
+    if none do within `COLLABORATOR_READS`.
+
+    `before` is the answer from before the repository's documents were listed. A
+    read that agrees with it is taken, and who may not read in it may not now: a
+    document can have left the repository before they joined."""
 
     def read() -> dict[int, bool]:
         effective: dict[int, bool] = {}
@@ -48,7 +55,15 @@ def collaborators(client: Client, repo: Repository) -> dict[int, bool]:
                 effective[user_id] = kind == "User" and permissions["pull"]
         return effective
 
-    return consistent_read(read, attempts=COLLABORATOR_READS, error="github_acl_snapshot_unstable")
+    known = [] if before is None else [before]
+    effective = consistent_read(
+        chain(known, iter(read, None)).__next__,
+        attempts=len(known) + COLLABORATOR_READS,
+        error="github_acl_snapshot_unstable",
+    )
+    if before is None:
+        return effective
+    return {user: allowed and before.get(user, False) for user, allowed in effective.items()}
 
 
 @dataclass(frozen=True)
@@ -57,14 +72,19 @@ class AccessSnapshot:
     users: tuple[SourceUser, ...]
 
     @classmethod
-    def read(cls, client: Client, repos: dict[int, Repository]) -> AccessSnapshot:
+    def read(
+        cls,
+        client: Client,
+        repos: dict[int, Repository],
+        before: dict[int, dict[int, bool]] | None = None,
+    ) -> AccessSnapshot:
         grants: dict[int, tuple[str, ...]] = {}
         humans: set[int] = set()
         count = 0
         for repo_id, repo in repos.items():
             if repo.visibility != "private":
                 raise ValueError("github_sync_private_only")
-            effective = collaborators(client, repo)
+            effective = collaborators(client, repo, before[repo_id] if before else None)
             count += len(effective)
             if count > MAX_ENTRIES:
                 raise ValueError("github_acl_snapshot_limit")

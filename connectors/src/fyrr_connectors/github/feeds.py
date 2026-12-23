@@ -216,25 +216,29 @@ class Cursor:
         return text
 
 
+def listed(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
+    """The issues and pull requests the scope takes, as the feed lists them, oldest update first."""
+    if not (scope.issues or scope.pull_requests):
+        return
+    params: dict[str, Any] = {"state": "all", "sort": "updated", "direction": "asc"}
+    if bound := instant(since):
+        params["since"] = (bound - timedelta(hours=1)).isoformat()
+    for entries in client.updated(repo.path + "/issues", params, repository=repo.id):
+        repo.verify(client)
+        for entry in entries:
+            if scope.pull_requests if "pull_request" in entry else scope.issues:
+                yield entry
+
+
 def conversations(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
-    bound = instant(since)
-    overlap = (bound - timedelta(hours=1)).isoformat() if bound else None
-    if scope.issues or scope.pull_requests:
-        params: dict[str, Any] = {"state": "all", "sort": "updated", "direction": "asc"}
-        if overlap:
-            params["since"] = overlap
-        for entries in client.updated(repo.path + "/issues", params, repository=repo.id):
+    for entry in listed(client, repo, scope, since):
+        ordinal = number(entry.get("number"))
+        if "pull_request" in entry:
+            parent = client.get(repo.path + f"/pulls/{ordinal}")
             repo.verify(client)
-            for entry in entries:
-                if "pull_request" not in entry and scope.issues:
-                    yield ConversationRef(
-                        repo.id, FeedKind.ISSUE, object_id(entry), number(entry.get("number"))
-                    )
-                elif "pull_request" in entry and scope.pull_requests:
-                    ordinal = number(entry.get("number"))
-                    parent = client.get(repo.path + f"/pulls/{ordinal}")
-                    repo.verify(client)
-                    yield ConversationRef(repo.id, FeedKind.PR, object_id(parent), ordinal)
+            yield ConversationRef(repo.id, FeedKind.PR, object_id(parent), ordinal)
+        else:
+            yield ConversationRef(repo.id, FeedKind.ISSUE, object_id(entry), ordinal)
 
 
 def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
