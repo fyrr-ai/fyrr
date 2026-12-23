@@ -1,5 +1,6 @@
 """Approved public/private mapping, identity evidence and atomic failure paths."""
 
+import itertools
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -122,7 +123,7 @@ def test_late_snapshot_failure_yields_no_batch(slack, slack_index, kind, method)
 
 
 @pytest.mark.parametrize("error", ["channel_not_found", "not_in_channel"])
-@pytest.mark.parametrize("phase", ["acl", "listing"])
+@pytest.mark.parametrize("phase", ["members", "last read"])
 def test_authoritative_published_channel_loss_empties_grant_and_keeps_other_channel(
     slack, slack_index, error, phase
 ):
@@ -130,19 +131,55 @@ def test_authoritative_published_channel_loss_empties_grant_and_keeps_other_chan
     slack.channel("C002", "other")
     slack.post("C002", seconds=400)
     published = slack_index.sync()
-    slack_index.mode = "sync"
-    trigger = "users.list" if phase == "acl" else "conversations.members"
-    slack.after(
-        lambda name, params: name == trigger and (phase == "acl" or params["channel"] == "C002"),
-        lambda: slack.fail(
-            "conversations.members" if phase == "acl" else "conversations.history", error
-        ),
-    )
+
+    def lost():
+        slack.fail("conversations.members" if phase == "members" else "conversations.info", error)
+
+    def after_c002():
+        slack.after(lambda name, params: name == "conversations.info", lost)
+
+    if phase == "members":
+        slack.after(lambda name, params: name == "users.list", lost)
+    else:
+        slack.after(
+            lambda name, params: params.get("channel") == "C002" and "limit" in params, after_c002
+        )
     result = grants(slack_index)
     assert result[CONTAINER].readers == ()
     assert result["slack:T001:channel:C002"].readers == (GROUP,)
     del slack.channels["C001"]
     assert slack_index.listing() == {key for key in published if ":C002:" in key}
+
+
+@pytest.mark.parametrize(
+    ("method", "opened"),
+    [("conversations.history", 2), ("conversations.info", 2), ("conversations.info", 4)],
+)
+def test_a_channel_lost_during_a_listing_leaves_it(slack, slack_index, method, opened):
+    """Its history, the check after the first pass or the one after the second answers that it
+    is gone; the reads that follow show it again."""
+    slack.post()
+    slack.channel("C002", "other")
+    slack.post("C002", seconds=400)
+    published = slack_index.sync()
+    count = itertools.count(1)
+    slack.after(
+        lambda name, _: name == "conversations.info" and next(count) == opened,
+        lambda: slack.fail(method, "channel_not_found"),
+    )
+    assert slack_index.listing() == {key for key in published if ":C002:" in key}
+
+
+def test_a_listing_needs_two_passes_that_agree(slack, slack_index):
+    """The first pass does not show a message that Slack still has."""
+    message = slack.post()
+    slack_index.sync()
+    slack.remove("C001", message["ts"])
+    slack.after(
+        lambda name, _: name == "conversations.history",
+        lambda: slack.messages["C001"].append(message),
+    )
+    assert slack_index.listing() == slack_index.revisions.keys()
 
 
 @pytest.mark.parametrize(
@@ -253,6 +290,22 @@ def test_a_channel_lost_before_its_content_loses_the_grant_it_already_had(slack,
     slack.channels["C002"] = lost
     slack.set_members("C002", ["U002"])
     assert readers() == ("usr:slack.com:T001:U002",)
+
+
+def test_a_channel_that_changes_during_a_permission_read_fails_it(slack, slack_index):
+    slack.post()
+    slack_index.sync()
+    slack_index.mode = "sync"
+
+    def private():
+        slack.channels["C001"]["is_private"] = True
+
+    slack.after(
+        lambda method, params: method == "conversations.members",
+        lambda: slack.after(lambda method, params: method == "conversations.info", private),
+    )
+    with pytest.raises(ValueError, match="changed_during"):
+        list(slack_index.run("permissions"))
 
 
 def test_new_unavailable_channel_is_configuration_error(slack, slack_index):
@@ -510,15 +563,18 @@ def test_permission_read_splits_at_the_writer_row_bound(slack, slack_index, wind
     slack.page_size = 1000
     for number in range(windows):
         slack.post(text=f"Window {number}.", seconds=400)
-    result = _kit(slack_index, "permissions")
-    bodies = [document["body"] for document in result.documents]
-    assert len(bodies) == parts
-    assert max(len(body["documents"]) + len(body["container_grants"]) for body in bodies) <= 256
-    roots = [document["root_id"] for body in bodies for document in body["documents"]]
-    assert len(roots) == len(set(roots)) == windows
-    assert sum(len(body["container_grants"]) for body in bodies) == 1
-    cursors = [document["cursor"]["end"] for document in result.documents]
-    assert len(set(cursors)) == parts and result.cursor == cursors[-1]
+    slack_index.sync()
+    slack_index.mode = "sync"
+    slack_index.limits = replace(slack_index.limits, max_rows=256, max_bytes=204_800)
+    slack.requests.clear()
+    batches = list(slack_index.run("permissions"))
+    assert not [method for method, _ in slack.requests if method.endswith(("history", "replies"))]
+    assert len(batches) == parts
+    assert max(len(batch.documents) + len(batch.container_grants) for batch in batches) <= 256
+    roots = [document.root_id for batch in batches for document in batch.documents]
+    assert sorted(roots) == sorted(slack_index.published) and len(roots) == windows
+    assert sum(len(batch.container_grants) for batch in batches) == 1
+    assert len({batch.cursor for batch in batches}) == parts
 
 
 def test_a_workspace_group_that_fits_only_as_the_final_part_is_yielded(slack, slack_index):
@@ -538,67 +594,3 @@ def test_a_workspace_group_that_fits_only_as_the_final_part_is_yielded(slack, sl
     slack_index.limits = replace(slack_index.limits, max_bytes=exact - 1)
     with pytest.raises(ContractViolation, match="max_bytes"):
         list(slack_index.run("members"))
-
-
-def _unavailable_between_threads(slack, change=lambda: None):
-    """`conversations.info` answers `not_in_channel` from right after the
-    first thread's last read until the second thread is read; `change` runs
-    when it starts."""
-    reads = []
-    state = {"out": False}
-    original = slack._answer
-
-    def answer(method, params):
-        if state["out"] and method == "conversations.info":
-            return {"ok": False, "error": "not_in_channel"}
-        return original(method, params)
-
-    def first_thread_done(method, params):
-        if method == "conversations.history" and params["oldest"] == params["latest"]:
-            reads.append(params["oldest"])
-            return len(reads) == 2
-        return False
-
-    def start():
-        state["out"] = True
-        change()
-
-    slack._answer = answer
-    slack.after(first_thread_done, start)
-    slack.after(
-        lambda method, params: method == "conversations.replies" and state["out"],
-        lambda: state.update(out=False),
-    )
-
-
-def _private_channel_with_two_threads(slack, slack_index):
-    slack.user("U002")
-    slack.channels["C001"]["is_private"] = True
-    slack.members["C001"] = ["U001", "U002"]
-    for _ in range(2):
-        parent = slack.post(seconds=400)
-        slack.post(text="Reply.", thread=parent["ts"])
-    slack_index.mode = "sync"
-    slack_index.sync()
-
-
-def test_a_member_removed_while_the_channel_is_unavailable_between_threads_is_no_reader(
-    slack, slack_index
-):
-    """A member leaves the private channel while it answers `not_in_channel`
-    between two thread reads. The channel read after the first thread sees
-    it: the permission read hands over no reader that left."""
-    _private_channel_with_two_threads(slack, slack_index)
-    _unavailable_between_threads(slack, lambda: slack.members["C001"].remove("U002"))
-    readers = grants(slack_index)[CONTAINER].readers
-    assert "usr:slack.com:T001:U002" not in readers
-
-
-def test_a_channel_unavailable_between_threads_lists_none_of_its_roots(slack, slack_index):
-    """The channel answers `not_in_channel` between two thread reads of a
-    listing: the channel read after the first thread sees it, and the listing
-    names none of the channel's roots."""
-    _private_channel_with_two_threads(slack, slack_index)
-    _unavailable_between_threads(slack)
-    parts = list(slack_index.run("reconcile"))
-    assert not any(":C001:" in key for part in parts for key in part.root_ids)

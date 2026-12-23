@@ -1613,13 +1613,18 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   than about an hour for up to 12 hours, and no longer publishes parts of
   a conversation twice if it has more than 32 channels. The first reply to
   a message that is in no document, such as one of a bot with `bots = false`, is
-  now found however late it comes, [usually in half a day, with 64 channels in
+  now found also when it comes late, [usually in half a day, with 64 channels in
   about a day](docs/connectors/slack.md#documents).
 - A content sync of a `slack` source reads a thread when it
   [shows something new](docs/connectors/slack.md#documents), and not each time.
   A channel with several hundred threads after its last other message, such as
   those of a bot, took all of `--timeout` in every sync, and old edits and
   deletions were no longer found.
+- Permission reads and listings of a `slack` source
+  [no longer read every thread](docs/connectors/slack.md#permissions). With
+  several hundred threads they never fit into `--timeout`, so with
+  `permissions = "sync"` no document could be read, and changes of access and
+  deleted messages never arrived.
 - If the configuration changes a source to `fixed` or removes it without
   retirement, its stored member and permission reads stop granting access
   at the next commit that applies the configuration or publication of a

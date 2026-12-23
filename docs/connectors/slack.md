@@ -97,6 +97,12 @@ include_shared = false                   # Slack Connect / shared channels; fixe
   `include_shared`) reads only the added channels in full. The name of an added
   or removed channel, where a message mentions it, follows with the rotation.
   Changing `bots` reads every channel again.
+- The listing reads only the history of each channel, at least twice, with one
+  request for 100 messages each time. It removes a window of which no message is
+  left, and a thread whose parent is gone. A document that is empty for another
+  reason follows with the rotation: a thread that lost its only text with its
+  last reply, or the last reply of a person below a message of a bot while other
+  replies remain.
 - An archived channel stays readable. A channel the token can no longer
   open (`channel_not_found`, `not_in_channel`) leaves the scope: its grants
   are emptied and its documents removed at the next complete listing.
@@ -120,6 +126,9 @@ include_shared = false                   # Slack Connect / shared channels; fixe
 ## Permissions
 
 Permission snapshots are reused within a run; see [source revocation timing](../security.md#source-polling).
+A permission read takes a few requests for each channel and none for its
+messages. It covers the documents that a content sync has handed over by then;
+nobody can read a later one until the next permission read.
 
 Under `sync`:
 
