@@ -516,7 +516,7 @@ async fn probe_old_files(
     Ok((probed, overflow))
 }
 
-/// A bounded, conservative warning, with no source/document identifiers or counts.
+/// A conservative warning, bounded in time, with no source/document identifiers or counts.
 pub(crate) async fn purge_warnings(
     config: &Config,
     head: &ServingHead,

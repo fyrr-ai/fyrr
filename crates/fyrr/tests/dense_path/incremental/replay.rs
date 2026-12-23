@@ -542,6 +542,8 @@ async fn incremental_maintenance_purges_no_document_that_waits_for_its_rights_on
         let mut change = content(id, 5);
         change["permission_revision"] = json!("fyrr:require-proof:v1");
         change["texts"] = json!(vec!["fixture document 2"; 32]);
+        // Each section needs a location of its own, which the provider gives with these.
+        change["section_readers"] = json!(vec![false; 32]);
         change
     };
     run.content(json!([
