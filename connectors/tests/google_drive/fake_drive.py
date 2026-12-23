@@ -151,10 +151,9 @@ class FakeDrive:
             """`source`: the folder or drive the grant is inherited from, if any."""
             entry = found.setdefault(grant["id"], {**grant, "permissionDetails": []})
             entry["role"] = max(entry["role"], grant["role"], key=ROLES.index)
-            detail = (
-                {"inherited": True, "inheritedFrom": source} if source else {"inherited": False}
-            )
-            entry["permissionDetails"].append(detail)
+            kind = "member" if source and source == file["drive"] else "file"
+            detail = {"permissionType": kind, "inherited": bool(source), "inheritedFrom": source}
+            entry["permissionDetails"].append({k: v for k, v in detail.items() if v is not None})
 
         limited, item = False, file
         for inherited in (False, *[True] * 50):
@@ -412,7 +411,10 @@ class FakeDrive:
                 if not admin and subject not in self.drives[item]["members"]:
                     return 404, _error("notFound")
                 listed = [
-                    {**grant, "permissionDetails": [{"inherited": False}]}
+                    {
+                        **grant,
+                        "permissionDetails": [{"permissionType": "member", "inherited": False}],
+                    }
                     for grant in self.drives[item]["grants"]
                 ]
             elif file is not None and self._visible(subject, file):
@@ -422,7 +424,7 @@ class FakeDrive:
             else:
                 return 404, _error("notFound")
             page, following = self._page(listed, params)
-            body = {"permissions": page}
+            body = {"permissions": _asked(page, fields)}
         elif path.endswith("/export") or (
             path.startswith("files/")
             and params.get("alt") == "media"
@@ -456,6 +458,16 @@ class FakeDrive:
             "removed": False,
             "file": self._resource(subject, file, fields),
         }
+
+
+def _asked(value: Any, fields: str) -> Any:
+    """What the names in `fields` leave of an answer."""
+    if isinstance(value, list):
+        return [_asked(item, fields) for item in value]
+    if isinstance(value, dict):
+        names = re.findall(r"\w+", fields)
+        return {name: _asked(value[name], fields) for name in names if name in value}
+    return value
 
 
 def _error(reason: str, location: str = "") -> dict[str, Any]:

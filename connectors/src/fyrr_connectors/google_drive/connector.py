@@ -407,7 +407,7 @@ class GoogleDrive(Connector[Settings, Scope]):
         ]
         for feed in feeds:
             if feed.drive_id is not None:
-                members = acl.drive_permissions(self, feed.drive_id)
+                members = acl.drive_members(self, feed.drive_id)
                 drives[feed.drive_id] = frozenset(member["id"] for member in members)
                 tokens, _ = readers(members)
                 state.follow(feed, bool(members))

@@ -128,7 +128,7 @@ the first editor, and then as the user who reads the drive:
 
 - A file whose list is refused to both has no readers. With only viewers in
   scope that is every file that is new or changes. With an editor it is a file
-  in a folder with limited access that both can only view. A file that does not
+  in a folder with limited access that neither can edit. A file that does not
   change keeps the readers last read.
 - Once a manager or another editor is in scope, the next permission pass reads
   the whole drive again, with a request for each file, and the files return.

@@ -10,11 +10,18 @@ from fake_drive import ADMIN, FOLDER, SLIDES, FakeDrive
 
 from fyrr_connectors import EmailVerification, SourceGroup, SourceUser, testkit
 from fyrr_connectors.google_drive.client import ApiError
-from fyrr_connectors.google_drive.permissions import principals, reader, readers, revision
+from fyrr_connectors.google_drive.permissions import (
+    elsewhere,
+    principals,
+    reader,
+    readers,
+    revision,
+)
 from fyrr_connectors.validate import ContractViolation
 
 GOLDEN = Path(__file__).parent / "golden"
 CAROL = "carol@example.com"
+UNREAD = "fyrr:require-proof:v1"
 
 
 def _p(kind: str, principal: str | None = None, **more: object) -> dict:
@@ -92,6 +99,9 @@ def test_shared_drive_members_stay_off_the_rows() -> None:
         False,
     )
     assert readers([member, guest]) == ([f"usr:{ALICE}", f"usr:{CAROL}"], False)
+    # That a member's origin is not stated is no sign that the file left the drive.
+    unstated["permissionDetails"] = [{"permissionType": "member", "inherited": True}]
+    assert not elsewhere([member, unstated, guest, from_folder], "drive-eng")
     assert revision(["b", "a"], ["d"]) == revision(["a", "b"], ["d"]) != revision(["a", "b"])
 
 
@@ -304,7 +314,7 @@ def test_an_editor_is_asked_who_may_read_a_shared_drives_files(
     drive.unshare("private", f"p-{BOB}")
     documents, grants = index.permissions()
     assert _state(documents) == {"doc": ([], []), "private": ([f"usr:{ALICE}"], [])}
-    assert documents["doc"].permission_revision == "fyrr:require-proof:v1"
+    assert documents["doc"].permission_revision == UNREAD
     assert grants == {}
     assert index.permissions() == ({}, {}), "nobody else can tell: it is not asked for again"
     # An editor comes back. No file reports it: the drive is listed again.
@@ -395,10 +405,13 @@ def test_another_organizations_drive_has_no_members(drive: FakeDrive, index: Ind
 
     drive.drives["drive-partner"]["foreign"] = True
     drive.touch("doc")
+    drive.touch("quiet")
     drive.leave("drive-eng", f"p-{ALICE}")
     drive.requests.clear()
     documents, grants = index.permissions()
-    assert _state(documents) == {"doc": ([f"usr:{CAROL}"], [])}
+    assert _state(documents) == {"doc": ([f"usr:{CAROL}"], []), "quiet": ([], [])}
+    unknown = {name for name in here if documents[name].permission_revision == UNREAD}
+    assert unknown == {"quiet"}, "its text waits for the members"
     assert {drive_id: list(grant.readers) for drive_id, grant in grants.items()} == {
         "drive-eng": [f"usr:{BOB}"],
         "drive-partner": [],
@@ -415,6 +428,21 @@ def test_another_organizations_drive_has_no_members(drive: FakeDrive, index: Ind
     documents, grants = index.permissions()
     assert _state(documents) == here
     assert list(grants["drive-partner"].readers) == members
+
+    # In the middle of a pass a refusal of the members does not hide what they read.
+    drive.drives["drive-supplier"]["foreign"] = False
+
+    def refuse() -> None:
+        drive.leave("drive-partner", "p-boss@partner.example")
+        drive.drives["drive-partner"]["foreign"] = True
+
+    drive.touch("doc")
+    drive.after(
+        lambda path, params: path.endswith("/changes") and "driveId" in params,
+        refuse,
+    )
+    with pytest.raises(ApiError, match="drive_api_404_"):
+        index.permissions()
 
 
 def test_long_and_cut_permission_lists_are_read_to_the_end(drive: FakeDrive, index: Index) -> None:

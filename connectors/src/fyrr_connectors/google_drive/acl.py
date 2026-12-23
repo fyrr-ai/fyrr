@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from ..connector import DocumentPermission
 from .client import ApiError
 from .feeds import CAPABILITIES, MANAGER, PAGE_SIZE, Feed, rank
-from .permissions import PERMISSION_FIELDS, readers, revision
+from .permissions import PERMISSION_FIELDS, elsewhere, readers, revision
 
 if TYPE_CHECKING:
     from .connector import GoogleDrive
@@ -34,12 +34,14 @@ def listed_permissions(
 
 
 def drive_permissions(connector: GoogleDrive, drive_id: str) -> list[dict[str, Any]]:
+    return listed_permissions(connector, connector._admin, drive_id, useDomainAdminAccess="true")
+
+
+def drive_members(connector: GoogleDrive, drive_id: str) -> list[dict[str, Any]]:
     """The drive's members, read as the administrator; none for a drive of
     another organization, whose members its own administrator alone may read."""
     try:
-        return listed_permissions(
-            connector, connector._admin, drive_id, useDomainAdminAccess="true"
-        )
+        return drive_permissions(connector, drive_id)
     except ApiError as error:
         if error.transient or error.status not in (403, 404):
             raise
@@ -69,7 +71,11 @@ def file_permissions(
     refused = False
     for user in feed.users:
         try:
-            return listed_permissions(connector, user, file_id)
+            listed = listed_permissions(connector, user, file_id)
+            # Of a file that left the drive since the change was read, the editor may
+            # know more than the feed's user: only what that one is told counts.
+            if user == feed.subject or not elsewhere(listed, feed.drive_id):
+                return listed
         except ApiError as error:
             refused = error.status == 403 and error.reason == "insufficientFilePermissions"
             if error.transient or not (error.status == 404 or (refused and feed.drive_id)):
@@ -115,9 +121,11 @@ def document_permission(
     # The list states the inheritance; a folder above may still cut it.
     inherits = inherits and not connector._folders.limited(feed, file)
     containers = [feed.drive_id] if inherits and feed.drive_id else []
+    # While the drive's members are unknown, so is that nobody may read the file.
+    unknown = drive is not None and not drive and not tokens
     return DocumentPermission(
         root_id=file["id"],
-        permission_revision=revision(tokens, containers),
+        permission_revision=UNREAD if unknown else revision(tokens, containers),
         readers=tokens,
         containers=containers,
     )
