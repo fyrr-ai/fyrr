@@ -34,8 +34,7 @@ def _page_id(page, book: int) -> int:
 
 
 def _published_pages(api, book: int) -> Iterator[int]:
-    offset = previous = 0
-    total = None
+    offset = previous = total = 0
     while True:
         params = {"filter[book_id]": book, "sort": "+id", "count": _COUNT, "offset": offset}
         result, headers = api.get_with_headers("/api/pages", params=params)
@@ -49,16 +48,16 @@ def _published_pages(api, book: int) -> Iterator[int]:
         ):
             raise error
         rows = entries(result.get("data"), error)
-        if total is None:
-            total = result["total"]
         offset += len(rows)
+        # A new page has the highest ID, so it joins at the end.
         if (
-            result["total"] != total
-            or offset > total
+            result["total"] < total
+            or offset > result["total"]
             or len(rows) > _COUNT
-            or (not rows and offset < total)
+            or (not rows and offset < result["total"])
         ):
             raise error
+        total = result["total"]
         for row in rows:
             identity = _page_id(row, book)
             if identity <= previous:

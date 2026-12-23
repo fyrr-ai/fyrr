@@ -22,7 +22,6 @@ USERS = {
 PARAMETERS = {"sysparm_query", "sysparm_fields", "sysparm_exclude_reference_link"} | {
     "sysparm_suppress_pagination_header",
     "sysparm_limit",
-    "sysparm_offset",
 }
 PUBLISHED = (
     rf"kb_knowledge_base={BASE}\^active=true\^workflow_state=published"
@@ -76,7 +75,6 @@ def fixture(work, marker):
             or query.keys() != PARAMETERS
             or query["sysparm_exclude_reference_link"] != "true"
             or query["sysparm_suppress_pagination_header"] != "true"
-            or query["sysparm_offset"] != "0"
         ):
             return 400, {"error": {"message": "Invalid request"}, "status": "failure"}
         # The service ignores unknown fields.

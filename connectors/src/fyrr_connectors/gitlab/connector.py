@@ -1,5 +1,6 @@
 """GitLab project issues and merge requests for fixed or project readers."""
 
+import re
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from urllib.parse import parse_qs, urlsplit
@@ -69,15 +70,25 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
         params["per_page"] = str(PER_PAGE)
         page = 1
         seen: set[int] = set()
-        totals: dict[str, str] = {}
+        totals: dict[str, int] = {}
+        # New issues and merge requests join at the end. Members have no such order.
+        grows = params.get("order_by") == "created_at"
         while True:
             data, headers = client.get_with_headers(path, params={**params, "page": page})
             items = _http.entries(data, ValueError("gitlab_response_invalid"))
             more = _has_next(headers, self.context.settings.api_endpoint, path, page, len(items))
             # Large feeds omit the totals. Check any supplied counts before completion.
             for key in ("X-Total", "X-Total-Pages"):
-                if key in headers and totals.setdefault(key, headers[key]) != headers[key]:
+                if key not in headers:
+                    continue
+                value = headers[key]
+                if not re.fullmatch(r"[0-9]{1,6}", value):
                     raise ValueError("gitlab_paging_invalid")
+                total = int(value)
+                before = totals.setdefault(key, total)
+                if total < before or (total > before and not grows):
+                    raise ValueError("gitlab_paging_invalid")
+                totals[key] = total
             # Reject overlaps even when one copy was filtered out as confidential.
             for item in items:
                 identity = item.get("id")
@@ -94,11 +105,8 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                 break
             page += 1
         count = len(seen)
-        pages = (str(page),) if count else ("0", "1")
-        if (
-            totals.get("X-Total", str(count)) != str(count)
-            or totals.get("X-Total-Pages", str(page)) not in pages
-        ):
+        pages = (page,) if count else (0, 1)
+        if totals.get("X-Total", count) != count or totals.get("X-Total-Pages", page) not in pages:
             raise ValueError("gitlab_paging_invalid")
 
     def _document(self, item, feed: str) -> Document | None:

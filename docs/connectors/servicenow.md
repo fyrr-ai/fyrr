@@ -90,8 +90,11 @@ on or after the UTC date at the start of the scan. The connector checks
 these values again on every returned row. The date filter excludes empty
 dates. A returned row with a missing or inconsistent date fails the scan.
 
-Pages contain up to 100 rows in ascending `sys_id` order. Each page must
-match the same `X-Total-Count`. ServiceNow applies the page limit before
+Pages contain up to 100 rows in ascending `sys_id` order. Each request asks
+for the rows after the last `sys_id`, so records that join during the scan
+do not fail it. Each page must match its own `X-Total-Count`, and a total
+that shrinks fails the scan.
+ServiceNow applies the page limit before
 checking ACLs, so a short page can indicate inaccessible records. Such a
 gap fails the scan. The response limit is
 16 MiB per request. A scan allows up to 10,000 requests including retries.

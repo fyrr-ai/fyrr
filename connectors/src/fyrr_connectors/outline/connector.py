@@ -56,7 +56,7 @@ def _document(row, collection: str, origin: str) -> Document:
     )
 
 
-def _page(result, offset: int, total: int | None) -> tuple[list, int]:
+def _page(result, offset: int, total: int | None, grows: bool) -> tuple[list, int]:
     if (
         not isinstance(result, dict)
         or result.get("ok") is not True
@@ -74,7 +74,7 @@ def _page(result, offset: int, total: int | None) -> tuple[list, int]:
         or page["offset"] != offset
         or page["limit"] != _LIMIT
         or not 0 <= page["total"] <= _http.MAX_ENTRIES
-        or (total is not None and page["total"] != total)
+        or (total is not None and (page["total"] < total or (page["total"] > total and not grows)))
         or len(rows) != min(_LIMIT, page["total"] - offset)
     ):
         raise error
@@ -85,9 +85,11 @@ def _rows(client, path: str, **filters) -> Iterator[dict]:
     # Outline supplies nextPath even on the last page. Repeat filters locally.
     offset = 0
     total = None
+    # New documents join at the end. The users of a document have no such order.
+    grows = filters.get("sort") == "createdAt"
     while total is None or offset < total:
         result = client.post_read(path, json={**filters, "limit": _LIMIT, "offset": offset})
-        rows, total = _page(result, offset, total)
+        rows, total = _page(result, offset, total, grows)
         yield from rows
         offset += len(rows)
 
