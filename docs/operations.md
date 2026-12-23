@@ -282,7 +282,10 @@ before continuing. A large revoke
 therefore needs multiple publications; permission changes are drained
 between steps.
 A document that is new or returns after a delete has no readers until a
-permissions read names them. When maintenance removes its text before, it is
+permissions read names them. Maintenance keeps its text until then. It removes
+the text of a document that a permissions read left without readers. When a
+later one names readers again, most connectors send the text again on their
+own. `google-drive` and `notion` read only what changed: there the document is
 served again after its next change or `fyrr writer sync --full` of the source's
 content.
 
