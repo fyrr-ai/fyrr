@@ -55,6 +55,12 @@ spec:
             # kubelet restarts it, so there is no liveness probe.
             periodSeconds: 10
             timeoutSeconds: 5
+          # The Service still sends new connections to a pod that is told to stop
+          # until every node has dropped it. The image has no shell to exec.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           {{- with .Values.reader.resources }}
           resources:
             {{- toYaml . | nindent 12 }}

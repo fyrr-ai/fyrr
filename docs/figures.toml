@@ -409,7 +409,7 @@ doc = "docs/deployment.md"
 texts = [
   "complete method prefix within 200 ms or 256 rejection responses are already in flight",
   "each probe, every 10 s, answers from the head",
-  "drains its requests for up to 302 s, within a grace period of 305 s",
+  "takes connections for 5 s more, because nodes still send it some, then drains its requests for up to 302 s, within a grace period of 310 s",
   "`writer.commit.coalescing_timer` (60 s).",
 ]
 

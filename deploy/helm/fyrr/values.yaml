@@ -65,9 +65,11 @@ reader:
   # The readers' private mirror, an emptyDir the pod loses with itself.
   # Keep sizeLimit above reader.mirror_max_bytes.
   mirrorSizeLimit: 10Gi
-  # On SIGTERM a reader drains its requests for up to DRAIN_TIMEOUT (302 s,
-  # crates/fyrr-reader/src/http.rs): a request may ask for 300 s.
-  terminationGracePeriodSeconds: 305
+  # A pod that stops takes connections for 5 s more (preStop). On SIGTERM a reader
+  # then drains its requests for up to DRAIN_TIMEOUT (302 s,
+  # crates/fyrr-reader/src/listener.rs): a request may ask for 300 s. Kubernetes
+  # refuses a period shorter than the hook.
+  terminationGracePeriodSeconds: 310
   # Keep a memory limit above reader.memory_max_bytes, which the reader takes from config, not the cgroup.
   resources: {}
 
