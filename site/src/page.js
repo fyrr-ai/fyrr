@@ -77,6 +77,20 @@
     setTimeout(startHero, 1200);
   } else requestAnimationFrame(startHero);
 
+  /* ---------- the three steps appear as you scroll; the page's styles say how ---------- */
+  var story = document.getElementById('how');
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    var still = story.querySelector('.still'), boxes = story.querySelectorAll('.steps li');
+    var follow = function () {
+      story.style.setProperty('--go', still.getBoundingClientRect().top - still.parentNode.getBoundingClientRect().top);
+      boxes.forEach(function (el) { if (el.getBoundingClientRect().top < innerHeight * .85) el.classList.add('on'); });
+    };
+    story.classList.add('live');
+    follow();
+    addEventListener('scroll', follow, { passive: true });
+    addEventListener('resize', follow);
+  }
+
   /* ---------- the hero chart runs only while on screen ---------- */
   new IntersectionObserver(function (entries) {
     if (heroReady) hero.show(entries[0].isIntersecting); else hero.visible = entries[0].isIntersecting;

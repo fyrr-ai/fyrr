@@ -27,6 +27,9 @@
 
   /* ===== the pictures: pixel art in the inks and the grain of the map, 2 CSS px per pixel ===== */
   main .wrap { max-width: 1200px; margin-left: round(down, max(0px, 50% - 600px), 1px); }   /* never starts on half a pixel */
+  main .title { font-size: clamp(40px, 5vw, 68px); font-weight: 500; }
+  main .split .title { font-size: clamp(40px, 4.4vw, 56px); }
+  @media (max-width: 640px) { main .title, main .split .title { font-size: min(8.5vw, 40px); } }
   main .sub { max-width: 64ch; text-wrap: pretty; }
   main img { display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
   #how .buttons { margin-top: 40px; }
@@ -39,6 +42,63 @@
   .cols p { max-width: 40ch; margin-top: 6px; font-size: 17px; line-height: 26px; color: var(--fg-muted); text-wrap: pretty; }
   .after { max-width: 80ch; margin-top: 40px; font-size: 17px; line-height: 26px; color: var(--fg-muted); text-wrap: pretty; }
   .after a, .sub a { color: var(--fg); text-decoration: underline; text-underline-offset: 3px; }
+
+  /* ===== the three steps as one story. With .live from page.js it appears as you scroll: wide screens hold it in place and
+     --go counts the pixels scrolled meanwhile, narrow ones show each box as it comes into view. Without .live the finished
+     picture stands still. Lines have a dot every 6 px, as in .arch below ===== */
+  .steps { --dot: #6a6a6a; --card: #4a4a4a; margin-top: 36px; }
+  .steps li { position: relative; }
+  .view { width: 100%; height: 132px; object-fit: cover; object-position: left; }
+  .say h3 { font-size: 22px; line-height: 28px; font-weight: 500; letter-spacing: -.02em; }
+  .say p { max-width: 40ch; margin-top: 6px; font-size: 17px; line-height: 26px; color: var(--fg-muted); text-wrap: pretty; }
+  .show { box-sizing: border-box; font-size: 16px; line-height: 20px; letter-spacing: -.01em; }
+  .show small { display: block; font-size: 13px; line-height: 18px; letter-spacing: 0; color: var(--fg-muted); }
+  .show p { position: relative; }
+  .show p:has(img) { min-height: 38px; padding-left: 38px; }
+  .show p + p { margin-top: 24px; }
+  .show p img { position: absolute; top: 2px; left: -6px; width: 32px; height: 32px; }
+  .answer { padding: 10px 14px; border: 2px solid var(--yellow); background: var(--panel); }
+  .answer small { color: var(--yellow); }
+  .answer p { margin-top: 4px; line-height: 22px; text-wrap: pretty; }
+  @media (min-width: 1200px) {
+    .steps { --c: round(down, (100% - 47px) / 3, 16px); display: grid; grid-template: 132px auto 190px / repeat(2, var(--c)) minmax(0, 1fr); gap: 20px 24px; }   /* the pictures join as in .strip */
+    .steps li { display: grid; grid-row: span 3; grid-template-rows: subgrid; }
+    .view { width: calc(100% + 24px); }
+    .steps li:last-child .view { width: 100%; max-width: 384px; }
+    .steps .show { grid-area: 3 / 1; height: 190px; }
+    .steps .arch-bucket { display: grid; align-content: space-between; }
+    .steps li:not(:last-child) .show { width: calc(100% - 38px); }
+    .docs, .ask { padding: 12px; border: 2px solid var(--card); background: var(--panel); }
+    .steps li:not(:last-child)::after { content: ''; position: absolute; right: -18px; bottom: 94px; width: 50px; height: 2px; background: linear-gradient(90deg, var(--dot) 2px, transparent 0) 0 0 / 6px 2px; }
+    .docs small { white-space: nowrap; }
+    .steps .ask { height: 66px; padding: 10px 12px; }
+    @media (max-width: 1279px) { .steps .ask { font-size: 15px; } }
+    .steps .answer { height: 112px; margin-top: 78px; }
+  }
+  @media (max-width: 1199px) {   /* one box for each step, a dotted line from one to the next */
+    .steps { max-width: 388px; }   /* the width of a picture and its frame */
+    .steps li { padding: 16px; border: 2px solid var(--card); }
+    .steps li + li { margin-top: 50px; }
+    .steps li + li::before { content: ''; position: absolute; left: 26px; bottom: calc(100% + 8px); width: 2px; height: 38px; background: linear-gradient(var(--dot) 2px, transparent 0) 0 0 / 2px 6px; }
+    .view { width: calc(100% + 32px); max-width: 384px; margin: -16px -16px 0; padding-bottom: 20px; box-sizing: content-box; }
+    .show { margin-top: 24px; }
+    .show + .show { margin-top: 16px; }
+  }
+  @media (min-width: 1200px) and (min-height: 740px) {   /* --at: where a part starts, --for: how long it takes, in pixels of scroll */
+    .live .still { position: sticky; top: max(68px, 50vh - 310px); }
+    .live .track::after { content: ''; display: block; height: 1000px; }
+    .live :is(.view, .say, .show, .docs p, li::after) { --part: clamp(0, (var(--go) - var(--at)) / var(--for, 60), 1); transition: opacity .15s linear, clip-path .15s linear; }
+    .live :is(.say, .show, .docs p) { opacity: var(--part); }
+    .live .steps li::after { --part: clamp(0, (var(--go) - var(--at)) / 60, 1); clip-path: inset(0 calc(100% * (1 - var(--part))) 0 0); transition: clip-path .15s linear; }
+    .live .view { clip-path: inset(0 calc(100% * (1 - var(--part))) 0 0); }
+    .steps li:nth-child(1) :is(.view, .say) { --at: -100; } .docs { --at: 20; } .docs p:nth-child(1) { --at: 50; } .docs p:nth-child(2) { --at: 100; } .docs p:nth-child(3) { --at: 150; }
+    .steps li:nth-child(1)::after { --at: 230; } .steps li:nth-child(2) .view { --at: 240; --for: 160; } .steps li:nth-child(2) .say { --at: 290; } .steps .arch-bucket { --at: 350; }
+    .steps li:nth-child(2)::after { --at: 480; } .steps li:nth-child(3) .view { --at: 490; --for: 160; } .steps li:nth-child(3) .say { --at: 540; } .ask { --at: 610; } .answer { --at: 740; }
+  }
+  @media (max-width: 1199px) {
+    .live .steps li { transition: opacity .4s; }
+    .live .steps li:not(.on) { opacity: 0; }
+  }
 
   /* ===== the comparison: a full screen in the blue of the sea, one square is what fyrr needs ===== */
   .blue { padding-block: 72px; display: flex; align-items: center; min-height: 100vh; min-height: 100svh; background: #1c34c8; color: #fff; --fg: #fff; --fg-muted: #d5dbff; --fg-dim: #b9c3ff; }
@@ -175,14 +235,32 @@
 <main>
 <section class="section" id="how">
   <div class="wrap">
-    <div class="head">
+    <div class="track"><div class="still">
+      <p class="eyebrow">Set it up in three steps</p>
       <h2 class="title">Ask the whole company.<br>Without asking the whole company.</h2>
-    </div>
-    <ol class="cols strip">
-      <li><img src="/art/how-1.png" width="204" height="66" alt=""><h3>1. Connect your apps</h3><p>fyrr copies your chats, tickets, docs and code, and the rules for who may read them. It syncs again on the schedule you set.</p></li>
-      <li><img src="/art/how-2.png" width="204" height="66" alt=""><h3>2. Keep it in one bucket</h3><p>Text, search index and access rules are files in your own S3 bucket. A folder on your computer works too.</p></li>
-      <li><img src="/art/how-3.png" width="192" height="66" alt=""><h3>3. Ask in the AI app you use</h3><p>Claude, Cursor or your own agent searches fyrr over MCP and answers from your documents.</p></li>
-    </ol>
+      <ol class="steps">
+        <li>
+          <img class="view" src="/art/how-1.png" width="204" height="66" alt="">
+          <div class="say"><h3>1. Connect your apps</h3><p>fyrr copies the documents and who may read them, on the schedule you set.</p></div>
+          <div class="show docs">
+            <p><img src="/art/found.png" width="16" height="16" alt="">Jira ticket<small>Card charged twice after a timeout</small></p>
+            <p><img src="/art/found.png" width="16" height="16" alt="">GitHub pull request<small>Retry only when the bank says no</small></p>
+            <p><img src="/art/found.png" width="16" height="16" alt="">Slack thread<small>Customers are angry about double charges</small></p>
+          </div>
+        </li>
+        <li>
+          <img class="view" src="/art/how-2.png" width="204" height="66" alt="">
+          <div class="say"><h3>2. Keep it in one bucket</h3><p>Everything is files in your own S3 bucket, or in a folder on your computer.</p></div>
+          <div class="show arch-bucket"><b>S3 bucket</b><small>documents &middot; search index<br>who may read what</small></div>
+        </li>
+        <li>
+          <img class="view" src="/art/how-3.png" width="192" height="66" alt="">
+          <div class="say"><h3>3. Ask in the AI app you use</h3><p>Claude, Cursor or your own agent searches fyrr over MCP.</p></div>
+          <div class="show ask"><p><img src="/art/ada-face.png" width="16" height="16" alt=""><small>Ada asks Claude</small>Why did we stop retrying failed payments?</p></div>
+          <div class="show answer"><small>Claude answers</small><p>A retry after a timeout charged cards twice. Now we retry only when the bank says no.</p></div>
+        </li>
+      </ol>
+    </div></div>
     <div class="buttons">
       <a href="/docs/quickstart" class="btn btn--primary">Run the quickstart</a>
       <a href="https://github.com/fyrr-ai/fyrr" class="btn">View on GitHub</a>
@@ -202,8 +280,8 @@
       <div><h3>Memory when idle</h3><ol class="squares"><li class="is-fyrr"><span>fyrr</span><b>0.1 GB</b><canvas data-squares="1" aria-hidden="true"></canvas></li><li><span>Dify</span><b>4 GB</b><canvas data-squares="40" aria-hidden="true"></canvas></li><li><span>RAGFlow</span><b>6 GB</b><canvas data-squares="60" aria-hidden="true"></canvas></li><li><span>PipesHub</span><b>7 GB</b><canvas data-squares="70" aria-hidden="true"></canvas></li><li><span>Onyx</span><b>10 GB</b><canvas data-squares="100" aria-hidden="true"></canvas></li></ol><p>With 10,000 documents indexed.</p></div>
       <div><h3>Services to keep running</h3><ol class="squares"><li class="is-fyrr"><span>fyrr</span><b>1</b><canvas data-squares="1" aria-hidden="true"></canvas></li><li><span>PipesHub</span><b>6</b><canvas data-squares="6" aria-hidden="true"></canvas></li><li><span>RAGFlow</span><b>6</b><canvas data-squares="6" aria-hidden="true"></canvas></li><li><span>Onyx</span><b>12</b><canvas data-squares="12" aria-hidden="true"></canvas></li><li><span>Dify</span><b>15</b><canvas data-squares="15" aria-hidden="true"></canvas></li></ol><p>For one person or a team, fyrr needs none.</p></div>
     </div>
-    <p class="after">Indexing 10,000 documents took fyrr 9 seconds and the others 6 minutes to 3 hours, with embeddings computed in advance. With the embedding model, 20,000 documents took fyrr 11.2 minutes and Onyx 16.6. <a href="/compare">Full comparison</a></p>
-    <p class="note">Search, memory, services and indexing of 10,000 documents: MS MARCO passages on an i9-12900H, December 2026, Onyx 5.2.9, PipesHub 1.3.0, Dify 1.21.0, RAGFlow 1.1.0. Everything else: EnterpriseRAG-Bench, 235 questions, 20,000 documents, Onyx 5.1.2.</p>
+    <p class="after"><a href="/compare">Full comparison</a></p>
+    <p class="note">Search, memory and services: 10,000 MS MARCO passages on an i9-12900H, December 2026, Onyx 5.2.9, PipesHub 1.3.0, Dify 1.21.0, RAGFlow 1.1.0. Everything else: EnterpriseRAG-Bench, 235 questions, 20,000 documents, Onyx 5.1.2.</p>
   </div>
 </section>
 
@@ -224,9 +302,9 @@
       </tbody>
     </table>
     <ul class="cols">
-      <li><h3>Rules come from your apps</h3><p>fyrr syncs who may read each document, or you set it yourself. It checks this before it ranks any result.</p></li>
-      <li><h3>Hidden means hidden</h3><p>A forbidden document looks exactly like one that does not exist. If the rules are missing, fyrr refuses to answer.</p></li>
-      <li><h3>Your data stays with you</h3><p>fyrr runs in your cloud. Text goes only to the embedding model you choose, which you can run yourself, and to the AI app that asks.</p></li>
+      <li><h3>Rules come from your apps</h3><p>fyrr copies who may read each document, or you set it yourself.</p></li>
+      <li><h3>Hidden means hidden</h3><p>A forbidden document looks like one that does not exist. Without rules, fyrr does not answer.</p></li>
+      <li><h3>Your data stays with you</h3><p>Text goes only to the embedding model you choose and to the AI app that asks.</p></li>
     </ul>
     <p class="after"><a href="/docs/security">Read the security model</a></p>
   </div>
@@ -236,8 +314,7 @@
   <div class="wrap split">
     <div>
       <h2 class="title">Coding agents know your code. fyrr gives them the rest.</h2>
-      <p class="sub">The repository does not say why a ticket exists, what the team agreed or what was already tried. With fyrr, the agent looks that up before it writes code.</p>
-      <p class="sub">Run as many agents as you like. Each one searches the bucket directly, so there is no server to grow.</p>
+      <p class="sub">Why a ticket exists, what the team agreed, what was already tried. Run as many agents as you like: each one searches the bucket directly.</p>
       <p class="after"><a href="/docs/software-factory">Set it up for your agents</a></p>
     </div>
     <div>
@@ -256,7 +333,7 @@
   <div class="wrap">
     <div class="head">
       <h2 class="title">No database. Just a bucket.</h2>
-      <p class="sub">Everything fyrr knows lives as files in one S3 bucket. Small teams run nothing around the clock; a whole company adds one small service.</p>
+      <p class="sub">Everything fyrr knows lives as files in one S3 bucket.</p>
     </div>
     <div class="arch" role="img" aria-label="Your tools feed any number of writers; they publish to one S3 bucket that holds the whole index; any number of readers serve agents over MCP. Writers and readers call an embeddings API. No database, cluster or queue.">
       <div class="arch-zone"><span>Your cloud</span></div>
