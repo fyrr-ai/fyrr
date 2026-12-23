@@ -47,6 +47,11 @@ pagination fails the content scan. A previously indexed article can remain visib
 after it becomes restricted or is removed. Deletion requires two complete
 scans that both leave it out.
 
+A section that Zendesk does not find (HTTP 404 with `RecordNotFound`) has no
+articles, and the other sections go on. Its articles leave the index like
+removed ones. A mistyped section ID gets the same answer, so check that a new
+section's articles arrive. Any other failure stops the scan.
+
 ## Support tickets
 
 Use the account's Zendesk HTTPS origin and an

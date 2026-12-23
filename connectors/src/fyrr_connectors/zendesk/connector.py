@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterator
 from datetime import datetime
 
+from .. import _http
 from .._delegated import DelegatedSnapshot, anonymous_access
 from .._html import text
 from .._http import MAX_ENTRIES, entries
@@ -13,6 +14,7 @@ from ..config import ConfigError
 from .config import Scope, Settings
 
 _PAGE_SIZE = 100
+_FIRST_PAGE = {"page[size]": str(_PAGE_SIZE)}
 
 
 def _entries(value, error):
@@ -51,17 +53,41 @@ def _page(data, key: str, seen: set[str]):
     return items, cursor if more else None
 
 
-def _items(client, path: str, key: str) -> Iterator[dict]:
-    params = {"page[size]": str(_PAGE_SIZE)}
+@_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
+def _section(client, path: str, *, _retry):
+    """The first page of a section's articles, or None if Zendesk has no such section."""
+    client.pages += 1
+    if client.pages > _http.MAX_PAGES:
+        raise ValueError("invalid_page")
+    url = client.origin + path
+    with _http.response(client.session, "GET", url, params=_FIRST_PAGE) as response:
+        if response.status_code == 404:
+            # A wrong origin or a proxy also answers 404, but without Zendesk's error.
+            failure = ValueError("http_failure")
+            body = _http.read_body(response, _http.MAX_RESPONSE, failure)
+            match _http.decode_json(body, failure):
+                case {"error": "RecordNotFound"}:
+                    return None
+        data = _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
+        if not isinstance(data, (dict, _http.Retry)):
+            raise ValueError("zendesk_pagination_invalid")
+        return data
+
+
+def _items(client, path: str, key: str, data=None) -> Iterator[dict]:
+    """The items of every page. `data`: the first page, if it was read already."""
+    params = dict(_FIRST_PAGE)
     seen: set[str] = set()
     while True:
-        data = client.get(path, params=params)
+        if data is None:
+            data = client.get(path, params=params)
         items, cursor = _page(data, key, seen)
         yield from items
         if cursor is None:
             return
         seen.add(cursor)
         params["page[after]"] = cursor
+        data = None
 
 
 def _published(article) -> bool:
@@ -227,6 +253,9 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
         with client(settings.api_endpoint, {}) as api:
             for section in scope.section_ids:
                 path = f"/api/v2/help_center/{scope.locale}/sections/{section}/articles.json"
-                for article in _items(api, path, "articles"):
+                # A deleted section takes its articles with it. The others go on.
+                if (first := _section(api, path)) is None:
+                    continue
+                for article in _items(api, path, "articles", first):
                     if doc := _document(article, api.origin, scope.locale, section, seen):
                         yield doc
