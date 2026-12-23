@@ -119,7 +119,7 @@ async fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3(
         ),
     )
     .unwrap();
-    let mut command = super::hosts::host_command(&config);
+    let mut command = super::hosts::worker_command(&config);
     command.args(["writer", "serve", "--jobs", "1"]);
     let mut process =
         super::hosts::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
