@@ -11,7 +11,8 @@
 
 `fyrr` reads `fyrr.toml` in the
 working directory, `--config PATH` or `FYRR_CONFIG`. Unknown keys are
-rejected, and error messages name the key path without quoting a value.
+rejected, and error messages name the key path, or the line and column if the
+file does not parse, without quoting a value.
 `schemas/config.schema.json` is the generated JSON Schema for editors;
 `fyrr config check`, `config show` and `config schema` are described in the
 [CLI reference](cli.md#fyrr-config). Most deployments set only `[storage]`,

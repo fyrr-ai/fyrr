@@ -196,7 +196,7 @@ RAM, you can swap in another GGUF embedding model supported by `llama.cpp`
 
 ## Troubleshooting
 
-- **Permission denied on `FYRR_NOTES` (`source_unavailable`)**: the `fyrr`
+- **Permission denied on `FYRR_NOTES` (`provider_failure`)**: the `fyrr`
   container runs as UID `10001` so it owns its private state under
   `/home/fyrr` inside the `cache` volume. Do not override `user:` in
   `compose.yaml` (fyrr refuses a data directory owned by another UID).

@@ -484,6 +484,7 @@ texts = [
 [[limit]]
 doc = "docs/software-factory.md"
 texts = [
+  "start of the ticket body, at most 4,096 bytes",
   "Every call has a deadline (`deadline_ms`, default 10 s)",
 ]
 
@@ -538,6 +539,8 @@ texts = [
 [[limit]]
 doc = "docs/mcp-tools.md"
 texts = [
+  "| `query` | 1–4096 bytes of UTF-8 text, not only white space.",
+  "| `queries` | 2–16 query texts of 1–4096 bytes instead of `query`",
   "Frames over 1 MiB close the",
   "up to 800 ms (capped by `deadline_ms`, up to 48–64 waiters per namespace)",
   "Exact-match filters, 1–64 values of 1–512 UTF-8 bytes each.",

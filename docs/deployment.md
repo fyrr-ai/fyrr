@@ -86,9 +86,6 @@ and a writer that runs on its own.
    hashing_key = { env = "FYRR_IDENTITY_KEY" }      # the same value on every host
    encryption_key = { env = "FYRR_ENCRYPTION_KEY" } # 64 hexadecimal characters
 
-   [reader]
-   mirror_path = "/var/lib/fyrr/mirror"             # default: $XDG_CACHE_HOME/fyrr/<namespace>
-
    [[sources]]
    id = "handbook"
    type = "local-files"
@@ -102,8 +99,10 @@ and a writer that runs on its own.
    `[identity]`; for many users over HTTP, add a directory,
    `[identity.oidc]` (or API keys, which need no directory) and
    `[reader.http]` as in
-   [HTTP login and users](http-users.md). The embedding
-   model and dimensions bind the namespace; see
+   [HTTP login and users](http-users.md). Leave `reader.mirror_path` out for
+   the images: their users cannot create a directory such as `/var/lib/fyrr`,
+   neither for the mirror nor for the writer's scratch files beside it. The
+   embedding model and dimensions bind the namespace; see
    [upgrades](operations.md#upgrades).
 3. **Writer.** On a host with the full build or the `fyrr` image, run
    `fyrr writer namespace create` once, then `fyrr writer serve` as a
@@ -299,8 +298,9 @@ helm install fyrr deploy/helm/fyrr --values my-values.yaml
   readers' mirror is an `emptyDir` at `/cache` (`XDG_CACHE_HOME`), sized by
   `reader.mirrorSizeLimit`, which must exceed `reader.mirror_max_bytes`; it
   is a read-through cache, rebuilt from S3 after a restart. The writer gets
-  `emptyDir`s at `/tmp` and `/cache` for its scratch space and vector cache;
-  a new writer pod embeds again what the cache held.
+  `emptyDir`s at `/cache` for its vector cache and scratch space and at `/tmp`
+  for the temporary files of connectors; a new writer pod embeds again what the
+  cache held.
   `FYRR_PROVIDER_WHEELS` is not available on the read-only file system:
   [derive an image](#providers-in-the-image) instead.
 - **Metrics.** `metrics.port` opens a pod port named `metrics` on every
