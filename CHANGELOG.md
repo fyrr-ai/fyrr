@@ -1519,6 +1519,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   some thousand files and a push every hour never finished within GitHub's hourly
   request limit. An empty file is no longer read in every sync either, and a push
   during a content sync no longer fails it.
+- A Keycloak directory pull no longer fails because a user is in an organization
+  group or because two enabled accounts share a verified address. Until then no
+  revocation of the realm landed. A shared address now
+  [maps to neither account](docs/identity.md#identitydirectory).
 - The `jira-dc` connector reads issues from Jira Data Center 10.3 and asks
   Jira to leave out issues with a security level.
 - An issue created during a sync no longer fails the `jira-dc` connector. The

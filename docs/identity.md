@@ -116,12 +116,22 @@ about 2U + G + U/100 + 7 requests: the user and group counts before and after
 the read, the pages of users and of top-level groups, one read of each group's
 children, and one membership page followed by a count per user. A user in 100
 groups or more has its membership pages read between two counts of them instead,
-which must agree with the pages. Up to 16 users, or the children of up to 16
+which must agree. Up to 16 users, or the children of up to 16
 groups, are read at once; each user's own reads stay in order, and the first
 user that fails, in user order, fails the pull. A request that times out, loses
 its connection or is answered 5xx or 429 is tried 3 more times, after 0.25 s,
 0.5 s and 1 s (or `Retry-After`, capped at 30 s, when sent), before it fails
 the pull. The whole pull, retries included, uses `--timeout` (default `10m`).
+
+Keycloak counts the organization groups of a user and does not list them. When
+the list holds fewer groups than the count, the pull reads both once more. If
+nothing changed, the user gets the listed groups. Otherwise the pull fails with
+`directory_pull_incomplete`.
+
+An address in `verified_domains` that several enabled accounts have verified
+(the realm setting *Duplicate emails*) maps to none of them. Their requests get
+`503 authorization_unavailable`, and the other users are published. Once a
+single enabled account has the address, the next pull maps it again.
 
 Keycloak counts can detect a short page but cannot give all requests a
 common point in time. If a group moves from user A to user B after the
@@ -144,7 +154,7 @@ earlier `401` or any `403` fails the pull. The original `--timeout` covers all
 exchanges.
 
 A token supplied directly or issued without a usable lifetime must last
-for the whole read. Partial or failed pulls publish no directory snapshot.
+for the whole read. A failed pull publishes no directory snapshot.
 
 ### Other directory providers
 
