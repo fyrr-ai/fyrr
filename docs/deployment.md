@@ -237,7 +237,7 @@ one requiring another SDK series); a source on a refused provider fails
 
 `deploy/helm/fyrr` is a Helm chart for one namespace: a `Deployment` of
 readers behind a `ClusterIP` `Service`, and exactly one writer. Install it
-from a checkout (helm 3):
+from a checkout (helm 3, Kubernetes 1.30 or newer):
 
 ```sh
 helm install fyrr deploy/helm/fyrr --values my-values.yaml
@@ -253,8 +253,9 @@ helm install fyrr deploy/helm/fyrr --values my-values.yaml
   it does not exit. Until `writer namespace create` has run, it exits with
   `storage_unavailable`, and the kubelet restarts it after a growing pause. A
   reader whose scheduler fails exits as well; there is no liveness probe. The
-  `Service` forwards that port. On `SIGTERM` a reader drains its requests for
-  up to 302 s, within a grace period of 305 s
+  `Service` forwards that port. A pod that stops takes connections for 5 s
+  more, because nodes still send it some, then drains its requests for up to
+  302 s, within a grace period of 310 s
   (`reader.terminationGracePeriodSeconds`). A memory limit in
   `reader.resources` must stay above `reader.memory_max_bytes`. The chart has no ingress
   and no `LoadBalancer`: the reader speaks plain HTTP and refuses every

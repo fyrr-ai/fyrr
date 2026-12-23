@@ -29,8 +29,10 @@ grep -A8 'readinessProbe:' <<<"$default" | grep -q 'periodSeconds: 10$' ||
 ! grep -q 'livenessProbe:' <<<"$default" ||
   die "chart: a reader whose scheduler fails exits; no liveness probe"
 reader="$("$helm" template fyrr "$chart" --show-only templates/reader.yaml)" || die "helm template of the readers failed"
-grep -q '^      terminationGracePeriodSeconds: 305$' <<<"$reader" ||
-  die "chart: readers are not given the 305 s their drain needs"
+grep -A3 'preStop:' <<<"$reader" | grep -q 'seconds: 5$' ||
+  die "chart: a reader refuses connections as soon as it is told to stop"
+grep -q '^      terminationGracePeriodSeconds: 310$' <<<"$reader" ||
+  die "chart: readers are not given the 5 s and 302 s that their stop needs"
 # One writer: the writer Deployment is the only one with a fixed replica count of 1.
 grep -A8 'name: fyrr-writer' <<<"$default" | grep -q 'replicas: 1' || die "chart: the writer is not a single replica"
 grep -q 'containerPort: 9090' <<<"$options" || die "chart: metrics.port opens no metrics port"

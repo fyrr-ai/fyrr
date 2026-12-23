@@ -2,6 +2,8 @@ apiVersion: v2
 name: fyrr
 description: fyrr readers (a replicated Deployment and Service) and one writer for one namespace
 type: application
+# The readers' preStop hook uses the sleep action.
+kubeVersion: ">=1.30.0-0"
 version: 0.1.1
 # Both versions equal the workspace version (scripts/check-chart checks it); appVersion is the default image tag.
 appVersion: "0.1.1"
