@@ -29,6 +29,11 @@ EVERY = [
     "local: incremental",
     "external: keycloak",
     "local: publication-lifecycle",
+    "local: github",
+    "local: google-drive",
+    "local: jira",
+    "local: notion",
+    "local: slack",
 ]
 LIFECYCLE = ["local: publication-lifecycle"]
 SCRIPT = ROOT / "scripts/ci-rows-for-paths"
@@ -200,7 +205,8 @@ loader.exec_module(rows)
         ),
         (["crates/fyrr/tests/dense_path/incremental/chunks.rs"], ["local: incremental"]),
         (["crates/fyrr/tests/dense_path/incremental.rs"], ["local: incremental"]),
-        (["crates/fyrr/tests/dense_path/jira.rs"], []),
+        (["crates/fyrr/tests/dense_path/index_errors.rs"], []),
+        (["crates/fyrr/tests/dense_path/jira.rs"], ["local: jira"]),
         ([".github/actions/setup-forge/action.yml"], EVERY),
         (["crates/fyrr/tests/dense_path.rs"], EVERY),
         # A helper that more than one module uses lives in the harness.
@@ -208,7 +214,21 @@ loader.exec_module(rows)
         # The tool argument decoder is what `local: error-codes` exercises.
         (["crates/fyrr-core/src/mcp.rs"], ["local: error-codes"]),
         (["docs/connectors/jira.md", "CHANGELOG.md", "site/index.html"], []),
-        (["connectors/src/fyrr_connectors/jira/connector.py"], []),
+        # Each connector that has a row, and one that has none.
+        (
+            [
+                f"connectors/src/fyrr_connectors/{path}"
+                for path in (
+                    "slack/listing.py",
+                    "notion/connector.py",
+                    "jira/connector.py",
+                    "google_drive/feeds.py",
+                    "github/feeds.py",
+                )
+            ],
+            EVERY[-5:],
+        ),
+        (["connectors/src/fyrr_connectors/gitlab/connector.py"], []),
         (["crates/fyrr-writer/src/sync.rs", "crates/fyrr-core/src/config.rs"], []),
         ([], []),
     ],
@@ -269,12 +289,14 @@ loader.exec_module(rows)
         "incremental-tests",
         "incremental-module",
         "unmapped-tests",
+        "connector-tests",
         "setup-forge",
         "harness",
         "harness-module",
         "core-mcp",
         "docs",
-        "connector",
+        "connectors",
+        "connector-without-a-row",
         "other",
         "none",
     ],
