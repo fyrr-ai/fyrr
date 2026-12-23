@@ -187,7 +187,10 @@ def test_an_issue_found_gone_is_bound_to_nobody(github, index, status):
     del github.topics[1, "issue", 2]
     github.fail("/repos/synthetic/repo-1/issues/2", status, times=1000)
     github.collaborator(1, 42)
+    github.requests.clear()
     batches = list(index.run("permissions"))
+    asked = [path for _, path, _ in github.requests].count("/repos/synthetic/repo-1/issues/2")
+    assert asked == (1 if status == 404 else 2), "what ends an access takes no more than it must"
     readers = {g.container_id: g.readers for batch in batches for g in batch.container_grants}
     documents = {d.root_id: d for batch in batches for d in batch.documents}
     assert {

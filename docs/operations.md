@@ -1104,8 +1104,8 @@ At an upgrade:
 2. With one, [copy](#backup-and-copy) the namespace first, with the release
    that wrote it and where a copy is supported, to have a way back. A copy converts nothing of a namespace
    that readers refuse: a newer release refuses to copy it, too.
-3. Create the namespace again under a new name, [next to the old
-   one](#upgrades), or, for `storage_root_old`, in a new root. Sync its sources
+3. [Create the namespace again](#upgrades) under a new name next to the old
+   one, or, for `storage_root_old`, in a new root. Sync its sources
    again. Documents that came through the write API are written again by their
    clients: fyrr has no source to read them from.
 4. Delete the old namespace with the release that wrote it: a newer one can
@@ -1128,14 +1128,20 @@ Publish the new namespace next to the old one, verify it, then switch
 readers:
 
 ```sh
-# fyrr-next.toml: the old file with a new namespace.name and the new settings
+# fyrr-next.toml: the old file with a new namespace.name or storage.uri and the new settings
 fyrr --config fyrr-next.toml writer namespace create
+fyrr --config fyrr-next.toml writer keys               # API keys only
 fyrr --config fyrr-next.toml writer sync --directory   # Keycloak or snapshot directory only
 fyrr --config fyrr-next.toml writer sync --full
 fyrr --config fyrr-next.toml writer commit
 fyrr --config fyrr-next.toml writer verify
 fyrr --config fyrr-next.toml reader check
 ```
+
+[API keys](identity.md#identityapi_keys) are published once for a storage root.
+A new root has none, and until `writer keys` has run there, readers answer every
+key with `503`. The new name must start with the `namespace_prefix` of the keys
+that use it.
 
 With a SCIM directory, provision users and groups into the new namespace
 through `writer serve` with its administration listener before

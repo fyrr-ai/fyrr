@@ -525,7 +525,7 @@ not create.
   promised to users, and which stored formats stay internal, is in
   [compatibility](docs/operations.md#compatibility). The SDK's `versions.py`
   must match the contracts it ships. The configuration schema has its own
-  `x-fyrr-schema-version`, currently `6.1` (optional public queries).
+  `x-fyrr-schema-version`, currently `6.2`.
   `schemas/openapi.json`, the OpenAPI description of the HTTP API, is
   generated from the request and response types of the `/v1/` routes
   (`fyrr_core::http_api`, `fyrr_core::mcp`). A change of such a type also runs
@@ -608,7 +608,7 @@ A local `scripts/release` on a host whose glibc is newer than the runtime
 images' cannot package its binaries: the images then compile their own in
 the builder stage (`image_binaries builder`), a second fat-LTO build.
 To release from such a host with one build, compile in the builder stage
-(`docker build --file docker/Dockerfile --target builder`), copy `/out/fyrr`
+(`docker build --file docker/Dockerfile --target builder .`), copy `/out/fyrr`
 and `/out/fyrr-reader` out of that image and pass their directory as
 `scripts/release --binaries DIR`; the manifest then records
 `binary_build supplied`.
@@ -617,7 +617,7 @@ After downloading the artifacts, verify and load the full image with:
 ```sh
 sha256sum --check SHA256SUMS
 image_tag="$(awk '$1 == "image_tag" {print $2}' manifest-linux-x86_64.txt)"
-docker image load --input fyrr-image-0.1.1-linux-x86_64.tar.gz
+docker image load --input fyrr-image-0.2.0-linux-x86_64.tar.gz
 docker run --rm "fyrr:$image_tag" --version
 ```
 

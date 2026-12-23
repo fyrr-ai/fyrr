@@ -7,8 +7,98 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+**Recreate your namespaces.** 0.2.0 does not read what 0.1.x stored. Publish
+your sources into a new namespace, on local storage also in a new root
+(`storage.uri`), then switch the readers to it.
+[Compatibility](docs/operations.md#compatibility) has the steps, and says what
+fyrr promises to keep from this release on.
+
+0.1.1 was tagged but never published, so its changes ship here for the first
+time, `linux-aarch64` binaries and images among them.
+
+The main changes:
+
+- [51 more connectors](docs/connectors/README.md), from Confluence and Linear to
+  Outlook and PostgreSQL.
+- An [HTTP API](docs/http-api.md) that writes and searches documents and manages
+  namespaces, with clients for [Python](clients/python/README.md) and
+  [TypeScript](clients/typescript/README.md). One reader and one writer process
+  can serve many namespaces.
+- Searches with filter expressions, sorting, boosts, highlights, sub-queries and
+  aggregations, over your own vectors if you have them.
+- `fyrr writer serve` keeps its namespaces compact without a separate job.
+
 ### Added
 
+- [51 connectors](docs/connectors/README.md) join the first six. Each one takes
+  fixed readers or checks access at the source (`permissions = "sync"`). The
+  page says which connectors run every day against a real server or a test
+  account, and which have been tested only against synthetic APIs.
+  - Planning: Airtable, Asana, Azure DevOps, ClickUp, Jira Data Center, Linear,
+    Miro, monday.com, Trello and YouTrack.
+  - Documentation: BookStack, Coda, Confluence Cloud, Confluence Data Center,
+    GitBook, Guru, MediaWiki, OneNote, Outline and SharePoint.
+  - Files: Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud,
+    OneDrive, S3 and SMB.
+  - Mail, calendars and chat: Discord, Discourse, Gmail, Google Calendar, Google
+    Chat, IMAP, Microsoft Teams, Outlook, Outlook Calendar, Zoom and Zulip.
+  - Code: Bitbucket Cloud and GitLab.
+  - Customers and support: Dynamics 365, HubSpot, Intercom, Salesforce,
+    ServiceNow and Zendesk.
+  - Data and web: PostgreSQL, Snowflake, RSS/Atom and web pages.
+- `notion` and `local-files` can check each reader's own access
+  (`permissions = "sync"`): [Notion](docs/connectors/notion.md) with personal
+  access tokens, [local files](docs/connectors/local-files.md) with Linux
+  accounts.
+- `google-drive` and `local-files` can index PDF, DOCX, XLSX and PPTX files. Both
+  leave them out by default ([Google Drive](docs/connectors/google-drive.md#documents),
+  [local files](docs/connectors/local-files.md#pdf-and-office-files)).
+- Clients for [Python](clients/python/README.md) and
+  [TypeScript](clients/typescript/README.md) cover every namespace route and
+  batch bulk writes. They are not on PyPI or npm yet.
+- `schemas/openapi.json` describes the HTTP API in OpenAPI 3.1. Each release
+  carries it as `fyrr-openapi-<version>.json`.
+- `query`, `fetch`, `aggregate` and `recall` take `consistency`. With `"strong"`
+  the answer includes every write acknowledged before the request
+  ([Consistency](docs/http-api.md#consistency)).
+- The JSON `query` route takes `retrieval`. `"lexical"` or `"vector"` searches
+  one way instead of both ([Retrieval](docs/http-api.md#retrieval)).
+- A hybrid search can blend its two rankings by reciprocal rank:
+  `namespace.retrieval.fusion = "rrf"`, or `fusion` on one request. The default
+  stays `"l2"`. Fused `sub_queries` run their text searches beside the vector
+  ones ([Fusion](docs/http-api.md#fusion-and-reranking)).
+- `"diagnostics": true` on a JSON `query` reports
+  [how the search ran](docs/http-api.md#executed-search-path): its candidate
+  limits, filters and fallbacks. It needs an API key with `admin` and `read`.
+- `reader.http.public_read = true` answers anonymous `query` requests on the
+  configured namespace. It must be an open namespace of the write API
+  (`write_api.open = true`), and the reader then serves no other
+  ([reader settings](docs/reader-writer.md#readerhttp)).
+- A write can carry an `idempotency_key` from the new `write-key` route.
+  [Repeating it](docs/http-api.md#retrying-a-write) after a lost reply returns
+  the first result and writes nothing again, until 16 more keyed writes have
+  succeeded. Upgrade all writers before you use one: it raises the serving head
+  to 4.3, which older writers refuse.
+- A write can carry an attribute that the schema does not declare. Its first
+  value sets the type ([Inferred attributes](docs/tuning.md#inferred-attributes)).
+- `DELETE /v1/namespaces/{namespace}` on the writer deletes a namespace with its
+  data ([Deleting a namespace](docs/http-api.md#deleting-a-namespace)).
+- `fyrr writer serve` compacts a namespace, merges its indexes and deletes old
+  files when there is work. `writer.serve.maintenance = false` turns it off.
+- `reader.http.metrics_listen` and `writer.serve.metrics_listen` serve
+  [Prometheus metrics](docs/operations.md#metrics).
+- `identity.max_snapshot_bytes` and `identity.max_state_bytes` (16 MiB each by
+  default, at most 256 MiB) bound the size of a user directory. One over its
+  bound is not published, and SCIM answers `413`
+  ([Directory sizes](docs/identity.md#directory-sizes)).
+- `storage.kms_key_id` encrypts every object fyrr writes to S3 with your KMS key
+  ([Encryption at rest](docs/security.md#encryption-at-rest)).
+- A [Helm chart](docs/deployment.md#kubernetes) runs the readers and one writer of
+  a namespace on Kubernetes 1.30 or newer.
+- `fyrr writer status` prints the namespace's Lance dataset and the version it
+  serves, for [queries with DuckDB](docs/operations.md#querying-the-served-version-with-duckdb).
 - [Namespace pages](docs/http-api.md#namespace-pages) let HTTP, CLI, Python
   and TypeScript callers list more than 10,000 names under one prefix.
   Upgrade readers before using the new SDK iterators.
@@ -34,9 +124,420 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   existing files republish with the extracted metadata or sections.
 - `fyrr writer serve` counts failed head writes, unreadable envelope reads and
   blocked chain observations on `/metrics`, beside the existing log lines.
+- Document writes report `delete_where_matched` and `patch_where_matched`
+  for supplied filters, including zero. The patch count excludes delete
+  matches. Counts of changes by ID stay separate.
+
+- Readers can override the vector probe floor and initial rescore depth and
+  opt into cosine partition ordering for individual namespaces in
+  `[reader.vector_search.<name>]`. Omitted settings preserve the existing
+  search plan.
+
+- A string attribute can pin its filter index to `"bitmap"` or `"btree"` in
+  configuration and the Write API. Set `index` to `true` to return to the
+  default. The namespace report shows the requested and published kinds
+  while maintenance replaces the index.
+
+- An `invalid_argument` refusal of a tool call or of a `query`, `fetch`, `aggregate` or
+  `recall` body names the member that failed when it can, in a new optional `member`: a
+  path in the published input schema such as `caps[1].max`, never a value of the request.
+  MCP contract and HTTP API document 4.1 (#1085).
+
+- The writer writes a sidecar for each file above 1 MiB that it publishes,
+  `pages/<path>.<digest>` under the namespace: the levels of the file's page tree,
+  so that a later reader can check a single page. It is written in the background
+  once the head that publishes the file is written, from the tree kept while the
+  file was written (64 MiB per process) or by reading the file back, streamed in
+  5 MiB multipart parts, and never for bytes other than the manifest records.
+  Writers that publish content list `pages/` at most every 5 minutes and write
+  missing sidecars; `writer repair-sidecars` does it at once and also rewrites a
+  sidecar that does not hold. A namespace copy carries the source's sidecars,
+  checked against its manifest. Maintenance removes sidecars no kept publication
+  lists, a namespace delete removes them without an export entry, and `namespace
+  create` removes those a delete left. S3 buckets need the lifecycle rule
+  `AbortIncompleteMultipartUpload` (docs/deployment.md).
+  New: `fyrr_writer_sidecars_total{outcome}`, `fyrr_writer_sidecar_queue_age_seconds`,
+  and the codes `file_digest_mismatch` and `sidecar_too_large`
+  ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
+
+- `writer restore --missing-head` publishes the head's version again when the publication
+  manifest it names is missing, in a namespace of either kind, after the newest publication
+  still in storage whose chain is whole; it fails with the new code `head_unrecoverable`
+  when it cannot, also while a permission or member read waits after that publication
+  ([#884](https://github.com/fyrr-ai/fyrr/issues/884)).
+
+- The connector SDK (0.1.4) offers `consistent_read`, which reads a paged listing until two
+  consecutive reads agree, and `ConfirmedFacts`, which reads the facts a run reused again
+  right before a batch is handed over. The GitHub connector reads its collaborator lists
+  with `consistent_read` and the Jira connector keeps its per-run projects and catalogs in
+  `ConfirmedFacts`, both with the reads and requests they made before.
+  `docs/connectors/authoring.md` says when a provider must use them
+  ([#803](https://github.com/fyrr-ai/fyrr/issues/803)).
+
+- The connector SDK packs content batches with `ContentBatcher`: it builds and checks
+  each change once, joins the built rows into a batch, starts a new batch for a root that
+  is already pending, and tells the connector when a change alone is over a batch.
+  Local files and the example provider use it. A local-files batch near
+  `limits.max_bytes` now ends where the bound of each row with its bitmaps says, which
+  may be one file earlier than before ([#761](https://github.com/fyrr-ai/fyrr/issues/761)).
+  `lookup_revisions` asks the worker 256 roots at a time, and `context.all_revisions`
+  reads the whole revision view under a limit. A provider that uses
+  `ContentBatcher` needs `fyrr-connectors>=0.1.3`, as the example provider now does.
+- `POST /v1/namespaces/{namespace}/prewarm` opens a namespace and copies it to the mirror
+  in the background, ahead of its first query. It needs the `read` role and answers
+  `202` at once ([prewarm](docs/http-api.md#prewarm)).
+- The JSON `query` route takes `query_fuzziness` (`0`, `1`, `2` or `"auto"`): a term of a
+  text query also matches words of the index within that many edits of a character, the
+  first character excepted. It applies to the text ranking only, takes at most 32
+  different terms that take edits, and is refused with `query_match: "all"` and for an
+  n-gram index. The MCP `search` tool does not take it. See
+  [matching tokens](docs/http-api.md#matching-tokens).
+- The `writer_service event=worker_failed` line of `fyrr writer serve` carries
+  `at=` (when the service saw the worker fail) and `retry_at=` (when it runs
+  the source again), both RFC 3339 in UTC.
+- The MCP `search` tool takes `phrase`, as the JSON `query` route does: the
+  tokens of its `text` occur in a hit next to one another, in a namespace with
+  `fts_positions`. `tools/list` describes it.
+- `[namespace.analyzer]` gives the full-text index of `searchable_text` the
+  settings of an attribute's analyzer: the tokenizer (`simple`, `whitespace`,
+  `unicode`, `ngram`), one of 18 languages for stemming and stop words, stop
+  words of its own, ASCII folding and the maximum token length. The lexical
+  lane, `phrase` and `highlights` follow it. The analyzer is fixed when the
+  namespace is created. See [tuning](docs/tuning.md#the-analyzer-of-the-text).
+
+- A namespace can store token positions in the full-text index of
+  `searchable_text` (`fts_positions = true` in `[namespace]`), and the JSON
+  `query` route takes `phrase`: the tokens of a text next to one another in
+  order, required of a hit like `filter`, for a text and a vector ranking. Its
+  `slop` accepts only 0 until a newer Lance keeps every match for a larger one. A phrase on a namespace without positions is
+  `invalid_argument`.
+
+- An array of strings can have a full-text index, with one document per
+  element, and the JSON `query` route takes `query_attributes`: the full-text
+  attributes a text query scores, each with a weight, instead of only
+  `searchable_text`. A document scores the sum of the weighted scores of the
+  attributes it matches; `contains` takes an array too. An array stands alone
+  in `query_attributes`. The MCP `search` tool does not take the member.
+
+- A named vector attribute can be `multi`: a row holds a list of vectors of the
+  attribute's `dimensions` (`"multi": true` in `namespace.vectors`), for models
+  that represent a document by one vector per token. `search` takes `vectors`
+  (1 to 32 vectors, instead of `vector`) with such a `vector_attribute`, as does a
+  sub-query of the JSON `query` route, and Lance scores the query as one
+  multi-vector query: a row's score is the sum, over the query vectors, of the
+  best cosine similarity to any vector of the row. Only a namespace whose
+  `dense_metric` is `cosine` offers it, and a multi-vector attribute has no
+  `from`. The index is `IVF_RQ` as for the others, and the scores come from its
+  quantized codes, so they are not exact. A patch cannot change it. See
+  [tuning](docs/tuning.md#namespacevectors).
+
+- A namespace written through the document write API can declare named vector
+  attributes when it is created (`namespace.vectors`, or `settings.vectors` in
+  the first write): each has its own `dimensions` and its own vector index, and
+  may name a `string` attribute (`from`) that the writer embeds the vector from
+  when a row carries none. Rows may leave an attribute null, and a search of it
+  does not return them. `search` and the JSON `query` route take
+  `vector_attribute` (and a sub-query takes one) to name the attribute the dense
+  search reads; without it the built-in `vector` is searched, as before. A
+  search of a named attribute uses the same permissions and filters as one of
+  `vector`, but not its partition maps and centroid routing. At most 16 can be
+  declared (`limits::schema::MAX_VECTOR_ATTRIBUTES`). A patch keeps the stored
+  vectors and cannot change the attribute one was embedded from. The recall of
+  a namespace stays that of the built-in vector. See
+  [tuning](docs/tuning.md#namespacevectors).
+
+- The JSON `query` route takes `group_documents` and `caps`.
+  `group_documents: false` makes every matching record a hit, not only the best
+  record of each document. `caps` limits the hits per value of 1 to 4
+  attributes (`author`, `project`, `source_type` or a declared `string`
+  attribute), for example at most 3 per author; the request's `limit` still
+  applies. Both work for text, vector and fused rankings, and read only rows
+  the caller may read. They are refused with a listing, `queries` and
+  `sub_queries`. The MCP `search` tool does not take them. See
+  [Grouping and caps](docs/http-api.md#grouping-and-caps).
+
+- The JSON `query` route takes `boosts`: 1 to 8 terms added to the relevance
+  score of a text, vector or fused ranking, each a weight times an
+  `attribute` function `x / (x + midpoint)` of a numeric attribute or a
+  `recency` function `midpoint / (midpoint + d)` of the distance of a
+  `datetime` attribute from an `origin` the request gives (the reader has no
+  clock). A document among the lanes' candidates can reach the first rank
+  through a boost, `source_cap` still applies, and only rows the
+  caller may read are boosted. They do not go with `sub_queries` or `fusion`. The MCP
+  `search` tool does not take them. See [Boosts](docs/http-api.md#boosts).
+
+- `namespace.dense_metric` (`cosine`, the default, `squared_l2` or `dot`) and
+  `namespace.dense_element` (`f16`, the default, or `f32`) set the distance of
+  the vector index and the type a vector is stored in. Both are fixed when the
+  namespace is created, recorded in its policy and manifest and reported by
+  `GET /v1/namespaces/{namespace}` in `settings`. The
+  index build, the partition routing, the rescoring and the recall sample use
+  the namespace's metric. See [tuning](docs/tuning.md#namespace-vector-index).
+- The JSON `query` route takes `query_match`, which makes a text ranking
+  require all of its terms, and `contains`, which requires a hit to hold all
+  or any tokens of a string attribute with a full-text index. Both work next to
+  `filter`, with a text and with a vector ranking, and under the caller's
+  permissions. The MCP `search` tool does not take them.
+- The JSON `query` route takes `fields.highlights`: each excerpt then lists
+  the `[start, end)` ranges of its tokens that match the query, in the
+  codepoints of the record like its `start` and `end`. A token matches as the
+  namespace's full-text analyzer (stemming, folding, case) reduces it, so a
+  stemmed match is marked. At most 100 ranges per excerpt. The MCP tools do
+  not take it, and a request without it answers as before. See
+  [Returned fields](docs/http-api.md#returned-fields).
+
+- The `query` route of the HTTP API takes `sub_queries`: 1 to 16 searches in
+  one request, each with its own `filter`, ranking (`query` text, `vector`, or
+  both) and `limit`, read from one published version. Their hits follow one
+  another in request order, or `fusion` ranks the documents of all of them.
+  Every sub-query passes the same permissions as a single query, and the
+  memory, response size, `max_documents` and deadline bound the whole request.
+  It is no tool argument, so the MCP contract is unchanged. See
+  [Sub-queries](docs/http-api.md#sub-queries).
+- `writer namespace copy --to-config FILE` copies the configured namespace, as
+  the one version it serves, into the `[storage]` of another configuration file
+  (another bucket or region) under the same name. The copy is independent and
+  writable and finds the same documents with the same access. A different
+  `identity.hashing_key` fails with `hashing_key_mismatch`; a copy in the same
+  storage, which would need another name and so other hashes, or in one that
+  contains the source's storage or lies inside it is not supported
+  (`copy_same_storage`); an interrupted copy leaves no namespace and the same
+  command completes it. See [Backup and copy](docs/operations.md#backup-and-copy).
+- `filter` tests the text of a `string` with `starts_with`, `contains`,
+  `matches` (a regular expression) and the negations `not_starts_with`,
+  `not_contains` and `not_matches`. A prefix is answered from the B-tree of a
+  `string` attribute and a substring or an expression from its n-gram index
+  (`ngram = true`); the negations and the patterns without a literal of three
+  alphanumeric characters are scans bounded by the request deadline. A value is
+  never empty, and an expression is bounded to 512 bytes and a compiled size of
+  256 KiB. No case-insensitive test is offered. The write conditions and the
+  filters of `delete_where` and `patch_where` take the same tests. See
+  [Text tests](docs/mcp-tools.md#text-tests).
+- The `query` route of the HTTP API takes `fusion` and `rerank`. `fusion`
+  (`{"method":"rrf","rank_constant":60,"weights":[…]}`, with `queries`) ranks the
+  documents of all sub-queries by reciprocal rank fusion instead of merging
+  them round-robin. `rerank` (`{"enabled":false}`, or `attribute` and `query`)
+  switches the namespace's reranker off for a request or names what it scores;
+  the reranker's candidate count, deadline and spend limit still apply.
+  Neither is a tool argument, so the MCP contract is unchanged. A request
+  without them is answered as before. See
+  [Fusion and reranking](docs/http-api.md#fusion-and-reranking).
+- `POST /v1/namespaces/{namespace}/aggregate` on the reader computes `count`,
+  `sum`, `avg`, `min` and `max` over the documents a caller may read and a
+  `filter` selects, optionally grouped by up to four scalar fields, in key
+  order. The MCP `aggregate` tool takes the same arguments and answers the
+  same, so an agent counts what it may read in one call. `list_filters` now
+  runs the same scan. See [Aggregate](docs/http-api.md#aggregate).
+- `POST /v1/namespaces/{namespace}/recall` on the reader (an API key with the
+  `admin` and `read` roles) measures the vector index against an exact search on up to 100
+  stored vectors, optionally under a filter, and returns `recall_at_10`,
+  `recall_at_75` and the row counts, never a document. It runs within the
+  request deadline and holds one query slot. It has no MCP tool. See
+  [Recall](docs/http-api.md#recall) and
+  [Vector recall](docs/operations.md#vector-recall).
+- `fyrr writer namespace read-only true|false` and `PATCH /v1/namespaces/{namespace}`
+  with `{"read_only": …}` (an API key with the `admin` role) freeze a namespace or
+  thaw it. While it is frozen API writes and connector syncs of content and
+  listings are refused with `namespace_read_only`, a sync judged against the
+  published head as each envelope becomes durable; envelopes prepared before the
+  switch are still committed, and permission and member syncs, maintenance and
+  the switch itself still work. The namespace report shows
+  `read_only`. A build without the switch refuses the policy, readers included. See
+  [Freezing a namespace](docs/http-api.md#freezing-a-namespace).
+- `fyrr writer namespace list [--prefix P]` and `GET /v1/namespaces?prefix=P` on
+  the reader list the namespaces of the storage root, in name order, that start
+  with `P` and with the `namespace_prefix` of the caller's key. A namespace is
+  listed while any object exists under it. One call is one delimited listing of
+  `namespaces/`, and more than 10,000 matching names fail with
+  `too_many_namespaces`. The route needs an API key with the `admin` or `list`
+  role. See [Listing namespaces](docs/http-api.md#listing-namespaces).
+- `GET /v1/namespaces/{namespace}` on the reader reports the namespace's
+  settings with its attributes, approximate row count and logical bytes, the time
+  of the namespace's first publication, last write time, and the rows and bytes no
+  index covers yet. It is answered from the manifest the reader holds, and needs an API key with the `admin` or
+  `list` role, because its numbers are not filtered by row permissions. See
+  [Namespace report](docs/http-api.md#namespace-report).
+- `fyrr writer serve` serves `POST /v1/namespaces/{namespace}/documents` when
+  `[namespace.write_api]` is set: upserts (rows with an `id`, a text and typed
+  attributes) and deletes by id, one request published whole or refused whole.
+  The answer is sent when the served head holds the request. An API key with
+  the `write` role authenticates it. A namespace takes its documents from
+  connectors or from the API, as it was created. The path names any namespace
+  the key may write, and the first request for a name creates it. See
+  [HTTP write API](docs/http-api.md#write-documents).
+- The write API takes `patches`: rows that write some attributes, the readers
+  or the text, with its vector, of an existing document. What a patch does not
+  name stays as stored, the vector included, and nothing is embedded. A patch of
+  a document that does not exist is skipped and counted in the answer
+  (`patched`, `skipped`). A `vector` without the text, or a text without its
+  vector, is refused. See
+  [HTTP write API](docs/http-api.md#write-documents).
+- A schema says per attribute whether it has an index (`attribute_indexes`, the
+  default is the index of its type) and whether a `string` also has a
+  full-text or an n-gram index. A filter or sort on an attribute without an
+  index is answered by a scan of the table, bounded by the request deadline. A
+  write request that carries only `settings` adds attributes to a namespace that
+  exists and sets the indexes of its attributes, in one publication; a new
+  attribute reads null for the documents written before it, an index switched
+  off is dropped with it, and one switched on is built by the next
+  maintenance. Another type for an attribute and the removal of one are refused
+  (`attribute_type_change_refused`, `attribute_removal_refused`); a schema
+  change carries nothing else and waits for the first publication of its
+  namespace (`schema_change_with_rows`, `namespace_not_published`). See
+  [Changing the schema](docs/http-api.md#changing-the-schema) and
+  [`[namespace.attribute_indexes]`](docs/tuning.md#namespaceattribute_indexes).
+- The full-text index of an attribute has its own `analyzer`: the tokenizer
+  (`simple`, `whitespace`, `unicode` for Unicode word segmentation, which finds
+  the words of Chinese and Japanese text by a dictionary, or `ngram` with a
+  minimum and a maximum length and a prefix-only switch), a `language` for
+  stemming and stop words (18 are offered), a custom `stop_words` list,
+  `ascii_folding` and `max_token_length`. A change of it is a schema
+  change: the next maintenance builds the index again and publishes it, and the
+  index it replaces serves until then. An index without an analyzer takes the
+  analyzer of the namespace, and an analyzer without an index (`full_text` off) is
+  kept and not used. See [Analyzer](docs/tuning.md#analyzer-of-a-full-text-index).
+- The write API takes `delete_where` and `patch_where`: a filter whose matching
+  documents are deleted, or patched with the attributes or readers of `set`.
+  The committer evaluates it once against the state the request is applied to;
+  more than 10,000 matches refuse the request and change nothing. Deletes by
+  filter apply before the rest of the request, patches by filter next. A filter
+  write ignores row permissions and needs an API key with the `admin` role
+  besides `write`. See
+  [HTTP write API](docs/http-api.md#write-documents).
+- The write API takes `conditions`: a filter by the `id` of an upsert, a patch
+  or a delete that the stored document must meet when the committer applies
+  the change, which may compare it with the change's own row. A change whose
+  condition is not met writes nothing and is counted in `skipped`; a document
+  that is not there meets the condition of an upsert only. Setting conditions
+  needs an API key with the `admin` role besides `write`. See
+  [Conditions](docs/http-api.md#conditions).
+- A row of the write API may carry its own `vector`, and so may a section of a
+  connector document (the optional `vector` column of the document-change
+  contract, version 1.4). Such a row is stored with that vector and its text is
+  not embedded. A vector of another dimension, with a non-finite element or
+  all zeros is refused as `vector_invalid`; a `null` one of the write API is as
+  if it was not given, also in a patch. A creating request declares the
+  namespace's vector `model` and `dimensions` in `settings.embedding`, and a
+  deployment whose documents all carry vectors needs no `[embedding]` table.
+  See [HTTP write API](docs/http-api.md#write-documents).
+- The JSON `query` route takes `fields`: the typed attributes to return (an
+  `include` list, or all of them but an `exclude` list), the vector of a row as
+  an array of numbers, and with `scores` the raw lexical score and vector
+  distance next to the final score. Only those columns are read, and only of
+  rows the caller may read. The MCP tools keep their output. See
+  [Returned fields](docs/http-api.md#returned-fields).
+- `search` takes a `vector`, a query vector used instead of an embedding of the
+  query text; alone, it searches the dense lane only and makes no embedding
+  call. `exact: true` scans every row that passes the filters and the caller's
+  permissions instead of probing the index, up to 100000 rows and the request
+  deadline. The dense candidate depth is at least the request `limit`. See
+  [`search`](docs/mcp-tools.md#search).
+- `search` takes one `filter` argument, a tree of `and`, `or`, `not` and
+  comparisons (`eq`, `ne`, `in`, `not_in`, `lt`, `lte`, `gt`, `gte`) of
+  at most 64 nodes and 16 levels over the built-in fields and the namespace's typed
+  attributes, over MCP and the JSON HTTP API. Values are checked against the
+  attribute types; the other filter arguments compile to the same tree. See
+  [Filters](docs/mcp-tools.md#filters).
+- `search` without `query` takes `order_by`: up to 4 sort keys, each a built-in
+  field or a typed attribute, ascending or descending. Missing values sort
+  first ascending and last descending, and ties are broken by the document key.
+  See [Ordering a listing](docs/mcp-tools.md#ordering-a-listing).
+- A listing (`search` without `query` or `queries`) takes `offset` and a
+  `limit` of up to 1000, with `offset + limit` at most 1000. Ordering by the
+  document key and filtering for the key after the last one seen scans a whole
+  namespace; see [Paging and scanning](docs/mcp-tools.md#paging-and-scanning)
+  and the [export recipe](docs/http-api.md#export-a-namespace).
+- The reader serves `search` and `fetch` as plain JSON at
+  `POST /v1/namespaces/{namespace}/query` and `.../fetch`, next to MCP, with
+  the same authentication, scheduler, deadline and rate limits. Errors map to
+  HTTP statuses, and 429 and 503 answers carry `Retry-After`. See
+  [HTTP JSON API](docs/http-api.md).
+- The JSON routes serve the namespace the request path names, not only
+  `namespace.name`: the reader opens it on its first request, after the
+  caller's API key role and `namespace_prefix` have admitted it, and keeps up
+  to 8 such namespaces open. OIDC users read the configured namespace only. A
+  namespace that does not exist costs one read of its head and is answered as
+  one that does not bind the caller (previously `404`). `/mcp` still serves the
+  configured namespace. See
+  [HTTP JSON API](docs/http-api.md).
+- The Jira connector indexes the custom fields listed in the new
+  `scope.fields` (rich text, string or number values) as `field` sections
+  labelled with the field ID, for example acceptance criteria. See
+  [Jira](docs/connectors/jira.md#documents).
+- The Jira connector records each issue's key as the document attribute
+  `jira.key` and starts the summary section with it (`PROJ-123 Summary`).
+  `search` with `attributes: [{"key": "jira.key", "values": ["PROJ-123"]}]`
+  and `order: "updated_at"` returns that issue without a `query`. Every Jira
+  issue gets a new revision and its summary is embedded again: at its next
+  update, or at the connector's next full rescan (the first content sync at
+  least 12 hours after the previous one) and the commit that follows. To do
+  it at once, run `fyrr writer sync <source> --kind content --full`, then
+  `fyrr writer commit`. The key counts toward `document_max_bytes`. See
+  [Jira](docs/connectors/jira.md#documents).
+- HTTP MCP clients can authenticate with operator-issued API keys without an
+  identity provider. Give each role its own `[[identity.api_keys]]` entry and
+  `readers` grants. To revoke a key, remove it from every writer
+  configuration, republish identity, and refresh the readers. An HTTP
+  reader without an authentication method is now refused when `reader serve`
+  starts, and `config check` reports it as a warning, instead of being a
+  configuration error for every command. See
+  [HTTP login and users](docs/http-users.md#api-keys).
+- API keys carry `roles` (`read`, `write`, `list`, `admin`; default `read`)
+  and an optional `namespace_prefix`. `fyrr writer keys` publishes the keys of
+  a deployment as one artifact under the storage root and is required: readers
+  refuse every API key until they can read it, refuse a key removed from it
+  within two version checks, and answer `403 forbidden` to a key without the
+  role a route needs. See
+  [identity](docs/identity.md#identityapi_keys).
+- The reader sends `instructions` in the MCP `initialize` result: what
+  fyrr searches and a request to search it before looking through files.
+  Clients that pass instructions on tell their agent when to search.
+  `reader.instructions` (absent by default) replaces that text; an empty
+  string sends none. See
+  [reader and writer settings](docs/reader-writer.md).
+- An optional Claude Code plugin (`plugins/fyrr`, marketplace `fyrr`)
+  adds a reminder of its own at the start of every session. See
+  [connect an agent](docs/connect.md).
+- `writer.threads` (absent by default) bounds the CPU threads of each writer
+  process: its async runtime, Lance's compute runtime, the parallel-iterator
+  pool used by vector index builds and the full-text build workers. See
+  [reader and writer settings](docs/reader-writer.md).
+- `namespace.dense_rq_bits` (1 to 9, default 1) sets the RaBitQ bits per
+  dimension of the vector index. The value is recorded and fixed when the
+  namespace is created; see [tuning](docs/tuning.md).
+- `namespace.dense_partition_rows` (32 to 4096, default 550) sets the target
+  rows per partition of the vector index, recorded and fixed like
+  `dense_rq_bits`. `writer maintain` re-partitions the index as the namespace grows,
+  without leaving it unindexed or blocking readers. Each vector index entry
+  of the content manifest records its `partitions`.
+
+- `[namespace.attributes]` declares typed attributes for a new namespace:
+  `string`, `int`, `float`, `bool` or `datetime`. Each is a nullable table
+  column of its own with a B-tree (bitmap for `bool`) index, and the schema is
+  recorded in the namespace's policy artifact and in every content manifest.
+  Writes over HTTP supply the values. See
+  [tuning](docs/tuning.md#namespaceattributes).
+- Typed attributes take three more scalar types, `uint` (64-bit unsigned),
+  `uuid` (stored in 16 bytes) and `bytes` (base64 in requests; stored, never
+  filtered, sorted or indexed), and arrays of every scalar type but `bytes`,
+  declared as `{ array = "string" }`. An array has a label-list index. `filter`
+  tests an array with `contains`, `not_contains`, `contains_any`,
+  `contains_all` and `contains_none`; `order_by` refuses an array and `bytes`. A query's `fields` returns
+  them as a number, a UUID string, base64 and a JSON array. Existing schemas
+  are unchanged. See
+  [tuning](docs/tuning.md#namespaceattributes) and
+  [Filters](docs/mcp-tools.md#filters).
 
 ### Changed
 
+- **Breaking:** `fyrr writer namespace delete` deletes the data of the namespace
+  too, not only its serving head. It asks for `--export DIR` or
+  `--delete-data NAME` and otherwise only prints its plan.
+- `reader.concurrency` takes up to 64, not 16. When a namespace is full, up to 64
+  more HTTP requests wait at most 800 ms for a place instead of getting `busy`
+  at once.
+- Linux binaries and images use jemalloc as their memory allocator
+  ([tuning](docs/tuning.md#allocator-tuning-jemalloc)).
 - `reader.concurrency` now defaults to one request per CPU thread, at least 8
   and at most 32, instead of 8. [Beyond eight](docs/reader-writer.md#searches-beyond-eight)
   in a namespace only single searches of a warm version run. They take up to
@@ -251,10 +752,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `accepted_at`, which `writer status` shows and a later copy keeps. Both fail with the
   new code `recovery_not_pending` when there is nothing to confirm or accept
   ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
-- A reader can open a newer minor publication without the index on
-  `author`, `project`, `updated_at` or the connector label list when the
-  [content manifest](docs/operations.md#compatibility) proves the column
-  has no values. The writer continues to build all four indexes.
+- The first publication of a write API namespace leaves out the index on
+  `author`, `project`, `updated_at` or the connector label list when the column
+  has no values, and the [content manifest](docs/operations.md#compatibility)
+  says so. A connector namespace has all four indexes.
 - The reader uses document properties verified at publication to choose
   how to look up documents, count them and run lexical searches. A connector
   with one record per document can now use the same shortcuts as API writes.
@@ -271,7 +772,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   a tree over the file's 4 KiB pages. The writer takes it from the bytes it writes,
   so a publication reads no file back for it; `fyrr_writer_file_read_backs_total`
   counts the files it had to read, such as one an earlier process wrote before it
-  stopped. The contracts stay 6.0, and a namespace published before this change
+  stopped. A namespace that an unreleased build published before this change
   fails with `publication_invalid`: create it again
   ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
 - `writer restore` refuses with `restore_horizon_expired` a publication a file of
@@ -332,10 +833,6 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
     document passed with `200` and wrote it. A `delete_where` or `patch_where`, or a condition
     on a stored document, was accepted and then failed the commit at every retry
     (`commit_failed changed_row_scan_failed`), which stuck the namespace.
-  - **Envelopes already queued:** an envelope accepted before this release is refused
-    whole by the committer: `document_invalid` for a condition on a stored document,
-    `filter_invalid` for `delete_where` or `patch_where`. Connector batches carry no
-    conditions.
 
   ([#399](https://github.com/fyrr-ai/fyrr/issues/399), N129).
 
@@ -356,9 +853,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   written twice is refused, and a data error reports its line and column in the stored
   document ([#739](https://github.com/fyrr-ai/fyrr/issues/739)).
 
-- The Helm chart's reader readiness probe waits 5 s for its storage read, and a reader pod
-  gets a 305 s grace period on `SIGTERM`, above its 302 s drain. `scripts/check-docs` checks
-  the chart's `config` block and its reader port
+- The Helm chart's reader readiness probe has a timeout of 5 s. A reader pod that stops
+  takes connections for 5 s more, then drains its requests for up to 302 s, within a grace
+  period of 310 s. `scripts/check-docs` checks the chart's `config` block and its reader port
   ([#755](https://github.com/fyrr-ai/fyrr/issues/755)).
 - The Python and TypeScript clients wait at least 150 seconds for the answer to a namespace
   deletion, as the writer answers it after waiting out the namespace lease twice; its
@@ -369,9 +866,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   a `max_retries` or `backoff`, out of range when it is made; `None` and an `httpx.Timeout`
   are taken as before ([#774](https://github.com/fyrr-ai/fyrr/issues/774)).
 
-- The Slack connector changes of [#818](https://github.com/fyrr-ai/fyrr/pull/818) are
-  reverted. Window text is still unescaped twice, a known defect left for a later change
-  with a `render.FORMAT` bump ([#763](https://github.com/fyrr-ai/fyrr/issues/763)).
+- The `slack` connector renders the text of a conversation window once. It rendered
+  it twice, so a typed `&lt;` was indexed as `<`, and a typed `<@U…>` as a mention
+  ([#763](https://github.com/fyrr-ai/fyrr/issues/763)).
 
 - Google Drive builds its service-account credentials once per API and derives them per
   user. A user's sessions close after the last content or permission feed read as that
@@ -543,7 +1040,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   without them, or with a form of them that a build does not know, is served, and only
   the writer refuses it (`newer_release_required`). `directory` marks an identity that
   holds a published directory read, which a reader with a directory provider requires.
-  The contract 2.0 is unreleased and takes no step; this release writes 3.0 (`recovery`). With a directory provider, readers
+  With a directory provider, readers
   refuse the identity of an unreleased build (`authorization_unavailable`); recreate
   the namespace.
 - **Breaking:** `writer.commit.merge_fts_segments` is removed; a configuration that
@@ -701,8 +1198,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   retrieval policy digest is gone and the reader compares the settings
   themselves. The policy writes `fts_positions` and `analyzer` beside the other
   settings in place of `fts`, and the HTTP API's namespace settings and the
-  generated clients follow. Content manifests are 6.0 and policy artifacts 5.0;
-  a namespace of an unreleased build is refused, so recreate it.
+  generated clients follow. A namespace of an unreleased build is refused, so
+  recreate it.
 - `PATCH` and `DELETE /v1/namespaces/{namespace}` answer `{"error":"<code>"}`
   for every status, as the other routes do, not a SCIM error; `DELETE` admits
   the key against the namespace of its path, as `PATCH` does, so a namespace
@@ -754,11 +1251,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   now means the default instead of `400 invalid_argument`, as the OpenAPI schema
   says. A required member that is `null` is still refused.
 - Each stored contract has one major, whatever a document holds. v0.2.0
-  writes and reads content manifest 6.0, policy artifact 5.0, prepared
-  envelope and envelope rejection 6.0, and serving head and
-  history cut 4.1. The majors that the older entries below name for plain
-  documents (manifest 4.1 and 5.0, policy 3.1 and 4.0, envelope 5.0) are no longer
-  read: this build refuses any other major, an older one before it reads the
+  writes and reads content manifest 6.0 (6.1 without the indexes of empty
+  metadata columns), policy artifact 5.0, identity artifact 3.0, prepared
+  envelope and envelope rejection 6.0, connector cursor 2.0, and serving head
+  and history cut 4.2 (a serving head is 4.3 after the first write with an
+  `idempotency_key`). It refuses any other major, an older one before it reads the
   document. A manifest always carries `stats`, so the namespace report always has `rows`,
   `logical_bytes` and `first_published_at`, never `null`. A connector batch must have
   `sections[].vector` (a contract 1.3 batch without it is refused). A
@@ -837,9 +1334,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   of the file, so a filter or `order_by` can use them. `search`, `fetch` and
   `list_filters` return the same fields as before. A connector namespace
   created without the columns is refused: recreate it under a new name with
-  v0.2.0 and sync its sources again. A manifest of the new layout is
-  content-manifest 6.0 and its policy artifact 5.0, so an older build refuses
-  it instead of reading nulls. The
+  v0.2.0 and sync its sources again. The
   `key=value` attributes of a connector document stay in the `attributes`
   column. The `title` has a full-text index, so a query can rank by it with
   `query_attributes`. A namespace or a configuration made by an unreleased build between
@@ -860,429 +1355,6 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   or a value above 2^32 − 1 failed every attempt before sending, and one from 2^31 to
   2^32 − 1 timed out after 1 ms. A transport of your own still gets any `timeoutMs` of at least 1
   ([#625](https://github.com/fyrr-ai/fyrr/issues/625)).
-
-### Added
-
-- Document writes report `delete_where_matched` and `patch_where_matched`
-  for supplied filters, including zero. The patch count excludes delete
-  matches. Counts of changes by ID stay separate.
-
-- Readers can override the vector probe floor and initial rescore depth and
-  opt into cosine partition ordering for individual namespaces in
-  `[reader.vector_search.<name>]`. Omitted settings preserve the existing
-  search plan.
-
-- A string attribute can pin its filter index to `"bitmap"` or `"btree"` in
-  configuration and the Write API. Set `index` to `true` to return to the
-  default. The namespace report shows the requested and published kinds
-  while maintenance replaces the index.
-
-- An `invalid_argument` refusal of a tool call or of a `query`, `fetch`, `aggregate` or
-  `recall` body names the member that failed when it can, in a new optional `member`: a
-  path in the published input schema such as `caps[1].max`, never a value of the request.
-  MCP contract and HTTP API document 4.1 (#1085).
-
-- The writer writes a sidecar for each file above 1 MiB that it publishes,
-  `pages/<path>.<digest>` under the namespace: the levels of the file's page tree,
-  so that a later reader can check a single page. It is written in the background
-  once the head that publishes the file is written, from the tree kept while the
-  file was written (64 MiB per process) or by reading the file back, streamed in
-  5 MiB multipart parts, and never for bytes other than the manifest records.
-  Writers that publish content list `pages/` at most every 5 minutes and write
-  missing sidecars; `writer repair-sidecars` does it at once and also rewrites a
-  sidecar that does not hold. A namespace copy carries the source's sidecars,
-  checked against its manifest. Maintenance removes sidecars no kept publication
-  lists, a namespace delete removes them without an export entry, and `namespace
-  create` removes those a delete left. S3 buckets need the lifecycle rule
-  `AbortIncompleteMultipartUpload` (docs/deployment.md).
-  New: `fyrr_writer_sidecars_total{outcome}`, `fyrr_writer_sidecar_queue_age_seconds`,
-  and the codes `file_digest_mismatch` and `sidecar_too_large`
-  ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
-
-- `writer restore --missing-head` publishes the head's version again when the publication
-  manifest it names is missing, in a namespace of either kind, after the newest publication
-  still in storage whose chain is whole; it fails with the new code `head_unrecoverable`
-  when it cannot, also while a permission or member read waits after that publication
-  ([#884](https://github.com/fyrr-ai/fyrr/issues/884)).
-
-- The connector SDK (0.1.4) offers `consistent_read`, which reads a paged listing until two
-  consecutive reads agree, and `ConfirmedFacts`, which reads the facts a run reused again
-  right before a batch is handed over. The GitHub connector reads its collaborator lists
-  with `consistent_read` and the Jira connector keeps its per-run projects and catalogs in
-  `ConfirmedFacts`, both with the reads and requests they made before.
-  `docs/connectors/authoring.md` says when a provider must use them
-  ([#803](https://github.com/fyrr-ai/fyrr/issues/803)).
-
-- The connector SDK packs content batches with `ContentBatcher`: it builds and checks
-  each change once, joins the built rows into a batch, starts a new batch for a root that
-  is already pending, and tells the connector when a change alone is over a batch.
-  Local files and the example provider use it. A local-files batch near
-  `limits.max_bytes` now ends where the bound of each row with its bitmaps says, which
-  may be one file earlier than before ([#761](https://github.com/fyrr-ai/fyrr/issues/761)).
-  `lookup_revisions` asks the worker 256 roots at a time, and `context.all_revisions`
-  reads the whole revision view under a limit. The SDK is 0.1.3; a provider that uses
-  `ContentBatcher` needs `fyrr-connectors>=0.1.3`, as the example provider now does.
-- `POST /v1/namespaces/{namespace}/prewarm` opens a namespace and copies it to the mirror
-  in the background, ahead of its first query. It needs the `read` role and answers
-  `202` at once ([prewarm](docs/http-api.md#prewarm)).
-- The JSON `query` route takes `query_fuzziness` (`0`, `1`, `2` or `"auto"`): a term of a
-  text query also matches words of the index within that many edits of a character, the
-  first character excepted. It applies to the text ranking only, takes at most 32
-  different terms that take edits, and is refused with `query_match: "all"` and for an
-  n-gram index. The MCP `search` tool does not take it. See
-  [matching tokens](docs/http-api.md#matching-tokens).
-- The `writer_service event=worker_failed` line of `fyrr writer serve` carries
-  `at=` (when the service saw the worker fail) and `retry_at=` (when it runs
-  the source again), both RFC 3339 in UTC.
-- The MCP `search` tool takes `phrase`, as the JSON `query` route does: the
-  tokens of its `text` occur in a hit next to one another, in a namespace with
-  `fts_positions`. `tools/list` describes it.
-- `[namespace.analyzer]` gives the full-text index of `searchable_text` the
-  settings of an attribute's analyzer: the tokenizer (`simple`, `whitespace`,
-  `unicode`, `ngram`), one of 18 languages for stemming and stop words, stop
-  words of its own, ASCII folding and the maximum token length. The lexical
-  lane, `phrase` and `highlights` follow it. The analyzer is fixed when the
-  namespace is created. See [tuning](docs/tuning.md#the-analyzer-of-the-text).
-
-- A namespace can store token positions in the full-text index of
-  `searchable_text` (`fts_positions = true` in `[namespace]`), and the JSON
-  `query` route takes `phrase`: the tokens of a text next to one another in
-  order, required of a hit like `filter`, for a text and a vector ranking. Its
-  `slop` accepts only 0 until a newer Lance keeps every match for a larger one. A phrase on a namespace without positions is
-  `invalid_argument`. The MCP `search` tool does not take the member. A
-  namespace with positions writes the indexed policy and manifest versions.
-
-- An array of strings can have a full-text index, with one document per
-  element, and the JSON `query` route takes `query_attributes`: the full-text
-  attributes a text query scores, each with a weight, instead of only
-  `searchable_text`. A document scores the sum of the weighted scores of the
-  attributes it matches; `contains` takes an array too. An array stands alone
-  in `query_attributes`. The MCP `search` tool does not take the member.
-
-- A named vector attribute can be `multi`: a row holds a list of vectors of the
-  attribute's `dimensions` (`"multi": true` in `namespace.vectors`), for models
-  that represent a document by one vector per token. `search` takes `vectors`
-  (1 to 32 vectors, instead of `vector`) with such a `vector_attribute`, as does a
-  sub-query of the JSON `query` route, and Lance scores the query as one
-  multi-vector query: a row's score is the sum, over the query vectors, of the
-  best cosine similarity to any vector of the row. Only a namespace whose
-  `dense_metric` is `cosine` offers it, and a multi-vector attribute has no
-  `from`. The index is `IVF_RQ` as for the others, and the scores come from its
-  quantized codes, so they are not exact. A patch cannot change it. See
-  [tuning](docs/tuning.md#namespacevectors).
-
-- A namespace written through the document write API can declare named vector
-  attributes when it is created (`namespace.vectors`, or `settings.vectors` in
-  the first write): each has its own `dimensions` and its own vector index, and
-  may name a `string` attribute (`from`) that the writer embeds the vector from
-  when a row carries none. Rows may leave an attribute null, and a search of it
-  does not return them. `search` and the JSON `query` route take
-  `vector_attribute` (and a sub-query takes one) to name the attribute the dense
-  search reads; without it the built-in `vector` is searched, as before. A
-  search of a named attribute uses the same permissions and filters as one of
-  `vector`, but not its partition maps and centroid routing. At most 16 can be
-  declared (`limits::schema::MAX_VECTOR_ATTRIBUTES`). A patch keeps the stored
-  vectors and cannot change the attribute one was embedded from. The recall of
-  a namespace stays that of the built-in vector. A namespace with vector
-  attributes is content-manifest 6.0 and policy-artifact 5.0, so an older build
-  refuses it. See [tuning](docs/tuning.md#namespacevectors).
-
-- The JSON `query` route takes `group_documents` and `caps`.
-  `group_documents: false` makes every matching record a hit, not only the best
-  record of each document. `caps` limits the hits per value of 1 to 4
-  attributes (`author`, `project`, `source_type` or a declared `string`
-  attribute), for example at most 3 per author; the request's `limit` still
-  applies. Both work for text, vector and fused rankings, and read only rows
-  the caller may read. They are refused with a listing, `queries` and
-  `sub_queries`. The MCP `search` tool does not take them. See
-  [Grouping and caps](docs/http-api.md#grouping-and-caps).
-
-- The JSON `query` route takes `boosts`: 1 to 8 terms added to the relevance
-  score of a text, vector or fused ranking, each a weight times an
-  `attribute` function `x / (x + midpoint)` of a numeric attribute or a
-  `recency` function `midpoint / (midpoint + d)` of the distance of a
-  `datetime` attribute from an `origin` the request gives (the reader has no
-  clock). A document among the lanes' candidates can reach the first rank
-  through a boost, the composition's slot rules still apply, and only rows the
-  caller may read are boosted. They do not go with `sub_queries` or `fusion`. The MCP
-  `search` tool does not take them. See [Boosts](docs/http-api.md#boosts).
-
-- `namespace.dense_metric` (`cosine`, the default, `squared_l2` or `dot`) and
-  `namespace.dense_element` (`f16`, the default, or `f32`) set the distance of
-  the vector index and the type a vector is stored in. Both are fixed when the
-  namespace is created, recorded in its policy and manifest and reported by
-  `GET /v1/namespaces/{namespace}` in `settings`. The
-  index build, the partition routing, the rescoring and the recall sample use
-  the namespace's metric. A namespace with another metric or element type is
-  content-manifest 6.0 and policy-artifact 5.0, so an older build refuses it. See
-  [tuning](docs/tuning.md#namespace-vector-index).
-- The JSON `query` route takes `query_match`, which makes a text ranking
-  require all of its terms, and `contains`, which requires a hit to hold all
-  or any tokens of a string attribute with a full-text index. Both work next to
-  `filter`, with a text and with a vector ranking, and under the caller's
-  permissions. The MCP `search` tool does not take them.
-- The JSON `query` route takes `fields.highlights`: each excerpt then lists
-  the `[start, end)` ranges of its tokens that match the query, in the
-  codepoints of the record like its `start` and `end`. A token matches as the
-  namespace's full-text analyzer (stemming, folding, case) reduces it, so a
-  stemmed match is marked. At most 100 ranges per excerpt. The MCP tools do
-  not take it, and a request without it answers as before. See
-  [Returned fields](docs/http-api.md#returned-fields).
-
-- The `query` route of the HTTP API takes `sub_queries`: 1 to 16 searches in
-  one request, each with its own `filter`, ranking (`query` text, `vector`, or
-  both) and `limit`, read from one published version. Their hits follow one
-  another in request order, or `fusion` ranks the documents of all of them.
-  Every sub-query passes the same permissions as a single query, and the
-  memory, response size, `max_documents` and deadline bound the whole request.
-  It is no tool argument, so the MCP contract is unchanged. See
-  [Sub-queries](docs/http-api.md#sub-queries).
-- `writer namespace copy --to-config FILE` copies the configured namespace, as
-  the one version it serves, into the `[storage]` of another configuration file
-  (another bucket or region) under the same name. The copy is independent and
-  writable and finds the same documents with the same access. A different
-  `identity.hashing_key` fails with `hashing_key_mismatch`; a copy in the same
-  storage, which would need another name and so other hashes, or in one that
-  contains the source's storage or lies inside it is not supported
-  (`copy_same_storage`); an interrupted copy leaves no namespace and the same
-  command completes it. See [Backup and copy](docs/operations.md#backup-and-copy).
-- `filter` tests the text of a `string` with `starts_with`, `contains`,
-  `matches` (a regular expression) and the negations `not_starts_with`,
-  `not_contains` and `not_matches`. A prefix is answered from the B-tree of a
-  `string` attribute and a substring or an expression from its n-gram index
-  (`ngram = true`); the negations and the patterns without a literal of three
-  alphanumeric characters are scans bounded by the request deadline. A value is
-  never empty, and an expression is bounded to 512 bytes and a compiled size of
-  256 KiB. No case-insensitive test is offered. The write conditions and the
-  filters of `delete_where` and `patch_where` take the same tests. See
-  [Text tests](docs/mcp-tools.md#text-tests).
-- The `query` route of the HTTP API takes `fusion` and `rerank`. `fusion`
-  (`{"method":"rrf","rank_constant":60,"weights":[…]}`, with `queries`) ranks the
-  documents of all sub-queries by reciprocal rank fusion instead of merging
-  them round-robin. `rerank` (`{"enabled":false}`, or `attribute` and `query`)
-  switches the namespace's reranker off for a request or names what it scores;
-  the reranker's candidate count, deadline and spend limit still apply.
-  Neither is a tool argument, so the MCP contract is unchanged. A request
-  without them is answered as before. See
-  [Fusion and reranking](docs/http-api.md#fusion-and-reranking).
-- `POST /v1/namespaces/{namespace}/aggregate` on the reader computes `count`,
-  `sum`, `avg`, `min` and `max` over the documents a caller may read and a
-  `filter` selects, optionally grouped by up to four scalar fields, in key
-  order. The MCP `aggregate` tool takes the same arguments and answers the
-  same, so an agent counts what it may read in one call. `list_filters` now
-  runs the same scan. See [Aggregate](docs/http-api.md#aggregate).
-- `POST /v1/namespaces/{namespace}/recall` on the reader (an API key with the
-  `admin` and `read` roles) measures the vector index against an exact search on up to 100
-  stored vectors, optionally under a filter, and returns `recall_at_10`,
-  `recall_at_75` and the row counts, never a document. It runs within the
-  request deadline and holds one query slot. It has no MCP tool. See
-  [Recall](docs/http-api.md#recall) and
-  [Vector recall](docs/operations.md#vector-recall).
-- `fyrr writer namespace read-only true|false` and `PATCH /v1/namespaces/{namespace}`
-  with `{"read_only": …}` (an API key with the `admin` role) freeze a namespace or
-  thaw it. While it is frozen API writes and connector syncs are refused with
-  `namespace_read_only`, judged against the published head as each envelope
-  becomes durable; envelopes prepared before the switch are still committed, and
-  maintenance and the switch itself still work. The namespace report shows
-  `read_only`. A build without the switch refuses the policy, readers included. See
-  [Freezing a namespace](docs/http-api.md#freezing-a-namespace).
-- `fyrr writer namespace list [--prefix P]` and `GET /v1/namespaces?prefix=P` on
-  the reader list the namespaces of the storage root, in name order, that start
-  with `P` and with the `namespace_prefix` of the caller's key. A namespace is
-  listed while any object exists under it. One call is one delimited listing of
-  `namespaces/`, and more than 10,000 matching names fail with
-  `too_many_namespaces`. The route needs an API key with the `admin` or `list`
-  role. See [Listing namespaces](docs/http-api.md#listing-namespaces).
-- `GET /v1/namespaces/{namespace}` on the reader reports the namespace's
-  settings with its attributes, approximate row count and logical bytes, the time
-  of the namespace's first publication, last write time, and the rows and bytes no
-  index covers yet. It is answered from the manifest the reader holds, and needs an API key with the `admin` or
-  `list` role, because its numbers are not filtered by row permissions. The
-  content manifest gains `stats` (publication contract 4.1). See
-  [Namespace report](docs/http-api.md#namespace-report).
-- `fyrr writer serve` serves `POST /v1/namespaces/{namespace}/documents` when
-  `[namespace.write_api]` is set: upserts (rows with an `id`, a text and typed
-  attributes) and deletes by id, one request published whole or refused whole.
-  The answer is sent when the served head holds the request. An API key with
-  the `write` role authenticates it. A namespace takes its documents from
-  connectors or from the API, as it was created. The path names any namespace
-  the key may write, and the first request for a name creates it. See
-  [HTTP write API](docs/http-api.md#write-documents).
-- The write API takes `patches`: rows that write some attributes, the readers
-  or the text, with its vector, of an existing document. What a patch does not
-  name stays as stored, the vector included, and nothing is embedded. A patch of
-  a document that does not exist is skipped and counted in the answer
-  (`patched`, `skipped`). A `vector` without the text, or a text without its
-  vector, is refused. See
-  [HTTP write API](docs/http-api.md#write-documents).
-- A schema says per attribute whether it has an index (`attribute_indexes`, the
-  default is the index of its type) and whether a `string` also has a
-  full-text or an n-gram index. A filter or sort on an attribute without an
-  index is answered by a scan of the table, bounded by the request deadline. A
-  write request that carries only `settings` adds attributes to a namespace that
-  exists and sets the indexes of its attributes, in one publication; a new
-  attribute reads null for the documents written before it, an index switched
-  off is dropped with it, and one switched on is built by the next
-  maintenance. Another type for an attribute and the removal of one are refused
-  (`attribute_type_change_refused`, `attribute_removal_refused`); a schema
-  change carries nothing else and waits for the first publication of its
-  namespace (`schema_change_with_rows`, `namespace_not_published`). A manifest that
-  records index options is content-manifest 6.0 and a policy artifact whose
-  settings hold them 5.0, which an older build refuses, as it refuses every
-  other major. See
-  [Changing the schema](docs/http-api.md#changing-the-schema) and
-  [`[namespace.attribute_indexes]`](docs/tuning.md#namespaceattribute_indexes).
-- The full-text index of an attribute has its own `analyzer`: the tokenizer
-  (`simple`, `whitespace`, `unicode` for Unicode word segmentation, which finds
-  the words of Chinese and Japanese text by a dictionary, or `ngram` with a
-  minimum and a maximum length and a prefix-only switch), a `language` for
-  stemming and stop words (18 are offered), a custom `stop_words` list,
-  `ascii_folding` and `max_token_length`. The analyzer is an option of the
-  index, so it travels in the contract versions that carry index options
-  (content-manifest 6.0, policy-artifact 5.0). A change of it is a schema
-  change: the next maintenance builds the index again and publishes it, and the
-  index it replaces serves until then. An index without an analyzer takes the
-  analyzer of the namespace, and an analyzer without an index (`full_text` off) is
-  kept and not used. See [Analyzer](docs/tuning.md#analyzer-of-a-full-text-index).
-- The write API takes `delete_where` and `patch_where`: a filter whose matching
-  documents are deleted, or patched with the attributes or readers of `set`.
-  The committer evaluates it once against the state the request is applied to;
-  more than 10,000 matches refuse the request and change nothing. Deletes by
-  filter apply before the rest of the request, patches by filter next. A filter
-  write ignores row permissions and needs an API key with the `admin` role
-  besides `write`. An envelope with a filter write has contract version 6.0,
-  which enters together with conditions: every committer that reads 6.0 knows
-  both. See
-  [HTTP write API](docs/http-api.md#write-documents).
-- The write API takes `conditions`: a filter by the `id` of an upsert, a patch
-  or a delete that the stored document must meet when the committer applies
-  the change, which may compare it with the change's own row. A change whose
-  condition is not met writes nothing and is counted in `skipped`; a document
-  that is not there meets the condition of an upsert only. Setting conditions
-  needs an API key with the `admin` role besides `write`. An envelope with a
-  condition has contract version 6.0, which a committer that does not know
-  conditions refuses; other envelopes stay 5.0 and this build reads both. See
-  [Conditions](docs/http-api.md#conditions).
-- A row of the write API may carry its own `vector`, and so may a section of a
-  connector document (the optional `vector` column of the document-change
-  contract, version 1.4). Such a row is stored with that vector and its text is
-  not embedded. A vector of another dimension, with a non-finite element or
-  all zeros is refused as `vector_invalid`; a `null` one of the write API is as
-  if it was not given, also in a patch. A creating request declares the
-  namespace's vector `model` and `dimensions` in `settings.embedding`, and a
-  deployment whose documents all carry vectors needs no `[embedding]` table.
-  See [HTTP write API](docs/http-api.md#write-documents).
-- The JSON `query` route takes `fields`: the typed attributes to return (an
-  `include` list, or all of them but an `exclude` list), the vector of a row as
-  an array of numbers, and with `scores` the raw lexical score and vector
-  distance next to the final score. Only those columns are read, and only of
-  rows the caller may read. The MCP tools keep their output. See
-  [Returned fields](docs/http-api.md#returned-fields).
-- `search` takes a `vector`, a query vector used instead of an embedding of the
-  query text; alone, it searches the dense lane only and makes no embedding
-  call. `exact: true` scans every row that passes the filters and the caller's
-  permissions instead of probing the index, up to 100000 rows and the request
-  deadline. The dense candidate depth is at least the request `limit`. See
-  [`search`](docs/mcp-tools.md#search).
-- `search` takes one `filter` argument, a tree of `and`, `or`, `not` and
-  comparisons (`eq`, `ne`, `in`, `not_in`, `lt`, `lte`, `gt`, `gte`) of
-  at most 64 nodes and 16 levels over the built-in fields and the namespace's typed
-  attributes, over MCP and the JSON HTTP API. Values are checked against the
-  attribute types; the other filter arguments compile to the same tree. See
-  [Filters](docs/mcp-tools.md#filters).
-- `search` without `query` takes `order_by`: up to 4 sort keys, each a built-in
-  field or a typed attribute, ascending or descending. Missing values sort
-  first ascending and last descending, and ties are broken by the document key.
-  See [Ordering a listing](docs/mcp-tools.md#ordering-a-listing).
-- A listing (`search` without `query` or `queries`) takes `offset` and a
-  `limit` of up to 1000, with `offset + limit` at most 1000. Ordering by the
-  document key and filtering for the key after the last one seen scans a whole
-  namespace; see [Paging and scanning](docs/mcp-tools.md#paging-and-scanning)
-  and the [export recipe](docs/http-api.md#export-a-namespace).
-- The reader serves `search` and `fetch` as plain JSON at
-  `POST /v1/namespaces/{namespace}/query` and `.../fetch`, next to MCP, with
-  the same authentication, scheduler, deadline and rate limits. Errors map to
-  HTTP statuses, and 429 and 503 answers carry `Retry-After`. See
-  [HTTP JSON API](docs/http-api.md).
-- The JSON routes serve the namespace the request path names, not only
-  `namespace.name`: the reader opens it on its first request, after the
-  caller's API key role and `namespace_prefix` have admitted it, and keeps up
-  to 8 such namespaces open. OIDC users read the configured namespace only. A
-  namespace that does not exist costs one read of its head and is answered as
-  one that does not bind the caller (previously `404`). `/mcp` still serves the
-  configured namespace. See
-  [HTTP JSON API](docs/http-api.md).
-- The Jira connector indexes the custom fields listed in the new
-  `scope.fields` (rich text, string or number values) as `field` sections
-  labelled with the field ID, for example acceptance criteria. See
-  [Jira](docs/connectors/jira.md#documents).
-- The Jira connector records each issue's key as the document attribute
-  `jira.key` and starts the summary section with it (`PROJ-123 Summary`).
-  `search` with `attributes: [{"key": "jira.key", "values": ["PROJ-123"]}]`
-  and `order: "updated_at"` returns that issue without a `query`. Every Jira
-  issue gets a new revision and its summary is embedded again: at its next
-  update, or at the connector's next full rescan (the first content sync at
-  least 12 hours after the previous one) and the commit that follows. To do
-  it at once, run `fyrr writer sync <source> --kind content --full`, then
-  `fyrr writer commit`. The key counts toward `document_max_bytes`. See
-  [Jira](docs/connectors/jira.md#documents).
-- HTTP MCP clients can authenticate with operator-issued API keys without an
-  identity provider. Give each role its own `[[identity.api_keys]]` entry and
-  `readers` grants. To revoke a key, remove it from every writer
-  configuration, republish identity, and refresh the readers. An HTTP
-  reader without an authentication method is now refused when `reader serve`
-  starts, and `config check` reports it as a warning, instead of being a
-  configuration error for every command. See
-  [HTTP login and users](docs/http-users.md#api-keys).
-- API keys carry `roles` (`read`, `write`, `list`, `admin`; default `read`)
-  and an optional `namespace_prefix`. `fyrr writer keys` publishes the keys of
-  a deployment as one artifact under the storage root and is required: readers
-  refuse every API key until they can read it, refuse a key removed from it
-  within two version checks, and answer `403 forbidden` to a key without the
-  role a route needs. See
-  [identity](docs/identity.md#identityapi_keys).
-- The reader sends `instructions` in the MCP `initialize` result: what
-  fyrr searches and a request to search it before looking through files.
-  Clients that pass instructions on tell their agent when to search.
-  `reader.instructions` (absent by default) replaces that text; an empty
-  string sends none. See
-  [reader and writer settings](docs/reader-writer.md).
-- An optional Claude Code plugin (`plugins/fyrr`, marketplace `fyrr`)
-  adds a reminder of its own at the start of every session. See
-  [connect an agent](docs/connect.md).
-- `writer.threads` (absent by default) bounds the CPU threads of each writer
-  process: its async runtime, Lance's compute runtime, the parallel-iterator
-  pool used by vector index builds and the full-text build workers. See
-  [reader and writer settings](docs/reader-writer.md).
-- `namespace.dense_rq_bits` (1 to 9, default 1) sets the RaBitQ bits per
-  dimension of the vector index. The value is recorded in the content
-  manifest (publication contract 4.0) and fixed once a namespace is
-  published; see [tuning](docs/tuning.md).
-- `namespace.dense_partition_rows` (32 to 4096, default 550) sets the target
-  rows per partition of the vector index, recorded and fixed like
-  `dense_rq_bits`. `writer maintain` re-partitions the index as the namespace grows,
-  without leaving it unindexed or blocking readers. Each vector index entry
-  of the content manifest records its `partitions`.
-
-- `[namespace.attributes]` declares typed attributes for a new namespace:
-  `string`, `int`, `float`, `bool` or `datetime`. Each is a nullable table
-  column of its own with a B-tree (bitmap for `bool`) index, and the schema is
-  recorded in the namespace's policy artifact and in every content manifest
-  (contracts 3.0 and 4.0, unreleased). The columns currently contain only nulls.
-  See [tuning](docs/tuning.md#namespaceattributes).
-- Typed attributes take three more scalar types, `uint` (64-bit unsigned),
-  `uuid` (stored in 16 bytes) and `bytes` (base64 in requests; stored, never
-  filtered, sorted or indexed), and arrays of every scalar type but `bytes`,
-  declared as `{ array = "string" }`. An array has a label-list index. `filter`
-  tests an array with `contains`, `not_contains`, `contains_any`,
-  `contains_all` and `contains_none`; `order_by` refuses an array and `bytes`. A query's `fields` returns
-  them as a number, a UUID string, base64 and a JSON array. Existing schemas
-  are unchanged. See
-  [tuning](docs/tuning.md#namespaceattributes) and
-  [Filters](docs/mcp-tools.md#filters).
-
-### Changed
-
 - A namespace opened by its request path that has served no request for one
   `reader.version_check_interval` makes no storage request until the next one,
   which reads the head first and is answered from that read. When the memory
@@ -1295,9 +1367,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `writer namespace create` records the embedding profile (`model`,
   `dimensions`, prefixes, `roles`, `send_dimensions`), the analyzer
   (`namespace.analyzer`, `fts_positions`), the vector index (`dense_rq_bits`,
-  `dense_partition_rows`), `composition`, `retrieval` and the reranker's
-  `model`, `candidates`, `weight` and `text_chars` from the configuration file in the namespace's policy artifact (policy
-  artifact contract 3.0; republish older namespaces). The file only supplies
+  `dense_partition_rows`), `retrieval` and the reranker's
+  `model`, `candidates`, `weight` and `text_chars` from the configuration file
+  in the namespace's policy artifact. The file only supplies
   defaults for a new namespace: a reader or writer whose file differs serves
   the namespace with the settings it was created with, and creating a
   namespace again with other settings fails with `namespace_settings_fixed`.
@@ -1308,8 +1380,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   to find that a kind of a source is not due: it reads the head and the
   kind's cursor, which are read only. Each sync worker reports when its
   source is next due, and the service starts the next worker then, instead
-  of once a minute. A change of the served head, which carries rejections
-  and rewinds, makes every source due at the next committer timer tick, as
+  of once a minute. A change of the served head, which carries rejections,
+  makes every source due at the next committer timer tick, as
   before. A permissions or members kind that replaces a rejected read still
   takes the lease to decide.
 - The `search` tool description tells agents to search a ticket's title and
@@ -1361,21 +1433,18 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   grant keeps serving until a publication carries the revocation; retire a
   source whose connector stays broken. The writer publishes only on a real
   change: an idle namespace gets no freshness envelope, no directory
-  attestation and no publication from the commit timer (the lease is still
-  taken and released). A member read whose snapshot equals the published one
-  (as a set) moves only its cursor and writes no envelope; a permission batch
-  with no document changes or container grants does the same, but a permission
-  batch that repeats rights is still written. Removed: the configuration key `identity.validity_deadline` (a
+  attestation and no publication from the commit timer. A member read whose
+  snapshot equals the published one (as a set) moves only its cursor and writes
+  no envelope, and so does a permission read that repeats the published
+  rights. Removed: the configuration key `identity.validity_deadline` (a
   configuration that sets it is refused; configuration schema 6.0),
   `freshness` in the serving head and `writer status`, the SCIM health proof
   and the directory attestation of `writer serve`, the
   `directory_health_invalid` error, the reader's directory-age,
   identity-age and per-source hiding, `read_at` in the permission and member
-  envelope payloads, the 3.x defaults for manifests without `dense_rq_bits`
-  and `dense_partition_rows`, and `metadata.hidden_sources` in every MCP
-  response. Contract versions: MCP 4.0, serving head and content manifest
-  4.0, prepared envelope 5.0, identity artifact 2.0 (no `built_at`); republish
-  older namespaces. `writer status`
+  envelope payloads, `built_at` in the identity artifact, the 3.x defaults for
+  manifests without `dense_rq_bits` and `dense_partition_rows`, and
+  `metadata.hidden_sources` in every MCP response. `writer status`
   now reports `source_reads`: when each `permissions = "sync"` source's
   permissions and members were last read, from the source's cursor state, with
   nulls for a read that never completed. `writer sync --directory` no longer takes `--due`: the
@@ -1426,13 +1495,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   each time it opens the dataset, once per generation; the mirror now answers
   that miss from the publication's file list. Opening a 100,000-row namespace
   on an empty mirror made 35 fewer storage requests.
-- The reader's mirror reads data files in 4 KiB pages: a read of part of a
-  data file fetches only the pages it lacks, instead of the whole file, and
-  checks each kept page against its digest once per process before serving
-  it. The size of a pinned data file is taken from the content manifest
-  rather than by downloading the file. Opening a 100,000-row namespace on an empty mirror transferred 44 MB
-  instead of 313 MB. Index files are still copied whole, and warming still
-  fills every file completely.
+- The reader's mirror reads data files of more than 2 MiB in 4 KiB pages: a read
+  of part of a data file fetches only the pages it lacks, instead of the whole
+  file, and checks each kept page against its digest once per process before
+  serving it. The size of a pinned data file is taken from the content manifest
+  rather than by downloading the file. Warming still fills every file completely.
 - The reader shares one immutable admission per subject between its
   authorization cache and its workers instead of copying it, and the cache
   charges an entry by an estimate of its size rather than 32 bytes per
@@ -1570,6 +1637,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   zones can receive access to the same revision. Documents previously indexed
   with a nonzero offset get a new revision once. For synchronized access, run
   a content sync followed by a permissions sync to renew those grants.
+- A content sync of a `github` source that needs more requests than GitHub allows in
+  an hour no longer starts over each time. The first sync of a repository with some
+  hundred pull requests, or the one after a long outage, never finished. A sync now
+  hands over what it has read on the way and
+  [the next one goes on](docs/connectors/github.md#limits), also after a stop at
+  `--timeout`, and it leaves requests to the permission reads.
 - The `jira` connector no longer finds changes late when its account's time
   zone is not UTC. The first sync of each kind after the upgrade is a full
   rescan.
@@ -1608,7 +1681,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   starts over each time. The first sync of channels with several hundred
   threads, or the one after an outage of some hours, never finished. Now
   [the next sync goes on](docs/connectors/slack.md#documents) where the last one
-  was stopped, and a change of `scope` reads only the added channels in full.
+  was stopped, and a change of `scope` reads only the added channels in full. The
+  messages of one channel must still be listed
+  [within one `--timeout`](docs/connectors/slack.md#limits).
 - A `slack` source no longer loses the earlier part of a conversation of more
   than about an hour for up to 12 hours, and no longer publishes parts of
   a conversation twice if it has more than 32 channels. The first reply to
@@ -1617,6 +1692,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   about a day](docs/connectors/slack.md#documents).
 - A content sync of a `slack` source reads a thread when it
   [shows something new](docs/connectors/slack.md#documents), and not each time.
+  Only the newest 100 threads that it meets are read again in every sync.
   A channel with several hundred threads after its last other message, such as
   those of a bot, took all of `--timeout` in every sync, and old edits and
   deletions were no longer found.
@@ -1892,14 +1968,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - An envelope that a commit refuses while it applies it (a revision conflict,
   also of one document of several) is rejected only: the manifest no longer
-  lists it in `envelope_ids` too, and `chain_applied` names the link before
-  it. The new optional `chain_resolved` of content manifests names the refused
-  one while it is newer, and the committer walks the chain back to it, as
-  before. A build without it ignores it and walks on to the applied link.
+  lists it in `envelope_ids` too.
 - `fyrr writer commit --receipt` answers `receipt_unpublished` for an envelope
   that a publication rejected, also one that publication lists as applied and
-  as rejected: a revision conflict, or a write API `delete_where` over more
-  documents than one write may delete, answered 409. It succeeded before,
+  as rejected, such as a revision conflict. It succeeded before,
   while the manifest was retained and after maintenance deleted it.
   "Applied" means applied and rejected by none, as the committer reads it.
 
@@ -1964,9 +2036,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   wrote: the newest one is enough.
 - `fyrr writer maintain` deletes the publication manifests outside
   `writer.purge_window`, so these no longer grow with the number of commits. The oldest manifest it
-  keeps is recorded first in the `history-cut` object (additive to the
-  unreleased 4.0 publication contract); a walk of the history ends there, and
-  a manifest missing anywhere else is `publication_invalid`.
+  keeps is recorded first in the `history-cut` object; a walk of the history
+  ends there, and a manifest missing anywhere else is `publication_invalid`.
 - `fyrr writer maintain` also deletes the policy and identity generations
   older than any generation the serving head or a retained publication names,
   so `policy/` and `identity/` no longer grow with the number of commits.
@@ -2098,6 +2169,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   fixtures, and `scripts/ci`, which checks the reference documentation
   against the binaries.
 
-[Unreleased]: https://github.com/fyrr-ai/fyrr/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/fyrr-ai/fyrr/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/fyrr-ai/fyrr/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/fyrr-ai/fyrr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/fyrr-ai/fyrr/releases/tag/v0.1.0

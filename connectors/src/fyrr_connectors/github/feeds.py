@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -93,13 +93,31 @@ class ConversationRef:
         return cls(number(int(repo)), FeedKind(kind), number(int(item)), number(int(ordinal)))
 
 
+#: What a feed is asked for again: a change can be listed late.
+OVERLAP = timedelta(hours=1)
+
+
 @dataclass
 class RepoCursor:
+    #: When the last walk through all feeds began that came to their end.
     since: str | None = None
     commit: str | None = None
     rotate: tuple[int, int] = (0, 0)
     refresh_step: int | None = None
     rotation_start: int | None = None
+    #: The walk that has not: when it began, and the feed, the second and the ID of the last
+    #: entry it is done with. The feeds are conversations, issue comments, review comments.
+    walk: tuple[int, ...] = ()
+    #: The index of the next file, while not all are done.
+    file: int = 0
+
+    def start(self, feed: int) -> datetime | None:
+        """What the walk lists a feed from."""
+        if self.walk and self.walk[1] == feed:
+            # The rest of the last second, too.
+            return datetime.fromtimestamp(self.walk[2] - 1, UTC)
+        since = instant(self.since)
+        return None if since is None else since - OVERLAP
 
 
 REFRESH_TARGET = 12 * 60 * 60
@@ -116,6 +134,14 @@ class Cursor:
     fingerprint: str
     repos: dict[int, RepoCursor] = field(default_factory=dict)
     observed: set[int] = field(default_factory=set)
+    #: The repository in which the last run stopped, if there are others: the next one begins
+    #: with the one after it.
+    turn: int | None = None
+    #: The reset of GitHub's hourly limit before which a run last stopped for what it leaves.
+    spent: int = 0
+    #: The roots of the conversations that GitHub denied an unfinished run, until it answers for
+    #: them. The next one asks for them again: the delete is handed over, and no feed may list them.
+    denied: list[str] = field(default_factory=list)
 
     @classmethod
     def decode(cls, text: str | None, scope: Scope) -> Cursor:
@@ -152,7 +178,8 @@ class Cursor:
                 if (
                     key != str(repo_id)
                     or not isinstance(value, dict)
-                    or set(value) != {"since", "commit", "rotate", "refresh_step", "rotation_start"}
+                    or set(value) - {"walk", "file"}
+                    != {"since", "commit", "rotate", "refresh_step", "rotation_start"}
                 ):
                     raise ValueError
                 since, commit, rotate = value["since"], value["commit"], value["rotate"]
@@ -184,8 +211,37 @@ class Cursor:
                     for stamp in timestamps
                 ):
                     raise ValueError
-                fresh.repos[repo_id] = RepoCursor(since, commit, tuple(rotate), *timestamps)
-            if len(fresh.repos) > 64 or set(fresh.repos) - {r.id for r in scope.repositories}:
+                walk = value.get("walk", ())
+                if "walk" in value and (
+                    not isinstance(walk, list)
+                    or len(walk) != 4
+                    or type(walk[1]) is not int
+                    or walk[1] not in ((0,) if since is None else (0, 1, 2))
+                    or not all(number(part) for part in (walk[0], walk[2], walk[3]))
+                    # Within what `datetime` holds.
+                    or max(walk[0], walk[2]) >= 1 << 37
+                ):
+                    raise ValueError
+                fresh.repos[repo_id] = RepoCursor(
+                    since,
+                    commit,
+                    tuple(rotate),
+                    timestamps[0],
+                    timestamps[1],
+                    walk=tuple(walk),
+                    file=number(value["file"]) if "file" in value else 0,
+                )
+            if "turn" in body:
+                fresh.turn = number(body["turn"])
+            if "spent" in body:
+                fresh.spent = number(body["spent"])
+            fresh.denied = list(body.get("denied", []))
+            refs = [ConversationRef.decode(root) for root in fresh.denied]
+            if len(fresh.repos) > 64 or {
+                *fresh.repos,
+                fresh.turn or 0,
+                *(ref and ref.repo_id for ref in refs),
+            } - {0, *(r.id for r in scope.repositories)}:
                 raise ValueError
             return fresh
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -200,13 +256,20 @@ class Cursor:
                 "repos": {
                     str(key): {
                         "since": r.since,
-                        "commit": r.commit,
+                        # Of the last run that came to its end. 64 unfinished ones fit without.
+                        "commit": None if r.walk or r.file else r.commit,
                         "rotate": r.rotate,
                         "refresh_step": r.refresh_step,
                         "rotation_start": r.rotation_start,
+                        # Only while unfinished: an older version refuses them.
+                        **({"walk": r.walk} if r.walk else {}),
+                        **({"file": r.file} if r.file else {}),
                     }
                     for key, r in sorted(self.repos.items())
                 },
+                **({"turn": self.turn} if self.turn else {}),
+                **({"spent": self.spent} if self.spent else {}),
+                **({"denied": self.denied} if self.denied else {}),
             },
             separators=(",", ":"),
             sort_keys=True,
@@ -216,13 +279,13 @@ class Cursor:
         return text
 
 
-def listed(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
+def listed(client: Client, repo: Repository, scope: RepositoryScope, start: datetime | None):
     """The issues and pull requests the scope takes, as the feed lists them, oldest update first."""
     if not (scope.issues or scope.pull_requests):
         return
     params: dict[str, Any] = {"state": "all", "sort": "updated", "direction": "asc"}
-    if bound := instant(since):
-        params["since"] = (bound - timedelta(hours=1)).isoformat()
+    if start is not None:
+        params["since"] = start.isoformat()
     for entries in client.updated(repo.path + "/issues", params, repository=repo.id):
         repo.verify(client)
         for entry in entries:
@@ -230,35 +293,46 @@ def listed(client: Client, repo: Repository, scope: RepositoryScope, since: str 
                 yield entry
 
 
-def conversations(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
-    for entry in listed(client, repo, scope, since):
+def _place(feed: int, entry: dict[str, Any]) -> tuple[int, ...]:
+    return feed, int(datetime.fromisoformat(entry["updated_at"]).timestamp()), object_id(entry)
+
+
+def conversations(client: Client, repo: Repository, scope: RepositoryScope, place: RepoCursor):
+    """The conversations that the walk has not read, each with the walk's place after it."""
+    done = place.walk[1:]
+    if done > (1,):
+        return
+    for entry in listed(client, repo, scope, place.start(0)):
+        after = _place(0, entry)
+        if after <= done:
+            continue
         ordinal = number(entry.get("number"))
         if "pull_request" in entry:
             parent = client.get(repo.path + f"/pulls/{ordinal}")
             repo.verify(client)
-            yield ConversationRef(repo.id, FeedKind.PR, object_id(parent), ordinal)
+            yield ConversationRef(repo.id, FeedKind.PR, object_id(parent), ordinal), after
         else:
-            yield ConversationRef(repo.id, FeedKind.ISSUE, object_id(entry), ordinal)
+            yield ConversationRef(repo.id, FeedKind.ISSUE, object_id(entry), ordinal), after
 
 
-def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
-    if since is None:
-        return
-    start = instant(since)
-    if start is None:
-        raise ValueError("github_cursor_invalid")
-    params = {
-        "since": (start - timedelta(hours=1)).isoformat(),
-        "sort": "updated",
-        "direction": "asc",
-    }
+def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, place: RepoCursor):
+    """The same for the conversations of changed comments; `None` for one out of the scope."""
+    done = place.walk[1:]
     feeds = ["/issues/comments"] if scope.issues or scope.pull_requests else []
     if scope.pull_requests:
         feeds.append("/pulls/comments")
-    for endpoint in feeds:
+    for feed, endpoint in enumerate(feeds, 1):
+        start = place.start(feed)
+        # The first walk has none: it reads all comments after it began.
+        if start is None or done > (feed + 1,):
+            continue
+        params = {"since": start.isoformat(), "sort": "updated", "direction": "asc"}
         for entries in client.updated(repo.path + endpoint, params, repository=repo.id):
             repo.verify(client)
             for entry in entries:
+                after = _place(feed, entry)
+                if after <= done:
+                    continue
                 link = entry.get("issue_url") or entry.get("pull_request_url")
                 prefix = client.origin + repo.path
                 match = (
@@ -271,13 +345,15 @@ def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, sinc
                 kind, ordinal = match.groups()
                 parent = client.get(repo.path + f"/{kind}/{ordinal}")
                 is_pr = kind == "pulls" or "pull_request" in parent
+                ref = None
                 if is_pr and scope.pull_requests:
                     if kind != "pulls":
                         parent = client.get(repo.path + f"/pulls/{ordinal}")
-                    yield ConversationRef(
+                    ref = ConversationRef(
                         repo.id, FeedKind.PR, object_id(parent), number(int(ordinal))
                     )
                 elif not is_pr and scope.issues:
-                    yield ConversationRef(
+                    ref = ConversationRef(
                         repo.id, FeedKind.ISSUE, object_id(parent), number(int(ordinal))
                     )
+                yield ref, after
