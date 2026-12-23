@@ -22,7 +22,7 @@ def fixture(work, marker):
     }
     fields = {
         "$select": "id,name,file,folder,package,remoteItem,deleted,parentReference,"
-        "size,eTag,webUrl,lastModifiedDateTime"
+        "size,eTag,webUrl,lastModifiedDateTime,malware"
     }
     return graph(
         {"drive_id": "b!docs", "folder_id": "folder"},

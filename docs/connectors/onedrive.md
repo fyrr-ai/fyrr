@@ -117,8 +117,9 @@ within the size limit. The connector follows at most one HTTPS redirect to a
 subdomain of `sharepoint.com` or `files.1drv.com`, or to the exact host
 `my.microsoftpersonalcontent.com`. It never forwards the token on that hop.
 After each download it reads the [item metadata](https://learn.microsoft.com/en-us/graph/api/resources/driveitem?view=graph-rest-1.0)
-again. A changed parent, item ID, size or `eTag` stops the scan. The downloaded
-bytes need not match the listed size: SharePoint can rewrite a file on download.
+again. A changed parent, item ID, size, `eTag` or malware mark stops the scan.
+The downloaded bytes need not match the listed size: SharePoint can rewrite a
+file on download.
 A download over the size limit goes to quarantine.
 Continuations must stay on the same origin and folder collection. Each folder
 scan allows 100,000 listed items and 10,000 requests including downloads,
@@ -132,6 +133,14 @@ Files larger than 16 MiB or `document_max_bytes` skip download and enter
 [quarantine](../architecture.md#terms), as do files with invalid UTF-8.
 The document limit includes the file name and separators. A content sync
 retains the last good revision. A permission sync can revoke access to it.
+
+A file that Microsoft marked with the
+[`malware` facet](https://learn.microsoft.com/en-us/graph/api/resources/malware?view=graph-rest-1.0)
+enters quarantine too and is never downloaded. With fixed readers, a version
+indexed before the mark stays searchable. With `permissions = "sync"`, the next
+permissions sync and commit take it from every reader. Without the mark the
+file is read again. A file whose download Microsoft refuses without this mark
+still stops the scan.
 
 ## PDF and Office files
 

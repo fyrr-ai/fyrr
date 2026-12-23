@@ -1506,6 +1506,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   (`local-files`), a macOS screenshot (`smb`), a folder that was not scanned yet
   (`nextcloud`) and an Office file that SharePoint rewrites on download
   (`onedrive`, `sharepoint`).
+- A file that Microsoft marked as malware no longer stops the whole source of the
+  `onedrive` connector or a `sharepoint` library. It is quarantined without a
+  download. Before, no change, deletion or revocation arrived while it was there.
 - An emptied text file of the `local-files` connector no longer stays searchable
   with its old text.
 - A push no longer makes the `github` connector read and publish every file of

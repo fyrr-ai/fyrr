@@ -120,19 +120,27 @@ def test_direct_files(graph):
     assert item["root_id"] == f"onedrive:{drive}:01ABC"
 
 
-def test_invalid_text_and_oversized_files_are_quarantined(graph):
+def test_unusable_files_are_quarantined(graph):
     run, responses, calls = graph
-    for size, body in (
-        (1, b"\xff"),
-        (1, b"a" * (_http.MAX_RESPONSE + 1)),
-        (testkit.DEFAULT_LIMITS.document_max_bytes + 1, b""),
+    for change, body in (
+        ({"size": 1}, b"\xff"),
+        ({"size": 1}, b"a" * (_http.MAX_RESPONSE + 1)),
+        ({"size": testkit.DEFAULT_LIMITS.document_max_bytes + 1}, None),
+        ({"malware": {}}, None),
+        ({"malware": {"description": "EICAR"}}, None),
     ):
         calls.clear()
-        item = {**FILE, "size": size}
+        item = {**FILE, **change}
         responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: body})
         [file] = run().documents[0]["body"]["changes"]
         assert file["sections"][0]["text"] == "\0"
-        assert (CONTENT in calls) == (size == 1) and calls[-1] == ITEM
+        assert (CONTENT in calls) == (body is not None) and calls[-1] == ITEM
+    # Without the mark, the same version of the file is read.
+    item = {**FILE, "malware": None}
+    responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: BODY})
+    [clean] = run().documents[0]["body"]["changes"]
+    assert clean["sections"][0]["text"] != "\0"
+    assert clean["source_revision"] != file["source_revision"]
 
 
 def test_reject_incomplete_scan(graph, monkeypatch):
@@ -159,6 +167,7 @@ def test_reject_incomplete_scan(graph, monkeypatch):
         {"parentReference": {"driveId": "b!docs", "id": "private"}},
         {"eTag": '"v2"'},
         {"size": 1},
+        {"malware": {}},
         {"remoteItem": {}},
     ):
         responses[ITEM] = {**FILE, **after_download}

@@ -294,3 +294,14 @@ def test_only_matching_delegated_versions(graph):
         )
         grants = {row.root_id: row.readers for row in next(api.permissions(None)).documents}
         assert grants == {page["root_id"]: tuple(readers), file["root_id"]: tuple(matching)}
+
+    # Microsoft marks the indexed file as malware. Only the file loses its readers.
+    for token, uid in USERS.items():
+        graph.views[token] = {"/v1.0/me": {"id": uid, "accountEnabled": True}}
+    files[ITEM].update(eTag="1", malware={})
+    del files[ITEM + "/content"]
+    known = iter([versions["1"]])
+    api = runtime.open_connector(source, revision_view=(None, lambda: next(known, [])))
+    grants = {row.root_id: row.readers for row in next(api.permissions(None)).documents}
+    everyone = tuple(f"usr:graph:{host}:{uid}" for uid in USERS.values())
+    assert grants == {page["root_id"]: everyone, file["root_id"]: ()}
