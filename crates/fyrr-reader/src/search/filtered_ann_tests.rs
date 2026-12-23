@@ -1,7 +1,9 @@
 use super::*;
 
 /// Dense candidates under a request filter on `sources` ([`UNFILTERED`] is
-/// none), as `search` runs them with `k` candidates and `nprobes`.
+/// none), as `search` runs them with `k` candidates and `nprobes`, but with
+/// the whole rescore pool: how far a smaller one goes depends on the distance
+/// estimates, which differ with each index build.
 async fn filtered_dense(
     reader: &mut PreparedReader,
     sources: &[&str],
@@ -40,8 +42,13 @@ async fn dense_query(
     if sources.is_empty() {
         assert!(reader.current.filter.is_none());
     }
+    let page = dense::DensePage {
+        key_source: None,
+        rescore: dense::Rescore::Fixed,
+        defer_standalone: None,
+    };
     let (rows, by_index) = reader
-        .dense_traced(&vector, k, false, None, &mut telemetry)
+        .dense_traced(&vector, k, false, Some(page), &mut telemetry)
         .await
         .unwrap();
     let rows = rows.keys().unwrap();
