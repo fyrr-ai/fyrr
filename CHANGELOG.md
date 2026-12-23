@@ -1710,6 +1710,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   and retried after one second. The metrics and administration listeners share the same
   accept loop ([#768](https://github.com/fyrr-ai/fyrr/issues/768)).
 
+- A client that is still sending a large body gets the answer of a refusal (`401`,
+  `403`, `413`, `415`, the write API's `503 busy`) instead of a reset connection or a
+  broken pipe: the listener reads and drops the rest of the body for up to
+  [30 seconds](docs/http-api.md#limits). A client that sends
+  `Expect: 100-continue` still has to wait for the answer before it sends.
+
 - One deleted issue no longer stops a `github` source. GitHub answers 410 for it, which
   failed every listing and permissions pass and in time the content pass. Its document is
   now removed, and until then the next permissions pass leaves it without readers. A push to
