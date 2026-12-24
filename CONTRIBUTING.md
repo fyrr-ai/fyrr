@@ -602,8 +602,9 @@ link peaks above 12 GB. They run on Blacksmith runners by default
 (`blacksmith-16vcpu-ubuntu-2204` and `blacksmith-16vcpu-ubuntu-2204-arm`),
 which requires the Blacksmith GitHub App on the repository. To use other
 runners, set the repository variables `RELEASE_RUNNER_X86_64` and
-`RELEASE_RUNNER_AARCH64` to labels with at least 24 GB of memory. Running
-the workflow by hand (`workflow_dispatch`) builds and joins the artifacts
+`RELEASE_RUNNER_AARCH64` to labels for runners with at least 24 GB of memory.
+Use Ubuntu 22.04 or a toolchain targeting glibc 2.34 or older. Running the
+workflow by hand (`workflow_dispatch`) builds and joins the artifacts
 without publishing anything. Without suitable runners, assemble the release
 on a maintainer machine as described below.
 

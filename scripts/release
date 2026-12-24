@@ -113,20 +113,31 @@ mkdir -- "$DIR"
 
 # Runtime facts come from the exported ELF, not the build host's libc version.
 binary_runtime() {
-  local binary="$1" dynamic headers symbols versions version glibc interpreter needed rpath runpath too_new=0
+  local binary="$1" dynamic headers symbols versions version glibc interpreter needed rpath runpath unsupported=0
   dynamic="$(LC_ALL=C readelf --dynamic "$binary")" || return 1
   headers="$(LC_ALL=C readelf --program-headers --wide "$binary")" || return 1
   symbols="$(LC_ALL=C readelf --version-info "$binary")" || return 1
-  versions="$(sed -nE 's/.*Name: GLIBC_([0-9.]+).*/\1/p' <<<"$symbols" | sort -Vru)" || return 1
+  # readelf can succeed without reading VERNEED when section headers are stripped.
+  if [[ "$dynamic" == *"(VERNEED"* && "$symbols" != *"Name: "* ]]; then
+    echo "cannot read version requirements (VERNEED) for $(basename "$binary")" >&2
+    return 1
+  fi
+  versions="$(sed -nE 's/.*Name: GLIBC_([^[:space:]]+).*/\1/p' <<<"$symbols" | sort -Vru)" || return 1
   glibc="$(head -n1 <<<"$versions")"
   # Report every version over the limit. The newest reference may be weak.
   while read -r version; do
-    printf '%s\n' "$version" "$GLIBC_MAX" | sort -VC && break
+    [[ -n "$version" ]] || break
+    if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+      echo "$(basename "$binary") has unsupported requirement GLIBC_$version" >&2
+      unsupported=1
+      continue
+    fi
+    printf '%s\n' "$version" "$GLIBC_MAX" | sort -VC && continue
     echo "$(basename "$binary") references GLIBC_$version (release limit is GLIBC_$GLIBC_MAX)" >&2
     LC_ALL=C readelf --dyn-syms --wide "$binary" | grep -F "@GLIBC_$version " >&2
-    too_new=1
+    unsupported=1
   done <<<"$versions"
-  ((too_new == 0)) || return 1
+  ((unsupported == 0)) || return 1
   interpreter="$(sed -nE 's/.*Requesting program interpreter: ([^]]*)].*/\1/p' <<<"$headers")" || return 1
   needed="$(sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' <<<"$dynamic" | paste -sd, -)" || return 1
   rpath="$(sed -n 's/.*(RPATH).*\[\(.*\)\]/\1/p' <<<"$dynamic")" || return 1

@@ -293,18 +293,25 @@ def test_failed_first_release_leaves_no_output_directory(release_root, tmp_path)
     assert not (tmp_path / "missing").exists()
 
 
-@pytest.mark.parametrize("name", ["fyrr", "fyrr-reader"])
-def test_release_rejects_newer_glibc(release_root, tmp_path, name):
+@pytest.mark.parametrize(
+    ("name", "versions", "errors"),
+    [
+        ("fyrr", "2.35 2.36 2.34 2.9", ["references GLIBC_2.36", "references GLIBC_2.35"]),
+        ("fyrr-reader", "2.35", ["references GLIBC_2.35", "limit is GLIBC_2.34"]),
+        ("fyrr", "", ["cannot read version requirements"]),
+        ("fyrr", "2.34 ABI_DT_RELR", ["unsupported requirement GLIBC_ABI_DT_RELR"]),
+    ],
+)
+def test_release_rejects_unsupported_glibc(release_root, tmp_path, name, versions, errors):
     root, tools, binaries = release_root
     out = tmp_path / "out"
     filename = f"{name}-1.2.3-linux-{os.uname().machine}"
-    # Control only the symbol versions, independent of the test host's glibc.
+    # Keep the real VERNEED tag even when readelf cannot find the section headers.
+    info = "\n".join(f"Name: GLIBC_{version}" for version in versions.split())
     readelf = tools / "readelf"
     readelf.write_text(f"""#!/usr/bin/env bash
-if [[ "$1" == --version-info ]]; then
-  if [[ "${{2##*/}}" == "{filename}" ]]; then echo "Name: GLIBC_2.35"; fi
-  echo "Name: GLIBC_2.34"
-  echo "Name: GLIBC_2.9"
+if [[ "$1" == --version-info && "${{2##*/}}" == "{filename}" ]]; then
+  echo "{info}"
 else
   PATH="${{PATH#*:}}" exec readelf "$@"
 fi
@@ -312,8 +319,9 @@ fi
     readelf.chmod(0o755)
     failed = release(root, tools, binaries, out, "--no-images")
     assert failed.returncode != 0
-    assert f"{filename} references GLIBC_2.35" in failed.stderr
-    assert "limit is GLIBC_2.34" in failed.stderr
+    assert filename in failed.stderr
+    for error in errors:
+        assert error in failed.stderr
     assert not out.exists()
 
 
