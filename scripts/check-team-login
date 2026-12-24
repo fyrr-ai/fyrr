@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Run in a disposable copy of examples/team-server with its sibling quickstart.
+set -euo pipefail
+shopt -s inherit_errexit
+: "${COMPOSE_PROJECT_NAME:?use a fresh Compose project}"
+FYRR_HOST=localhost SSO_HOST=sso.localhost COMPANY_DOMAIN=example.test IDP=google ./setup-keycloak
+
+# The released binaries use public roots. Only in this test, share Keycloak's
+# loopback for the directory and JWKS. Sign in and search through Caddy.
+sed -i 's/^IDP_CLIENT_ID=$/IDP_CLIENT_ID=local/;s/^IDP_CLIENT_SECRET=$/IDP_CLIENT_SECRET=local/;s/keycloak.yaml$/keycloak.yaml:local.yaml/' .env
+# Bind only to loopback without relying on Compose 2.24.4's !override.
+echo FYRR_PORT=127.0.0.1:19443 >> .env
+cat > local.yaml <<'YAML'
+services:
+  keycloak:
+    environment:
+      KC_HOSTNAME: https://sso.localhost:19443
+    networks:
+      default:
+      local:
+      proxy:
+        aliases: [reader]
+  # Compose v2 ignores !reset inherited through a YAML alias.
+  writer:
+    networks: !reset []
+    network_mode: service:keycloak
+  reader:
+    networks: !reset []
+    network_mode: service:keycloak
+    environment:
+      PUBLIC_URL: https://localhost:19443/mcp
+YAML
+sed -i '/^endpoint = "https:/c endpoint = "http://127.0.0.1:8180"\nissuer = "https://sso.localhost:19443/realms/team"' fyrr.toml
+echo 'jwks_url = "http://127.0.0.1:8180/realms/team/protocol/openid-connect/certs"' >> fyrr.toml
+docker compose up --wait
+docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./root.crt
+
+umask 077
+kc=https://sso.localhost:19443
+oidc=$kc/realms/team/protocol/openid-connect
+req() { curl --cacert root.crt -sS --max-time 10 "$@"; }
+admin() {
+  sed -n 's/^KC_BOOTSTRAP_ADMIN_PASSWORD=/password=/p' .env |
+    req -f -d @- -d 'username=bootstrap&grant_type=password&client_id=admin-cli' \
+        "$kc/realms/master/protocol/openid-connect/token" |
+    jq -er '"Authorization: Bearer " + .access_token' |
+    req -f -H @- -H 'Content-Type: application/json' "$kc/admin/realms/team/$1" "${@:2}"
+}
+cookies=$(mktemp)
+trap 'rm -f "$cookies"' EXIT
+
+login() {
+  local user=$1 password verifier challenge action code redirect=$3
+  password=$(openssl rand -hex 32)
+  admin users -d "{
+    \"username\":\"$user\",\"firstName\":\"$user\",\"lastName\":\"Test\",
+    \"email\":\"$user@example.test\",\"emailVerified\":true,\"enabled\":true,
+    \"groups\":$2,\"credentials\":[{\"type\":\"password\",\"value\":\"$password\"}]
+  }"
+  verifier=$(openssl rand -hex 32)
+  challenge=$(printf %s "$verifier" | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=')
+  action=$(req -f -c "$cookies" "$oidc/auth?client_id=fyrr-mcp&response_type=code&scope=openid%20email%20profile%20fyrr:read&code_challenge=$challenge&code_challenge_method=S256&redirect_uri=$redirect" |
+    sed -n '/id="kc-form-login"/s/.*action="\([^"]*\)".*/\1/p' | sed 's/\&amp;/\&/g')
+  test -n "$action"
+  code=$(req -f -b "$cookies" -d "username=$user&password=$password" "$action" -o /dev/null -w '%{redirect_url}' |
+    sed -n 's/.*[?&]code=\([^&]*\).*/\1/p')
+  test -n "$code"
+  req -f "$oidc/token" -d "grant_type=authorization_code&client_id=fyrr-mcp&code_verifier=$verifier&redirect_uri=$redirect&code=$code" |
+    jq -er 'select(.scope | contains("fyrr:read")) | .access_token'
+}
+
+query() {
+  printf 'Authorization: Bearer %s\n' "$1" |
+    req -H @- -H 'Content-Type: application/json' -d '{"query":"backup","limit":10}' \
+      https://localhost:19443/v1/namespaces/team/query -o result.json -w '%{http_code}'
+}
+check_documents() {
+  test "$(query "$1")" = 200
+  jq -e --argjson expected "$2" '([.hits[] | .source_id + "/" + .root_id] | sort) == $expected' result.json
+}
+handbook='["handbook/backup.md","handbook/deploys.md","handbook/discussion.md","handbook/ticket.md"]'
+SECONDS=0
+ada=$(login ada '[]' http://localhost:8787/callback)
+grace=$(login grace '["/finance"]' http://127.0.0.1:41234/callback)
+until [[ $(query "$ada") == 200 ]]; do
+  (( SECONDS < 120 ))
+  sleep 1
+done
+echo "First answer after $SECONDS seconds"
+check_documents "$ada" "$handbook"
+until [[ $(query "$grace") == 200 ]]; do
+  (( SECONDS < 120 ))
+  sleep 1
+done
+check_documents "$grace" "$(jq -c '. + ["payroll/salaries.md"]' <<< "$handbook")"
+(( SECONDS < 120 ))
+
+uid=$(admin 'users?username=grace' | jq -er '.[0].id')
+SECONDS=0
+admin "users/$uid" -X PUT -d '{"enabled":false}'
+until [[ $(query "$grace") == 503 ]]; do
+  (( SECONDS < 120 ))
+  sleep 1
+done
+echo "Refused the same token after $SECONDS seconds"
+jq -e '.error == "authorization_unavailable"' result.json
+check_documents "$ada" "$handbook"

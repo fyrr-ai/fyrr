@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "examples/team-server/**"
+      - "scripts/check-team-login"
       - "examples/quickstart/handbook/**"
       - "examples/quickstart/payroll/**"
       - ".github/workflows/team-server.yml"
@@ -103,3 +104,19 @@ jobs:
           containers=$(docker compose ps -aq)
           volumes=$(docker compose volumes -q)
           [[ -z "$containers" && -z "$volumes" ]]
+
+  keycloak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      COMPOSE_PROJECT_NAME: team-login
+    defaults:
+      run:
+        working-directory: examples/team-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ../../scripts/check-team-login
+      - if: always()
+        run: docker compose down -v

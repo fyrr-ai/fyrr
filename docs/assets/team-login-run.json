@@ -1,0 +1,14 @@
+{
+  "date": "2026-12-24",
+  "fyrr_version": "0.2.0",
+  "commit": "463dec70db22b3281253f3c05afc2c7323b3f15a",
+  "docker_compose": "5.7.0",
+  "keycloak": "26.7.5",
+  "hardware": "Linux amd64, Intel Core i9-12900H",
+  "storage": "Local Docker volumes",
+  "corpus": "examples/quickstart/handbook and payroll",
+  "documents": 5,
+  "method": "scripts/check-team-login on a ready server. Start before creating the first local user, sign in both users with PKCE and poll the backup query at one-second intervals. Time the second user's existing token from the disable request to HTTP 503. No external tenant or AI client.",
+  "first_answer_seconds": {"value": 24, "n": 1},
+  "first_refusal_seconds": {"value": 30, "n": 1}
+}

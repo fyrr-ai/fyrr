@@ -232,6 +232,30 @@ texts = [
   "awk '$1 == \"full\" {print \"FYRR_IMAGE=\" $2}'",
 ]
 
+[[limit]]
+doc = "docs/team-login.md"
+texts = ["every `30s`", "another `5s` for batching", "two `5s` reader checks"]
+
+[results."docs/assets/team-login-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+values = { answer = "first_answer_seconds.value", refusal = "first_refusal_seconds.value" }
+
+[[figure]]
+doc = "docs/team-login.md"
+results = "docs/assets/team-login-run.json"
+text = "{} seconds from account creation and sign-in"
+values = ["answer"]
+
+[[figure]]
+doc = "docs/team-login.md"
+results = "docs/assets/team-login-run.json"
+text = "after {} seconds from disabling the account"
+values = ["refusal"]
+
 [results."docs/assets/team-server-run.json"]
 date = "date"
 commit = "commit"

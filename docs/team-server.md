@@ -3,6 +3,8 @@
 Give each person a key and one HTTPS address. Ask about backups with either
 sample key. Ada can search the handbook. Grace can also find the payroll page.
 
+For company sign-in, start with [Google or Microsoft through Keycloak](team-login.md) in a fresh project.
+
 ## Start on one Linux host
 
 Use Docker Compose 2.23.1 or later, Bash, OpenSSL, curl and jq. From a checkout

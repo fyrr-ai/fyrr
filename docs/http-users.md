@@ -133,6 +133,8 @@ rest, so that key gets `401`. It warns on stderr and lists the key in `api_keys_
 
 ## Sign-in with Keycloak
 
+For a new server, [the Compose example](team-login.md) imports a realm for Google Workspace or Microsoft Entra ID. For an existing realm, follow the steps below.
+
 You create three objects in Keycloak and write about ten lines of configuration. A writer
 reads the people, and a reader answers them behind a TLS proxy. Every user then connects
 their own MCP client to one URL. People, groups and disabled accounts follow Keycloak on a
@@ -153,7 +155,8 @@ In the realm where your users sign in, create:
    with it. A public OpenID Connect client with *Client authentication* off, only
    *Standard flow* enabled, and PKCE with `S256`.
    - *Valid redirect URIs*: `http://localhost/callback` for Claude Code, and
-     `http://127.0.0.1/callback/*` for Codex. Keycloak accepts every port for these two hosts.
+     `http://127.0.0.1/callback` for Codex. For a callback with an ID, use the
+     exact address that Codex prints. Keycloak accepts every port for these two hosts.
      Add the address of any other client that your users have.
    - *Client scopes*: add `fyrr:read` as a **Default** scope.
 
