@@ -1087,6 +1087,34 @@ async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
     (root, writer, reader)
 }
 
+async fn change_policy(
+    config: &Path,
+    edit: impl FnOnce(&mut fyrr_core::publication::PolicyArtifact),
+) {
+    use object_store::ObjectStoreExt;
+    let loaded = fyrr_core::config::load(config).unwrap().config;
+    let (store, root) = fyrr_storage::namespace_store(&loaded).unwrap();
+    let (mut head, _) = super::hosts::publication(config).await;
+    let object = |key: &str| object_store::path::Path::from(format!("{root}/{key}"));
+    let mut policy = fyrr_storage::read_contract(store.as_ref(), &object(&head.policy.object))
+        .await
+        .unwrap();
+    edit(&mut policy);
+    policy.generation += 1;
+    let bytes = write_contract(&policy);
+    head.policy.generation = policy.generation;
+    head.policy.object = format!("policy/refresh-{}.json", policy.generation);
+    head.policy.digest = fyrr_core::limits::digest(&bytes);
+    store
+        .put(&object(&head.policy.object), bytes.into())
+        .await
+        .unwrap();
+    store
+        .put(&root.join("head.json"), write_contract(&head).into())
+        .await
+        .unwrap();
+}
+
 /// Build the reader fixture from the same five rows and grants as the phrase
 /// tests. Lance drops the column and its index in a new version.
 #[tokio::test]
@@ -1143,7 +1171,7 @@ async fn tools_vectorless_publication_on_storage() {
         .await
         .unwrap();
     policy.schema_version = fyrr_core::SchemaVersion::new(6, 0);
-    policy.settings.embedding = None;
+    let embedding = policy.settings.embedding.take();
     let policy_bytes = write_contract(&policy);
     head.policy.digest = fyrr_core::limits::digest(&policy_bytes);
     manifest.policy = head.policy.clone();
@@ -1238,26 +1266,16 @@ async fn tools_vectorless_publication_on_storage() {
         );
     }
     // A policy-only withdrawal takes effect on the next strong read.
-    policy.retired_sources.insert(
-        "_api".into(),
-        fyrr_core::publication::RetiredSource {
-            retired_at: fyrr_core::clock::now(),
-            purged_at: None,
-        },
-    );
-    policy.generation += 1;
-    let bytes = write_contract(&policy);
-    head.policy.generation = policy.generation;
-    head.policy.object = "policy/withdrawn.json".into();
-    head.policy.digest = fyrr_core::limits::digest(&bytes);
-    store
-        .put(&object(&head.policy.object), bytes.into())
-        .await
-        .unwrap();
-    store
-        .put(&object("head.json"), write_contract(&head).into())
-        .await
-        .unwrap();
+    change_policy(&config, |policy| {
+        policy.retired_sources.insert(
+            "_api".into(),
+            fyrr_core::publication::RetiredSource {
+                retired_at: fyrr_core::clock::now(),
+                purged_at: None,
+            },
+        );
+    })
+    .await;
     let (status, result) = reader
         .post(
             &key,
@@ -1267,6 +1285,60 @@ async fn tools_vectorless_publication_on_storage() {
         .await;
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["hits"], json!([]));
+
+    // A later policy cannot add vectors to this live publication.
+    change_policy(&config, |policy| {
+        policy.schema_version = fyrr_core::SchemaVersion::new(5, 0);
+        policy.settings.embedding = embedding;
+    })
+    .await;
+    let denied = (503, json!({"error":"authorization_unavailable"}));
+    for (tool, args) in [
+        ("query", json!({"query":"alpha","consistency":"strong"})),
+        ("fetch", json!({"source_id":"_api","root_id":"a"})),
+    ] {
+        assert_eq!(
+            reader
+                .post(&key, &format!("dense-fixture/{tool}"), &args)
+                .await,
+            denied
+        );
+    }
+    let report = reader
+        .client
+        .get(format!("{}/v1/namespaces/dense-fixture", reader.base))
+        .bearer_auth(secret(super::write_service::ADMIN_KEY))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(report.status(), denied.0);
+    assert_eq!(report.json::<Value>().await.unwrap(), denied.1);
+
+    // Conversely, public reads cannot lose their pinned embedding profile.
+    let (config, root, writer) = super::write_service::started("open = true").await;
+    let rows = json!({"upserts":[{"id":"a","text":"alpha","vector":vector(0, 1024)}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &rows).await.0, 200);
+    drop(writer);
+    let public = Reader::start_appended(&config, &root, |address, base| {
+        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\npublic_read=true\n")
+    })
+    .await;
+    let query = || {
+        public
+            .client
+            .post(format!("{}/v1/namespaces/dense-fixture/query", public.base))
+            .json(&json!({"query":"alpha","consistency":"strong"}))
+            .send()
+    };
+    assert_eq!(query().await.unwrap().status(), 200);
+    change_policy(&config, |policy| {
+        policy.schema_version = fyrr_core::SchemaVersion::new(6, 0);
+        policy.settings.embedding = None;
+    })
+    .await;
+    let answer = query().await.unwrap();
+    assert_eq!(answer.status(), denied.0);
+    assert_eq!(answer.json::<Value>().await.unwrap(), denied.1);
 }
 
 /// The `root_id`s of a `search` through `/mcp` as the read key, or its error
