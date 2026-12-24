@@ -27,12 +27,16 @@ const MAX_DIRECTORY_ENTRIES: usize = 100_000;
 const MAX_DIRECTORY_EDGES: usize = 1_000_000;
 const MAX_USER_IDENTIFIERS: usize = 64;
 
+/// The code of a change refused because the namespace holds the directory of
+/// another provider, which no change of the request can cure.
+pub(crate) const OTHER_DIRECTORY: &str = "directory_of_another_provider";
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScimError {
     pub status: u16,
     pub kind: &'static str,
-    /// The closed code of the writer error it answers, if any: logged, never
-    /// sent.
+    /// The closed code of the writer error it answers, if any, or
+    /// [`OTHER_DIRECTORY`]: logged, never sent.
     pub code: Option<&'static str>,
     /// The cause of a storage failure it answers, if known: logged, never sent.
     pub cause: Option<crate::StorageCause>,
@@ -1048,7 +1052,10 @@ async fn build(
     let prior = crate::directory::Prior::read(config, &head).await?;
     let current = &prior.snapshot;
     if current.as_ref().is_some_and(|s| s.provider != "scim") {
-        return Err(ScimError::new(409, "invalidValue"));
+        return Err(ScimError {
+            code: Some(OTHER_DIRECTORY),
+            ..ScimError::new(409, "invalidValue")
+        });
     }
     let mut state = ScimState::load(config, current.as_ref()).await?;
     let value = match apply_mutation(

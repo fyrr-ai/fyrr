@@ -79,7 +79,12 @@ fn failed(resource: Option<&str>, error: ScimError) -> Response {
 }
 /// The answer to a failed SCIM request.
 fn error(error: ScimError) -> Response {
-    let mut body = json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":error.status.to_string(),"detail":"Request could not be applied"});
+    let detail = if error.code == Some(crate::scim::OTHER_DIRECTORY) {
+        "The namespace holds the directory of another provider. SCIM needs a new namespace"
+    } else {
+        "Request could not be applied"
+    };
+    let mut body = json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":error.status.to_string(),"detail":detail});
     if matches!(
         error.kind,
         "invalidFilter"

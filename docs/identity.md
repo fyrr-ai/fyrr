@@ -322,7 +322,8 @@ supported.
 | Answer | What it means | What to do |
 | --- | --- | --- |
 | `400` | The request is not valid. In a `remove`, for example, `value` is an empty array, or an entry has no `value`, an empty one or one over 4,096 bytes. Nothing changed | Correct the request |
-| `409` | Another person has the same user name or address. Or the namespace holds the directory of another provider, which SCIM cannot take over | Correct the person, or use a new namespace |
+| `409` with `scimType` `uniqueness` | Another person has the same user name or address | Correct the person |
+| `409` with `scimType` `invalidValue` | The namespace holds the directory of another provider, which SCIM cannot take over. The log says `code=directory_of_another_provider` | Use a new namespace |
 | `412` | The resource changed since you read it | Read it again, then repeat with its `meta.version` |
 | `413` | The body is over 1 MiB, or the directory is over [its size](#directory-sizes) | Send less, or raise the limit |
 | `428` | `If-Match` is missing | Send it |
