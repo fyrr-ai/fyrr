@@ -17,9 +17,13 @@ pub(crate) struct ExecutionSlot {
     cap: usize,
     sparse_helpers: Arc<std::sync::atomic::AtomicUsize>,
     /// Wakes the scheduler, which dispatches pending requests with a permit
-    /// given up here.
+    /// given up here, and stops early searches while a request waits for one.
     released: Arc<tokio::sync::Notify>,
     held: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    /// Cancelled once nobody has the slot any more. A task that may outlive the
+    /// request with its row mask or reservation, such as a text scan inside a
+    /// synchronous poll, keeps the slot until it gives them back.
+    pub(crate) ended: tokio_util::sync::CancellationToken,
 }
 impl ExecutionSlot {
     pub(crate) fn new(
@@ -37,6 +41,7 @@ impl ExecutionSlot {
             sparse_helpers,
             released,
             held: Mutex::new(Some(held)),
+            ended: tokio_util::sync::CancellationToken::new(),
         })
     }
     /// Current request demand across active native turns and admitted or queued
@@ -67,8 +72,19 @@ impl ExecutionSlot {
     /// never twice at once.
     pub(crate) async fn reacquire(&self) -> Result<()> {
         if !self.held() {
-            let permit = self.pool.clone().acquire_owned().await.map_err(|_| Busy)?;
-            *lock(&self.held) = Some(permit);
+            // The scheduler stops the early searches while this lives, and
+            // hands no job over to one: a slot they had is for this request.
+            let _waits = Arc::downgrade(&self.released);
+            let mut permit = std::pin::pin!(self.pool.clone().acquire_owned());
+            let permit = match futures::poll!(permit.as_mut()) {
+                std::task::Poll::Ready(permit) => permit,
+                std::task::Poll::Pending => {
+                    // It is queued, so it gets the slot of the first one.
+                    self.released.notify_one();
+                    permit.await
+                }
+            };
+            *lock(&self.held) = Some(permit.map_err(|_| Busy)?);
         }
         Ok(())
     }
@@ -111,5 +127,6 @@ impl Drop for ExecutionSlot {
             drop(permit);
             self.released.notify_one();
         }
+        self.ended.cancel();
     }
 }

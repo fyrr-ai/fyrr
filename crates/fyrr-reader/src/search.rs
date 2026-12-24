@@ -265,6 +265,12 @@ pub(crate) struct RequestState {
     /// The grant of the request currently running on this reader copy, set
     /// before tool execution and cleared immediately after.
     pub(crate) grant: Option<crate::auth::RequestGrant>,
+    /// The version check of this strong read has not ended, or had not when
+    /// its search started: the search reads no head, policy or identity from
+    /// storage and is refused once the held head names other rights. The files
+    /// it reads are local, because warming put them there and the pin keeps
+    /// them.
+    pub(crate) early: bool,
     /// Whether the request has read its grant in `request_prologue`. Nothing
     /// before that depends on a selected row.
     pub(crate) granted: bool,

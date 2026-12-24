@@ -174,6 +174,10 @@ async fn filtered_ann_on_storage() {
                     // Equal distances in the two sources force a second scan.
                     // Reading 2,097 vectors twice costs 8 MiB, all 4,401 over 17.
                     assert!(bytes > 0 && bytes < 12 << 20, "{bytes} bytes");
+                    // It takes memory of the pool, so it is no early search.
+                    reader.current.early = true;
+                    assert!(reader.search(&query).await.is_err());
+                    reader.current.early = false;
                 }
             }
             // A filter and an exact search each read their rows in turn.
