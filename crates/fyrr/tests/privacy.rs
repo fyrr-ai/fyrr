@@ -94,6 +94,7 @@ fn live_embedding_configuration_and_startup_keep_values_private() {
             "reader",
             "search",
             &query,
+            "--json",
         ],
         &[("EMBEDDING_SENTINEL_KEY", &secret)],
     );

@@ -4,7 +4,8 @@ use crate::error::*;
 use clap::Subcommand;
 use fyrr_core::config::{LoadedConfig, ProcessEnvironment, Severity};
 use fyrr_core::exit;
-use fyrr_core::mcp::OutputMode;
+use fyrr_core::mcp::{OutputMode, SearchOutput};
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -18,13 +19,16 @@ pub enum ReaderCommand {
     Check,
     /// Verify and prewarm the pinned immutable files without provider calls.
     Prewarm,
-    /// Run one search as `identity.stdio_user` and print the same JSON as MCP.
+    /// Run one search as `identity.stdio_user` and list matching documents.
     Search {
         /// Query text; may start with `-`.
         #[arg(allow_hyphen_values = true)]
         query: String,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Print MCP search JSON even on a terminal. Pipes always receive JSON.
+        #[arg(long)]
+        json: bool,
         /// Text per hit.
         #[arg(long, default_value = "excerpt", value_parser = output_mode())]
         output: OutputMode,
@@ -114,6 +118,7 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
             ReaderCommand::Search {
                 query,
                 limit,
+                json,
                 output,
             } => {
                 let args = serde_json::from_value(
@@ -128,13 +133,68 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
                 )?;
                 println!(
                     "{}",
-                    serde_json::to_string(&output).map_err(|_| StorageUnavailable)?
+                    search_text(&output, std::io::stdout().is_terminal(), *json)?
                 );
                 Ok(())
             }
         }
     });
     finish(result, &loaded.config)
+}
+
+fn search_text(output: &SearchOutput, terminal: bool, json: bool) -> Result<String> {
+    use std::fmt::Write;
+
+    if !terminal || json {
+        return serde_json::to_string(output).map_err(|_| StorageUnavailable);
+    }
+
+    // Document fields are untrusted. Only the renderer may emit terminal controls.
+    let line = |text: &str| text.replace(char::is_control, " ");
+    let mut list = String::new();
+    if output.hits.is_empty() {
+        list.push_str("No matching documents.");
+    }
+    for (index, hit) in output.hits.iter().enumerate() {
+        if index > 0 {
+            list.push_str("\n\n");
+        }
+        let title = hit
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&hit.root_id);
+        let _ = write!(
+            list,
+            "{}. {} ({})",
+            index + 1,
+            line(title),
+            line(&hit.source_id)
+        );
+        if !hit.source_uri.trim().is_empty() {
+            let _ = write!(list, "\n   {}", line(&hit.source_uri));
+        }
+        if let Some(content) = &hit.content {
+            for part in content.lines() {
+                let _ = write!(list, "\n   {}", line(part));
+            }
+        } else if let Some(excerpt) = &hit.excerpt {
+            let text = excerpt.text.trim();
+            if let Some((end, next)) = text.char_indices().nth(240) {
+                let prefix = &text[..end];
+                let cut = prefix
+                    .rfind(char::is_whitespace)
+                    .filter(|&i| !next.is_whitespace() && i > end / 2)
+                    .unwrap_or(end);
+                let _ = write!(list, "\n   {}…", line(prefix[..cut].trim_end()));
+            } else if !text.is_empty() {
+                let _ = write!(list, "\n   {}", line(text));
+            }
+        }
+    }
+    list.push_str(&crate::serve::compact::format_search_notices(output));
+    Ok(list)
 }
 
 /// Loads and validates the configuration, printing only closed codes.
@@ -190,6 +250,48 @@ fn finish(result: Result<()>, config: &fyrr_core::config::Config) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use super::{SearchOutput, search_text};
+
+    #[test]
+    fn search_lists_hits_only_on_a_terminal_without_json() {
+        let mut output: SearchOutput = serde_json::from_str(include_str!(
+            "../../../fixtures/mcp/examples/search-output.json"
+        ))
+        .unwrap();
+        let hit = &mut output.hits[0];
+        hit.title = Some("Zálohy\n\x1b[2J".into());
+        hit.excerpt.as_mut().unwrap().text = format!("A{}", "界".repeat(240));
+        output.metadata.degraded.push(fyrr_core::mcp::Lane::Dense);
+        for (terminal, json) in [(false, false), (false, true), (true, true)] {
+            assert_eq!(
+                search_text(&output, terminal, json).unwrap(),
+                serde_json::to_string(&output).unwrap()
+            );
+        }
+        let display = |output: &SearchOutput| search_text(output, true, false).unwrap();
+        assert_eq!(
+            display(&output),
+            format!(
+                "1. Zálohy  [2J (jira-eng)\n   https://acme.atlassian.net/browse/ENG-1042\n   A{}…\ndegraded: dense",
+                "界".repeat(239)
+            )
+        );
+        let words = "žluťoučký ".repeat(23);
+        output.hits[0].excerpt.as_mut().unwrap().text = format!("{words}nepřerušovat");
+        assert!(display(&output).contains(&format!("{}…", words.trim_end())));
+        let hit = &mut output.hits[0];
+        hit.title = None;
+        hit.source_uri.clear();
+        hit.excerpt = None;
+        hit.content = Some("First line\nDruhá řádka".into());
+        assert_eq!(
+            display(&output),
+            "1. ENG-1042 (jira-eng)\n   First line\n   Druhá řádka\ndegraded: dense"
+        );
+        output.hits.clear();
+        assert_eq!(display(&output), "No matching documents.\ndegraded: dense");
+    }
+
     /// `--output` lists every output mode of the search tool, by its name there.
     #[test]
     fn output_lists_the_modes_of_the_search_tool() {
