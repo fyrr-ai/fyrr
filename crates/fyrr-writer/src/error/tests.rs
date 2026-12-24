@@ -130,6 +130,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("copy_incomplete", false),
         ("copy_source_changed", false),
         ("recovery_not_pending", false),
+        ("recovery_commit_required", false),
         ("file_inventory_unavailable", false),
         ("file_digest_mismatch", false),
         ("sidecar_too_large", false),

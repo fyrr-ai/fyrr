@@ -4,6 +4,7 @@
 use crate::lease::LeaseGuard;
 use crate::{Result, WriterError};
 use fyrr_core::config::{Config, DirectoryProvider};
+use fyrr_core::envelope::EnvelopePayload;
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind, Recovery};
 use fyrr_storage::namespace_store;
 use std::collections::BTreeSet;
@@ -89,7 +90,8 @@ pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Val
 /// the gate carried becomes the inputs, but not a read that followed the copy,
 /// whose fresh input wins, or that found nothing. The gate keeps only when
 /// the rights were read and when they were accepted, and nothing is pending.
-/// Refused unless a gate is closed.
+/// Refused unless a gate is closed, and while a finished read that the gate
+/// awaits waits for a commit, which would publish it.
 pub(crate) async fn accept_backup_rights(config: &Config) -> Result<serde_json::Value> {
     fyrr_storage::optional_head(config)
         .await?
@@ -97,8 +99,26 @@ pub(crate) async fn accept_backup_rights(config: &Config) -> Result<serde_json::
     // Recovery only publishes identity (and an empty SCIM directory snapshot),
     // never content, so no background sidecar scan is needed or depended on.
     LeaseGuard::with_unscanned(config, |lease| async move {
-        let current = crate::io::identity(config, &lease.head().await?).await?;
+        let head = lease.head().await?;
+        let current = crate::io::identity(config, &head).await?;
         let gate = current.closed().ok_or(WriterError::RecoveryNotPending)?;
+        // Before the first content a commit takes no envelope.
+        if head.content.is_some()
+            && crate::commit::pending(config, &head)
+                .await?
+                .iter()
+                .any(|read| {
+                    let entry = format!("{}:{}", read.source_id, read.kind.as_str());
+                    let whole = match &read.payload {
+                        // The last part of a snapshot: what clears `members`.
+                        EnvelopePayload::Members(part) => part.last,
+                        _ => crate::apply::complete_read(read),
+                    };
+                    whole && crate::membership::awaited(&current, &entry)
+                })
+        {
+            return Err(WriterError::RecoveryCommitRequired);
+        }
         let inputs = accepted_inputs(crate::membership::inputs(&current)?, gate)?;
         let accepted = Recovery {
             rights_as_of: gate.rights_as_of,

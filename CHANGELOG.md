@@ -59,6 +59,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   a complete permissions read is committed. From then on a document that the
   read does not name is readable by nobody.
 - A SCIM `PUT` without `active` keeps the `active` of the person.
+- `writer namespace recovery accept-backup-rights` refuses with
+  `recovery_commit_required` while finished reads wait for a commit, reads of
+  members included.
 
 ### Added
 

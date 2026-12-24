@@ -1773,11 +1773,18 @@ async fn accepted_backup_rights_keep_what_reads_confirmed_and_their_date_on_loca
         &root,
         json!({"epoch":3,"permissions":[[folder]],"members":members}),
     );
-    super::hosts::worker_sync(
-        &to,
-        &["incremental", "--kind", "permissions", "--kind", "members"],
-    );
-    success(&to, &["writer", "commit"]);
+    // Each read that waits for a commit counts first.
+    for kind in ["members", "permissions"] {
+        super::hosts::worker_sync(&to, &["incremental", "--kind", kind]);
+        let (head, before) = served(&to);
+        let waiting = run(&to, &ACCEPT);
+        let hint = String::from_utf8_lossy(&waiting.stderr).contains("fyrr writer commit");
+        refused(&waiting, "recovery_commit_required");
+        assert!(hint, "{kind}: {waiting:?}");
+        let (after, identity) = served(&to);
+        assert_eq!((&after["policy"], &identity), (&head["policy"], &before));
+        success(&to, &["writer", "commit"]);
+    }
     let gate = recovery(&to);
     assert_eq!(
         gate["cleared"],

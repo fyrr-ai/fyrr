@@ -175,6 +175,7 @@ writer_errors! {
     CopyIncomplete => ("copy_incomplete", false),
     CopySourceChanged => ("copy_source_changed", false),
     RecoveryNotPending => ("recovery_not_pending", false),
+    RecoveryCommitRequired => ("recovery_commit_required", false),
     FileInventoryUnavailable => ("file_inventory_unavailable", false),
     FileDigestMismatch => ("file_digest_mismatch", false),
     SidecarTooLarge => ("sidecar_too_large", false),

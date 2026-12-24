@@ -496,9 +496,12 @@ open the gate with the rights that the copy carried.
 > for good, it lasts for good.
 
 1. Make every read that can still come, as in [Open the gate](#open-the-gate).
-2. **Publish them with `fyrr --config restored.toml writer commit`.** A read that still waits
-   for its commit does not count: the command would accept the old rights in its place.
-3. Run `writer status`. `recovery.pending` must list only the reads that will never come.
+2. **Publish them with `fyrr --config restored.toml writer commit`.** While a finished read
+   waits for its commit, step 4 fails with `recovery_commit_required`.
+3. Run `writer status`. `recovery.pending` must list only the reads that will never come. It
+   must not list a source that was `fixed` in the original:
+   [copy it again with its table](#a-source-that-is-not-synchronized). Without the table,
+   everybody it was indexed for could read it.
 4. Accept the rights of the backup for those:
 
    ```sh

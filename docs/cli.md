@@ -604,6 +604,9 @@ It prints `{"accepted":true,"rights_as_of":…,"accepted_at":…,"inputs":…}`.
 the oldest read that the rights came from. `writer status` keeps showing it under `recovery`,
 with `copied_at` and `accepted_at`, and a copy of this namespace keeps it too.
 
+**`recovery_commit_required`** means that nothing was written, because finished reads wait for
+a commit. Run `fyrr writer commit`, then this command again.
+
 **`recovery_not_pending`** means that nothing was written, because no gate is closed. For
 `confirm --directory` it can also mean one of these:
 
