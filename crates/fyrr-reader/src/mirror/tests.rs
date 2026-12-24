@@ -583,13 +583,38 @@ async fn a_sweep_removes_a_checksum_left_without_its_blob() {
 }
 
 /// A download writes and hashes its body off the runtime: while one write is
-/// held, the runtime that awaits it runs its other tasks.
+/// held, the runtime that awaits it runs its other tasks. The write that
+/// completes the object begins only after the end of its body was asked for, so
+/// a slow one is not taken for a silent connection.
 #[tokio::test(flavor = "current_thread")]
 async fn a_download_writes_off_the_runtime() {
     let directory = temporary_directory("write-off-runtime");
     let source = Arc::new(object_store::memory::InMemory::new());
-    let files = numbered_files(&source, 1, 100).await;
-    let mirror = bound_mirror(&directory, 1000);
+    let files = numbered_files(&source, 1, MirrorStore::WRITE_BATCH).await;
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let ended = Arc::new(AtomicBool::new(false));
+    let noting = {
+        let ended = ended.clone();
+        fyrr_storage::hooked::Hooked::new(source).on_get(move |inner, location, options| {
+            let ended = ended.clone();
+            async move {
+                let result = inner.get_opts(&location, options).await?;
+                let (meta, range) = (result.meta.clone(), result.range.clone());
+                let end = futures::stream::poll_fn(move |_| {
+                    ended.store(true, Ordering::SeqCst);
+                    std::task::Poll::Ready(None)
+                });
+                let body = result.into_stream().chain(end);
+                Ok(object_store::GetResult {
+                    payload: object_store::GetResultPayload::Stream(Box::pin(body)),
+                    meta,
+                    range,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
+        })
+    };
     let (release, held) = std::sync::mpsc::channel();
     *crate::sync::lock(&mirror.shared.test.write_hold.release) = Some(held);
     // Another thread releases the write after a while, so that a write held
@@ -603,20 +628,22 @@ async fn a_download_writes_off_the_runtime() {
         timed_out
     });
     let fill = tokio::spawn({
-        let (mirror, source, files) = (mirror.clone(), source.clone(), files.clone());
-        async move { mirror.prewarm(source, &files).await }
+        let (mirror, files) = (mirror.clone(), files.clone());
+        async move { mirror.prewarm(Arc::new(noting), &files).await }
     });
     while !mirror.shared.test.write_hold.entered.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     // This task runs while the write is held.
+    let ended = ended.load(Ordering::SeqCst);
     let _ = stop.send(());
     assert!(
         !late.join().unwrap(),
         "the held write stopped the runtime until another thread released it"
     );
     fill.await.unwrap().unwrap();
-    assert_eq!(blob_bytes(&directory), 100);
+    assert!(ended, "the last write began before the end of the body");
+    assert_eq!(blob_bytes(&directory), MirrorStore::WRITE_BATCH as u64);
     std::fs::remove_dir_all(directory).unwrap();
 }
 

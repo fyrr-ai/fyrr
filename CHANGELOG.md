@@ -14,6 +14,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   serving head rely on, and refuses it with `conditional_put_unsupported`
   otherwise. Existing namespaces are not checked.
 
+### Changed
+
+- On S3, a reader gives up a connection that delivers nothing for 5 s and asks
+  again for what is missing, instead of waiting up to 30 s. `AWS_READ_TIMEOUT`
+  [sets another limit](docs/operations.md#reader-refresh).
+
 ## [0.2.0] - 2026-12-23
 
 **Recreate your namespaces.** 0.2.0 does not read what 0.1.x stored. Publish

@@ -930,7 +930,12 @@ impl MirrorStore {
                 batched += chunk.len();
                 batch.push(chunk);
             }
-            if !batch.is_empty() && (ended || batched >= Self::WRITE_BATCH) {
+            // The last bytes wait for the end of the body: the read timeout of
+            // the client runs on while they are written, and a slow write would
+            // fail a complete download.
+            if !batch.is_empty()
+                && (ended || (batched >= Self::WRITE_BATCH && written < metadata.size))
+            {
                 (output, hash) = self
                     .write_chunks(output, hash, std::mem::take(&mut batch))
                     .await?;
@@ -1014,7 +1019,7 @@ impl MirrorStore {
     }
 
     /// Bytes of a download written and hashed at once.
-    const WRITE_BATCH: usize = 256 * 1024;
+    pub(super) const WRITE_BATCH: usize = 256 * 1024;
 
     /// Writes `chunks` to a download's partial file and updates its page-tree
     /// digest, off the runtime: a write to a busy disk can take a second, which

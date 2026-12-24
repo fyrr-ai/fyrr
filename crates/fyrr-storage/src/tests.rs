@@ -232,7 +232,8 @@ fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
     )
     .unwrap()
     .config;
-    let store = |on: &tokio::runtime::Runtime| on.block_on(async { s3_store(&config).unwrap().0 });
+    let store =
+        |on: &tokio::runtime::Runtime| on.block_on(async { s3_store(&config, false).unwrap().0 });
     let first = store(&holding);
     assert!(
         Arc::ptr_eq(&first, &store(&holding)),
@@ -254,6 +255,7 @@ fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
                 .unwrap()
                 .iter()
                 .filter(|(inputs, .., by)| inputs.bucket == "held" && *by == holder)
+                .inspect(|(inputs, ..)| assert_eq!(inputs.options["aws_read_timeout"], "5s"))
                 .map(|(_, built, ..)| built.clone())
                 .collect();
             assert_eq!(held.len(), 1, "one store per runtime");
@@ -285,7 +287,7 @@ fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
         .lock()
         .unwrap()
         .iter()
-        .find(|(inputs, ..)| inputs.bucket == "held")
+        .find(|(inputs, .., by)| inputs.bucket == "held" && *by == Holder::Process)
         .map(|(inputs, ..)| StoreInputs {
             bucket: inputs.bucket.clone(),
             options: inputs.options.clone(),
@@ -310,6 +312,10 @@ fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
         "the new store is held"
     );
     STORE_CLOCK_SKEW.store(0, Ordering::Relaxed);
+
+    // A reader's store on the same runtime is another one.
+    let reader = holding.block_on(async { s3_store(&config, true).unwrap().0 });
+    assert!(!Arc::ptr_eq(&reader, &store(&holding)));
 }
 
 /// A configuration of namespace `held` at `uri`, and at `endpoint` if given.
@@ -574,13 +580,35 @@ fn the_location_is_bound_to_the_store_inputs() {
     let at = |aws: Vec<(std::ffi::OsString, std::ffi::OsString)>| {
         (
             location_in(&config, &none, aws.clone()).unwrap(),
-            s3_inputs(&config, &none, aws).unwrap().digest(),
+            s3_inputs(&config, &none, aws, false).unwrap().digest(),
         )
     };
     let (one, one_inputs) = at(Vec::new());
     let (two, two_inputs) = at(vec![("HTTPS_PROXY".into(), "http://proxy.example".into())]);
     assert_ne!(one_inputs, two_inputs);
     assert_ne!(one, two);
+}
+
+/// Only a client of the reader ends a response that goes silent, and an
+/// operator's `AWS_READ_TIMEOUT` applies to every client as it is.
+#[test]
+fn only_the_reader_ends_a_silent_response() {
+    let timeout = |set: Option<&str>, reader| {
+        let config = located("s3://bucket/prefix", None);
+        let env = |name: &str| {
+            set.filter(|_| name == "AWS_READ_TIMEOUT")
+                .map(str::to_owned)
+        };
+        let aws = set.map(|value| ("AWS_READ_TIMEOUT".into(), value.into()));
+        let inputs = s3_inputs(&config, &env, aws.into_iter().collect(), reader).unwrap();
+        let key = object_store::ClientConfigKey::ReadTimeout;
+        (s3_builder(&inputs).unwrap()).get_config_value(&AmazonS3ConfigKey::Client(key))
+    };
+    assert_eq!(timeout(None, true).as_deref(), Some("5s"));
+    assert_eq!(timeout(None, false), None);
+    for reader in [true, false] {
+        assert_eq!(timeout(Some("20s"), reader).as_deref(), Some("20s"));
+    }
 }
 
 /// Two namespaces of one store are two locations.

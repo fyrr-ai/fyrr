@@ -79,6 +79,16 @@ impl NamespaceListing {
 }
 
 pub fn namespace_store_with_listing(config: &Config) -> Result<NamespaceStore, StorageError> {
+    open_namespace(config, false)
+}
+
+/// [`namespace_store_with_listing`] for the reader, which never writes: its S3
+/// client has the options of `StorageConfig::reader_options`.
+pub fn reader_namespace_store(config: &Config) -> Result<NamespaceStore, StorageError> {
+    open_namespace(config, true)
+}
+
+fn open_namespace(config: &Config, reader: bool) -> Result<NamespaceStore, StorageError> {
     match config.storage.backend() {
         Some(StorageBackend::Local { root }) => {
             let store = open_local(&root)?;
@@ -98,7 +108,7 @@ pub fn namespace_store_with_listing(config: &Config) -> Result<NamespaceStore, S
             })
         }
         Some(StorageBackend::S3 { .. }) => {
-            let (built, root) = s3_store(config)?;
+            let (built, root) = s3_store(config, reader)?;
             #[cfg(feature = "writer-support")]
             let store: Arc<dyn ObjectStore> = Arc::new(built.0.clone());
             #[cfg(not(feature = "writer-support"))]
@@ -124,7 +134,7 @@ pub(super) fn s3_namespace_store(
     ),
     StorageError,
 > {
-    let (built, root) = s3_store(config)?;
+    let (built, root) = s3_store(config, false)?;
     let (store, client) = (*built).clone();
     Ok((store, root, client))
 }
@@ -309,13 +319,17 @@ pub(super) fn s3_inputs(
     config: &Config,
     env: &dyn fyrr_core::config::Environment,
     aws: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    reader: bool,
 ) -> Result<StoreInputs, StorageError> {
     let Some(StorageBackend::S3 { bucket, .. }) = config.storage.backend() else {
         return Err(StorageError::StorageConfigurationInvalid);
     };
-    let options = config
-        .storage
-        .object_store_options(env)
+    let options = if reader {
+        config.storage.reader_options(env)
+    } else {
+        config.storage.object_store_options(env)
+    };
+    let options = options
         .map_err(|_| StorageError::StorageConfigurationInvalid)?
         .into_map();
     Ok(StoreInputs {
@@ -349,7 +363,7 @@ pub(super) fn s3_builder(inputs: &StoreInputs) -> Result<AmazonS3Builder, Storag
     Ok(builder)
 }
 
-pub(super) fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
+pub(super) fn s3_store(config: &Config, reader: bool) -> Result<(BuiltStore, Path), StorageError> {
     #[cfg(feature = "writer-support")]
     let holder = {
         let holds = HOLDING.get().is_some_and(|holding| {
@@ -359,13 +373,16 @@ pub(super) fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageErr
     };
     #[cfg(not(feature = "writer-support"))]
     let holder = None;
-    s3_store_of(config, holder)
+    s3_store_of(config, holder, reader)
 }
 
-/// The S3 store of `config`, the one `holder` holds when it holds one.
+/// The S3 store of `config`, the one `holder` holds when it holds one. The
+/// options of a `reader` are inputs of its own, so it shares no held store with
+/// a writer.
 fn s3_store_of(
     config: &Config,
     holder: Option<Holder>,
+    reader: bool,
 ) -> Result<(BuiltStore, Path), StorageError> {
     let Some(StorageBackend::S3 { prefix, .. }) = config.storage.backend() else {
         return Err(StorageError::StorageConfigurationInvalid);
@@ -373,7 +390,7 @@ fn s3_store_of(
     let root = Path::from(prefix)
         .join("namespaces")
         .join(config.namespace.name.as_str());
-    let inputs = s3_inputs(config, &ProcessEnvironment, client_environment())?;
+    let inputs = s3_inputs(config, &ProcessEnvironment, client_environment(), reader)?;
     if let Some(holder) = holder
         && let Some(held) = held_store(holder, &inputs)?
     {
@@ -580,7 +597,7 @@ pub fn unopened_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), S
     let holder = tokio::runtime::Handle::try_current()
         .ok()
         .map(|runtime| Holder::Unopened(runtime.id()));
-    let (built, root) = s3_store_of(config, holder)?;
+    let (built, root) = s3_store_of(config, holder, true)?;
     #[cfg(feature = "writer-support")]
     let store: Arc<dyn ObjectStore> = Arc::new(built.0.clone());
     #[cfg(not(feature = "writer-support"))]
@@ -656,7 +673,10 @@ pub(super) fn location_in(
         }
         Some(StorageBackend::S3 { .. }) => {
             hash_field(&mut hash, b"s3");
-            hash_field(&mut hash, s3_inputs(config, env, aws)?.digest().as_bytes());
+            hash_field(
+                &mut hash,
+                s3_inputs(config, env, aws, false)?.digest().as_bytes(),
+            );
         }
         None => return Err(StorageError::StorageConfigurationInvalid),
     }

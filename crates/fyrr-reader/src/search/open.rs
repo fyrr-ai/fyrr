@@ -58,7 +58,7 @@ impl PreparedReader {
             store: control_backend,
             root: control_root,
             listing,
-        } = namespace_store_with_listing(&config)?;
+        } = reader_namespace_store(&config)?;
         let directory = match mirror {
             Some(directory) => directory,
             None => {
@@ -111,7 +111,7 @@ impl PreparedReader {
     fn storage_options(config: &Config) -> Result<fyrr_core::config::StorageOptions> {
         config
             .storage
-            .object_store_options(&ProcessEnvironment)
+            .reader_options(&ProcessEnvironment)
             .map_err(|_| StorageConfigurationInvalid)
     }
 

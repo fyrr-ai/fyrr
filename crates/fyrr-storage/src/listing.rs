@@ -163,7 +163,7 @@ impl NamespacePageRequest<'_> {
                     "LIST_DELIMITER",
                     &path,
                     false,
-                    store.list_paginated(Some(&literal), options),
+                    super::control::list_page(store, &literal, options),
                 )
                 .await
                 .map_err(|_| StorageUnavailable)?;
