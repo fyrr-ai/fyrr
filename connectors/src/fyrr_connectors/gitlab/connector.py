@@ -8,63 +8,120 @@ from urllib.parse import parse_qs, urlsplit
 from .. import _http
 from .._snapshot import Document, Grant, SyncedSnapshot
 from .._snapshot_http import client
+from ..validate import MAX_METADATA_VALUE_BYTES, check_text
 from .config import Scope, Settings
 
 PER_PAGE = 100
+FEATURES = ("issues_access_level", "repository_access_level", "merge_requests_access_level")
+
+
+def _project(client, project: int) -> dict:
+    info = client.get(f"/api/v4/projects/{project}", params={})
+    if not isinstance(info, dict) or type(info.get("id")) is not int or info["id"] != project:
+        raise ValueError("gitlab_project_mismatch")
+    return info
+
+
+def _supported(info: dict) -> bool:
+    return info.get("visibility") == "private" and all(
+        info.get(key) in ("private", "enabled") for key in FEATURES
+    )
+
+
+def _group_supported(client, info: dict) -> bool:
+    # Some group responses omit the project's feature access levels.
+    if "visibility" not in info or (
+        info["visibility"] == "private" and not all(key in info for key in FEATURES)
+    ):
+        info = _project(client, info["id"])
+    if info.get("visibility") in ("public", "internal") or any(
+        info.get(key) == "disabled" for key in FEATURES
+    ):
+        return False
+    if not _supported(info):
+        # An incomplete response cannot prove that a project left the index.
+        raise ValueError("gitlab_visibility_invalid")
+    return True
 
 
 class GitLab(SyncedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+    skipped_projects = 0
 
     def _client(self):
         settings = self.context.settings
         return client(settings.api_endpoint, {"PRIVATE-TOKEN": settings.token.reveal()})
 
+    def _readers(self, client, project: int) -> tuple[str, ...]:
+        members = self._items(client, f"/api/v4/projects/{project}/members/all", state="active")
+        host = urlsplit(client.origin).netloc.lower()
+        return tuple(
+            sorted(f"usr:gitlab:{host}:{member['id']}" for member in members if _eligible(member))
+        )
+
     def access(self) -> dict[str, Grant]:
         project = self.context.scope.project_id
-        path = f"/api/v4/projects/{project}"
         with self._client() as client:
-            info = client.get(path, params={})
-            if (
-                not isinstance(info, dict)
-                or type(info.get("id")) is not int
-                or info["id"] != project
-            ):
-                raise ValueError("gitlab_project_mismatch")
-            features = (
-                "issues_access_level",
-                "repository_access_level",
-                "merge_requests_access_level",
-            )
-            if info.get("visibility") != "private" or any(
-                info.get(key) not in ("private", "enabled") for key in features
-            ):
-                return {}
-            members = self._items(client, path + "/members/all", state="active")
-            host = urlsplit(client.origin).netloc.lower()
-            readers = tuple(
-                sorted(
-                    f"usr:gitlab:{host}:{member['id']}" for member in members if _eligible(member)
-                )
-            )
-        if not readers:
-            return {}
-        return {
-            root: Grant(revision, readers) for root, revision in self._access_revisions().items()
-        }
+            if project is not None:
+                if not _supported(_project(client, project)):
+                    return {}
+                readers = self._readers(client, project)
+                if not readers:
+                    return {}
+                return {
+                    root: Grant(revision, readers)
+                    for root, revision in self._access_revisions().items()
+                }
+
+            # The group scan checks each project's features before reading its documents.
+            by_project: dict[int, tuple[str, ...]] = {}
+            grants = {}
+            for root, revision in self._access_revisions().items():
+                project = int(root.split(":", 3)[2])
+                if project not in by_project:
+                    by_project[project] = self._readers(client, project)
+                if readers := by_project[project]:
+                    grants[root] = Grant(revision, readers)
+            return grants
+
+    def _projects(self, client) -> Iterator[tuple[int, str]]:
+        scope = self.context.scope
+        if scope.project_id is not None:
+            yield scope.project_id, str(scope.project_id)
+            return
+
+        self.skipped_projects = 0
+        projects = self._items(
+            client,
+            f"/api/v4/groups/{scope.group_id}/projects",
+            include_subgroups="true",
+            with_shared="false",
+            order_by="id",
+            sort="asc",
+        )
+        for info in projects:
+            project = info["id"]
+            name = info.get("path_with_namespace")
+            if not isinstance(name, str) or "/" not in name or not all(name.split("/")):
+                raise ValueError("gitlab_project_path_invalid")
+            check_text("path_with_namespace", name, MAX_METADATA_VALUE_BYTES)
+            if self.context.permissions == "sync" and not _group_supported(client, info):
+                self.skipped_projects += 1
+                continue
+            yield project, name
 
     def documents(self) -> Iterator[Document]:
-        project = self.context.scope.project_id
         with self._client() as client:
-            for feed in ("issues", "merge_requests"):
-                path = f"/api/v4/projects/{project}/{feed}"
-                params = {"scope": "all", "order_by": "created_at", "sort": "asc"}
-                if feed == "issues":
-                    params["confidential"] = "false"
-                for item in self._items(client, path, **params):
-                    if doc := self._document(item, feed):
-                        yield doc
+            for project, name in self._projects(client):
+                for feed in ("issues", "merge_requests"):
+                    path = f"/api/v4/projects/{project}/{feed}"
+                    params = {"scope": "all", "order_by": "created_at", "sort": "asc"}
+                    if feed == "issues":
+                        params["confidential"] = "false"
+                    for item in self._items(client, path, **params):
+                        if doc := self._document(item, feed, project, name):
+                            yield doc
 
     def _items(self, client, path: str, **params: str) -> Iterator[dict]:
         params["per_page"] = str(PER_PAGE)
@@ -109,8 +166,7 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
         if totals.get("X-Total", count) != count or totals.get("X-Total-Pages", page) not in pages:
             raise ValueError("gitlab_paging_invalid")
 
-    def _document(self, item, feed: str) -> Document | None:
-        project = self.context.scope.project_id
+    def _document(self, item, feed: str, project: int, name: str) -> Document | None:
         issue = feed == "issues"
         for key in ("project_id",) if issue else ("project_id", "target_project_id"):
             if type(item.get(key)) is not int or item[key] != project:
@@ -150,7 +206,7 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             url,
             title,
             description or "",
-            project=str(project),
+            project=name,
             status=state,
             updated_at=updated,
         )

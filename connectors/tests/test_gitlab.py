@@ -1,5 +1,8 @@
 """GitLab REST through the installed provider, including complete listings."""
 
+import json
+import sys
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 from itertools import product
@@ -10,15 +13,27 @@ from fake_http import JsonHandler, Serving
 
 from fyrr_connectors import runtime, testkit
 
+GROUP = {"group_id": 9}
+PRIVATE = {
+    "id": 42,
+    "path_with_namespace": "group/repo",
+    "visibility": "private",
+    "issues_access_level": "private",
+    "merge_requests_access_level": "enabled",
+    "repository_access_level": "private",
+}
+MEMBER = {"state": "active", "locked": False, "access_level": 20, "expires_at": None}
 
-@pytest.fixture
-def gitlab(monkeypatch):
-    monkeypatch.setenv("FYRR_TEST_GITLAB", "test-token")
+
+@contextmanager
+def server_fixture():
+    calls = []
     responses: dict[tuple[str, tuple[str, ...]], tuple] = {}
 
     class Handler(JsonHandler):
         def do_GET(self):
             url = urlsplit(self.path)
+            calls.append(url.path)
             query = parse_qs(url.query)
             page = query.pop("page", [])
             expected = {
@@ -31,7 +46,15 @@ def gitlab(monkeypatch):
                 expected["confidential"] = ["false"]
             if url.path.endswith("/members/all"):
                 expected = {"state": ["active"], "per_page": ["100"]}
-            if url.path == "/api/v4/projects/42":
+            if url.path == "/api/v4/groups/9/projects":
+                expected = {
+                    "include_subgroups": ["true"],
+                    "with_shared": ["false"],
+                    "order_by": ["id"],
+                    "sort": ["asc"],
+                    "per_page": ["100"],
+                }
+            if not page:
                 expected = {}
             if self.headers.get("PRIVATE-TOKEN") != "test-token" or query != expected:
                 return self.send_json(400, {})
@@ -39,37 +62,16 @@ def gitlab(monkeypatch):
             if result is None:
                 return self.send_json(404, {})
             rows, headers = result
-            headers = {k: v for k, v in headers.items() if v is not None}
+            headers = {k: v() if callable(v) else v for k, v in headers.items() if v is not None}
             self.send_json(200, rows() if callable(rows) else rows, headers)
 
     with Serving(Handler) as server:
         settings = {"token": {"env": "FYRR_TEST_GITLAB"}, "api_endpoint": server.endpoint}
 
-        def sync(kind, known=None):
-            if known is not None:
-                chunks = iter([list(known.items())])
-                source = dict(
-                    source_id="docs",
-                    provider="gitlab",
-                    permissions="sync",
-                    settings=settings,
-                    scope={"project_id": 42},
-                    limits=asdict(testkit.DEFAULT_LIMITS),
-                )
-                return runtime.open_connector(
-                    source, revision_view=(lambda roots: known, lambda: next(chunks, []))
-                ).run(kind, None)
-            return testkit.run_sync(
-                "gitlab",
-                kind,
-                settings=settings,
-                scope={"project_id": 42},
-                permissions="fixed",
-                readers=["grp:dev"],
-            )
-
-        def respond(feed, items, page=1, **headers):
-            path = f"/api/v4/projects/42/{feed}".rstrip("/")
+        def respond(feed, items, page=1, project=42, **headers):
+            path = f"/api/v4/projects/{project}/{feed}".rstrip("/")
+            if feed == "projects":
+                path = "/api/v4/groups/9/projects"
             responses[path, (str(page),) if feed else ()] = (
                 items,
                 {"X-Page": str(page), "X-Next-Page": "", **headers},
@@ -97,7 +99,53 @@ def gitlab(monkeypatch):
         del mr["confidential"]
         respond("issues", [issue])
         respond("merge_requests", [mr])
-        yield sync, respond, issue, mr
+        respond("", PRIVATE)
+        respond("members/all", [{**MEMBER, "id": 101}])
+        yield settings, respond, issue, mr, calls
+
+
+if __name__ == "__main__":
+    # scripts/diff-vs-main runs the same project through the writer.
+    with server_fixture() as (settings, *_):
+        print(json.dumps({"endpoint": settings["api_endpoint"]}), flush=True)
+        sys.stdin.read()
+
+
+@pytest.fixture
+def api(monkeypatch):
+    monkeypatch.setenv("FYRR_TEST_GITLAB", "test-token")
+    with server_fixture() as fixture:
+        yield fixture
+
+
+def synced(settings, known, scope=GROUP):
+    chunks = iter([list(known.items())])
+    source = dict(
+        source_id="docs",
+        provider="gitlab",
+        permissions="sync",
+        settings=settings,
+        scope=scope,
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    return runtime.open_connector(
+        source, revision_view=(lambda roots: known, lambda: next(chunks, []))
+    )
+
+
+@pytest.fixture
+def gitlab(api):
+    settings, respond, issue, mr, _ = api
+
+    def sync(kind, known=None):
+        scope = {"project_id": 42}
+        if known is not None:
+            return synced(settings, known, scope).run(kind, None)
+        return testkit.run_sync(
+            "gitlab", kind, settings=settings, scope=scope, permissions="fixed", readers=["grp:dev"]
+        )
+
+    return sync, respond, issue, mr
 
 
 def test_project_documents_and_visibility(gitlab):
@@ -270,3 +318,125 @@ def test_project_roles_and_feature_gates(gitlab):
             assert grant.permission_revision.startswith(f"fyrr:proof:v1:{published}:") == bool(
                 grant.readers
             )
+
+
+def test_group_membership_and_readers(api):
+    settings, respond, issue, _, calls = api
+    projects = [PRIVATE, {**PRIVATE, "id": 43, "visibility": "public"}]
+    respond("projects", projects)
+    connector = synced(settings, {})
+    [initial] = connector.content(None)
+    rows = initial.changes.to_pylist()
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    assert list(known) == ["gitlab:project:42:issue:7", "gitlab:project:42:merge-request:7"]
+    assert all(row["project"] == "group/repo" for row in rows)
+    assert connector.skipped_projects == 1
+
+    nested = "group/東京/část/repo"
+    projects.extend(
+        [
+            {**PRIVATE, "id": 44, "repository_access_level": "disabled"},
+            {**PRIVATE, "id": 45, "path_with_namespace": nested},
+        ]
+    )
+    respond("issues", [{**issue, "project_id": 45}], project=45)
+    respond("merge_requests", [], project=45)
+    respond("members/all", [{**MEMBER, "id": 102}], project=45)
+    [joined] = synced(settings, known).content(initial.cursor)
+    [row] = joined.changes.to_pylist()
+    assert row["root_id"] == "gitlab:project:45:issue:7"
+    assert row["project"] == nested
+    assert row["sections"][0]["text"] == "Čas\n\n修正"
+    assert not row["readers"]
+    known[row["root_id"]] = row["source_revision"]
+    connector = synced(settings, known)
+    [permissions] = connector.permissions(None)
+    host = urlsplit(settings["api_endpoint"]).netloc
+    assert {doc.root_id: doc.readers for doc in permissions.documents} == {
+        root: (f"usr:gitlab:{host}:{102 if root == row['root_id'] else 101}",) for root in known
+    }
+    assert connector.skipped_projects == 2
+    [members] = synced(settings, known).members(None)
+    assert [user.id for user in members.users] == [f"gitlab:{host}:{i}" for i in (101, 102)]
+    assert not any(
+        path.startswith(("/api/v4/projects/43/", "/api/v4/projects/44/")) for path in calls
+    )
+
+    # One walk misses a project. Only two complete walks can confirm its departure.
+    remaining = projects[:-1]
+    respond("projects", iter([remaining, projects]).__next__)
+    assert not list(synced(settings, known).content(joined.cursor))
+    respond("projects", remaining)
+    [removed] = synced(settings, known).content(joined.cursor)
+    [change] = removed.changes.to_pylist()
+    assert (change["op"], change["root_id"]) == ("delete", row["root_id"])
+    projects[0] = {**PRIVATE, "visibility": "public"}
+    respond("projects", projects)
+    [revoked] = synced(settings, known).permissions(None)
+    assert [d.root_id for d in revoked.documents if d.readers] == [row["root_id"]]
+    respond("projects", [])
+    [empty] = synced(settings, known).listing(None)
+    assert empty.complete and not empty.root_ids
+
+
+def test_partial_group_keeps_only_upserts(api):
+    settings, respond, issue, _, _ = api
+    known = {"gitlab:project:45:issue:7": "previous"}
+    cursor = "a" * 32
+    # The first project fits in a partial batch. The final count contradicts the list.
+    respond("projects", [PRIVATE], **{"X-Total": "2"})
+    scan = synced(settings, known).content(cursor)
+    batch = next(scan)
+    assert batch.cursor == cursor
+    assert [row["op"] for row in batch.changes.to_pylist()] == ["upsert", "upsert"]
+    with pytest.raises(ValueError, match="gitlab_paging_invalid"):
+        next(scan)
+    with pytest.raises(ValueError, match="gitlab_paging_invalid"):
+        next(synced(settings, known).listing(None))
+
+    # A second walk for deletes loses the next page. It must not emit a delete.
+    public = [{**PRIVATE, "id": n, "visibility": "public"} for n in range(1, 101)]
+    respond("projects", iter([[], public]).__next__, **{"X-Next-Page": iter(["", "2"]).__next__})
+    with pytest.raises(ValueError, match="http_failure"):
+        next(synced(settings, known).content(cursor))
+
+    # A complete second page can omit feature levels. Verify them on the project itself.
+    respond("projects", [{**p, "id": p["id"] + 100} for p in public], **{"X-Next-Page": "2"})
+    respond("projects", [{"id": 201, "path_with_namespace": "group/repo"}], page=2)
+    respond("", {**PRIVATE, "id": 201}, project=201)
+    respond("issues", [{**issue, "project_id": 201}], project=201)
+    respond("merge_requests", [], project=201)
+    connector = synced(settings, {})
+    [complete] = connector.listing(None)
+    assert complete.complete and list(complete.root_ids) == ["gitlab:project:201:issue:7"]
+    assert connector.skipped_projects == 100
+    respond("", {"id": 201}, project=201)
+    with pytest.raises(ValueError, match="gitlab_visibility_invalid"):
+        next(synced(settings, known).content(cursor))
+
+
+def test_group_or_project_scope(api):
+    settings, respond, _, _, calls = api
+    respond("projects", [{**PRIVATE, "visibility": "public"}])
+    fixed = testkit.run_sync(
+        "gitlab", "content", settings=settings, scope=GROUP, permissions="fixed"
+    )
+    assert fixed.record_batches[0].to_pylist()[0]["project"] == "group/repo"
+    for scope in ({}, {"group_id": 9, "project_id": 42}, {"group_id": 0}):
+        with pytest.raises(ValueError):
+            synced(settings, {}, scope)
+        with pytest.raises(AssertionError, match="scope"):
+            testkit.check_config(testkit.check_provider("gitlab"), settings, scope)
+
+    calls.clear()
+    project = {"project_id": 42}
+    [initial] = synced(settings, {}, project).content(None)
+    rows = initial.changes.to_pylist()
+    assert [row["project"] for row in rows] == ["42", "42"]
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    assert list(known) == ["gitlab:project:42:issue:7", "gitlab:project:42:merge-request:7"]
+    assert len(initial.cursor) == 32
+    assert not list(synced(settings, known, project).content(initial.cursor))
+    assert len(calls) == 4
+    [grants] = synced(settings, known, project).permissions(None)
+    assert len(grants.documents) == 2 and len(calls) == 12
