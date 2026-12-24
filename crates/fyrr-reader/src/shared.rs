@@ -13,7 +13,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
-/// One waiter. A clone is another one, and registers with its first poll.
+/// One waiter. A clone is another one, and registers with its first poll. It
+/// keeps the call, and so the output, until it is dropped.
 pub(crate) struct Shared<T> {
     call: Arc<Call<T>>,
     id: Option<u64>,
@@ -205,20 +206,24 @@ mod tests {
 
     /// A waiter that comes during another one's poll is woken when that poll
     /// ends after a wake, whether the poller then leaves or stays without
-    /// being polled again, and when it ends the future. After a panic it is
-    /// not woken, and panics if it is polled.
+    /// being polled again, and when it ends the future. The wake is handed on
+    /// once: a later poll without one wakes nobody. After a panic the waiter
+    /// is not woken, and panics if it is polled.
     #[test]
     fn a_waiter_that_comes_during_a_poll_is_not_forgotten() {
         for poller in ["leaves", "stays", "ends", "panics"] {
             let late = Arc::new(Mutex::new(None::<Shared<u8>>));
             let woken = Arc::new(Woken::default());
             let (joining, waker) = (late.clone(), Waker::from(woken.clone()));
+            let late_waker = waker.clone();
             let mut polls = 0;
             let mut first = Shared::new(
                 futures::future::poll_fn(move |cx| {
                     polls += 1;
-                    if polls > 1 {
-                        return Poll::Ready(7);
+                    match polls {
+                        1 => {}
+                        2 => return Poll::Pending,
+                        _ => return Poll::Ready(7),
                     }
                     if matches!(poller, "leaves" | "stays") {
                         cx.waker().wake_by_ref();
@@ -249,6 +254,11 @@ mod tests {
             let _first = (poller == "stays").then_some(first);
             assert_eq!(woken.0.load(Ordering::SeqCst), wakes, "{poller}");
             let mut late = late.lock().unwrap().take().unwrap();
+            if polled == Some(Poll::Pending) {
+                let again = late.poll_unpin(&mut Context::from_waker(&late_waker));
+                assert!(again.is_pending());
+                assert_eq!(woken.0.load(Ordering::SeqCst), wakes, "{poller} once");
+            }
             assert_eq!(poll(&mut late), output);
         }
     }
