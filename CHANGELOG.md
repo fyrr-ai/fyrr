@@ -9,6 +9,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- `fyrr writer verify` also checks the policy and the identity that the serving
+  head names. It passed a backup without its identity, which could not be
+  copied back.
+- `fyrr reader check` says `recovery_gate_closed`, not
+  `authorization_unavailable`, for a copy that waits behind its recovery gate
+  and does not know `identity.stdio_user` yet.
 - `writer sync` names a bundled connector's own error code, such as
   `github_rate_wait_budget`, on stderr, `--dry-run` in its report, and
   `writer serve` as `cause=` in the `worker_failed` line. Before, every such

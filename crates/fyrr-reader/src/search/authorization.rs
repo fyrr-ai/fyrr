@@ -1087,7 +1087,11 @@ impl PreparedReader {
         if let Some(principal) = identity.principal(&normalized) {
             return Ok((normalized, principal));
         }
-        Err(AuthorizationUnavailable)
+        Err(if identity.closed().is_some() {
+            RecoveryGateClosed
+        } else {
+            AuthorizationUnavailable
+        })
     }
 
     /// The HTTP subject key, or `None` over stdio.

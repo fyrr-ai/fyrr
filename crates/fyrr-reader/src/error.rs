@@ -73,6 +73,8 @@ errors! {
     PublicationUnavailable => ("publication_unavailable", StorageUnavailable),
     RateLimited => ("rate_limited", RateLimited),
     ReadersIndexMissing => ("readers_index_missing", StorageUnavailable),
+    // `identity.stdio_user` is no subject yet of a copy whose rights are read again.
+    RecoveryGateClosed => ("recovery_gate_closed", AuthorizationUnavailable),
     RerankDeadline => ("rerank_deadline", StorageUnavailable),
     RerankPayloadLimit => ("rerank_payload_limit", StorageUnavailable),
     RerankProviderFailed => ("rerank_provider_failed", StorageUnavailable),

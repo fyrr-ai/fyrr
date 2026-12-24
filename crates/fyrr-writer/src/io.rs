@@ -8,7 +8,7 @@ use fyrr_core::{
     envelope::PreparedEnvelope,
     identity::{IdentityArtifact, IdentityInput},
     limits::{Json, digest_json},
-    publication::{PolicyArtifact, ServingHead},
+    publication::{GenerationPointer, PolicyArtifact, ServingHead},
 };
 use fyrr_reader::artifact;
 use fyrr_storage::namespace_store;
@@ -104,6 +104,28 @@ pub(crate) async fn directory_snapshot(
         &input.digest,
         WriterError::DirectorySnapshotInvalid,
     )
+}
+
+/// The bytes of the identity or policy object a head names, as stored. One that
+/// is gone or does not match its digest is `authorization_unavailable`, as for
+/// a reader; another storage failure keeps its own code.
+pub(crate) async fn named_bytes(
+    store: &dyn ObjectStore,
+    root: &Path,
+    pointer: &GenerationPointer,
+) -> Result<impl AsRef<[u8]> + use<>> {
+    let path = Path::from(format!("{root}/{}", pointer.object));
+    let object = match store.get(&path).await {
+        Err(object_store::Error::NotFound { .. }) => {
+            return Err(WriterError::AuthorizationUnavailable);
+        }
+        got => got?,
+    };
+    let bytes = object.bytes().await?;
+    if fyrr_core::limits::digest(&bytes) != pointer.digest {
+        return Err(WriterError::AuthorizationUnavailable);
+    }
+    Ok(bytes)
 }
 
 /// Keep the incarnation and the generation pointer together. Callers preparing

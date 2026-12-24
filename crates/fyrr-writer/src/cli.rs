@@ -265,7 +265,8 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
     fyrr_storage::written::enable();
     // Creating or deleting a namespace starts from the file's own settings.
     // A connector sync only starts workers, which take the settings themselves,
-    // and a commit takes them from the policy it reads at each tick.
+    // and a commit takes them from the policy it reads at each tick. Verify
+    // checks the policy itself.
     let existing = !matches!(
         command,
         WriterCommand::Namespace { .. }
@@ -276,6 +277,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             | WriterCommand::Commit { receipt: None, .. }
             | WriterCommand::Serve { .. }
             | WriterCommand::Keys
+            | WriterCommand::Verify
     );
     with_config(path, existing, |loaded, runtime| {
         let config = &loaded.config;

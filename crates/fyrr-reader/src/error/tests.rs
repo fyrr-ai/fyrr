@@ -10,7 +10,12 @@ fn every_reader_error_preserves_legacy_mcp_mapping() {
             .unwrap_or(ErrorCode::StorageUnavailable)
     }
     for &error in ReaderError::ALL {
-        assert_eq!(old_lookup(error.as_str()), error.mcp_code(), "{error}");
+        let code = match error {
+            // The command line says more than a client learns.
+            ReaderError::RecoveryGateClosed => ErrorCode::AuthorizationUnavailable,
+            _ => old_lookup(error.as_str()),
+        };
+        assert_eq!(code, error.mcp_code(), "{error}");
     }
     for &error in crate::embedding::EmbeddingError::ALL {
         let mapped = ReaderError::from(error);
