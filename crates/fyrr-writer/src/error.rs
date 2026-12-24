@@ -146,6 +146,7 @@ writer_errors! {
     CredentialReferenceInvalid => ("credential_reference_invalid", false),
     CredentialUnavailable => ("credential_unavailable", false),
     DirectoryEndpointInvalid => ("directory_endpoint_invalid", false),
+    DirectoryOfAnotherProvider => ("directory_of_another_provider", false),
     DirectoryPullFailed => ("directory_pull_failed", false),
     DirectoryPullIncomplete => ("directory_pull_incomplete", false),
     DirectoryPullLimit => ("directory_pull_limit", false),

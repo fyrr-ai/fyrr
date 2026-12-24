@@ -79,7 +79,7 @@ fn failed(resource: Option<&str>, error: ScimError) -> Response {
 }
 /// The answer to a failed SCIM request.
 fn error(error: ScimError) -> Response {
-    let detail = if error.code == Some(crate::scim::OTHER_DIRECTORY) {
+    let detail = if error.code == Some(crate::WriterError::DirectoryOfAnotherProvider.as_str()) {
         "The namespace holds the directory of another provider. SCIM needs a new namespace"
     } else {
         "Request could not be applied"
