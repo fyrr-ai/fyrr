@@ -15,6 +15,7 @@ import pyarrow as pa
 import pytest
 import requests
 import sample_provider
+from fake_http import json_response
 
 from fyrr_connectors import (
     Connector,
@@ -327,24 +328,28 @@ def test_a_failure_carries_only_a_listed_code(
 
 
 @pytest.mark.parametrize(
-    ("status", "code", "cause"),
+    ("status", "reason", "code", "cause"),
     [
-        (401, "http_failure", "credential_refused"),
-        (403, "http_failure", "permission_missing"),
-        (404, "http_failure", "not_found"),
-        (429, "rate_limited", "rate_limited"),
-        (500, "transient_failure", "other"),
+        (401, None, "http_failure", "credential_refused"),
+        (403, "insufficientPermissions", "http_failure", "permission_missing"),
+        (403, "userRateLimitExceeded", "http_failure", "rate_limited"),
+        (403, "rateLimitExceeded", "http_failure", "rate_limited"),
+        (404, None, "http_failure", "not_found"),
+        (429, None, "rate_limited", "rate_limited"),
+        (500, None, "transient_failure", "other"),
     ],
 )
-def test_shared_http_failures_keep_the_status_inside_the_host(status, code, cause):
-    response = requests.Response()
-    response.status_code = status
-    response.url = "https://private.invalid"
-    response.headers.update({"Retry-After": "0", "X-Private": "private"})
+def test_shared_http_failures_keep_the_status_inside_the_host(status, reason, code, cause):
+    response = json_response(
+        requests.Request("GET", "https://private.invalid").prepare(),
+        status,
+        {"error": {"errors": [{"reason": reason}]}},
+        {"Retry-After": "0"} if status == 429 else {"X-Private": "private"},
+    )
 
     @_http.retry(_http.RetryPolicy(attempts=1), ValueError)
     def read(response, *, _retry):
-        return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
+        return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE, quota=False)
 
     with pytest.raises(ValueError) as caught:
         read(response)

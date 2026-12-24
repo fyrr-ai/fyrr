@@ -209,6 +209,8 @@ def json_response(response, retries, error, limit, http_error=None, *, quota=Fal
             return http_error(status, code)
         exc = error(code)
         exc.status = status
+        # Google's 403 for a used-up quota, where the caller cannot wait for it.
+        exc.transient = status == 403 and _quota_used_up(response)
         return exc
 
     if quota and _quota_used_up(response):
