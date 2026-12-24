@@ -280,14 +280,17 @@ refused later.
 
 ## Order and waiting
 
-- **The last write wins.** The writer publishes requests on the same documents in the order
-  it took them in. The same holds for requests with filters or settings. It may publish
-  others as each is ready.
+- **A complete write can pass an upload in progress (needs v0.3.0).** It uses the schema
+  available at the time. If you need a new attribute, wait for the write that adds it to
+  succeed. If both requests touch the same document, the writer refuses the late upload
+  with `503 busy` when it finishes. A slow upsert cannot undo a delete that went ahead.
+- **Complete writes** to the same documents keep their order. Filters, settings, namespace
+  creation and schema changes count as touching every document in that namespace.
+  The writer can publish other writes as each is ready.
 - **Waiting requests share a publication**, up to 1,000,000 rows and
   `writer.commit.group_max_bytes`.
-- **At most 8 requests at once.** A writer process takes 8 requests for `/documents` and
-  `/write-key`. The ninth gets `503 busy` at once. A write whose client went away counts
-  until it is finished.
+- **At most 8 complete requests at once.** This includes `/write-key` requests. The ninth
+  gets `503 busy`. A write whose client went away counts until it is finished.
 - **Another process has the namespace.** Maintenance, a restore or another writer can hold
   its [lease](architecture.md#publication). A write waits up to 10 minutes for it, and then
   gets `503 busy` with nothing written.
@@ -296,8 +299,6 @@ refused later.
 - **Two writers for one namespace** take turns. A busy one publishes for about 10 seconds
   and then pauses for half a second. So expect to wait about 10 seconds for each process
   ahead of you, plus any publication or maintenance in progress.
-- **Order starts with the upload.** A request takes its place when the writer reserves
-  space for its body. A slow upload can delay later writes to the same namespace.
 - **Slow embeddings** of one request do not stop others. But a request that creates a
   namespace or adds attributes is prepared alone, after the ones before it.
 - **Revoking a key** does not cancel a request that was already accepted.
@@ -319,11 +320,15 @@ refused later.
 | Pause while the body arrives | 30 seconds | `408 request_timeout`, nothing written |
 | Whole body | 5 minutes | `408 request_timeout`, nothing written |
 
-**Send `Content-Length`.** All requests in progress share one body limit, over all
-namespaces. With a length, the writer reserves the space before it reads, and the request
-waits for its turn. Without one it reserves 1 KiB and more as data arrives, in steps of
-1 KiB. When the space runs out during the upload, the answer is `503 busy` with
-`Retry-After: 1`. Nothing was written, so send the whole request again.
+**Uploads (needs v0.3.0).** A writer takes 16 uploads at once across all namespaces.
+They share one body limit. The writer counts bytes as they arrive, rounded up to 1 KiB,
+even with `Content-Length`. One upload can use the whole limit. A complete body still
+counts until it fits in the separate space for preparation, also one body limit.
+
+If there are too many uploads or the bytes do not fit, the writer answers `503 busy`
+with `Retry-After: 1`. It also answers `busy` if [writes that go ahead](#order-and-waiting)
+in the same namespace touch more than 50,000 IDs in total while you upload. Nothing was
+written. Wait a second and send the whole request again.
 
 **Many documents.** `upsert_batches` in the Python client and `upsertBatches` in the
 TypeScript client split a finite list into requests, in order. The defaults are 1,000 rows

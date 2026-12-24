@@ -383,6 +383,7 @@ texts = [
 [[limit]]
 doc = "docs/http-api.md"
 texts = [
+  "They share 256 MiB or `writer.commit.group_max_bytes`",
   "| Deadline | `deadline_ms`, default 10 s, at most 300 s |",
   "counted in UTF-8 bytes: see `x-maxUtf8Bytes`",
   "over HTTP. The body holds at most 1 MiB.",
@@ -417,7 +418,7 @@ texts = [
   "| `settings` | 64 KiB |",
   "with 512 bytes for each row | 1.5 GiB |",
   "| Pause while the body arrives | 30 seconds |",
-  "Without one it reserves 1 KiB and more as data arrives, in steps of 1 KiB.",
+  "The writer counts bytes as they arrive, rounded up to 1 KiB,",
   "and 8 MiB for each body",
   "A `string` holds 4096 bytes.",
   "the path exceeds 4096 bytes, or `If-Match` or `Idempotency-Key` exceeds 256 bytes.",

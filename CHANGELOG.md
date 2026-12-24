@@ -11,6 +11,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - The Linux downloads of `fyrr` and `fyrr-reader` now target glibc 2.34 for
   Ubuntu 22.04, Debian 12 and Rocky Linux 9.
+- A slow upload no longer holds up complete writes. If a later write to the same document goes ahead, the late upload gets `503 busy` with `Retry-After: 1`.
 
 ## [0.2.1] - 2026-12-24
 

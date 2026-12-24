@@ -1,13 +1,8 @@
-//! The order of the requests that are prepared at once. A request arrives when
-//! it takes the bytes of its body, where it took the one slot before. In its
-//! namespace, in the order of arrival:
-//! - each reads the namespace and decides whether it changes its schema after
-//!   the ones before it have decided, so a request is checked against the
-//!   schema that the requests before it left, as under the slot;
-//! - each is handed to the committer after every earlier one that touches
-//!   what it touches, so a later delete or write of a document is never
-//!   applied before an earlier one. Requests on other documents may overtake
-//!   each other, which only makes a write visible earlier.
+//! Uploads record when they start but take a turn only once complete. In
+//! each namespace complete requests decide on schema in turn and publish
+//! overlapping changes in that order. An upload passed by a later request
+//! must never undo that request, even after its turn has left the queue.
+use super::{ApiError, MAX_ROWS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -30,6 +25,36 @@ impl Touches {
     }
 }
 
+/// Retain at most one request's worth of IDs per upload. Several uploads
+/// passed by the same write share its set. If we lose track, refuse the
+/// late request just as for a filter that could have touched anything.
+#[derive(Debug, Default)]
+struct Passed {
+    rows: u64,
+    writes: Vec<Arc<Touches>>,
+}
+
+impl Passed {
+    fn record(&mut self, touches: &Arc<Touches>) {
+        if self.rows > MAX_ROWS {
+            return;
+        }
+        self.rows += match touches.as_ref() {
+            Touches::Documents(ids) => ids.len() as u64,
+            Touches::All => MAX_ROWS + 1,
+        };
+        if self.rows > MAX_ROWS {
+            self.writes.clear();
+        } else {
+            self.writes.push(touches.clone());
+        }
+    }
+
+    fn conflicts(&self, touches: &Touches) -> bool {
+        self.rows > MAX_ROWS || self.writes.iter().any(|other| other.meets(touches))
+    }
+}
+
 /// The requests that arrived and are not published yet, by their arrival.
 #[derive(Debug, Default)]
 pub(super) struct Order {
@@ -47,19 +72,26 @@ struct State {
 struct Entry {
     gate: Arc<tokio::sync::RwLock<()>>,
     namespace: String,
+    /// Equal to the map key until the upload takes its turn.
+    started: u64,
+    passed: Passed,
     /// Whether it has read the namespace and taken the gate it prepares under.
     decided: bool,
     /// What it touches, once it is checked.
-    touches: Option<Touches>,
+    touches: Option<Arc<Touches>>,
 }
 
 impl Order {
-    /// A request on `namespace` that arrives now.
+    #[cfg(test)]
     pub(super) fn arrive(self: &Arc<Self>, namespace: &str) -> Turn {
+        self.upload(namespace).complete().unwrap()
+    }
+
+    pub(super) fn upload(self: &Arc<Self>, namespace: &str) -> Turn {
         let mut state = self.lock();
         state.arrived += 1;
         let at = state.arrived;
-        // At most IN_FLIGHT entries. Dropping the last turn drops the gate.
+        // At most UPLOADS + IN_FLIGHT entries share these gates.
         let gate = state
             .waiting
             .values()
@@ -68,6 +100,8 @@ impl Order {
         let entry = Entry {
             gate,
             namespace: namespace.to_owned(),
+            started: at,
+            passed: Passed::default(),
             decided: false,
             touches: None,
         };
@@ -94,11 +128,24 @@ pub(super) struct Turn {
 }
 
 impl Turn {
+    pub(super) fn complete(mut self) -> Result<Self, ApiError> {
+        let mut state = self.order.lock();
+        let entry = state
+            .waiting
+            .remove(&self.at)
+            .ok_or(ApiError::UNAVAILABLE)?;
+        state.arrived += 1;
+        self.at = state.arrived;
+        state.waiting.insert(self.at, entry);
+        drop(state);
+        Ok(self)
+    }
+
     pub(super) fn gate(&self) -> Arc<tokio::sync::RwLock<()>> {
         self.order.lock().waiting[&self.at].gate.clone()
     }
 
-    /// Waits until every request that arrived before this one in its
+    /// Waits until every request that completed before this one in its
     /// namespace has decided.
     pub(super) async fn after_earlier_decisions(&self) {
         self.when(|state, at| state.undecided_before(at), |_| ())
@@ -108,13 +155,48 @@ impl Turn {
     /// Says that the request has read the namespace and holds the gate it
     /// prepares under.
     pub(super) fn decided(&self) {
-        self.set(|entry| entry.decided = true);
+        if let Some(entry) = self.order.lock().waiting.get_mut(&self.at) {
+            entry.decided = true;
+        }
+        self.order.changed.notify_waiters();
     }
 
-    /// Says what the request touches, once that is known; until then it is
-    /// taken to touch anything.
-    pub(super) fn touches(&self, touches: Touches) {
-        self.set(|entry| entry.touches = Some(touches));
+    /// Before any side effect, check every write that went ahead of us.
+    /// Then remember ours for uploads that began earlier but finish later.
+    pub(super) fn touches(&self, touches: Touches) -> Result<(), ApiError> {
+        let mut state = self.order.lock();
+        // The decision barrier has closed our history. Compare the sets
+        // without holding up uploads and publications in other namespaces.
+        let Some(mut ours) = state.waiting.get_mut(&self.at) else {
+            return Err(ApiError::UNAVAILABLE);
+        };
+        if ours.passed.rows > 0 {
+            let passed = std::mem::take(&mut ours.passed);
+            drop(state);
+            if passed.conflicts(&touches) {
+                return Err(ApiError::BUSY);
+            }
+            state = self.order.lock();
+            ours = state
+                .waiting
+                .get_mut(&self.at)
+                .ok_or(ApiError::UNAVAILABLE)?;
+        }
+        let touches = Arc::new(touches);
+        ours.touches = Some(touches.clone());
+        let started = ours.started;
+        let namespace = ours.namespace.clone();
+        for (&at, entry) in &mut state.waiting {
+            if entry.started < started
+                && (entry.started == at || at > self.at)
+                && entry.namespace == namespace
+            {
+                entry.passed.record(&touches);
+            }
+        }
+        drop(state);
+        self.order.changed.notify_waiters();
+        Ok(())
     }
 
     /// Runs `hand` once no request that arrived before this one and touches
@@ -128,13 +210,6 @@ impl Turn {
         })
         .await
         // Dropped, the turn tells the requests after it.
-    }
-
-    fn set(&self, change: impl FnOnce(&mut Entry)) {
-        if let Some(entry) = self.order.lock().waiting.get_mut(&self.at) {
-            change(entry);
-        }
-        self.order.changed.notify_waiters();
     }
 
     /// Runs `then` under the lock once `waits` is false.
@@ -166,17 +241,22 @@ impl Drop for Turn {
 }
 
 impl State {
-    /// The requests that arrived before `at` in its namespace.
+    /// The requests that completed before `at` in its namespace.
     fn earlier(&self, at: u64) -> impl Iterator<Item = &Entry> {
         let namespace = self.waiting.get(&at).map(|entry| &entry.namespace);
         self.waiting
             .range(..at)
+            .filter(|(at, entry)| **at != entry.started)
             .map(|(_, entry)| entry)
             .filter(move |entry| Some(&entry.namespace) == namespace)
     }
 
     fn undecided_before(&self, at: u64) -> bool {
-        self.earlier(at).any(|entry| !entry.decided)
+        // An overtaking request may have decided on schema but still be
+        // checking its rows. Wait for its IDs before checking our history.
+        self.earlier(at).any(|entry| {
+            !entry.decided || (entry.started > self.waiting[&at].started && entry.touches.is_none())
+        })
     }
 
     /// Whether a request that arrived before `at` in its namespace may touch
@@ -185,7 +265,7 @@ impl State {
         let ours = self
             .waiting
             .get(&at)
-            .and_then(|entry| entry.touches.as_ref())
+            .and_then(|entry| entry.touches.as_deref())
             .unwrap_or(&Touches::All);
         self.earlier(at).any(|entry| {
             entry
@@ -216,15 +296,15 @@ mod tests {
         let blocked = |turn: &Turn| order.lock().blocked(turn.at);
         // Not checked yet: it may touch anything.
         assert!(!blocked(&first) && blocked(&second) && !blocked(&other));
-        first.touches(documents(&["x", "y"]));
-        second.touches(documents(&["z"]));
-        third.touches(documents(&["y"]));
+        first.touches(documents(&["x", "y"])).unwrap();
+        second.touches(documents(&["z"])).unwrap();
+        third.touches(documents(&["y"])).unwrap();
         assert!(!blocked(&second) && blocked(&third));
         drop(first);
         assert!(!blocked(&third));
-        second.touches(Touches::All);
+        second.touches(Touches::All).unwrap();
         assert!(blocked(&third));
-        other.touches(Touches::All);
+        other.touches(Touches::All).unwrap();
         drop(second);
         assert!(!blocked(&third), "another namespace is not in the way");
     }
@@ -254,6 +334,16 @@ mod tests {
         assert!(undecided(&third));
         drop(second);
         assert!(!undecided(&third));
+
+        // The slow upload finishes while its overtaker is still checking IDs.
+        let slow = order.upload("c");
+        let fast = order.arrive("c");
+        fast.decided();
+        let slow = slow.complete().unwrap();
+        assert!(undecided(&slow));
+        fast.touches(documents(&["x"])).unwrap();
+        assert!(!undecided(&slow));
+        assert_eq!(slow.touches(documents(&["x"])), Err(ApiError::BUSY));
     }
 
     /// A request that waits is handed on once the earlier one it meets is
@@ -263,8 +353,8 @@ mod tests {
         let order = Arc::<Order>::default();
         let first = order.arrive("a");
         let second = order.arrive("a");
-        first.touches(documents(&["x"]));
-        second.touches(documents(&["x"]));
+        first.touches(documents(&["x"])).unwrap();
+        second.touches(documents(&["x"])).unwrap();
         let published = Mutex::new(Vec::new());
         let later = second.publish(|| published.lock().unwrap().push(2));
         tokio::pin!(later);
