@@ -25,8 +25,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   with a query sorts only the `limit` most relevant hits.
 - If a scan fails, `writer sync` keeps the documents already read and
   checked, even when they fill only part of a batch. This applies to
-  snapshot connectors such as web, S3 and SMB, to local files and to Slack.
-  The run still reports the error.
+  snapshot connectors such as web, S3 and SMB, to local files, Google Drive
+  and Slack. The run still reports the error.
 - The Linux downloads of `fyrr` and `fyrr-reader` now target glibc 2.34 for
   Ubuntu 22.04, Debian 12 and Rocky Linux 9.
 - Google Drive with `sync` reads the members of a domain or group with more than 16,384 people.

@@ -105,11 +105,12 @@ class Feed:
 
 @dataclass
 class Cursor:
-    """Per feed, the changes page token to continue from; and for the one
-    feed whose first listing is in progress, its start token and list page."""
+    """A changes token per feed and the active listing's start token and page."""
 
     feeds: dict[str, str] = field(default_factory=dict)
     listing: tuple[str, str, str | None] | None = None
+    #: Start tokens of interrupted listings to restart from page one.
+    starts: dict[str, str] = field(default_factory=dict)
     #: Permission sync only: the grant revision last handed over per shared drive.
     grants: dict[str, str] = field(default_factory=dict)
     #: Permission sync only: `Feed.asked` of each shared drive with files whose
@@ -128,6 +129,7 @@ class Cursor:
             return cls(
                 feeds=dict(state["feeds"]),
                 listing=tuple(listing) if listing else None,
+                starts=dict(state.get("starts", {})),
                 grants=dict(state["grants"]),
                 unread=dict(state.get("unread", {})),
             )
@@ -136,6 +138,8 @@ class Cursor:
 
     def encode(self) -> str:
         state = {"v": 1, "feeds": self.feeds, "listing": self.listing, "grants": self.grants}
+        if self.starts:
+            state["starts"] = self.starts
         if self.unread:
             state["unread"] = self.unread
         packed = json.dumps(state, separators=(",", ":"), sort_keys=True).encode()
@@ -149,10 +153,27 @@ class Cursor:
         """Forget feeds that left the scope; the full-ID listing removes their documents."""
         keys = {feed.key for feed in feeds}
         self.feeds = {key: token for key, token in self.feeds.items() if key in keys}
+        self.starts = {key: token for key, token in self.starts.items() if key in keys}
         if self.listing is not None and self.listing[0] not in keys:
             self.listing = None
         self.grants = {key: value for key, value in self.grants.items() if f"d:{key}" in keys}
         self.unread = {key: value for key, value in self.unread.items() if f"d:{key}" in keys}
+
+    def resume(self, replay: Cursor) -> str:
+        """Retry omitted changes and restart an incomplete listing. Trash can
+        move an unread file onto an earlier page, so keep the changes token
+        taken before the listing but drop its page offset."""
+        feeds = self.feeds | replay.feeds
+        starts = self.starts | replay.starts
+        for key in starts:
+            feeds.pop(key, None)
+        listing = self.listing
+        if listing:
+            key, start, _ = listing
+            feeds.pop(key, None)
+            starts.pop(key, None)
+            listing = (key, start, None)
+        return replace(self, feeds=feeds, starts=starts, listing=listing).encode()
 
     def follow(self, feed: Feed, members: bool) -> None:
         """Go on with a shared drive in a permission sync, its `members` known
@@ -274,7 +295,11 @@ def _first_listing(
     if cursor.listing is not None and cursor.listing[0] == feed.key:
         _, start, page = cursor.listing
     else:
-        start = start_token(client, feed)
+        if cursor.listing:
+            # A newly discovered feed may sort before an unfinished one.
+            key, token, _ = cursor.listing
+            cursor.starts[key] = token
+        start = cursor.starts.get(feed.key) or start_token(client, feed)
         page = None
     query = _query(feed, mime_types)
 
@@ -283,12 +308,15 @@ def _first_listing(
             cursor.listing = (feed.key, start, following)
         else:
             cursor.listing = None
+            cursor.starts.pop(feed.key, None)
             cursor.feeds[feed.key] = start
 
     relisted = False
     while True:
         try:
             for body in _listing(client, feed, query, fields, page):
+                # An export may fail before the first page is complete.
+                cursor.listing = (feed.key, start, page)
                 page = body.get("nextPageToken")
                 yield body.get("files", []), partial(step, page)
             return
@@ -351,6 +379,19 @@ def pages(
             del cursor.feeds[feed.key]
             relisted = True
             continue
+
+
+def content_pages(
+    client: Client, feeds: list[Feed], cursor: Cursor, mime_types: Iterable[str]
+) -> Iterator[tuple[Feed, list[dict[str, Any]]]]:
+    """Advance the cursor only after the caller has processed the whole page."""
+    last = {feed.subject: feed for feed in feeds}
+    for feed in feeds:
+        for files, step in pages(client, feed, cursor, mime_types):
+            yield feed, files
+            step()
+        if last[feed.subject] is feed:
+            client.release(feed.subject)
 
 
 class Folders:
