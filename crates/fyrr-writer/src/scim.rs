@@ -36,7 +36,8 @@ pub(crate) struct ScimError {
     pub code: Option<&'static str>,
     /// The cause of a storage failure it answers, if known: logged, never sent.
     pub cause: Option<crate::StorageCause>,
-    /// Whether a later try may pass: what `Retry-After` asks for.
+    /// Whether a later try may pass, and nothing of this one was published:
+    /// what `Retry-After` asks for.
     pub retryable: bool,
 }
 impl ScimError {
@@ -66,7 +67,8 @@ impl From<fyrr_storage::StorageError> for ScimError {
 }
 /// A writer error answers `503`, which a provider retries, except permanent
 /// expansion limits, which answer `413` so a provider does not retry them. It
-/// carries `Retry-After` when the write API's answer to it would.
+/// carries `Retry-After` when a later try may pass: [`mutate`] answers a change
+/// that may have been published with [`OUTCOME_UNKNOWN`] instead.
 impl From<WriterError> for ScimError {
     fn from(error: WriterError) -> Self {
         let base = match error {

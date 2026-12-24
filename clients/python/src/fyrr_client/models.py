@@ -788,7 +788,7 @@ class FetchOutput(TypedDict):
     documents: list[FetchedDocument]
     next_cursor: str | None
     document_changed: bool
-    """Single-lookup window status; list requests report status on each document."""
+    """Whether the text of a window changed; for a list, of any document of this page."""
     window: ServedWindow | None
     """Codepoint range served for a window, after the content limit."""
     metadata: ResponseMetadata

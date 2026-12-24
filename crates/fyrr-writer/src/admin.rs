@@ -329,7 +329,7 @@ fn admin_router(state: Arc<AdminState>) -> Router<Arc<AdminState>> {
                     }
                     match crate::envelopes::status(&s.config).await {
                         Ok(v) => Json(v).into_response(),
-                        Err(e) => ApiError::from(e).response(),
+                        Err(e) => ApiError::from(e).read_response(),
                     }
                 },
             ),

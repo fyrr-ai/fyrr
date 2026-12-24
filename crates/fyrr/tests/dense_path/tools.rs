@@ -747,6 +747,7 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     assert_eq!(list["documents"][1]["window"]["start"], excerpt["start"]);
     assert_eq!(list["documents"][2]["root_id"], "r6");
     assert_eq!(list["documents"][0]["document_changed"], false);
+    assert_eq!(list["document_changed"], false);
     let changed = body(client.call("fetch",json!({"documents":[
         {"source_id":"allowed","root_id":"r0","window":{"record_id":"r0:0","revision":"different","start":400000,"end":400001}},
         {"source_id":"allowed","root_id":"denied"},
@@ -755,6 +756,8 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     ]})));
     assert_eq!(changed["documents"].as_array().unwrap().len(), 2);
     assert_eq!(changed["documents"][0]["document_changed"], true);
+    assert_eq!(changed["documents"][1]["document_changed"], false);
+    assert_eq!(changed["document_changed"], true);
     assert_eq!(changed["documents"][0]["records"], json!([]));
     assert_eq!(changed["documents"][1]["root_id"], "r1");
     assert!(!changed.to_string().contains("HIDDEN_LENGTH_AND_TEXT"));

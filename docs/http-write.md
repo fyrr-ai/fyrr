@@ -437,9 +437,9 @@ idempotency key, a repeat is a new write:**
 - It can write to a namespace that was deleted and created again under the same name.
 
 **Switch off the automatic retries of your HTTP library** for writes without an idempotency
-key. `503 outcome_unknown` and `503 unavailable` carry `Retry-After: 1` too, and many libraries
-then repeat the request on their own. The Python and TypeScript clients of fyrr never repeat a
-write with an unknown outcome.
+key. Many libraries repeat a request on their own after a timeout or a `503`, also without
+`Retry-After`. The Python and TypeScript clients of fyrr never repeat a write with an unknown
+outcome.
 
 ### Use an idempotency key
 
@@ -496,9 +496,10 @@ namespace's head from 4.2 to 4.3, and older writers refuse it.
 The routes of the writer's [administration
 listener](reader-writer.md#the-administration-listener) answer an error as
 `application/json` with `{"error":"<code>"}`. A `401` carries `WWW-Authenticate: Bearer`.
-A `503` that a later try may pass carries `Retry-After: 1`. **After `503 outcome_unknown`
-or `503 unavailable` the write may have been applied**, so follow [Retrying a
-write](#retrying-a-write) before you send it again. Only the [SCIM
+`503 busy` carries `Retry-After: 1`. **After `503 outcome_unknown` or `503 unavailable` the
+write may have been applied**, so they carry none: follow [Retrying a
+write](#retrying-a-write) before you send it again. Only `GET /admin/status`, which changes
+nothing, answers `503 unavailable` with `Retry-After: 1`. Only the [SCIM
 routes](identity.md#scim) (`/scim/v2/*`) differ: they answer SCIM error bodies (RFC 7644,
 `application/scim+json`).
 

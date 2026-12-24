@@ -76,6 +76,15 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200
 snapshot = false
 
 [[step]]
+name = "fetch a stale window in a list"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { documents = [{ source_id = "allowed", root_id = "1.txt" }, { source_id = "incremental", root_id = "a", window = { record_id = "a:0", revision = "stale", start = 0, end = 1 } }], deadline_ms = 120000 } }
+snapshot = false
+
+[[expect]]
+match = '^fetch a stale window in a list \| answer\.document_changed: false -> true$'
+why = "the flag of the whole response agrees with those of its documents"
+
+[[step]]
 name = "supplied vector followed by an empty text selection"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { sub_queries = [
     { vector = { "$vector" = 0 }, limit = 2 },

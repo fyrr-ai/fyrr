@@ -32,7 +32,7 @@
   {
     "code": "stale_cursor",
     "retryable": false,
-    "meaning": "the cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader"
+    "meaning": "the cursor is expired, malformed, belongs to another subject or namespace, or its content version changed"
   },
   {
     "code": "busy",

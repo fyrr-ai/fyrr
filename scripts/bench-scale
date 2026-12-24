@@ -627,8 +627,8 @@ def load(run, corpus):
     try:
         for first in range(0, corpus.rows, WRITE_ROWS):
             body = corpus.body(first)
-            # A 503 (`busy`, `unavailable`, `outcome_unknown`) carries
-            # `Retry-After: 1`; repeating an upsert of the same IDs is safe.
+            # Repeating an upsert of the same IDs is safe after any 503 (`busy`,
+            # `unavailable`, `outcome_unknown`).
             # The batch's seconds count from its first answered attempt.
             attempted = None
             for _ in range(600):

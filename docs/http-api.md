@@ -555,8 +555,8 @@ that the reader finds. Two details:
 
 - A cursor of the [namespace list](#namespace-pages) expired, or does not match the request
   or the directory.
-- A cursor of [`fetch`](mcp-tools.md#fetch) expired, belongs to another caller or reader
-  release, or refers to content that has changed.
+- A cursor of [`fetch`](mcp-tools.md#fetch) expired, is malformed, belongs to another caller
+  or namespace, or refers to content that has changed.
 
 ## Limits
 
