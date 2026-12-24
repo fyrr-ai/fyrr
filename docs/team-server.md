@@ -46,7 +46,7 @@ host_uid=$(docker compose run --rm --no-deps --entrypoint cat writer /proc/self/
   awk '$1 <= 10001 && 10001 < $1 + $3 {print $2 + 10001 - $1}')
 test -n "$host_uid" && setfacl -m "u:${host_uid}:r" fyrr.toml &&
   setfacl -R -m "u:${host_uid}:rX" -m "d:u:${host_uid}:rX" ../quickstart/{handbook,payroll}
-docker compose up --wait
+docker compose up --wait --force-recreate
 ```
 
 ## Check access
@@ -161,6 +161,11 @@ docker compose run --rm --no-deps -T --entrypoint fyrr writer writer verify
 ```
 
 Apply the current keys and permissions before reopening access through Caddy.
+
+```bash
+docker compose up --wait
+```
+
 To update, [check compatibility](upgrades.md#compatibility), change the shared
 image tag in `compose.yaml`, then run these commands and repeat the access check.
 
