@@ -48,9 +48,12 @@ impl Fixture {
 #[test]
 #[ignore = "real worker and RustFS; scripts/ci"]
 fn prepared_errors_preserve_batch_invalid_and_provider_failure_on_storage() {
-    for (provider, mode, code) in [
-        ("sentinel-review", "text-huge", "batch_invalid"),
-        ("sentinel-failing", "raise", "provider_failure"),
+    // The connector's own code is on stderr, and only when it is a listed one.
+    let shown = "error: source fixture: content: provider_failure: github_rate_wait_budget";
+    for (provider, mode, code, stderr) in [
+        ("sentinel-review", "text-huge", "batch_invalid", ""),
+        ("sentinel-failing", "raise", "provider_failure", ""),
+        ("sentinel-failing", "raise-code", "provider_failure", shown),
     ] {
         let fixture = Fixture::new(provider, mode);
         let output = fixture.run(&["writer", "sync", "--kind", "content"]);
@@ -69,6 +72,11 @@ fn prepared_errors_preserve_batch_invalid_and_provider_failure_on_storage() {
             "{provider}/{mode}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let errors: Vec<_> = (errors.lines())
+            .filter(|line| !line.starts_with("warning: "))
+            .collect();
+        assert_eq!(errors.join("\n"), stderr, "{mode}");
     }
 }
 
@@ -516,7 +524,7 @@ fn permissions_are_read_when_the_worker_ends_in_the_content() {
 #[test]
 #[ignore = "real service, workers and local storage; scripts/ci"]
 fn a_worker_whose_python_is_gone_logs_why_its_host_did_not_start() {
-    let fixture = Fixture::new("sentinel-failing", "raise");
+    let fixture = Fixture::new("sentinel-failing", "raise-code");
     let venv = fixture.sandbox.output().join("venv");
     std::os::unix::fs::symlink(common::repo().join("connectors/.venv"), &venv).unwrap();
     let log = fixture.sandbox.output().join("service.log");
@@ -533,7 +541,7 @@ fn a_worker_whose_python_is_gone_logs_why_its_host_did_not_start() {
     let failed = wait_for_failures(&log, 1);
     assert_eq!(
         (failed.code.as_str(), failed.cause.as_deref()),
-        ("provider_failure", None)
+        ("provider_failure", Some("github_rate_wait_budget"))
     );
     std::fs::remove_file(&venv).unwrap();
     hold_until_retry(1, &failed, 60);

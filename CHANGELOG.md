@@ -9,6 +9,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- `writer sync` names a bundled connector's own error code, such as
+  `github_rate_wait_budget`, on stderr, `--dry-run` in its report, and
+  `writer serve` as `cause=` in the `worker_failed` line. Before, every such
+  error was only `provider_failure`.
+- `config check` refuses a Google Drive source that can never sync: `fixed`
+  without `owners`, `sync` without `admin_email` or with `shared_with_me`.
+- `config check` warns about a `sync` source without `intervals.members` when
+  the file has a directory.
+- Jira accepts a `jql` with grouped conditions, such as `AND (...)`, and with
+  any words inside quotes.
 - A request could miss the end of a read it shared with another request when
   that one was cancelled or timed out, and then wait until its own deadline.
 - A reader whose mirror disk is nearly full answers from storage instead of

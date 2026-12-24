@@ -56,6 +56,10 @@ while True:
             say({"t": "done"})
         elif mode in ("provider-error", "hang-on-eof"):
             say({"t": "failed"})
+        elif mode == "listed-code":
+            say({"t": "failed", "code": "github_rate_wait_budget"})
+        elif mode == "private-code":
+            say({"t": "failed", "code": "jana_novakova"})
         elif mode == "oversize":
             say({"t": "oversize"})
         elif mode == "bad-kind":
@@ -376,6 +380,18 @@ async fn the_row_and_error_policies_map_each_failure_to_its_own_diagnostic() {
             W::ProviderFailure,
         ),
         (
+            RowPolicy::Forbidden,
+            ErrMap::NON_CONTENT,
+            "listed-code",
+            W::ProviderFailureCause("github_rate_wait_budget"),
+        ),
+        (
+            RowPolicy::Required,
+            ErrMap::CONTENT,
+            "private-code",
+            W::ProviderFailure,
+        ),
+        (
             RowPolicy::Required,
             ErrMap::CONTENT,
             "exit-early",
@@ -428,6 +444,13 @@ async fn a_dry_run_maps_failures_to_worker_diagnostics_and_runs_empty_providers(
     for (mode, expected) in [
         ("invalid-batch", Err(Diagnostic::BatchRejected)),
         ("provider-error", Err(Diagnostic::ProviderFailure)),
+        (
+            "listed-code",
+            Err(Diagnostic::ProviderCode(
+                crate::python::FailureCode::parse("github_rate_wait_budget").unwrap(),
+            )),
+        ),
+        ("private-code", Err(Diagnostic::ProviderFailure)),
         ("exit-early", Err(Diagnostic::ProviderFailure)),
         ("bad-kind", Err(Diagnostic::BatchRejected)),
         ("bad-rows", Err(Diagnostic::BatchRejected)),

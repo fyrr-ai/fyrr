@@ -115,6 +115,14 @@ class Noisy(Connector):
         yield ContentBatch(changes=noisy, cursor="1")
 
 
+class Failing(Connector):
+    error: Exception
+
+    def content(self, cursor):
+        raise self.error
+        yield
+
+
 class Plain(Connector):
     def content(self, cursor):
         SEEN["no_callbacks"] = self.context.lookup_revisions is None
@@ -245,7 +253,7 @@ def test_scan_permissions_require_revision_proofs_from_the_writer(
         served.send({**request, **flags})
         assert served.message() == {"t": "started"}
         served.send({"t": "next"})
-        assert served.message() == {"t": "failed"}
+        assert served.message() == {"t": "failed", "code": "revision_proofs_required"}
 
     served.send({**request, "revisions": True, "revision_proofs": True})
     assert served.message() == {"t": "started"}
@@ -253,6 +261,29 @@ def test_scan_permissions_require_revision_proofs_from_the_writer(
     assert served.message() == {"t": "next_revisions"}
     served.send({"t": "revisions", "items": []})
     assert served.frame()[0] == b"H"
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (ValueError("github_rate_wait_budget"), {"code": "github_rate_wait_budget"}),
+        # Only a listed code leaves: a text of the same shape may be private.
+        (ValueError("jana_novakova"), {}),
+        (ValueError("github_rate_wait_budget\n"), {}),
+        (ValueError("github_rate_wait_budget: Čtení"), {}),
+        (ValueError("github_rate_wait_budget", "private"), {}),
+        (ValueError(["github_rate_wait_budget"]), {}),
+        (ValueError(), {}),
+    ],
+)
+def test_a_failure_carries_only_a_listed_code(
+    served: Peer, monkeypatch: pytest.MonkeyPatch, error: Exception, code: dict[str, str]
+) -> None:
+    monkeypatch.setattr(Failing, "error", error, raising=False)
+    served.message()
+    start_run(served, use(monkeypatch, Failing))
+    served.send({"t": "next"})
+    assert served.message() == {"t": "failed", **code}
 
 
 def test_without_revisions_the_provider_has_no_callbacks(

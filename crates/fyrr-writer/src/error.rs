@@ -15,9 +15,10 @@ macro_rules! writer_errors {
             /// `provider_invalid` because the provider host did not start,
             /// with the closed code of why: logged, never sent.
             ProviderInvalidStart(&'static str),
-            /// `provider_failure` because the provider host did not start,
-            /// with the closed code of why: logged, never sent.
-            ProviderFailureStart(&'static str),
+            /// `provider_failure` with the closed code of why: the provider
+            /// host did not start, or the listed code of the connector's own
+            /// error. Logged, never sent.
+            ProviderFailureCause(&'static str),
         }
 
         impl WriterError {
@@ -29,7 +30,7 @@ macro_rules! writer_errors {
                     Self::Storage(_) => Self::StorageUnavailable.as_str(),
                     Self::DirectoryPull(_) => Self::DirectoryPullFailed.as_str(),
                     Self::ProviderInvalidStart(_) => Self::ProviderInvalid.as_str(),
-                    Self::ProviderFailureStart(_) => Self::ProviderFailure.as_str(),
+                    Self::ProviderFailureCause(_) => Self::ProviderFailure.as_str(),
                 }
             }
             pub(crate) const fn provider_allowed(self) -> bool {
@@ -38,7 +39,7 @@ macro_rules! writer_errors {
                     Self::Storage(_) => Self::StorageUnavailable.provider_allowed(),
                     Self::DirectoryPull(_) => Self::DirectoryPullFailed.provider_allowed(),
                     Self::ProviderInvalidStart(_) => Self::ProviderInvalid.provider_allowed(),
-                    Self::ProviderFailureStart(_) => Self::ProviderFailure.provider_allowed(),
+                    Self::ProviderFailureCause(_) => Self::ProviderFailure.provider_allowed(),
                 }
             }
             pub(crate) fn parse(value: &str) -> Option<Self> {
@@ -283,16 +284,16 @@ impl WriterError {
     pub(crate) fn cause_field(self) -> String {
         match self {
             Self::DirectoryPull(cause) => format!(" cause={}", cause.as_str()),
-            Self::ProviderInvalidStart(cause) | Self::ProviderFailureStart(cause) => {
+            Self::ProviderInvalidStart(cause) | Self::ProviderFailureCause(cause) => {
                 format!(" cause={cause}")
             }
             _ => StorageCause::field(self.cause()),
         }
     }
-    /// Why the provider host did not start, where that is this failure.
-    pub(crate) const fn start_cause(self) -> Option<&'static str> {
+    /// The closed code of why the provider failed, where it is known.
+    pub(crate) const fn provider_cause(self) -> Option<&'static str> {
         match self {
-            Self::ProviderInvalidStart(cause) | Self::ProviderFailureStart(cause) => Some(cause),
+            Self::ProviderInvalidStart(cause) | Self::ProviderFailureCause(cause) => Some(cause),
             _ => None,
         }
     }

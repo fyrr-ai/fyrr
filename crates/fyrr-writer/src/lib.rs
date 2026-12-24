@@ -80,7 +80,9 @@ pub fn check_providers(config: &Config) -> Result<Vec<Issue>, String> {
         return Ok(Vec::new());
     }
     let discovery = sync::discover_configured(config, sync::DISCOVERY_JOBS)?;
-    Ok(providers::check_sources(config, &discovery))
+    let mut issues = providers::check_sources(config, &discovery);
+    issues.extend(providers::check_use(config, &discovery));
+    Ok(issues)
 }
 
 /// What `fyrr config show` redacts beyond the key heuristic, as (path

@@ -82,7 +82,8 @@ about a name that nobody holds: nobody finds the documents.
    ```
 
    Without `members`, fyrr never learns which accounts exist, and nobody who
-   signs in through a directory finds anything in this source.
+   signs in through a directory finds anything in this source. `fyrr config check`
+   warns about it.
 
 3. Follow the connector's own page. Where the rights come from differs, as the
    next section shows.

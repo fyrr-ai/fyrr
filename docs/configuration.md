@@ -326,7 +326,7 @@ branch = "main"
 
 - **Without `intervals.members`, a `sync` source can look empty.** fyrr does not learn which
   people and groups exist there, so whoever is linked through a directory finds nothing.
-  `config check` does not warn about it.
+  With a directory in the file, `config check` warns about it.
 - **With `fixed`, fyrr never asks the source who may read.** `config check` reminds you that
   every reader on the list sees every document.
 - **Every bundled connector supports both modes.** A connector of your own may support only

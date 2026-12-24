@@ -17,8 +17,9 @@
 //! ([`super::ipc`]), every message belongs to a closed set, and a failure is
 //! one of three closed outcomes ([`Failure`]) or, at start, one closed
 //! [`StartError`]; none carries a peer-supplied value but a version string
-//! that has the shape of a version.
+//! that has the shape of a version, and a [`FailureCode`] from fyrr's own list.
 
+use super::failure_code::FailureCode;
 use super::interpreter;
 use super::ipc;
 use super::wire::{Kind, PROTOCOL_VERSION, WireError, read_frame, write_frame};
@@ -212,11 +213,12 @@ fn acceptable(credentials: &[(String, String)]) -> bool {
 }
 
 /// How a provider run failed, as the closed class the caller maps to its own
-/// diagnostic: the provider (or its process) failed, a message was malformed
-/// or out of order, or a batch was unacceptable.
+/// diagnostic: the provider (or its process) failed, with the listed code of
+/// its error if it has one, a message was malformed or out of order, or a
+/// batch was unacceptable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Failure {
-    Provider,
+    Provider(Option<FailureCode>),
     Tuple,
     Batch,
 }
@@ -224,11 +226,16 @@ pub(super) enum Failure {
 impl From<WireError> for Failure {
     fn from(error: WireError) -> Self {
         match error {
-            WireError::Closed => Self::Provider,
+            WireError::Closed => Self::Provider(None),
             WireError::Malformed => Self::Tuple,
             WireError::Oversize => Self::Batch,
         }
     }
+}
+
+/// A provider's own failure: of what the peer says, only a listed code is kept.
+fn provider_failure(code: Option<String>) -> Failure {
+    Failure::Provider(code.as_deref().and_then(FailureCode::parse))
 }
 
 /// Why a host could not be started: a closed code that crosses from a worker
@@ -328,13 +335,22 @@ impl std::fmt::Display for StartError {
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
-    Ready { protocol: u64, sdk_version: String },
+    Ready {
+        protocol: u64,
+        sdk_version: String,
+    },
     EnvironmentSet,
     Started,
     Done,
-    Failed,
+    Failed {
+        /// Any text: [`provider_failure`] keeps only a listed code.
+        #[serde(default)]
+        code: Option<String>,
+    },
     Oversize,
-    LookupRevisions { roots: Vec<String> },
+    LookupRevisions {
+        roots: Vec<String>,
+    },
     NextRevisions,
 }
 
@@ -487,7 +503,7 @@ impl Host {
                 sdk_version: Some(crate::providers::version_text(&sdk_version)),
             }),
             // The host is gone before it spoke: its exit status says why.
-            Err(Failure::Provider) => Err(self.exit_at_start()),
+            Err(Failure::Provider(_)) => Err(self.exit_at_start()),
             Ok(_) | Err(_) => {
                 self.broken = true;
                 Err(StartError::Failed)
@@ -567,7 +583,7 @@ impl Host {
         .await?;
         match self.read_message().await? {
             Message::Started => Ok(Run { host: self }),
-            Message::Failed => Err(Failure::Provider),
+            Message::Failed { code } => Err(provider_failure(code)),
             _ => Err(self.out_of_step()),
         }
     }
@@ -578,7 +594,7 @@ impl Host {
             .await
             .map_err(|_| {
                 self.broken = true;
-                Failure::Provider
+                Failure::Provider(None)
             })
     }
 
@@ -748,7 +764,7 @@ impl Run<'_> {
             };
             match message {
                 Message::Done => return Ok(None),
-                Message::Failed => return Err(Failure::Provider),
+                Message::Failed { code } => return Err(provider_failure(code)),
                 Message::Oversize => return Err(Failure::Batch),
                 Message::LookupRevisions { roots } => {
                     let Some(revisions) = revisions.as_deref_mut() else {

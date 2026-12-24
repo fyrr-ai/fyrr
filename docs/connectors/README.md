@@ -230,13 +230,21 @@ would hold up the rights of everybody else.
 
 ## When a connector fails
 
-`fyrr` tells you only that the provider failed, because the message of a connector could
-contain private data. A dry run says `the provider failed`, and a sync reports
-`provider_failure`. `fyrr config check` finds unknown keys and wrong types, but not every
-mistake in `settings` and `scope`.
+A sync reports `provider_failure`, and names the connector's own code on stderr:
 
-To see the reason, such as `google_drive_owners_required`, run the connector without
-fyrr:
+```text
+error: source drive: content: provider_failure: google_drive_file_changed
+```
+
+A dry run says `the provider failed: google_drive_file_changed`, and the log of
+`fyrr writer serve` adds [`cause=google_drive_file_changed`](../operations.md#codes-of-a-failed-worker).
+The connector's page explains the common codes.
+
+fyrr shows only the codes that it knows from the bundled connectors. Any other message could
+contain private data, so you see `provider_failure` alone. `fyrr config check` finds unknown
+keys and wrong types, but not every mistake in `settings` and `scope`.
+
+To see the reason when there is no code, run the connector without fyrr:
 
 1. Install the extra `testkit` next to the one of the connector. The `fyrr` image does not
    have it, so use a [virtual environment](../deployment.md#install-the-connectors) instead.
@@ -263,8 +271,7 @@ fyrr:
 3. Run it with the Python that has the connector, in the writer's environment:
    `"$VIRTUAL_ENV/bin/python" why.py`.
 
-The last line of the output names the reason, and the connector's page explains the common
-ones. The script writes nothing to fyrr. It reads the source from the beginning, so on a
+The last line of the output names the reason. The script writes nothing to fyrr. It reads the source from the beginning, so on a
 large one it takes long and uses up requests.
 
 No output means that the read worked. The script knows neither where the last sync stopped
