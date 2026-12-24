@@ -7,6 +7,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+### Changed
+
+- `writer sync` and `reader search` suggest fixes for first-run errors, and `writer sync` names a local source whose file patterns match nothing.
+
 ### Fixed
 
 - The Linux downloads of `fyrr` and `fyrr-reader` now target glibc 2.34 for

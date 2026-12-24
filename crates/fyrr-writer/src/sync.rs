@@ -683,9 +683,47 @@ fn report_from(outcome: &Outcome, expected: &[SyncKind]) -> SourceReport {
     }
 }
 
-#[allow(clippy::print_stdout)]
+// Both sync modes report once per source. Only a successful, complete
+// reconciliation says anything about how many files matched.
+fn local_files_hint(
+    source: &SourceConfig,
+    provider_failed: bool,
+    listing: Option<&KindStats>,
+) -> Option<String> {
+    if source.provider != "local-files" {
+        return None;
+    }
+    let id = &source.id;
+    if provider_failed {
+        Some(format!(
+            "For source {id}, check that each folder in scope.paths exists and the writer can read it and its files."
+        ))
+    } else if listing.is_some_and(|stats| stats.listing_complete && stats.listed_root_ids == 0) {
+        Some(format!(
+            "Source {id} matched no files, so check scope.paths, scope.include and scope.exclude."
+        ))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::print_stdout, clippy::print_stderr)]
 fn print_report(plan: &Plan<'_>, report: &SourceReport) {
-    let status = if report.failed() { "FAILED" } else { "ok" };
+    let failed = report.failed();
+    let provider_failed = report.kinds.iter().any(|kind| match kind.error {
+        Some(Diagnostic::ProviderFailure) => true,
+        Some(Diagnostic::ProviderCode(code)) => code.as_str() == "source_unavailable",
+        _ => false,
+    });
+    let listing = report
+        .kinds
+        .iter()
+        .find(|kind| kind.kind == SyncKind::Reconcile && !failed)
+        .map(|kind| &kind.stats);
+    if let Some(hint) = local_files_hint(plan.source, provider_failed, listing) {
+        eprintln!("{hint}");
+    }
+    let status = if failed { "FAILED" } else { "ok" };
     println!(
         "source {} (provider {} {}): {status}",
         plan.source.id, plan.provider, plan.version
@@ -850,7 +888,8 @@ pub(crate) fn prepared(
         |index, outcome| {
             let source = sources[index];
             if let Ok(outcome) = &outcome
-                && let Some((line, report_failed, errors)) = prepared_outcome(&source.id, outcome)
+                && let Some((line, report_failed, errors)) =
+                    prepared_outcome(source, &loaded.config, outcome)
             {
                 failed |= report_failed;
                 println!("{line}");
@@ -881,12 +920,35 @@ pub(crate) fn prepared(
 
 /// The JSON line `writer sync` prints for `outcome`, whether the worker or any
 /// kind in its report failed, and the lines about it for stderr.
-fn prepared_outcome(source: &str, outcome: &Outcome) -> Option<(String, bool, Vec<String>)> {
+fn prepared_outcome(
+    source: &SourceConfig,
+    config: &Config,
+    outcome: &Outcome,
+) -> Option<(String, bool, Vec<String>)> {
     let worker_failed = outcome.failure().is_some();
-    let report = prepared_report(source, outcome.result_line()?)?;
+    let report = prepared_report(&source.id, outcome.result_line()?)?;
     let failed = worker_failed || report.failed();
-    let errors = report.connector_errors();
-    Some((report.printed_with(worker_failed), failed, errors))
+    let mut messages = report.connector_errors();
+    let kinds = report.kinds.as_deref().unwrap_or_default();
+    let provider_failed = kinds.iter().any(|kind| {
+        kind.error == Some(WriterError::ProviderFailure)
+            && kind
+                .cause
+                .is_none_or(|cause| cause.as_str() == "source_unavailable")
+    });
+    let listing = kinds
+        .iter()
+        .find(|kind| kind.kind == SyncKind::Reconcile && kind.skipped.is_none() && !failed)
+        .and_then(|kind| kind.stats.as_ref());
+    messages.extend(local_files_hint(source, provider_failed, listing));
+    if let Some(hint) = kinds
+        .iter()
+        .filter_map(|kind| kind.error)
+        .find_map(|error| fyrr_storage::code_hint(error.as_str(), Some(config)))
+    {
+        messages.push(format!("Source {}: {hint}", source.id));
+    }
+    Some((report.printed_with(worker_failed), failed, messages))
 }
 
 // The provider shares its worker process. Treat the result channel as untrusted:
@@ -1172,10 +1234,16 @@ mod report_tests {
     #[test]
     fn prepared_outcome_reports_failed_true_on_nonzero_worker_exit() {
         use std::os::unix::process::ExitStatusExt;
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='test'\n[storage]\nuri='file:///unused'\n\
+             [[sources]]\nid='fixture'\ntype='local-files'\npermissions='fixed'\n",
+        )
+        .unwrap()
+        .config;
         let payload = serde_json::to_vec(&json!({
             "kinds": [{
-                "kind": "content",
-                "stats": KindStats::default(),
+                "kind": "reconcile",
+                "stats": KindStats { listing_complete: true, ..KindStats::default() },
                 "cache_hits": 0,
                 "cache_misses": 0,
                 "paid_calls": 0,
@@ -1188,16 +1256,24 @@ mod report_tests {
             status: std::process::ExitStatus::from_raw(0),
             result: payload.clone(),
         };
-        let (ok_line, ok_failed, _) = prepared_outcome("fixture", &ok).unwrap();
+        let (ok_line, ok_failed, messages) =
+            prepared_outcome(&config.sources[0], &config, &ok).unwrap();
         assert!(!ok_failed);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("matched no files"))
+        );
         assert_eq!(value(ok_line)["failed"], false);
 
         let nonzero = Outcome::Exited {
             status: std::process::ExitStatus::from_raw(1 << 8),
             result: payload,
         };
-        let (fail_line, fail_flag, _) = prepared_outcome("fixture", &nonzero).unwrap();
+        let (fail_line, fail_flag, messages) =
+            prepared_outcome(&config.sources[0], &config, &nonzero).unwrap();
         assert!(fail_flag);
+        assert!(messages.is_empty());
         assert_eq!(value(fail_line)["failed"], true);
     }
 }

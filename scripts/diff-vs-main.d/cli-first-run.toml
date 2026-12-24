@@ -1,0 +1,52 @@
+# A first sync that finds no files changes only the advice on stderr.
+storage = ["local"]
+
+[fixture]
+documents = 1
+sources = false
+append = """
+[[sources]]
+id = "notes"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.scope]
+paths = ["sources"]
+include = ["**/*.md"]
+"""
+
+[[step]]
+name = "create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "no matching file"
+run = ["writer", "sync", "notes"]
+
+[[step]]
+name = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "search before publication"
+bin = "reader"
+run = ["reader", "search", "fixture query"]
+want = 1
+
+# The comparison sorts stderr, so each new sentence also moves the old line.
+[[expect]]
+match = '^no matching file \| messages\[0\]: "warning: sources\[0\]\.permissions: .*" -> "Source notes matched no files, so check scope\.paths, scope\.include and scope\.exclude\."$'
+why = "Name the source and its file selection settings."
+
+[[expect]]
+match = '^no matching file \| messages\[1\]: - -> "warning: sources\[0\]\.permissions: fixed connection: every listed reader may read every document; the operator owns the over-sharing risk"$'
+why = "The existing fixed permission warning sorts after the hint."
+
+[[expect]]
+match = '^search before publication \| messages\[0\]: "error: publication_unavailable" -> "Check namespace\.name and storage\.uri, then run .*writer sync.*writer commit.*yet\."$'
+why = "Explain how to publish the first documents."
+
+[[expect]]
+match = '^search before publication \| messages\[1\]: - -> "error: publication_unavailable"$'
+why = "The existing error code sorts after the hint."
