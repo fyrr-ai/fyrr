@@ -35,10 +35,11 @@ in [configuration](configuration.md), `[identity]` in [identity](identity.md), a
 
 `fyrr writer namespace create`, or the first write over HTTP, records the settings in the
 namespace. From then on, every process uses the recorded settings, whatever its own file
-says. **You get no warning when the file differs.** Only `fyrr writer namespace create`
-and a write that sends other `settings` fail, with `namespace_settings_fixed`. One
-exception: a namespace with a reranker needs [`[namespace.rerank]`](#namespacererank) in
-every file.
+says. **`fyrr writer status` and `fyrr writer commit` warn when the file sets another
+value.** They name each such setting on stderr and in `fixed_settings_differ` of their
+output. Other commands do not. `fyrr writer namespace create` and a write that sends other
+`settings` fail with `namespace_settings_fixed`. One exception: a namespace with a reranker
+needs [`[namespace.rerank]`](#namespacererank) in every file.
 
 | Setting | After the namespace is created |
 | --- | --- |

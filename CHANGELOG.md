@@ -34,6 +34,20 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The API description names the `admin` role that `conditions`, `delete_where` and
   `patch_where` need, and `stale_cursor` no longer claims a check of the reader's
   release.
+- `writer commit`, `writer serve` and `writer sync --directory` report each API
+  key they leave out because its variable is missing or malformed, on stderr
+  and in `api_keys_left_out`. `writer keys` reports the ones it fails on.
+- `writer status` and `writer commit` warn about a setting of the file that has
+  no effect because the namespace was created with another value, and list it in
+  `fixed_settings_differ`.
+- `reader serve` does not start when the variable of `identity.hashing_key` is
+  missing, instead of refusing every caller.
+- A local storage directory that others can open is named on stderr, beside
+  `storage_unavailable`.
+- `writer status` prints a local `lance_dataset` whose URI has percent-encoded
+  characters, such as a space, as a path that DuckDB can open.
+- The help of `writer namespace copy` says what the file in `--to-config` is
+  used for.
 
 ### Added
 

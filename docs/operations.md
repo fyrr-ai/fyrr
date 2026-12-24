@@ -49,6 +49,7 @@ date.
 | Changes are refused | `fyrr_writer_rejected_envelopes_total` grows | The worker reads them again. If it repeats, run `fyrr writer sync SOURCE` and read its report |
 | Deleted text stays too long | `physical_purge_deadline_at_risk` in the `warnings` of `writer status` | Check for `event=maintenance_failed`, then run `fyrr writer maintain` |
 | Configuration drift | `unsynced_source_inputs` or `retired_source_configured` in `warnings` | See [Retiring and purging sources](blocked-sources.md#retiring-and-purging-sources) |
+| A setting without effect | `fixed_settings_differ` in `warnings` | See [What is fixed](tuning.md#what-is-fixed) |
 
 ## Monitoring
 
@@ -69,7 +70,7 @@ Run `fyrr writer status`. In this shortened output, one document needs your atte
 
 | Field | Fine when | If not |
 | --- | --- | --- |
-| `warnings` | Empty | For `physical_purge_deadline_at_risk`, see below. For the others, see [Retiring and purging sources](blocked-sources.md#retiring-and-purging-sources) |
+| `warnings` | Empty | For `physical_purge_deadline_at_risk`, see below. For `fixed_settings_differ`, see [What is fixed](tuning.md#what-is-fixed). For the others, see [Retiring and purging sources](blocked-sources.md#retiring-and-purging-sources) |
 | `blocked_sources` | Empty | [Recover the source](blocked-sources.md#recover-a-blocked-source) |
 | `pending_envelopes` | It does not keep growing | Check that a committer runs |
 | `source_reads` | No `age_ms` is much over the interval of that read, and none is null | Follow [Alert on source reads](#alert-on-source-reads) |

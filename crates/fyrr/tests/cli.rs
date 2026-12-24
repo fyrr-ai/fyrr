@@ -1675,6 +1675,103 @@ fn a_local_root_written_before_0_2_0_is_refused_by_name() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The commands name what is wrong with the file or the storage directory: a
+/// fixed setting that differs, a directory open to others, a missing hashing key.
+#[test]
+#[cfg(feature = "writer")]
+fn a_command_names_the_setting_or_directory_that_is_wrong() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = common::target_tmp().join(format!("named here {}", std::process::id()));
+    let uri = format!("file://{}", root.display()).replace(' ', "%20");
+    // The reader fails at the listener if it gets that far, and never serves.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let configured = |name: &str, settings: &str| {
+        let text = format!(
+            "[storage]\nuri='{uri}'\n[identity]\nstdio_user='me'\nstdio_readers=['usr:me']\nhashing_key={{env='FYRR_IDENTITY_KEY'}}\n[[identity.api_keys]]\nname='agent'\nkey={{env='FYRR_TEST_API_KEY'}}\nreaders=['usr:me']\n[reader.http]\nlisten='{}'\npublic_url='http://127.0.0.1/mcp'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n{settings}",
+            taken.local_addr().unwrap()
+        );
+        config_arg(&temp_config(name, &text))
+    };
+    let run = |config: &str, key: Option<&str>, args: &[&str]| {
+        let mut command = common::fyrr();
+        command.env_remove("FYRR_IDENTITY_KEY");
+        command.envs(key.map(|key| ("FYRR_IDENTITY_KEY", key.repeat(32))));
+        let output = command
+            .args(["--config", config])
+            .args(args)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&output);
+        (output.status.code(), stdout, stderr)
+    };
+    let created = configured(
+        "named-created",
+        "model='m'\ndimensions=1024\n[namespace]\nname='notes'\n",
+    );
+    let differs = configured(
+        "named-differs",
+        "model='other'\ndimensions=1024\n[namespace]\nname='notes'\n[namespace.analyzer]\nlanguage='german'\n[namespace.attributes]\nstock='int'\n[namespace.rerank]\nendpoint='http://127.0.0.1:9/v1/rerank'\nmodel='r'\ncandidates=50\nweight=0.5\ndeadline='1s'\nspend_limit_microusd=100\nmax_call_cost_microusd=10\n",
+    );
+    let (code, stdout, stderr) = run(&created, Some("ab"), &["writer", "namespace", "create"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let fixed = [
+        "embedding.model",
+        "namespace.analyzer.language",
+        "namespace.attributes.stock",
+        "namespace.rerank",
+    ];
+    for args in [&["writer", "status"][..], &["writer", "commit"]] {
+        let (code, stdout, stderr) = run(&created, Some("ab"), args);
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        assert!(
+            !format!("{stdout}{stderr}").contains("fixed"),
+            "{stdout}{stderr}"
+        );
+        let (code, stdout, stderr) = run(&differs, Some("ab"), args);
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let mut named: Vec<&str> = report["fixed_settings_differ"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{stdout}"))
+            .iter()
+            .map(|path| path.as_str().unwrap())
+            .collect();
+        named.sort_unstable();
+        assert_eq!(named, fixed, "{args:?}");
+        for path in fixed {
+            assert!(stderr.contains(&format!("warning: {path}: ")), "{stderr}");
+        }
+        if args[1] == "status" {
+            assert_eq!(
+                report["warnings"],
+                serde_json::json!(["fixed_settings_differ"])
+            );
+            // DuckDB takes the address as it is written, percent signs included.
+            let dataset = root.join("namespaces/notes/dataset.lance");
+            assert_eq!(report["lance_dataset"], dataset.to_str().unwrap());
+        }
+    }
+
+    let (code, stdout, stderr) = run(&created, None, &["reader", "serve"]);
+    assert_eq!(code, Some(78), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("identity.hashing_key") && stderr.contains("FYRR_IDENTITY_KEY"),
+        "{stderr}"
+    );
+
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for args in [&["writer", "status"][..], &["reader", "check"]] {
+        let (code, stdout, stderr) = run(&created, Some("ab"), args);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert!(stderr.contains("error: storage_unavailable"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("{root:?}")) && stderr.contains("chmod 700"),
+            "{args:?}: {stderr}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// What v0.1.x (and earlier builds of 0.2.0) stored is refused with `namespace_layout_old`
 /// by `writer namespace create`, `writer status`, `writer commit` and `reader check`, on local storage with
 /// no root marker: the serving head 3.0 and policy 2.2 that v0.1.1 wrote, and a policy 3.1

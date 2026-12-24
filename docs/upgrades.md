@@ -96,7 +96,7 @@ fixed for the life of the namespace:
 | Write API | `text_attribute` and `open` of [`[namespace.write_api]`](tuning.md#namespacewrite_api). Changing `open` in the file does not change who can read a namespace that exists |
 
 - A process whose file differs still serves the namespace with the settings that it was
-  created with.
+  created with. `writer status` and `writer commit` name each setting that differs.
 - **Keep `[namespace.rerank]` in the file of a namespace with a reranker.** The address of the
   reranker is only there. A reader without it fails with `incompatible_index`.
 - `writer namespace create` with other settings fails with `namespace_settings_fixed`.

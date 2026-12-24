@@ -220,6 +220,9 @@ This reads one complete snapshot from the
 commit. It holds the namespace lease from before the read until the publication.
 `--timeout` applies. Source IDs and every other flag of `sync` are usage errors.
 
+It also publishes the API keys, and reports `api_keys_left_out` as
+[`writer commit`](#commit) does.
+
 ### Commit
 
 ```sh
@@ -233,6 +236,14 @@ exits 75 at once.
 It prints the latest publication: its ID, its [Lance](architecture.md#terms) version and
 the envelope IDs. A publication that applied no envelope has no envelope IDs, for example one
 that only finished an interrupted commit.
+
+Two more fields appear only when they apply, each with a warning on stderr:
+
+- **`api_keys_left_out`** lists the [API keys](identity.md#publish-the-keys) whose variable
+  is not set or holds no API key, by their place in the file: `identity.api_keys[0].key` is
+  the first one. The commit publishes the others.
+- **`fixed_settings_differ`** names the settings of the file that have no effect, because the
+  namespace was created with [other values](tuning.md#what-is-fixed).
 
 #### Look up a receipt
 
@@ -293,6 +304,10 @@ One process in the foreground does the work of `sync`, `commit` and `maintain`:
 - **Stop:** `SIGINT` or `SIGTERM` stops the workers, finishes the current commit group or
   maintenance step, and releases the lease.
 
+At the start it lists on stderr each API key that it leaves out, as
+[`writer commit`](#commit) does. Its last line of output repeats them in
+`api_keys_left_out`.
+
 **After a killed worker** of a source with `permissions = "sync"`, the retry comes at the
 earliest a minute later. It starts with a worker that reads only the permissions and
 members. So a permissions read must fit into `--timeout` without the content.
@@ -322,8 +337,9 @@ The command prints JSON about the served version and what waits behind it:
 | `blocked_sources` | Sources that cannot go on because an internal cursor or envelope is lost or damaged. See [blocked sources](blocked-sources.md#blocked-sources). |
 | `unsynced_sources` | Sources with stored rights that the configuration has since made `fixed` or left out. Present only when there are any. See [sources](configuration.md#sources). |
 | `retired_sources_configured` | Retired sources whose `[[sources]]` block you can [delete](blocked-sources.md#retiring-and-purging-sources). |
+| `fixed_settings_differ` | The settings of the file that have no effect, because the namespace was created with [other values](tuning.md#what-is-fixed). Present only when there are any. |
 | `warnings` | Warning codes. They never contain values from your configuration or data. |
-| `lance_dataset`, `lance_version` | The URI and version of the dataset, for [direct queries by an operator](duckdb.md#querying-the-served-version-with-duckdb). The version is `null` before the first publication. |
+| `lance_dataset`, `lance_version` | The address and version of the dataset. The address is a URI, or a plain path for a local directory whose URI has percent-encoded characters. They are for [direct queries by an operator](duckdb.md#querying-the-served-version-with-duckdb). The version is `null` before the first publication. |
 | `string_indexes` | The [requested and published kinds](http-api.md#namespace-report) of string indexes that are pinned, disabled or pending. |
 | `recovery` | Only on a copy that has a [recovery gate](#open-the-recovery-gate-of-a-copy), see below. |
 
@@ -676,7 +692,7 @@ a key that you removed from the file stops working. When the set is current, it 
 
 | Code | What it means | What to do |
 | --- | --- | --- |
-| `configuration_invalid` (exit 1) | A secret is not set or malformed, or two keys share one. The published set is unchanged. | Correct the environment variables. |
+| `configuration_invalid` (exit 1) | A secret is not set or malformed, or two keys share one. The published set is unchanged. | Correct the environment variables. A warning on stderr gives the variable of each key whose secret is not set or malformed. |
 | `committer_busy` (exit 75) | Another process publishes keys at the same time. | Run the command again. |
 
 ### Store a credential
