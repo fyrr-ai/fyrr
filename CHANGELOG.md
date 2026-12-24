@@ -58,6 +58,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   were published last. A source switched from `fixed` to `sync` keeps them until
   a complete permissions read is committed. From then on a document that the
   read does not name is readable by nobody.
+- A SCIM `PUT` without `active` keeps the `active` of the person.
 
 ### Added
 

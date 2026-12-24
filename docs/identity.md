@@ -293,7 +293,8 @@ What the identity provider must do:
 - **Say how the person signs in.** Map the pairs of `issuer` and `subject` to `subjects` in
   the user extension `urn:fyrr:params:scim:schemas:extension:identity:2.0:User`. The issuer
   must be `identity.directory.issuer`.
-- **Send `active` with every `PUT`.** Without it, `POST` and `PUT` set `active` to `true`.
+- **Send `active: false` to disable a person.** Without `active`, a `PUT` keeps what the person
+  has, and a new person is active.
 - **Send a corporate e-mail address.** fyrr takes the primary address, else the first one,
   else `userName`. A person whose address is not in `verified_domains` gets no access.
 - **Send the version with each change.** `PUT`, `PATCH` and `DELETE` need
