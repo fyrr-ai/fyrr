@@ -25,7 +25,9 @@ async function page(template: string, root: string, current: Parameters<typeof r
   }
   return html;
 }
-await writeFile('dist/index.html', await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'page.js', 'table.js', 'coast.js']));
+const runs = await readFile('data/homepage-runs.json', 'utf8');
+await writeFile('dist/index.html', (await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'page.js', 'table.js', 'coast.js']))
+  .replace('/*RUNS*/', () => JSON.stringify(JSON.parse(runs))));
 await mkdir('dist/compare', { recursive: true });
 if (comparison.benchmark.evidence_archive) {
   const archive = comparison.benchmark.evidence_archive as { url: string };
@@ -67,6 +69,7 @@ if (bytes.length > 500_000 || htmlGzip.length > 96_000) throw new Error('Compari
 await writeFile('dist/compare/index.html', compare);
 console.log(`Comparison HTML: ${bytes.length} bytes; gzip ${htmlGzip.length}; brotli ${htmlBrotli.length}. Inline chart data: ${Buffer.byteLength(JSON.stringify(initialData))} bytes. Notebook on demand: ${notebookGzip.length} gzip bytes; HTTP Brotli/gzip negotiated by the static asset runtime.`);
 
+await writeFile('dist/homepage-runs.json', runs);
 await writeFile('dist/compare/results.json', JSON.stringify(comparison, null, 2) + '\n');
 await mkdir('dist/compare/runs', { recursive: true });
 for (const system of comparison.systems) {

@@ -7,9 +7,9 @@
     </div>
     <div class="rv">
       <pre class="code"><span>$ </span>git clone https://github.com/fyrr-ai/fyrr &amp;&amp; cd fyrr
-<span>$ </span>scripts/doctor --local
-<span>$ </span>examples/quickstart/run</pre>
-      <p class="start__note">Pre-1.0 and Linux only. With Docker, <a href="{ROOT}docs/quickstart#fastest-the-published-image">use the published image</a>. These commands build from source; the build prerequisites (including openssl and jq) are listed in <a href="https://github.com/fyrr-ai/fyrr/blob/main/CONTRIBUTING.md#build-host">CONTRIBUTING</a>. Some connectors are checked daily against real services, the others only against synthetic APIs.</p>
+<span>$ </span>export FYRR_NOTES="$PWD/examples/quickstart/handbook"
+<span>$ </span>docker compose -f examples/local-cache/compose.yaml up --wait</pre>
+      <p class="start__note">Pre-1.0. Indexes a sample handbook on your own machine with Docker Compose 2.23.1 or later; the <a href="{ROOT}docs/quickstart">quickstart</a> searches it. Some connectors are checked daily against real services, the others only against an imitation.</p>
       <div class="buttons">
         <a href="{ROOT}docs/quickstart" class="btn btn--primary">Run the quickstart</a>
         <a href="https://github.com/fyrr-ai/fyrr" class="btn">View on GitHub</a>

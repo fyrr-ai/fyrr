@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
 <!--HEAD-->
-<title>fyrr — the serverless context layer for software factories and AI agents</title>
-<meta name="description" content="Ask the whole company. Without asking the whole company. fyrr is the blazing-fast, serverless context layer for software factories and AI agents: your documents and who may read them live in an S3 bucket, served over MCP and filtered by permission before ranking, for one person, a whole company or a software factory of coding agents. No database.">
-<meta property="og:title" content="fyrr — Ask the whole company. Without asking the whole company.">
-<meta property="og:description" content="Blazing-fast, serverless context layer for software factories and AI agents. No database. Just a bucket.">
+<title>fyrr — open source search for teams and their agents</title>
+<meta name="description" content="fyrr is open source full-text and vector search for teams and their agents. Connect your apps, index them in your own S3 bucket, and everyone finds only what they may read.">
+<meta property="og:title" content="fyrr — open source search for teams and their agents">
+<meta property="og:description" content="Connect your apps, index them in your own S3 bucket, and everyone finds only what they may read.">
 <style>
 /*BASE*/
   @font-face { font-family: Familjen; src: url(/fonts/familjen.woff2) format('woff2'); font-weight: 400 700; font-display: swap; }
@@ -243,7 +243,7 @@
     <label>Searches a month <output></output><input type="range" id="asks" min="0" max="200" value="100"></label>
   </div>
   <div class="runs"></div>
-  <p class="fine">Price is our estimate from AWS list prices. Speed is measured on an i9&#8209;12900H with MS MARCO passages and interpolated between our runs; ~ is an estimate past the largest one. fyrr finds 94.8% of the right documents in the first ten results, Onyx 94.5%. <a href="/compare">Full comparison</a></p>
+  <p class="fine">Price is our estimate from AWS list prices with one machine for each product; the <a href="/compare">full comparison</a> prices production setups. Speed is the median of a repeated search over MS MARCO passages on an i9&#8209;12900H with local storage, interpolated between <a href="/homepage-runs.json">our runs</a>; ~ is an estimate past the largest one or a run on a busy machine. On 20,000 company documents fyrr finds 94.8% of the right documents in the first ten results, Onyx 94.5%.</p>
 </section>
 
 <section class="screen access" id="access">
@@ -316,7 +316,7 @@
     <li><img src="/art/logos/postgresql.svg" width="44" height="44" alt="PostgreSQL"></li>
     <li><a class="all" href="/docs/connectors" aria-label="34 more connectors">+34</a></li>
   </ul>
-  <p>29 are tested daily against the real app, the others only against simulated APIs. <a href="/docs/connectors">See all 57</a></p>
+  <p>29 are tested daily against the real app, 6 more only for reading, 22 against simulated APIs. <a href="/docs/connectors">See all 57</a></p>
 </section>
 <div class="sand" aria-hidden="true"><canvas></canvas><canvas></canvas></div>
 

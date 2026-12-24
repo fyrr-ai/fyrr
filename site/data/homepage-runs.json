@@ -1,0 +1,483 @@
+{
+ "hardware": "Intel Core i9-12900H, 14 cores, 20 threads, 32 GB memory, local NVMe",
+ "documents": "MS MARCO v2.1 passages with their published Cohere embed-english-v3 vectors (1,024 dimensions), served by a local endpoint",
+ "notes": [
+  "Every product runs with its released defaults, alone in its own Docker Compose stack; fyrr runs as native processes on local storage.",
+  "Each latency figure is over 250 questions with 1 or 8 clients; every question was answered. A repeat asks the same 250 questions again.",
+  "One run per size. busy_host: the load average was above 4 when indexing or searching started, because other work shared the machine; read those timings as estimates.",
+  "Memory is the sum of the resident sets of all processes. fyrr's peak adds the writer's and the reader's.",
+  "An estimate is not a run. No search time is estimated."
+ ],
+ "products": [
+  {
+   "name": "fyrr",
+   "version": "0.2.0",
+   "commit": "463dec70d8",
+   "services": 1,
+   "runs": [
+    {
+     "documents": 1000,
+     "date": "2026-12-23",
+     "host_load": {
+      "ingest": 0.74,
+      "latency": 0.83
+     },
+     "busy_host": false,
+     "index_seconds": 1.6,
+     "first_ask_c1_ms": {
+      "p50": 4.9,
+      "p95": 5.9
+     },
+     "first_ask_c8_ms": {
+      "p50": 10.8,
+      "p95": 14.4
+     },
+     "repeat_c1_ms": {
+      "p50": 3.9,
+      "p95": 4.8
+     },
+     "repeat_c8_ms": {
+      "p50": 11.0,
+      "p95": 14.8
+     },
+     "idle_memory_bytes": 93243392,
+     "peak_memory_bytes": 313925632,
+     "stored_bytes": 4452352
+    },
+    {
+     "documents": 10000,
+     "date": "2026-12-23",
+     "host_load": {
+      "ingest": 0.82,
+      "latency": 0.61
+     },
+     "busy_host": false,
+     "index_seconds": 8.7,
+     "first_ask_c1_ms": {
+      "p50": 6.9,
+      "p95": 8.8
+     },
+     "first_ask_c8_ms": {
+      "p50": 11.9,
+      "p95": 16.5
+     },
+     "repeat_c1_ms": {
+      "p50": 6.0,
+      "p95": 7.4
+     },
+     "repeat_c8_ms": {
+      "p50": 11.3,
+      "p95": 15.1
+     },
+     "idle_memory_bytes": 107499520,
+     "peak_memory_bytes": 366723072,
+     "stored_bytes": 39821312
+    },
+    {
+     "documents": 100000,
+     "date": "2026-12-23",
+     "host_load": {
+      "ingest": 0.43,
+      "latency": 1.91
+     },
+     "busy_host": false,
+     "index_seconds": 88.6,
+     "first_ask_c1_ms": {
+      "p50": 10.3,
+      "p95": 13.4
+     },
+     "first_ask_c8_ms": {
+      "p50": 19.3,
+      "p95": 25.9
+     },
+     "repeat_c1_ms": {
+      "p50": 9.1,
+      "p95": 11.6
+     },
+     "repeat_c8_ms": {
+      "p50": 19.2,
+      "p95": 25.9
+     },
+     "idle_memory_bytes": 133744640,
+     "peak_memory_bytes": 549986304,
+     "stored_bytes": 400547840
+    },
+    {
+     "documents": 1000000,
+     "date": "2026-12-23",
+     "host_load": {
+      "ingest": 1.06,
+      "latency": 2.51
+     },
+     "busy_host": false,
+     "index_seconds": 1228.4,
+     "first_ask_c1_ms": {
+      "p50": 20.3,
+      "p95": 148.6
+     },
+     "first_ask_c8_ms": {
+      "p50": 40.0,
+      "p95": 69.3
+     },
+     "repeat_c1_ms": {
+      "p50": 13.4,
+      "p95": 24.3
+     },
+     "repeat_c8_ms": {
+      "p50": 25.8,
+      "p95": 37.0
+     },
+     "idle_memory_bytes": 364423168,
+     "peak_memory_bytes": 2095038464,
+     "stored_bytes": 3900760064
+    }
+   ]
+  },
+  {
+   "name": "Onyx",
+   "version": "5.2.9",
+   "commit": "cf43f4cf7a",
+   "services": 12,
+   "runs": [
+    {
+     "documents": 1000,
+     "date": "2026-12-19",
+     "host_load": {
+      "ingest": 4.26,
+      "latency": 4.46
+     },
+     "busy_host": true,
+     "index_seconds": 61.9,
+     "first_ask_c1_ms": {
+      "p50": 73.3,
+      "p95": 100.4
+     },
+     "first_ask_c8_ms": {
+      "p50": 238.2,
+      "p95": 483.0
+     },
+     "repeat_c1_ms": {
+      "p50": 50.4,
+      "p95": 61.5
+     },
+     "repeat_c8_ms": {
+      "p50": 164.7,
+      "p95": 195.2
+     },
+     "idle_memory_bytes": 9710080000,
+     "peak_memory_bytes": 13086232576,
+     "stored_bytes": 86638592
+    },
+    {
+     "documents": 10000,
+     "date": "2026-12-19",
+     "host_load": {
+      "ingest": 2.23,
+      "latency": 1.39
+     },
+     "busy_host": false,
+     "index_seconds": 382.7,
+     "first_ask_c1_ms": {
+      "p50": 70.4,
+      "p95": 95.8
+     },
+     "first_ask_c8_ms": {
+      "p50": 225.8,
+      "p95": 340.3
+     },
+     "repeat_c1_ms": {
+      "p50": 56.0,
+      "p95": 64.7
+     },
+     "repeat_c8_ms": {
+      "p50": 178.4,
+      "p95": 225.4
+     },
+     "idle_memory_bytes": 9979039744,
+     "peak_memory_bytes": 12148420608,
+     "stored_bytes": 291176448
+    },
+    {
+     "documents": 1000000,
+     "date": "2026-12-19",
+     "host_load": {
+      "ingest": 2.08,
+      "latency": 1.48
+     },
+     "busy_host": false,
+     "index_seconds": 48809.9,
+     "first_ask_c1_ms": {
+      "p50": 98.9,
+      "p95": 221.9
+     },
+     "first_ask_c8_ms": {
+      "p50": 258.4,
+      "p95": 414.5
+     },
+     "repeat_c1_ms": {
+      "p50": 68.2,
+      "p95": 85.6
+     },
+     "repeat_c8_ms": {
+      "p50": 197.1,
+      "p95": 244.7
+     },
+     "idle_memory_bytes": 18602645504,
+     "peak_memory_bytes": 22306131968,
+     "stored_bytes": 9271123968
+    }
+   ]
+  },
+  {
+   "name": "PipesHub",
+   "version": "1.3.0",
+   "commit": "fe881c974d",
+   "services": 6,
+   "runs": [
+    {
+     "documents": 1000,
+     "date": "2026-12-20",
+     "host_load": {
+      "ingest": 0.66,
+      "latency": 2.4
+     },
+     "busy_host": false,
+     "index_seconds": 98.0,
+     "first_ask_c1_ms": {
+      "p50": 124.9,
+      "p95": 204.5
+     },
+     "first_ask_c8_ms": {
+      "p50": 369.6,
+      "p95": 696.8
+     },
+     "repeat_c1_ms": {
+      "p50": 103.1,
+      "p95": 132.1
+     },
+     "repeat_c8_ms": {
+      "p50": 332.7,
+      "p95": 395.4
+     },
+     "idle_memory_bytes": 6161400832,
+     "peak_memory_bytes": 7259336704,
+     "stored_bytes": 964952064
+    },
+    {
+     "documents": 10000,
+     "date": "2026-12-20",
+     "host_load": {
+      "ingest": 0.9,
+      "latency": 2.07
+     },
+     "busy_host": false,
+     "index_seconds": 892.1,
+     "first_ask_c1_ms": {
+      "p50": 131.4,
+      "p95": 220.4
+     },
+     "first_ask_c8_ms": {
+      "p50": 370.9,
+      "p95": 731.1
+     },
+     "repeat_c1_ms": {
+      "p50": 110.6,
+      "p95": 161.7
+     },
+     "repeat_c8_ms": {
+      "p50": 332.8,
+      "p95": 457.4
+     },
+     "idle_memory_bytes": 7029849088,
+     "peak_memory_bytes": 8066121728,
+     "stored_bytes": 2582470656
+    },
+    {
+     "documents": 100000,
+     "date": "2026-12-20",
+     "host_load": {
+      "ingest": 1.17,
+      "latency": 9.21
+     },
+     "busy_host": true,
+     "index_seconds": 11301.4,
+     "first_ask_c1_ms": {
+      "p50": 409.0,
+      "p95": 910.4
+     },
+     "first_ask_c8_ms": {
+      "p50": 1376.0,
+      "p95": 4824.3
+     },
+     "repeat_c1_ms": {
+      "p50": 140.3,
+      "p95": 352.5
+     },
+     "repeat_c8_ms": {
+      "p50": 439.7,
+      "p95": 1965.1
+     },
+     "idle_memory_bytes": 6886013952,
+     "peak_memory_bytes": 11363708928,
+     "stored_bytes": 19344736256
+    }
+   ],
+   "estimate": {
+    "documents": 1000000,
+    "index_seconds": 113000,
+    "idle_memory_bytes": 19000000000.0,
+    "peak_memory_bytes": 23622320128,
+    "stored_bytes": 155000000000.0,
+    "basis": "indexing at the rate of the 100,000 document run; memory from the container limits; storage per document"
+   }
+  },
+  {
+   "name": "Dify",
+   "version": "1.21.0",
+   "commit": "2f409bc90a",
+   "services": 15,
+   "runs": [
+    {
+     "documents": 1000,
+     "date": "2026-12-20",
+     "host_load": {
+      "ingest": 5.71,
+      "latency": 3.28
+     },
+     "busy_host": true,
+     "index_seconds": 301.3,
+     "first_ask_c1_ms": {
+      "p50": 63.4,
+      "p95": 96.2
+     },
+     "first_ask_c8_ms": {
+      "p50": 162.4,
+      "p95": 232.0
+     },
+     "repeat_c1_ms": {
+      "p50": 40.5,
+      "p95": 76.5
+     },
+     "repeat_c8_ms": {
+      "p50": 170.3,
+      "p95": 233.2
+     },
+     "idle_memory_bytes": 3811485696,
+     "peak_memory_bytes": 4216274944,
+     "stored_bytes": 273145856
+    },
+    {
+     "documents": 10000,
+     "date": "2026-12-23",
+     "host_load": {
+      "ingest": 2.15,
+      "latency": 1.87
+     },
+     "busy_host": false,
+     "index_seconds": 2998.7,
+     "first_ask_c1_ms": {
+      "p50": 40.2,
+      "p95": 45.1
+     },
+     "first_ask_c8_ms": {
+      "p50": 184.8,
+      "p95": 203.6
+     },
+     "repeat_c1_ms": {
+      "p50": 27.2,
+      "p95": 34.7
+     },
+     "repeat_c8_ms": {
+      "p50": 148.9,
+      "p95": 159.9
+     },
+     "idle_memory_bytes": 4117579776,
+     "peak_memory_bytes": 5864681472,
+     "stored_bytes": 805269504
+    }
+   ],
+   "estimate": {
+    "documents": 1000000,
+    "index_seconds": 302400,
+    "idle_memory_bytes": 21000000000.0,
+    "peak_memory_bytes": 21474836480,
+    "stored_bytes": 59000000000.0,
+    "basis": "the indexing rate, memory and storage per document of the 10,000 document run"
+   }
+  },
+  {
+   "name": "RAGFlow",
+   "version": "1.1.0",
+   "commit": "43ee1ef",
+   "services": 6,
+   "runs": [
+    {
+     "documents": 1000,
+     "date": "2026-12-20",
+     "host_load": {
+      "ingest": 10.04,
+      "latency": 7.04
+     },
+     "busy_host": true,
+     "index_seconds": 1023.5,
+     "first_ask_c1_ms": {
+      "p50": 251.4,
+      "p95": 356.5
+     },
+     "first_ask_c8_ms": {
+      "p50": 750.7,
+      "p95": 1347.8
+     },
+     "repeat_c1_ms": {
+      "p50": 238.6,
+      "p95": 333.1
+     },
+     "repeat_c8_ms": {
+      "p50": 662.8,
+      "p95": 882.4
+     },
+     "idle_memory_bytes": 6055849984,
+     "peak_memory_bytes": 6575833088,
+     "stored_bytes": 1440776192
+    },
+    {
+     "documents": 10000,
+     "date": "2026-12-20",
+     "host_load": {
+      "ingest": 15.96,
+      "latency": 3.91
+     },
+     "busy_host": true,
+     "index_seconds": 10801.6,
+     "first_ask_c1_ms": {
+      "p50": 483.3,
+      "p95": 524.9
+     },
+     "first_ask_c8_ms": {
+      "p50": 1002.8,
+      "p95": 1264.6
+     },
+     "repeat_c1_ms": {
+      "p50": 476.6,
+      "p95": 501.8
+     },
+     "repeat_c8_ms": {
+      "p50": 989.4,
+      "p95": 1091.4
+     },
+     "idle_memory_bytes": 6174289920,
+     "peak_memory_bytes": 7528693760,
+     "stored_bytes": 2570600448
+    }
+   ],
+   "estimate": {
+    "documents": 1000000,
+    "index_seconds": 1029600,
+    "idle_memory_bytes": 6200000000.0,
+    "peak_memory_bytes": 7623566950.4,
+    "stored_bytes": 134000000000.0,
+    "basis": "the indexing rate and storage per document of the 10,000 document run; its memory did not grow from 1,000 to 10,000 documents"
+   }
+  }
+ ]
+}
