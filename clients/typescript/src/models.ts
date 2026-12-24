@@ -40,7 +40,7 @@ export interface QueryRequest {
   offset?: number | null;
   /** Text per hit; default excerpt. */
   output?: OutputMode | null;
-  /** Default relevance; updated_at sorts newest first, null dates last. */
+  /** Default relevance; updated_at sorts newest first, null dates last. With query or a vector it sorts only the `limit` most relevant hits, so newer matches can be missing; without them it lists the newest documents. */
   order?: SearchOrder | null;
   /**
    * Listing order without query or queries, instead of order: 1-4 keys, the first most significant.
