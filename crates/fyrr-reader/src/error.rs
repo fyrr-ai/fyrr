@@ -64,6 +64,8 @@ errors! {
     MirrorCapacityExhausted => ("mirror_capacity_exhausted", StorageUnavailable),
     NamespaceHasNoVectors => ("namespace_has_no_vectors", InvalidArgument),
     NamespaceLayoutOld => ("namespace_layout_old", StorageUnavailable),
+    // The first head read of an open found none: the writer's code for it.
+    NamespaceUnavailable => ("namespace_unavailable", StorageUnavailable),
     PartitionMapUnavailable => ("partition_map_unavailable", StorageUnavailable),
     PreparationBudgetExhausted => ("preparation_budget_exhausted", StorageUnavailable),
     PreparationBudgetImpossible => ("preparation_budget_impossible", StorageUnavailable),

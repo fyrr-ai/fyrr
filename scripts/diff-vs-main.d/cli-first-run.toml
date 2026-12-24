@@ -1,4 +1,5 @@
-# A first sync that finds no files changes only the advice on stderr.
+# First-run mistakes change only the advice on stderr, and the code of a missing
+# namespace.
 storage = ["local"]
 
 [fixture]
@@ -14,6 +15,32 @@ readers = ["grp:allow"]
 paths = ["sources"]
 include = ["**/*.md"]
 """
+
+# The reader-only build does not create the storage root; the full build does.
+[[step]]
+name = "check without a storage root"
+bin = "reader"
+run = ["reader", "check"]
+want = 1
+snapshot = false
+
+[[expect]]
+match = '^check without a storage root \| messages\[1\]: - -> "warning: storage\.uri: .* does not exist: .*`"$'
+why = "Name the missing storage root."
+
+[[step]]
+name = "check before creation"
+run = ["reader", "check"]
+want = 1
+snapshot = false
+
+[[expect]]
+match = '^check before creation \| messages\[0\]: "error: storage_unavailable" -> "Check namespace\.name and storage\.uri, then run .*writer namespace create.*yet\."$'
+why = "Say that the namespace is missing and how to create it."
+
+[[expect]]
+match = '^check before creation \| messages\[1\]: - -> "error: namespace_unavailable"$'
+why = "The writer's code for a missing namespace, instead of a storage failure."
 
 [[step]]
 name = "create"

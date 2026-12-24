@@ -42,13 +42,29 @@ pub(super) fn open_local(root: &std::path::Path) -> Result<local::LocalStore, St
     })
 }
 
-/// A warning when the local root of `config` exists and [`open_local`] refuses it
-/// as not private: the code alone, `storage_unavailable`, does not say so.
-pub fn local_root_not_private(config: &Config) -> Option<Issue> {
+/// A warning when [`open_local`] refuses the local root of `config` as not
+/// private or, in a reader-only build, which never creates it, as missing: the
+/// code alone, `storage_unavailable`, does not say so.
+pub fn local_root_refused(config: &Config) -> Option<Issue> {
     let StorageBackend::Local { root } = config.storage.backend()? else {
         return None;
     };
-    let meta = std::fs::symlink_metadata(root.components().as_path()).ok()?;
+    let meta = match std::fs::symlink_metadata(root.components().as_path()) {
+        Ok(meta) => meta,
+        Err(error)
+            if cfg!(not(feature = "writer-support"))
+                && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Some(Issue::warning(
+                "storage.uri",
+                format!(
+                    "{root:?} does not exist: check the path and the mount, or create the \
+                     namespace first with `fyrr writer namespace create`"
+                ),
+            ));
+        }
+        Err(_) => return None,
+    };
     (!local::is_private_directory(&meta)).then(|| {
         Issue::warning(
             "storage.uri",

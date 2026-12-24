@@ -1538,7 +1538,7 @@ async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_lo
         &["reader", "check"][..],
         &["reader", "search", "fixture query"],
     ] {
-        refused(&run(&backup, args), "storage_unavailable");
+        refused(&run(&backup, args), "namespace_unavailable");
     }
     let backed_up = copied(&commit, &backup);
     gated(&backed_up);

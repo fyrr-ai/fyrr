@@ -23,11 +23,21 @@ fn refuses(config: &Path, args: &[&str], code: &str) {
 
 #[test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-fn writer_commands_name_a_missing_namespace_or_source_on_local_storage() {
+fn commands_name_a_missing_namespace_or_source_on_local_storage() {
     let (config, root) = setup_sized(Backend::Local, 8);
     // Nothing was created yet.
-    refuses(&config, &["writer", "status"], "namespace_unavailable");
+    for args in [["writer", "status"], ["reader", "check"]] {
+        refuses(
+            &config,
+            &args,
+            "error: namespace_unavailable\nCheck namespace.name",
+        );
+    }
     success(&config, &["writer", "namespace", "create"]);
+    // Storage that refuses the read does not say that the namespace is missing.
+    let (fault, guard) = refusing(&config, "GET", "head.json");
+    refuses(&fault, &["reader", "check"], "error: storage_unavailable");
+    drop(guard);
     // A source the configuration does not name, and an ID that is not one.
     refuses(
         &config,

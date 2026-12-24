@@ -712,7 +712,7 @@ fn load_config(path: &Path) -> Result<LoadedConfig, ExitCode> {
     match config::load(path) {
         Ok(loaded) => {
             let mut issues = loaded.validate();
-            issues.extend(fyrr_storage::local_root_not_private(&loaded.config));
+            issues.extend(fyrr_storage::local_root_refused(&loaded.config));
             for issue in &issues {
                 eprintln!("{issue}");
             }

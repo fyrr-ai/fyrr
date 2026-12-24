@@ -153,6 +153,9 @@ pub fn code_hint(code: &str, config: Option<&fyrr_core::config::Config>) -> Opti
             }
             "Check that identity.hashing_key names the same key for the reader and writer."
         }
+        "namespace_unavailable" => {
+            "Check namespace.name and storage.uri, then run `fyrr writer namespace create` if the namespace does not exist yet."
+        }
         "publication_unavailable" => {
             "Check namespace.name and storage.uri, then run `fyrr writer sync` and `fyrr writer commit` if you have not published any documents yet."
         }

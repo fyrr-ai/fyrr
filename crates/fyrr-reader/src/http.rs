@@ -969,7 +969,7 @@ async fn open_named(
     .await?
     .map_err(refuse)?
     .map_err(|code| match code {
-        StorageUnavailable | StorageConfigurationInvalid => {
+        StorageUnavailable | StorageConfigurationInvalid | NamespaceUnavailable => {
             error(StatusCode::SERVICE_UNAVAILABLE, StorageUnavailable)
         }
         _ => refuse(code),
