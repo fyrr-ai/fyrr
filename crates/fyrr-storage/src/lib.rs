@@ -139,6 +139,10 @@ pub fn code_hint(code: &str) -> Option<&'static str> {
         Some(OLD_ROOT_HINT)
     } else if code == StorageError::NamespaceLayoutOld.as_str() {
         Some(OLD_LAYOUT_HINT)
+    } else if code == "recovery_commit_required" {
+        Some("finished reads wait for a commit. Run `fyrr writer commit` first.")
+    } else if code == "configuration_changed" {
+        Some("the configuration file names other rights than this service loaded. Restart it.")
     } else {
         None
     }

@@ -22,7 +22,7 @@
 | | Retire | Purge | Only delete the block |
 | --- | --- | --- | --- |
 | Command | `fyrr writer source retire SOURCE_ID` | `fyrr writer source purge SOURCE_ID --confirm` | None |
-| Readers | Lose the source at their next version check | Lose the source at their next version check | **Can keep reading it** |
+| Readers | Lose the source at their next version check | Lose the source at their next version check | **The last published readers of a `fixed` source keep reading it** |
 | Stored data | Stays | Deleted | Stays |
 | Can you undo it? | No | No | Yes, put the block back |
 | Use it when | You must end access at once | You want the data gone, change `permissions`, or recover a blocked source | Never on its own |
@@ -75,18 +75,49 @@ that takes. No reader is served the source from them. A copy you made earlier wi
 
 Without its block, a source is no longer synced, but it is not retired either:
 
-- **With `permissions = "fixed"`**, the documents stay in the index and people go on reading
-  them. Retire or purge the source before you delete its block.
+- **With `permissions = "fixed"`**, the documents stay in the index, and the last published
+  `readers` go on reading them. Nobody else can. Retire or purge the source before you
+  delete its block. `fyrr writer status` warns `fixed_readers_kept` and lists the source in
+  `kept_reader_sources`.
 - **With `permissions = "sync"`**, the stored rights stop granting access at the next
   commit that applies the configuration, or when a changed directory is published. A
   directory sync that finds no change leaves the published rights in effect. If you put the
   block back, the stored rights apply again until the next permissions and members reads
   replace them.
 
-The same holds when you switch a source from `sync` to `fixed`. Do not change the mode of a
-source: purge it and add it under a new `id`. If `fyrr writer status` warns
+Do not change the mode of a source: purge it and add it under a new `id`. From `sync` to
+`fixed`, the stored rights stop granting access in the same way, and `readers` applies.
+From `fixed` to `sync`, the last published `readers` apply until a complete permissions
+read is committed. **Restart `fyrr writer serve` and stop every other sync that still has
+the old file:** it could index new documents with the old `readers`. After that read,
+nobody reads a document that the read does not name. Until then the source stays in
+`kept_reader_sources`. **If its connector reads no permissions, that read never comes**
+and the old `readers` stay: purge the source. `fyrr config check` warns about such a
+connector.
+
+If `fyrr writer status` warns
 `unsynced_source_inputs`, a `sync` source was removed or switched without being retired.
 Check the sources in `unsynced_sources` ([sources](configuration.md#sources)).
+
+**A block that you deleted while fyrr 0.2.0 was running** left no published `readers` to keep.
+The documents are then open to the readers they were indexed for, also to those you removed
+from the list later, and no warning names the source. Do one of these:
+
+- Put the block back with the `readers` you want, and run `fyrr writer commit`.
+- Retire or purge the source.
+
+**A source that you switched from `fixed` to `sync` while fyrr 0.2.0 was running** has the same
+problem. Documents that its permissions reads never named are open to the readers they were
+indexed for, and no warning names the source. An upgrade alone does not close them. Purge the
+source and add it under a new `id`, or repeat the switch with every writer upgraded:
+
+1. Set `permissions = "fixed"` with the `readers` you want for now, and run
+   `fyrr writer commit`.
+2. Set `permissions = "sync"` again, and run `fyrr writer commit`.
+3. Run `fyrr writer sync SOURCE_ID --kind permissions`, then `fyrr writer commit`. From then
+   on, nobody reads a document that this read does not name.
+
+Restart a running `fyrr writer serve` after each change of the file.
 
 ## Blocked sources
 

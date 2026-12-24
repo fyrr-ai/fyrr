@@ -325,6 +325,9 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
 /// One process writes to many namespaces at once: each is created by its
 /// first write, holds only its own documents, and is written only by a key that
 /// may write it.
+/// Requests of several namespaces are written by one service, each to its own, while the file
+/// of the service loads. One that does not refuses them at once, and creates nothing; the
+/// service goes on when it loads again, and ends when it names other rights.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_writes_to_many_namespaces_from_one_process_on_storage() {
@@ -340,7 +343,7 @@ async fn identity_write_api_writes_to_many_namespaces_from_one_process_on_storag
         "white sock",
     ];
     embed(&root, &texts);
-    let writer = Writer::start(&config, &root, address).await;
+    let mut writer = Writer::start(&config, &root, address).await;
 
     // Requests for different namespaces wait for their publications together.
     let api = &writer;
@@ -403,6 +406,37 @@ async fn identity_write_api_writes_to_many_namespaces_from_one_process_on_storag
     assert_eq!(writer.post(SCOPED_KEY, "shop-e", &row).await.0, 200);
     assert_eq!(writer.post(SCOPED_KEY, "dense-fixture", &row).await.0, 403);
     assert_eq!(writer.post(WRITE_KEY, "Not_a_name", &row).await.0, 404);
+
+    // A file that does not load refuses a write at once, and a namespace it would create.
+    let created = storage(&config).with_file_name("shop-f").join("head.json");
+    let write = async |name: &str| {
+        tokio::time::timeout(Duration::from_secs(20), writer.post(WRITE_KEY, name, &row))
+            .await
+            .expect("the write is answered")
+    };
+    let unavailable = (503, json!({"error": "unavailable"}));
+    std::fs::write(&config, "[namespace").unwrap();
+    for name in ["dense-fixture", "shop-f"] {
+        assert_eq!(write(name).await, unavailable, "{name}");
+    }
+    assert!(!created.exists());
+    std::fs::write(&config, &text).unwrap();
+    for name in ["dense-fixture", "shop-f"] {
+        assert_eq!(write(name).await.0, 200, "{name}");
+    }
+    assert!(created.exists());
+    // One that names other rights refuses it too, and ends the service.
+    let readers = "name='reader'\nkey={env='FYRR_TEST_READ_KEY'}\nreaders=['usr:";
+    let text = text.replace_exactly(readers, &format!("{readers}other','usr:"), 1);
+    std::fs::write(&config, text).unwrap();
+    assert_eq!(write("dense-fixture").await, unavailable);
+    wait_until_async(
+        "the service ends",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        async || writer.child.try_wait().unwrap().ok_or(()),
+    )
+    .await;
 }
 
 #[tokio::test]

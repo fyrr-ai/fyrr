@@ -654,7 +654,15 @@ async fn settle(
                 write.answer(Err(refused));
             }
         };
-        if !ApiError::from(error).retryable() || error == WriterError::PublicationSequenceOverflow {
+        // The file is only read again when the next write comes: none waits for its repair.
+        let file = matches!(
+            error,
+            WriterError::ConfigurationInvalid | WriterError::ConfigurationChanged
+        );
+        if file
+            || !ApiError::from(error).retryable()
+            || error == WriterError::PublicationSequenceOverflow
+        {
             // The head of an earlier try may hold one that is still taken.
             refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
                 true => ApiError::OUTCOME_UNKNOWN,

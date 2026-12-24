@@ -40,10 +40,11 @@ to everybody on the list. It never asks the source who else may open a document.
 - To add or remove a reader, edit `readers`, restart a running
   `fyrr writer serve`, then run `fyrr writer commit`. No sync is needed, and the
   change covers every document of the source.
-- **Do not forget the restart.** A running service reads the file only when it starts.
+- **Do not forget the restart.** A running service reads the file only when it starts, and
+  [stops](../cli.md#serve) when the file names other readers.
 - **To stop serving the source, [retire or purge
   it](../blocked-sources.md#retiring-and-purging-sources).** Deleting its block from the
-  file is not enough: people go on reading what is indexed.
+  file is not enough: the last published `readers` go on reading what is indexed.
 
 `usr:` and `grp:` names are [reader tokens](../identity.md#reader-tokens).
 

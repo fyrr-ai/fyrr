@@ -45,7 +45,7 @@ pub(crate) struct Applied {
 pub(crate) use content_apply::{
     DeferredFiles, PreparedRows, StepState, content, content_state, verify_deferred,
 };
-pub(crate) use permissions::permissions;
+pub(crate) use permissions::{permissions, unnamed, write_permissions};
 #[cfg(test)]
 use reconcile::listing_scan;
 pub(crate) use reconcile::{part_of, reconcile};
@@ -64,8 +64,8 @@ pub(crate) use steps::{
     COLUMN_BYTES, ROW_OVERHEAD_BYTES, Steps, hold_rows, in_steps, row_size, write_rows,
 };
 #[cfg(test)]
-use verify::{PAGE_ROOTS, verified_pages};
-pub(crate) use verify::{Verified, pages, verify_publication};
+use verify::verified_pages;
+pub(crate) use verify::{PAGE_ROOTS, Verified, pages, verify_publication};
 
 #[cfg(test)]
 use arrow_array::RecordBatchIterator;

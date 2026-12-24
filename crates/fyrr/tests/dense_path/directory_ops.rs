@@ -386,6 +386,13 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
     let mut body = user("fixture@example.test");
     body[EXT] = json!({"subjects":[{"issuer":"https://issuer.one","subject":"same-subject"}]});
     body["schemas"].as_array_mut().unwrap().push(json!(EXT));
+    // A file that does not load publishes no change of the directory.
+    let text = std::fs::read_to_string(&commit).unwrap();
+    std::fs::write(&commit, "[namespace").unwrap();
+    service
+        .request(Method::POST, "/scim/v2/Users", body.clone(), None, 503)
+        .await;
+    std::fs::write(&commit, text).unwrap();
     let mut u = service
         .request(Method::POST, "/scim/v2/Users", body.clone(), None, 201)
         .await;

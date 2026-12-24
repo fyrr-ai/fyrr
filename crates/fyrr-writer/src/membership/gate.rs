@@ -96,6 +96,28 @@ pub(super) fn clearing(
     reads
 }
 
+/// The sources whose permissions `envelopes` read whole, from no cursor, each with the
+/// documents that its last such read, or a read after it, names.
+pub(crate) fn whole_permission_reads(
+    envelopes: &[PreparedEnvelope],
+) -> BTreeMap<String, BTreeSet<String>> {
+    clearing(envelopes, &|_| true)
+        .into_keys()
+        .map(|first| {
+            let source = &envelopes[first].source_id;
+            let named = (envelopes[first..].iter().filter(|e| e.source_id == *source))
+                .filter_map(|envelope| match &envelope.payload {
+                    EnvelopePayload::Permissions(payload) => Some(&payload.documents),
+                    _ => None,
+                })
+                .flatten()
+                .map(|document| document.root_id.clone())
+                .collect();
+            (source.clone(), named)
+        })
+        .collect()
+}
+
 /// The closed `gate` after a build whose reads cleared the entries of
 /// `cleared`, `running` being [`running`] now: `None` when every required read
 /// followed the copy, so the gate opens.

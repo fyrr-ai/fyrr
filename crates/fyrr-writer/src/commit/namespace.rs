@@ -118,6 +118,7 @@ async fn create_new(
     {
         return Err(WriterError::SettingsInvalid);
     }
+    crate::serve::file::unchanged()?;
     let identity = configured_identity(config, 1)?;
     let policy = PolicyArtifact {
         fixed_grants: fixed_grants(config)?,
@@ -1322,12 +1323,51 @@ pub(super) async fn clear_listings(
     Ok(true)
 }
 
-/// The configured policy, when it differs from the one published.
+/// Whether `config` synchronizes `source`, which is still served by the reader list
+/// published while it was `fixed`.
+pub(crate) fn listed(config: &Config, policy: &PolicyArtifact, source: &str) -> bool {
+    policy.fixed_grants.contains_key(source)
+        && config
+            .sources
+            .iter()
+            .any(|s| s.id == source && s.permissions == fyrr_core::config::PermissionsMode::Sync)
+}
+
+/// The [`listed`] sources whose list ends in the commit of `envelopes`, which hold a
+/// whole read of their permissions, each with the documents it names. Content that waits
+/// behind an `open` rejection of the source may be older than that read: the list stays,
+/// and the next read is whole again.
+pub(super) fn ended_lists(
+    config: &Config,
+    policy: &PolicyArtifact,
+    envelopes: &[PreparedEnvelope],
+    open: &[String],
+) -> BTreeMap<String, BTreeSet<String>> {
+    if !(config.sources.iter()).any(|source| listed(config, policy, &source.id)) {
+        return BTreeMap::new();
+    }
+    let blocked = blocked_sources(open, policy);
+    let mut ended = crate::membership::whole_permission_reads(envelopes);
+    ended.retain(|source, _| listed(config, policy, source) && !blocked.contains(source));
+    ended
+}
+
+/// The configured policy, when it differs from the one published. A source that
+/// `config` does not hold as `fixed` keeps the reader list published for it: its
+/// rows state only the readers they were indexed with. The list goes when the
+/// source is retired, or with those of `ended` ([`ended_lists`]).
 pub(super) fn configured_policy(
     config: &Config,
     current_policy: &PolicyArtifact,
+    ended: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Option<PolicyArtifact>> {
-    let source_grants = fixed_grants(config)?;
+    let mut source_grants = fixed_grants(config)?;
+    for (source, readers) in &current_policy.fixed_grants {
+        if !current_policy.retired_sources.contains_key(source) && !ended.contains_key(source) {
+            let kept = source_grants.entry(source.clone());
+            kept.or_insert_with(|| readers.clone());
+        }
+    }
     if current_policy.fixed_grants == source_grants {
         return Ok(None);
     }
@@ -1343,11 +1383,13 @@ pub(super) async fn refresh_policy(
     head: &mut ServingHead,
     current_policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
+    ended: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(bool, bool)> {
     let acl_changed = envelopes
         .iter()
         .any(|e| matches!(&e.payload,EnvelopePayload::Permissions(p) if !p.documents.is_empty()));
-    let policy_changed = if let Some(mut policy) = configured_policy(config, current_policy)? {
+    let policy_changed = if let Some(mut policy) = configured_policy(config, current_policy, ended)?
+    {
         policy.generation = head
             .policy
             .generation

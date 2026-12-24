@@ -205,6 +205,9 @@ It does everything on its own:
 `SIGINT` or `SIGTERM` stops it cleanly. It stops the workers, finishes the commit or the
 maintenance step in progress, and releases its lease.
 
+Let the service manager start it again when it exits. It stops itself when the file names
+[other rights](cli.md#serve) than it loaded.
+
 ### From cron
 
 ```

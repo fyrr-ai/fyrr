@@ -1357,8 +1357,15 @@ fn apply_mutation(
             Some(normalized)
         }
         "PUT" => {
-            let normalized = normalize(&request.body, request.users, &id)?;
+            let mut normalized = normalize(&request.body, request.users, &id)?;
             if request.users {
+                // A replacement that does not say whether the person is active
+                // leaves them as they are.
+                if let (Some(old), Some(body)) = (&old, request.body.as_object())
+                    && !body.keys().any(|key| key.eq_ignore_ascii_case("active"))
+                {
+                    normalized["active"] = old["active"].clone();
+                }
                 validate_incoming_issuers(&normalized, old.as_ref(), expected_issuer)?;
             }
             Some(normalized)
@@ -1812,6 +1819,41 @@ mod tests {
             ("userName eq alice", None),
         ] {
             assert_eq!(eq_filter(input), want, "{input}");
+        }
+    }
+
+    /// A PUT without `active` keeps the person as they are, and a new person is active.
+    #[test]
+    fn a_put_without_active_keeps_it() {
+        let mut state = ScimState::default();
+        let body = |name: &str| json!({"schemas": [USER_SCHEMA], "userName": name});
+        let mut user = changed_value(apply_mutation(
+            &mut state,
+            &post_user(body("a@example.test"), None),
+            1,
+            None,
+        ));
+        assert_eq!(user["active"], true);
+        for (revision, stated, active) in [
+            (2, None, true),
+            (3, Some(("Active", false)), false),
+            (4, None, false),
+            (5, Some(("active", true)), true),
+        ] {
+            let mut body = body(&format!("a{revision}@example.test"));
+            if let Some((key, value)) = stated {
+                body[key] = json!(value);
+            }
+            let put = Mutation {
+                users: true,
+                method: "PUT".into(),
+                id: Some(user["id"].as_str().unwrap().to_owned()),
+                version: Some(etag(&user)),
+                idempotency: None,
+                body,
+            };
+            user = changed_value(apply_mutation(&mut state, &put, revision, None));
+            assert_eq!(user["active"], active, "revision {revision}");
         }
     }
 

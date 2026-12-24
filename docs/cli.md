@@ -309,6 +309,13 @@ At the start it lists on stderr each API key that it leaves out, as
 [`writer commit`](#commit) does. Its last line of output repeats them in
 `api_keys_left_out`.
 
+**When the file names other rights,** the service stops with `configuration_changed` before
+its next publication of rights, and exits 1. Start it again, or let its supervisor do it.
+Rights are everything under `[identity]`, and the `id`, `permissions` and `readers` of each
+source. Other edits do not stop it. While the file cannot be read or parsed, commits fail
+with `configuration_invalid`, a write over HTTP gets `503` at once, and the service goes on. fyrr compares only the file of its own
+host: edit it on every host that commits.
+
 **After a killed worker** of a source with `permissions = "sync"`, the retry comes at the
 earliest a minute later. It starts with a worker that reads only the permissions and
 members. So a permissions read must fit into `--timeout` without the content.
@@ -337,6 +344,7 @@ The command prints JSON about the served version and what waits behind it:
 | `source_reads` | The age of the last permissions and members read of each source. [Alert on it](operations.md#alert-on-source-reads). |
 | `blocked_sources` | Sources that cannot go on because an internal cursor or envelope is lost or damaged. See [blocked sources](blocked-sources.md#blocked-sources). |
 | `unsynced_sources` | Sources with stored rights that the configuration has since made `fixed` or left out. Present only when there are any. See [sources](configuration.md#sources). |
+| `kept_reader_sources` | Sources that their last published `fixed` readers go on reading, although the configuration does not name those readers any more. In a copy that made such a source `sync`, nobody reads it yet. Present only when there are any. See [why](blocked-sources.md#why-deleting-the-block-is-not-enough). |
 | `retired_sources_configured` | Retired sources whose `[[sources]]` block you can [delete](blocked-sources.md#retiring-and-purging-sources). |
 | `fixed_settings_differ` | The settings of the file that have no effect, because the namespace was created with [other values](tuning.md#what-is-fixed). Present only when there are any. |
 | `warnings` | Warning codes. They never contain values from your configuration or data. |
@@ -525,19 +533,23 @@ can go on. [Backup and copy](backup.md#backup-and-copy) shows a nightly backup.
   inside it.
 - **The name and `identity.hashing_key` stay the same.** The stored hashes depend on both.
 - **Run one copy at a time** to a destination.
-- **The copy continues the source.** It has the same documents and access, and goes on from
-  the same publication and cursor sequences. You can write to it, also when the source is
+- **The copy continues the source.** It has the same documents, and goes on from the same
+  publication and cursor sequences. You can write to it, also when the source is
   frozen.
+- **`backup.toml` says who may read** the `fixed` sources, and what the stdio user and the
+  API keys may read. A source that was `fixed` and for which `backup.toml` names no `readers`
+  keeps the published ones. Set the variables of the API keys for this command: a key without its
+  variable reads nothing until a `writer commit` that has it.
 - **Some things are not copied:** the publication history, receipts, envelopes, stored
   credentials and the positions of the connectors, which read their sources from the start.
 - **Synchronized rights wait** behind a
   [recovery gate](backup.md#recovering-synchronized-rights). This applies when the source or
   `backup.toml` has `permissions = "sync"` sources or a directory. Until the rights are read
   again, the copy serves only the readers that `backup.toml` names literally for its stdio
-  user and API keys.
+  user and API keys, and of a synchronized source only one that keeps its published `readers`.
 - **Keep every source in `backup.toml`,** also the `fixed` ones. The gate also closes for a
-  source that has data in the copy and no `[[sources]]` block, and nothing can then read its
-  rights.
+  source that has data in the copy, but no published `readers` and no `[[sources]]` block, and
+  nothing can then read its rights.
 - **If the copy stops**, run the command again. It removes what is left and starts over.
   `namespace_exists` means the name is taken. Check which namespace is there.
 
@@ -603,6 +615,9 @@ other rights come from the backup.
 It prints `{"accepted":true,"rights_as_of":…,"accepted_at":…,"inputs":…}`. `rights_as_of` is
 the oldest read that the rights came from. `writer status` keeps showing it under `recovery`,
 with `copied_at` and `accepted_at`, and a copy of this namespace keeps it too.
+
+**`recovery_commit_required`** means that nothing was written, because finished reads wait for
+a commit. Run `fyrr writer commit`, then this command again.
 
 **`recovery_not_pending`** means that nothing was written, because no gate is closed. For
 `confirm --directory` it can also mean one of these:

@@ -108,7 +108,8 @@ down.
 | A person who runs their own reader over stdio | Take away their access to the bucket. fyrr cannot stop them, because they can read the bucket directly |
 
 **Always restart the writer after you edit the file,** before you run `fyrr writer commit`. A
-running `fyrr writer serve` reads the file only when it starts.
+running `fyrr writer serve` reads the file only when it starts. It stops when its file names
+[other rights](cli.md#serve), but it cannot see that you edited the file of another host.
 
 Then let every reader check at once: send it `SIGHUP`, or call
 [`POST /admin/refresh`](http-users.md#http-boundary).

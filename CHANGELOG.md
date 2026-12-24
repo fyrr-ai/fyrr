@@ -54,6 +54,22 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   characters, such as a space, as a path that DuckDB can open.
 - The help of `writer namespace copy` says what the file in `--to-config` is
   used for.
+- A `fixed` source whose `[[sources]]` block is deleted keeps the `readers` that
+  were published last. A source switched from `fixed` to `sync` keeps them until
+  a complete permissions read is committed. From then on a document that the
+  read does not name is readable by nobody. `writer status` lists the sources that
+  keep such readers in `kept_reader_sources` and warns `fixed_readers_kept`, and
+  `config check` warns about a `sync` source whose connector reads no permissions.
+- A SCIM `PUT` without `active` keeps the `active` of the person.
+- `writer namespace recovery accept-backup-rights` refuses with
+  `recovery_commit_required` while finished reads wait for a commit, reads of
+  members included.
+- `writer namespace copy` publishes the readers that the destination's file names
+  for `fixed` sources, stdio and API keys, also without a recovery gate. A source
+  that was `fixed` and for which that file names no readers keeps the published ones.
+- `writer serve` stops with `configuration_changed` when its file names other
+  rights than it loaded, instead of publishing over newer ones. While the file
+  does not load, a write is answered with `503` at once.
 
 ### Added
 
