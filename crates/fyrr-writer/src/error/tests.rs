@@ -61,6 +61,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("credential_reference_invalid", false),
         ("credential_unavailable", false),
         ("directory_endpoint_invalid", false),
+        ("directory_of_another_provider", false),
         ("directory_pull_failed", false),
         ("directory_pull_incomplete", false),
         ("directory_pull_limit", false),

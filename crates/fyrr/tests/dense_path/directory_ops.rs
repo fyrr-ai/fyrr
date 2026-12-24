@@ -221,6 +221,30 @@ async fn identity_directory_scim_a_user_s_deletion_leaves_a_group_without_member
         .request(Method::GET, &path(&large, false), Value::Null, None, 200)
         .await;
     assert_eq!(read["members"], json!([]));
+
+    // Once another provider has published its directory, a change is refused, and the
+    // answer and the log name the reason.
+    drop(service);
+    super::directory::link_account(&commit, "incremental", "u").await;
+    let service = Service::start(&commit, &root).await;
+    let before = state(&commit).await.identity;
+    let refused = service
+        .request(Method::POST, users, user("late@example.test"), None, 409)
+        .await;
+    assert_eq!(
+        (&refused["scimType"], &refused["detail"]),
+        (
+            &json!("invalidValue"),
+            &json!(
+                "The namespace holds the directory of another provider. SCIM needs a new namespace"
+            )
+        )
+    );
+    assert_eq!(state(&commit).await.identity, before);
+    drop(service);
+    let logs = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    let logged = "event=scim_failed status=409 code=directory_of_another_provider resource=users";
+    assert!(logs.contains(logged), "{logs}");
 }
 
 /// A SCIM change whose head write storage takes, but answers only after the

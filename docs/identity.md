@@ -101,7 +101,14 @@ Do not change them in place:
   `fyrr writer keys`, and people from a directory wait until the directory is published again
   with the new key. Even then, documents of `sync` sources and of the
   [write API](http-write.md) match nobody until they are written again, and a
-  sync does not write unchanged documents again. To replace the key, build a new namespace.
+  sync does not write unchanged documents again, not even with `--full`. **No command refuses
+  the new key or warns about it.**
+  - **To undo the change**, set the old value on every host, restart a running
+    `fyrr writer serve`, and run `fyrr writer commit`. If you ran `fyrr writer keys` or published
+    the directory with the new key, do that again too.
+  - **To replace the key**, build every namespace of the deployment again under a new
+    `storage.uri`, then point the readers there. In the old location, `fyrr writer keys` with the
+    new key takes the API keys away from the namespaces that still use the old one.
 - **A new `encryption_key`** makes stored snapshots unreadable for the writer. To replace
   it, [copy the namespace](backup.md#change-the-encryption-key).
 
@@ -322,7 +329,8 @@ supported.
 | Answer | What it means | What to do |
 | --- | --- | --- |
 | `400` | The request is not valid. In a `remove`, for example, `value` is an empty array, or an entry has no `value`, an empty one or one over 4,096 bytes. Nothing changed | Correct the request |
-| `409` | Another person has the same user name or address. Or the namespace holds the directory of another provider, which SCIM cannot take over | Correct the person, or use a new namespace |
+| `409` with `scimType` `uniqueness` | Another person has the same user name or address | Correct the person |
+| `409` with `scimType` `invalidValue` | The namespace holds the directory of another provider, which SCIM cannot take over. The log says `code=directory_of_another_provider` | Use a new namespace |
 | `412` | The resource changed since you read it | Read it again, then repeat with its `meta.version` |
 | `413` | The body is over 1 MiB, or the directory is over [its size](#directory-sizes) | Send less, or raise the limit |
 | `428` | `If-Match` is missing | Send it |

@@ -1048,7 +1048,10 @@ async fn build(
     let prior = crate::directory::Prior::read(config, &head).await?;
     let current = &prior.snapshot;
     if current.as_ref().is_some_and(|s| s.provider != "scim") {
-        return Err(ScimError::new(409, "invalidValue"));
+        return Err(ScimError {
+            code: Some(WriterError::DirectoryOfAnotherProvider.as_str()),
+            ..ScimError::new(409, "invalidValue")
+        });
     }
     let mut state = ScimState::load(config, current.as_ref()).await?;
     let value = match apply_mutation(

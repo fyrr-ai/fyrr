@@ -309,8 +309,9 @@ pub(crate) fn check_sources(config: &Config, discovery: &Discovery) -> Vec<Issue
 }
 
 /// What only `fyrr config check` reports: a source that its connector refuses
-/// at every sync, and one whose people nobody in the directory can match. A
-/// sync does not ask, so one such source does not stop the others.
+/// at every sync, and one whose people nobody, or only one person, in the
+/// directory can match. A sync does not ask, so one such source does not stop
+/// the others.
 pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
     let mut issues = Vec::new();
     for (index, source) in config.sources.iter().enumerate() {
@@ -360,6 +361,21 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
             issues.push(Issue::warning(
                 at("intervals.members"),
                 "not set: people who are linked through the directory find nothing in this source",
+            ));
+        }
+        // The connectors that read as an anonymous visitor (`_delegated.py`).
+        let public = match source.provider.as_str() {
+            "web" | "rss" | "mediawiki" | "discourse" => true,
+            "zendesk" => source.scope.get("ticket_ids").is_none(),
+            _ => false,
+        };
+        if sync && public && config.identity.oidc.is_some() {
+            issues.push(Issue::warning(
+                at("permissions"),
+                format!(
+                    "people who sign in cannot share its only account, \"usr:public:{}\", which a directory links to one person: use \"fixed\" for them",
+                    source.id
+                ),
             ));
         }
     }
