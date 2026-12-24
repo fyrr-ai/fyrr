@@ -55,7 +55,7 @@ Check these when you upgrade:
 - **A connector's `api_endpoint` on another machine must be HTTPS.** Until you
   correct one, `writer sync` starts no source.
 
-The [documentation](https://fyrr.ai/docs/quickstart) is rewritten for a first reading.
+The [documentation](https://fyrr.dev/docs/quickstart) is rewritten for a first reading.
 
 ### Fixed
 
