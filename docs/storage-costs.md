@@ -296,9 +296,13 @@ costs requests itself. When the cost of writing rises, look at `index_segments` 
 A document write, and `PATCH` or `DELETE` of a namespace, costs its publication and a
 check of the caller's [API key](security.md#api-keys):
 
-- **The check** reads `api-keys.json`. Requests that arrive together share a read, and a
-  process makes one at a time. Requests that come one after the other cost one `GET` each,
-  $0.0004 per 1,000 requests.
+- **Published keys.** The writer reads `api-keys.json` once at a time. Requests that
+  arrive together share a read. Requests sent one after the other with a known key
+  cost one `GET` each, $0.0004 per 1,000 requests.
+- **Unknown keys (needs v0.3.0).** All unknown keys together can start at most one
+  `GET` per second per writer process. That is at most 86,400 `GET` a day, about $0.03.
+  Up to 32 requests can wait for the next read, including one started by a known key.
+  Further requests with unknown keys get `503 busy` with `Retry-After: 1`.
 - **A `Bearer` token that does not look like an API key** is refused without a read.
 - **Batches are cheaper.** Changes in [one request](http-write.md) share the
   lease, the publication and the index update.

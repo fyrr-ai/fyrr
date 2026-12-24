@@ -456,6 +456,7 @@ impl From<fyrr_reader::ReaderError> for ApiError {
     fn from(error: fyrr_reader::ReaderError) -> Self {
         use fyrr_reader::ReaderError as R;
         match error {
+            R::Busy => Self::BUSY,
             R::Unauthorized => Self::UNAUTHORIZED,
             R::Forbidden => Self::FORBIDDEN,
             R::NamespaceLayoutOld => Self::NAMESPACE_LAYOUT_OLD,
