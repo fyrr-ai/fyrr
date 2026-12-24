@@ -1149,9 +1149,8 @@ async fn found_by(
 /// Over HTTP with API keys (#312, design r8 S/T and r2 §G3). The rows of a
 /// source `t` were written while it was fixed, so their readers are the
 /// literals `usr:alice` and `grp:staff`; the copy synchronizes `t` and a
-/// source `u`. While the gate is closed, no key reads `u`, and the reader list
-/// published for `t` holds until its permissions are read. Then no key reads
-/// it before its listing. Once `t` has read both, the permissions at the same
+/// source `u`. While the gate is closed, no key reads either source, nor `t`
+/// between its permissions and its listing. Once `t` has read both, the permissions at the same
 /// revision, its rows admit the keys that name `grp:staff` and `usr:alice`, and no key
 /// reads anything of `u`, still pending, with no error. Once `u` has read both, the
 /// keys read as on main, and `u`'s rows as its fresh permissions grant them:
@@ -1299,7 +1298,9 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
         assert_eq!(reads(to, &alice).await, staff);
         assert_eq!(reads(to, &bob).await, none);
     };
-    withheld(&to).await;
+    for key in keys {
+        assert_eq!(reads(&to, key).await, none, "{}", key.name);
+    }
     let pending = |to: &Path| -> Value {
         let output = keyed(to, &keys, &["writer", "status"]);
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["recovery"]["pending"].clone()
@@ -1351,8 +1352,9 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
     assert_eq!(reads(&to, &carol).await, staff);
 
     // A separate copy of the same backup, whose operator accepts the rights
-    // it carried (r8): the keys read as the backup granted, while the first
-    // copy keeps what its fresh reads granted.
+    // it carried (r8): the keys read `u` as the backup granted, and `t`, which
+    // carried none, still waits for its read. The first copy keeps what its
+    // fresh reads granted.
     let forced = elsewhere(&config, "forced-http", None);
     edited(&forced, &[(fixed, sync)]);
     keyed(
@@ -1368,7 +1370,7 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
     );
     keyed(&forced, &keys, &["writer", "keys"]);
     keyed(&forced, &keys, &["writer", "commit"]);
-    withheld(&forced).await;
+    assert_eq!(reads(&forced, &alice).await, none);
     keyed(
         &forced,
         &keys,
@@ -1378,12 +1380,13 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
     assert_eq!(
         reads(&forced, &alice).await,
         (
-            [1, 1, 1],
-            BTreeSet::from(["t/x".to_owned(), "u/a".to_owned(), "u/b".to_owned()])
+            [0, 1, 1],
+            BTreeSet::from(["u/a".to_owned(), "u/b".to_owned()])
         )
     );
-    assert_eq!(reads(&forced, &bob).await, none);
-    assert_eq!(reads(&forced, &carol).await, staff);
+    for key in [&bob, &carol] {
+        assert_eq!(reads(&forced, key).await, none, "{}", key.name);
+    }
     assert_eq!(reads(&to, &alice).await.0, [1, 1, 0]);
     std::fs::remove_dir_all(storage_of(&forced)).unwrap();
     std::fs::remove_dir_all(storage_of(&to)).unwrap();

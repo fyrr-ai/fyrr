@@ -172,11 +172,11 @@ write to it meanwhile.
 2. Keep `namespace.name` and the value of `identity.hashing_key`. The stored reader hashes
    are made with both, so a copy cannot have another name. Another key fails with
    `hashing_key_mismatch` and writes nothing.
-3. Keep every `[[sources]]` table, also of sources with `permissions = "fixed"`. Without its
-   table, a `fixed` source keeps the `readers` that were published last, and nothing syncs it.
-   For any other source that the file lacks, the copy waits behind the recovery gate. If the rights are
-   synchronized, also keep `identity` and the encryption key complete. [What you
-   need](#what-you-need) has the list.
+3. Keep every `[[sources]]` table, also of sources with `permissions = "fixed"`. Without
+   its table, a `fixed` source keeps the `readers` that were published last, and nothing
+   syncs it. For any other source that the file lacks, the copy waits behind the recovery
+   gate. If the rights are synchronized, also keep `identity` and the encryption key
+   complete. [What you need](#what-you-need) has the list.
 4. Run the command. Run only one copy to a destination at a time.
 5. Look at `recovery` in the output. If it is not `null`, the copy waits behind the
    [recovery gate](#recovering-synchronized-rights).
@@ -198,7 +198,7 @@ it with `backup.toml`.
 | | In the copy |
 | --- | --- |
 | Documents of the copied version | Yes |
-| Who may read them | `fixed` sources, stdio and API keys: as `backup.toml` says. A source that was `fixed` and for which it names no `readers` keeps the published ones. Synchronized rights wait behind the [recovery gate](#recovering-synchronized-rights) |
+| Who may read them | `fixed` sources, stdio and API keys: as `backup.toml` says. A `fixed` source that it does not name keeps the published `readers`. Nobody reads one that it makes `sync` until its permissions have been read. Synchronized rights wait behind the [recovery gate](#recovering-synchronized-rights) |
 | Earlier versions | No. `writer restore` reaches nothing older than the copied version |
 | Where each connector stopped reading | No. Its sources are read again from their start |
 | Credentials stored with `writer credential` | No. `credentials_not_copied` in the output counts them |

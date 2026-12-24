@@ -86,12 +86,14 @@ Without its block, a source is no longer synced, but it is not retired either:
   replace them.
 
 Do not change the mode of a source: purge it and add it under a new `id`. From `sync` to
-`fixed`, the stored rights stop granting access in the same way, and `readers` applies. From
-`fixed` to `sync`, the last published `readers` apply until a complete permissions read is
-committed. After that, nobody reads a document that the read does not name. Until then the
-source stays in `kept_reader_sources`. **If its connector reads no permissions, that read
-never comes** and the old `readers` stay: purge the source. `fyrr config check` warns about
-such a connector.
+`fixed`, the stored rights stop granting access in the same way, and `readers` applies.
+From `fixed` to `sync`, the last published `readers` apply until a complete permissions
+read is committed. **Restart `fyrr writer serve` and stop every other sync that still has
+the old file:** it could index new documents with the old `readers`. After that read,
+nobody reads a document that the read does not name. Until then the source stays in
+`kept_reader_sources`. **If its connector reads no permissions, that read never comes**
+and the old `readers` stay: purge the source. `fyrr config check` warns about such a
+connector.
 
 If `fyrr writer status` warns
 `unsynced_source_inputs`, a `sync` source was removed or switched without being retired.

@@ -1,5 +1,4 @@
-use super::namespace::configured_policy;
-use super::namespace::new_head;
+use super::namespace::{configured_policy, listed, new_head};
 use super::publication::{PublishOptions, write_manifest};
 use super::{configured_identity, rewritable_policy};
 use crate::io::remove;
@@ -700,10 +699,11 @@ fn is_pure_api_namespace(
 /// The copy is the version the source's head serves when the command starts,
 /// with the policy and identity the head names, except that the readers of
 /// `fixed` sources, stdio and API keys are those `to` names. A source that `to`
-/// does not hold as `fixed` keeps the reader list published for it, as in a
-/// commit. Lance copies that version's files. The source is only read. The copy's head is written last, so a copy
-/// that stops earlier leaves no namespace, and the next run clears what it left
-/// and starts over.
+/// does not name keeps the reader list published for it, as in a commit, and one
+/// that was `fixed` and `to` synchronizes admits nobody until its permissions are
+/// read. Lance copies that version's files. The source is only read. The copy's
+/// head is written last, so a copy that stops earlier leaves no namespace, and the
+/// next run clears what it left and starts over.
 ///
 /// A copy that carries synchronized rights, or whose configuration reads
 /// them, opens behind a recovery gate ([`inputs::recovery`]): its identity
@@ -800,11 +800,20 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         crate::secrets::check_key(from)?;
         crate::secrets::check_key(&destination)?;
     }
-    let new_policy = PolicyArtifact {
+    let mut new_policy = PolicyArtifact {
         generation: 1,
         read_only: false,
         ..configured_policy(&destination, &policy, &BTreeMap::new())?.unwrap_or(policy)
     };
+    // A source that the destination synchronizes waits for its rights like the others:
+    // its list admits nobody until a whole read of its permissions ends it.
+    for source in &destination.sources {
+        if listed(&destination, &new_policy, &source.id) {
+            new_policy
+                .fixed_grants
+                .insert(source.id.clone(), Vec::new());
+        }
+    }
     // The copy's first holder writes above every epoch the source wrote under.
     let epoch = if recovery.is_some() {
         let epoch = head
