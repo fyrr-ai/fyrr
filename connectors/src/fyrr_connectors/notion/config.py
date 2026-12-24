@@ -1,8 +1,6 @@
 """The `settings` and `scope` tables of a Notion source."""
 
-from urllib.parse import urlsplit
-
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 from ..validate import MAX_READERS
 
 
@@ -21,7 +19,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Notion API base URL; change it only for a test fake or a proxy",
         default="https://api.notion.com",
-        pattern="^https?://[^/?#]+$",
+        pattern=ORIGIN,
     )
     profiles: list[Profile] = setting(
         description="Verify each reader's access under their personal token in sync mode",
@@ -34,15 +32,6 @@ class Settings(ConfigModel):
             raise ConfigError("settings.profiles", "duplicate user ID")
         if len({self.token, *(p.token for p in self.profiles)}) != 1 + len(self.profiles):
             raise ConfigError("settings.profiles", "use a dedicated token for each account")
-        if self.profiles:
-            url = urlsplit(self.api_endpoint)
-            if (
-                not url.hostname
-                or url.username is not None
-                or "\\" in self.api_endpoint
-                or (url.scheme != "https" and url.hostname not in ("localhost", "127.0.0.1", "::1"))
-            ):
-                raise ConfigError("settings.api_endpoint", "use an HTTPS origin or loopback")
 
 
 class Scope(ConfigModel):

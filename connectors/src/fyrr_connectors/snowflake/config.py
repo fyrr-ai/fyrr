@@ -3,7 +3,7 @@
 import re
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 _NAME = r"^[A-Z_][A-Z0-9_]{0,62}$"
 
@@ -17,7 +17,7 @@ class Settings(ConfigModel):
     profiles: list[Profile] = profiles()
     api_endpoint: str = setting(
         description="Trusted Snowflake account HTTPS origin",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
     access_token: Secret = secret(description="Snowflake OAuth access token")
     warehouse: str = setting(description="Compute warehouse", pattern=_NAME)

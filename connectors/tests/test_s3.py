@@ -186,13 +186,6 @@ def test_scope_and_origin():
     for origin in ("https://user@example.com", "https://example.com/path", "https://host\n"):
         with pytest.raises(ConfigError, match="api_endpoint"):
             Settings.parse({**SETTINGS, "api_endpoint": origin})
-    with pytest.raises(ValueError, match="invalid_api_endpoint"):
-        testkit.run_sync(
-            "s3",
-            "content",
-            settings={**SETTINGS, "api_endpoint": "http://example.invalid"},
-            scope=SCOPE,
-        )
 
 
 def test_documents(s3, monkeypatch):

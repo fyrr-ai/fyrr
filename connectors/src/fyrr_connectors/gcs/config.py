@@ -4,7 +4,7 @@ import re
 
 from .._files import FileScope
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class AccessToken(Principal):
@@ -17,7 +17,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Google Cloud Storage JSON API origin",
         default="https://storage.googleapis.com",
-        pattern=r"^https?://[^/?#@\\\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

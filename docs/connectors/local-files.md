@@ -37,7 +37,7 @@ exclude = [".git/", "drafts/"]
 
 | Key | Meaning |
 | --- | --- |
-| `scope.paths` | One or more directories. With `fixed`, a path that is itself a symlink is followed, so check where it leads |
+| `scope.paths` | One or more directories. With `fixed`, a path that is itself a symlink is followed, and `fyrr config check` says where it leads |
 | `scope.include` | Patterns of files to read, by default all |
 | `scope.exclude` | Patterns of files and directories to skip, by default none. A skipped directory is not opened at all |
 | `settings.metadata` | Give each document a title and the time of its last change. Off by default |

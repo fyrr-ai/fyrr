@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use fyrr_core::config::{self, Issue, LoadedConfig, ProcessEnvironment, Severity};
+use fyrr_core::config::{
+    self, Config, Issue, LoadedConfig, PermissionsMode, ProcessEnvironment, Severity,
+};
 use fyrr_core::exit;
 
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -255,6 +257,7 @@ fn config_check(path: &Path, no_env: bool) -> ExitCode {
             "not set: a source's document without a vector of its own is refused when it is prepared",
         ));
     }
+    issues.extend(linked_paths(&loaded.config));
     if !no_env {
         issues.extend(loaded.missing_secrets(&ProcessEnvironment));
         issues.extend(loaded.api_key_secret_issues(&ProcessEnvironment));
@@ -291,6 +294,33 @@ fn config_check(path: &Path, no_env: bool) -> ExitCode {
         issues.len()
     );
     ExitCode::SUCCESS
+}
+
+/// Where a `local-files` source with fixed readers follows a symlink in `paths`:
+/// its readers see whatever the link leads to.
+fn linked_paths(config: &Config) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    for (index, source) in config.sources.iter().enumerate() {
+        if source.provider != "local-files" || source.permissions != PermissionsMode::Fixed {
+            continue;
+        }
+        let paths = source.scope.get("paths").and_then(|paths| paths.as_array());
+        for (position, path) in paths.into_iter().flatten().enumerate() {
+            // Without a trailing slash, which would name the link's target.
+            let path: PathBuf = Path::new(path.as_str().unwrap_or_default())
+                .components()
+                .collect();
+            if path.is_symlink()
+                && let Ok(target) = path.canonicalize()
+            {
+                issues.push(Issue::warning(
+                    format!("sources[{index}].scope.paths[{position}]"),
+                    format!("is a symlink: the source reads {target:?}"),
+                ));
+            }
+        }
+    }
+    issues
 }
 
 /// Validates first, then prints every effective value with its origin. Values

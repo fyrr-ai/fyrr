@@ -1,14 +1,12 @@
 """Outline API key and one collection per source."""
 
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 UUID = r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
 
 
 class Settings(ConfigModel):
-    api_endpoint: str = setting(
-        description="Outline origin without /api", pattern=r"^https?://[^/?#@\s]+$"
-    )
+    api_endpoint: str = setting(description="Outline origin without /api", pattern=ORIGIN)
     api_key: Secret = secret(
         description="Outline API key with documents.list and, for sync, documents.users access"
     )

@@ -277,13 +277,6 @@ def test_explicit_folder_and_user(monkeypatch):
     ):
         with pytest.raises(ConfigError, match="api_endpoint"):
             Settings.parse(dict(settings, api_endpoint=origin))
-    with pytest.raises(ValueError, match="invalid_api_endpoint"):
-        testkit.run_sync(
-            "nextcloud",
-            "content",
-            settings=dict(settings, api_endpoint="http://example.invalid"),
-            scope={"folder": FOLDER},
-        )
 
 
 def test_documents(dav, monkeypatch):

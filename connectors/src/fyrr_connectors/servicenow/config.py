@@ -3,7 +3,7 @@
 import re
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 SYS_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -17,7 +17,7 @@ class Settings(ConfigModel):
     profiles: list[Profile] = profiles()
     api_endpoint: str = setting(
         description="ServiceNow instance HTTPS origin without a path",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
     access_token: Secret = secret(description="ServiceNow OAuth access token")
 

@@ -1,6 +1,6 @@
 """GitHub App settings and explicit repository scope."""
 
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Settings(ConfigModel):
@@ -11,7 +11,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="REST origin; change only for a synthetic test server or trusted proxy",
         default="https://api.github.com",
-        pattern="^https?://[^/?#]+$",
+        pattern=ORIGIN,
     )
 
 

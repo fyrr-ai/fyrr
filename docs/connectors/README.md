@@ -221,7 +221,8 @@ everywhere:
   `fyrr writer serve`: it keeps the environment it started with.
 - **`settings.api_endpoint`**, where a connector has it, is the server that receives
   the requests and your credentials. For a cloud service, set it only to use a proxy or
-  a test server. **Always use HTTPS for another machine.**
+  a test server. It must be HTTPS: `config check` refuses `http://`, except for
+  `localhost`, `127.0.0.1` and `[::1]`.
 
 Gmail, Google Calendar, Google Chat and Miro have quotas for each minute and do not
 always say how long to wait. With `fixed`, the connector waits and repeats the request

@@ -4,7 +4,7 @@ import re
 
 from .._files import FileScope
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 def safe_path(path: str) -> bool:
@@ -29,7 +29,7 @@ class Settings(ConfigModel):
     profiles: list[AccessToken] = profiles()
     api_endpoint: str = setting(
         description="Azure Blob service origin for the storage account",
-        pattern=r"^https?://[^/?#@\\\s]+$",
+        pattern=ORIGIN,
     )
     access_token: Secret = secret(description="Microsoft Entra access token for Azure Storage")
 

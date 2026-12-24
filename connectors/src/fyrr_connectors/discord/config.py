@@ -2,7 +2,7 @@
 
 import re
 
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 SNOWFLAKE = r"^[1-9][0-9]{0,19}$"
 
@@ -12,7 +12,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Trusted Discord origin without the API path",
         default="https://discord.com",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
 

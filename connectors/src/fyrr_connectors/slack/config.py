@@ -3,7 +3,7 @@
 import re
 from fnmatch import fnmatchcase
 
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Settings(ConfigModel):
@@ -19,7 +19,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Slack REST origin; override only for a synthetic server or trusted proxy",
         default="https://slack.com",
-        pattern="^https?://[^/?#]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

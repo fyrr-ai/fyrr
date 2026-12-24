@@ -3,7 +3,7 @@
 from datetime import date
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 _DATE = "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
 
@@ -18,7 +18,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Trusted Zoom API origin without the version path",
         default="https://api.zoom.us",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

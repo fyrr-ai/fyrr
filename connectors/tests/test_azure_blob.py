@@ -232,13 +232,6 @@ def test_explicit_scope(azure):
     for origin in ("https://user@host", "https://host/path", "https://host?a", "https://host\n"):
         with pytest.raises(ConfigError, match="api_endpoint"):
             Settings.parse({**settings, "api_endpoint": origin})
-    with pytest.raises(ValueError, match="invalid_api_endpoint"):
-        testkit.run_sync(
-            "azure-blob",
-            "content",
-            settings={**settings, "api_endpoint": "http://example.invalid"},
-            scope=SCOPE,
-        )
 
 
 def test_documents(azure, monkeypatch):

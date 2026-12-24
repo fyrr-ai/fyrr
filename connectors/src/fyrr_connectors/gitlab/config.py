@@ -1,6 +1,6 @@
 """One GitLab project per source."""
 
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Settings(ConfigModel):
@@ -8,7 +8,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="GitLab origin without the /api/v4 path",
         default="https://gitlab.com",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

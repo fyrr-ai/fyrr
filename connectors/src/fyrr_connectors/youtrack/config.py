@@ -1,16 +1,14 @@
 """One YouTrack project per source."""
 
 from .._profiles import Token, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 DATABASE_ID = "^[0-9]{1,20}-[0-9]{1,20}$"
 
 
 class Settings(ConfigModel):
     profiles: list[Token] = profiles()
-    api_endpoint: str = setting(
-        description="YouTrack origin without the /api path", pattern=r"^https?://[^/?#@\s]+$"
-    )
+    api_endpoint: str = setting(description="YouTrack origin without the /api path", pattern=ORIGIN)
     token: Secret = secret(description="YouTrack permanent token with Read Issue access")
 
     def __post_init__(self):

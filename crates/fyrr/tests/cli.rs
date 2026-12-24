@@ -723,6 +723,35 @@ mod providers {
                 );
             }
         }
+        // A path that is a symlink stays valid; the warning says where it leads.
+        let target = sandbox.output().join("žluťoučký docs");
+        std::fs::create_dir(&target).unwrap();
+        let link = sandbox.output().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let local = format!(
+            "\n[[sources]]\nid = \"x\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:x\"]\n[sources.scope]\npaths = [\"{}\", \"{}/\"]\n",
+            target.display(),
+            link.display()
+        );
+        let path = sandbox.input("fyrr.toml", &config_with(&local));
+        let output = fyrr(
+            &[
+                "--config",
+                &config_arg(&path),
+                "config",
+                "check",
+                "--no-env",
+            ],
+            false,
+        );
+        let (_, stderr) = text(&output);
+        assert!(output.status.success(), "{stderr}");
+        let warning = format!(
+            "warning: sources[0].scope.paths[1]: is a symlink: the source reads {:?}\n",
+            target.canonicalize().unwrap()
+        );
+        assert!(stderr.contains(&warning), "{stderr}");
+        assert_eq!(stderr.matches("is a symlink").count(), 1, "{stderr}");
     }
 
     #[test]

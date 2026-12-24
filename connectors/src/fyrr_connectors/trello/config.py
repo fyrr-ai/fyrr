@@ -1,7 +1,7 @@
 """Credentials and scope for Trello."""
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Profile(Principal):
@@ -16,7 +16,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Trusted Trello API origin without the version path",
         default="https://api.trello.com",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

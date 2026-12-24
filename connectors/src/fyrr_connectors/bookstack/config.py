@@ -1,7 +1,7 @@
 """BookStack API credentials and explicit book scope."""
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Profile(Principal):
@@ -12,7 +12,7 @@ class Profile(Principal):
 class Settings(ConfigModel):
     profiles: list[Profile] = profiles()
     api_endpoint: str = setting(
-        description="BookStack origin without the /api path", pattern=r"^https?://[^/?#@\s]+$"
+        description="BookStack origin without the /api path", pattern=ORIGIN
     )
     token_id: Secret = secret(description="BookStack API token ID")
     token_secret: Secret = secret(description="BookStack API token secret")

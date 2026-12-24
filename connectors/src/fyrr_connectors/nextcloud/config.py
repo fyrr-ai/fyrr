@@ -25,7 +25,8 @@ class Settings(ConfigModel):
     profiles: list[Profile] = profiles()
     api_endpoint: str = setting(
         description="Nextcloud HTTPS origin",
-        pattern=r"^https?://(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?$",
+        pattern=r"^(?:https://(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])"
+        r"|http://(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\.0\.0\.1|\[::1\]))(?::[0-9]{1,5})?$",
     )
     username: str = setting(description="Nextcloud user ID", pattern=r"^[^:/\\]{1,255}$")
     app_password: Secret = secret(description="Nextcloud app password")
