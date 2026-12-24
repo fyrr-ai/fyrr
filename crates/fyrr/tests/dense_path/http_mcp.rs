@@ -720,7 +720,10 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
         ),
     )
     .unwrap();
-    let reader = Reader::start(&worker, &root, &issuer, 1000, 1000).await;
+    let metrics = free_address();
+    let reader = Reader::start_appended(&worker, &root, |address, base| {
+        format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\n", issuer.url)
+    }).await;
     let owner = issuer.token("subject-0", json!({}), json!({}));
     let other = issuer.token("subject-1", json!({}), json!({}));
     let listed: Value = reader
@@ -787,6 +790,16 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
             "{id}"
         );
     }
+    let scrape = reader
+        .client
+        .get(format!("http://{metrics}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(scrape.lines().any(|line| line == r#"fyrr_reader_tool_calls_total{tool="fetch",outcome="refused"} 6"#), "{scrape}");
     let theirs = reader
         .call(&other, 6, "search", json!({"query": query}))
         .await;

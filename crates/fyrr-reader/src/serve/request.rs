@@ -305,7 +305,8 @@ pub(super) async fn execute(
                 };
                 fit_search(output, max, sent)?;
                 if !matches!(job.reply, Reply::Json(_)) {
-                    *crate::sync::lock(&job.response_claims.outcome) = ToolOutcome::search(output);
+                    *crate::sync::lock(&job.response_claims.outcome) =
+                        ToolOutcome::search(output, reader.current.ranked_hits);
                 }
             }
             Answer::Aggregate(output, _) => {
@@ -352,7 +353,8 @@ pub(super) async fn execute(
                         &mut output,
                         reader.namespace.config.reader.max_response_bytes,
                     )?;
-                    *crate::sync::lock(&claims.outcome) = ToolOutcome::search(&output);
+                    *crate::sync::lock(&claims.outcome) =
+                        ToolOutcome::search(&output, reader.current.ranked_hits);
                     Ok(bytes)
                 }
                 Answer::Other(value) => serde_json::to_vec(&value).map_err(|_| StorageUnavailable),

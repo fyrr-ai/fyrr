@@ -300,10 +300,27 @@ static TOOL_CALLS: Metric = Metric::counter(
     "Reader tool calls by outcome, counting each query of a batch.",
 );
 
+pub(crate) const TOOLS: [&str; 4] = ["search", "fetch", "aggregate", "list_filters"];
+
+/// Give Prometheus a zero sample before the first call of each kind.
+pub(crate) fn init_tool_calls() {
+    for tool in TOOLS {
+        for outcome in [
+            "with_hits",
+            "without_hit",
+            "incomplete",
+            "refused",
+            "failed",
+        ] {
+            add(&TOOL_CALLS, &[("tool", tool), ("outcome", outcome)], 0);
+        }
+    }
+}
+
 /// Only a complete answer can say that a query returned no hits.
 #[derive(Clone, Copy, Default)]
 pub(crate) enum ToolOutcome {
-    /// Number of queries represented in the answer, not the number of hits.
+    /// Number of queries that found at least one match.
     Complete(u32),
     Incomplete,
     #[default]
@@ -329,22 +346,15 @@ impl ToolOutcome {
         }
     }
 
-    pub(crate) fn search(output: &fyrr_core::mcp::SearchOutput) -> Self {
-        if !output.metadata.degraded.is_empty() || output.truncated.is_some() {
+    pub(crate) fn search(output: &fyrr_core::mcp::SearchOutput, ranked_hits: Option<u32>) -> Self {
+        // With no rows to search, nothing_admitted preserves a legacy dense
+        // degradation flag on the wire even though no lane failed.
+        if output.truncated.is_some()
+            || (ranked_hits.is_some() && !output.metadata.degraded.is_empty())
+        {
             return Self::Incomplete;
         }
-        // One bit for each query in a validated batch (at most 16).
-        let mut represented = 0u32;
-        for hit in &output.hits {
-            let Some(index) = hit.query_index else {
-                return Self::Complete(1);
-            };
-            let Some(bit) = 1u32.checked_shl(index) else {
-                return Self::Incomplete;
-            };
-            represented |= bit;
-        }
-        Self::Complete(represented.count_ones())
+        Self::Complete(ranked_hits.unwrap_or_else(|| u32::from(!output.hits.is_empty())))
     }
 
     pub(crate) fn record(self, tool: &'static str, queries: usize) {

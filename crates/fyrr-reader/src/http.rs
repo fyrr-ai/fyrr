@@ -292,26 +292,29 @@ struct ToolMetric {
 impl ToolMetric {
     fn new(name: &str) -> Self {
         Self {
-            tool: match name {
-                "search" => Some("search"),
-                "fetch" => Some("fetch"),
-                "aggregate" => Some("aggregate"),
-                "list_filters" => Some("list_filters"),
-                _ => None,
-            },
+            tool: crate::metrics::TOOLS.into_iter().find(|&tool| tool == name),
             queries: 1,
             outcome: ToolOutcome::Refused,
         }
     }
 
-    fn record(self, response: &Response) {
-        let Some(tool) = self.tool else { return };
+    fn record(mut self, response: &Response) {
+        let Some(tool) = self.tool.take() else { return };
         let outcome = response
             .extensions()
             .get::<ToolOutcome>()
             .copied()
             .unwrap_or(self.outcome);
         outcome.record(tool, self.queries);
+    }
+}
+
+impl Drop for ToolMetric {
+    fn drop(&mut self) {
+        // A disconnect drops the request future before record can disarm it.
+        if let Some(tool) = self.tool {
+            ToolOutcome::Failed.record(tool, self.queries);
+        }
     }
 }
 
@@ -495,10 +498,20 @@ async fn read_call(
             read.deadline_ms,
         )
     };
-    if let Some(rmcp::model::ClientJsonRpcMessage::Request(rpc)) = &message
-        && let rmcp::model::ClientRequest::CallToolRequest(call) = &rpc.request
-    {
-        *metric = ToolMetric::new(&call.params.name);
+    if let Some(rmcp::model::ClientJsonRpcMessage::Request(rpc)) = &message {
+        use rmcp::model::ClientRequest;
+        let name = match &rpc.request {
+            ClientRequest::CallToolRequest(call) => Some(call.params.name.as_ref()),
+            // rmcp keeps a call with non-object arguments as a custom request.
+            ClientRequest::CustomRequest(call) if call.method == "tools/call" => call
+                .params
+                .as_ref()
+                .and_then(|params| params["name"].as_str()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            *metric = ToolMetric::new(name);
+        }
     }
     if let Some(parsed) = parsed {
         if let Ok(crate::serve::ToolCall::Search(args)) = &parsed {
@@ -1482,11 +1495,14 @@ pub(crate) async fn serve(
         ),
     };
     let metrics = match &h.metrics_listen {
-        Some(address) => Some(
-            crate::metrics::listen(address)
-                .await
-                .map_err(|_| TransportUnavailable)?,
-        ),
+        Some(address) => {
+            crate::metrics::init_tool_calls();
+            Some(
+                crate::metrics::listen(address)
+                    .await
+                    .map_err(|_| TransportUnavailable)?,
+            )
+        }
         None => None,
     };
     crate::metrics::set(&crate::metrics::OPEN_NAMESPACES, &[], 1);

@@ -216,9 +216,9 @@ a namespace name, an identity, a query or document text, and every label has a f
 values.
 
 - Histogram buckets are 5 ms to 120 s.
-- Counters start again at zero when the process restarts. A counter is absent until its
-  first update, so a fresh process does not serve `fyrr_reader_mirror_evictions_total` or
-  `fyrr_writer_rejected_envelopes_total`.
+- Counters start again at zero when the process restarts. Except for tool calls,
+  counters appear on their first update. A fresh process does not serve
+  `fyrr_reader_mirror_evictions_total` or `fyrr_writer_rejected_envelopes_total`.
 - The writer metrics cover only the `fyrr writer serve` process. Separate sync workers and
   CLI commands log their own failures.
 
@@ -266,6 +266,8 @@ whose search failed. The normal search of the whole index is not counted.
 The reader counts `search` (including HTTP `query`), `fetch`, `aggregate` and
 `list_filters` (MCP only). It skips MCP setup, tool lists and unknown names.
 Each query in a validated `queries` or `sub_queries` batch counts once.
+All 20 tool and outcome combinations start at zero so Prometheus can observe
+the first increase after its initial scrape.
 
 For searches per day across all readers, including unsuccessful attempts, use
 this PromQL query with a one-day step (needs v0.3.0).
@@ -274,28 +276,28 @@ this PromQL query with a one-day step (needs v0.3.0).
 sum(increase(fyrr_reader_tool_calls_total{tool="search"}[1d]))
 ```
 
-For the share of complete searches that returned no hits, use the same step.
-The numerator is zero if no reader has reported an empty result yet.
+For the share of complete searches that found no matches, use the same step.
 
 ```promql
-(sum(increase(fyrr_reader_tool_calls_total{tool="search",outcome="without_hit"}[1d])) or vector(0))
+sum(increase(fyrr_reader_tool_calls_total{tool="search",outcome="without_hit"}[1d]))
 /
 sum(increase(fyrr_reader_tool_calls_total{tool="search",outcome=~"with_hits|without_hit"}[1d]))
 ```
 
 A search can rightly find nothing. The filters or the caller's permissions may
-exclude every match. In a batch, only the query named by a returned hit's
-`query_index` gets credit for it, even when two queries found the same document.
+exclude every match. In a batch, each query that found a document counts as
+`with_hits`, even when merging the rankings removes a duplicate.
 
-- `with_hits` and `without_hit` count complete answers with and without results.
+- `with_hits` and `without_hit` count complete searches with and without matches.
   For other tools the results are documents, groups or filter values.
 - `incomplete` covers a degraded or truncated search, a changed fetch window
   or a filter list with too many values. A degraded batch counts every query
   as incomplete.
-- `refused` includes invalid arguments, denied access and rate limits. A refusal
+- `refused` includes invalid arguments, denied access and rate limits. In the
+  ChatGPT format, this includes a fetch that returns an unknown ID error. A refusal
   before the reader reads the body counts once for a known HTTP route. At that
   point the reader cannot tell which MCP tool was requested.
-- `failed` includes timeouts, cancellations and storage or embedding failures
+- `failed` includes timeouts, cancellations, disconnects and storage or embedding failures
   that prevented an answer.
 
 ### Writer metrics

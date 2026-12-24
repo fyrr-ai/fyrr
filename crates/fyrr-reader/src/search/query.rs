@@ -170,6 +170,7 @@ impl PreparedReader {
             - std::time::Duration::from_millis(50)
                 .min(deadline.saturating_duration_since(Instant::now()) / 10);
         self.current.response_claim = None;
+        self.current.ranked_hits = None;
         let outcome = self
             .search_admitted(args, embedding_deadline, telemetry)
             .await;
@@ -1615,6 +1616,12 @@ impl PreparedReader {
         {
             degraded.push(Lane::Rerank);
         }
+        self.current.ranked_hits = Some(
+            ranked_queries
+                .iter()
+                .map(|rows| u32::from(!rows.is_empty()))
+                .sum(),
+        );
         let mut selected = select_hits(ranked_queries, queries, args, output, k, max_documents);
         if defer_root {
             for hit in &mut selected {

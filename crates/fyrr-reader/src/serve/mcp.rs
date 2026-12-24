@@ -276,7 +276,15 @@ impl ServerHandler for McpService {
                     .await
                     .inspect_err(failed);
                 if format == fyrr_core::config::McpFormat::Chatgpt {
-                    chatgpt::tool_result(tool, answer, self.max_response_bytes)
+                    let result = chatgpt::tool_result(tool, answer, self.max_response_bytes);
+                    // ChatGPT refuses an empty fetch as an unknown id.
+                    if tool == "fetch" && result.is_error == Some(true) {
+                        let mut outcome = crate::sync::lock(&admitted.claims.outcome);
+                        if matches!(*outcome, crate::metrics::ToolOutcome::Complete(0)) {
+                            *outcome = crate::metrics::ToolOutcome::Refused;
+                        }
+                    }
+                    result
                 } else {
                     tool_result(answer)
                 }

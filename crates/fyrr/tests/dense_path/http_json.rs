@@ -478,7 +478,13 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
     let hidden = json!({"source_id":"incremental","root_id":format!("{namespace}-http-1")});
     let cases = [
         ("query", "search", search.clone(), 200),
-        // Both queries find the same document. Only one keeps it.
+        (
+            "query",
+            "search",
+            json!({"query":"fixture query","projects":["absent"]}),
+            200,
+        ),
+        // Both queries found the same document before deduplication.
         (
             "query",
             "search",
@@ -517,6 +523,7 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
+    let baseline = scrape_tools().await;
     for pass in 1..=2 {
         for (id, (route, tool, args, status)) in (10..).zip(&cases) {
             if pass == 1 {
@@ -535,14 +542,48 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
             ("search", "failed", 1),
             ("search", "incomplete", 1),
             ("search", "refused", 1),
-            ("search", "with_hits", 2),
+            ("search", "with_hits", 3),
             ("search", "without_hit", 1),
         ]
         .map(|(tool, outcome, count)| {
             format!(r#"{{tool="{tool}",outcome="{outcome}"}} {}"#, pass * count)
         });
-        assert_eq!(scrape_tools().await, expected);
+        let mut observed = scrape_tools().await;
+        observed.retain(|line| !line.ends_with(" 0"));
+        assert_eq!(observed, expected);
     }
+    assert_eq!(baseline.len(), 20);
+    assert!(
+        baseline.iter().all(|line| line.ends_with(" 0")),
+        "{baseline:?}"
+    );
+
+    // Disconnect while the provider holds the request. The reader must count
+    // both queries without waiting for the provider to answer.
+    use std::time::Duration;
+    let held = json!({"queries":["fixture document 2","fixture document 3"],"deadline_ms":60000});
+    root.embedding.hold();
+    tokio::select! {
+        response = post(&reader, &token, &query, &held) => panic!("unexpected response: {response:?}"),
+        () = wait_until_async("embedding held", Duration::from_secs(10), Duration::from_millis(10), async || {
+            (root.embedding.held() > 0).then_some(()).ok_or(())
+        }) => {}
+    }
+    wait_until_async(
+        "disconnected batch counted",
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        async || {
+            let lines = scrape_tools().await;
+            lines
+                .iter()
+                .any(|line| line == r#"{tool="search",outcome="failed"} 4"#)
+                .then_some(())
+                .ok_or(lines)
+        },
+    )
+    .await;
+    root.embedding.release();
     // Admission can refuse a whole batch after parsing it, before dispatch.
     let unmapped = issuer.token("unmapped", json!({}), json!({}));
     let batch = json!({"queries":["fixture query","dense-only query"]});
@@ -568,6 +609,8 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
             .status(),
         200
     );
+    let invalid = json!({"name":"search","arguments":[]});
+    reader.rpc(&token, 33, "tools/call", invalid).await;
     let subs = json!({"sub_queries":[
         {"retrieval":"lexical","query":"fixture","limit":1},
         {"retrieval":"lexical","query":"absentword","limit":1}
@@ -605,11 +648,11 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
     );
     let body = scrape.text().await.unwrap();
     for line in [
-        "fyrr_reader_http_request_duration_seconds_count{route=\"search\",code=\"200\"} 4",
+        "fyrr_reader_http_request_duration_seconds_count{route=\"search\",code=\"200\"} 5",
         r#"fyrr_reader_tool_calls_total{tool="list_filters",outcome="with_hits"} 1"#,
-        r#"fyrr_reader_tool_calls_total{tool="search",outcome="with_hits"} 5"#,
+        r#"fyrr_reader_tool_calls_total{tool="search",outcome="with_hits"} 7"#,
         r#"fyrr_reader_tool_calls_total{tool="search",outcome="without_hit"} 3"#,
-        r#"fyrr_reader_tool_calls_total{tool="search",outcome="refused"} 7"#,
+        r#"fyrr_reader_tool_calls_total{tool="search",outcome="refused"} 8"#,
         "fyrr_reader_http_request_duration_seconds_count{route=\"search\",code=\"401\"} 1",
         "fyrr_reader_open_namespaces 1",
         "# TYPE fyrr_reader_queue_wait_seconds histogram",
