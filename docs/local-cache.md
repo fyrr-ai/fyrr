@@ -51,18 +51,17 @@ changes every five seconds. New text also needs time for its embedding.
 
 ## Connect an agent
 
-Run one of these commands beside `compose.yaml` and keep the cache running.
+Keep the cache running. Choose your agent and follow **Local Compose**.
+
+[Claude Code](connect.md#claude-code) · [Codex](connect.md#codex) ·
+[Cursor](connect.md#cursor) · [VS Code](connect.md#vs-code) ·
+[Claude Desktop](connect.md#claude-desktop) · [OpenCode](connect.md#opencode)
+
 If you used the old multi-file example, update your agent command from
 `cache reader serve` to `python3 /cache reader serve`. The first run builds a
 separate index for the configured path.
 
-```sh
-codex mcp add fyrr -- docker compose --env-file "$PWD/.env" -f "$PWD/compose.yaml" exec -T fyrr python3 /cache reader serve
-# Or, for Claude Code
-claude mcp add fyrr --scope user -- docker compose --env-file "$PWD/.env" -f "$PWD/compose.yaml" exec -T fyrr python3 /cache reader serve
-```
-
-The commands contain absolute paths, so the agent can start its reader from any project.
+[Check that the agent searches](connect.md#check-that-the-agent-searches).
 Keep one MCP session open for several searches: it reuses the reader and the embeddings of
 your queries.
 
