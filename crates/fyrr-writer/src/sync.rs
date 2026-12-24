@@ -724,6 +724,9 @@ fn provider_hint(
             (true, ProviderReason::NotReadable) => Some(
                 "Access was denied, so grant the writer read access to the folders in scope.paths and their files.",
             ),
+            (true, _) if code == Some("local_files_root_empty") => Some(
+                "A folder in scope.paths is empty, so its documents stay in the index. Check that its disk is mounted and the path is right. If you emptied it on purpose, create any file in it and sync again.",
+            ),
             _ => reason.hint(),
         };
         if let Some(hint) = hint {

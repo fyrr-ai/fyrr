@@ -659,7 +659,8 @@ async fn root_uris(config: &Path) -> Vec<(String, String)> {
 /// Local files follow their configured roots (#600): adding a root moves the
 /// flat IDs to indexed ones, a reorder of equal files moves their URIs, and
 /// dropping a root back moves them to flat IDs, also over a delete still
-/// pending; a sync repeated before the commit changes nothing.
+/// pending; a sync repeated before the commit changes nothing. A root that is
+/// empty all at once keeps its documents until it holds a file.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_local_files_follow_their_configured_roots_on_storage() {
@@ -756,6 +757,32 @@ async fn incremental_local_files_follow_their_configured_roots_on_storage() {
     worker_sync(&worker, &["roots", "--kind", "content"]);
     publish(&commit);
     assert_eq!(root_uris(&worker).await, flat);
+
+    // An unmounted disk leaves an empty directory: neither read deletes anything.
+    std::fs::rename(&a, root.join("disk")).unwrap();
+    std::fs::create_dir(&a).unwrap();
+    for kind in ["content", "reconcile"] {
+        let refused = worker_command(&worker)
+            .args(["writer", "sync", "roots", "--kind", kind])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        let report: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(report["kinds"][0]["error"], "provider_failure", "{report}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains("local_files_root_empty"), "{stderr}");
+        assert!(
+            stderr.contains("its documents stay in the index"),
+            "{stderr}"
+        );
+    }
+    publish(&commit);
+    assert_eq!(root_uris(&worker).await, flat);
+    // Any file says that the directory was emptied on purpose.
+    std::fs::write(a.join(".emptied"), "").unwrap();
+    worker_sync(&worker, &["roots", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(root_uris(&worker).await, []);
 }
 
 /// A source at its row limit whose `paths` change (#600): the new IDs need

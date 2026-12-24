@@ -1,0 +1,42 @@
+# A folder that loses one file loses its document as before. One that is empty all
+# at once, like the mount point of an unmounted disk, keeps its documents.
+storage = ["local"]
+
+[fixture]
+documents = 3
+
+[[step]]
+name = "one file goes"
+files = { "sources/0.txt" = false }
+run = ["writer", "sync", "allowed"]
+
+[[step]]
+name = "its commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "the folder is empty"
+files = { "sources/1.txt" = false, "sources/2.txt" = false }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+ignore_messages = ["^warning: "]
+
+[[expect]]
+match = '^the folder is empty \| (exit: 0 -> 1$|messages: \[\] -> -$|messages\[\d\]: .*(local_files_root_empty|its documents stay in the index)|report\[0\]: .* -> .*"error": "provider_failure")'
+why = "An empty folder in scope.paths fails the read."
+
+[[expect]]
+match = '^the folder is empty \| requests? .*: \d+ -> \d+$'
+why = "The read writes no deletes, so it makes fewer requests."
+
+[[step]]
+name = "commit of the empty folder"
+host = "commit"
+run = ["writer", "commit"]
+snapshot_parts = ["rows"]
+requests = false
+
+[[expect]]
+match = '^commit of the empty folder \| (state\.rows(\.allowed/[12]\.txt)?: (\{\}|-) -> |report\[0\]: )'
+why = "Main deletes the documents that this branch keeps."

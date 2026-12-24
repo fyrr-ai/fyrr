@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.connector import Limits, SourceContext
 from fyrr_connectors.local_files import LocalFiles, LocalFilesScope, LocalFilesSettings
@@ -20,7 +22,7 @@ class Writer:
         merged = {**self.published, **self.pending}
         return {root: value[0] for root, value in merged.items() if value is not None}
 
-    def sync(
+    def connector(
         self,
         paths: list[Path],
         *,
@@ -29,8 +31,7 @@ class Writer:
         metadata: bool = False,
         markdown_sections: bool = False,
         include_documents: bool = False,
-    ) -> list[dict]:
-        """One content sync; the changes it emitted."""
+    ) -> LocalFiles:
         view = self.view()
         pages = iter([list(view.items())])
         raw_scope: dict[str, object] = {"paths": [str(path) for path in paths]}
@@ -39,7 +40,7 @@ class Writer:
             raw_scope["include"] = include
         if exclude is not None:
             raw_scope["exclude"] = exclude
-        connector = LocalFiles(
+        return LocalFiles(
             SourceContext(
                 source_id="files",
                 permissions="fixed",
@@ -53,8 +54,11 @@ class Writer:
                 next_revisions=lambda: next(pages, []),
             )
         )
+
+    def sync(self, paths: list[Path], **options) -> list[dict]:
+        """One content sync; the changes it emitted."""
         emitted = []
-        for batch in connector.content(None):
+        for batch in self.connector(paths, **options).content(None):
             for change in rows_to_json(batch.changes):
                 emitted.append(change)
                 if change["op"] == "delete":
@@ -63,6 +67,9 @@ class Writer:
                     uri = change["metadata"]["source_uri"]
                     self.pending[change["root_id"]] = (change["source_revision"], uri)
         return emitted
+
+    def listing(self, paths: list[Path]) -> list[str]:
+        return [root for part in self.connector(paths).listing(None) for root in part.root_ids]
 
     def commit(self) -> dict[str, str]:
         for root, value in self.pending.items():
@@ -127,13 +134,62 @@ def test_roots_expand_reorder_and_contract(tmp_path: Path) -> None:
     assert writer.pending == {}
 
 
+@pytest.mark.parametrize("unmounted", ["before", "during"])
+def test_an_emptied_root_keeps_its_documents(tmp_path: Path, monkeypatch, unmounted: str) -> None:
+    from fyrr_connectors import local_files
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    for root in (a, b):
+        (root / "sub").mkdir(parents=True)
+        (root / "sub" / "one.txt").write_text("one")
+        (root / "two.txt").write_text("two")
+    writer = Writer()
+    writer.sync([a, b])
+    writer.commit()
+
+    def unmount() -> None:
+        b.rename(tmp_path / "disk")
+        b.mkdir()
+
+    (a / "two.txt").unlink()
+    if unmounted == "before":
+        unmount()
+    else:
+        walk = local_files._walk
+
+        def interrupted(base, *args):
+            for path in walk(base, *args):
+                if base == b and b.joinpath("two.txt").exists():
+                    unmount()
+                yield path
+
+        monkeypatch.setattr(local_files, "_walk", interrupted)
+    for kind in (writer.sync, writer.listing):
+        with pytest.raises(ValueError, match="local_files_root_empty"):
+            kind([a, b])
+    # Another root still loses a file that is gone.
+    assert writer.pending == {"0/two.txt": None}
+    assert sorted(writer.commit()) == ["0/sub/one.txt", "1/sub/one.txt", "1/two.txt"]
+    # IDs that name no root of the new `paths` may be of the empty one.
+    with pytest.raises(ValueError, match="local_files_root_empty"):
+        writer.sync([b])
+    assert writer.pending == {}
+    # Any file lets the deletes through, also one that is no document.
+    (b / ".emptied").touch()
+    assert writer.listing([a, b]) == ["0/sub/one.txt", "1/.emptied"]
+    writer.sync([a, b])
+    assert sorted(writer.commit()) == ["0/sub/one.txt"]
+    # Without the empty root, the rest goes as before.
+    (b / ".emptied").unlink()
+    writer.sync([a])
+    assert sorted(writer.commit()) == ["sub/one.txt"]
+
+
 def test_an_entry_that_cannot_be_classified_fails_the_walk_and_deletes_nothing(
     tmp_path: Path, monkeypatch
 ) -> None:
     import errno
     import os
-
-    import pytest
 
     root = tmp_path / "root"
     (root / "sub").mkdir(parents=True)
@@ -627,8 +683,6 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
 
 
 def test_include_keeps_path_match_semantics(tmp_path: Path) -> None:
-    import pytest
-
     for rel in ("a.md", "docs/y.md", "docs/private/z.md", "team/docs/x.md"):
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -762,7 +816,6 @@ def test_markdown_heading_sections(tmp_path: Path) -> None:
 def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
     import sys
 
-    import pytest
     from documents import pdf, word
 
     writer = Writer()
@@ -806,8 +859,6 @@ def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
 
 def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch, tmp_path) -> None:
     import sys
-
-    import pytest
 
     if sys.platform != "linux":
         pytest.skip("local access checks need Linux")

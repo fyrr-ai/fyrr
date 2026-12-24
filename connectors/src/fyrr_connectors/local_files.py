@@ -418,6 +418,49 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 root = str(relative) if len(scope.paths) == 1 else f"{index}/{relative}"
                 yield _root_id(root), path
 
+    def _empty_roots(self) -> set[int]:
+        """The configured roots that hold no entry at all, or are gone. An unmounted
+        disk and a folder created for a mistyped mount look like an emptied folder."""
+        empty = set()
+        for index, directory in enumerate(self.context.scope.paths):
+            try:
+                with os.scandir(directory) as entries:
+                    if next(entries, None) is not None:
+                        continue
+            except OSError:
+                pass
+            empty.add(index)
+        return empty
+
+    def _gone(self, found: set[str], empty: set[int]) -> Iterator[str]:
+        """The live documents this walk did not find. Fails after the last one if an
+        empty root may hold others: `empty` are the roots empty before the walk, and
+        an ID that names no other root may be of any of them."""
+        if not self.context.next_revisions:
+            return
+        # A disk can also go away during the walk, which then skips its files.
+        empty = empty | self._empty_roots()
+        paths = len(self.context.scope.paths)
+        filled = {str(index) for index in range(paths) if paths > 1 and index not in empty}
+        held = False
+        while revisions := self.context.next_revisions():
+            missing = [root for root, _ in revisions if root not in found]
+            if not missing:
+                continue
+            if self.context.lookup_revisions is None:
+                raise ValueError("local_files_revision_view_unavailable")
+            # A delete still pending in the view has no revision.
+            live = self.context.lookup_revisions(missing)
+            for root in missing:
+                if live.get(root) is None:
+                    continue
+                if empty and root.split("/", 1)[0] not in filled:
+                    held = True
+                else:
+                    yield root
+        if held:
+            raise ValueError("local_files_root_empty")
+
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         batcher = ContentBatcher(self.context.limits, max_rows=256)
         yield from _scan_batches(self._content(cursor, batcher, skip_denied=False), batcher, cursor)
@@ -468,6 +511,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         # The IDs this walk found. Every other ID the revision view holds is
         # deleted, whatever form the roots gave it when it was written.
         found: set[str] = set()
+        empty = self._empty_roots()
         page: list[tuple[str, Path]] = []
         files = iter(self._files())
         while True:
@@ -555,23 +599,30 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         else None,
                     )
                 )
-        if self.context.next_revisions:
-            while revisions := self.context.next_revisions():
-                missing = [root for root, _ in revisions if root not in found]
-                if not missing:
-                    continue
-                if self.context.lookup_revisions is None:
-                    raise ValueError("local_files_revision_view_unavailable")
-                # A delete still pending in the view has no revision.
-                live = self.context.lookup_revisions(missing)
-                for root in missing:
-                    if live.get(root) is not None:
-                        yield from hand(Delete(root_id=root))
+        try:
+            for root in self._gone(found, empty):
+                yield from hand(Delete(root_id=root))
+        except ValueError:
+            # The deletes in the other roots are certain.
+            if batcher:
+                yield batch()
+            raise
         if batcher:
             yield batch()
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
-        yield from self.listing_batches(cursor, (root for root, _ in self._files()), lambda: True)
+        def walk() -> Iterator[str]:
+            found: set[str] = set()
+            empty = self._empty_roots()
+            for root, _ in self._files():
+                found.add(root)
+                yield root
+            # A complete listing deletes what it does not name.
+            if empty or self._empty_roots():
+                for _ in self._gone(found, empty):
+                    pass
+
+        yield from self.listing_batches(cursor, walk(), lambda: True)
 
     def access(self) -> dict[str, Grant]:
         settings = self.context.settings

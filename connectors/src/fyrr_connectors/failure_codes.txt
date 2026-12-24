@@ -323,6 +323,7 @@ linear_issue_team_mismatch
 linear_page_invalid
 linear_pagination_invalid
 local_files_revision_view_unavailable
+local_files_root_empty
 local_permissions_require_linux
 mediawiki_batch_invalid
 mediawiki_revision_invalid

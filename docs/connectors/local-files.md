@@ -77,10 +77,34 @@ Each file is one document. Its ID is the path within the directory, such as `ops
   for the others.
 - **A file is removed** from the index when it is deleted, emptied, excluded, no longer
   matches the patterns or becomes a symlink. The next sync finds this, and the commit after
-  it removes the document.
+  it removes the document. If nothing at all is left in the directory, see
+  [An empty directory](#an-empty-directory).
 - **An unusual path,** such as one over 512 bytes or with a control character, gets the ID
   `sha256//` with a hash.
 - **Control characters** in the text become spaces.
+
+### An empty directory
+
+When one of the `paths` is suddenly empty, the usual reason is a disk that is not mounted, or
+a mistyped mount for which Docker created a new directory. The sync therefore **deletes
+nothing from this directory**. It fails with `local_files_root_empty`, and the documents stay
+searchable. A change in the other `paths` still goes through, deletes included.
+
+- **If the files should be there,** mount the disk or correct the path. The next sync goes on.
+- **If you deleted them on purpose,** put any file in the directory, even an empty one, and
+  sync again: `touch /srv/docs/.emptied`. This also applies when you delete the last file.
+  To stop using the directory, remove it from `paths`. To stop using the source,
+  [purge it](../blocked-sources.md#retiring-and-purging-sources).
+
+fyrr checks only the directories in `paths` themselves. A directory that holds something, such
+as an empty subdirectory, counts as filled. If you mount several disks, name the mount point
+of each one in `paths`. A directory that never held a document may be empty.
+
+After you change `paths`, an old ID can fit none of the new directories. Such a document stays
+too while any of the directories is empty.
+
+With `permissions = "sync"`, a permissions run over an empty directory takes its documents
+from every reader until the files are back and the next permissions run is committed.
 
 ## PDF and Office files
 
