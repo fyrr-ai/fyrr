@@ -77,10 +77,10 @@ def fixture(work: Path, marker: str):
             token = docker("exec", container, "gitlab-rails", "runner", BOOTSTRAP)
             session.headers["PRIVATE-TOKEN"] = token.splitlines()[-1]
 
-            def api(method, path, **body):
+            def api(method, route, **body):
                 response = session.request(
                     method,
-                    url + "/api/v4/" + path,
+                    url + "/api/v4/" + route,
                     json=body or None,
                     timeout=45,
                     allow_redirects=False,

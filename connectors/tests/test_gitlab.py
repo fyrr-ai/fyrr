@@ -61,18 +61,19 @@ def server_fixture():
             result = responses.get((url.path, tuple(page)))
             if result is None:
                 return self.send_json(404, {})
-            rows, headers = result
+            status, rows, headers = result
             headers = {k: v() if callable(v) else v for k, v in headers.items() if v is not None}
-            self.send_json(200, rows() if callable(rows) else rows, headers)
+            self.send_json(status, rows() if callable(rows) else rows, headers)
 
     with Serving(Handler) as server:
         settings = {"token": {"env": "FYRR_TEST_GITLAB"}, "api_endpoint": server.endpoint}
 
-        def respond(feed, items, page=1, project=42, **headers):
+        def respond(feed, items, page=1, project=42, status=200, **headers):
             path = f"/api/v4/projects/{project}/{feed}".rstrip("/")
             if feed == "projects":
                 path = "/api/v4/groups/9/projects"
             responses[path, (str(page),) if feed else ()] = (
+                status,
                 items,
                 {"X-Page": str(page), "X-Next-Page": "", **headers},
             )
@@ -413,6 +414,34 @@ def test_partial_group_keeps_only_upserts(api):
     respond("", {"id": 201}, project=201)
     with pytest.raises(ValueError, match="gitlab_visibility_invalid"):
         next(synced(settings, known).content(cursor))
+
+
+def test_fixed_group_skips_only_disabled_feeds(api):
+    settings, respond, _, mr, calls = api
+    issues_only = {**PRIVATE, "merge_requests_access_level": "disabled"}
+    other = {"id": 43, "path_with_namespace": "group/other"}
+    respond("projects", [issues_only, other])
+    respond("", {**PRIVATE, **other, "issues_access_level": "disabled"}, project=43)
+    respond("merge_requests", {}, status=403)
+    respond("issues", {}, project=43, status=403)
+    respond("merge_requests", [{**mr, "project_id": 43, "target_project_id": 43}], project=43)
+
+    def run(kind):
+        return testkit.run_sync("gitlab", kind, settings=settings, scope=GROUP, permissions="fixed")
+
+    expected = ["gitlab:project:42:issue:7", "gitlab:project:43:merge-request:7"]
+    [batch] = run("content").record_batches
+    assert batch.column("root_id").to_pylist() == expected
+    [listing] = run("reconcile").documents
+    assert listing["body"]["complete"] and listing["body"]["root_ids"] == expected
+    assert "/api/v4/projects/42/merge_requests" not in calls
+    assert "/api/v4/projects/43/issues" not in calls
+
+    # A 403 on an enabled feed cannot prove its documents are gone.
+    respond("projects", [PRIVATE, other])
+    for kind in ("content", "reconcile"):
+        with pytest.raises(ValueError, match="http_failure"):
+            run(kind)
 
 
 def test_group_or_project_scope(api):

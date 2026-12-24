@@ -12,6 +12,7 @@ from ..validate import MAX_METADATA_VALUE_BYTES, check_text
 from .config import Scope, Settings
 
 PER_PAGE = 100
+FEEDS: tuple[str, ...] = ("issues", "merge_requests")
 FEATURES = ("issues_access_level", "repository_access_level", "merge_requests_access_level")
 
 
@@ -85,10 +86,10 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                     grants[root] = Grant(revision, readers)
             return grants
 
-    def _projects(self, client) -> Iterator[tuple[int, str]]:
+    def _projects(self, client) -> Iterator[tuple[int, str, tuple[str, ...]]]:
         scope = self.context.scope
         if scope.project_id is not None:
-            yield scope.project_id, str(scope.project_id)
+            yield scope.project_id, str(scope.project_id), FEEDS
             return
 
         self.skipped_projects = 0
@@ -109,12 +110,20 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             if self.context.permissions == "sync" and not _group_supported(client, info):
                 self.skipped_projects += 1
                 continue
-            yield project, name
+            feeds = FEEDS
+            if self.context.permissions == "fixed":
+                # GitLab can return 403 for a disabled feed. Only skip it on explicit evidence.
+                if any(f"{feed}_access_level" not in info for feed in FEEDS):
+                    info = _project(client, project)
+                feeds = tuple(
+                    feed for feed in FEEDS if info.get(f"{feed}_access_level") != "disabled"
+                )
+            yield project, name, feeds
 
     def documents(self) -> Iterator[Document]:
         with self._client() as client:
-            for project, name in self._projects(client):
-                for feed in ("issues", "merge_requests"):
+            for project, name, feeds in self._projects(client):
+                for feed in feeds:
                     path = f"/api/v4/projects/{project}/{feed}"
                     params = {"scope": "all", "order_by": "created_at", "sort": "asc"}
                     if feed == "issues":
