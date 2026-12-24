@@ -55,7 +55,7 @@ date.
 
 ### Is the writer healthy?
 
-Run `fyrr writer status`. In this shortened output, one document needs your attention:
+Run `fyrr writer status`. In this shortened JSON output, one quarantine entry needs attention.
 
 ```json
 {
@@ -74,7 +74,7 @@ Run `fyrr writer status`. In this shortened output, one document needs your atte
 | `blocked_sources` | Empty | [Recover the source](blocked-sources.md#recover-a-blocked-source) |
 | `pending_envelopes` | It does not keep growing | Check that a committer runs |
 | `source_reads` | No `age_ms` is much over the interval of that read, and none is null | Follow [Alert on source reads](#alert-on-source-reads) |
-| `quarantine` | Empty | Look at the source for invalid text, damaged files and texts over `writer.document_max_bytes`. fyrr says how many documents and why, never which |
+| `quarantine` | Empty | Look at the source for invalid text, damaged files and texts over `writer.document_max_bytes`. Count entries by source with [`writer status --sources`](cli.md#status) (needs v0.3.0) |
 | `content_sequence` | It grows after a change is committed | Look for `event=commit_failed` in the [log](#log-lines) |
 | `directory.identity_generation` | It grows after a change of users or groups | Look for `event=directory_pull_failed` in the log |
 

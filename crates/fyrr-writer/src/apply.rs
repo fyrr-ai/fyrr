@@ -9,6 +9,10 @@ mod staged;
 mod steps;
 mod verify;
 
+/// The first record of a published document, including old rows without an order.
+pub(crate) const FIRST_RECORD: &str =
+    "(record_order = 0 OR (record_order IS NULL AND record_id = concat(root_id, ':0')))";
+
 /// Content with this permission revision requires a grant for the same source revision.
 pub(crate) const REQUIRE_PROOF: &str = "fyrr:require-proof:v1";
 

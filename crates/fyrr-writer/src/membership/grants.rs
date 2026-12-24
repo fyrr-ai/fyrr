@@ -157,38 +157,35 @@ fn operator_grants(config: &Config, readers: &[String]) -> Result<BTreeSet<Strin
     Ok(tokens)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn source_grants(
+async fn member_snapshot(
     config: &Config,
-    hasher: &Hasher<'_>,
     store: &dyn ObjectStore,
     root: &Path,
     input: &IdentityInput,
-    verified: Option<PrincipalSnapshotPart>,
-    resolver: Option<&crate::directory::DirectoryResolver<'_>>,
-    grants: &mut UserTokens,
-    memberships: &mut UserTokens,
-) -> Result<()> {
-    let snapshot = match verified {
-        Some(snapshot) => snapshot,
-        None => {
-            let batch =
-                crate::io::member_batch(config, store, root, &input.object, &input.digest).await?;
-            let BatchBody::PrincipalSnapshot(snapshot) = batch.body else {
-                return Err(WriterError::MembershipSnapshotInvalid);
-            };
-            check_unique_principals(&snapshot)?;
-            snapshot
-        }
+) -> Result<PrincipalSnapshotPart> {
+    let batch = crate::io::member_batch(config, store, root, &input.object, &input.digest).await?;
+    let BatchBody::PrincipalSnapshot(snapshot) = batch.body else {
+        return Err(WriterError::MembershipSnapshotInvalid);
     };
-    let mut users = BTreeMap::new();
+    check_unique_principals(&snapshot)?;
+    Ok(snapshot)
+}
+
+/// Visit each active source account with the same person, if any, as the grant builder.
+pub(crate) fn resolve_accounts(
+    hasher: &Hasher<'_>,
+    input: &IdentityInput,
+    accounts: Vec<fyrr_core::connector::SourceUser>,
+    resolver: Option<&crate::directory::DirectoryResolver<'_>>,
+    mut visit: impl FnMut(String, Option<String>),
+) -> Result<()> {
     let mut emails: BTreeMap<String, usize> = BTreeMap::new();
-    for user in &snapshot.users {
+    for user in &accounts {
         if let Some(email) = &user.email {
             *emails.entry(email.trim().to_lowercase()).or_default() += 1;
         }
     }
-    for user in snapshot.users {
+    for user in accounts {
         if !user.active {
             continue;
         }
@@ -213,10 +210,78 @@ pub(super) async fn source_grants(
                 .map(|email| hasher.principal("key", &email.trim().to_lowercase()))
                 .transpose()?
         };
-        if let Some(key) = key {
-            users.insert(user.id, key);
-        }
+        visit(user.id, key);
     }
+    Ok(())
+}
+
+pub(crate) async fn unlinked_counts(
+    config: &Config,
+    identity: &IdentityArtifact,
+) -> Result<BTreeMap<String, usize>> {
+    let inputs = super::inputs(identity)?;
+    let (store, root) = fyrr_storage::namespace_store(config)?;
+    let directory = read_directory(
+        config,
+        store.as_ref(),
+        &root,
+        inputs,
+        &identity.hashing,
+        None,
+    )
+    .await?;
+    let active = directory
+        .iter()
+        .flat_map(|d| &d.users)
+        .filter(|u| u.active)
+        .map(|u| u.key.as_str())
+        .collect();
+    let resolver = directory
+        .as_ref()
+        .map(|d| crate::directory::DirectoryResolver::new(d, &active));
+    let hasher = Hasher::new(config);
+    let mut counts = BTreeMap::new();
+    for input in inputs.iter().filter(|i| {
+        i.kind == IdentityInputKind::Source
+            && !i.id.starts_with("permissions:")
+            && !super::unsynced(i, config)
+    }) {
+        let snapshot = member_snapshot(config, store.as_ref(), &root, input).await?;
+        let mut count = 0;
+        resolve_accounts(
+            &hasher,
+            input,
+            snapshot.users,
+            resolver.as_ref(),
+            |_, key| count += usize::from(key.is_none()),
+        )?;
+        counts.insert(input.id.clone(), count);
+    }
+    Ok(counts)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn source_grants(
+    config: &Config,
+    hasher: &Hasher<'_>,
+    store: &dyn ObjectStore,
+    root: &Path,
+    input: &IdentityInput,
+    verified: Option<PrincipalSnapshotPart>,
+    resolver: Option<&crate::directory::DirectoryResolver<'_>>,
+    grants: &mut UserTokens,
+    memberships: &mut UserTokens,
+) -> Result<()> {
+    let snapshot = match verified {
+        Some(snapshot) => snapshot,
+        None => member_snapshot(config, store, root, input).await?,
+    };
+    let mut users = BTreeMap::new();
+    resolve_accounts(hasher, input, snapshot.users, resolver, |id, key| {
+        if let Some(key) = key {
+            users.insert(id, key);
+        }
+    })?;
     let tokens = crate::apply::SourceTokens::new(config, hasher, &input.id);
     for (id, key) in &users {
         grants
