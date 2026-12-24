@@ -111,8 +111,9 @@ public_url = "https://fyrr.example.com/mcp"
 
 3. Write a first document to `namespace.name`, here `company`. **The reader needs it before
    it answers anything,** also when your program uses other namespaces. If `company` does
-   not exist, the reader exits with `storage_unavailable`. If `company` exists but nothing
-   was written to it, the reader answers `503 publication_unavailable`.
+   not exist, the reader exits with `namespace_unavailable` (before v0.3.0
+   `storage_unavailable`). If `company` exists but nothing was written to it, the reader
+   answers `503 publication_unavailable`.
 4. Start the reader with `fyrr reader serve`.
 
 **The first request for a name creates that namespace.** You can write any namespace that

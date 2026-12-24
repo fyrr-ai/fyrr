@@ -48,6 +48,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   needs a new `storage.uri`.
 - Unknown API keys trigger at most one storage read per second per writer process.
 - A slow upload no longer holds up complete writes. If a later write to the same document goes ahead, the late upload gets `503 busy` with `Retry-After: 1`.
+- A reader whose namespace does not exist reports `namespace_unavailable`
+  instead of `storage_unavailable` and says what to do. An HTTP reader that
+  waits for the first content names the namespace on stderr. The reader-only
+  build names a local storage root that does not exist.
 
 ### Added
 

@@ -468,6 +468,22 @@ fn reader_only_build_explains_the_missing_writer() {
         assert!(stderr.contains("reader-only"), "{args:?}: {stderr}");
         assert!(stderr.contains("full build"), "{args:?}: {stderr}");
     }
+    // Nor does it create the local storage root that a writer would.
+    let config = temp_config(
+        "missing-root",
+        "[namespace]\nname='notes'\n[storage]\nuri='file:///fyrr-missing-root'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\nmodel='m'\ndimensions=1024\n[identity]\nstdio_user='me'\nstdio_readers=['usr:me']\nhashing_key={env='FYRR_IDENTITY_KEY'}\n",
+    );
+    let output = common::fyrr()
+        .env("FYRR_IDENTITY_KEY", "ab".repeat(32))
+        .args(["--config", &config_arg(&config), "reader", "check"])
+        .output()
+        .unwrap();
+    let (_, stderr) = text(&output);
+    assert!(
+        stderr.contains("\"/fyrr-missing-root\" does not exist")
+            && stderr.contains("error: storage_unavailable"),
+        "{stderr}"
+    );
 }
 
 #[test]

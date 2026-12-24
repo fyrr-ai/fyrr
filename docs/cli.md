@@ -114,7 +114,8 @@ fyrr reader check && fyrr reader prewarm
 ```
 
 **`reader check`** opens the published version and prints a readiness JSON. If that fails,
-it exits 1 with a code such as `publication_unavailable`. It writes nothing to storage and
+it exits 1 with a code such as `publication_unavailable`, or `namespace_unavailable` when
+the namespace does not exist (needs v0.3.0). It writes nothing to storage and
 calls no provider. It can pass although `reader serve` refuses to start, because it does not
 check how HTTP callers sign in. To check a running HTTP reader, call `GET /readyz`.
 

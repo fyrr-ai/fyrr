@@ -190,6 +190,11 @@ impl<I: Copy + Ord, S: Snapshot> Order<I, S> {
         }
     }
 
+    /// Whether the one observation left is that the store holds no head.
+    pub(super) fn absent(&self) -> bool {
+        matches!(self.candidates.as_slice(), [(_, Candidate::Deleted)])
+    }
+
     /// How many observations are kept.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {

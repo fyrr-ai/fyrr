@@ -99,6 +99,11 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
             // Over HTTP a reader is not ready, and does not exit, until its
             // namespace has a first content publication (#926).
             Err(PublicationUnavailable) if serving_http => {
+                eprintln!(
+                    "Namespace {} has no published content yet. Until it has, this reader answers every request, also for other namespaces, with 503 publication_unavailable.",
+                    loaded.config.namespace.name
+                );
+                print_hint(PublicationUnavailable, &loaded.config);
                 return crate::http::serve_once_published(&loaded.config).await;
             }
             opened => opened?,
@@ -227,7 +232,7 @@ pub fn load(config: &Path) -> Result<LoadedConfig, ExitCode> {
         }
         return Err(ExitCode::from(exit::CONFIG));
     }
-    if let Some(issue) = fyrr_storage::local_root_not_private(&loaded.config) {
+    if let Some(issue) = fyrr_storage::local_root_refused(&loaded.config) {
         eprintln!("{issue}");
     }
     Ok(loaded)
@@ -240,11 +245,16 @@ fn finish(result: Result<()>, config: &fyrr_core::config::Config) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
-            if let Some(hint) = fyrr_storage::code_hint(error.as_str(), Some(config)) {
-                eprintln!("{hint}");
-            }
+            print_hint(error, config);
             ExitCode::from(exit::FAILURE)
         }
+    }
+}
+
+#[allow(clippy::print_stderr)]
+fn print_hint(error: ReaderError, config: &fyrr_core::config::Config) {
+    if let Some(hint) = fyrr_storage::code_hint(error.as_str(), Some(config)) {
+        eprintln!("{hint}");
     }
 }
 

@@ -180,6 +180,9 @@ configured one. It opens a namespace on the first request, with the settings tha
 namespace was published with. That request takes longer. [Prewarm](#prewarm) avoids the
 wait.
 
+**The configured namespace must have content first.** Until then the reader answers
+`503 publication_unavailable` for every namespace, also for those that have content.
+
 - **Eight places.** The reader keeps at most 8 namespaces open besides the configured
   one. For the next one it closes the namespace used least recently that serves no
   request, and waits up to 5 seconds until that one has stopped. When all of them are
@@ -506,7 +509,7 @@ Wait for the seconds in `Retry-After` first: 60 after `429` and 1 after `503`.
 | `cancelled` | `499` | The request was cancelled. The caller has normally gone. | Nothing. |
 | `busy` | `503` | The reader is at a limit, see [below](#when-the-reader-is-busy). | Wait and send it again. |
 | `authorization_unavailable` | `503` | The rights of the caller cannot be decided. | Send it again. If it stays, check the caller's account and the published identity. |
-| `publication_unavailable` | `503` | Nothing has been published yet, and the reader waits for it. `/readyz` also answers this when the last check for a new version failed. | Publish something: `fyrr writer commit`, or a first write. The reader finds it by itself. |
+| `publication_unavailable` | `503` | Nothing has been published yet in the configured namespace, and the reader waits for it. `/readyz` also answers this when the last check for a new version failed. | Publish something in that namespace: `fyrr writer commit`, or a first write. The reader finds it by itself. |
 | `storage_unavailable` | `503` | Storage cannot be read, or something inside failed that has no code here. With an API key also: no key was ever published. | Send it again. For an API key, check that [`fyrr writer keys`](identity.md#publish-the-keys) ran. The reader's log names the cause ([Monitoring](operations.md#monitoring)). |
 | `incompatible_index` | `503` | The published index does not fit this reader. | Compare the releases of writer and reader ([compatibility](upgrades.md#compatibility)). |
 

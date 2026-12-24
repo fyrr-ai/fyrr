@@ -457,9 +457,9 @@ variable for it too.
 
 | What happens | What the reader does |
 | --- | --- |
-| An HTTP reader starts before the namespace is created | Exits with `storage_unavailable`. Start it again after `writer namespace create` |
-| An HTTP reader starts before the first content is published | Answers `503 publication_unavailable`. It tries again at each check interval, or at once on `SIGHUP` |
-| The namespace is deleted while that reader waits | Exits with `storage_unavailable` |
+| A reader starts before the namespace is created | Exits with `namespace_unavailable` (needs v0.3.0; earlier versions print `storage_unavailable`). Start it again after `writer namespace create`. The reader-only build does not create a local storage root: while that directory is missing, it exits with `storage_unavailable` and names the directory |
+| An HTTP reader starts before the first content is published | Answers every request with `503 publication_unavailable`, also for other namespaces. It tries again at each check interval, or at once on `SIGHUP` |
+| The namespace is deleted while that reader waits | Exits with `namespace_unavailable` (before v0.3.0 `storage_unavailable`) |
 | The namespace is deleted while the reader serves | From its next version check on, refuses requests with `storage_unavailable`, or `authorization_unavailable` for OIDC callers |
 | It is created again with the same name in the same storage | Refuses with `authorization_unavailable` until the first new version is ready, then serves it without a restart |
 

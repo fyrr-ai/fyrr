@@ -298,6 +298,8 @@ async fn a_reader_started_before_the_first_commit_waits_for_it() {
         (status, body),
         (503, json!({"error": "publication_unavailable"}))
     );
+    let log = reader.stderr_text();
+    assert!(log.contains("Namespace dense-fixture has no"), "{log}");
     sync_texts(&config, &root, &[("kept.txt", KEPT)]);
     // The commit binds the declared key to the namespace, so it reads the key.
     with_budget_key(&config, &["writer", "commit"], &key);

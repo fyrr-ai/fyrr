@@ -357,6 +357,11 @@ impl HeadCache {
     pub(crate) fn latest_incarnation(&self) -> Option<String> {
         crate::sync::lock(&self.state).latest_incarnation.clone()
     }
+    /// Whether the reads of this cache found that there is no head, not that
+    /// storage failed. Reads no storage.
+    pub(crate) fn absent(&self) -> bool {
+        crate::sync::lock(&self.state).order.absent()
+    }
     /// The cache of a namespace that is not open, with its head, from one read;
     /// `None` when there is no head or no content.
     pub(crate) async fn first(config: &Config) -> Result<Option<Self>, StorageError> {

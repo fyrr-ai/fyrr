@@ -91,7 +91,13 @@ impl PreparedReader {
             head_cache: HeadCache::new(&config),
             config,
         });
-        let head = namespace.fresh_head().await?;
+        let head = namespace.fresh_head().await.map_err(|code| {
+            if namespace.head_cache.absent() {
+                NamespaceUnavailable
+            } else {
+                code
+            }
+        })?;
         let reader = Self::open_publication(namespace, options, head, None, None).await?;
         reader.report_cache_degradation(false);
         Ok(reader)

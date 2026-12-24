@@ -476,7 +476,7 @@ checkout.
 
 | Moment | What you see |
 | --- | --- |
-| Before `namespace create` | The reader exits with `storage_unavailable`. Kubernetes restarts it with growing pauses |
+| Before `namespace create` | The reader exits with `namespace_unavailable` (before v0.3.0 `storage_unavailable`). Kubernetes restarts it with growing pauses |
 | Before the first content is published | Every request gets `503 publication_unavailable`, also `/readyz`. The reader looks again every `reader.version_check_interval` |
 | With API keys, before `writer keys` | The reader refuses every request with an API key. Without OIDC, `/readyz` answers `503` too, so the pods do not become ready |
 | Running | A probe asks `/readyz` every 10 s. It costs no storage request |
