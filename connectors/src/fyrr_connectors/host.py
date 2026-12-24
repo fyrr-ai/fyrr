@@ -44,6 +44,8 @@ The host sends ``ready`` first; the worker then sends one request at a time:
 ``run``
     ``started``. The worker then sends ``next`` once per batch and gets a
     batch (``H``, or ``B`` and ``A``), ``done``, ``failed`` or ``oversize``.
+    ``failed`` has a ``code`` when the provider raised one of
+    `runtime.FAILURE_CODES`; a worker that does not know the member ignores it.
     While a ``next`` runs, the provider may call back: the host sends
     ``lookup_revisions`` or ``next_revisions`` and blocks for the worker's
     ``revisions`` or ``error`` reply. A worker that enforces grants bound to
@@ -331,6 +333,11 @@ class Host:
             return
         except ProtocolError:
             raise
+        except runtime.ProviderFailure as failure:
+            self._run = None
+            code = json.loads(failure.args[0]).get("code")
+            connection.send_json({"t": "failed", "code": code} if code else {"t": "failed"})
+            return
         except BaseException:
             self._run = None
             connection.send_json({"t": "failed"})

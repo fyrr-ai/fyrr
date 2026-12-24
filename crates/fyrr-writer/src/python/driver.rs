@@ -1,4 +1,5 @@
 //! One provider boundary with explicit row and diagnostic policies.
+use super::failure_code::FailureCode;
 use super::host::{Bounds, Failure, Host, Revisions, Rows};
 use crate::batch::{BatchChecker, BatchRejection, KindStats};
 use crate::worker::Diagnostic;
@@ -13,7 +14,7 @@ pub(super) enum RowPolicy {
 }
 
 pub(super) struct ErrMap<E> {
-    provider: E,
+    provider: fn(Option<FailureCode>) -> E,
     tuple: E,
     batch: E,
     pub(super) validation: fn(BatchRejection) -> E,
@@ -22,7 +23,7 @@ pub(super) struct ErrMap<E> {
 impl<E: Copy> ErrMap<E> {
     fn of(&self, failure: Failure) -> E {
         match failure {
-            Failure::Provider => self.provider,
+            Failure::Provider(code) => (self.provider)(code),
             Failure::Tuple => self.tuple,
             Failure::Batch => self.batch,
         }
@@ -31,7 +32,7 @@ impl<E: Copy> ErrMap<E> {
 
 impl ErrMap<Diagnostic> {
     pub(super) const DRY_RUN: Self = Self {
-        provider: Diagnostic::ProviderFailure,
+        provider: |code| code.map_or(Diagnostic::ProviderFailure, Diagnostic::ProviderCode),
         tuple: Diagnostic::BatchRejected,
         batch: Diagnostic::BatchRejected,
         validation: |_| Diagnostic::BatchRejected,
@@ -40,7 +41,11 @@ impl ErrMap<Diagnostic> {
 
 impl ErrMap<WriterError> {
     pub(super) const NON_CONTENT: Self = Self {
-        provider: WriterError::ProviderFailure,
+        provider: |code| {
+            code.map_or(WriterError::ProviderFailure, |code| {
+                WriterError::ProviderFailureCause(code.as_str())
+            })
+        },
         tuple: WriterError::BatchInvalid,
         batch: WriterError::BatchInvalid,
         validation: |rejection| match rejection {

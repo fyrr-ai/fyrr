@@ -665,12 +665,58 @@ mod providers {
                 "sources[0].permissions",
                 "the provider supports only these connection types: fixed",
             ),
+            (
+                "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"fixed\"\nreaders = [\"grp:x\"]\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nowners = []\n".to_owned(),
+                "sources[0].scope.owners",
+                "required with permissions = \"fixed\"",
+            ),
+            (
+                "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nshared_with_me = true\n".to_owned(),
+                "sources[0].settings.admin_email",
+                "required with permissions = \"sync\"",
+            ),
+            (
+                "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nshared_with_me = true\n".to_owned(),
+                "sources[0].scope.shared_with_me",
+                "works only with permissions = \"fixed\"",
+            ),
         ] {
             let path_file = sandbox.input("fyrr.toml", &config_with(&extra));
             let output = fyrr(&["--config", &config_arg(&path_file), "config", "check", "--no-env"], false);
             let (_, stderr) = text(&output);
             assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stderr}");
             assert!(stderr.contains(&format!("error: {path}: {message}")), "{path}: {stderr}");
+        }
+        // A directory finds nobody in a source whose people fyrr never reads.
+        let directory = "[identity.directory]\nprovider = \"snapshot\"\nsnapshot_file = \"/etc/fyrr/directory.json\"\n";
+        let members = "members = \"30m\"\n";
+        for (directory, members, warned) in [
+            (directory, "", true),
+            (directory, members, false),
+            ("", "", false),
+        ] {
+            let path = sandbox.input("fyrr.toml", &config_with(&format!(
+                "{directory}\n[[sources]]\nid = \"x\"\ntype = \"sentinel-docs\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n{members}[sources.scope]\nfixture = \"{}\"\n",
+                fixture.display()
+            )));
+            let output = fyrr(
+                &[
+                    "--config",
+                    &config_arg(&path),
+                    "config",
+                    "check",
+                    "--no-env",
+                ],
+                false,
+            );
+            let (_, stderr) = text(&output);
+            assert!(output.status.success(), "{stderr}");
+            let warning = "warning: sources[0].intervals.members: not set";
+            assert_eq!(
+                stderr.contains(warning),
+                warned,
+                "{directory}{members}: {stderr}"
+            );
         }
     }
 
@@ -826,7 +872,11 @@ mod providers {
             ("die", "the provider failed"),
             ("abort", "the provider failed"),
             ("exit", "the provider failed"),
-            ("raise", "the provider failed"),
+            ("raise", "the provider failed\n"),
+            (
+                "raise-code",
+                "the provider failed: github_rate_wait_budget\n",
+            ),
         ];
         let mut config = String::new();
         for (mode, _) in modes {

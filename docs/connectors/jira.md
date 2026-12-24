@@ -71,13 +71,14 @@ Set `jql` and leave `projects` out, for example
 `jql = "project = 10001 AND status != Closed"`. The expression must mean the same on every
 run, so the connector refuses:
 
-- `ORDER BY`, saved filters and every function, such as `now()` or `currentUser()`
-- an opening parenthesis after any word but `IN`. `status IN (Open, Done)` works,
-  `project = 10001 AND (…)` does not
-- the words `filter`, `now`, `currentUser` and `membersOf`, even inside quotes
+- `ORDER BY` and saved filters, such as `filter = 10002`
+- every function, such as `now()` or `currentUser()`
 
-`fyrr config check` does not notice such an expression. The sync fails with
-`provider_failure`. Jira reads dates in the time zone of the service account.
+You can group conditions, as in `project = 10001 AND (status = Open OR status = Done)`, and
+quoted text may hold any words.
+
+`fyrr config check` does not notice an expression that the connector refuses. The sync fails
+with `provider_failure`. Jira reads dates in the time zone of the service account.
 
 ## Documents
 
@@ -201,9 +202,7 @@ A person connects by themselves when Jira shows their e-mail address and it is i
 - **Rate limits:** up to eight issues are read at once. After Jira refuses a request, the
   connector sends one at a time for a minute.
 
-`fyrr` reports all of these errors as `provider_failure`.
-[A short script](README.md#when-a-connector-fails) shows which one it is. Only the last two
-in the table do not show there.
+A sync [names the error](README.md#when-a-connector-fails) after `provider_failure`.
 
 | Error | What it means and what to do |
 | --- | --- |

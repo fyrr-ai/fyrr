@@ -1,0 +1,28 @@
+# A connector's own error code reaches stderr. The report and the storage
+# requests of the failed read stay as they are.
+storage = ["local"]
+
+[fixture]
+documents = 1
+env = { FYRR_TEST_GDRIVE_KEY = "{}" }
+append = """
+
+[[sources]]
+id = "drive"
+type = "google-drive"
+permissions = "fixed"
+readers = ["grp:x"]
+[sources.settings]
+service_account = { env = "FYRR_TEST_GDRIVE_KEY" }
+"""
+
+[[step]]
+name = "a connector fails with a listed code"
+run = ["writer", "sync", "drive"]
+want = 1
+ignore_messages = ["^warning: "]
+
+[[expect]]
+match = '^a connector fails with a listed code \| messages(: \[\] -> -|\[[01]\]: - -> "error: source drive: (content|reconcile): provider_failure: google_drive_owners_required")$'
+why = "The connector's own code is printed for each kind that failed."
+required = true

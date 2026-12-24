@@ -115,7 +115,7 @@ of its response.
 
 | Line | What it means | What to do |
 | --- | --- | --- |
-| `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE` | The sync of one source failed. The writer tries again at `retry_at` | Look up the [code](#codes-of-a-failed-worker) |
+| `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE cause=CAUSE` | The sync of one source failed. The writer tries again at `retry_at` | Look up the [code and the cause](#codes-of-a-failed-worker), if the line has one |
 | `writer_service event=commit_failed code=CODE` | A commit round failed. What it published before the failure stays | Look up the [cause](#causes-of-a-storage-failure), if the line has one |
 | `writer_service event=maintenance_failed namespace=NAME code=CODE` | A maintenance run failed. Storage grows until one succeeds | Look up the [cause](#causes-of-a-storage-failure), if the line has one |
 | `writer_service event=directory_pull_failed code=CODE cause=CAUSE` | Users and groups could not be read | Look up the [cause](#causes-of-a-failed-directory-pull) |
@@ -132,11 +132,12 @@ of its response.
 #### Codes of a failed worker
 
 `code` is the code in the worker's report. It is `timed_out` or `worker_failure` when the
-report has none. An error inside a connector is always `provider_failure`. fyrr does not
-pass on the connector's own code, such as `github_rate_wait_budget`. To see it, follow
+report has none. An error inside a connector is always `provider_failure`. When fyrr knows
+the connector's own code, the line ends in it, for example `cause=github_rate_wait_budget`.
+The page of the connector explains the common ones. Without a cause, follow
 [When a connector fails](connectors/README.md#when-a-connector-fails).
 
-When the connector's Python process did not start, the line ends in `cause=CAUSE`. The code is
+The line also ends in a cause when the connector's Python process did not start. The code is
 `provider_failure` when this happened for one kind of read (`content`, `permissions`, `members`
 or `reconcile`), and `provider_invalid` when it happened before the first one. Run
 `fyrr config check` to diagnose the installation. The report of `fyrr writer sync` does not

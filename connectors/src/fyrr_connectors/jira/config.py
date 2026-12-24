@@ -6,6 +6,24 @@ from uuid import UUID
 
 from ..config import ConfigError, ConfigModel, Secret, secret, setting
 
+_QUOTED = re.compile(r""" "(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*' """, re.VERBOSE | re.DOTALL)
+#: What may stand before a parenthesis: a list or a group follows. After any other word it
+#: holds the arguments of a function.
+_GROUPS = frozenset(
+    ("in", "and", "or", "not", "after", "before", "by", "during", "from", "on", "to")
+)
+
+
+def _static(jql: str) -> bool:
+    """Whether the expression selects the same on every run: no function, no saved filter
+    and no order. Quoted text is a value, or the name of a field or a function."""
+    bare = _QUOTED.sub(
+        lambda text: "filter" if text[0][1:-1].strip().lower() == "filter" else '""', jql
+    )
+    return not re.search(
+        r"\border\s+by\b|\bfilter\s*(?:!?=|(?:not\s+)?in\b)", bare, re.IGNORECASE
+    ) and all(word.lower() in _GROUPS for word in re.findall(r'(\w+|"")\s*\(', bare))
+
 
 class Settings(ConfigModel):
     site_url: str = setting(description="Canonical HTTPS Jira Cloud site")
@@ -83,12 +101,7 @@ class Scope(ConfigModel):
             type(v) is not int or not 0 < v < 10**18 for v in (*self.projects, *self.issue_types)
         ) or len(set(self.projects)) != len(self.projects):
             raise ConfigError("scope.projects", "IDs must be positive and unique")
-        if (
-            len(self.jql.encode()) > 8192
-            or re.search(r"\b(order\s+by|filter|now|currentUser|membersOf)\b", self.jql, re.I)
-            or any(v.lower() != "in" for v in re.findall(r"\b([a-zA-Z_]\w*)\s*\(", self.jql))
-            or "\0" in self.jql
-        ):
+        if len(self.jql.encode()) > 8192 or "\0" in self.jql or not _static(self.jql):
             raise ConfigError(
                 "scope.jql", "must be a bounded static expression without saved filters or ordering"
             )

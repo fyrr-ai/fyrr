@@ -24,6 +24,7 @@ use crate::sync::{KindOutcome, PreparedReport};
 use crate::worker::Diagnostic;
 use host::Host;
 
+pub(crate) use failure_code::FailureCode;
 pub(crate) use host::StartError;
 pub(crate) use prepared::served_identity;
 
@@ -144,6 +145,7 @@ async fn checked_provider(
 }
 
 mod driver;
+mod failure_code;
 mod host;
 mod interpreter;
 mod ipc;
@@ -217,15 +219,13 @@ pub(crate) fn prepared_sync(
             cause: None,
         })
     });
-    let report = result
-        .unwrap_or_else(|error| PreparedReport {
-            source_id: source_id.to_owned(),
-            kinds: None,
-            error: Some(error),
-            next_due: None,
-            cause: None,
-        })
-        .with_cause();
+    let report = result.unwrap_or_else(|error| PreparedReport {
+        source_id: source_id.to_owned(),
+        kinds: None,
+        error: Some(error),
+        next_due: None,
+        cause: crate::sync::ProviderCause::of(error),
+    });
     let success = !report.failed();
     let sent = serde_json::to_vec(&report)
         .ok()

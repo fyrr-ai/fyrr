@@ -1,5 +1,4 @@
 //! Source workers run independently of the namespace commit loop.
-use crate::WriterError;
 use crate::worker::{Diagnostic, Job, Outcome, Running};
 use chrono::{DateTime, TimeDelta, Utc};
 use fyrr_core::config::{Config, SourceConfig};
@@ -214,7 +213,7 @@ fn failed_worker(
 
 /// The line of a failed worker: the service's time of the failure and the time
 /// its source is retried, both RFC 3339 in UTC, its source, its closed code
-/// and, when the provider host did not start, the closed code of why.
+/// and, when it is known why the provider failed, the closed code of that.
 fn failed_line(
     at: DateTime<Utc>,
     retry_at: DateTime<Utc>,
@@ -240,8 +239,8 @@ fn retry_delay(interval: Duration, failures: u32) -> Duration {
 }
 
 /// The closed code a failed worker of `source` reported, or else why it failed,
-/// and, for `provider_invalid` and `provider_failure` only, the cause its
-/// report gives for a provider host that did not start.
+/// and, for `provider_invalid` and `provider_failure` only, the closed cause its
+/// report gives.
 fn failure(
     source: &str,
     result: &std::io::Result<Option<Outcome>>,
@@ -249,22 +248,12 @@ fn failure(
     let Ok(Some(outcome)) = result else {
         return (Diagnostic::WorkerFailure.code(), None);
     };
-    let report = outcome
+    let failure = outcome
         .result_line()
-        .and_then(|line| crate::sync::prepared_report(source, line));
-    match report.as_ref().and_then(|report| report.failure()) {
-        Some(error) => (
-            error.as_str(),
-            report
-                .and_then(|report| report.cause)
-                .filter(|_| {
-                    matches!(
-                        error,
-                        WriterError::ProviderInvalid | WriterError::ProviderFailure
-                    )
-                })
-                .map(|cause| cause.code()),
-        ),
+        .and_then(|line| crate::sync::prepared_report(source, line))
+        .and_then(|report| report.failure());
+    match failure {
+        Some((error, cause)) => (error.as_str(), cause.map(|cause| cause.as_str())),
         None => (
             outcome
                 .failure()
@@ -307,7 +296,7 @@ mod tests {
         );
         let kind = |error: &str, cause: &str| {
             format!(
-                r#"{{"kinds":[{{"kind":"content","error":"{error}","paid_calls":0,"provider_calls":0,"reserved_microusd":0}}]{cause}}}"#
+                r#"{{"kinds":[{{"kind":"content","error":"{error}","paid_calls":0,"provider_calls":0,"reserved_microusd":0{cause}}}]}}"#
             )
         };
         let at = chrono::DateTime::from_timestamp(0, 0).unwrap();
@@ -330,7 +319,14 @@ mod tests {
                 exited(&kind("provider_failure", r#","cause":"protocol_mismatch""#)),
                 "code=provider_failure cause=protocol_mismatch",
             ),
-            // Only a closed start code is logged, never a report's text.
+            (
+                exited(&kind(
+                    "provider_failure",
+                    r#","cause":"github_rate_wait_budget""#,
+                )),
+                "code=provider_failure cause=github_rate_wait_budget",
+            ),
+            // Only a closed code is logged, never a report's text.
             (
                 exited(&kind(
                     "provider_failure",
@@ -342,7 +338,7 @@ mod tests {
                 exited(&kind("scratch_unavailable", "")),
                 "code=scratch_unavailable",
             ),
-            // A start cause names only a provider host that did not start.
+            // A cause names only a failure of the provider.
             (
                 exited(&kind(
                     "storage_unavailable",

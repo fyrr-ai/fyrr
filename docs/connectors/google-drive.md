@@ -157,13 +157,12 @@ Drive to read.
   Above that, the members run fails with `google_drive_group_too_large`. Splitting the
   source does not help.
 
-`fyrr` reports all of these errors as `provider_failure`.
-[A short script](README.md#when-a-connector-fails) shows which one it is.
+A sync [names the error](README.md#when-a-connector-fails) after `provider_failure`.
 
 | Error | What it means and what to do |
 | --- | --- |
-| `google_drive_admin_email_required` | `sync` needs `admin_email` |
-| `google_drive_owners_required` | `fixed` needs `owners` |
+| `google_drive_admin_email_required` | `sync` needs `admin_email`. `fyrr config check` finds it |
+| `google_drive_owners_required` | `fixed` needs `owners`. `fyrr config check` finds it |
 | `google_drive_shared_with_me_requires_fixed_permissions` | `shared_with_me` works only with `fixed`. Google does not show reliably who else may open such a file |
 | `google_drive_file_changed` | A file changed while it was downloaded. The next run reads it again |
 | `google_drive_cursor_too_large` | The source follows too many people and drives. Split it into several with different `owners` |

@@ -224,9 +224,9 @@ class InvalidConnector(Connector):
 
 
 class FailingSettings(ConfigModel):
-    mode: Literal["raise", "abort", "exit", "hang", "print", "memory", "die", "heal-once"] = (
-        setting(description="How the provider fails.")
-    )
+    mode: Literal[
+        "raise", "raise-code", "abort", "exit", "hang", "print", "memory", "die", "heal-once"
+    ] = setting(description="How the provider fails.")
 
 
 class FailingConnector(Connector):
@@ -256,6 +256,8 @@ class FailingConnector(Connector):
                 mode = "raise"
         if mode == "raise":
             raise ValueError(f"cannot parse document {marker}")
+        if mode == "raise-code":
+            raise ValueError("github_rate_wait_budget")
         if mode == "abort":
             os.abort()
         if mode == "exit":

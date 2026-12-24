@@ -148,8 +148,7 @@ With `fixed`, the connector asks GitHub about no person.
 
 Above a limit, the run fails: nothing is left out silently.
 
-`fyrr` reports all of these errors as `provider_failure`.
-[A short script](README.md#when-a-connector-fails) shows which one it is.
+A sync [names the error](README.md#when-a-connector-fails) after `provider_failure`.
 
 | Error | What it means and what to do |
 | --- | --- |

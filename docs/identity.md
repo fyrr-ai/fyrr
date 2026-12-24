@@ -439,7 +439,7 @@ How links behave:
 - A link that names two people grants nobody.
 - A link wins over the match by verified corporate e-mail.
 - **The source needs `intervals.members`.** Without it, people who are linked through a
-  directory find nothing, and `config check` does not warn
+  directory find nothing, and `config check` warns
   ([sources](configuration.md#sources)).
 
 ### Directory sizes

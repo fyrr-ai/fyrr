@@ -698,6 +698,8 @@ These are the differences from running it yourself:
 - **There is no stdin, stdout or stderr.** Nothing that you print is shown.
 - **Time and memory are limited**, by `--timeout` and by
   `writer.worker_memory_max_bytes`, which counts for your process alone.
+- **Your error codes stay hidden.** fyrr shows only the codes of the bundled connectors,
+  from a list that is built into it.
 - **"The provider failed"** is the message for an exception, and also when the process
   ends: a crash, `os._exit()` or no memory left. fyrr itself goes on.
 - **A failed lookup fails the run.** If fyrr cannot answer `lookup_revisions` or
