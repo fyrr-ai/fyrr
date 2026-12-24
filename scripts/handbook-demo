@@ -3,6 +3,11 @@
 set -euo pipefail
 
 project=${COMPOSE_PROJECT_NAME:-fyrr-local-cache}
+if ! docker compose -p "$project" exec -T fyrr python3 /cache health >/dev/null; then
+  echo "The sample cache is not ready. Run docker compose -p '$project' up --wait beside compose.yaml." >&2
+  exit 1
+fi
+
 config=$(jq -nc --arg project "$project" '{
   mcpServers: {fyrr: {
     command: "docker",
@@ -20,10 +25,22 @@ printf '%s\n\n' "$question"
 claude -p --no-session-persistence --strict-mcp-config --mcp-config "$config" --tools "" \
   --allowedTools mcp__fyrr__search mcp__fyrr__fetch \
   --verbose --output-format stream-json -- "$question" |
-  jq --unbuffered -r '
-    if .type == "assistant" then
-      .message.content[] | select(.type == "tool_use") |
-      .name + (if .input.root_id then "  " + .input.root_id else "" end)
-    elif .type == "result" then
-      "\n" + .result
-    else empty end'
+  jq --unbuffered -nr '
+    def events:
+      inputs | if .type == "assistant" or .type == "user" then .message.content[] else . end;
+    foreach (events, null) as $event ({};
+      if $event.type == "tool_use" and $event.name == "mcp__fyrr__search" then
+        .searches[$event.id] = true
+      elif $event.type == "tool_result" and .searches[$event.tool_use_id]
+           and ($event.is_error | not) and ($event.content | length > 0) then
+        .searched = true
+      elif $event.type == "result" and ($event.is_error | not) then
+        .answer = $event.result
+      else . end;
+      if $event.type == "tool_use" then
+        $event.name + (if $event.input.root_id then "  " + $event.input.root_id else "" end)
+      elif $event == null then
+        if .searched | not then error("Claude Code did not complete a successful fyrr search")
+        elif .answer | length == 0 then error("Claude Code did not return an answer")
+        else "\n" + .answer end
+      else empty end)'

@@ -43,7 +43,7 @@
     "total_bytes": 666937319
   },
   "memory": {
-    "method": "docker compose stats --no-stream after the handbook search returned all four files and the reader exited. Idle snapshot, not peak memory.",
+    "method": "docker compose stats --no-stream after the handbook search returned all four files. The idle snapshot excludes the exited reader. Docker counts active file cache and subtracts inactive file cache on this Linux host.",
     "fyrr_mib": 157.2,
     "embeddings_mib": 82.06,
     "total_mib": 239.26

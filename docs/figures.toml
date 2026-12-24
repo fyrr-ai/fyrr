@@ -39,6 +39,8 @@ corpus = "benchmark.documents"
 
 [results."site/data/compare-results.json".values]
 documents = "benchmark.documents"
+searchable = "systems[id=fyrr,variant=default].metrics.ingest_searchable_docs.value"
+submitted = "systems[id=fyrr,variant=default].metrics.ingest_submitted_docs.value"
 repeat_p50 = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.value"
 repeat_p95 = "systems[id=fyrr,variant=default].metrics.warm_c1_p95_ms.value"
 searches = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.n"
@@ -78,8 +80,8 @@ values = ["idle", "documents"]
 [[figure]]
 doc = "README.md"
 results = "site/data/compare-results.json"
-text = "{} documents on local storage"
-values = ["documents"]
+text = "{} of {} submitted documents searchable"
+values = ["searchable", "submitted"]
 
 [[figure]]
 doc = "README.md"

@@ -122,8 +122,9 @@ when the writer is offline.
 ## How fast and accurate was search?
 
 In [our own EnterpriseRAG-Bench run](site/data/compare-results.json) on
-17 November 2026, fyrr 0.1.0 searched 20,000 documents on local storage with
-one client. Median latency was 15 ms for a repeated search and 263 ms for a
+17 November 2026, fyrr 0.1.0 made 19,999 of 20,000 submitted documents searchable
+and rejected one. We used local storage and one client.
+Median latency was 15 ms for a repeated search and 263 ms for a
 first search including the wait for the embedding service. We measured
 94.8% recall@10 over 235 questions. See the [protocol and comparison](https://fyrr.dev/compare).
 
