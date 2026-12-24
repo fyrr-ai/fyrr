@@ -27,13 +27,15 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
     root.embedding
         .insert_both("fixture document 0 normalized tail", vector);
     // Exercise URI decoding all the way through control storage, Lance and
-    // mirror cache keys, rather than testing only paths without spaces.
+    // mirror cache keys, also of characters that an object path would encode:
+    // a space, `%`, `#`, `~`, and an accent composed and decomposed.
     let text = std::fs::read_to_string(&config).unwrap();
     let text = text
         .lines()
         .map(|line| {
             if let Some(uri) = line.strip_prefix("uri = \"file://") {
-                format!("uri = \"file://{}%20storage\"", uri.trim_end_matches('"'))
+                let uri = uri.trim_end_matches('"');
+                format!("uri = \"file://{uri}%20%25%23~%C3%A9e%CC%81storage\"")
             } else {
                 line.to_owned()
             }

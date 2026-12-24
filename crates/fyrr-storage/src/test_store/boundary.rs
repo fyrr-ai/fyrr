@@ -31,7 +31,7 @@ impl From<ObjectMeta> for Metadata {
 impl From<Metadata> for ObjectMeta {
     fn from(meta: Metadata) -> Self {
         Self {
-            location: Path::from(meta.location),
+            location: Path::parse(meta.location).expect("a listed path"),
             last_modified: meta.last_modified,
             size: meta.size,
             e_tag: meta.e_tag,

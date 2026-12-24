@@ -1035,10 +1035,7 @@ async fn fetch_artifact_bytes(
     pointer: &GenerationPointer,
 ) -> Result<axum::body::Bytes, StorageError> {
     store
-        .get(&object_store::path::Path::from(format!(
-            "{root}/{}",
-            pointer.object
-        )))
+        .get(&fyrr_storage::object_path(root, &pointer.object))
         .await
         .map_err(|_| StorageError::StorageUnavailable)?
         .bytes()

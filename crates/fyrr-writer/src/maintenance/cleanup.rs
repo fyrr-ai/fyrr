@@ -307,7 +307,7 @@ pub(super) async fn superseded_history(
             .chain([&head.policy, &head.identity])
             .map(|pointer| {
                 fyrr_storage::relative_path(
-                    &Path::from(format!("{root}/{}", pointer.object)),
+                    &fyrr_storage::object_path(&root, &pointer.object),
                     &root,
                 )
             }),
@@ -540,7 +540,7 @@ pub(super) async fn superseded_inputs(
             fyrr_reader::artifact(config, store.as_ref(), &root, &began.incarnation, pointer)
                 .await?;
         for input in crate::membership::referenced(&identity)? {
-            let path = Path::from(format!("{root}/{}", input.object));
+            let path = fyrr_storage::object_path(&root, &input.object);
             if named.insert(key(&path)) && states && input.kind == IdentityInputKind::Directory {
                 let read = crate::secrets::read(
                     config,
@@ -562,7 +562,7 @@ pub(super) async fn superseded_inputs(
                 named.extend(
                     snapshot
                         .state
-                        .map(|state| key(&Path::from(format!("{root}/{}", state.object)))),
+                        .map(|state| key(&fyrr_storage::object_path(&root, &state.object))),
                 );
             }
         }
@@ -606,7 +606,7 @@ pub(super) async fn delete_inputs(
     }
     let deadline = StepDeadline::start(config);
     let (store, root, durability) = fyrr_storage::cleanup_namespace_store(config)?;
-    let objects = futures::stream::iter(keys).map(|key| Ok(Path::from(format!("{root}/{key}"))));
+    let objects = futures::stream::iter(keys).map(|key| Ok(fyrr_storage::object_path(&root, &key)));
     let mut deleted = 0;
     let outcome = match delete_each(
         config,
@@ -738,7 +738,7 @@ pub(super) async fn cleanup_versions(
         if staging.is_some_and(|(_, digits)| digits.bytes().all(|byte| byte.is_ascii_digit())) {
             continue;
         }
-        let path = Path::from(candidate.path);
+        let path = Path::parse(candidate.path).map_err(|_| WriterError::VersionCleanupFailed)?;
         let relative = path.prefix_match(&dataset_root).map_or_else(
             || path.to_string(),
             |p| {
@@ -789,7 +789,7 @@ pub(super) async fn cleanup_versions(
             }
             let paths = chunk[..chunk.len().min(remaining)]
                 .iter()
-                .map(|relative| Path::from(format!("{dataset_root}/{relative}")));
+                .map(|relative| fyrr_storage::object_path(&dataset_root, relative));
             removed += crate::io::delete_all(store.as_ref(), paths).await?;
         }
         Ok(())

@@ -323,10 +323,13 @@ async fn held(
 }
 
 fn credential_path(root: &Path, name: &str) -> Path {
-    Path::from(format!(
-        "{root}/credentials/{}.json",
-        &fyrr_reader::embedding::digest(name.as_bytes())[7..]
-    ))
+    fyrr_storage::object_path(
+        root,
+        &format!(
+            "credentials/{}.json",
+            &fyrr_reader::embedding::digest(name.as_bytes())[7..]
+        ),
+    )
 }
 pub(crate) async fn credential_put(
     config: &Config,

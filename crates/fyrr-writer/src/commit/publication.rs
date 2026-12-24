@@ -388,7 +388,7 @@ pub(crate) async fn write_manifest(
     let manifest_path = format!("publications/{publication_id}.json");
     put_immutable(
         store.as_ref(),
-        &Path::from(format!("{root}/{manifest_path}")),
+        &fyrr_storage::object_path(&root, &manifest_path),
         &manifest,
     )
     .await?;
@@ -445,7 +445,7 @@ pub(crate) async fn previous_manifest(
         Some(
             fyrr_storage::read_contract::<ContentManifest>(
                 store,
-                &Path::from(format!("{root}/{}", pointer.manifest)),
+                &fyrr_storage::object_path(root, &pointer.manifest),
             )
             .await?,
         )
@@ -646,7 +646,7 @@ async fn file_inventory(
     let native_root = &dataset_root;
     for (path, read) in crate::io::bounded(unknown, |path| async move {
         let (digest, size) =
-            crate::prepare::streamed_digest(store, &Path::from(format!("{native_root}/{path}")))
+            crate::prepare::streamed_digest(store, &fyrr_storage::object_path(native_root, &path))
                 .await
                 .map_err(|_| WriterError::FileInventoryUnavailable)?;
         fyrr_reader::metrics::add(&crate::telemetry::FILE_READ_BACKS, &[], 1);

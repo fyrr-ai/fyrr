@@ -2289,8 +2289,7 @@ impl MirrorStore {
     /// Whether a complete copy of `file` is here: filling it verifies the
     /// copy and downloads nothing.
     fn holds(&self, prefix: &str, root: &str, file: &fyrr_core::envelope::FileRef) -> bool {
-        let path = Path::from(format!("{root}/{}", file.path));
-        self.resolve_blob(prefix, path.as_ref())
+        self.resolve_blob(prefix, &format!("{root}/{}", file.path))
             .is_some_and(|blob| blob.whole().symlink_metadata().is_ok())
     }
     /// `prewarm` that reserves each missing file's room before any request,
@@ -2327,7 +2326,8 @@ impl MirrorStore {
         file: &fyrr_core::envelope::FileRef,
         evict: bool,
     ) -> Result<(), ReaderError> {
-        let path = Path::from(format!("{root}/{}", file.path));
+        // `root` is the text of an object path: `Path::from` would encode it again.
+        let path = Path::parse(format!("{root}/{}", file.path)).map_err(|_| StorageUnavailable)?;
         let result = store
             .fill(&path, file.size_bytes, &file.digest, evict)
             .await

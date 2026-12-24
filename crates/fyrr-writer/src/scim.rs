@@ -7,7 +7,6 @@ use fyrr_core::{
     publication::ServingHead,
 };
 use fyrr_storage::{Hasher, namespace_store};
-use object_store::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -740,7 +739,7 @@ impl ScimState {
         let state: Self = crate::secrets::read_json(
             config,
             store.as_ref(),
-            &Path::from(format!("{root}/{}", pointer.object)),
+            &fyrr_storage::object_path(&root, &pointer.object),
             crate::secrets::DIRECTORY_READ_MAX,
         )
         .await?;
@@ -1096,7 +1095,7 @@ async fn build(
         crate::secrets::put_plaintext(
             config,
             store.as_ref(),
-            &Path::from(format!("{root}/{object}")),
+            &fyrr_storage::object_path(&root, &object),
             &bytes,
             config.identity.max_state_bytes.as_u64(),
         )
@@ -1460,6 +1459,7 @@ fn apply_mutation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object_store::path::Path;
 
     /// A user's deletion leaves a group without members as it was, and a
     /// state that an earlier release stored with `"members": null` in such a

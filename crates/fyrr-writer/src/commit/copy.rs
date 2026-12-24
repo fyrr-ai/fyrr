@@ -1029,7 +1029,7 @@ async fn whole(manifest: &ContentManifest, store: &dyn ObjectStore, root: &Path)
     crate::io::bounded(
         manifest.files.iter().filter(|file| named(&file.path)),
         |file| {
-            let location = Path::from(format!("{dataset_root}/{}", file.path));
+            let location = fyrr_storage::object_path(&dataset_root, &file.path);
             async move {
                 match store.head(&location).await {
                     Ok(meta) if meta.size == file.size_bytes => Ok(()),
@@ -1102,7 +1102,7 @@ async fn write_cursors(
             state.completed_generation = state.rejection_generation;
         }
         prepared.push((
-            Path::from(format!("{root}/{relative}")),
+            fyrr_storage::object_path(root, &relative),
             write_contract(&state),
         ));
     }

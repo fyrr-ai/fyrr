@@ -13,7 +13,7 @@ use fyrr_storage::{namespace_store, pinned};
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
 use lance::table::format::IndexMetadata;
-use object_store::{ObjectStore, ObjectStoreExt, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Publishes the version of a retained publication again: a plain Lance restore
@@ -76,7 +76,7 @@ pub(super) async fn manifest_missing(config: &Config, head: &ServingHead) -> Res
     };
     let (store, root) = namespace_store(config)?;
     match store
-        .head(&Path::from(format!("{root}/{}", pointer.manifest)))
+        .head(&fyrr_storage::object_path(&root, &pointer.manifest))
         .await
     {
         Ok(_) => Ok(false),
@@ -417,6 +417,7 @@ pub(super) async fn restore_held(
 mod tests {
     use super::*;
     use fyrr_core::envelope::FileRef;
+    use object_store::path::Path;
 
     /// A version that keeps an index Lance names no files of is not whole, even
     /// with every file its publication lists in storage, or with no publication
