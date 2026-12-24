@@ -66,6 +66,11 @@ impl VersionChecks {
         matches!(self.activity, Activity::Dormant | Activity::Waking(_))
     }
 
+    /// Neither asleep nor after a gap: only strong reads wait for a check.
+    pub(super) fn steady(&self) -> bool {
+        !self.dormant() && self.stalled.is_none()
+    }
+
     fn idle_at(&self) -> Option<Instant> {
         (self.activity == Activity::Active).then_some(self.last_request + self.interval)
     }

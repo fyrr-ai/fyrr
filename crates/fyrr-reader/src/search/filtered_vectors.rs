@@ -414,11 +414,19 @@ impl PreparedReader {
         if let Some(original) = residual
             && clustered(self.selected_rows(), batch_rows)
             && let Some(predicate) = scan.get_expr_filter()?
-            && let Some(_mask) = self
+        {
+            if self.current.early {
+                // Others are refused for that memory. The request takes it
+                // when it runs after its version check.
+                return Err(lance_core::Error::not_supported("an early search"));
+            }
+            let Some(_mask) = self
                 .namespace
                 .budget
                 .try_claim(row_masks::memory_bound(self.selected_rows()) as u64)
-        {
+            else {
+                return collect_plan(plan, options()).await;
+            };
             let mut selected = self.dataset.scan();
             selected
                 .project(&["root_id", "vector"])?

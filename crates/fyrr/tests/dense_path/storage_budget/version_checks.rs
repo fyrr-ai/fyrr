@@ -1,6 +1,7 @@
 //! The version check of a running reader: readiness, strong and cached reads,
 //! revokes, failed checks and readers stopped past a check.
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 /// `/readyz` answers from what the version checks hold: probes read no
 /// storage. It answers not-ready after a check that failed, here one that
@@ -344,32 +345,46 @@ const STRONG_HEAD_READS: usize = 1;
 
 /// A `strong` read of the HTTP JSON route reads the head after it arrived: one
 /// request when the head has not moved, the new publication when it has, and
-/// a retryable refusal, never the held view, when the head cannot be read.
+/// a retryable refusal, never the held view, when the head cannot be read. It
+/// searches the held view while the head read waits, and that answer leaves
+/// only if the head still names the same version and rights.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
-    let (config, root, text, namespace, key) = keyed("readers=['usr:budget']");
+    let (config, root, text, namespace, key) = keyed("readers=['grp:allow']");
 
     let seen = Seen::default();
-    let unreadable = Arc::new(AtomicBool::new(false));
+    let [unreadable, held]: [Arc<AtomicBool>; 2] = Default::default();
+    let searches = Arc::new(AtomicUsize::new(0));
     let hook: BoundaryHook = {
         let (observe, unreadable) = (seen.hook(), unreadable.clone());
+        let (held, searches) = (held.clone(), searches.clone());
         Arc::new(move |request, body, after| {
+            if !after && request.starts_with("AUTHORIZE ") {
+                searches.fetch_add(1, Ordering::SeqCst);
+            }
             let head = request
                 .lines()
                 .next()
                 .is_some_and(|line| line.starts_with("GET ") && line.contains("/head.json "));
-            observe(request, body, after)
-                || (!after && head && unreadable.load(std::sync::atomic::Ordering::SeqCst))
+            let refused = observe(request, body, after);
+            // Not for good: a failed assertion leaves it held.
+            let entered = std::time::Instant::now();
+            while !after
+                && head
+                && held.load(Ordering::SeqCst)
+                && entered.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            refused || (!after && head && unreadable.load(Ordering::SeqCst))
         })
     };
-    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
+    // Only a search that calls no provider runs before its check has ended.
+    let plain = text.replace_exactly("reader_live = true", "reader_live = false", 1);
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &plain, hook);
     let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
-    let ask = |consistency: Option<&str>| {
-        let mut body = json!({"query":"ledger"});
-        if let Some(level) = consistency {
-            body["consistency"] = json!(level);
-        }
+    let post = |body: Value| {
         let request = reader
             .client
             .post(format!("{}/v1/namespaces/{namespace}/query", reader.base))
@@ -384,6 +399,13 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
                 retry,
             )
         }
+    };
+    let ask = |consistency: Option<&str>| {
+        let mut body = json!({"query":"ledger"});
+        if let Some(level) = consistency {
+            body["consistency"] = json!(level);
+        }
+        post(body)
     };
     let publication = |body: &Value| {
         body["metadata"]["publication_id"]
@@ -400,9 +422,36 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
             .collect();
         (heads, others)
     };
+    // A strong read whose check waits for the head, and the search it runs.
+    let ask_held = || {
+        searches.store(0, Ordering::SeqCst);
+        held.store(true, Ordering::SeqCst);
+        tokio::spawn(ask(Some("strong")))
+    };
+    let searched = async || {
+        wait_until_async(
+            "a strong read searches while its check runs",
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            async || {
+                let searched = searches.load(Ordering::SeqCst) > 0;
+                searched.then_some(()).ok_or("no search")
+            },
+        )
+        .await;
+    };
+    // Lets that check read the head. Nothing was answered until then.
+    let checked = async |mut answer: tokio::task::JoinHandle<_>| {
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut answer).await;
+        assert!(early.is_err(), "answered before its check: {early:?}");
+        held.store(false, Ordering::SeqCst);
+        answer.await.unwrap()
+    };
+    let hits = |body: &Value| body["hits"].as_array().unwrap().len();
 
     let (status, body, _) = ask(None).await;
     assert_eq!(status, 200, "{body}");
+    assert_eq!(hits(&body), 1, "{body}");
     let first = publication(&body);
     // A value that is no level is refused before anything is read.
     let (status, body, _) = ask(Some("eventual")).await;
@@ -437,20 +486,74 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
     );
     within("a strong read", (heads, others), 0, STRONG_HEAD_READS);
 
-    // A write acknowledged before the request: the held view lacks it, a strong read has it.
+    // The same with the head read held: one search, one head read.
+    let mark = seen.len();
+    let answer = ask_held();
+    searched().await;
+    let (status, body, _) = checked(answer).await;
+    assert_eq!((status, hits(&body)), (200, 1), "{body}");
+    assert_eq!(publication(&body), first);
+    assert_eq!(searches.load(Ordering::SeqCst), 1);
+    within("a strong read", phase(mark), 0, STRONG_HEAD_READS);
+
+    // A check that fails refuses the read, whatever its search found.
+    let answer = ask_held();
+    searched().await;
+    unreadable.store(true, Ordering::SeqCst);
+    let (status, body, _) = checked(answer).await;
+    assert_eq!(
+        (status, body),
+        (503, json!({"error":"storage_unavailable"}))
+    );
+    unreadable.store(false, Ordering::SeqCst);
+    assert_eq!(ask(Some("strong")).await.0, 200);
+
+    // A search that fails before its check has ended answers nothing: the
+    // request runs again and gets the error a cached one gets.
+    let mut body = json!({"query":"ledger","filter":{"field":"nope","op":"eq","value":1}});
+    let cached = post(body.clone()).await;
+    assert_eq!(cached.0, 400, "{cached:?}");
+    searches.store(0, Ordering::SeqCst);
+    body["consistency"] = json!("strong");
+    assert_eq!(post(body).await, cached);
+    assert_eq!(searches.load(Ordering::SeqCst), 2);
+
+    // An identity committed alone, after the search and before the check reads
+    // the head: the held head names the old identity, and a strong read is
+    // admitted on the head it reads, which names the new one.
+    let answer = ask_held();
+    searched().await;
+    std::fs::write(
+        &config,
+        text.replace_exactly("readers=['grp:allow']", "readers=['usr:budget']", 1),
+    )
+    .unwrap();
+    with_budget_key(&config, &["writer", "commit"], &key);
+    let (status, body, _) = checked(answer).await;
+    assert_eq!((status, hits(&body)), (200, 0), "{body}");
+    assert_eq!(publication(&body), first);
+    let mark = seen.len();
+    let (status, body, _) = ask(Some("strong")).await;
+    assert_eq!(status, 200, "{body}");
+    within("a strong read", phase(mark), 0, STRONG_HEAD_READS);
+
+    // A write acknowledged after the search and before the check reads the
+    // head: the held view lacks it, a strong read has it.
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
+    let answer = ask_held();
+    searched().await;
     with_budget_key(&config, &["writer", "commit"], &key);
     let second = super::hosts::publication(&config).await.1.publication_id;
     assert_ne!(second, first);
     let (status, body, _) = ask(Some("cached")).await;
     assert_eq!(status, 200);
     assert_eq!(publication(&body), first, "the held view is not refreshed");
-    let (status, body, _) = ask(Some("strong")).await;
+    let (status, body, _) = checked(answer).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(publication(&body), second);
 
     // Losing storage leaves a young copy usable until a check fails.
-    unreadable.store(true, std::sync::atomic::Ordering::SeqCst);
+    unreadable.store(true, Ordering::SeqCst);
     let mark = seen.len();
     let (status, body, _) = ask(Some("cached")).await;
     assert_eq!(status, 200, "{body}");
@@ -467,31 +570,12 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
         (status, body),
         (503, json!({"error":"storage_unavailable"}))
     );
-    unreadable.store(false, std::sync::atomic::Ordering::SeqCst);
+    unreadable.store(false, Ordering::SeqCst);
     let (status, body, _) = ask(Some("strong")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(publication(&body), second);
 
-    // An identity committed alone: the held head names the old identity, and
-    // a strong read is admitted on the head it reads, which names the new one.
-    std::fs::write(
-        &config,
-        text.replace_exactly(
-            "readers=['usr:budget']",
-            "readers=['usr:budget', 'grp:budget']",
-            1,
-        ),
-    )
-    .unwrap();
-    with_budget_key(&config, &["writer", "commit"], &key);
-    let (status, body, _) = ask(Some("strong")).await;
-    assert_eq!(status, 200, "{body}");
-    let mark = seen.len();
-    let (status, body, _) = ask(Some("strong")).await;
-    assert_eq!(status, 200, "{body}");
-    within("a strong read", phase(mark), 0, STRONG_HEAD_READS);
-
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
     reader.stop().await;
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -644,7 +728,9 @@ async fn a_cached_read_waits_behind_an_earlier_strong_one() {
     let (gate, hook) = super::boundary::RequestGate::new(move |request, _, after| {
         !after && request.contains("/head.json ") && toggle.load(Ordering::SeqCst)
     });
-    let text = text.replace_exactly("[reader]", "[reader]\nconcurrency=1", 1);
+    let text = text
+        .replace_exactly("[reader]", "[reader]\nconcurrency=1", 1)
+        .replace_exactly("reader_live = true", "reader_live = false", 1);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
     let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     let ask = |level: &str| {

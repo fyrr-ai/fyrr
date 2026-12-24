@@ -34,6 +34,7 @@ async fn submit(
             access: RequestAccess::Stdio,
             response_claims,
             strong: false,
+            early: None,
             queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             timing: RequestTiming {
                 arrived: now,
@@ -438,6 +439,7 @@ fn job_of(
         access: RequestAccess::Authenticated(subject.clone()),
         response_claims: Arc::default(),
         strong: false,
+        early: None,
         queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         timing: RequestTiming {
             arrived: now,
