@@ -751,8 +751,8 @@ Over HTTP, a request can fail before it reaches a tool: at authentication, or at
 size or connection limit. The answer is then an HTTP status with the body
 `{"error":"<code>"}`, not a tool result.
 
-- `rate_limited` appears only as HTTP 429. It also applies to API keys and to cancellation
-  notices.
+- `rate_limited` appears only as HTTP 429. It also applies to API keys, cancellation
+  notices and the [reader-wide limit](reader-writer.md#request-limits) (needs v0.3.0).
 - If the reader has no room for a new rate counter, it returns `503 busy`.
 
 ### Which argument failed

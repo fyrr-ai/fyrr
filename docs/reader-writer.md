@@ -173,7 +173,7 @@ sends none. Clients see the text, so do not put a secret into it.
 | `public_read` | `false` | Lets anybody query the configured namespace without signing in. See [public queries](#public-queries). |
 | `operator_credential` | absent | `{ env = "VAR" }`: the credential for `POST /admin/refresh`. Absent, the route answers 404, and the reader still finds new versions with its version check. |
 | `user_requests_per_minute` | `120` | At least 1 request a minute for each user. See [request limits](#request-limits). |
-| `group_requests_per_minute` | `120` | At least 1 request a minute for each published group, counted over its members. |
+| `group_requests_per_minute` | absent | Optional shared allowance for each published group, at least 1 request a minute (needs v0.3.0 for the new default). |
 | `metrics_listen` | absent | Socket address (`IP:port`) of an extra listener for `GET /metrics`, see [metrics](operations.md#metrics). **It has no authentication:** bind it to a loopback or private address. |
 
 `operator_credential` is separate from OIDC access tokens and API keys.
@@ -207,7 +207,30 @@ and data must both belong to an open namespace that only the write API fills
   share one allowance.
 - **An API key** counts as one user. It has one allowance for `/mcp` and the `/v1/` routes of
   every namespace.
-- Cancellations do not count.
+- **A group** shares an allowance only if you set `group_requests_per_minute`
+  (needs v0.3.0). Each request by a member counts against every published group
+  they belong to. This includes groups from sources, such as a whole Slack
+  workspace or Google Drive domain. A higher group default would still make
+  everyone in the company share one quota as the company grows. Earlier
+  versions default to 120 per group.
+- **One reader process** admits up to 1,200 requests per minute across all
+  namespaces, including public queries, namespace listings and MCP (needs v0.3.0).
+  Raising either configured limit above 1,200 raises this ceiling to the larger
+  value so a single user, key or group can still use its allowance.
+- Cancellations and operator refreshes have separate limits. Probes and metadata
+  requests do not spend a search allowance.
+
+Each counter starts a fixed 60-second window on its first request. The reader
+can accept the whole allowance in a burst. Across a reset, up to 2,399 requests
+can fall in a single minute at the defaults, one less than twice the ceiling.
+Restarting the process clears its counters. A request to a named namespace
+spends the reader and caller allowances before opening it, even if a later
+group check refuses it.
+
+On `429 rate_limited`, check stderr for `telemetry rate_limited limit=`
+(needs v0.3.0). The value is `user`, `key`, `group` or `reader`, or `control`
+for a cancellation and `refresh` for an operator refresh. The reader logs
+no caller or group name.
 
 ## `[writer]`
 

@@ -1,5 +1,6 @@
 //! Request rate limits: per user, group and API key, and for control traffic.
 use super::*;
+use crate::auth::AuthenticatedSubject;
 
 const MAX_CONTROL_KEYS: usize = 1024;
 const MAX_CONTROL_REQUESTS_PER_MINUTE: u32 = 30;
@@ -45,49 +46,66 @@ impl ControlLimits {
             .subjects
             .or_insert(subject.to_owned(), Instant::now(), 0);
         if *count >= MAX_CONTROL_REQUESTS_PER_MINUTE {
-            return Err(RateLimited);
+            return Err(rate_limited("control"));
         }
         *count += 1;
         Ok(())
     }
 }
 
-/// Namespace routes charge the key before opening a namespace. On MCP
-/// the key, principal and groups spend their allowances together.
+pub(super) fn rate_limited(kind: &'static str) -> ReaderError {
+    crate::telemetry::emit(format_args!("telemetry rate_limited limit={kind}"));
+    RateLimited
+}
+
+fn reader_limit(state: &HttpState) -> (String, u32) {
+    ("reader".into(), state.http().reader_requests_per_minute())
+}
+
+/// MCP spends the key and reader allowances here, together with the
+/// principal and any configured groups. Named routes already spent them.
 #[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
 pub(super) async fn count_principal(
     state: &HttpState,
     deadline: tokio::time::Instant,
-    api_key: Option<&str>,
+    mcp: Option<&AuthenticatedSubject>,
     principal: String,
     groups: Vec<String>,
 ) -> Result<(), Response> {
     let h = state.http();
-    // Admission bounds the keys of a subject by `identity.max_tokens_per_user`.
-    let mut keys = vec![(format!("user:{principal}"), h.user_requests_per_minute)];
-    keys.extend(api_key.map(|id| subject_limit(state, id)));
-    keys.extend(
-        groups
-            .into_iter()
-            .map(|g| (format!("group:{g}"), h.group_requests_per_minute)),
-    );
+    let mut keys = Vec::new();
+    if let Some(hash) = mcp.and_then(AuthenticatedSubject::api_key_hash) {
+        keys.push((format!("key:{hash}"), h.user_requests_per_minute));
+    }
+    keys.push((format!("user:{principal}"), h.user_requests_per_minute));
+    if let Some(cap) = h.group_requests_per_minute {
+        keys.extend(groups.into_iter().map(|g| (format!("group:{g}"), cap)));
+    }
+    if mcp.is_some() {
+        keys.push(reader_limit(state));
+    }
     let mut limits = timeout_at(deadline, state.limits.lock()).await?;
-    // `charge` refuses only with `RateLimited` or `Busy`,
-    // which `refusal` answers alike for every caller.
     charge(&mut limits, keys).map_err(|code| refusal(state, false, code))
 }
 
-fn subject_limit(state: &HttpState, id: &str) -> (String, u32) {
-    (
-        format!("subject:{id}"),
-        state.http().user_requests_per_minute,
-    )
-}
-
-/// Count the deployment-wide API key hash or OIDC subject before opening.
-pub(super) async fn spend(state: &HttpState, id: &str) -> Result<(), ReaderError> {
+/// Count the deployment-wide API key, OIDC subject or public caller before
+/// opening a namespace, including routes that never bind a principal.
+pub(super) async fn spend(state: &HttpState, subject: Option<&AuthenticatedSubject>) -> Result<()> {
+    let key = match subject {
+        Some(subject) => match subject.api_key_hash() {
+            Some(hash) => format!("key:{hash}"),
+            None => format!("subject:{}", subject.key),
+        },
+        None => "public".into(),
+    };
     let mut limits = state.limits.lock().await;
-    charge(&mut limits, [subject_limit(state, id)])
+    charge(
+        &mut limits,
+        [
+            (key, state.http().user_requests_per_minute),
+            reader_limit(state),
+        ],
+    )
 }
 
 /// Check the entire set before incrementing any counter.
@@ -97,11 +115,17 @@ fn charge(
 ) -> Result<(), ReaderError> {
     limits.expire(Instant::now());
     let charges = keys.as_ref();
-    if charges
-        .iter()
-        .any(|(k, cap)| limits.get(k).is_some_and(|(_, n)| n >= cap))
-    {
-        return Err(RateLimited);
+    for (key, cap) in charges {
+        if limits.get(key).is_some_and(|(_, n)| n >= cap) {
+            // Only a fixed label may leave the limiter, never the tracked key.
+            let kind = match key.split_once(':') {
+                Some(("group", _)) => "group",
+                Some(("key", _)) => "key",
+                None if key == "reader" => "reader",
+                _ => "user",
+            };
+            return Err(rate_limited(kind));
+        }
     }
     if limits.len()
         + charges
