@@ -125,3 +125,45 @@ def test_a_cursor_of_an_older_version_says_when_all_was_looked_through(step, sin
     state.channels["C001"] = ChannelCursor(since=NOW, step=step, start=NOW, anchors=[[1, 2]])
     place = Cursor.decode(state.encode(), scope).channels["C001"]
     assert (place.sweeps, place.start) == ([since, since], since)
+
+
+def test_300_independent_channel_frontiers_fit_even_without_compression():
+    import random
+    import string
+
+    randomizer = random.Random(300)
+    scope = Scope.parse({"include": ["*"]})
+    cursor = Cursor.decode(None, scope)
+    for n in range(300):
+        key = "CG"[n % 2] + "".join(
+            randomizer.choices(string.ascii_uppercase + string.digits, k=31)
+        )
+        times = sorted(randomizer.randrange(10**18) for _ in range(11))
+        cursor.channels[key] = ChannelCursor(
+            since=times[10],
+            windows=times[3],
+            threads=times[4],
+            start=times[0],
+            step=times[9],
+            anchors=[times[1:3]],
+            sweeps=times[5:7],
+            look=times[7:9],
+            empty=bool(n % 2),
+        )
+    cursor.after = key
+    encoded = cursor.encode()
+    assert len(encoded.encode()) <= 16384
+    resumed = Cursor.decode(encoded, scope)
+    assert resumed.after == key
+    assert resumed.channels.keys() == cursor.channels.keys()
+    for key, old in cursor.channels.items():
+        new = resumed.channels[key]
+        assert (new.since, new.windows, new.threads, new.empty) == (
+            old.since,
+            old.windows,
+            old.threads,
+            old.empty,
+        )
+        assert new.start <= old.start and new.sweeps[0] <= old.sweeps[0]
+    with pytest.raises(ValueError, match="slack_cursor_invalid"):
+        Cursor.decode(encoded[:-10], scope)

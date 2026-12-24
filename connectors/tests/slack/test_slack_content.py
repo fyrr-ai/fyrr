@@ -146,10 +146,10 @@ def test_slack_channel_conversion_during_listing_fails_without_completion(slack,
         next(slack_index.run("reconcile"))
 
 
-def test_slack_64_selected_channel_limit_is_a_clear_configuration_error(slack, slack_index):
-    for number in range(2, 66):
+def test_slack_300_selected_channel_limit_is_a_clear_configuration_error(slack, slack_index):
+    for number in range(2, 302):
         slack.channel(f"C{number:03}", f"channel-{number}")
-    with pytest.raises(ValueError, match="64_channels_use_several_sources"):
+    with pytest.raises(ValueError, match="300_channels_use_several_sources"):
         slack_index.sync()
 
 

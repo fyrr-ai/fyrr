@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import syslog
 import time
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
@@ -38,6 +39,7 @@ from .client import ApiError, Client
 from .config import Scope, Settings
 from .feeds import (
     PER_CHANNEL_ANCHORS,
+    SMALL_SCOPE,
     TARGET,
     Channel,
     ChannelCursor,
@@ -371,10 +373,19 @@ class Slack(Connector[Settings, Scope]):
         """Hands over what is new since the channel's cursor, oldest first."""
         frontier = self.client.now
         new = ChannelCursor(start=frontier, sweeps=[frontier, frontier])
-        previous = self.state.channels.get(channel.id, new).until(frontier)
+        saved = self.state.channels.get(channel.id, new)
+        previous = saved.until(frontier)
         ledger = self.ledger[channel.id]
-        tail = max((pair[0] for pair in previous.anchors), default=previous.since)
-        recent = min(tail, max(0, previous.since - OVERLAP)) if previous.since else 0
+        large = len(self.channels) > SMALL_SCOPE
+        if large and len(previous.look) == 2:
+            # Even within the overlap, resume at the next unread part. The
+            # following complete pass checks the overlap again.
+            recent = min(frontier, max(0, saved.since - OVERLAP))
+        else:
+            tail = max((pair[0] for pair in previous.anchors), default=previous.since)
+            if large and not previous.anchors:
+                tail = max(ledger, default=tail)
+            recent = min(tail, max(0, previous.since - OVERLAP))
         # A window is read whole: from its start on where the recent messages begin within it,
         # and to its end where the clock, which can be behind that of the last run, is within it.
         spans = merged(ledger.values())
@@ -390,7 +401,8 @@ class Slack(Connector[Settings, Scope]):
         for rest, changes in self._parts(channel, oldest, latest, max(0, look - OVERLAP), news):
             # Stopped here, the next run reads from `rest` on. Without anchors, which would
             # make it begin at the last window again.
-            place = replace(begun, since=min(rest + OVERLAP, frontier), anchors=[])
+            limit = 10**18 - 1 if large else frontier
+            place = replace(begun, since=min(rest + OVERLAP, limit), anchors=[])
             yield from hand(channel, changes, place)
         anchors = [ledger[key] for key in sorted(ledger)[-PER_CHANNEL_ANCHORS:]]
         place = replace(begun, since=frontier, anchors=anchors, look=[])
@@ -545,6 +557,22 @@ class Slack(Connector[Settings, Scope]):
     def content(self, cursor):
         self._open(cursor)
         self.state.seen = self.note
+        large = len(self.channels) > SMALL_SCOPE
+        if not large:
+            self.state.after = ""
+
+        reported = None
+
+        def progress():
+            nonlocal reported
+            unread = len(self.channels) - sum(
+                bool(place.step) or len(place.look) != 2 for place in self.state.channels.values()
+            )
+            if unread != reported and (large or unread or reported):
+                syslog.syslog(syslog.LOG_INFO, f"fyrr slack unread_channels={unread}")
+            reported = unread
+
+        progress()
         pending: dict[str, Upsert | Delete] = {}
         # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
         weights: dict[str, int] = {}
@@ -593,6 +621,7 @@ class Slack(Connector[Settings, Scope]):
                 key: value for key, value in self.state.channels.items() if key in self.channels
             }
             kept = self.state.encode()
+            progress()
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=kept)
             pending.clear()
             weights.clear()
@@ -653,12 +682,17 @@ class Slack(Connector[Settings, Scope]):
                 return
             if pending and over():
                 yield flush()
-            if change.root_id.split(":")[2] not in self.channels:
+            identity = change.root_id.split(":")[2]
+            if identity not in self.channels:
                 return
+            # One part can span batches. Rotate even if this batch ends
+            # before hand() can advance the channel's own frontier.
+            if large:
+                self.state.after = identity
             pending[change.root_id] = change
             weights[change.root_id] = weight
             if isinstance(change, Upsert):
-                self.filled.add(change.root_id.split(":")[2])
+                self.filled.add(identity)
                 self.known[change.root_id] = change.source_revision
             else:
                 self.known.pop(change.root_id, None)
@@ -669,6 +703,8 @@ class Slack(Connector[Settings, Scope]):
             nonlocal due
             for change in changes:
                 yield from take(change)
+            if large:
+                self.state.after = channel.id
             empty = channel.id not in self.filled
             self.state.channels[channel.id] = replace(place, empty=empty)
             elapsed = time.monotonic() - began
@@ -681,11 +717,16 @@ class Slack(Connector[Settings, Scope]):
             return not state.step, state.since
 
         def scan():
-            # What is new in every channel comes before the rotation of any, and the first read
-            # of a channel, which can take several runs, after what is new in the others. The
-            # channel read longest ago is first, so that no channel waits for the same others in
-            # each run that is stopped.
-            order = sorted(self.channels.values(), key=place)
+            # What is new in every channel comes before the rotation of any.
+            if large:
+                # The catalog is in ID order. Start beyond the last acknowledged
+                # part, even if a busy channel took the entire previous run.
+                order = list(self.channels.values())
+                pivot = bisect_right(list(self.channels), self.state.after)
+                order = order[pivot:] + order[:pivot]
+            else:
+                # Keep the order of smaller sources: updates before first reads.
+                order = sorted(self.channels.values(), key=place)
             for read in (self._news, self._rotation, self._early, self._again):
                 channels = [channel for channel in order if channel.id in self.channels]
                 if read == self._early:

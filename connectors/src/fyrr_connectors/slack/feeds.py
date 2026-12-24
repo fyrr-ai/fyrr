@@ -1,8 +1,10 @@
 """Channel identity and bounded numeric cursor state; no principals or payloads."""
 
+import base64
 import hashlib
 import json
 import re
+import zlib
 from dataclasses import asdict, dataclass, field, replace
 
 from .._http import MAX_ENTRIES
@@ -10,7 +12,8 @@ from ..validate import MAX_CURSOR_BYTES
 from .client import ApiError
 
 PER_CHANNEL_ANCHORS = 8
-TOTAL_ANCHORS = 64
+SMALL_SCOPE = 64
+MAX_CHANNELS = 300
 WINDOW_GAP_SECONDS = 300
 TARGET = 12 * 3600 * 1_000_000
 
@@ -105,8 +108,8 @@ def catalog(client, scope, known_ids, seen):
             seen.add(identity)
         if item and scope.matches(item):
             found[identity] = item
-    if len(found) > 64:
-        raise ValueError("slack_scope_exceeds_64_channels_use_several_sources")
+    if len(found) > MAX_CHANNELS:
+        raise ValueError("slack_scope_exceeds_300_channels_use_several_sources")
     return found, gone
 
 
@@ -159,6 +162,8 @@ class Cursor:
     channels: dict[str, ChannelCursor] = field(default_factory=dict)
     #: `encode_seen`.
     seen: str = ""
+    #: Resume after this channel even if its first read is still in progress.
+    after: str = ""
 
     @classmethod
     def decode(cls, text, scope, workspace=""):
@@ -176,18 +181,32 @@ class Cursor:
         try:
             if len(text.encode()) > MAX_CURSOR_BYTES:
                 raise ValueError
+            if text.startswith("Z"):
+                stream = zlib.decompressobj()
+                raw = stream.decompress(base64.b85decode(text[1:]), 256 * 1024)
+                if not stream.eof or stream.unused_data:
+                    raise ValueError
+                text = raw.decode("ascii")
             body = json.loads(text)
+            after = body.pop("after", "")
+            if after != "":
+                channel_id(after)
+            if "packed" in body:
+                if "channels" in body:
+                    raise ValueError
+                body["channels"] = _unpack(body.pop("packed"))
             if (
                 set(body) | {"seen"} != {"v", "scope", "channels", "seen"}
                 or not isinstance(body.get("seen", ""), str)
                 or body["v"] != 1
                 or not isinstance(body["channels"], dict)
-                or len(body["channels"]) > 64
+                or len(body["channels"]) > MAX_CHANNELS
             ):
                 raise ValueError
             result.seen = body.get("seen", "")
             if body["scope"] not in (fingerprint, former):
                 return result
+            result.after = after
             count = 0
             for identity, value in body["channels"].items():
                 channel_id(identity)
@@ -219,6 +238,8 @@ class Cursor:
                     ):
                         raise ValueError
                 count += len(anchors)
+                if count > max(SMALL_SCOPE, len(body["channels"])):
+                    raise ValueError
                 place = ChannelCursor(**value)
                 if not place.sweeps:
                     # An older version: each window had a turn within `TARGET` before the last
@@ -226,21 +247,31 @@ class Cursor:
                     since = max(0, place.step - 2 * TARGET) if place.step else place.start
                     place.sweeps, place.start = [since, since], min(place.start, since)
                 result.channels[identity] = place
-            if count > TOTAL_ANCHORS:
-                raise ValueError
             return result
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, zlib.error):
             raise ValueError("slack_cursor_invalid") from None
 
     def encode(self):
-        # Fair bounded allocation, independent of a channel's lifetime. What is left without
-        # anchors fits for 64 channels, with `seen` unless their identifiers are long.
-        most = min(PER_CHANNEL_ANCHORS, TOTAL_ANCHORS // max(1, len(self.channels)))
-        for seen in (self.seen, ""):
-            for allocation in range(most, -1, -1):
-                if len(result := self._encoded(allocation, seen)) <= MAX_CURSOR_BYTES:
-                    return result
-        raise ValueError("slack_cursor_limit")
+        if len(self.channels) > MAX_CHANNELS:
+            raise ValueError("slack_scope_exceeds_300_channels_use_several_sources")
+        if len(self.channels) <= SMALL_SCOPE and not self.after:
+            most = min(PER_CHANNEL_ANCHORS, SMALL_SCOPE // max(1, len(self.channels)))
+            for seen in (self.seen, ""):
+                for allocation in range(most, -1, -1):
+                    if len(result := self._encoded(allocation, seen)) <= MAX_CURSOR_BYTES:
+                        return result
+        # Reserve the newest window for every channel. Clocks and keys repeat, but
+        # the bound must hold even when none of the identifiers or times compress.
+        for seen in dict.fromkeys((self.seen, "")):
+            raw = self._encoded(1, seen).encode()
+            result = "Z" + base64.b85encode(zlib.compress(raw)).decode()
+            if len(result) <= MAX_CURSOR_BYTES:
+                return result
+        body = {"v": 1, "scope": self.scope, "after": self.after, "packed": _pack(self.channels)}
+        result = json.dumps(body, separators=(",", ":"))
+        if len(result) > MAX_CURSOR_BYTES:
+            raise ValueError("slack_cursor_limit")
+        return result
 
     def _encoded(self, allocation, seen):
         """The state with as many anchors for each channel, in ASCII."""
@@ -254,9 +285,58 @@ class Cursor:
                 if held or name not in ("anchors", "look", "sweeps", "empty")
             }
         body = {"v": 1, "scope": self.scope, "channels": channels}
+        if self.after:
+            body["after"] = self.after
         if seen:
             body["seen"] = seen
         return json.dumps(body, sort_keys=True, separators=(",", ":"))
+
+
+# Worst case: 300 * 43 bytes in base85 take 16,125 bytes. A base36 ID
+# (C/G as 1/2 to preserve leading zeroes), three 18-digit markers and
+# six combinations of empty and look length fit: 3 * 36**31 * 10**54 * 6 < 256**43.
+def _pack(channels):
+    raw = bytearray()
+    for key, place in sorted(channels.items()):
+        n = int(("1" if key[0] == "C" else "2") + key[1:], 36)
+        for stamp in (place.since, place.windows, place.threads):
+            n = n * 10**18 + stamp
+        raw.extend((n * 6 + len(place.look) * 2 + place.empty).to_bytes(43, "big"))
+    return base64.b85encode(raw).decode()
+
+
+def _unpack(text):
+    raw = base64.b85decode(text)
+    if not raw or len(raw) % 43 or len(raw) > MAX_CHANNELS * 43:
+        raise ValueError
+    channels = {}
+    for offset in range(0, len(raw), 43):
+        n, flags = divmod(int.from_bytes(raw[offset : offset + 43], "big"), 6)
+        n, threads = divmod(n, 10**18)
+        n, windows = divmod(n, 10**18)
+        n, since = divmod(n, 10**18)
+        suffix = ""
+        while n >= 36:
+            n, digit = divmod(n, 36)
+            suffix = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[digit] + suffix
+        if n not in (1, 2):
+            raise ValueError
+        key = ("C" if n == 1 else "G") + suffix
+        if key in channels:
+            raise ValueError
+        # Keep every position exact. A missing clock can only make work due
+        # earlier. The published revisions supply the window bounds on open.
+        channels[key] = asdict(
+            ChannelCursor(
+                since=since,
+                windows=windows,
+                threads=threads,
+                empty=bool(flags % 2),
+                look=[0] * (flags // 2),
+                sweeps=[0, 0],
+            )
+        )
+    return channels
 
 
 def rotation(values, marker, elapsed):

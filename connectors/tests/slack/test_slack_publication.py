@@ -607,3 +607,72 @@ def test_the_rotation_does_not_read_what_is_new_again(slack, slack_index):
     slack.requests.clear()
     assert len(slack_index.sync()) == 1
     assert len([params for _, params in slack.requests if params.get("latest", "") >= news]) == 1
+
+
+def test_a_large_workspace_resumes_after_the_busy_channel(slack, slack_index, monkeypatch):
+    """Start from the v0.2.1 golden, stop in a thread-heavy channel and add work to it
+    before every restart. Quiet channels still get their turns."""
+    import syslog
+    from pathlib import Path
+
+    golden = json.loads((Path(__file__).parent / "golden/content.json").read_text())[0]
+    slack.post(text="Golden body.")
+    slack_index.cursor = golden["cursor"]["end"]
+    change = golden["body"]["changes"][0]
+    slack_index.revisions[change["root_id"]] = change["source_revision"]
+    slack_index.scope = {
+        "include": ["*"],
+        "exclude": ["skip-*"],
+        "channel_types": ["public_channel"],
+    }
+    slack.workspace_channels()
+    slack.channel("C777", "skip-me")
+    slack.post("C777")
+    busy = f"C{1:031}"
+    talk(slack, busy, 8)
+    progress = []
+    monkeypatch.setattr(syslog, "syslog", lambda level, message: progress.append(message))
+    for turn in range(4):
+        slack_index.limits = replace(slack_index.limits, max_rows=100 if turn else 5)
+        talk(slack, busy, 1)
+        slack.requests.clear()
+        stream = slack_index.run(cursor=slack_index.cursor)
+        slack_index.apply(next(stream))
+        stream.close()
+        assert len(slack_index.cursor.encode()) <= 16384
+        if turn == 1:
+            first = next(p for method, p in slack.requests if method.endswith("history"))
+            assert first["channel"] == f"C{2:031}"
+    assert {key.split(":")[2] for key in slack_index.revisions} == {
+        "C001",
+        *(f"C{n:031}" for n in range(1, 300)),
+    }
+    assert "unread_channels=299" in progress[0]
+    resumed = next(
+        p for method, p in slack.requests if method.endswith("history") and p["channel"] == busy
+    )
+    assert resumed["oldest"] > slack.messages[busy][0]["ts"]
+    slack_index.sync()
+    assert "unread_channels=0" in progress[-1]
+    opened = slack_index.connector()
+    opened._open(slack_index.cursor)
+    assert len(opened.state.channels) == 300
+    assert all(place.anchors for place in opened.state.channels.values())
+    whole = Index(slack, scope=slack_index.scope)
+    whole.sync()
+    assert slack_index.revisions == whole.revisions
+    # Leave the scope by name, add a channel, rename and archive two others.
+    slack.channels[f"C{2:031}"]["name"] = "skip-now"
+    slack.channel("C888", "new")
+    slack.post("C888", "Příliš žluťoučký kůň")
+    slack.channels[f"C{3:031}"]["name"] = "renamed"
+    slack.channels[f"C{4:031}"]["is_archived"] = True
+    changes = slack_index.sync()
+    assert {v["metadata"]["project"] for v in changes.values()} >= {"new", "renamed"}
+    assert any(v["metadata"]["status"] == "archived" for v in changes.values())
+    assert {key.split(":")[2] for key in slack_index.listing()} == {
+        "C001",
+        "C888",
+        busy,
+        *(f"C{n:031}" for n in range(3, 300)),
+    }
