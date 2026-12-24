@@ -9,6 +9,7 @@ from conftest import ALICE, BOB, SETTINGS, Index, pptx
 from fake_drive import ADMIN, FOLDER, SLIDES, FakeDrive
 
 from fyrr_connectors import EmailVerification, SourceGroup, SourceUser, testkit
+from fyrr_connectors.google_drive import permissions
 from fyrr_connectors.google_drive.client import ApiError
 from fyrr_connectors.google_drive.permissions import (
     elsewhere,
@@ -621,6 +622,25 @@ def test_principals_are_plain_values() -> None:
         SourceGroup(id="g@example.com", members=[]),
         SourceGroup(id="domain:example.com", members=["usr:a@example.com"]),
     ]
+
+
+def test_a_group_over_the_contract_limit_holds_groups_of_its_members(monkeypatch) -> None:
+    monkeypatch.setattr(permissions, "MAX_READERS", 2)
+    people = [f"{name}@example.com" for name in "abcde"]
+    users = [{"primaryEmail": address} for address in people]
+    members = [{"type": "USER", "email": address} for address in people[:3]]
+    _, groups = principals(users, {"g@example.com": members, "h@example.com": members[:2]})
+    a, b, c, d, e = (f"usr:{address}" for address in people)
+    assert {group.id: group.members for group in groups} == {
+        "g@example.com": ["grp:g@example.com/0", "grp:g@example.com/1"],
+        "g@example.com/0": [a, b],
+        "g@example.com/1": [c],
+        "h@example.com": [a, b],
+        "domain:example.com": [f"grp:domain:example.com/{number}" for number in range(3)],
+        "domain:example.com/0": [a, b],
+        "domain:example.com/1": [c, d],
+        "domain:example.com/2": [e],
+    }
 
 
 @pytest.mark.parametrize(

@@ -5,6 +5,9 @@ import json
 MAX_ENTRIES = 200_000
 MAX_EDGES = 1_000_000
 MAX_BYTES = 64 << 20
+#: The writer stores one members snapshot as one object of at most this size (`SEAL_MAX`
+#: in `secrets.rs`). A larger one would fail every commit, not only this source.
+MAX_MEMBERS_BYTES = 16 << 20
 
 
 class Budget:

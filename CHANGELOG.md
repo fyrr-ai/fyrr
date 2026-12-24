@@ -27,6 +27,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   The run still reports the error.
 - The Linux downloads of `fyrr` and `fyrr-reader` now target glibc 2.34 for
   Ubuntu 22.04, Debian 12 and Rocky Linux 9.
+- Google Drive with `sync` reads the members of a domain or group with more than 16,384 people.
+  A directory too large to store fails its members run, not every commit.
 - Unknown API keys trigger at most one storage read per second per writer process.
 - A slow upload no longer holds up complete writes. If a later write to the same document goes ahead, the late upload gets `503 busy` with `Retry-After: 1`.
 

@@ -153,8 +153,9 @@ Drive to read.
 - The complete listing covers up to 200,000 files for the whole source. Above that it
   fails with `google_drive_aggregate_limit`. Files that were deleted for good or moved out
   of the scope then stay in the index. Split a larger source by `owners` or shared drives.
-- With `sync`, a group may have 16,384 direct members, and a domain as many active users.
-  Above that, the members run fails with `google_drive_group_too_large`. Splitting the
+- With `sync`, all users, groups and memberships of the directory together may take 16 MiB as
+  stored. Each user counts once more in their domain. Above that, the members run fails with
+  `google_drive_aggregate_limit`, and the last published members stay in force. Splitting the
   source does not help.
 
 A sync [names the error](README.md#when-a-connector-fails) after `provider_failure`.

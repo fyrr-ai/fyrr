@@ -378,10 +378,11 @@ def test_retry_after_over_remaining_budget_fails_without_sleep(monkeypatch):
     assert sleeps == []
 
 
-def test_members_over_aggregate_limit_emit_no_snapshot(drive, index, monkeypatch):
+@pytest.mark.parametrize("limit", ["MAX_BYTES", "MAX_MEMBERS_BYTES"])
+def test_members_over_aggregate_limit_emit_no_snapshot(drive, index, monkeypatch, limit):
     from fyrr_connectors.google_drive import bounds
 
-    monkeypatch.setattr(bounds, "MAX_BYTES", 0)
+    monkeypatch.setattr(bounds, limit, 0)
     batches = []
     with pytest.raises(ValueError, match="google_drive_aggregate_limit"):
         for batch in index.run("members", "sync", owners=[ALICE]):
