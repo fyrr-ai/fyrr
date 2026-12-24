@@ -6,12 +6,14 @@ use crate::apply;
 use arrow_array::{Array, FixedSizeListArray, ListArray, RecordBatch};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
-use fyrr_core::publication::ContentManifest;
-use fyrr_storage::{namespace_store, pinned, read_contract};
+use fyrr_core::identity::IdentityArtifact;
+use fyrr_core::publication::{ContentManifest, PolicyArtifact};
+use fyrr_storage::{StorageError, namespace_store, parse_stored, pinned, read_contract};
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Explicit full-content scan; ordinary commits still verify only changed rows.
+/// Explicit check of the policy and identity the head names, and full-content
+/// scan; ordinary commits still verify only changed rows.
 pub(crate) async fn verify(config: &Config) -> Result<serde_json::Value> {
     let head = fyrr_storage::optional_head(config)
         .await?
@@ -29,9 +31,20 @@ pub(crate) async fn verify(config: &Config) -> Result<serde_json::Value> {
     )
     .await?;
     // The same check as the reader's: the publication matches the namespace's settings.
-    let policy = crate::io::policy_in(config, store.as_ref(), &root, &head).await?;
-    if policy.namespace != config.namespace.name || policy.generation != head.policy.generation {
-        return Err(WriterError::AuthorizationUnavailable);
+    // Without the policy or the identity no reader serves it, and no copy takes it.
+    let unusable = StorageError::AuthorizationUnavailable;
+    let (policy, identity) = tokio::try_join!(
+        crate::io::named_bytes(store.as_ref(), &root, &head.policy),
+        crate::io::named_bytes(store.as_ref(), &root, &head.identity),
+    )?;
+    let policy: PolicyArtifact = parse_stored(policy.as_ref(), unusable)?;
+    let identity: IdentityArtifact = parse_stored(identity.as_ref(), unusable)?;
+    let name = &config.namespace.name;
+    if (&policy.namespace, &identity.namespace) != (name, name)
+        || policy.generation != head.policy.generation
+        || identity.generation != head.identity.generation
+    {
+        return Err(unusable.into());
     }
     if !manifest.built_with(&policy.settings) {
         return Err(WriterError::IncompatibleIndex);

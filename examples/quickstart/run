@@ -177,7 +177,7 @@ close_mcp
 log "quickstart: see permissions in action"
 FYRR_CONFIG="$(fresh permissions.toml)"
 publish
-handbook=$'handbook/backup.md\nhandbook/deploys.md'
+handbook=$'handbook/backup.md\nhandbook/deploys.md\nhandbook/discussion.md\nhandbook/ticket.md'
 expect "ada, reader search" "$handbook" "$(fyrr reader search backup --limit 5 | hits)"
 
 open_mcp "$ROOT"

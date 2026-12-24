@@ -3,7 +3,7 @@
 //! batches arrive over the host's socket and are validated at the boundary.
 //! `--dry-run` writes nothing. The output holds counts, never values.
 
-use crate::{Result, WriterError};
+use crate::{ProviderReason, Result, WriterError};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::process::ExitCode;
@@ -73,36 +73,38 @@ pub(crate) struct PreparedReport {
     /// The earliest time a kind of the source is due again (`serve` reads it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_due: Option<chrono::DateTime<chrono::Utc>>,
-    /// Why the provider host did not start, when that is the [`failure`]
-    /// (`serve` logs it): a closed code, never printed by `writer sync`.
-    ///
-    /// [`failure`]: Self::failure
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "start_cause_code",
-        deserialize_with = "start_cause"
-    )]
-    pub cause: Option<crate::python::StartError>,
+    /// Why the provider host did not start, when that is the `error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<ProviderCause>,
 }
 
-fn start_cause_code<S: serde::Serializer>(
-    cause: &Option<crate::python::StartError>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    cause
-        .as_ref()
-        .map(crate::python::StartError::code)
-        .serialize(serializer)
+/// A closed code: the listed one of a connector's own error, or why the
+/// provider host did not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct ProviderCause(&'static str);
+
+impl ProviderCause {
+    pub(crate) fn of(error: WriterError) -> Option<Self> {
+        error.provider_cause().map(Self)
+    }
+
+    /// Any other text is `python_failure`.
+    fn parse(text: &str) -> Self {
+        Self(python::FailureCode::parse(text).map_or_else(
+            || python::StartError::parse(text, None).code(),
+            python::FailureCode::as_str,
+        ))
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        self.0
+    }
 }
 
-/// A start cause as a worker reports it: only its closed code, and any other
-/// text is `python_failure`.
-fn start_cause<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<crate::python::StartError>, D::Error> {
-    let cause = Option::<String>::deserialize(deserializer)?;
-    Ok(cause.map(|cause| crate::python::StartError::parse(&cause, None)))
+impl<'de> Deserialize<'de> for ProviderCause {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::parse(&String::deserialize(deserializer)?))
+    }
 }
 
 /// What one kind of a prepared sync did: its error, or its statistics and the
@@ -127,6 +129,12 @@ pub(crate) struct KindOutcome {
     /// interval skip. Only the supervisor consumes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_read_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why the provider failed, for stderr and the service's log only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<ProviderCause>,
+    /// The host's classification is independent of the connector's own code.
+    #[serde(default, skip_serializing_if = "ProviderReason::is_other")]
+    pub reason: ProviderReason,
     /// When the kind is due again; the report carries the earliest.
     #[serde(skip)]
     pub next_due: Option<chrono::DateTime<chrono::Utc>>,
@@ -152,6 +160,8 @@ impl KindOutcome {
             reserved_microusd: 0,
             skipped: None,
             last_read_at: None,
+            cause: None,
+            reason: ProviderReason::Other,
             next_due: None,
         }
     }
@@ -159,6 +169,8 @@ impl KindOutcome {
     pub(crate) fn failed(kind: SyncKind, error: WriterError) -> Self {
         Self {
             error: Some(error),
+            cause: ProviderCause::of(error),
+            reason: error.provider_reason(),
             stats: None,
             cache_hits: None,
             cache_misses: None,
@@ -168,20 +180,27 @@ impl KindOutcome {
 }
 
 impl PreparedReport {
-    /// The failure of the source: the first failed kind's, else the one
-    /// before any kind ran.
-    pub(crate) fn failure(&self) -> Option<WriterError> {
+    /// The failure of the source and its cause: the first failed kind's, else
+    /// the one before any kind ran.
+    pub(crate) fn failure(&self) -> Option<(WriterError, Option<ProviderCause>)> {
         (self.kinds.iter().flatten())
-            .find_map(|kind| kind.error)
-            .or(self.error)
+            .find_map(|kind| Some((kind.error?, kind.cause)))
+            .or_else(|| Some((self.error?, self.cause)))
     }
 
-    /// The report with the [`cause`](Self::cause) of its failure, as a
-    /// worker sends it.
-    pub(crate) fn with_cause(mut self) -> Self {
-        self.cause = (self.failure().and_then(WriterError::start_cause))
-            .map(|cause| crate::python::StartError::parse(cause, None));
-        self
+    /// The listed codes of the connector's errors, as `writer sync` prints them.
+    fn connector_errors(&self) -> Vec<String> {
+        (self.kinds.iter().flatten())
+            .filter_map(|kind| {
+                let code = python::FailureCode::parse(kind.cause?.as_str())?;
+                Some(format!(
+                    "error: source {}: {}: provider_failure: {}",
+                    self.source_id,
+                    kind.kind.as_str(),
+                    code.as_str()
+                ))
+            })
+            .collect()
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -226,6 +245,8 @@ impl PreparedReport {
         }
         for kind in self.kinds.iter_mut().flatten() {
             kind.last_read_at = None;
+            kind.cause = None;
+            kind.reason = ProviderReason::Other;
         }
         let printed = match &self.kinds {
             Some(kinds) => serde_json::to_string(&Printed {
@@ -277,6 +298,9 @@ pub(crate) fn inventory(memory: u64) -> Result<serde_json::Value, String> {
         return Err(error.to_string());
     }
     if let Some(failure) = outcome.failure() {
+        if let Some(hint) = metadata_hint(&outcome) {
+            return Err(format!("{failure}: {hint}"));
+        }
         return Err(failure.to_string());
     }
     serde_json::from_slice(outcome.result_line().unwrap_or_default())
@@ -302,6 +326,13 @@ pub(crate) fn discover_configured(config: &Config, jobs: usize) -> Result<Discov
     )
 }
 
+fn metadata_hint(outcome: &Outcome) -> Option<&'static str> {
+    serde_json::from_slice::<ProviderReason>(outcome.result_line()?)
+        .ok()?
+        .hint()
+}
+
+#[allow(clippy::print_stderr)]
 fn discover_matching(
     memory: u64,
     jobs: usize,
@@ -342,6 +373,12 @@ fn discover_matching(
         workers,
         |worker, outcome| {
             let entry = &mut entries[named[worker].0];
+            if let Ok(outcome) = &outcome
+                && outcome.failure().is_some()
+                && let Some(hint) = metadata_hint(outcome)
+            {
+                eprintln!("{hint}");
+            }
             let info = outcome
                 .ok()
                 .filter(|outcome| outcome.failure().is_none())
@@ -668,9 +705,66 @@ fn report_from(outcome: &Outcome, expected: &[SyncKind]) -> SourceReport {
     }
 }
 
-#[allow(clippy::print_stdout)]
+// Both sync modes report once per source. Only a successful, complete
+// reconciliation says anything about how many files matched.
+fn provider_hint(
+    source: &SourceConfig,
+    failures: impl Iterator<Item = (Option<&'static str>, ProviderReason)>,
+    listing: Option<&KindStats>,
+) -> Option<String> {
+    let id = &source.id;
+    let local = source.provider == "local-files";
+    let mut unavailable = false;
+    for (code, reason) in failures {
+        unavailable |= matches!(code, None | Some("source_unavailable"));
+        let hint = match (local, reason) {
+            (true, ProviderReason::NotFound) if code == Some("source_unavailable") => Some(
+                "A folder was not found, so check that each entry in scope.paths points to an existing folder.",
+            ),
+            (true, ProviderReason::NotReadable) => Some(
+                "Access was denied, so grant the writer read access to the folders in scope.paths and their files.",
+            ),
+            _ => reason.hint(),
+        };
+        if let Some(hint) = hint {
+            return Some(format!("Source {id}: {hint}"));
+        }
+    }
+    if !local {
+        return None;
+    }
+    if unavailable {
+        Some(format!(
+            "For source {id}, check that each folder in scope.paths exists and the writer can read it and its files."
+        ))
+    } else if listing.is_some_and(|stats| stats.listing_complete && stats.listed_root_ids == 0) {
+        Some(format!(
+            "Source {id} matched no files, so check scope.paths, scope.include and scope.exclude."
+        ))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::print_stdout, clippy::print_stderr)]
 fn print_report(plan: &Plan<'_>, report: &SourceReport) {
-    let status = if report.failed() { "FAILED" } else { "ok" };
+    let failed = report.failed();
+    let failures = report.kinds.iter().filter_map(|kind| match kind.error? {
+        Diagnostic::ProviderFailure => Some((None, ProviderReason::Other)),
+        Diagnostic::ProviderDetail(code, reason) => {
+            Some((code.map(python::FailureCode::as_str), reason))
+        }
+        _ => None,
+    });
+    let listing = report
+        .kinds
+        .iter()
+        .find(|kind| kind.kind == SyncKind::Reconcile && !failed)
+        .map(|kind| &kind.stats);
+    if let Some(hint) = provider_hint(plan.source, failures, listing) {
+        eprintln!("{hint}");
+    }
+    let status = if failed { "FAILED" } else { "ok" };
     println!(
         "source {} (provider {} {}): {status}",
         plan.source.id, plan.provider, plan.version
@@ -835,10 +929,14 @@ pub(crate) fn prepared(
         |index, outcome| {
             let source = sources[index];
             if let Ok(outcome) = &outcome
-                && let Some((line, report_failed)) = prepared_outcome(&source.id, outcome)
+                && let Some((line, report_failed, errors)) =
+                    prepared_outcome(source, &loaded.config, outcome)
             {
                 failed |= report_failed;
                 println!("{line}");
+                for error in errors {
+                    eprintln!("{error}");
+                }
                 return None;
             }
             failed = true;
@@ -861,13 +959,35 @@ pub(crate) fn prepared(
     }
 }
 
-/// The JSON line `writer sync` prints for `outcome`, and whether the worker or
-/// any kind in its report failed.
-fn prepared_outcome(source: &str, outcome: &Outcome) -> Option<(String, bool)> {
+/// The JSON line `writer sync` prints for `outcome`, whether the worker or any
+/// kind in its report failed, and the lines about it for stderr.
+fn prepared_outcome(
+    source: &SourceConfig,
+    config: &Config,
+    outcome: &Outcome,
+) -> Option<(String, bool, Vec<String>)> {
     let worker_failed = outcome.failure().is_some();
-    let report = prepared_report(source, outcome.result_line()?)?;
+    let report = prepared_report(&source.id, outcome.result_line()?)?;
     let failed = worker_failed || report.failed();
-    Some((report.printed_with(worker_failed), failed))
+    let mut messages = report.connector_errors();
+    let kinds = report.kinds.as_deref().unwrap_or_default();
+    let failures = kinds.iter().filter_map(|kind| {
+        (kind.error == Some(WriterError::ProviderFailure))
+            .then_some((kind.cause.map(ProviderCause::as_str), kind.reason))
+    });
+    let listing = kinds
+        .iter()
+        .find(|kind| kind.kind == SyncKind::Reconcile && kind.skipped.is_none() && !failed)
+        .and_then(|kind| kind.stats.as_ref());
+    messages.extend(provider_hint(source, failures, listing));
+    if let Some(hint) = kinds
+        .iter()
+        .filter_map(|kind| kind.error)
+        .find_map(|error| fyrr_storage::code_hint(error.as_str(), Some(config)))
+    {
+        messages.push(format!("Source {}: {hint}", source.id));
+    }
+    Some((report.printed_with(worker_failed), failed, messages))
 }
 
 // The provider shares its worker process. Treat the result channel as untrusted:
@@ -876,14 +996,20 @@ pub(crate) fn prepared_report(source: &str, line: &[u8]) -> Option<PreparedRepor
     let mut report: PreparedReport = serde_json::from_slice(line).ok()?;
     source.clone_into(&mut report.source_id);
     let Some(kinds) = &mut report.kinds else {
-        report.error?;
+        if report.error? != WriterError::ProviderInvalid {
+            report.cause = None;
+        }
         return Some(report);
     };
-    report.error = None;
+    (report.error, report.cause) = (None, None);
     let mut seen = std::collections::BTreeSet::new();
     for kind in kinds {
         if !seen.insert(kind.kind.as_str()) {
             return None;
+        }
+        if kind.error != Some(WriterError::ProviderFailure) {
+            kind.cause = None;
+            kind.reason = ProviderReason::Other;
         }
         if kind.error.is_some() {
             (kind.stats, kind.cache_hits, kind.cache_misses, kind.skipped) =
@@ -1037,20 +1163,20 @@ mod report_tests {
             assert_eq!(read["kinds"][0]["reserved_microusd"], 4);
             assert_eq!(read["kinds"][1]["stats"]["permission_documents"], 17);
         }
-        // Why a provider host did not start survives the worker's report.
-        for start in [
-            crate::python::StartError::PythonUnavailable,
-            crate::python::StartError::SdkUnavailable,
-            crate::python::StartError::ProtocolMismatch { sdk_version: None },
+        // Why the provider failed survives the worker's report.
+        for cause in [
+            "python_unavailable",
+            "sdk_unavailable",
+            "protocol_mismatch",
+            "github_rate_wait_budget",
         ] {
-            let cause = start.code();
             for (error, kinds) in [
                 (Some(WriterError::ProviderInvalidStart(cause)), None),
                 (
                     None,
                     Some(vec![KindOutcome::failed(
                         SyncKind::Content,
-                        WriterError::ProviderFailureStart(cause),
+                        WriterError::ProviderFailureCause(Some(cause), ProviderReason::Other),
                     )]),
                 ),
             ] {
@@ -1059,18 +1185,16 @@ mod report_tests {
                     kinds,
                     error,
                     next_due: None,
-                    cause: None,
-                }
-                .with_cause();
+                    cause: error.and_then(ProviderCause::of),
+                };
                 let read = prepared_report("fixture", &serde_json::to_vec(&sent).unwrap()).unwrap();
-                assert_eq!(
-                    read.failure().map(WriterError::as_str),
-                    sent.failure().map(WriterError::as_str)
-                );
-                assert_eq!(
-                    read.cause.as_ref().map(crate::python::StartError::code),
-                    Some(cause)
-                );
+                let named = |report: &PreparedReport| {
+                    let (error, cause) = report.failure().unwrap();
+                    (error.as_str(), cause.map(ProviderCause::as_str))
+                };
+                assert_eq!(named(&read), named(&sent));
+                assert_eq!(named(&read).1, Some(cause));
+                assert!(!read.printed().contains(cause), "stdout keeps its fields");
             }
         }
         let read = json!({"kind":"content","stats":KindStats::default(),"cache_hits":0,
@@ -1150,10 +1274,16 @@ mod report_tests {
     #[test]
     fn prepared_outcome_reports_failed_true_on_nonzero_worker_exit() {
         use std::os::unix::process::ExitStatusExt;
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='test'\n[storage]\nuri='file:///unused'\n\
+             [[sources]]\nid='fixture'\ntype='local-files'\npermissions='fixed'\n",
+        )
+        .unwrap()
+        .config;
         let payload = serde_json::to_vec(&json!({
             "kinds": [{
-                "kind": "content",
-                "stats": KindStats::default(),
+                "kind": "reconcile",
+                "stats": KindStats { listing_complete: true, ..KindStats::default() },
                 "cache_hits": 0,
                 "cache_misses": 0,
                 "paid_calls": 0,
@@ -1166,16 +1296,24 @@ mod report_tests {
             status: std::process::ExitStatus::from_raw(0),
             result: payload.clone(),
         };
-        let (ok_line, ok_failed) = prepared_outcome("fixture", &ok).unwrap();
+        let (ok_line, ok_failed, messages) =
+            prepared_outcome(&config.sources[0], &config, &ok).unwrap();
         assert!(!ok_failed);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("matched no files"))
+        );
         assert_eq!(value(ok_line)["failed"], false);
 
         let nonzero = Outcome::Exited {
             status: std::process::ExitStatus::from_raw(1 << 8),
             result: payload,
         };
-        let (fail_line, fail_flag) = prepared_outcome("fixture", &nonzero).unwrap();
+        let (fail_line, fail_flag, messages) =
+            prepared_outcome(&config.sources[0], &config, &nonzero).unwrap();
         assert!(fail_flag);
+        assert!(messages.is_empty());
         assert_eq!(value(fail_line)["failed"], true);
     }
 }

@@ -1,7 +1,16 @@
 'use client';
 import NextLink from 'next/link';
 import { RootProvider } from 'fumadocs-ui/provider/next';
-import type { ComponentProps, ReactNode } from 'react';
+import type { SharedProps } from 'fumadocs-ui/contexts/search';
+import { lazy, useState, type ComponentProps, type ReactNode } from 'react';
+
+const SearchDialog = lazy(() => import('./search'));
+function Search(props: SharedProps) {
+  // A reader who never searches does not download the dialog.
+  const [opened, setOpened] = useState(false);
+  if (props.open && !opened) setOpened(true);
+  return opened && <SearchDialog {...props} />;
+}
 
 function SiteLink({ href = '', prefetch: _prefetch, ...props }: ComponentProps<'a'> & { prefetch?: boolean }) {
   // The homepage is deliberately outside Next's router and has no RSC payload.
@@ -10,5 +19,5 @@ function SiteLink({ href = '', prefetch: _prefetch, ...props }: ComponentProps<'
 }
 export function Provider({ children }: { children: ReactNode }) {
   return <RootProvider components={{ Link: SiteLink }} theme={{ enabled: false }}
-    search={{ preload: false, options: { type: 'static', api: '/api/search' } }}>{children}</RootProvider>;
+    search={{ SearchDialog: Search }}>{children}</RootProvider>;
 }

@@ -17,11 +17,13 @@
 //! ([`super::ipc`]), every message belongs to a closed set, and a failure is
 //! one of three closed outcomes ([`Failure`]) or, at start, one closed
 //! [`StartError`]; none carries a peer-supplied value but a version string
-//! that has the shape of a version.
+//! that has the shape of a version, and a [`FailureCode`] from fyrr's own list.
 
+use super::failure_code::FailureCode;
 use super::interpreter;
 use super::ipc;
 use super::wire::{Kind, PROTOCOL_VERSION, WireError, read_frame, write_frame};
+use crate::ProviderReason;
 use crate::secrets::Credentials;
 use crate::worker::RESULT_MAX_BYTES;
 use arrow_array::RecordBatch;
@@ -32,9 +34,6 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
-
-// Exception names and frames can contain supplied values.
-pub(super) const PYTHON_FAILURE: &str = "Python failure";
 
 /// Exit codes of the bootstrap that tell the reasons for a failed start apart
 /// before the protocol begins.
@@ -212,11 +211,12 @@ fn acceptable(credentials: &[(String, String)]) -> bool {
 }
 
 /// How a provider run failed, as the closed class the caller maps to its own
-/// diagnostic: the provider (or its process) failed, a message was malformed
-/// or out of order, or a batch was unacceptable.
+/// diagnostic: the provider (or its process) failed, with the listed code of
+/// its error if it has one, a message was malformed or out of order, or a
+/// batch was unacceptable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Failure {
-    Provider,
+    Provider(Option<FailureCode>, ProviderReason),
     Tuple,
     Batch,
 }
@@ -224,11 +224,16 @@ pub(super) enum Failure {
 impl From<WireError> for Failure {
     fn from(error: WireError) -> Self {
         match error {
-            WireError::Closed => Self::Provider,
+            WireError::Closed => Self::Provider(None, ProviderReason::Other),
             WireError::Malformed => Self::Tuple,
             WireError::Oversize => Self::Batch,
         }
     }
+}
+
+/// Keep only a listed connector code alongside the closed cause.
+fn provider_failure(code: Option<String>, cause: ProviderReason) -> Failure {
+    Failure::Provider(code.as_deref().and_then(FailureCode::parse), cause)
 }
 
 /// Why a host could not be started: a closed code that crosses from a worker
@@ -328,13 +333,24 @@ impl std::fmt::Display for StartError {
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
-    Ready { protocol: u64, sdk_version: String },
+    Ready {
+        protocol: u64,
+        sdk_version: String,
+    },
     EnvironmentSet,
     Started,
     Done,
-    Failed,
+    Failed {
+        /// Any text: [`provider_failure`] keeps only a listed code.
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        cause: ProviderReason,
+    },
     Oversize,
-    LookupRevisions { roots: Vec<String> },
+    LookupRevisions {
+        roots: Vec<String>,
+    },
     NextRevisions,
 }
 
@@ -487,7 +503,7 @@ impl Host {
                 sdk_version: Some(crate::providers::version_text(&sdk_version)),
             }),
             // The host is gone before it spoke: its exit status says why.
-            Err(Failure::Provider) => Err(self.exit_at_start()),
+            Err(Failure::Provider(..)) => Err(self.exit_at_start()),
             Ok(_) | Err(_) => {
                 self.broken = true;
                 Err(StartError::Failed)
@@ -530,20 +546,27 @@ impl Host {
     }
 
     /// The JSON document of an `inventory` or `discover` request.
-    pub(crate) async fn document(&mut self, request: &serde_json::Value) -> Result<String, String> {
+    pub(crate) async fn document(
+        &mut self,
+        request: &serde_json::Value,
+    ) -> Result<String, ProviderReason> {
         self.send(request)
             .await
-            .map_err(|_| PYTHON_FAILURE.to_owned())?;
+            .map_err(|_| ProviderReason::Other)?;
         let (kind, payload) = self
             .read(|kind| match kind {
                 Kind::Control | Kind::Document => CONTROL_MAX,
                 _ => 0,
             })
             .await
-            .map_err(|_| PYTHON_FAILURE.to_owned())?;
+            .map_err(|_| ProviderReason::Other)?;
         match kind {
-            Kind::Document => String::from_utf8(payload).map_err(|_| PYTHON_FAILURE.to_owned()),
-            _ => Err(PYTHON_FAILURE.to_owned()),
+            Kind::Document => String::from_utf8(payload).map_err(|_| ProviderReason::Other),
+            Kind::Control => match serde_json::from_slice(&payload) {
+                Ok(Message::Failed { cause, .. }) => Err(cause),
+                _ => Err(ProviderReason::Other),
+            },
+            _ => Err(ProviderReason::Other),
         }
     }
 
@@ -567,7 +590,7 @@ impl Host {
         .await?;
         match self.read_message().await? {
             Message::Started => Ok(Run { host: self }),
-            Message::Failed => Err(Failure::Provider),
+            Message::Failed { code, cause } => Err(provider_failure(code, cause)),
             _ => Err(self.out_of_step()),
         }
     }
@@ -578,7 +601,7 @@ impl Host {
             .await
             .map_err(|_| {
                 self.broken = true;
-                Failure::Provider
+                Failure::Provider(None, ProviderReason::Other)
             })
     }
 
@@ -748,7 +771,7 @@ impl Run<'_> {
             };
             match message {
                 Message::Done => return Ok(None),
-                Message::Failed => return Err(Failure::Provider),
+                Message::Failed { code, cause } => return Err(provider_failure(code, cause)),
                 Message::Oversize => return Err(Failure::Batch),
                 Message::LookupRevisions { roots } => {
                     let Some(revisions) = revisions.as_deref_mut() else {
@@ -804,7 +827,7 @@ import json, os, socket, struct, subprocess
 sock = socket.socket(fileno=os.dup(0))
 child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
 open(os.environ["PID_FILE"], "w").write(str(child.pid))
-payload = json.dumps({"t": "ready", "protocol": 1, "sdk_version": "1.0.0"}).encode()
+payload = json.dumps({"t": "ready", "protocol": 2, "sdk_version": "1.0.0"}).encode()
 sock.sendall(struct.pack(">cI", b"J", len(payload)) + payload)
 while sock.recv(1):
     pass

@@ -21,7 +21,7 @@ from ._files import FORMATS, FileScope, file_text, require_documents
 from ._snapshot import MAX_ENTRIES, Grant, SyncedSnapshot
 from .arrow import Delete, Location, Metadata, Section, Upsert, rows_to_json
 from .config import ConfigError, ConfigModel, setting
-from .connector import ContentBatch, ContentBatcher, ListingBatch
+from .connector import ContentBatch, ContentBatcher, ListingBatch, _scan_batches
 from .validate import MAX_ID_BYTES, MAX_METADATA_VALUE_BYTES, MAX_URI_BYTES, check_text
 
 # Extracted text keeps tabs and line boundaries; other C0 controls become spaces.
@@ -419,9 +419,12 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 yield _root_id(root), path
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
-        return self._content(cursor, skip_denied=False)
+        batcher = ContentBatcher(self.context.limits, max_rows=256)
+        yield from _scan_batches(self._content(cursor, batcher, skip_denied=False), batcher, cursor)
 
-    def _content(self, cursor: str | None, *, skip_denied: bool) -> Iterator[ContentBatch]:
+    def _content(
+        self, cursor: str | None, batcher: ContentBatcher, *, skip_denied: bool
+    ) -> Iterator[ContentBatch]:
         if self.context.permissions not in ("fixed", "sync"):
             raise ValueError("fixed_readers_required")
         readers = self.context.readers if self.context.permissions == "fixed" else ()
@@ -430,7 +433,6 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         if self.context.scope.include_documents:
             require_documents()
         width = min(256, self.context.limits.max_rows)
-        batcher = ContentBatcher(self.context.limits, max_rows=width)
         batch_number = 0
 
         def batch() -> ContentBatch:
@@ -586,7 +588,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         files = []
         current = {}
         try:
-            for batch in scan._content(None, skip_denied=True):
+            batcher = ContentBatcher(self.context.limits, max_rows=256)
+            for batch in scan._content(None, batcher, skip_denied=True):
                 for row in rows_to_json(batch.changes):
                     root, revision = row["root_id"], row["source_revision"]
                     if self.context.next_revisions and self._known.get(root) != revision:

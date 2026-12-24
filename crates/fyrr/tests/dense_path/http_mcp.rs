@@ -1,8 +1,8 @@
 //! Pinned local issuer, real reader executable and storage: no model/API calls.
-use super::hosts::{host_command, worker_sync};
-use super::http_reader::{Issuer, Reader, fixture, fixture_with_documents};
+use super::hosts::worker_sync;
+use super::http_reader::{Issuer, Reader, fixture, fixture_with_documents, publish_directory};
 use super::*;
-use fyrr_core::directory::{DirectoryGroup, DirectorySnapshot};
+use fyrr_core::directory::DirectoryGroup;
 use std::{
     sync::{
         Arc, Mutex,
@@ -691,17 +691,6 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     drop(proxy_guard);
 }
 
-/// Publishes the directory `snapshot` as of now.
-#[track_caller]
-fn publish_directory(commit: &Path, root: &Path, snapshot: &mut DirectorySnapshot) {
-    snapshot.built_at = fyrr_core::clock::now();
-    std::fs::write(root.join("http-directory.json"), write_contract(snapshot)).unwrap();
-    let pull = host_command(commit)
-        .args(["writer", "sync", "--directory"])
-        .output()
-        .unwrap();
-    assert!(pull.status.success(), "{}", report(&pull));
-}
 /// `reader.mcp_format = "chatgpt"` over Streamable HTTP: a search finds what
 /// the caller may read with a url to cite, a fetch of its id returns the text,
 /// and the id fetched by another caller, an unknown id and a tampered one are

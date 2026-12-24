@@ -31,6 +31,7 @@ WORKDIR /src
 COPY scripts/lib.sh scripts/pins.env scripts/
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates crates
+COPY connectors/src/fyrr_connectors/failure_codes.txt connectors/src/fyrr_connectors/
 # Worktrees can supply source mtimes older than the shared Cargo cache.
 # Refresh workspace inputs under the cache lock; versioned dependencies stay cached.
 # BuildKit owns these cache mounts; use the builder's Cargo without the host mbx wrapper.
@@ -38,7 +39,7 @@ RUN --mount=type=cache,id=fyrr-cargo-registry,sharing=locked,target=/usr/local/c
     --mount=type=cache,id=fyrr-cargo-git,sharing=locked,target=/usr/local/cargo/git \
     --mount=type=cache,id=fyrr-cargo-target,sharing=locked,target=/cache/target \
     bash -c 'source scripts/lib.sh; unset -f cargo; \
-    find crates -type f -exec touch {} +; \
+    find crates connectors -type f -exec touch {} +; \
     release_binaries /out'
 
 FROM scratch AS prebuilt

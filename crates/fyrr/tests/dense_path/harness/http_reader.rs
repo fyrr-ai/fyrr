@@ -423,14 +423,27 @@ pub(super) async fn fixture_for_issuer(
     fixture_with_documents(issuer_url, backend, Vec::new()).await
 }
 
+/// Publishes the directory `snapshot` as of now.
+#[track_caller]
+pub(super) fn publish_directory(commit: &Path, root: &Path, snapshot: &mut DirectorySnapshot) {
+    snapshot.built_at = fyrr_core::clock::now();
+    std::fs::write(root.join("http-directory.json"), write_contract(snapshot)).unwrap();
+    let pull = host_command(commit)
+        .args(["writer", "sync", "--directory"])
+        .output()
+        .unwrap();
+    assert!(pull.status.success(), "{}", report(&pull));
+}
+
 /// The fixture's directory in the namespace of `config`: user `u{i}`, with the
 /// email `http-{i}@example.test`, is the subject `subject-{i}` of `issuer_url`
-/// for `i` in 0..4; `grp:team` holds them all and `grp:allow` holds `u2`.
+/// for `i` in 0..count; `grp:team` holds them all and `grp:allow` holds `u2`.
 pub(super) fn directory_snapshot(
     config: &fyrr_core::config::Config,
     issuer_url: &str,
+    count: usize,
 ) -> DirectorySnapshot {
-    let users = (0..4)
+    let users = (0..count)
         .map(|i| {
             let email = format!("http-{i}@example.test");
             DirectoryUser {
@@ -527,16 +540,11 @@ pub(super) async fn fixture_with_documents(
         ],
     );
     super::incremental_source::publish(&commit);
-    let snapshot = directory_snapshot(config, issuer_url);
+    let mut snapshot = directory_snapshot(config, issuer_url, 4);
     let path = root.join("http-directory.json");
-    std::fs::write(&path, write_contract(&snapshot)).unwrap();
     for file in [&worker, &commit] {
         std::fs::write(file,format!("{}\n[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\nsync_interval='5m'\n",std::fs::read_to_string(file).unwrap(),path.display())).unwrap();
     }
-    let pull = host_command(&commit)
-        .args(["writer", "sync", "--directory"])
-        .output()
-        .unwrap();
-    assert!(pull.status.success(), "{}", report(&pull));
+    publish_directory(&commit, &root, &mut snapshot);
     (worker, commit, root, snapshot)
 }

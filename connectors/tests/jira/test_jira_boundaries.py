@@ -24,7 +24,13 @@ from fyrr_connectors.jira.feeds import Cursor, IssueBinding
         {"projects": [1, 1]},
         {"jql": "project = 1 ORDER BY updated"},
         {"jql": "filter = 1"},
+        {"jql": "project = 1 AND (status = Open) order\tby id"},
+        {"jql": "project = 1 AND 'Filter' not in (1)"},
         {"jql": "updated > now()"},
+        {"jql": 'updated > "now" ()'},
+        {"jql": "project = 1 AND (assignee = currentUser ())"},
+        {"jql": 'assignee in membersOf("x")'},
+        {"jql": 'summary ~ "\\"" AND updated > now()'},
         {"projects": [1], "labels": ["\0"]},
         {"projects": [1], "fields": ["description"]},
         {"projects": [1], "fields": ["customfield_10042", "customfield_10042"]},
@@ -33,6 +39,23 @@ from fyrr_connectors.jira.feeds import Cursor, IssueBinding
 def test_jira_invalid_scope_is_configuration_error(scope):
     with pytest.raises(ConfigError):
         Scope.parse(scope)
+
+
+@pytest.mark.parametrize(
+    "jql",
+    [
+        "project = 1 AND (status = Open OR status = Done)",
+        "project = 1 OR (labels is EMPTY AND NOT (status in (Open, Done)))",
+        "not(status = Done)",
+        'status CHANGED DURING ("2026/01/01", "2026/02/01") AND status WAS Done BY (a, b)',
+        "labels in (now, filter) AND summary ~ currentUser",
+        "text ~ 'order by' AND summary ~ \"now (filter = 1)\"",
+        r'summary ~ "say \"now()\""',
+        'summary ~ "Čtení (東京)" AND "Počet bodů" in (1, 2)',
+    ],
+)
+def test_jira_static_jql_is_accepted(jql):
+    assert Scope.parse({"jql": jql}).query() == jql
 
 
 @pytest.mark.parametrize(

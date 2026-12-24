@@ -2,157 +2,332 @@
 
 > **In short**
 >
-> - How to watch a running deployment: `fyrr writer status`,
->   `fyrr reader check`, `/readyz` and the telemetry in every successful tool
->   response of the default format.
-> - How readers pick up new versions, what `fyrr writer maintain` does, and
->   how to restore, retire or purge.
-> - How an operator queries the served version with DuckDB, around every
->   permission check.
-> - What a release keeps compatible, which changes need a fresh namespace, and
->   how to switch to one.
+> - Ask `fyrr writer status` how the writer is doing, and `fyrr reader check` or
+>   `GET /readyz` whether a reader can serve.
+> - Watch the age of permission and member reads. fyrr never ends a right because it is
+>   old, so a source that stops syncing keeps granting access.
+> - `fyrr writer serve` runs maintenance on its own. By default, deleted text leaves all
+>   versions after about two days and two hours. Temporary files can hold it for
+>   [a little over 7 days](#temporary-files) after it was written.
+> - To set a deployment up, see [deployment](deployment.md).
 
-Setting a deployment up (topology, images, scheduling) is in
-[deployment](deployment.md).
+| You want to | Read |
+| --- | --- |
+| Set up alerts | [What to alert on](#what-to-alert-on) |
+| Know whether fyrr is healthy | [Monitoring](#monitoring) |
+| Understand a log line | [Log lines](#log-lines) |
+| Look up a metric | [Reader metrics](#reader-metrics), [Writer metrics](#writer-metrics) |
+| Catch sources that stopped syncing | [Alert on source reads](#alert-on-source-reads) |
+| Find out why searches are slow | [First find where the time goes](performance.md#first-find-where-the-time-goes) |
+| Measure search quality | [Vector recall](#vector-recall) |
+| Know when readers see a new version | [Reader refresh](#reader-refresh) |
+| Know why storage grew | [Why storage grows](#why-storage-grows) |
+| Know why a write waits | [Maintenance and waiting writes](#maintenance-and-waiting-writes) |
+| Record every storage request | [Object-store diagnostics](#object-store-diagnostics) |
+| Restore, back up or copy | [Backup and restore](backup.md) |
+| Upgrade | [Compatibility and upgrades](upgrades.md) |
+| Stop serving a source, or repair a blocked one | [Retired and blocked sources](blocked-sources.md) |
+| Query the data with SQL | [DuckDB](duckdb.md) |
+
+## What to alert on
+
+Start with the first five. They tell you that readers are down or that rights are out of
+date.
+
+| Alert | How to see it | What to do |
+| --- | --- | --- |
+| A reader cannot serve | `GET /readyz` is not `200`, or `fyrr reader check` exits nonzero | Read the code in the answer and the reader's stderr. Check its access to storage |
+| The writer is down | `up` of the Prometheus job that scrapes its [metrics](#metrics) is 0 or absent | Restart it. Until then no new content and no revoked right is published |
+| Rights of a source are old | `fyrr_writer_missing_source_reads`, `fyrr_writer_oldest_source_read_timestamp_seconds` | Follow [Alert on source reads](#alert-on-source-reads) |
+| A source is blocked | `blocked_sources` in `writer status` is not empty | [Recover the source](blocked-sources.md#recover-a-blocked-source) |
+| Commits fail | `fyrr_writer_commit_rounds_total{outcome="failed"}` grows | Find `event=commit_failed` in the log and look up its [cause](#causes-of-a-storage-failure) |
+| Requests fail | `fyrr_reader_http_request_duration_seconds_count{code="503",route!~"readyz\|refresh"}` grows | Read the code in the answer. For `busy`, see [when the reader is busy](http-api.md#when-the-reader-is-busy) |
+| A reader stays on an old version | `event=mirror_pin_failed` in its log | [Free space](#when-the-disk-of-the-mirror-is-full) on the disk of its [mirror](architecture.md#terms) |
+| Requests wait | `rate(fyrr_reader_queue_wait_seconds_sum[5m]) / rate(fyrr_reader_queue_wait_seconds_count[5m])`, the average wait in seconds, grows | [Find where the time goes](performance.md#first-find-where-the-time-goes) |
+| A source stopped syncing | `fyrr_writer_failed_sources` is above 0 | Find `event=worker_failed` in the log. It names the source and the code |
+| Prepared changes pile up | `fyrr_writer_pending_envelopes`, or `pending_envelopes` in `writer status`, keeps growing | Check that a [committer](architecture.md#terms) runs and that no source is blocked |
+| Changes are refused | `fyrr_writer_rejected_envelopes_total` grows | The worker reads them again. If it repeats, run `fyrr writer sync SOURCE` and read its report |
+| Deleted text stays too long | `physical_purge_deadline_at_risk` in the `warnings` of `writer status` | Check for `event=maintenance_failed`, then run `fyrr writer maintain` |
+| Configuration drift | `unsynced_source_inputs`, `fixed_readers_kept` or `retired_source_configured` in `warnings` | See [Retiring and purging sources](blocked-sources.md#retiring-and-purging-sources) |
+| A setting without effect | `fixed_settings_differ` in `warnings` | See [What is fixed](tuning.md#what-is-fixed) |
 
 ## Monitoring
 
-- `fyrr writer status` prints the serving `content_sequence`, envelope and
-  pending-envelope counts, quarantined entries per reason, the directory's
-  identity generation, the age of the last permission and member read per
-  source (`source_reads`; null for a read that never completed), the
-  [blocked sources](#blocked-sources) (`blocked_sources`) and a `warnings` list with fixed codes (for example
-  `physical_purge_deadline_at_risk`). It never names documents or users.
-- `fyrr reader check` exits nonzero when the publication cannot be admitted;
-  the HTTP server answers `/readyz` from the head the version check holds,
-  with no storage request: not ready once a check fails or that head is two
-  check intervals old, or when the scheduler has failed. A reader whose
-  request scheduler of the configured namespace fails exits with a nonzero
-  code, over stdio and over HTTP (after draining its requests), so that its
-  supervisor restarts it; no liveness probe is needed. A failed scheduler of
-  a namespace opened by path does not end the process: that namespace
-  answers 503 until the reader restarts.
-- [Metrics](#metrics) are served in the Prometheus text format when a
-  `metrics_listen` address is configured.
-- [Vector recall](#vector-recall) says how closely the vector index agrees with
-  an exact search, measured on request.
-- Every successful MCP tool response in the default `structured` format carries
-  S3 request counts in `metadata.telemetry`. All tools but `search` report
-  stage timings there, too.
-- A tool call or JSON route answered under a code other than its internal one
-  (most often `storage_unavailable` for a failed embedding of an exact search,
-  a publication or a configuration fault) logs one line on stderr with both
-  fixed names and the tool, for example
-  `telemetry error=renamed internal=embedding_timeout client=storage_unavailable tool=search`.
-  `tool` is `search`, `fetch`, `list_filters`, `aggregate`, `recall` or
-  `report`. Many of these internal codes do not heal by retrying.
-- `fyrr writer serve` logs a failed sync worker as
-  `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE`:
-  `code` is the closed code the worker's report names, or `timed_out` or
-  `worker_failure` when it has none it may name. When the worker's provider
-  host did not start (`provider_invalid` before any kind ran,
-  `provider_failure` for a kind), the line ends in `cause=CAUSE`:
-  `python_unavailable` (no Python 3.11 or newer found), `sdk_unavailable` (the
-  connector SDK or pyarrow cannot be imported), `protocol_mismatch` (the
-  installed SDK speaks another host protocol) or `python_failure`. Run
-  `fyrr config check` to diagnose the installation. The `writer sync`
-  report does not include the service log's `cause` field.
-- `fyrr writer serve` logs a failed maintenance turn as
-  `writer_service event=maintenance_failed namespace=NAME code=CODE`: the
-  namespace and the closed code of the error, never its text.
-- A `storage_unavailable` the writer logs (`event=commit_failed`,
-  `maintenance_failed`, `directory_pull_failed`, `sweep_failed` and
-  `scim_failed`) carries
-  `cause=CATEGORY` where the storage or dataset error behind it is known:
-  `precondition`, `already_exists`, `not_found`, `permission_denied` or
-  `unauthenticated`, the categories of `telemetry head_write=failed` but its
-  generic `storage_unavailable`, which logs no `cause`. No path, object or library message is
-  logged. The code sent to a client or printed by a command stays
-  `storage_unavailable`. A commit that could not use the writer's local
-  scratch space (`TMPDIR`) to verify staged files logs `cause=scratch`.
-- `writer_service event=directory_pull_failed code=directory_pull_failed` carries
-  `cause=CATEGORY`: `client_unavailable`, `request_failed` (not retried: TLS, a
-  redirect), `retries_exhausted` (every try timed out, lost its connection or
-  got a 5xx or 429), `unauthorized` (401 or 403: check the credential and its
-  roles), `status` (another answer that is not a success), `body_too_large`,
-  `body_invalid` (not JSON), `shape_invalid`, `field_invalid`, `duplicate_id`,
-  `group_limit`, `unknown_group` or `snapshot_invalid`. No URL, id or answer
-  text is logged; `fyrr writer sync --directory` still prints
-  `directory_pull_failed`.
+### Is the writer healthy?
+
+Run `fyrr writer status --json` on a terminal (needs v0.3.0). On earlier versions, run
+`fyrr writer status`. In this shortened output, one quarantine entry needs attention.
+
+```json
+{
+  "warnings": [],
+  "content_sequence": 9,
+  "pending_envelopes": 0,
+  "blocked_sources": [],
+  "quarantine": {"document_invalid": 1},
+  "source_reads": []
+}
+```
+
+| Field | Fine when | If not |
+| --- | --- | --- |
+| `warnings` | Empty | For `physical_purge_deadline_at_risk`, see below. For `fixed_settings_differ`, see [What is fixed](tuning.md#what-is-fixed). For the others, see [Retiring and purging sources](blocked-sources.md#retiring-and-purging-sources) |
+| `blocked_sources` | Empty | [Recover the source](blocked-sources.md#recover-a-blocked-source) |
+| `pending_envelopes` | It does not keep growing | Check that a committer runs |
+| `source_reads` | No `age_ms` is much over the interval of that read, and none is null | Follow [Alert on source reads](#alert-on-source-reads) |
+| `quarantine` | Empty | Look at the source for invalid text, damaged files and texts over `writer.document_max_bytes`. Count entries by source with [`writer status --sources`](cli.md#status) (needs v0.3.0) |
+| `content_sequence` | It grows after a change is committed | Look for `event=commit_failed` in the [log](#log-lines) |
+| `directory.identity_generation` | It grows after a change of users or groups | Look for `event=directory_pull_failed` in the log |
+
+The [CLI page](cli.md#status) explains every field. **A content sync that fails is not in the
+status.** Look for `event=worker_failed` in the log, or at the metric
+`fyrr_writer_failed_sources`.
+
+`physical_purge_deadline_at_risk` means that fyrr cannot confirm that deleted text and old
+versions leave storage within `writer.purge_window`. The usual reason is that no maintenance
+has completed in time. It can also appear when there is too much to check: 64 rows that nobody
+may read, more than 64 older versions, or a check that takes too long.
+
+### Is the reader healthy?
+
+Run `fyrr reader check`. It opens the published version as a new reader would, and exits
+nonzero when that fails. It says nothing about a reader that already runs.
+
+To ask a running HTTP reader, call `GET /readyz`. It makes no storage request and answers
+`503` when
+
+- the last version check failed,
+- the last good check is more than two `reader.version_check_interval` old,
+- the reader's request scheduler has failed, or
+- the published identity, or the keys that verify callers, are not usable.
+
+You need no liveness probe. When the request scheduler of the configured namespace fails,
+the reader finishes its running HTTP requests and exits with a nonzero code, so that its
+supervisor restarts it.
+
+An HTTP reader also opens other namespaces that a request names in its
+[path](http-api.md#routes). When the scheduler of such a namespace fails, only that namespace
+answers `503`, until you restart the reader.
+
+### Log lines
+
+fyrr logs to stderr. Lines carry fixed codes, never a document, a query, a URL or a
+library message. What a single request cost is in the [telemetry](mcp-tools.md#telemetry)
+of its response.
+
+| Line | What it means | What to do |
+| --- | --- | --- |
+| `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE cause=CAUSE` | The sync of one source failed. The writer tries again at `retry_at` | Look up the [code and the cause](#codes-of-a-failed-worker), if the line has one |
+| `writer_service event=commit_failed code=CODE` | A commit round failed. What it published before the failure stays | Look up the [cause](#causes-of-a-storage-failure), if the line has one |
+| `writer_service event=maintenance_failed namespace=NAME code=CODE` | A maintenance run failed. Storage grows until one succeeds | Look up the [cause](#causes-of-a-storage-failure), if the line has one |
+| `writer_service event=directory_pull_failed code=CODE cause=CAUSE` | Users and groups could not be read | Look up the [cause](#causes-of-a-failed-directory-pull) |
+| `writer_service event=scim_failed status=STATUS code=CODE` | A SCIM request failed | Look up the [cause](#causes-of-a-storage-failure), if the line has one |
+| `writer_service event=sweep_failed code=CODE` | The writer could not list the namespaces | Check the storage and its permissions. The next hourly check starts again |
+| `writer_service event=sweep_incomplete unread=N rerank=M` | The hourly check skipped namespaces | See [Namespaces nobody writes to](#namespaces-nobody-writes-to) |
+| `telemetry chain=blocked source=SOURCE_ID kind=KIND` | A source is blocked | [Recover the source](blocked-sources.md#recover-a-blocked-source) |
+| `telemetry envelope=unreadable id=ID` | A stored batch is damaged | See [A damaged envelope](blocked-sources.md#a-damaged-envelope) |
+| `telemetry head_write=failed stage=STAGE category=CATEGORY` | Storage did not confirm the write that publishes a version or holds the lease | Look up the [category](#causes-of-a-storage-failure). Storage may still have applied the write |
+| `telemetry index_merge=skipped index=INDEX` | An index merge did not fit its time limit | None at first. If it repeats, raise [`step_max_duration`](reader-writer.md#writermaintenance-writerserve) |
+| `telemetry event=mirror_pin_failed kind=KIND os_error=CODE` | The disk of the mirror refused a file, so the reader stays on its version | [Free space](#when-the-disk-of-the-mirror-is-full) |
+| `telemetry error=renamed internal=CODE client=CODE tool=TOOL` | The reader sent the client a more general code than the real one | Act on [`internal`](#renamed-errors) |
+
+#### Codes of a failed worker
+
+`code` is the code in the worker's report. It is `timed_out` or `worker_failure` when the
+report has none. An error inside a connector is always `provider_failure`. When fyrr knows
+the connector's own code, the line ends in it, for example `cause=github_rate_wait_budget`.
+The page of the connector explains the common ones. Without a cause, follow
+[When a connector fails](connectors/README.md#when-a-connector-fails).
+
+The line also ends in a cause when the connector's Python process did not start. The code is
+`provider_failure` when this happened for one kind of read (`content`, `permissions`, `members`
+or `reconcile`), and `provider_invalid` when it happened before the first one. Run
+`fyrr config check` to diagnose the installation. The report of `fyrr writer sync` does not
+show this cause.
+
+| Cause | What it means |
+| --- | --- |
+| `python_unavailable` | No Python 3.11 or newer was found |
+| `sdk_unavailable` | The connector SDK or pyarrow cannot be imported |
+| `protocol_mismatch` | The installed SDK does not match this fyrr |
+| `python_failure` | Python failed in another way |
+
+#### Causes of a storage failure
+
+The lines `commit_failed`, `maintenance_failed`, `directory_pull_failed`, `sweep_failed` and
+`scim_failed` add `cause=CATEGORY` to `storage_unavailable` when the reason is known. What a
+client or a command sees stays `storage_unavailable`.
+
+| Cause | What it means |
+| --- | --- |
+| `precondition`, `already_exists` | Another process changed or created the object first |
+| `not_found` | The object or the bucket is not there |
+| `permission_denied` | The credentials may not do this |
+| `unauthenticated` | Storage does not accept the credentials |
+| `scratch` | A commit could not use the writer's local [working space](#working-space) (`TMPDIR`) |
+| `not_implemented` | A commit wrote a new object, and the storage does not know the [conditional PUT](configuration.md#storage) for it |
+
+`telemetry head_write=failed` uses the same categories, except the last two. It adds
+`storage_unavailable` for everything else.
+
+#### Causes of a failed directory pull
+
+`fyrr writer sync --directory` prints only `directory_pull_failed`. The log of
+`fyrr writer serve` adds the cause:
+
+| Cause | What it means |
+| --- | --- |
+| `unauthorized` | The answer was 401 or 403. Check the credential and its roles |
+| `retries_exhausted` | Every try timed out, lost its connection, or got a 5xx or 429 |
+| `request_failed` | A problem that is not retried, such as TLS or a redirect |
+| `status` | Another answer that is not a success |
+| `body_too_large`, `body_invalid` | The answer is too large, or is not JSON |
+| `shape_invalid`, `field_invalid` | The JSON has another shape, or a field is missing or not valid |
+| `duplicate_id` | An ID appears twice, or groups contain each other in a circle |
+| `unknown_group` | A person belongs to a group that was not read |
+| `group_limit` | The directory has more groups than fyrr reads |
+| `snapshot_invalid` | The users and groups that were read are not consistent |
+| `client_unavailable` | The HTTP client could not be created |
+
+#### Renamed errors
+
+The reader hides some internal codes from clients. The log line has both names, for example:
+
+```text
+telemetry error=renamed internal=embedding_timeout client=storage_unavailable tool=search
+```
+
+`tool` is `search`, `fetch`, `list_filters`, `aggregate`, `recall` or `report`. The client
+most often sees `storage_unavailable`. The real reason can be the embedding server, the
+reranker, a damaged publication, the configuration, or a memory or mirror limit. Many of these
+do not go away when the client tries again.
 
 ## Metrics
 
-`reader.http.metrics_listen` (reader) and `writer.serve.metrics_listen`
-(`fyrr writer serve`) open an extra listener that serves `GET /metrics` in the
-Prometheus text format. Without them there is no listener. It has no
-authentication, so bind it to a loopback or private address. It is for
-operators only: the walk and admission totals describe the whole namespace,
-not one caller's grant. No label or
-value carries a namespace name, an identity, a query or document text, and
-every label has a few fixed values. The writer counters below cover events in the
-`fyrr writer serve` process. Separate sync workers and CLI commands log
-their own failures.
+fyrr serves Prometheus metrics at `GET /metrics` on an extra listener. It is off until you
+give it an address:
 
-| Process | Metric | Meaning |
-| --- | --- | --- |
-| reader | `fyrr_reader_http_request_duration_seconds{route,code}` | Histogram of HTTP requests by route (`mcp`, `search`, `fetch`, `aggregate`, `recall`, `prewarm`, `report`, `list`, `readyz`, `refresh`, `metadata`, `other`) and HTTP status code; its `_count` is the request count. |
-| reader | `fyrr_reader_queue_wait_seconds` | Histogram of the time from the arrival of a request to the start of its execution. |
-| reader | `fyrr_reader_mirror_hits_total` | Reads answered from the local mirror. |
-| reader | `fyrr_reader_object_store_requests_total`, `fyrr_reader_object_store_bytes_total` | Reads the mirror sent to the object store, and their bytes. |
-| reader | `fyrr_reader_mirror_bytes` | Bytes of the local mirrors, as last measured. |
-| reader | `fyrr_reader_mirror_evictions_total` | Mirror files removed to make room. |
-| reader | `fyrr_reader_open_namespaces` | Namespaces held open: the configured one and those opened by request path. |
-| reader | `fyrr_reader_query_embedding_cache_total{outcome}` | Query embedding cache lookups per query position in `prepare()` (`hit` or `miss`; duplicate queries in a batch count per position, and late hits resolved in `schedule()` remain counted as misses). |
-| reader | `fyrr_reader_query_embedding_calls_total`, `fyrr_reader_query_embedding_retries_total` | Live query embedding HTTP request attempts made by the reader (including retries and attempts that fail during connect), and the retries among them. |
-| reader | `fyrr_reader_admission_build_seconds{retired}`, `fyrr_reader_admission_rows_total{retired}` | Histogram of the row mask builds of a grant (once per subject and version), and the rows they admitted; `retired` is `1` when a source is retired. |
-| reader | `fyrr_reader_partition_walk_seconds{phase}`, `fyrr_reader_partition_walk_partitions_total`, `fyrr_reader_partition_walk_rows_total` | Histogram of the walks of the vector index for a grant's partition maps: `roots` takes the roots the generation opened at its first binding, `table` reads every partition once per generation, `count` counts a grant's rows from that table, and `partitions` reads and counts by row where the table cannot be used. The counters are the partitions and row IDs read. |
-| reader | `fyrr_reader_dense_partitions_searched_total` | Vector-index partitions that dense searches by the caller's partition maps searched. Each pass adds a segment's partitions once that segment's index search returns, so a search whose rescore pool grows counts every pass; a segment whose search fails adds nothing, and segments that returned before it stay counted; see [callers who read few rows](tuning.md#callers-who-read-few-rows). The native search, including the fallback to it, is not counted. |
-| reader | `fyrr_reader_filter_mask_seconds{kind}`, `fyrr_reader_filter_mask_rows_total{kind}` | Histogram of the row masks of a request (`filter`, `contains`, `fetch`), and their rows that the caller's grant admits. |
-| writer | `fyrr_writer_publications_total` | Content publications: each new manifest version, from a commit group or a maintenance run. A change of the head without one, such as a rejection before the first version, is not counted. |
-| writer | `fyrr_writer_commit_rounds_total{outcome}` | Commit rounds: `published` (at least one publication), `idle`, `busy` or `failed`. An idle round can include [API writes](http-api.md#write-documents) that skipped every change. Count skipped changes from the responses. |
-| writer | `fyrr_writer_commit_duration_seconds` | Histogram of the duration of the rounds that published; a round may publish several groups. |
-| writer | `fyrr_writer_oldest_source_read_timestamp_seconds{kind}` | Oldest known successful upstream read in Unix seconds for `permissions` or `members`, zero when none is known. |
-| writer | `fyrr_writer_missing_source_reads{kind}` | Number of active sources with no known successful read of that kind. |
-| writer | `fyrr_writer_failed_sources` | Number of sources whose latest scheduled worker failed to start or finish successfully. Each counts once until a worker succeeds that reads every kind that is due, not only the permissions and members after a killed one. Starts at zero on restart. A successful worker can have changes still waiting for publication. |
-| writer | `fyrr_writer_pending_envelopes` | Envelopes waiting, summed over the namespaces the writer committed, each as of its last read; an idle round does not read them again. |
-| writer | `fyrr_writer_maintenance_steps_total{step}` | Maintenance steps done: `compaction` or `index_merge`. |
-| writer | `fyrr_writer_rejected_envelopes_total` | Envelopes the committer rejected. |
-| writer | `fyrr_writer_head_write_failures_total{stage,category}` | Failed head writes under a lease (`telemetry head_write=failed`). The stage is `publish`, `renew` or `release`. The storage category is `precondition`, `already_exists`, `not_found`, `permission_denied`, `unauthenticated` or `storage_unavailable`. The store may have applied the write, so a failure alone does not establish lease loss. Expiry before a write attempt does not increment this counter. |
-| writer | `fyrr_writer_unreadable_envelope_reads_total` | Envelope reads that did not parse (`telemetry envelope=unreadable`). Each failed parse counts, including repeated reads of the same envelope. See [Blocked sources](#blocked-sources). |
-| writer | `fyrr_writer_blocked_chain_observations_total{kind}` | Each walk that finds a blocked chain (`telemetry chain=blocked`) counts once. The kind is `content`, `permissions`, `members` or `reconcile`. Commit rounds and `/admin/status` can observe the same chain repeatedly. Check `blocked_sources` for the affected sources. |
-| writer | `fyrr_writer_sidecars_total{outcome}` | [Sidecar](#sidecars) jobs that ended: `written`; `namespace_gone` (the namespace was deleted, is being deleted, or is another one now); `file_gone` (version cleanup removed the file first); `file_digest_mismatch`; `sidecar_too_large`; `retry_exhausted` (storage failed for 10 minutes); `stopped` (the process ended first). All but `written` leave the file to a later scan. |
-| writer | `fyrr_writer_sidecar_queue_age_seconds` | Histogram of the time from a sidecar's job being queued to its sidecar being written. |
-| writer | `fyrr_writer_file_read_backs_total` | Files a publication read back to take their digest (`FileRef.digest`): written by an earlier process that stopped, or copied by Lance on the server. A file this process wrote, or one a worker prepared, is never read back. |
+- **Reader:** `reader.http.metrics_listen`
+- **Writer:** `writer.serve.metrics_listen`, for `fyrr writer serve`
 
-Histogram buckets are 5 ms to 120 s. Counters reset on restart and stay
-absent until their first update. For example, a fresh process does not serve
-`fyrr_reader_mirror_evictions_total` or
-`fyrr_writer_rejected_envelopes_total`.
+**The listener has no authentication. Bind it to a loopback or private address.** The
+numbers describe the whole namespace, not what one caller may read. No label or value holds
+a namespace name, an identity, a query or document text, and every label has a few fixed
+values.
+
+- Histogram buckets are 5 ms to 120 s.
+- Counters start again at zero when the process restarts. A counter is absent until its
+  first update, so a fresh process does not serve `fyrr_reader_mirror_evictions_total` or
+  `fyrr_writer_rejected_envelopes_total`.
+- The writer metrics cover only the `fyrr writer serve` process. Separate sync workers and
+  CLI commands log their own failures.
+
+### Reader metrics
+
+| Metric | Meaning |
+| --- | --- |
+| `fyrr_reader_http_request_duration_seconds{route,code}` | Histogram of HTTP requests by [route](#labels-of-the-reader-metrics) and status code. Its `_count` is the number of requests |
+| `fyrr_reader_queue_wait_seconds` | Histogram of the time from the arrival of a request to its start |
+| `fyrr_reader_open_namespaces` | Open namespaces: the configured one and those opened by request path |
+| `fyrr_reader_mirror_hits_total` | Reads answered from the local [mirror](architecture.md#terms) |
+| `fyrr_reader_object_store_requests_total` | Reads that the mirror sent to the object store |
+| `fyrr_reader_object_store_bytes_total` | Bytes of those reads |
+| `fyrr_reader_mirror_bytes` | Bytes of the local mirrors, as last measured |
+| `fyrr_reader_mirror_evictions_total` | Mirror files removed to make room |
+| `fyrr_reader_query_embedding_calls_total` | HTTP requests to the embedding server, with retries and failed connections |
+| `fyrr_reader_query_embedding_retries_total` | The retries among them |
+| `fyrr_reader_query_embedding_cache_total{outcome}` | Lookups in the cache of query embeddings: `hit` or `miss`. Each query of a batch counts, duplicates too |
+| `fyrr_reader_admission_build_seconds{retired}` | Histogram of the time to find the rows that a caller may read. The reader keeps the result, but can need it again for the same caller. `retired` is `1` when a source is retired |
+| `fyrr_reader_admission_rows_total{retired}` | Rows found readable by those builds |
+| `fyrr_reader_filter_mask_seconds{kind}` | Histogram of the time to find the rows that a request selects: `filter`, `contains` or `fetch` |
+| `fyrr_reader_filter_mask_rows_total{kind}` | Rows it selected that the caller may read |
+| `fyrr_reader_partition_walk_seconds{phase}` | Histogram of reads of the vector index that find where a caller's rows are. See the [phases](#labels-of-the-reader-metrics) |
+| `fyrr_reader_partition_walk_partitions_total` | Index partitions read by them |
+| `fyrr_reader_partition_walk_rows_total` | Row IDs read by them |
+| `fyrr_reader_dense_partitions_searched_total` | Index partitions searched for [callers who read few rows](performance.md#callers-who-read-few-rows) |
+
+#### Labels of the reader metrics
+
+- **`route`** is `mcp`, `search`, `fetch`, `aggregate`, `recall`, `prewarm`, `report`,
+  `list`, `readyz`, `refresh`, `metadata` or `other`.
+- **`phase`** says how the vector index was read. `roots` opens its entry files and copies them
+  to the mirror. `table` reads every partition, once per version. `count` counts a
+  caller's rows from that table. `partitions` reads and counts row by row when the table
+  cannot be used.
+- **`outcome`** of the embedding cache: a query that is found only later, while the request
+  is scheduled, still counts as `miss`.
+
+`fyrr_reader_dense_partitions_searched_total` counts every pass of a search, but no segment
+whose search failed. The normal search of the whole index is not counted.
+
+### Writer metrics
+
+| Metric | Meaning |
+| --- | --- |
+| `fyrr_writer_commit_rounds_total{outcome}` | Commit rounds: `published`, `idle`, `busy` or `failed` |
+| `fyrr_writer_commit_duration_seconds` | Histogram of the rounds that published. A round can publish several groups |
+| `fyrr_writer_publications_total` | New published versions, from commits and from maintenance |
+| `fyrr_writer_pending_envelopes` | Batches that wait, over all namespaces this writer committed. An idle round does not read them again |
+| `fyrr_writer_rejected_envelopes_total` | Batches that the committer refused |
+| `fyrr_writer_failed_sources` | Sources whose last sync worker failed. Starts at zero on restart |
+| `fyrr_writer_missing_source_reads{kind}` | Active sources with no known successful read of `permissions` or `members` |
+| `fyrr_writer_oldest_source_read_timestamp_seconds{kind}` | The oldest last successful read of `permissions` or `members`, in Unix seconds. Zero when none is known |
+| `fyrr_writer_blocked_chain_observations_total{kind}` | How often the writer found a [blocked source](blocked-sources.md#blocked-sources): `content`, `permissions`, `members` or `reconcile` |
+| `fyrr_writer_unreadable_envelope_reads_total` | Reads of a [damaged envelope](blocked-sources.md#a-damaged-envelope). Repeated reads of the same one count again |
+| `fyrr_writer_head_write_failures_total{stage,category}` | Failed writes of the object that names the published version: `publish`, `renew` or `release` |
+| `fyrr_writer_maintenance_steps_total{step}` | Maintenance steps done: `compaction` or `index_merge` |
+| `fyrr_writer_sidecars_total{outcome}` | [Sidecar](#sidecars) jobs that ended. See the [outcomes](#sidecar-outcomes) |
+| `fyrr_writer_sidecar_queue_age_seconds` | Histogram of the time from queuing a sidecar job to its written sidecar |
+| `fyrr_writer_file_read_backs_total` | Files that a publication read back to compute their digest |
+
+Some of them need more words:
+
+- **`fyrr_writer_commit_rounds_total`**: an `idle` round can include
+  [API writes](http-write.md) that skipped every change.
+- **`fyrr_writer_publications_total`** does not count a change without a new content
+  version, such as a rejection before the first version.
+- **`fyrr_writer_failed_sources`** counts a source until a worker succeeds that reads every
+  kind that is due.
+- **`fyrr_writer_blocked_chain_observations_total`** grows with every commit round and every
+  `/admin/status` that meets the same blocked source. To see which sources are affected, use
+  `blocked_sources`.
+- **`fyrr_writer_head_write_failures_total`**: `category` is one of the
+  [storage causes](#causes-of-a-storage-failure). Storage may have applied the write, so a
+  failure alone does not mean that the lease is lost. A lease that expired before the write
+  is not counted.
+- **`fyrr_writer_file_read_backs_total`** counts only files that a stopped process left and
+  files that storage copied itself.
+
+#### Sidecar outcomes
+
+| Outcome | What it means |
+| --- | --- |
+| `written` | The sidecar is stored |
+| `namespace_gone` | The namespace was deleted, is being deleted, or was created again |
+| `file_gone` | Maintenance deleted the file first |
+| `file_digest_mismatch` | The file does not have the published digest |
+| `sidecar_too_large` | The file is too large to get a sidecar |
+| `retry_exhausted` | Storage failed for 10 minutes |
+| `stopped` | The process ended first |
+
+After every outcome except `written`, a later scan looks at the file again.
 
 ### Alert on source reads
 
-Scrape each `fyrr writer serve` instance. The two gauges cover the sources in
-its startup configuration with `permissions = "sync"` and an interval for
-the kind. Both start at zero for a kind with no such sources. Removing a
-source or changing its mode takes effect on restart. A configured source
-drops out of both gauges when its worker reports retirement. Until then
-(even if provider startup fails) the service counts it conservatively.
+A source whose permissions or members are no longer read keeps granting the last published
+access. Two gauges show it for each kind:
 
-After a restart every configured read starts as missing. A worker reports
-the cursor timestamp after a complete read, including one that found no
-changes. A worker that skips a read because it is not due reports the
-existing cursor timestamp. A failed or partial read leaves the previous
-observation in place, or the read missing if none was known. Each process
-learns about other writers' reads only when its own workers observe them.
-Keep the instance label. Summing counts can double count sources and taking
-the newest timestamp across writers can hide a stalled writer. Scrapes
-read only memory.
+- `fyrr_writer_missing_source_reads` counts sources with no known read.
+- `fyrr_writer_oldest_source_read_timestamp_seconds` is the time of the oldest last read.
 
-This example assumes five-minute intervals and allows ten minutes since
-completion and two minutes for worker startup. Adjust the limits for the
-slowest expected read of each kind. Keep the clocks synchronized. Set the
-job name to your scrape job and monitor each expected target if discovery
-can drop individual instances.
+They cover the sources with `permissions = "sync"` and an interval for that kind. A scrape
+reads only memory.
+
+#### Alert rules
+
+This example assumes five-minute intervals. It allows ten minutes since the last completed
+read and two minutes for the workers to start. Set the limits to the slowest read you
+expect, and the job name to your scrape job.
 
 ```yaml
 groups:
@@ -168,1072 +343,457 @@ groups:
         expr: time() - (fyrr_writer_oldest_source_read_timestamp_seconds{job="fyrr-writer"} > 0) > 600
 ```
 
-1. **Source lag.** Run `fyrr writer status` with the affected writer's
-   configuration. Find the alert's `kind` in `source_reads` and look for a
-   null `last_read_at` or the highest `age_ms`. Match `source_id` to
-   `event=worker_failed` and its retry time. Status reads storage, so it
-   can show a read another writer completed. `unsynced_source_inputs` and
-   `unsynced_sources` indicate configuration drift. A successful content
-   sync says nothing about either rights read.
-2. **Publication lag.** A completed read can still have unpublished changes.
-   Check `pending_envelopes`, `blocked_sources`, rejections and commit
-   failures on the committer. Check the published `content_sequence` and
-   `directory.identity_generation`. An unchanged read needs no publication.
-3. **Reader lag.** Once the change is published, check `/readyz` and retry
-   the affected request with `consistency: "strong"`. This checks the
-   serving head, never the upstream source. The
-   [revocation bound](security.md#revocation) starts at publication and
-   defaults to 60 seconds. If the source cannot be refreshed and access
-   must end, retire the source.
+- **Scrape every `fyrr writer serve` instance and keep the instance label.** Each process
+  knows only the reads of its own workers. A sum can count a source twice, and the newest
+  time over all writers can hide one that stalled.
+- Keep the clocks of the hosts synchronized.
+- If your service discovery can drop an instance, monitor each expected target too.
+
+#### When an alert fires
+
+Find out where the change is stuck:
+
+1. **At the source.** Run `fyrr writer status` with the configuration of the affected
+   writer. In `source_reads`, find the `kind` of the alert and look for a null
+   `last_read_at` or the highest `age_ms`. Then find the same `source_id` in the
+   `event=worker_failed` lines. A successful content sync says nothing about permissions or
+   members.
+2. **Before the commit.** A completed read can still wait to be published. Check
+   `pending_envelopes`, `blocked_sources`, rejections and `event=commit_failed` on the
+   committer. A read that found no change needs no publication.
+3. **At the reader.** Check `/readyz` and repeat the request with `consistency: "strong"`.
+   This checks the published version, never the source. The
+   [revocation bound](security.md#revocation) starts at the publication and is 60 seconds by
+   default.
+
+If the source cannot be read and access must end,
+[retire the source](blocked-sources.md#retiring-and-purging-sources). This is final.
+
+#### What the gauges count
+
+- **After a restart** every configured read is missing until a worker reports it. A worker
+  that skips a read because it is not due reports the time of the last one.
+- **A failed or partial read** changes nothing. A read that found no changes counts as
+  successful.
+- **A new, removed or switched source** takes effect when you restart the service.
+- **A retired source** counts until its worker reports the retirement, even if its connector
+  cannot start.
+- **Without any such source** both gauges are zero.
 
 ## Vector recall
 
-The vector index finds the nearest rows approximately. Its recall is the share
-of the rows an exact search over the same rows would return that the index
-returned too, at the 10 and at the 75 nearest (`recall_at_10`, `recall_at_75`).
-The reader measures it on request, over the rows the caller may read, under
-the same filter and with the namespace's distance.
+The vector index finds the nearest rows approximately. Its recall is the share of the rows of
+an exact search that the index returns too, for the 10 and for the 75 nearest rows
+(`recall_at_10`, `recall_at_75`).
 
-At rank 10, equally distant rows can fill the places tied at the cutoff,
-including rows outside the exact reference's 75 IDs. At rank 75 the metric
-compares IDs, so ties at that cutoff can lower it even for exact searches.
+Ask for it with [`POST /v1/namespaces/{namespace}/recall`](http-search.md#recall). The reader
+samples stored vectors and searches for each of them, so you need no live traffic.
 
-`POST /v1/namespaces/{namespace}/recall` measures a number of stored vectors
-at once, whatever the traffic. It needs the `admin` and the `read` role of an
-[API key](identity.md#identityapi_keys), and the key reads only the rows its
-`readers` bind it to: they are the rows it samples and searches. See
-[Recall](http-api.md#recall) for the body and the answer. The request holds one
-query slot, like a query, and its `deadline_ms` bounds the whole run: each
-sampled vector costs one index search and one exact scan of every row the key
-may read and the filter selects, so size `count` and the deadline to the
-namespace. The answer holds counts and recall, never a document's key or text.
+- **Key.** The request needs an [API key](identity.md#identityapi_keys) with the `admin` and
+  the `read` role. It samples and searches only the rows that the `readers` of the key may
+  read.
+- **Cost.** Each sampled vector costs one index search and one exact scan of every row that
+  the key may read and the filter selects. Choose `count` and `deadline_ms` to fit the
+  namespace. `deadline_ms` limits the whole run, which holds one query slot.
+- **Privacy.** The answer holds counts and recall, never a document's key or text.
+- **Same distance.** For `recall_at_10`, a row that is as far away as the tenth one counts as
+  found. For `recall_at_75`, only the exact 75 rows count. Rows with equal distances can
+  therefore lower that value, even for an exact search.
 
 ## Reader refresh
 
-Readers check the serving head every `reader.version_check_interval` (30 s),
-or on `SIGHUP`, or HTTP `POST /admin/refresh` when
-`reader.http.operator_credential` is set (rate-limited to once per five seconds; it answers `503`
-when the head or, on a reader that declares API keys, `api-keys.json` cannot be read). An HTTP
-reader started before the namespace's first content publication answers `503
-publication_unavailable` and tries to open the namespace at each of those intervals, or at once on
-`SIGHUP`; its metrics listener is bound only once it serves. When the namespace is deleted while it
-waits, it exits with `storage_unavailable`, as a reader started without a namespace does.
+Readers find a new version on their own, every `reader.version_check_interval` (30 s). To
+make a reader check at once:
 
-The reader prepares a new version in the background and activates it between
-requests. If preparation fails, the reader retries. Until the switch, it can
-serve the previous version only while the current permissions allow it and
-the version is younger than `writer.purge_window`, measured from publication.
+- send it `SIGHUP`, or
+- call `POST /admin/refresh` with `Authorization: Bearer TOKEN`, the value of
+  `reader.http.operator_credential`. Without that setting the route does not exist.
 
-A version can stay current past that age. Once the reader sees a newer
-version, the age limit applies immediately. For example, with the default
-one-day window, replacing a two-day-old version can make a fetch return
-`503 storage_unavailable` until the new version is ready. The writer keeps
-the old files for at least an hour after replacement, but that does not
-extend the reader's window.
+| Answer of `/admin/refresh` | What it means |
+| --- | --- |
+| `401` | The token is wrong or missing |
+| `429` | The last call was less than five seconds ago |
+| `503` | The reader cannot read the published version, or the published API keys if it uses them |
 
-When the namespace at the reader's
-storage URI is deleted, a running reader refuses every request
-(`storage_unavailable`) from its next version check on. When it is created again there, the reader refuses
-with `authorization_unavailable` until it has prepared the new namespace's
-first publication, then switches to it without a restart; it never serves the old namespace's rows.
-Memory and disk are bounded by
-`reader.memory_max_bytes` and `reader.mirror_max_bytes`, for all open
-namespaces together. A reader of an earlier release kept the mirrors of namespaces opened by
-request path in `<reader.mirror_path>.paths`; after stopping those readers,
-remove that directory (`rm -rf <reader.mirror_path>.paths`), because this
-release neither reads nor sweeps it.
+The reader prepares the new version in the background and switches between requests. If the
+preparation fails, it tries again. All open namespaces share `reader.memory_max_bytes` and
+`reader.mirror_max_bytes`. The process needs
+[more memory](performance.md#size-the-memory-of-a-reader) than the first of them.
+
+### While a new version is being prepared
+
+The reader can go on with the previous version while the current permissions allow it and
+that version is younger than `writer.purge_window`, counted from its publication.
+
+**A quiet namespace can show an error here.** The current version has no age limit, but
+gets one as soon as the reader sees a newer version. With the default of one day,
+replacing a two-day-old version can make requests answer `503 storage_unavailable`, or
+`503 authorization_unavailable` for OIDC callers, until the new version is ready.
+
+### When the disk of the mirror is full
+
+The reader keeps answering. What it cannot keep on the disk, it reads from storage, so
+searches are slower and the answers are the same.
+
+To open a new version, the reader still has to write a small file there. If something else
+has filled the disk to the last byte, the reader logs `event=mirror_pin_failed` and stays on
+the version it has. Requests with `consistency: "strong"` then fail until there is space.
+
+**Free the space soon.** Otherwise every request answers `503 storage_unavailable` once the
+version is [too old](#while-a-new-version-is-being-prepared), which can be at once.
+
+### When S3 goes silent
+
+The reader waits up to 5 s for the next bytes of an answer from S3. If nothing comes, it drops
+the connection and asks again for what is missing. The limit does not touch an answer that
+keeps delivering.
+
+**Is your service slower than that?** A gateway that fetches a whole object before it answers
+can need more than 5 s before each first byte. Set a higher limit in the environment of the
+reader, for example `AWS_READ_TIMEOUT=20s`. The writer has no such limit, unless you set the
+variable for it too.
+
+### When there is no namespace yet, or it is deleted
+
+| What happens | What the reader does |
+| --- | --- |
+| An HTTP reader starts before the namespace is created | Exits with `storage_unavailable`. Start it again after `writer namespace create` |
+| An HTTP reader starts before the first content is published | Answers `503 publication_unavailable`. It tries again at each check interval, or at once on `SIGHUP` |
+| The namespace is deleted while that reader waits | Exits with `storage_unavailable` |
+| The namespace is deleted while the reader serves | From its next version check on, refuses requests with `storage_unavailable`, or `authorization_unavailable` for OIDC callers |
+| It is created again with the same name in the same storage | Refuses with `authorization_unavailable` until the first new version is ready, then serves it without a restart |
+
+A reader never serves rows of the old namespace after the new one exists. The metrics
+listener of a waiting reader opens only once the reader serves.
 
 ## Maintenance and retention
 
-Maintenance keeps a version for at least `writer.purge_window` (one day)
-from publication and at least one hour from the commit that replaces it.
-That hour starts even if a reader is asleep. `fyrr writer
-maintain` runs in lease-held steps: it publishes pending permission changes,
-removes unreadable rows, compacts fragments, updates indexes and deletes
-retired versions, old envelopes, the publication manifests that only older
-versions named, the member, container grant and directory objects that no
-head of the last hour names, and the [sidecars](#sidecars) older than an hour
-that no kept publication lists, with one more `LIST` of `pages/` and no
-further read of a manifest: it takes the files of each kept publication from
-the manifests the run reads anyway. A run that cannot read every kept manifest
-deletes no sidecar. A namespace without a publication, such as one created
-again, keeps no old sidecar.
-Whether a version that leaves the window while a run is under way is deleted by
-that run or the next one depends on when the run reads its history.
-Before it deletes from what a listing of publication manifests, policy or
-identity objects has answered, a run reads the head in storage: if another
-process holds the lease, it deletes none of them, and it never deletes the
-manifest that head names. A process that takes the lease after that read does
-not stop the deletion of what the run listed before it, as before; the manifest
-it publishes is not in that listing. Hosts that share a namespace so
-need no common clock to keep the served manifest; one whose clock runs behind
-can still delete other old files until its next lease renewal fails, a third of
-the lease time later.
-`fyrr writer serve` runs it when
-the served version has a vector index with more than 64 segments and two neighbors that fit one merge step (see `writer.maintenance.step_max_duration`), or, at most once
-an hour, has fragments with deletions or has gone
-`writer.purge_window` minus one hour (or three days, if shorter) without it; `writer.serve.maintenance =
-false` turns that off; see also
-[waiting writes](#maintenance-and-waiting-writes) and
-[what a delete leaves](#what-a-delete-leaves-and-until-when). Both give the
-vector index of a grown namespace a model of more partitions, in steps (see
-[`dense_partition_rows`](tuning.md)). Physical purge
-removes one revoked document root per bounded step and publishes that step
-before continuing. A large revoke
-therefore needs multiple publications; permission changes are drained
-between steps.
-A document has no readers until a permissions read names them when it is new,
-returns after a delete or its own content took away the last of them.
-Maintenance keeps its text until then. It removes the text of a document that
-a permissions read left without readers. When a later one names readers again,
-most connectors send the text again on their own. `google-drive` and `notion`
-read only what changed: there it returns with
-`fyrr writer sync SOURCE --kind content --full`, run once that permissions
-read is committed.
+Maintenance keeps searches fast and removes what nobody may read. `fyrr writer serve` runs it
+for you. To run it yourself:
+
+```sh
+fyrr writer maintain
+```
+
+A run works in steps, and each step holds the namespace lease. It
+
+- publishes waiting permission changes,
+- removes the text of [documents without readers](#documents-without-readers),
+- joins small data files and updates the indexes, and
+- deletes old versions, old envelopes and other files that no kept version needs.
+
+`fyrr writer serve` starts a run when the published version
+
+- has never had maintenance, or
+- lacks an attribute index that the settings ask for, or has it with another kind or
+  analyzer, or
+- has a vector index with more than 64 segments, two neighbors of which fit one step
+  ([`step_max_duration`](reader-writer.md#writermaintenance-writerserve)), or
+- has data files with deleted rows, at most once an hour, or
+- has gone without maintenance for `writer.purge_window` minus one hour, or for three days
+  if that is shorter, also at most once an hour.
+
+Set `writer.serve.maintenance = false` to turn this off. As a namespace grows, maintenance
+also gives its vector index more partitions, in steps
+([`dense_partition_rows`](tuning.md#the-size-of-partitions)).
+
+### Why storage grows
+
+| What takes the space | When it goes |
+| --- | --- |
+| Old versions | At the first maintenance after a version is `writer.purge_window` old (one day) and was replaced at least one hour ago |
+| Text of deleted documents | See [What a delete leaves](#what-a-delete-leaves-and-until-when) |
+| Text of documents without readers | See [Documents without readers](#documents-without-readers) |
+| [Sidecars](#sidecars) | At a maintenance, once no kept version lists the file and the sidecar is over an hour old |
+| [Temporary files](#temporary-files) of syncs and writes, also of successful ones | At the first maintenance after they are 7 days old |
+| Incomplete multipart uploads on S3 | Only with a [lifecycle rule](#sidecars) of the bucket |
+
+If storage keeps growing, look for `event=maintenance_failed` and for
+`physical_purge_deadline_at_risk`, then run `fyrr writer maintain`.
+
+- A reader that was suspended for more than an hour can find the files of its version gone.
+- A version that becomes old during a run may be deleted by that run or by the next one.
+- **Several hosts.** Before a run deletes old versions, it checks that no other process holds
+  the lease. It never deletes the version that readers are served. A host whose clock runs
+  behind can still delete other old files for about 20 seconds, so keep the clocks in step.
+- A run that cannot read the list of files of every kept version deletes no sidecar.
+
+### Documents without readers
+
+What happens to the text of a document that nobody may read depends on where it came from:
+
+| Document | Its text |
+| --- | --- |
+| From a source with `permissions = "sync"`, and a permissions read says that nobody may read it | Maintenance removes it |
+| From such a source, and it waits for a permissions read: it is new, came back after a delete, or its new content needs one | Stays while it waits |
+| Written through the write API | **Stays until you delete the document** |
+| From a source that is not in the configuration of the writer | Stays until you [purge the source](blocked-sources.md#retiring-and-purging-sources), which is final |
+
+If a later permissions read names readers again, most connectors send the text again on their
+own. `google-drive` and `notion` do not. For them, commit that permissions read and then run:
+
+```sh
+fyrr writer sync SOURCE --kind content --full
+fyrr writer commit
+```
 
 ### Sidecars
 
-A file of a version larger than 1 MiB gets a sidecar,
-`namespaces/<ns>/pages/<path>.<digest>`: the levels of the page tree whose
-root is the file's digest in the manifest, about 1/256 of the file. The writer
-that published the file writes it in the background once the head that
-publishes the file is written, so it never delays a commit and is never
-written for a publication that failed: from the tree it kept while the file
-went to storage, or, when its 64 MiB of sidecar memory were taken, by reading
-the file back. A read-back streams level 0 of the tree to storage as it is
-built, in 5 MiB parts of a multipart upload once the sidecar is larger than
-one part (files above about 1.25 GiB), and completes the upload only once the
-file's length and digest are the manifest's; other bytes get no sidecar
-(`file_digest_mismatch` in the log). It holds one part and the levels above 0
-of the sidecar memory, about 5.3 MiB for a 20 GiB file. A tree kept for a
-file that no publication takes within 10 minutes, as of a commit that failed
-before its publication, gives its memory back to a read-back that waits for it,
-and the file is read back if it is published later. A one-shot command such
-as `writer commit` waits up to 30 s for its sidecars before it exits.
+A sidecar is a small extra object from which single pages of a large file can be checked. It
+never holds the only copy of anything, and no reader uses it yet.
 
-A sidecar can be missing: after a crash, a one-shot command that exited
-first, a job that a delete stopped, or a file of more than about 3.7 TiB
-(`sidecar_too_large`). Local storage has no multipart upload: there a sidecar
-is one write, and a file of more than about 16 GiB has none. A writer that
-takes the lease to publish content (`commit`, `serve`, `maintain`, the write
-API) lists `pages/` in the background at most every 5 minutes per process and
-namespace, and writes the missing ones. `writer restore` lists instead after
-it publishes, under its lease, for the files it restored, within the same
-5 minutes. `writer repair-sidecars` lists at once, reads every sidecar whole
-to find one of the right length that does not hold, and waits until the
-missing ones are written. Other commands that take the lease (sources,
-secrets, SCIM, `read-only`, a delete) do not list. No reader reads a sidecar
-yet.
+- Every file over 1 MiB of a published version gets one, at
+  `namespaces/<ns>/pages/<path>.<digest>`. It is about 1/256 of the size of the file.
+- It never delays a publication. A one-shot command such as `fyrr writer commit` waits up to
+  30 s for its sidecars before it exits.
+- `fyrr writer namespace delete` removes sidecars too, and an `--export` directory does not
+  need to include them ([delete a namespace](cli.md#delete-a-namespace)).
+  `fyrr writer namespace create` removes those that a delete left behind.
 
-A job that stops during a multipart upload leaves an incomplete upload, which
-S3 bills as storage until it is aborted: give the bucket the lifecycle rule
-`AbortIncompleteMultipartUpload` after 1 day for the prefix `namespaces/`
-([deployment](deployment.md)). It removes no object.
+**Set this lifecycle rule on an S3 bucket:** `AbortIncompleteMultipartUpload` after 1 day for
+the prefix `namespaces/` ([deployment](deployment.md#minimal-production-setup)). A writer that
+stops during an upload leaves an incomplete one, and S3 bills it until it is aborted. The
+rule removes no object.
 
-Sidecars are derived. A sidecar job writes nothing once the head is gone, is
-of another incarnation, or a delete holds its lease; a delete that failed does
-not stop it. `writer namespace delete` removes sidecars without asking the
-export for them, also one that lands while it runs, and `writer namespace
-create` removes the sidecars a delete left behind before it creates the head.
+#### Missing sidecars
+
+A sidecar can be missing, for example after a crash. To write the missing ones now, run:
+
+```sh
+fyrr writer repair-sidecars
+```
+
+It also replaces those that are wrong, and waits until all are written. Otherwise the writer
+looks for missing sidecars by itself:
+
+| Command | When it looks |
+| --- | --- |
+| `commit`, `serve`, `maintain` and the write API | When they take the lease to publish content, at most every 5 minutes per process and namespace |
+| `restore` | After it publishes, for the files it restored, within the same 5 minutes |
+| Source, secret, SCIM and `read-only` commands, and a delete | Never |
+
+- **Very large files have no sidecar:** over about 3.7 TiB on S3 (`sidecar_too_large`) and
+  over about 16 GiB on local storage.
+- **Memory:** the writer builds sidecars within 64 MiB. A job that comes later needs little,
+  for example about 5.3 MiB for a 20 GiB file.
 
 ### Maintenance and waiting writes
 
-Maintenance runs in turns: between two steps it gives the namespace lease up,
-also from time to time when no write waits, for another process that may wait
-for it, and goes on later. In order, a run reads the history of publications,
-builds the attribute indexes that are missing or have another kind or analyzer, merges
-crowded indexes, compacts, merges the other indexes and cleans up, and its
-last publication records the completion (`maintenance_completed_at` of the
-manifest). A run whose version cleanup left something records none and goes
-on. While writes follow each other without a pause, only one step comes after
-a round of them: an index build, the merge of a crowded index, or a join that
-those merges made possible. The rest waits for a pause, for a
-`writer.commit.coalescing_timer` that finds no write waiting, or until the run
-is late.
+A write to a namespace that `fyrr writer serve` maintains waits for **at most one
+maintenance step**, then for its own publication. A step takes up to `step_max_duration`, 5
+minutes by default ([`[writer.maintenance]`](reader-writer.md#writermaintenance-writerserve)).
+So even the acknowledgment of a single row can take that long.
 
-A write that `writer serve` can publish waits behind at most one maintenance
-step of its namespace: the one in progress, or one that starts after a round
-of writes. No further step starts before the write is published. The
-exceptions: a run that is late (due for an hour) looks at no waiting write for
-half a `step_max_duration` or 30 seconds, whichever is shorter, and gives way
-to a write that waits at the first step boundary after that; and a namespace
-maintained by another
-process or an admin command keeps its lease until that ends.
+There are exceptions:
 
-An acknowledgment, even of one row, can therefore take one step, up to
-`step_max_duration` (5 minutes by default,
-[`[writer.maintenance]`](reader-writer.md#writermaintenance-writerserve)), plus
-its own publication, and longer behind the work listed below as not bounded by
-a step. A request that is ready to publish waits at most 10 minutes for its
-turn: the server then answers `503 busy` and publishes none of its document
-changes, or `503 outcome_unknown` once the publication had begun
-([write errors](http-api.md#write-documents)). What comes before that wait is
-not part of the 10 minutes: reading and checking the request, embedding its
-texts, and publishing a namespace or attributes it adds. Set a client's write
-timeout above 10 minutes with room for that, or treat its own timeout as an
-unknown outcome; the
+- **A late run.** A run that has been due for an hour ignores waiting writes for half a
+  `step_max_duration` or 30 seconds, whichever is shorter. After that it lets a waiting
+  write through at the end of the current step.
+- **Another process.** When another process or an admin command maintains the namespace, the
+  write waits until that one gives up the lease.
+- **Work that is not limited** by `step_max_duration`, listed [below](#how-long-a-step-takes).
+
+#### Set client timeouts
+
+A request that is ready to publish first waits for earlier requests that change the same
+documents or the schema. Then it waits at most 10 minutes for its publication. After that the
+server answers
+
+- `503 busy`: none of its document changes is published, or
+- `503 outcome_unknown`: the publication had begun
+  ([write errors](http-write.md#writer-errors)).
+
+The 10 minutes do not include that first wait, reading and checking the request, embedding
+its texts, or publishing a namespace or attributes that it adds. Give the client a timeout
+above 10 minutes with room for that, or treat its own timeout as an unknown outcome. The
 [Python](https://github.com/fyrr-ai/fyrr/blob/main/clients/python/README.md#connections-and-timeouts)
-and [TypeScript](https://github.com/fyrr-ai/fyrr/blob/main/clients/typescript/README.md#connections-and-timeouts)
-clients default to 30 seconds. A lower `step_max_duration`, such as `1m`,
-shortens the wait: the same maintenance then takes more steps, each a
-publication of its own, a vector model grows to fewer partitions, and a
-full-text index keeps smaller segments.
+and
+[TypeScript](https://github.com/fyrr-ai/fyrr/blob/main/clients/typescript/README.md#connections-and-timeouts)
+clients default to 30 seconds.
 
-A [SCIM](identity.md#other-directory-providers) change does not wait: while a
-step, a write turn or another process holds the lease, it answers `503` with
-`Retry-After: 1` and publishes nothing, and the provider sends it again.
+A [SCIM](identity.md#other-directory-providers) change does not wait. While something else
+holds the lease, it answers `503` with `Retry-After: 1` and publishes nothing. The directory
+provider sends it again.
 
-Steps of the vector and full-text indexes and of compaction are sized to
-`step_max_duration`, but a fragment is rewritten or encoded whole. The size of a
-full-text step is an estimate from the bytes of the index files
-([full-text partitions](tuning.md#full-text-partitions)). A merge of
-any other index is one step over all its
-segments, and the purge of the denied documents of a source, up to 256 of them,
-is one step; both are ended after `step_max_duration`, without a result unless
-the head was already accepted and only its answer is late. A purge step that is
-ended is tried again with half as many documents, down to one. Not bounded by it: building attribute
-indexes, for the first time or for another kind or analyzer, which is one step over
-the whole table for all of them together; training a vector model once it
-runs; permission changes that are published at a boundary and the recovery at
-the start of a turn; and, each as a whole, the last publication, history,
-cleanup passes, staging and retention.
+#### Shorten the wait
 
-Segments and fragments are bounded while two neighboring fragments fit one
-step and the merges of the indexes end in theirs; a full-text index keeps about
-one segment for each 300 MB of its files with the default `step_max_duration`. A late run goes first; a process that stops,
-or whose steps fail, defers it.
+Lower `step_max_duration`, for example to `1m`. The price is more publications, fewer
+partitions in the vector index, and smaller segments in a full-text index.
+
+#### How long a step takes
+
+Most steps are planned to fit `step_max_duration`, and are stopped without a result when they
+do not. [What a maintenance step does](reader-writer.md#what-a-maintenance-step-does) lists
+them, and what happens when one runs out of time.
+
+Documents without readers are removed up to 256 at a time, for one source. If that takes too
+long, the writer tries half as many, down to one. If one takes too long, the run fails.
+
+**Not limited by `step_max_duration`:**
+
+- building attribute indexes, for the first time or for another kind or analyzer. It is one
+  step over the whole table for all of them.
+- training a vector model, once it runs
+- permission changes published between steps, and the recovery at the start of a run
+- a batch of file deletions that has begun, and the last publication
+
+#### The order of a run
+
+A run builds attribute indexes that are missing or changed, merges indexes with more than 64
+segments, removes text and joins data files, merges the other indexes and cleans up. When
+nothing is left to clean up, it records `maintenance_completed_at`. Between steps it gives up
+the lease, so that writes and other processes can go on.
+
+When writes follow each other without a pause, one step runs after each round of writes. That
+keeps the number of segments and data files bounded. The rest waits for a pause, or until the
+run is late. A process that stops, or whose steps fail, delays this.
 
 ### Namespaces nobody writes to
 
-With the write API, committer and maintenance enabled, `writer serve` checks
-idle namespaces at startup and once per hour of wall time, regardless of
-`writer.commit.coalescing_timer`. The configured namespace has its own timer.
-For each other namespace the writer reads a fresh head and reuses the served
-manifest while its pointer and the incarnation match a cached entry. It
-writes nothing where no maintenance is due.
+`fyrr writer serve` also maintains idle namespaces, when the write API, the committer and
+maintenance are on. It looks at startup and then once per hour. The configured namespace has
+its own timer. Where nothing is due, the check writes nothing.
 
-Due namespaces take turns one at a time, when no write waits or when a turn
-is late. If writes or schema changes take precedence for 10 seconds, the
-namespace gives up its place until the next hourly check. Time spent on
-other namespaces' turns does not count. A run ends if the namespace is
-created again. A run that finds nothing to compact, merge or delete makes
-one publication, once a day with the default `purge_window`.
+Namespaces that are due take turns, one at a time, when no write waits or when a run is late.
+If writes or schema changes take precedence for 10 seconds, the namespace waits for the next
+hourly check. A run that finds nothing to do makes one publication, once a day with the default
+`purge_window`.
 
-Left to others are namespaces of connector sources, which only the process that
-is configured with them maintains, and those of a newer release. A namespace
-that is deleted or created again meanwhile, whose lease another process holds
-or that a write waits for is skipped. So is one that cannot be read, and one with a
-reranker where the process has no `[namespace.rerank]` to reach one with: a look
-that skipped such ones logs `writer_service event=sweep_incomplete unread=N rerank=M`. All of them are looked at
-again an hour later. Several `writer serve` of a deployment look at the same
-namespaces; the first that takes the lease maintains, and the others find the
-run complete. A run keeps the identity and the policy that the namespace has,
-whatever the configuration of the process; `writer.purge_window` is that of the
-process, so give every one of a deployment the same.
+#### What the check skips
 
-The writer lists only the immediate children of `namespaces/`. Local storage
-keeps an open directory between batches of up to 10,000 names. S3 uses
-`ListObjectsV2` with the delimiter `/` and follows continuation tokens even
-on short pages. Neither backend walks the datasets. The writer sorts up to
-10,000 names at a time plus the remainder of the last S3 page, and waits
-for the committer to take due work before continuing when the queue is full.
-Unpaged HTTP and CLI listings still allow at most 10,000 matching names.
+| Skipped | What to do |
+| --- | --- |
+| A namespace of connector sources | Only a process that is configured with it maintains it |
+| A namespace of a newer release | Upgrade this writer |
+| A namespace that cannot be read (`unread=N` in `event=sweep_incomplete`) | Check the storage and its permissions |
+| A namespace with a reranker, if this process has no `[namespace.rerank]` (`rerank=M` in the same line) | Run a writer that has it |
+| A namespace that was just deleted or created again, whose lease is held, or that a write waits for | Nothing |
 
-The counts below are computed, not measured, for an hourly pass of one
-configured namespace among the given names, the others empty: one LIST per
-1,000 names on S3 (rounded up), one local directory batch per 10,000 names,
-and one head `GET` of each other namespace, 404 when it has none. The cost
-is that of 720 hourly passes of one writer at
-[S3 Standard request prices](storage-costs.md). It excludes setup, the
-primary namespace, retries and any work due. Request counts of a pass on
-RustFS or AWS S3 are not yet measured: no run has committed a results file.
+All of them are looked at again an hour later. A run ends if its namespace is created again.
 
-| Names | Local directory batches | S3 LISTs | Other head GETs | S3 discovery per 30 days |
-| ---: | ---: | ---: | ---: | ---: |
-| 2 | 1 | 1 | 1 | $0.004 |
-| 101 | 1 | 1 | 100 | $0.032 |
-| 10,000 | 1 | 10 | 9,999 | $2.916 |
-| 10,001 | 2 | 11 | 10,000 | $2.920 |
+- **Several writers** look at the same namespaces, and the first one that takes the lease does
+  the work. Use the same `writer.purge_window` in all of them. The other settings come from the
+  namespace.
+- **Restricted buckets.** If the bucket policy limits `s3:ListBucket` to one namespace, the
+  writer maintains only the configured namespace and those written through it. Run
+  `fyrr writer maintain` for each of the others, with a configuration that names it.
+- **Failed listing.** It logs `event=sweep_failed`, and the next check begins at the first
+  namespace again. An error that stays can keep the writer from reaching later namespaces.
 
-The first timer tick after the primary namespace is created publishes its
-identity. Once it is published, a pass writes to no namespace. A writer
-killed in the middle of a pass lists again on restart and checks every
-other head, including those it had checked.
+#### What the check costs
 
-Add one `GET` per uncached served manifest and, when attributes or a changed
-policy require it, one per uncached policy. The manifest cache holds at most
-256 entries and 8 MiB. Short pages, loose objects and retries can increase
-S3 request counts.
+Every hour the writer lists the names of the namespaces, 1,000 in one S3 request, and reads one
+small object of each. With 10,000 namespaces, this costs about $2.92 in 30 days at
+[S3 Standard request prices](storage-costs.md). The number is computed, not measured. Retries,
+files that are not cached and work that is due come on top. The writer never lists the data in
+the namespaces.
 
-A listing failure logs `writer_service event=sweep_failed`. The next hourly
-pass or a restart starts at the beginning, checking current heads again.
-A persistent directory read error can keep the writer from reaching later
-entries. Check the directory and its permissions if failures repeat.
-Where a bucket policy limits `s3:ListBucket` to one namespace, the service
-still maintains the configured namespace and those written through it.
-Run `writer maintain` for each of the others, with a configuration that names it.
+HTTP and CLI listings without pages allow at most 10,000 matching names.
 
 ### What a delete leaves, and until when
 
-A delete leaves the document's content in the files of the served version until
-a maintenance rewrites them, and in the older versions until a maintenance
-deletes those: the first one after a version is `writer.purge_window` old and
-has not been served for an hour. In a
-namespace that `writer serve` maintains the first is due an hour after the last
-complete maintenance and begins within another hour. The next ones follow
-within `purge_window` of each other (three days and an hour if that is shorter,
-two hours if that is longer). Content that was deleted has so left every
-retained version and its files within `purge_window`, that interval, two hours
-and the time the runs take, about two days and two hours by default.
+A deleted document disappears from searches when the delete is published and readers have
+[switched](#reader-refresh). Its text stays in storage for longer:
 
-The write API passes prepared rows in memory where possible. When the queue
-has no room for a batch, it writes a temporary file. The queue holds at most
-512 MiB of arrays, a quarter of worker memory or half the maximum commit
-group size, whichever is smallest. No version references that file. The
-first maintenance after 7 days deletes it. Cleanup may take longer after a
-process stops, while steps fail, while
-storage cannot be read or listed, where the lease is held by others, and where
-many namespaces wait for their turn. For a shorter one run `writer maintain`
-after a delete and again when the versions are `purge_window` old.
+1. **In the files of the current version**, until maintenance rewrites them.
+2. **In older versions**, until maintenance deletes those. A version goes at the first
+   maintenance after it is `writer.purge_window` old and has not been served for an hour.
+
+**Copies outside the namespace keep the text.** A [backup or copy](backup.md#backup-and-copy)
+keeps it until you delete that copy. A versioned S3 bucket keeps removed objects as noncurrent
+versions until a lifecycle rule expires them.
+
+**By default the text is gone from all versions after about two days and two hours**, in a
+namespace that `fyrr writer serve` maintains. The sum is:
+
+| Part, in this order | Length |
+| --- | --- |
+| The wait for the first maintenance after the delete | Up to two hours: it is due an hour after the last complete one, and begins within another hour |
+| Until the version with the text is old enough | `writer.purge_window`, one day by default |
+| The longest wait for the maintenance that deletes it | `writer.purge_window`, but at least two hours, and at most three days and an hour |
+| The runs themselves | As long as they take |
+
+This is not a guarantee. It takes longer while no writer runs, steps or storage fail, others
+hold the lease, or many namespaces wait for their turn.
+
+**To be faster**, run `fyrr writer maintain` after the delete, and again when the older
+versions are `purge_window` old. This does not shorten the time of the temporary files.
+
+#### Temporary files
+
+**A temporary file can hold deleted text longer than any version does.** A sync first
+stores the rows it prepared in files of its own. The commit usually copies them into the
+new version. The first maintenance after the files are 7 days old deletes them. You cannot
+delete them earlier.
+
+The write API stores such a file only when its queue in memory is full. The queue holds
+the smallest of 512 MiB, a quarter of `writer.worker_memory_max_bytes` and half of
+`writer.commit.group_max_bytes`. If the write is refused or was a repeated one, the writer
+deletes the file soon after the answer. After a successful write, an `outcome_unknown` or
+a crash, the file stays for the 7 days.
+
+A write whose process died before the publication is gone, and its client must send it
+again. An attribute that the write added to the schema was published first, and stays.
+
+Cleanup keeps everything that waiting work or an unfinished listing still needs. If much is
+left, run `fyrr writer maintain` again.
 
 ### Working space
 
-A sync worker keeps a disposable SQLite index per command. Provide a
-writable `TMPDIR` or writable mirror parent; there is no working-directory
-fallback. A sync worker that cannot use it (no space, an I/O, SQLite or
-ownership failure, or a `fyrr-writer-<uid>` directory there that is not
-[private to the writer's user](security.md#private-local-directories))
-reports `scratch_unavailable`.
-Cleanup preserves pending work, the envelope at the watermark of each source and
-kind, and the parts of a listing whose last part is not taken yet, unless the listing
-is refused or replaced or its source is retired. Repeat commands for further cleanup.
+Each sync command keeps a temporary SQLite index on local disk. Give it a writable `TMPDIR`,
+or a writable parent directory of the mirror. It never uses the working directory.
 
-## Restore
+A worker that cannot use this space reports `scratch_unavailable`. Check
 
-```sh
-fyrr writer restore PUBLICATION_ID      # new version from that point
-```
-
-The ID of the publication that is served now is the `publication_id` that
-`fyrr writer commit` and `fyrr reader check` print, that the
-[namespace report](http-api.md#namespace-report) answers and that the
-[metadata](mcp-tools.md#response-metadata) of a reader response in the default
-`structured` format carries. A document write, `fyrr writer serve` and `fyrr writer maintain` name no
-publication: record the ID before a change that you may want to undo.
-
-No command prints the ID of an older publication. Its manifest is the object
-`<storage root>/namespaces/NAME/publications/PUBLICATION_ID.json`, and
-`committed_at` and `sequence` in it tell when it was published. Each write,
-settings change and maintenance step is a publication of its own, so the one
-before the served one often has the same documents. On local storage:
-
-```sh
-jq -r '[.committed_at, .sequence, .publication_id] | @tsv' \
-  "$STORAGE_ROOT"/namespaces/NAME/publications/pub-*.json | sort
-```
-
-A publication older than `writer.purge_window` fails with
-`restore_horizon_expired`, also while its manifest is still there, and so does
-one a file of which is gone: a data or deletion file of its version, or a file
-of an index the restore keeps. That is checked before a version is written. The
-files of an index the settings have switched off since are not needed.
-
-Only a namespace written through the [write API](http-api.md) is restored.
-It publishes the Lance version of the chosen publication again, as a new
-version under the namespace lease: its documents come back as they were then,
-**with the readers they had then**. The namespace's current settings, policy and
-identity stay: an attribute index that the settings have switched off since is
-dropped with the restore, and one switched on since is built by the next
-maintenance. If the restored string index has a different kind, it serves
-until maintenance publishes the requested kind. A write the API accepts during
-the restore is applied after it. A namespace of connector sources is a derived index and fails with
-`restore_unsupported`: sync it again, or copy a backup back (see below). A copy
-of one fails the same way, and so does a namespace with a retired source, whose
-purged rows a restore would bring back. `fyrr
-writer verify` scans the whole pinned publication and needs only namespace
-storage.
-
-A head that names a publication manifest missing from storage stops every
-command with `storage_unavailable`. `fyrr writer restore --missing-head`
-publishes the head's version again, for a namespace of either kind, under the
-namespace lease, after the newest publication still in storage whose chain is
-whole and with a sequence above the missing one. It writes no version and goes
-back to none: every write the version holds stays, those of the write API
-included. What a connector wrote after that publication is taken again by the
-next `writer commit`: a change the version holds is skipped, and a delete of a
-document already gone is refused as `revision_conflict`, so the document stays
-deleted. The longest list of a multi-vector attribute is not known after it, so
-the reader sizes the memory of its searches as for a namespace an older release
-wrote. It fails with
-`head_unrecoverable` when no such publication is left, when a file of the
-head's version is gone, when a version was written after it, or when a permission
-or member read is pending after that publication: permission reads are applied by
-revision, not in order, so the next commit could publish an older right over the
-head's. It checks this before it takes the lease and writes nothing then; only a
-state that changes between that check and the lease is refused under the lease,
-which writes and releases the lease as other commands do.
-
-## Backup and copy
-
-```sh
-fyrr --config prod.toml writer namespace copy --to-config backup.toml
-```
-
-copies the namespace of `prod.toml`, as the one version its head serves when the
-command starts, into the `[storage]` of `backup.toml`: another bucket or region.
-The source is only read and can be written meanwhile. The copy has the same name:
-the keyed hashes in its rows are made with it, so a copy under another name, or
-in the same storage, is not supported yet. A storage that contains the source's or
-lies inside it is refused as well, since removing the outer one removes both
-(`copy_same_storage`): put the copy beside it. `identity.hashing_key` must be the
-same in both files; another key fails with `hashing_key_mismatch` and writes nothing.
-The copy is a namespace of its own and writable: point a reader or writer at it
-with the storage of `backup.toml`, and it finds the same documents with the same
-access. It holds no history, so `writer restore` reaches nothing older than the
-copied version, and its connector sources read again from their start. A namespace
-whose rights are synchronized (`permissions = "sync"` sources or a directory) is
-copied behind a recovery gate: its snapshots are carried, sealed with the
-`identity.encryption_key` of `backup.toml`, and serve no one until the reads they
-came from are made again; meanwhile only the readers that `backup.toml` names
-literally are served (`copy_source_unsupported` when a source could not be read
-again). A directory is read again by a Keycloak pull started after the copy,
-on a writer's clock, or by a snapshot file whose own `built_at` is later than
-the copy by more than `identity.directory.max_clock_skew` (10 minutes by
-default), since another machine's clock wrote it. A file built before, such as
-one restored with the backup, is published but opens nothing: `writer status`
-names the directory `stale_snapshot`, with the file's `built_at` and the
-instant it must be later than (`built_after`). Build the file again and pull
-it. Status reads only a regular file, so it never takes what a pull of a FIFO
-would read: for a FIFO, a missing file or one it cannot parse it says
-`snapshot_unverified`, with the `cause`. The head is written last, so a copy
-that was interrupted is no namespace at all; run the same command again and it
-removes what is left and starts over. After a copy whose process was killed it
-fails with `namespace_deleting` for up to a minute, until the claim of that copy
-has expired. A copy that finished fails with
-`namespace_exists` when run again; run one copy to a destination at a time.
-
-A backup is a scheduled copy into a storage of its own, and its retention is
-deleting the old storages. Give `backup.toml` a `uri` ending in `DAY` and the
-namespace name of `prod.toml`:
-
-```sh
-# every night, from a host that has both files and the key
-name=docs                      # the namespace of prod.toml
-day=$(date -u +%Y%m%d)
-sed "s/DAY/$day/" backup.toml > "backup-$day.toml"
-if fyrr --config prod.toml writer namespace copy --to-config "backup-$day.toml"; then
-  # Only after a copy succeeded, keep the seven newest completed copies: those
-  # that a reader can open. A night that failed is neither counted nor pruned.
-  for c in backup-*.toml; do
-    fyrr --config "$c" reader check >/dev/null 2>&1 && echo "$c"
-  done | sort | head -n -7 | while read -r old; do
-    fyrr --config "$old" writer namespace delete --delete-data "$name" && rm "$old"
-  done
-fi
-```
-
-Do not give the bucket a lifecycle rule that expires objects by age: it would
-remove files a namespace still names. To restore, copy a backup back with the
-two files exchanged into a new storage (a new `uri`, as the nightly copies have),
-or delete the namespace of the storage first with `writer namespace delete`:
-a copy into a storage that holds the namespace fails with `namespace_exists`.
-Check the result with `reader check` and `writer verify`, and
-switch the readers and writers to it. A version stays for one hour
-after a newer one serves, so a copy that takes longer than that while the source
-is written and maintained can fail with `copy_incomplete` or
-`storage_unavailable`; run it again and it copies the then-current version. Every
-object is read once and written once, so a copy costs its requests and, across
-regions, its transfer.
-
-The throughput of a copy is not yet measured: no run has committed a results
-file. Fixed costs of the command dominate a small copy, and on S3 the object
-count and the round trip decide; measure a copy of your own namespace with
-the `bytes` and `seconds` it prints.
-
-### Recovering synchronized rights
-
-A copy of a namespace whose rights are synchronized (`permissions = "sync"`
-sources or a directory) holds the rights as the source last read them, as of
-`rights_as_of`, and serves none of them until the reads they came from are made
-again after the copy. A reader removed upstream after the backup therefore reads
-nothing it lost, and the copy serves the current authority, not the backup's.
-A backup is such a copy, and so is the copy made from it to recover: it keeps
-the backup's `rights_as_of` and waits for the same reads.
-
-What the recovery needs, besides the two configuration files:
-
-- `identity.hashing_key`: the same in both files.
-- `identity.encryption_key`, when the copy carries sealed snapshots (the
-  members a source read, or a directory): the source's opens them and the
-  destination's seals them again. So a copy is also the way to change the key: give
-  the destination another one. Do not change it in place: a directory pull, a
-  members read, `writer commit` or `writer maintain` can then fail with
-  `encryption_key_rotated` when it opens an existing snapshot. A members read can
-  still seal a new snapshot with the new key, and commits cannot go on with either
-  key then.
-  Grants alone need no key. Without a key,
-  a destination configuration with a `permissions = "sync"` source, a snapshot
-  or Keycloak directory, or `[writer.serve.admin]` is refused when it is
-  loaded, with a configuration error naming `identity.encryption_key`. One
-  that loads without a key fails the copy with `encryption_key_missing` when
-  the copy carries sealed snapshots. Either way nothing is written.
-- Each synchronized source's upstream access. No copy holds stored credentials:
-  `credentials_not_copied` counts the ones a copy left, and a copy of a backup
-  prints `0`, because the backup had none. Store every credential that
-  `[writer.credentials]` of `restored.toml` maps, whatever the count, with
-  `writer credential --name NAME --from-env VARIABLE`, before the first read.
-- The directory: for Keycloak, the pull's client credentials; for a snapshot
-  file, a file built more than `identity.directory.max_clock_skew` after the
-  copy (see above); for SCIM, the identity
-  provider provisioning the copy again, which
-  [gives its groups new reader tokens](identity.md#other-directory-providers).
-
-The sequence, with the backup's configuration `backup.toml` and the copy's
-`restored.toml`:
-
-1. `fyrr --config backup.toml writer namespace copy --to-config restored.toml`.
-   Its `recovery` names the reads the gate requires. A copy that stopped leaves
-   no namespace: run the same command again, a minute later if it was killed.
-2. `fyrr --config restored.toml writer status` lists each read still pending
-   under `recovery.pending`, with the reason it waits (table below).
-3. Make each read from `restored.toml`:
-   `writer sync SOURCE --kind permissions --kind reconcile` (and
-   `--kind members` where the source reads members), and `writer sync
-   --directory` for a Keycloak or snapshot directory. For SCIM, once the
-   provider has provisioned the copy, run
-   `writer namespace recovery confirm --directory`: it checks where the
-   directory the identity holds came from before it clears the entry.
-4. `writer commit`.
-5. `writer status` again: the gate is open once its output has no `recovery`
-   key (or, after `accept-backup-rights` below, a `recovery` with
-   `accepted_at` and an empty `pending`). `reader check` passes while the gate
-   is still closed, so it does not tell. Otherwise go back to step 2.
-6. Check with `reader check`, then point readers and writers at the copy. Its
-   writer builds the next identity generations from its own reads.
-
-| Reason | What it waits for |
-|---|---|
-| `awaiting_read` | The read has not been made since the copy, or it has and the `writer commit` that publishes it has not run yet. |
-| `awaiting_confirmation` | A SCIM directory: `writer namespace recovery confirm --directory` once the provider has provisioned it again. |
-| `kind_not_configured` | `restored.toml` has no `members` interval for the source, so the read never runs: add it. |
-| `not_configured`, `not_sync` | `restored.toml` lacks the source or the directory, or fixes the source's permissions: the read never comes. |
-| `provider_unavailable`, `provider_lacks:KIND` | The source's provider is not installed on this host, or does not make that kind of read. |
-| `stale_snapshot` | The snapshot file's `built_at` is not later than `built_after`: the latest of the copy, its `rights_as_of` and the directory it carried, plus `identity.directory.max_clock_skew`. A file built after the copy but within that skew is stale too; build it again after `built_after` and pull it. |
-| `snapshot_unverified` | The snapshot file cannot be checked without reading it as a pull would; `cause` says why. |
-
-While the gate is closed, only the readers that `restored.toml` names literally
-to its stdio subject and API keys are served. The rows of a source the gate
-withholds admit no reader until that source's permissions and reconcile reads
-have cleared; a subject that only the carried rights knew is no subject of the
-copy yet.
-
-When a source's or the directory's reads will not come, as when the upstream
-system is gone, `writer namespace recovery accept-backup-rights` opens the gate
-with the rights the copy carried instead. It opens it for every read still
-pending, not only for the one that will not come. Make every read that can
-still come first; accept only for the rest. A read that followed the copy keeps
-what it read. For every input not read since the copy, a reader whose access
-was revoked upstream after `rights_as_of` keeps the access the copy carried
-until that source's or the directory's next read; if the source or the
-directory is gone for good, it keeps it for good. The gate keeps `rights_as_of` and `accepted_at`, and
-`writer status` shows them under `recovery`, so the choice stays visible.
-
-## Querying the served version with DuckDB
-
-> **Administrators and operators only.** A direct read of the
-> [Lance](architecture.md#terms) dataset goes around fyrr. It checks no
-> document's readers, so it returns every row of every caller, also those of
-> retired sources, and a revoked right changes nothing it returns. It reads the
-> newest Lance version, not the version the serving head pins, so it can see
-> rows that are not published yet, or never will be. It has no reader budget,
-> limit or audit. Its columns
-> include internal ones: `readers` and the `_fyrr` member of `metadata_json`
-> hold the keyed hashes of reader tokens, `connector_map` holds connector
-> metadata, and a deleted document leaves a state marker row. Give this access
-> only to those who may already read the bucket: anyone who can read it can read
-> every document ([trust boundaries](security.md#trust-boundaries)).
-
-Ad-hoc SQL, corpus audits, training-data exports and offline evaluations can
-read a namespace's rows with [DuckDB](https://duckdb.org) and its `lance`
-extension. `writer status` prints the dataset (`lance_dataset`) and the Lance
-version the serving head pins (`lance_version`, `null` before the first
-publication) of the namespace `namespace.name` names; for another namespace of
-the write API, run it with a copy of the file that names that one.
-
-```sh
-read -r dataset version < <(fyrr writer status | jq -r '[.lance_dataset, .lance_version] | @tsv')
-```
-
-The `lance` extension (DuckDB 1.5.5, `INSTALL lance` from the core repository)
-cannot pin a version: `AT (VERSION => …)` fails with `Catalog type does not
-support time travel`, and it always opens the newest version. That is the
-served one unless a commit or a maintenance step is writing, or a commit was
-interrupted: the newest version then holds rows the head does not serve, until
-the next commit discards them. The query below checks the newest version, from
-the names of the dataset's version manifests, before and after it reads, and
-fails with `-bail` unless both are the served one:
-
-```sh
-duckdb -bail <<SQL
-INSTALL lance;
-LOAD lance;
--- Manifests are named N.manifest, or 18446744073709551615 - N.manifest.
-CREATE TEMP MACRO newest_lance_version() AS (
-  SELECT max(if(n > 9223372036854775807, 18446744073709551615 - n, n))
-  FROM (SELECT regexp_extract(file, '(\d+)\.manifest$', 1)::UBIGINT AS n
-        FROM glob('$dataset/_versions/*.manifest')));
-SELECT if(newest_lance_version() = $version, 'served', error('not the served version')) AS version_check;
--- One row per published record: no state markers, no reader hashes.
-CREATE TEMP TABLE documents AS
-  SELECT * EXCLUDE (readers, metadata_json, connector_map)
-  FROM '$dataset'
-  WHERE NOT starts_with(source_id, '__fyrr_state_');
-SELECT if(newest_lance_version() = $version, 'served', error('not the served version')) AS version_check;
-SELECT category, count(*) AS documents, sum(stock) AS stock, round(avg(price), 2) AS avg_price
-FROM documents WHERE active GROUP BY ALL ORDER BY category;
-SELECT root_id, round(array_cosine_distance(vector, [1, 0, 0, 0, 0, 0, 0, 0]::FLOAT[8]), 4) AS distance
-FROM documents ORDER BY distance LIMIT 3;
-COPY documents TO 'documents.parquet' (FORMAT parquet);
-SQL
-```
-
-Here the namespace has the typed attributes `category`, `stock`, `price` and
-`active` and vectors of 8 dimensions; the table has one column per attribute,
-with its type. Read the table once and query it as often as needed: each read
-of `'$dataset'` opens the newest version again. A record is one row: an API
-document is one record, a connector document can be several, under one
-`source_id` and `root_id`.
-
-On S3 the `lance` extension reads with its own AWS client, which takes the
-standard `AWS_*` environment variables and ignores a DuckDB `CREATE SECRET`.
-The `glob` of the check reads through DuckDB's `httpfs`, which takes only a
-secret: build it from the same environment. For an S3-compatible service, add
-its endpoint to both, and allow plain HTTP for a development endpoint only:
-
-```sh
-export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=…
-export AWS_ENDPOINT_URL=http://127.0.0.1:9000 AWS_ALLOW_HTTP=true   # S3-compatible only
-```
-
-and put this before the macro:
-
-```sql
-CREATE SECRET (TYPE s3, PROVIDER credential_chain, CHAIN env,
-  ENDPOINT '127.0.0.1:9000', URL_STYLE 'path', USE_SSL false);  -- on AWS: CHAIN env alone
-```
-
-The recipe was tested with DuckDB 1.5.5 on local storage and on an
-S3-compatible service; the `lance` extension read the files of fyrr's pinned
-Lance release. Its `lance_vector_search` and `lance_fts` search fyrr's indexes
-but return state markers too and score by the index alone, not as fyrr ranks;
-use them, or `array_cosine_distance` as above, for offline comparisons, not as
-a stand-in for fyrr's search. To query one version for as long as an export
-or an evaluation takes, copy the namespace into a storage that no writer uses
-([Backup and copy](#backup-and-copy)) and query the copy: nothing writes or
-maintains it, so its newest version stays the one it copied.
-
-## Retiring and purging sources
-
-```sh
-fyrr writer source retire SOURCE_ID
-fyrr writer source purge SOURCE_ID            # prints the plan
-fyrr writer source purge SOURCE_ID --confirm  # retires and deletes
-```
-
-Retirement is final: every reader denies the source from its next version
-check on (`reader.version_check_interval`) and
-the [committer](architecture.md#terms) rejects its envelopes. Purge also removes its rows, envelopes
-and cursors; each step is idempotent, so an interrupted purge is run again.
-
-Then delete the `[[sources]]` block of the source. While the file has it, every
-`fyrr writer sync` that includes the source reports `source_retired` for it and
-exits 1 (the other sources sync), and `fyrr writer status` warns
-`retired_source_configured` and lists it in `retired_sources_configured`.
-Retire or purge a source before you delete its block, and do not change a
-source's `permissions` mode. If `fyrr writer status` warns
-`unsynced_source_inputs`, check the sources listed in `unsynced_sources`.
-Their stored reads stop granting access at the next commit that applies the
-configuration or publication of a changed directory. A directory sync that
-returns unchanged leaves published rights in effect ([sources](configuration.md#sources)).
-
-### Blocked sources
-
-The content, the permission reads, the members reads and the listings of a
-source each form a chain: its cursor names the newest envelope, each envelope names the one
-before, and the publication names the newest one it took, applied or refused, with
-its sequence (`chains`): the watermark of that source and kind. An envelope ID
-states its source, kind, sequence and rejection generation, so that the committer
-tells from a listing which envelopes are at or below the watermark, or of an older
-generation than an open rejection of their chain: none of those is ever published
-again. One that a worker of a retired source confirms there has no
-rejection of its own: retirement is final, and nothing of the source is published.
-Of the rejections that no complete read of a newer
-generation replaced, a publication names at most two of a source and kind, the
-oldest and the newest of the newest generation (`open_rejections`): the worker
-reads again from where the oldest started, and the content of a source with a
-rejected permissions or members read waits until the replacement is published.
-However many reads are rejected, a newer one takes the place of an older one there.
-Before the first content the head holds them (`rejected_envelope_ids`), under the
-same bound. An envelope that no cursor confirmed
-(a read that failed, or whose worker died before it wrote its cursor) is not on
-the chain and publishes none of its document changes, a members read none of
-its removals or additions, and a listing deletes
-nothing: the next read redoes it, with no operator. A listing or a members
-snapshot in parts takes
-them from its chain, so a part of a read that failed is none of them. The write
-API stores no envelope and no cursor: a write whose process died before its
-publication is gone, and its client gets no answer and repeats it. An attribute
-that such a write added to the schema is published before its rows, and stays.
-Any temporary files of its rows, which no version names, are removed by the first
-maintenance once they are 7 days old; so are those that a commit of connector
-envelopes wrote before it failed or its process died.
-
-Cursor objects (`cursors/SOURCE_ID-KIND.json`) and envelopes
-(`envelopes/ID.json`) are internal: never delete, copy, edit or restore them
-by hand. When a chain from a cursor does not reach the one the publication
-took (an envelope of it was deleted), when the cursor is missing while the
-log holds envelopes it chained, or when the cursor does not parse, the
-committer blocks the source, whether its configuration lists the source or
-not: a broken content chain holds its content (its listings are read and
-applied), a broken listing chain holds its listings, so that none deletes a
-document; a broken permissions chain
-holds its permissions, content and listings, so no revocation is skipped; a
-broken members chain, while a members envelope of it waits or one does not parse,
-holds everything of its source, so nothing is published past a removal. While
-permissions wait, members are still published: whoever joins a group of the
-source then reads what the group could read by the last published permissions,
-also documents that it has lost since. The
-other sources go on: the content that waits counts toward the bound of its own source
-only (`content_backpressure`, [writer.commit](reader-writer.md#writercommit)).
-`fyrr writer status` lists it in `blocked_sources`, and the committer logs
-`telemetry chain=blocked source=SOURCE_ID kind=KIND`. `fyrr writer status`
-also lists a source that the configuration does not list when a chain of it
-is broken. A broken members or listing chain holds nothing, and is not listed,
-until an envelope of it waits. Nor is a chain of which the publication took no
-envelope, as of a new source or in a copied namespace: when its only waiting
-envelope is deleted, the source is listed from the next sync that writes one on.
-
-A lost content cursor heals itself: the next content read makes a new cursor,
-under the namespace lease, that confirms what the publication took and nothing
-after it, with a lease generation above the log's and a sequence above both. The envelopes written after
-it and never published are not confirmed. The connector loses its position too
-and reads the source again from the start; content reads are idempotent, so
-nothing is lost but the time of the rescan. A connector that replays an old log
-can bring a deleted document back; under `permissions = "sync"` it is hidden
-until a permissions read names its readers
-([Deletes and returns](connectors/authoring.md#deletes-and-returns)). Until the
-next read, the source's content waits.
-
-A lost listing cursor heals itself the same way, at the next listing: what the
-lost cursor confirmed and no publication applied deletes nothing, and the new
-listing reads every document again. When it was lost before any listing of the
-source was applied, a read can meet an envelope of the lost cursor and fail
-with `immutable_object_conflict`: once for each lease generation that left a
-first envelope in the log. Each failed read takes the next generation, so the
-reads go on with no operator. While a publication is in flight the read fails
-with `committer_busy`; one that outlasts its lease does not land after it.
-
-A lost members cursor heals itself too, at the next members read: every members
-read is a whole snapshot of the source, so the one that follows holds each removal
-that the lost cursor confirmed and no publication applied. While envelopes that
-no publication applied are in the log, the source is held until a read has
-completed under the new cursor, however many fail before: its content, permissions
-and listings wait with it, and readers keep the members last published. A members
-cursor that does not parse fails its reads with `cursor_invalid`, and holds the
-source while a members envelope waits.
-
-A lost permissions cursor does not heal: a worker does not make a new one for
-a source whose chain is left, it fails the read with `permission_cursor_lost`
-and writes nothing, so the block holds however often it tries. A chain of which a
-publication took only refused reads counts as well. Only before the
-first content, with nothing of the chain left above what was refused, is a new one made, which reads
-the rights again from the start. Alert on a
-non-empty `blocked_sources`.
-
-Otherwise the only recovery from a broken chain is to purge the source (`fyrr writer source purge SOURCE_ID
---confirm`), which is final, and configure it again under a new source ID: it
-reads its content and rights from the start. Putting back an older copy of a
-cursor is not supported. Below the watermark it is refused: the read fails with
-`cursor_behind` until the newer cursor is back or the source is purged, and the chain
-is broken. It writes no envelope and moves no cursor; it only takes the lease of the
-cursor and gives it back, two writes of the cursor object. One that is not below it is not detected: the reads
-after the copy are lost, so their rights changes, revocations included, are published
-only when the connector reports them again. A listing cursor put back
-never deletes a document: the listings after the copy do not count, and a read
-after it can fail with `immutable_object_conflict` for each lease generation
-after the copy that left the next envelope.
-
-An envelope in the log that does not parse (corrupted or truncated on
-storage) blocks only the source whose chain names it, a members envelope
-included: the committer and `fyrr writer status` walk every chain then, the walk that reaches it reports its
-source in `blocked_sources`, and the other sources go on, as long as their
-cursors are there: a cursor that is lost cannot be made while the log holds an
-unreadable envelope of its source and kind, as their IDs state it, so that read fails
-with `publication_invalid` until the envelope is put back or purged. A listing fails
-the same way only once a publication took one of its source or while the namespace
-lease is held. The committer logs
-`telemetry envelope=unreadable id=ID`, and the worker of that source fails,
-except at a members read or a listing, until the envelope is put back or the
-source is purged; a purge deletes the unreadable envelopes of the source: those
-its chains name, and those whose ID states the source, as an older one behind
-another unreadable envelope of its chain. Retiring the source first is safe:
-while an envelope of it is unreadable or its chain is lost, the other sources go
-on. An unreadable envelope that no chain names lies behind a broken chain, if
-there is one, of a blocked source or of a retired one not yet purged, and stops
-no other source. With no
-broken chain, no cursor confirmed it and it publishes nothing either way, but
-`fyrr writer commit` and `fyrr writer status` fail with `publication_invalid` for
-every source until it is put back or the source its ID states is purged.
-
-## Compatibility
-
-From v0.2.0 on, fyrr promises compatibility for what you build on and what
-readers serve. Stored data of v0.1.x is not covered: recreate it.
-
-| Promised | Described by | Its version |
-| --- | --- | --- |
-| HTTP API | [`schemas/openapi.json`](../schemas/openapi.json) | `info.version`, that of the MCP contract |
-| MCP tools | [MCP tools](mcp-tools.md), `fixtures/mcp/tools-list.json` | `_meta["fyrr/schema_version"]` of each tool |
-| Configuration file | `schemas/config.schema.json` | `x-fyrr-schema-version` |
-| Command line | [CLI](cli.md) | none of its own |
-| Connector SDK contract | [Writing a provider](connectors/authoring.md#compatibility) | the SDK series, and the connector and provider contracts |
-| Published namespaces: the serving head, the policy and identity artifacts and what readers need of the content manifest | `schemas/` | `schema_version` in each document |
-| The Lance table of a published namespace: its data and index files, as far as readers need them | `lance_version` and `files` of the content manifest | `schema_version` of that manifest: readers check no other |
-| The API keys artifact of a deployment (`api-keys.json`) | `schemas/api-keys-artifact.schema.json` | `schema_version` in the document |
-
-Within a major, a contract only grows: a new minor adds, for example, an
-optional field, and a build reads what an older minor of its majors stored.
-Any other change takes the next major, and the [changelog](../CHANGELOG.md)
-records it. A major is raised only in a release `0.x.0`, never in a
-patch `0.x.y`.
-
-A reader reads a newer minor too and ignores what it does not know. A writer does
-not write over one, since it would drop those fields: it fails with
-`newer_release_required`. So of two builds in a rolling upgrade the older one can go
-on until the newer one has written; then only the newer one, or a later release,
-writes. This holds after a rollback of the binaries as well: readers of the older
-release go on serving, and to write again you put the newer release back. Until then
-nothing is published, so the rights are frozen too: a revoke, a removed member or a
-user deactivated in the directory keeps its access.
-
-**Upgrade all writers before using [retryable writes](http-api.md#retrying-a-write).**
-A namespace keeps serving head 4.2 until its first successful keyed write,
-including a write that skips every row. That write upgrades the head to 4.3.
-A writer that only supports serving heads up to 4.2 then refuses every
-write to that namespace, including ordinary writes after a rollback.
-Restore and receipt expiry do not revert the upgrade.
-
-The following table lists what an older build refuses for each newer minor.
-
-| Document | Refused |
-| --- | --- |
-| The serving head, with the namespace lease in it | Everything that takes the lease, before any write: `writer commit` and `writer serve` (also when idle), `maintain`, `restore`, `source`, `credential`, `sync --directory`, SCIM changes, `namespace read-only`, `namespace delete`, and the same over HTTP. `writer sync` of a source without a cursor that has envelopes in the log, except of permissions: the new cursor is written under the namespace lease. `namespace copy` from it. A lease of the newer release still expires; only a build that knows its head takes it. |
-| The policy, the identity, the content manifest | The same commands where they would write the document's next generation, and `namespace copy`. An idle `commit` takes no lease; the others may have taken and returned it. `namespace delete` goes on: it rewrites none of them. For an identity, also the sync of permissions and members, and all of SCIM, its reads included. |
-| A stored cursor, with the lease of its source in it | `writer sync` of the source, and `namespace copy`. `commit`, `status` and `namespace delete` go on. |
-| The published API keys | `writer keys`, also for a newer major. Damaged keys are replaced. |
-| A directory snapshot, a snapshot of container grants, a stored credential | A snapshot: `commit`, a directory pull and SCIM, for the next identity is built from it. A credential: `writer credential`. |
-
-SCIM answers all of it with `503` and no code. `history-cut.json` stays at 4.2 even when the serving head uses 4.3.
-Commands that write nothing, such as `writer status`, go on.
-
-**Metadata indexes.** The pinned content manifest can carry independent
-guarantees in `stats.empty_metadata`. A `true` flag for `author`, `project`
-or `updated_at` means the column is null on every live document row in
-that Lance version. For `attributes` it means every connector label list
-is a valid empty list. A null list does not qualify. State markers do not
-count. Missing or false flags leave the column unknown.
-
-Only a column with that guarantee can lack its index. A declared index
-must still exist with its expected kind and full coverage. The reader
-validates filters before using the guarantees. A comparison with a null
-scalar matches neither directly nor under `not`, except for explicit null
-checks. An empty list fails membership and matches its negation. The
-guarantees never apply to typed API attributes or access checks.
-
-A new Write API namespace can omit these four indexes at its first
-publication. The writer checks each column in the existing verification
-scan of changed rows. A deletion alone establishes no guarantee. Later
-writes can keep a guarantee only if all changed live rows still satisfy
-it. Copies and restores take the guarantees of the selected version.
-The Write API cannot populate connector metadata, even in a version
-whose manifest was lost. Connector namespaces keep the indexes from the
-first publication so the first populated value is indexed on append.
-
-Upgrade readers to a build that supports these guarantees, then upgrade
-all writers before creating new Write API namespaces. Omission uses
-content manifest 6.1. A writer supporting only 6.0 refuses to publish a
-successor with `newer_release_required`. Rolling back that writer leaves
-these namespaces without a compatible writer. Existing fully indexed
-namespaces retain their inventory and manifest 6.0.
-
-**Not promised**: what one writer keeps for itself in its namespace. Any
-release may change it, and nothing else should read it:
-
-- envelopes, the stored cursors of connectors and rejection markers;
-- the fields of a content manifest that record which envelopes were taken or
-  refused, such as `chains` and `open_rejections`;
-- the `inputs` of an identity artifact, from which the writer builds the next one:
-  readers do not look at them, and the digest of the artifact in the serving head
-  tells whether it is damaged;
-- the object keys under `members/`, `grants/` and `directory/`.
-
-**Refused by name.** A build reads one major of each stored document. It
-refuses another one before it reads the rest, and migrates nothing. The commands
-of the CLI report the code:
-
-| Error | What it means |
-| --- | --- |
-| `namespace_layout_old` | A serving head, policy, identity or content manifest is of an older major: neither readers nor the writer use the namespace. Or an envelope is: then readers go on serving and only the writer stops. |
-| `storage_root_old` | The local storage root holds `.fyrr-storage.lock` or `.fyrr-storage.stage`, which v0.1.x and earlier builds wrote. |
-| `newer_release_required` | A stored document is of a newer minor, or the `inputs` of an identity are absent or of a form this build does not know: a newer release wrote it, and this build leaves it as it is. A batch of a connector of a newer minor of the same major does not cause it: it is read, without the fields this build does not know. Readers go on serving; run the newer release. |
-| `cursor_invalid` | A stored cursor is of another major, or damaged: the reads of its source fail, and readers go on serving. |
-| `publication_invalid`, or `authorization_unavailable` for a policy or identity | The document is of a newer major, or damaged: for example, a process of the older release still runs after an upgrade. |
-
-The [write API](http-api.md#write-documents) answers the first two codes with
-`409`, `newer_release_required` with `503`, and the last row with `503 unavailable`. The callers of a reader get `storage_unavailable` or
-`authorization_unavailable` instead.
-
-An API keys artifact of another major stops no namespace, only the API keys:
-HTTP readers answer them with `storage_unavailable`, and the write API as above,
-until `fyrr writer keys` of the new release publishes them again.
-
-At an upgrade:
-
-1. Read the changelog for a new major. Without one, replace the binaries or
-   images.
-2. With one, [copy](#backup-and-copy) the namespace first, with the release
-   that wrote it and where a copy is supported, to have a way back. A copy converts nothing of a namespace
-   that readers refuse: a newer release refuses to copy it, too.
-3. [Create the namespace again](#upgrades) under a new name next to the old
-   one, or, for `storage_root_old`, in a new root. Sync its sources
-   again. Documents that came through the write API are written again by their
-   clients: fyrr has no source to read them from.
-4. Delete the old namespace with the release that wrote it: a newer one can
-   refuse to.
-
-When only an envelope is refused, a copy made by the new release is enough in
-place of steps 3 and 4: it takes no envelopes, and its sources are read again from the start.
-
-## Upgrades
-
-A contract major [needs a fresh namespace](#compatibility). So does any change
-of the settings a namespace is created with: the embedding `model`,
-`dimensions`, prefixes, `roles` and `send_dimensions`, the analyzer
-(`namespace.analyzer`, `fts_positions`), the vector index, retrieval and the reranker's `model`,
-`candidates`, `weight` and `text_chars`. `writer namespace create` records them from the
-configuration file. A process whose file differs still serves the namespace
-with the settings it was created with, and creating the namespace again with
-other settings fails with `namespace_settings_fixed`.
-Publish the new namespace next to the old one, verify it, then switch
-readers:
-
-```sh
-# fyrr-next.toml: the old file with a new namespace.name or storage.uri and the new settings
-fyrr --config fyrr-next.toml writer namespace create
-fyrr --config fyrr-next.toml writer keys               # API keys only
-fyrr --config fyrr-next.toml writer sync --directory   # Keycloak or snapshot directory only
-fyrr --config fyrr-next.toml writer sync --full
-fyrr --config fyrr-next.toml writer commit
-fyrr --config fyrr-next.toml writer verify
-fyrr --config fyrr-next.toml reader check
-```
-
-[API keys](identity.md#identityapi_keys) are published once for a storage root.
-A new root has none, and until `writer keys` has run there, readers answer every
-key with `503`. The new name must start with the `namespace_prefix` of the keys
-that use it.
-
-With a SCIM directory, provision users and groups into the new namespace
-through `writer serve` with its administration listener before
-`reader check`. Its groups have
-[new reader tokens](identity.md#other-directory-providers) there.
-
-Then point writers and readers at the new file. Keep the old file for
-cleanup: first copy every namespace object byte-for-byte into an export
-directory, preserving paths relative to the namespace root. The delete
-command checks each saved object against storage before it deletes anything.
-[Sidecars](#sidecars) are the exception: they are derived, need no export entry,
-and are removed with the namespace whether the export holds them or not. One
-that a writer's job writes after the deletion settled is removed by the same
-run; one that lands after `namespace create` listed the prefix again is
-removed by the first maintenance that finds it an hour later, or by the next
-delete.
-
-
-`fyrr --config fyrr-old.toml writer namespace delete --export EXPORT_DIR`
-unpublishes the old namespace and then deletes every object under its prefix.
-Without an export, `--delete-data NAME` with the namespace name does the same.
-Deletion cannot be undone. Run at most one `namespace create` or `delete` for a
-namespace at a time; concurrent administration commands are not supported.
-Stop every writer of the namespace first: the
-command waits one minute for leases to expire, twice. A `DELETE` request of
-`fyrr writer maintain` that outlives both waits, and that storage carries out only after
-the namespace was created again, can delete a new object with the same key, as
-generations and epochs start at 1 again; the writer then fails with
-`storage_unavailable`. The command removes
-current objects only, so a versioned S3 bucket needs a lifecycle rule for
-noncurrent versions. If it stops part way, run the same command again
-([CLI](cli.md)).
-
-On S3, deletion first probes whether the server honors `If-Match` on DELETE.
-If it does not, `conditional_delete_unsupported` leaves the serving head
-in place. Use a backend supporting conditional deletion before retrying.
-
-If a commit reports `head_cas_failed`, the publication may still have become
-visible. `fyrr writer commit --receipt ENVELOPE_ID` checks without writing,
-and a normal commit retry resumes the pending work.
-
-If a sync reports `sync_lease_lost`, it can no longer prove ownership of its
-source cursor lease, so the run stops using that lease rather than advancing
-the cursor without ownership.
-
+- the free space and I/O errors of the disk, and
+- the `fyrr-writer-<uid>` directory in it. It must be
+  [private to the writer's user](security.md#private-local-directories).
 
 ## Object-store diagnostics
 
-Set `FYRR_OBJECT_STORE_DIAGNOSTICS` to an absolute JSONL file path before starting
-any reader or writer process. It is off by default. The parent directory must
-already exist; use a private operator-owned directory. A new file is mode 0600.
-Existing files must be regular, owned by the process user, have no group/other
-permissions, and have one hard link; symlinks are refused. Invalid destinations
-emit only `object_store_diagnostics=unavailable` and leave storage behavior
-unchanged. Workers inherit the destination, so source sync diagnostics survive
-the suppression of provider stdout/stderr. Logs append across processes and
-restarts. Arrange rotation and retention outside fyrr; restart processes after
-renaming the active log.
+To see every storage request that fyrr makes, set `FYRR_OBJECT_STORE_DIAGNOSTICS` to an
+absolute file path before you start a reader or a writer. It is off by default. fyrr appends
+one JSON object per line:
 
 ```sh
 install -d -m 700 /var/log/fyrr
 FYRR_OBJECT_STORE_DIAGNOSTICS=/var/log/fyrr/objects.jsonl fyrr writer sync --directory
 ```
 
-Each completed boundary operation records `method`, `key_sha256`,
-`http_status`, `error_code`, `retry_count` and `latency_us`. Only the SHA-256 of
-the object key or operation prefix is retained: no full keys or raw prefixes,
-URLs, query strings, headers, bodies, credentials, backend error strings or
-provider messages. Error codes are a fixed vocabulary (`not_found`,
-`permission_denied`, `precondition`, `transport_timeout`, `storage_error`, etc.),
-not arbitrary service error text. The hash supports correlating repeated access;
-it is not encryption and may allow guessing predictable keys.
+### The file
 
-Control-store S3 operations report the actual last observed HTTP status and
-repeated HTTP request count, including retries that eventually succeed. List
-operations count repeated requests per page, not page count as retries. Request
-identity accounting is bounded to 1024 distinct requests per operation; beyond
-that, retry count is null.
-Local operations have `http_status: null` and `retry_count: 0`. Native Lance
-stores own their transport and do not expose retry/status facts at the wrapper;
-those fields remain `null`, including successful operations. `DELETE_STREAM`
-preserves backend batching and logs the hashed namespace/native-root prefix;
-its retry count is null for remote stores because repeated bulk requests cannot
-be separated from retries without inspecting bodies. `null` means
-unavailable, never zero retries or an inferred HTTP success code. A transport
-failure before a response also has a null status.
+- **Directory:** it must exist already. Use a private one that belongs to the operator.
+- **New file:** fyrr creates it with mode 0600.
+- **Existing file:** it must be a regular file with one hard link, belong to the process user
+  and give no permission to group or others. Symlinks are refused.
+- **Path not usable:** fyrr logs only `telemetry object_store_diagnostics=unavailable` and
+  works as usual. So it does when a write to the file fails.
+- **Workers** write to the same file, so you also see the requests of source syncs.
+- **Rotation** is up to you. Restart the processes after you rename the file.
 
-Streamed GETs and lists log completion, errors, or `cancelled` when dropped
-early, including body consumption in latency and retry accounting. They remain
-streaming without buffering. HEAD and file-handle payloads complete when the
-underlying ObjectStore method returns. Multipart creation, parts, completion and abort are separate
-operations. Latency covers the named boundary phase, including retries, rather
-than an invented per-attempt duration. Diagnostics do not enable additional
-retries. Failure to write the diagnostic destination does not change a storage
-operation's result.
+### The fields
+
+| Field | Meaning |
+| --- | --- |
+| `method` | The operation. The steps of a multipart upload (create, part, complete, abort) are separate operations |
+| `key_sha256` | SHA-256 of the object key or of the prefix |
+| `http_status` | The last HTTP status that was seen. Null when there was no answer |
+| `error_code` | A fixed code, such as `not_found`, `permission_denied`, `precondition`, `transport_timeout` or `storage_error` |
+| `retry_count` | Repeated HTTP requests, also when the operation succeeded in the end |
+| `latency_us` | Time of the whole operation in microseconds, retries included |
+
+**Null means unknown**, never zero retries or a success.
+
+- **Privacy.** The file holds no full key or prefix, URL, query string, header, body,
+  credential or error text. The hash lets you match requests for the same object. It is not
+  encryption: somebody can guess a predictable key and compare its hash.
+- **Local storage** always has `http_status: null` and `retry_count: 0`.
+- **Requests that Lance makes** for the table data have null in both fields, also when they
+  succeed.
+- **`retry_count` is null** too for `DELETE_STREAM` on remote storage, and when one operation
+  makes more than 1024 distinct requests. The pages of a list are not retries.
+- **`DELETE_STREAM`** deletes many objects in batches. Its hash is that of the prefix.
+- **Streamed reads and lists** are logged when they end, with the time to read the body. One
+  that is dropped early has the code `cancelled`.
+
+Diagnostics cause no extra retries.

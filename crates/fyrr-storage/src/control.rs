@@ -187,6 +187,29 @@ pub async fn list_namespaces(
     Ok(names)
 }
 
+/// One page of an S3 listing. The client asks again for the rest of an object
+/// whose body stalls, but not for a listing, so a page whose body timed out is
+/// asked for once more. Behind a `RetryError` the client has already repeated it.
+pub(super) async fn list_page(
+    store: &dyn object_store::list::PaginatedListStore,
+    prefix: &str,
+    options: object_store::list::PaginatedListOptions,
+) -> object_store::Result<object_store::list::PaginatedListResult> {
+    use object_store::{RetryError, client::HttpError, client::HttpErrorKind};
+    use std::error::Error;
+    let page = store.list_paginated(Some(prefix), options.clone()).await;
+    let stalled = page.as_ref().is_err_and(|error| {
+        std::iter::successors(Some(error as &(dyn Error + 'static)), |&e| e.source())
+            .take_while(|e| !e.is::<RetryError>())
+            .filter_map(|e| e.downcast_ref::<HttpError>())
+            .any(|e| e.kind() == HttpErrorKind::Timeout)
+    });
+    if !stalled {
+        return page;
+    }
+    store.list_paginated(Some(prefix), options).await
+}
+
 /// Unlike list_with_delimiter, list_paginated does not append '/' after
 /// the partial name. Keep the same sorting and deduplication across pages.
 async fn s3_names(
@@ -204,7 +227,7 @@ async fn s3_names(
             page_token,
             ..Default::default()
         };
-        let page = store.list_paginated(Some(&literal), options).await?;
+        let page = list_page(store, &literal, options).await?;
         for child in page.result.common_prefixes {
             if let Some(name) = child.as_ref().strip_prefix(&directory)
                 && !name.is_empty()

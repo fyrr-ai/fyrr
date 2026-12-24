@@ -6,7 +6,7 @@ use crate::maintenance::age;
 use crate::{Result, WriterError};
 use chrono::Utc;
 use futures::{StreamExt, TryStreamExt};
-use fyrr_core::config::Config;
+use fyrr_core::config::{Config, StorageBackend};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope, chain_position};
 use fyrr_core::layout::NamespaceLayout;
@@ -122,6 +122,7 @@ impl crate::commit::Link for StatusLink {
 enum ReadStatus {
     Ok {
         unresolved: Option<StatusLink>,
+        content: Option<(String, Option<String>)>,
         quarantined: BTreeMap<String, u64>,
     },
     Unreadable(Option<String>),
@@ -157,6 +158,8 @@ async fn read_status_envelope(
         }
     }
     Ok(ReadStatus::Ok {
+        content: (envelope.kind == SyncKind::Content && envelope.namespace == namespace)
+            .then(|| (envelope.envelope_id.clone(), envelope.previous.clone())),
         unresolved,
         quarantined,
     })
@@ -198,7 +201,7 @@ async fn read_status_page(
 /// Counts are relative to the content_sequence pinned here, not an atomic
 /// backlog snapshot. Listing may see later arrivals; counts are exact when the
 /// namespace is quiescent, and concurrent commits can overcount pending work.
-pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
+pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json::Value> {
     let head = optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
@@ -216,6 +219,7 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
     // it. One of another namespace, which the committer refuses, is not pending.
     let mut unresolved = BTreeMap::<String, StatusLink>::new();
     let mut unreadable = BTreeSet::new();
+    let mut history = History::new();
     let mut quarantine = BTreeMap::<String, u64>::new();
     while let Some(objects) = pages.try_next().await.map_err(|failed| failed.1)? {
         #[cfg(test)]
@@ -231,13 +235,17 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
                 ReadStatus::Unreadable(id) => unreadable.extend(id),
                 ReadStatus::Ok {
                     unresolved: link,
+                    content,
                     quarantined,
                 } => {
                     if let Some(link) = link {
                         unresolved.insert(link.id.clone(), link);
                     }
-                    for (reason, count) in quarantined {
-                        *quarantine.entry(reason).or_default() += count;
+                    for (reason, count) in &quarantined {
+                        *quarantine.entry(reason.clone()).or_default() += count;
+                    }
+                    if sources && let Some((id, previous)) = content {
+                        history.insert(id, (previous, quarantined));
                     }
                 }
             }
@@ -278,11 +286,16 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
     .await?;
     // A source whose chain does not reach what a publication took publishes
     // nothing of its permissions, content or listings until it is whole again.
-    let blocked_sources: BTreeSet<String> = chains
-        .iter()
-        .filter(|(_, chain)| matches!(chain, crate::commit::Chain::Broken))
-        .map(|((source, _), _)| source.clone())
-        .collect();
+    let mut blocked_sources = BTreeSet::new();
+    let mut broken_content = BTreeSet::new();
+    for ((source, kind), chain) in &chains {
+        if matches!(chain, crate::commit::Chain::Broken) {
+            blocked_sources.insert(source.clone());
+            if *kind == SyncKind::Content {
+                broken_content.insert(source.clone());
+            }
+        }
+    }
     chains.retain(|key, _| walked.contains(key));
     let facts = crate::commit::Facts {
         retired: &policy.retired_sources,
@@ -321,6 +334,21 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
     if !unsynced.is_empty() {
         warnings.push("unsynced_source_inputs");
     }
+    // A source served by the readers published while it was `fixed`, which its rows are not
+    // asked for: the configuration synchronizes it, or no longer names it.
+    let kept: Vec<&String> = policy
+        .fixed_grants
+        .keys()
+        .filter(|source| !policy.retired_sources.contains_key(*source))
+        .filter(|source| {
+            !config.sources.iter().any(|s| {
+                s.id == **source && s.permissions == fyrr_core::config::PermissionsMode::Fixed
+            })
+        })
+        .collect();
+    if !kept.is_empty() {
+        warnings.push("fixed_readers_kept");
+    }
     let directory = serde_json::json!({"provider":config.identity.directory.provider,"identity_generation":head.identity.generation,"principals":identity.principals.len(),"tokens":identity.tokens.len(),"sync_interval_ms":config.identity.directory.sync_interval.as_millis(),"encrypted_inputs":config.identity.encryption_key.is_some()});
     // The shape of the served version: the data files of its rows and the
     // segments of each index, which the cost of a read and of a commit follows.
@@ -333,13 +361,34 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         *index_segments.entry(&index.name).or_default() += 1;
     }
     // The Lance dataset and the version the head serves, for an operator's
-    // direct read of it (docs/guides/direct-lance-queries.md).
-    let lance_dataset =
-        NamespaceLayout::new(&config.storage.uri, &config.namespace.name).dataset_uri();
+    // direct read of it (docs/duckdb.md). DuckDB does not decode a file URI, so a
+    // local path with percent-encoded characters is given as the path itself.
+    let local = match config.storage.backend() {
+        Some(StorageBackend::Local { root }) if config.storage.uri.contains('%') => {
+            root.to_str().map(str::to_owned)
+        }
+        _ => None,
+    };
+    let storage = local.as_deref().unwrap_or(&config.storage.uri);
+    let lance_dataset = NamespaceLayout::new(storage, &config.namespace.name).dataset_uri();
     let lance_version = head.content.as_ref().map(|p| p.lance_version);
+    let details = if sources {
+        Some(source_status(config, &head, &identity, &taken, &broken_content, history).await?)
+    } else {
+        None
+    };
     let mut report = serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"lance_dataset":lance_dataset,"lance_version":lance_version,"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?});
+    if let Some(details) = details {
+        report["sources"] = details;
+        report["quarantine_period"] = serde_json::json!(
+            "Skipped entries in retained content envelopes confirmed by the cursor, including pending changes. A document can count more than once. Incomplete counts are lower bounds."
+        );
+    }
     if !unsynced.is_empty() {
         report["unsynced_sources"] = serde_json::json!(unsynced);
+    }
+    if !kept.is_empty() {
+        report["kept_reader_sources"] = serde_json::json!(kept);
     }
     if let Some(manifest) = served {
         let mut indexes = manifest.string_indexes(&policy.settings);
@@ -352,6 +401,91 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         report["recovery"] = recovery_status(config, recovery, &policy).await?;
     }
     Ok(report)
+}
+
+/// A content chain as far back as the log still reaches, without any body.
+type History = BTreeMap<String, (Option<String>, BTreeMap<String, u64>)>;
+
+async fn source_status(
+    config: &Config,
+    head: &ServingHead,
+    identity: &fyrr_core::identity::IdentityArtifact,
+    taken: &crate::commit::Taken,
+    broken_content: &BTreeSet<String>,
+    mut history: History,
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let mut documents = BTreeMap::<String, u64>::new();
+    if head.content.is_some() && !config.sources.is_empty() {
+        let dataset = pinned(config, head).await?;
+        let mut rows = dataset
+            .scan()
+            .project(&["source_id"])?
+            .filter(apply::FIRST_RECORD)?
+            .try_into_stream()
+            .await?;
+        while let Some(batch) = rows.try_next().await? {
+            for id in apply::strings(&batch, "source_id")?.iter().flatten() {
+                *documents.entry(id.to_owned()).or_default() += 1;
+            }
+        }
+    }
+    let unlinked = crate::membership::grants::unlinked_counts(config, identity).await?;
+    let now = fyrr_core::clock::now();
+    let mut sources = json!({});
+    for source in &config.sources {
+        let id = &source.id;
+        let documents = documents.get(id).copied().unwrap_or_default();
+        let kind = SyncKind::Content;
+        // A valid but stale cursor can predate a published skip. Its timestamp
+        // and the chain it confirms cannot describe the last completed read.
+        let (cursor, damaged) = if broken_content.contains(id) {
+            (None, true)
+        } else {
+            match crate::sync_lease::CursorLease::peek(config, id, kind).await {
+                Ok(state) => (state, false),
+                Err(WriterError::CursorInvalid) => (None, true),
+                Err(error) => return Err(error),
+            }
+        };
+        let at = cursor
+            .as_ref()
+            .map(|c| c.updated_at)
+            .filter(|at| *at > chrono::DateTime::UNIX_EPOCH);
+        let mut last = cursor
+            .as_ref()
+            .and_then(|c| c.last.as_ref())
+            .map(|e| e.id.clone());
+        let lost =
+            damaged || (last.is_none() && (documents > 0 || taken.watermark(id, kind).is_some()));
+        let mut incomplete = lost;
+        let mut counts = BTreeMap::<String, u64>::new();
+        // Follow only cursor-confirmed entries. An orphan left by a worker
+        // that lost its lease does not count, even if its sequence matches.
+        while let Some(key) = last {
+            let Some((previous, reasons)) = history.remove(&key) else {
+                incomplete = true;
+                break;
+            };
+            for (reason, n) in reasons {
+                *counts.entry(reason).or_default() += n;
+            }
+            last = previous;
+        }
+        let mut row = json!({
+            "content_read": if at.is_some() {"completed"} else if lost {"unknown"} else {"never"},
+            "last_read_at": at,
+            "age_ms": at.map(|stamp|(now-stamp).num_milliseconds().max(0)),
+            "documents":documents,
+            "quarantine_history": if incomplete {"incomplete"} else {"complete"},
+            "quarantine_entries": (!incomplete || !counts.is_empty()).then_some(counts),
+        });
+        if source.permissions == fyrr_core::config::PermissionsMode::Sync {
+            row["unlinked_accounts"] = json!(unlinked.get(id));
+        }
+        sources[id] = row;
+    }
+    Ok(sources)
 }
 
 /// The recovery gate of a copied namespace as `writer status` shows it: when
@@ -1101,7 +1235,7 @@ mod tests {
         ))
         .unwrap()
         .config;
-        let baseline = status(&config).await.unwrap();
+        let baseline = status(&config, false).await.unwrap();
         let mut head = optional_head(&config).await.unwrap().unwrap();
         let (store, root) = namespace_store(&config).unwrap();
         let prefix = root.clone().join("envelopes");
@@ -1251,7 +1385,7 @@ mod tests {
             .unwrap();
         let trace = Arc::new(Mutex::new(Trace::default()));
         TRACE.with(|slot| *slot.borrow_mut() = trace.clone());
-        let result = status(&config).await.unwrap();
+        let result = status(&config, false).await.unwrap();
         assert_eq!(
             result["envelopes"].as_u64().unwrap(),
             baseline["envelopes"].as_u64().unwrap() + 261

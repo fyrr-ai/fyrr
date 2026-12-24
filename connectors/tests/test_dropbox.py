@@ -151,11 +151,7 @@ def test_quarantine_keeps_file_ids(dropbox):
     assert not any(path == DOWNLOAD for path, _ in calls)
 
 
-def test_explicit_folder(dropbox):
-    run, _, _, _, calls = dropbox
-    with pytest.raises(ValueError, match="invalid_api_endpoint"):
-        run(endpoint="http://example.invalid")
-    assert not calls
+def test_explicit_folder():
     for path in ("", "/", "Docs", "id:folder", "/Docs/", "/Docs//a", "/.", "/Docs/..", "/ "):
         with pytest.raises(ConfigError, match="folder_path"):
             Scope.parse({"folder_path": path})

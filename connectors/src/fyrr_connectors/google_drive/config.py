@@ -1,6 +1,6 @@
 """The `settings` and `scope` tables of a Google Drive source."""
 
-from ..config import ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigModel, Secret, secret, setting
 
 #: The default extension set stays limited to native Google files.
 NATIVE_TYPES = {
@@ -31,7 +31,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Google API base URL; change it only for a test fake or a proxy",
         default="https://www.googleapis.com",
-        pattern="^https?://[^/?#]+$",
+        pattern=ORIGIN,
     )
 
 

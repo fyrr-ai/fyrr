@@ -450,9 +450,34 @@ class ContentBatcher:
     def __len__(self) -> int:
         return len(self._pending)
 
+    def _pending_upserts(self) -> pa.RecordBatch | None:
+        rows = [e.rows for e in self._pending.values() if isinstance(e.change, Upsert)]
+        return join_document_changes(rows) if rows else None
+
     def take(self) -> tuple[list[Upsert | Delete], pa.RecordBatch]:
         """The pending changes, in order, and their batch; none are left pending."""
         pending = list(self._pending.values())
         self._pending.clear()
         self._bytes = 0
         return [e.change for e in pending], join_document_changes([e.rows for e in pending])
+
+
+def _scan_batches(
+    batches: Iterator[ContentBatch],
+    pending: ContentBatcher | Callable[[], Iterable[Upsert | Delete]],
+    cursor: str | None,
+) -> Iterator[ContentBatch]:
+    """On failure hand over only upserts, keeping the last batch's cursor."""
+    try:
+        for batch in batches:
+            cursor = batch.cursor
+            yield batch
+    except Exception:
+        if isinstance(pending, ContentBatcher):
+            rows = pending._pending_upserts()
+        else:
+            upserts = [change for change in pending() if isinstance(change, Upsert)]
+            rows = document_changes(upserts) if upserts else None
+        if rows is not None:
+            yield ContentBatch(changes=rows, cursor=cursor or uuid4().hex)
+        raise

@@ -2,170 +2,155 @@
 
 > **In short**
 >
-> - Reads public and private channels of one Slack workspace with a user OAuth
->   token and publishes conversation windows and threads.
-> - Modes: `sync` (workspace and channel membership become readers) and
->   `fixed`.
+> - **Reads** messages and threads in the public and private channels you select, in one
+>   workspace.
+> - **Leaves out** direct messages, files, canvases, link previews, and messages of bots
+>   unless you ask for them.
+> - **Needs** a user token of a Slack app that you create for your workspace.
+> - **Rights with `sync`** come from Slack: the members of the workspace and of each
+>   channel.
+> - **Tested** only against an imitation of the service, so start with test data
+>   ([what this means](README.md#all-connectors)).
 
 ## Setup
 
-1. Create an internal Slack app for the workspace and install it for a
-   dedicated service-account user. Use that user's OAuth token (`xoxp-…`);
-   bot tokens are refused because thread replies need user scopes.
-2. Request exactly these user scopes: `channels:read`, `groups:read`,
-   `channels:history`, `groups:history`, `users:read`, `users:read.email`.
-   No `search`, `files`, `im`, `mpim`, user-group, admin or write scopes.
-3. The service user must be a member of every private channel to sync.
-4. Put the token in an environment variable and note the workspace ID
-   (`T…`, the `team_id` returned by `auth.test`); both are verified every run.
-
-## Configuration
-
-See [shared configuration](README.md#shared-configuration) for installation,
-permission intervals, encryption keys and identity links.
+1. Create a Slack account for fyrr. Add it to every private channel that you want to
+   index.
+2. Create an internal Slack app and give it exactly these **user** scopes:
+   `channels:read`, `groups:read`, `channels:history`, `groups:history`, `users:read` and
+   `users:read.email`.
+3. Install the app as the account from step 1. Put its user token, which starts with
+   `xoxp-`, into `FYRR_SLACK_TOKEN` in the writer's environment. A bot token does not work,
+   because it cannot read replies.
+4. Find the workspace ID: it starts with `T`, and
+   [`auth.test`](https://docs.slack.dev/reference/methods/auth.test/) returns it as
+   `team_id`.
+5. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
 id = "slack"
 type = "slack"
-permissions = "sync"                     # or "fixed" with readers = [...]
+permissions = "sync"            # or "fixed" with readers
 
-[sources.intervals]                      # for sync only; leave out with fixed
+[sources.intervals]             # leave out with "fixed"
 permissions = "15m"
+members = "15m"
 
 [sources.settings]
 token = { env = "FYRR_SLACK_TOKEN" }
 workspace_id = "T0123456789"
 
 [sources.scope]
-include = ["platform-*", "C0123456789"]  # channel IDs or name globs, at most 64
-exclude = ["platform-private-*"]         # exclude wins
+include = ["platform-*", "C0123456789"]
+exclude = ["platform-private-*"]
 channel_types = ["public_channel", "private_channel"]
-bots = false                             # include bot messages
-include_shared = false                   # Slack Connect / shared channels; fixed only
+bots = false
 ```
 
 | Key | Meaning |
 | --- | --- |
-| `settings.token`, `workspace_id` | The user token and the workspace it must belong to. |
-| `scope.include`, `exclude` | Channel IDs or simple name globs; names are resolved to IDs every run. At most 64 selected channels per source; use several sources for more. |
-| `scope.channel_types` | `public_channel` and/or `private_channel`. Direct messages are refused in both modes. |
-| `scope.bots` | Include bot messages (also inside threads). |
-| `scope.include_shared` | Opt into shared channels; allowed only under `fixed`. |
+| `scope.include`, `scope.exclude` | IDs of channels or patterns for their names. `exclude` wins. One source reads at most 64 channels |
+| `scope.channel_types` | `public_channel`, `private_channel` or both |
+| `scope.bots` | Read messages of bots too. Off by default |
+| `scope.include_shared` | Read channels that you share with other workspaces. Only for `fixed`, off by default |
+| `settings.corporate_domains` | The e-mail domains whose accounts [connect by themselves](#permissions). By default `identity.directory.verified_domains` |
 
 ## Documents
 
-- A **window** is one document of consecutive non-thread messages in a
-  channel, split where the gap exceeds 5 minutes or the text
-  exceeds 16 KiB, keyed by the first message's timestamp
-  (`slack:<workspace>:<channel>:window:<ts>`). A published window keeps its
-  boundaries, so edits and deletions never merge or re-key neighbouring
-  windows, and it is always read whole.
-- A **thread** is one document of the parent and all replies
-  (`slack:<workspace>:<channel>:thread:<parent ts>`), reread in full when
-  it shows a change: a new reply or an edited parent.
-- Messages render as plain text with author, time and a permalink
-  location; user and channel mentions are resolved to names where the
-  token can see them. Join, leave, topic and other system messages are
-  dropped. Files, attachments, canvases and unfurls are not fetched.
-- History is read by creation time with an overlap. Old edits, deletions
-  and new replies on old parents are found by a rotation over published
-  windows and threads targeting 12 hours; large workspaces, channels that grow
-  fast or strict rate tiers extend that.
-- Slack does not show at the parent that a reply was edited or deleted. Each sync
-  reads the newest 100 threads again that it meets, for all channels together; the
-  others follow with the rotation. A thread that is in no document takes part if
-  somebody who may be no bot replied, as an edit can give such a reply its first
-  text. In a channel without a document, 100 more of these take turns.
-- What is before a channel's first published window is looked through about every 6
-  to 12 hours while the channel is quiet, one channel in a sync. It takes longer in
-  a channel that grows fast and with many channels: about a day for 64 at the default
-  interval. In a channel without a document each sync does. This finds the first
-  reply to a message that is in no document, such as one of a bot with
-  `bots = false`: at most 100 threads in a sync, the oldest reply first, among the
-  newest 10,000 messages there. An older message, or one that the Slack plan hides,
-  is not found, nor is the first reply below a deleted message that is in no
-  document. The threads there that only an edit can give a text count among the
-  newest 100 above, so such a sync can read 200 threads, about 800 requests.
-- A content sync reads what is new in the channels first, then channels it never
-  read whole, then the rotation. It hands over what it has read after a minute,
-  and again each time twice as long has passed. The next sync continues one that
-  was stopped at `--timeout`, so the first sync of a large workspace, or the one
-  after a long outage, can take several runs. `--full` is not for repeating: it
-  starts over.
-- Changing which channels are read (`include`, `exclude`, `channel_types`,
-  `include_shared`) reads only the added channels in full. The name of an added
-  or removed channel, where a message mentions it, follows with the rotation.
-  Changing `bots` reads every channel again.
-- The listing reads only the history of each channel, at least twice, with one
-  request for 100 messages each time. It removes a window of which no message is
-  left, and a thread whose parent is gone. A document that is empty for another
-  reason follows with the rotation: a thread that lost its only text with its
-  last reply, or the last reply of a person below a message of a bot while other
-  replies remain.
-- An archived channel stays readable. A channel the token can no longer
-  open (`channel_not_found`, `not_in_channel`) leaves the scope: its grants
-  are emptied and its documents removed at the next complete listing.
-- A channel named by ID in `scope.include` can stay there after it was deleted.
-  Slack then answers `channel_not_found`, as it does for a wrong ID, so each
-  sync kind skips only a channel that it opened before and notes in its cursor.
-  Otherwise the sync fails: correct the ID, let the service user join the
-  channel, or remove the entry. A private channel that the service user was
-  removed from can get the same answer and is then skipped too.
-- A sync kind loses that note when it starts without a cursor: after `--full`,
-  in a [namespace copy](../operations.md#backup-and-copy), for permissions
-  while a recovery gate waits for them, for a listing after fyrr refused the
-  last one, and for another kind after fyrr refused its first batch. The kind
-  then fails with `slack_channel_gone` if a deleted channel without documents is
-  still in `include`: remove the entry. It is best removed soon after the
-  channel is deleted. Cursors of a build before the note have none either. The
-  content cursor may still list the deleted channel, so after an upgrade content
-  can succeed while permissions, members and listing fail until you remove the
-  entry.
+A single message says little, so fyrr keeps related messages together:
+
+- **A conversation** is a run of messages outside threads, without a gap of more than 5
+  minutes and with up to 16 KiB of text. Once published, it keeps its bounds, unless an edit
+  makes it too long.
+- **A thread** is its first message with all the replies.
+
+Every message has its author, its time and a link to it. Mentions show names. Messages such as
+"joined the channel" are left out.
+
+| Field | Value |
+| --- | --- |
+| ID | `slack:<workspace>:<channel>:window:<time>` for a conversation, `…:thread:<time>` for a thread, with the time of the first message |
+| `source_type` | `slack-window` or `slack-thread` |
+| `title` | `#<channel>` and the time of the first message |
+| `project` | The channel's name |
+| `team` | The workspace ID |
+| `author` | The person, if all the messages are theirs |
+| `status` | `active`, or `archived` for an archived channel |
+| `created_at`, `updated_at` | The first message, and the last message or edit |
+
+### When changes arrive
+
+Slack does not report changes to old messages. So the connector also reads all published
+conversations and threads again in turn. One round takes about 12 hours, and longer in a large
+workspace.
+
+| What changed | When fyrr follows |
+| --- | --- |
+| A new message, or a new reply to a recent message | The next content sync |
+| A new reply to an older message | The round |
+| A recent message that was edited or deleted | The next content sync |
+| An older message that was edited or deleted | The round |
+| A reply that was edited or deleted | The next content sync for up to 100 of the newest threads that it comes across, the round for the others |
+| The first reply to a message that fyrr leaves out, such as one of a bot | 6 to 12 hours, up to a day with 64 channels. fyrr finds it only up to 10,000 messages before the oldest published conversation |
+| A conversation without any message left, or a thread whose first message is gone | The next complete listing, once a day by default |
+| A channel that was archived | Nothing: it stays readable |
+| A channel that the account can no longer open | With `sync`, nobody reads it after the next permissions run. With `fixed`, people read it until the next complete listing, which removes its documents |
+
+A message is *recent* when it belongs to the newest conversation of its channel, or came
+at most an hour before the last sync.
+
+### The first sync
+
+A sync reads new messages first, then channels that it has never read, then the round. It
+hands over what it has as it goes, and the next run continues where it stopped. So a large
+workspace may take several runs. `--full` does not help: it starts over.
+
+When you change `include` or `exclude`, only the added channels are read in full. A change
+of `bots` reads every channel again.
+
+**When you delete a channel in Slack, take its ID out of `include`.** Slack gives the same
+answer for a deleted channel as for a wrong ID. The connector skips a deleted channel that
+it has read before, but it can forget that, for example after `--full`, an upgrade or in a
+[copy](../backup.md#backup-and-copy). Then every sync fails until you remove the ID, with the
+[hidden reason](README.md#when-a-connector-fails) `slack_channel_gone`.
 
 ## Permissions
 
-Permission snapshots are reused within a run; see [source revocation timing](../security.md#source-polling).
-A permission read takes a few requests for each channel and none for its
-messages. It covers the documents that a content sync has handed over by then;
-nobody can read a later one until the next permission read.
+With `sync`, the rights belong to a channel and hold for everything in it:
 
-Under `sync`:
-
-| Slack case | Readers on the channel container `slack:<workspace>:channel:<id>` |
+| In Slack | Who reads it in fyrr |
 | --- | --- |
-| Public channel | the synthetic workspace group `grp:slack.com:<workspace>:workspace` (every active full member) plus guests who are proven channel members |
-| Private channel | the active current members' `usr:slack.com:<workspace>:<user id>` tokens |
-| Single- or multi-channel guest | only the channels they are members of |
-| Deactivated user | no grant; reported inactive |
-| Slack Connect or Enterprise Grid shared channel | refused under `sync`; opt in under `fixed` |
-| Direct or group message | refused in both modes |
-| Bot | no grant |
-| Unknown identity, incomplete membership page | no grant; the permission pass fails ([failure handling](README.md#shared-configuration)) |
+| A public channel | Every active full member of the workspace, and guests who are in the channel |
+| A private channel | Its active members |
+| A guest | Only the channels they are in |
+| A deactivated user or a bot | Nothing |
+| A channel shared with another workspace | Refused. Use `fixed` with `include_shared = true`. Everybody in `readers` then reads every channel of the source |
+| Direct and group messages | Never read, in either mode |
 
-Membership comes from one complete paged snapshot per channel plus the
-complete user list; the user list over 16,384 full members fails closed.
-See [corporate identity links](README.md#shared-configuration) for member
-e-mail handling. Display names are never identities.
+- **People connect by themselves** when their Slack e-mail address is in one of the
+  `corporate_domains`. Set `corporate_domains = []` to
+  [connect](access.md#connect-accounts-to-people) everybody yourself. The account is
+  `usr:slack.com:<workspace>:<user ID>`, and all full members are in
+  `grp:slack.com:<workspace>:workspace`.
+- **A new conversation waits for its readers.** A permissions run covers what the content
+  sync has handed over by then. It takes a few requests for each channel.
+- **An unknown person or an incomplete list fails the run**, and the last published rights
+  stay in force.
 
-Under `fixed` the configured readers apply; no membership snapshot is read.
-`users.info` still resolves author names, so `users:read` is required in both
-modes. Shared channels are the operator's responsibility.
+With `fixed`, you decide whether everybody in `readers` may see a shared channel. The
+connector still needs `users:read` for the names.
 
 ## Limits
 
-- Serial requests honoring 429 `Retry-After`; six attempts per request.
-  Default page size 100 for customer-built internal apps; commercial
-  non-Marketplace apps may be limited to 15 objects and one history request
-  per minute, which makes large scopes slow.
-- At most 100,000 messages or identities per run and 10,000 pages per
-  feed; reaching a bound fails the pass.
-- A content sync takes about four requests for each thread that it reads and one
-  for 100 messages. Every run lists the messages of a channel that it has not
-  read yet, so a channel's whole history must be listed within one `--timeout`:
-  100,000 messages are 1,000 requests. A window is read together with the threads
-  that began within it, so a conversation without a gap of 5 minutes and with more
-  than about a hundred threads can need a longer one.
-- The cursor keeps at most 8 window anchors per channel and 64 in total;
-  other boundaries come from the published windows.
-- No DM, file, search or Events API support.
+- One channel may have up to 100,000 messages, and one source up to 100,000 conversations
+  and threads. Above that, the run fails.
+- With `sync`, a workspace may have up to 16,384 full members. All its accounts and the
+  members of each channel, added up over the channels, may be at most 100,000. Above that,
+  permissions and members runs fail.
+- One request reads 100 messages, and one thread takes about four requests. A
+  complete listing (`reconcile`) reads the whole history of a channel, and this must fit into
+  one `--timeout`: 100,000 messages take 1,000 requests. The first sync need not fit: it
+  continues where it stopped.
+- Use an app that you built for your own workspace. Slack may allow other apps outside its
+  Marketplace only one request a minute, for 15 messages.

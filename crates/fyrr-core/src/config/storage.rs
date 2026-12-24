@@ -149,4 +149,19 @@ impl StorageConfig {
         }
         Ok(StorageOptions(options))
     }
+
+    /// [`Self::object_store_options`] for a store that only the reader uses: a
+    /// response that delivers nothing for 5 s ends, and the client asks for the
+    /// missing bytes. A store that writes never gets it, as the time also runs
+    /// while a request is sent and would cut off a slow upload. The value of an
+    /// operator's `AWS_READ_TIMEOUT`, which the clients read themselves, stays.
+    pub fn reader_options(&self, env: &dyn Environment) -> Result<StorageOptions, Issue> {
+        let mut options = self.object_store_options(env)?;
+        if matches!(self.backend(), Some(StorageBackend::S3 { .. }))
+            && env.var("AWS_READ_TIMEOUT").is_none()
+        {
+            (options.0).insert("aws_read_timeout".to_owned(), "5s".to_owned());
+        }
+        Ok(options)
+    }
 }

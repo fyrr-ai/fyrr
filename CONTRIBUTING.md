@@ -386,7 +386,8 @@ sources to `local: retrieval-publication` and `local: tools`, the reader's
 authentication, HTTP and serving code also to `local: identity`, its probe
 walk and dense lane (`routing.rs`, `search/dense.rs`) also to
 `local: identity` and `local: maintenance`, its mirror,
-scheduler, preparation and serving-head cache also to the reader's `local storage` rows
+scheduler, preparation, serving-head cache and shared futures (`shared.rs`) also
+to the reader's `local storage` rows
 (`reader requests`, `reader version checks`, `reader prewarm and API keys`),
 `fyrr-storage`'s `lib.rs` and `local.rs` to these and the writer's `local storage`
 rows (`idle writer`, `writer service`, `writer`), writer
@@ -397,7 +398,9 @@ the writer's `local storage` rows, and to the reader's rows whose cases run that
 code too: all three for `writer commit`, group commit, its lease, namespace
 create and delete, publication and syncing a source; `reader requests` for
 the writer service, its write API, direct commit and schema checks. Namespace copy selects only the writer's rows. The
-Keycloak directory pull selects `external: keycloak`. The test
+Keycloak directory pull selects `external: keycloak`. A connector that has a row
+(`local: github`, `local: google-drive`, `local: jira`, `local: notion`,
+`local: slack`) selects it. The test
 modules `scripts/ci-cases.json` gives each of
 those rows select that row, and the harness they share
 (`crates/fyrr/tests/dense_path.rs` and `dense_path/harness/`, where every helper
@@ -469,7 +472,7 @@ anything that moves image size also need `scripts/ci --images`.
 | `scripts/check-chart` | Lints and renders the Helm chart and checks its versions. Needs no image, Docker or cluster; `scripts/images` runs it too. |
 | `scripts/bench-write [--storage local\|fixture\|s3]` | Measures write latency and write-to-searchable time of the real HTTP path: p50, p90 and p99 per batch size, object-store operations per write, and the fragment and index-segment counts. Results go in [docs/investigations/write-latency.md](docs/investigations/write-latency.md). |
 | `scripts/eval-retrieval` | Checks [judged passages and held-out vector recall](docs/investigations/retrieval-evaluation.md) over HTTP with two reader keys on local storage. |
-| `scripts/bench-filtered-recall` | Measures the recall@10 of filtered vector search on the real HTTP path, for filters that keep 50%, 10%, 1% and 0.1% of the rows with values spread evenly and clustered by partition, against the exact scan. Results go in [docs/tuning.md](docs/tuning.md#dense-search-under-a-request-filter). |
+| `scripts/bench-filtered-recall` | Measures the recall@10 of filtered vector search on the real HTTP path, for filters that keep 50%, 10%, 1% and 0.1% of the rows with values spread evenly and clustered by partition, against the exact scan. Results go in [docs/performance.md](docs/performance.md#dense-search-under-a-request-filter). |
 | `scripts/bench-fts-positions` | Builds the full-text index of the same corpus without and with token positions on the real writer and measures the growth in bytes. Results go in [docs/tuning.md](docs/tuning.md#the-size-of-the-positions). |
 | `scripts/images` | Builds, tests and measures both images. It compiles the binaries in the pinned builder stage, or packages existing ones with `--binaries DIR`. |
 | `scripts/release` | Assembles versioned local release artifacts with SHA-256 sums; it publishes nothing itself (see [Releasing](#releasing)). |
@@ -523,9 +526,9 @@ not create.
   became 5.1 for an additive change stays 5.1 for further additive changes
   and becomes 6.0 after a breaking one. Which contracts and interfaces are
   promised to users, and which stored formats stay internal, is in
-  [compatibility](docs/operations.md#compatibility). The SDK's `versions.py`
+  [compatibility](docs/upgrades.md#compatibility). The SDK's `versions.py`
   must match the contracts it ships. The configuration schema has its own
-  `x-fyrr-schema-version`, currently `6.2`.
+  `x-fyrr-schema-version`, currently `6.3`.
   `schemas/openapi.json`, the OpenAPI description of the HTTP API, is
   generated from the request and response types of the `/v1/` routes
   (`fyrr_core::http_api`, `fyrr_core::mcp`). A change of such a type also runs
@@ -596,28 +599,26 @@ requirements are recorded in the same manifest (see
 
 The build jobs need more memory than GitHub's free runners have: a fat-LTO
 link peaks above 12 GB. They run on Blacksmith runners by default
-(`blacksmith-16vcpu-ubuntu-2404` and `blacksmith-16vcpu-ubuntu-2404-arm`),
+(`blacksmith-16vcpu-ubuntu-2204` and `blacksmith-16vcpu-ubuntu-2204-arm`),
 which requires the Blacksmith GitHub App on the repository. To use other
 runners, set the repository variables `RELEASE_RUNNER_X86_64` and
-`RELEASE_RUNNER_AARCH64` to labels with at least 24 GB of memory. Running
-the workflow by hand (`workflow_dispatch`) builds and joins the artifacts
+`RELEASE_RUNNER_AARCH64` to labels for runners with at least 24 GB of memory.
+Use Ubuntu 22.04 or a toolchain targeting glibc 2.34 or older. Running the
+workflow by hand (`workflow_dispatch`) builds and joins the artifacts
 without publishing anything. Without suitable runners, assemble the release
 on a maintainer machine as described below.
 
-A local `scripts/release` on a host whose glibc is newer than the runtime
-images' cannot package its binaries: the images then compile their own in
-the builder stage (`image_binaries builder`), a second fat-LTO build.
-To release from such a host with one build, compile in the builder stage
-(`docker build --file docker/Dockerfile --target builder .`), copy `/out/fyrr`
-and `/out/fyrr-reader` out of that image and pass their directory as
-`scripts/release --binaries DIR`; the manifest then records
-`binary_build supplied`.
+The build jobs use GCC 12 and G++ 12 on Ubuntu 22.04. `scripts/release`
+rejects either binary if it references a glibc symbol newer than 2.34.
+On a newer host, use `scripts/release --binaries DIR` with `fyrr` and
+`fyrr-reader` built from the same commit on a compatible system.
+The manifest then records `binary_build supplied`.
 After downloading the artifacts, verify and load the full image with:
 
 ```sh
 sha256sum --check SHA256SUMS
 image_tag="$(awk '$1 == "image_tag" {print $2}' manifest-linux-x86_64.txt)"
-docker image load --input fyrr-image-0.2.0-linux-x86_64.tar.gz
+docker image load --input fyrr-image-0.2.1-linux-x86_64.tar.gz
 docker run --rm "fyrr:$image_tag" --version
 ```
 

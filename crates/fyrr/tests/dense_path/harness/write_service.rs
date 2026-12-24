@@ -231,7 +231,11 @@ impl Writer {
             .await
             .unwrap();
         let status = response.status().as_u16();
-        (status, response.json().await.unwrap_or(Value::Null))
+        let retry_after = response.headers().contains_key("retry-after");
+        let answer = response.json().await.unwrap_or(Value::Null);
+        // Any other `503` may have applied the write.
+        assert_eq!(retry_after, answer["error"] == "busy", "{status} {answer}");
+        (status, answer)
     }
 }
 

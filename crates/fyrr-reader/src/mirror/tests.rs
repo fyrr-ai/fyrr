@@ -583,13 +583,38 @@ async fn a_sweep_removes_a_checksum_left_without_its_blob() {
 }
 
 /// A download writes and hashes its body off the runtime: while one write is
-/// held, the runtime that awaits it runs its other tasks.
+/// held, the runtime that awaits it runs its other tasks. The write that
+/// completes the object begins only after the end of its body was asked for, so
+/// a slow one is not taken for a silent connection.
 #[tokio::test(flavor = "current_thread")]
 async fn a_download_writes_off_the_runtime() {
     let directory = temporary_directory("write-off-runtime");
     let source = Arc::new(object_store::memory::InMemory::new());
-    let files = numbered_files(&source, 1, 100).await;
-    let mirror = bound_mirror(&directory, 1000);
+    let files = numbered_files(&source, 1, MirrorStore::WRITE_BATCH).await;
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let ended = Arc::new(AtomicBool::new(false));
+    let noting = {
+        let ended = ended.clone();
+        fyrr_storage::hooked::Hooked::new(source).on_get(move |inner, location, options| {
+            let ended = ended.clone();
+            async move {
+                let result = inner.get_opts(&location, options).await?;
+                let (meta, range) = (result.meta.clone(), result.range.clone());
+                let end = futures::stream::poll_fn(move |_| {
+                    ended.store(true, Ordering::SeqCst);
+                    std::task::Poll::Ready(None)
+                });
+                let body = result.into_stream().chain(end);
+                Ok(object_store::GetResult {
+                    payload: object_store::GetResultPayload::Stream(Box::pin(body)),
+                    meta,
+                    range,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
+        })
+    };
     let (release, held) = std::sync::mpsc::channel();
     *crate::sync::lock(&mirror.shared.test.write_hold.release) = Some(held);
     // Another thread releases the write after a while, so that a write held
@@ -603,20 +628,22 @@ async fn a_download_writes_off_the_runtime() {
         timed_out
     });
     let fill = tokio::spawn({
-        let (mirror, source, files) = (mirror.clone(), source.clone(), files.clone());
-        async move { mirror.prewarm(source, &files).await }
+        let (mirror, files) = (mirror.clone(), files.clone());
+        async move { mirror.prewarm(Arc::new(noting), &files).await }
     });
     while !mirror.shared.test.write_hold.entered.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     // This task runs while the write is held.
+    let ended = ended.load(Ordering::SeqCst);
     let _ = stop.send(());
     assert!(
         !late.join().unwrap(),
         "the held write stopped the runtime until another thread released it"
     );
     fill.await.unwrap().unwrap();
-    assert_eq!(blob_bytes(&directory), 100);
+    assert!(ended, "the last write began before the end of the body");
+    assert_eq!(blob_bytes(&directory), MirrorStore::WRITE_BATCH as u64);
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1688,11 +1715,11 @@ fn a_full_scan_lets_no_fill_past_the_budget_with_or_without_a_watch() {
             .unwrap();
         lease.lock().unwrap();
         serde_json::to_writer(&lease, &pinned).unwrap();
-        assert!(!mirror.make_room(100).unwrap(), "full of pinned files");
-        assert!(mirror.make_room(50).unwrap());
+        assert!(!mirror.make_room(100, 100).unwrap(), "full of pinned files");
+        assert!(mirror.make_room(50, 50).unwrap());
         write(&format!("{}.blob", "e".repeat(64)), 50);
         assert!(
-            mirror.make_room(50).unwrap(),
+            mirror.make_room(50, 50).unwrap(),
             "the unpinned file is evicted"
         );
         let used = mirror.used_bytes().unwrap();
@@ -2054,26 +2081,34 @@ async fn small_file(
     (directory, mirror, store, lease, path)
 }
 
-/// A small data file larger than the mirror is read past it, one request per
-/// read, and one whose stored size differs from the manifest fails.
+/// A small data file larger than the mirror, or than its disk has room for,
+/// is read past it, one request per read, and one whose stored size differs
+/// from the manifest fails.
 #[tokio::test]
 async fn a_small_data_file_that_cannot_be_kept_whole_is_not_downloaded_whole() {
     let expected = PagedFixture::bytes(0);
-    let (directory, mirror, store, _lease, path) =
-        small_file("small-no-room", 50_000, expected.clone()).await;
-    for range in [90_000..100_000_usize, 0..4096] {
-        let bytes = range.start as u64..range.end as u64;
-        assert_eq!(
-            store.get_range(&path, bytes).await.unwrap(),
-            expected[range]
+    for (name, max_bytes, free) in [
+        ("small-no-room", 50_000, None),
+        ("small-no-disk", 1 << 20, Some(DISK_RESERVE)),
+    ] {
+        let (directory, mirror, store, _lease, path) =
+            small_file(name, max_bytes, expected.clone()).await;
+        mirror.shared.test.disk.set(free);
+        for range in [90_000..100_000_usize, 0..4096] {
+            let bytes = range.start as u64..range.end as u64;
+            assert_eq!(
+                store.get_range(&path, bytes).await.unwrap(),
+                expected[range]
+            );
+        }
+        let totals = mirror.totals();
+        assert_eq!(totals.requests, 2, "{name}: one ranged request per read");
+        assert!(
+            totals.bytes < PAGED_SIZE as u64,
+            "{name}: never the whole file"
         );
+        std::fs::remove_dir_all(directory).unwrap();
     }
-    assert_eq!(mirror.totals().requests, 2, "one ranged request per read");
-    assert!(
-        mirror.totals().bytes < PAGED_SIZE as u64,
-        "never the whole file"
-    );
-    std::fs::remove_dir_all(directory).unwrap();
 
     // A file that fits alone but not next to a pinned one: no whole GET.
     let (directory, mirror, store, _lease, path) =
@@ -2387,13 +2422,21 @@ async fn prewarm_replaces_pages_with_the_complete_file() {
 
 #[tokio::test]
 async fn pages_obey_the_byte_budget_and_the_pins() {
-    // The object does not fit: ranges are served and nothing is kept.
-    let small = PagedFixture::new("pages-budget", 50_000).await;
-    let expected = PagedFixture::bytes(0);
-    assert_eq!(small.read(0..10).await.unwrap(), expected[..10]);
-    assert_eq!(small.read(0..10).await.unwrap(), expected[..10]);
-    assert_eq!(small.mirror.totals().requests, 2);
-    assert!(!small.exists("sparse") && !small.exists("map"));
+    // The object does not fit the budget, or its page and map the disk:
+    // ranges are served and nothing is kept.
+    let first = range::PAGE + MirrorStore::map_len(PAGED_SIZE as u64);
+    for (name, max_bytes, free) in [
+        ("pages-budget", 50_000, None),
+        ("pages-disk", 1 << 20, Some(DISK_RESERVE + first - 1)),
+    ] {
+        let small = PagedFixture::new(name, max_bytes).await;
+        small.mirror.shared.test.disk.set(free);
+        let expected = PagedFixture::bytes(0);
+        assert_eq!(small.read(0..10).await.unwrap(), expected[..10]);
+        assert_eq!(small.read(0..10).await.unwrap(), expected[..10]);
+        assert_eq!(small.mirror.totals().requests, 2, "{name}");
+        assert!(!small.exists("sparse") && !small.exists("map"), "{name}");
+    }
 
     let mut f = PagedFixture::new("pages-pins", 1 << 20).await;
     f.read(0..10).await.unwrap();
@@ -2402,6 +2445,185 @@ async fn pages_obey_the_byte_budget_and_the_pins() {
     drop(f.lease.take());
     f.mirror.evict_unpinned().await.unwrap();
     assert!(!f.exists("sparse") && !f.exists("map"), "unpinned pages go");
+}
+
+/// On a disk without room for a run the pages it holds stay and serve, the
+/// run is answered and not kept, and a fill that would replace the pages asks
+/// nothing. With room again the file is kept whole.
+#[tokio::test]
+async fn a_full_disk_keeps_the_pages_it_has() {
+    let f = PagedFixture::new("pages-full-disk", 1 << 20).await;
+    let expected = PagedFixture::bytes(0);
+    let disk = |free: u64| f.mirror.shared.test.disk.set([free]);
+    let requests = || f.mirror.totals().requests;
+    f.read(0..10).await.unwrap();
+    let kept = inode(&f.blob.with_extension("sparse"));
+    disk(DISK_RESERVE + range::PAGE - 1);
+    for asked in [2, 3] {
+        assert_eq!(
+            f.read(50_000..50_010).await.unwrap(),
+            expected[50_000..50_010]
+        );
+        assert_eq!(requests(), asked, "served, not kept");
+    }
+    disk(DISK_RESERVE + PAGED_SIZE as u64 - 1);
+    assert_eq!(
+        f.mirror.prewarm(f.source.clone(), &f.files).await,
+        Err(MirrorCapacityExhausted)
+    );
+    assert_eq!(f.read(0..10).await.unwrap(), expected[..10]);
+    assert_eq!(requests(), 3, "no request for a file without room");
+    assert_eq!(inode(&f.blob.with_extension("sparse")), kept);
+    // Room before the request, taken by another download after it.
+    let room = DISK_RESERVE + PAGED_SIZE as u64;
+    f.mirror.shared.test.disk.set([room, room - 1]);
+    assert_eq!(
+        f.mirror.prewarm(f.source.clone(), &f.files).await,
+        Err(MirrorCapacityExhausted)
+    );
+    assert_eq!(requests(), 4, "no second request for the same file");
+    assert_eq!(inode(&f.blob.with_extension("sparse")), kept);
+    // After the headers one question decides both that the file has its room
+    // and that the pages go: room taken after it costs neither.
+    f.mirror.shared.test.disk.set([room, room, room - 1]);
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    assert!(f.exists("blob") && !f.exists("sparse"));
+}
+
+/// Runs stored at once may together break the disk's reserve, and a write may
+/// fail: either way the read is answered from what it fetched and the stem's
+/// pages, new or not, are dropped.
+#[tokio::test]
+async fn pages_that_break_the_disk_reserve_are_dropped_and_their_read_answered() {
+    let expected = PagedFixture::bytes(0);
+    for write_fails in [false, true] {
+        for existing in [false, true] {
+            let case = format!("write fails: {write_fails}, existing pages: {existing}");
+            let f = PagedFixture::new("pages-reserve", 1 << 20).await;
+            if existing {
+                f.read(0..10).await.unwrap();
+                assert!(f.exists("sparse"), "{case}");
+            }
+            let test = &f.mirror.shared.test;
+            if write_fails {
+                test.write_fails.store(true, Ordering::Relaxed);
+            } else {
+                // Room before the run is stored, none after.
+                test.disk.set([u64::MAX, DISK_RESERVE - 1]);
+            }
+            assert_eq!(
+                f.read(50_000..50_010).await.unwrap(),
+                expected[50_000..50_010],
+                "{case}"
+            );
+            assert!(!f.exists("sparse") && !f.exists("map"), "{case}");
+        }
+    }
+}
+
+/// Unpinned files give way to a full disk as to a full budget: only as many
+/// as their blocks make room, though the disk reports the freed bytes late.
+/// Pinned files stay, and the scan that found nothing more stands, but never
+/// for the disk, which is asked again.
+#[test]
+fn eviction_for_a_full_disk_takes_only_what_it_needs() {
+    const SIZE: u64 = 100_000;
+    let directory = temporary_directory("disk-evict");
+    let mirror = MirrorStore::new(directory.clone(), 1 << 20).unwrap();
+    let disk = |free: &[u64]| mirror.shared.test.disk.set(free.iter().copied());
+    let write = |digit: &str, extension: &str| {
+        let path = directory.join(format!("{}.{extension}", digit.repeat(64)));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(&vec![1; usize::try_from(SIZE).unwrap()])
+            .unwrap();
+        path
+    };
+    for digit in ["0", "1", "2", "3"] {
+        write(digit, "blob");
+    }
+    let pinned = write("4", "blob");
+    let lease = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join(format!("{}.lease", "b".repeat(64))))
+        .unwrap();
+    lease.lock().unwrap();
+    serde_json::to_writer(&lease, &[format!("{}.blob", "4".repeat(64))]).unwrap();
+
+    // A proof gives way first, and a mirror could hold what it has and the
+    // disk's free bytes, up to its budget.
+    let proof = write("4", "proof");
+    disk(&[DISK_RESERVE]);
+    assert!(mirror.make_room(SIZE, SIZE).unwrap());
+    assert!(!proof.exists());
+    assert_eq!(blob_bytes(&directory), 5 * SIZE);
+    // Pages give back their blocks, here none, not their length.
+    let sparse = directory.join(format!("{}.sparse", "5".repeat(64)));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&sparse)
+        .unwrap()
+        .set_len(3 * SIZE)
+        .unwrap();
+    assert_eq!(mirror.used_bytes().unwrap(), 8 * SIZE);
+    disk(&[DISK_RESERVE + 50]);
+    assert_eq!(mirror.capacity(), 5 * SIZE + 50);
+    std::fs::remove_file(sparse).unwrap();
+    disk(&[u64::MAX]);
+    assert_eq!(mirror.capacity(), 1 << 20);
+
+    // What counts against the budget is not what the disk must take now.
+    disk(&[DISK_RESERVE]);
+    assert!(mirror.make_room(SIZE, 0).unwrap());
+    assert_eq!(blob_bytes(&directory), 5 * SIZE);
+    assert!(mirror.make_room(2 * SIZE, 2 * SIZE).unwrap());
+    assert_eq!(blob_bytes(&directory), 3 * SIZE, "two files were enough");
+
+    assert!(!mirror.make_room(3 * SIZE, 3 * SIZE).unwrap());
+    assert!(pinned.exists());
+    assert_eq!(blob_bytes(&directory), SIZE, "all but the pinned file");
+    let scans = probes(&mirror).2;
+    assert!(!mirror.make_room(SIZE, SIZE).unwrap());
+    disk(&[DISK_RESERVE, DISK_RESERVE + SIZE]);
+    assert!(mirror.make_room(SIZE, SIZE).unwrap());
+    assert_eq!(probes(&mirror).2, scans, "the scan stands");
+    drop(lease);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A reservation has its blocks, or is no room: a disk that refuses them
+/// fails nothing and leaves no partial.
+#[tokio::test]
+async fn a_reservation_takes_its_blocks_or_leaves_nothing() {
+    let directory = temporary_directory("reserve");
+    let mirror = MirrorStore::new(directory.clone(), u64::MAX).unwrap();
+    mirror.shared.test.disk.set([u64::MAX]);
+    let partial = directory.join(format!("{}.partial", "a".repeat(64)));
+    let mut locked = mirror.locked().await.unwrap();
+    for (size, taken) in [(0, true), (100_000, true), (1 << 63, false)] {
+        let reserved;
+        (locked, reserved) = mirror
+            .reserve(locked, &partial, size, true, false)
+            .await
+            .unwrap();
+        assert_eq!((reserved.is_some(), partial.exists()), (taken, taken));
+        if let Some(file) = reserved {
+            let meta = file.metadata().unwrap();
+            assert_eq!(meta.len(), size);
+            assert!(meta.blocks() * 512 >= size, "{size}: {}", meta.blocks());
+            std::fs::remove_file(&partial).unwrap();
+        }
+    }
+    drop(locked);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
@@ -2933,19 +3155,28 @@ async fn prewarm_if_room_keeps_no_object_of_another_size() {
     assert!(!f.exists("blob") && !f.exists("partial"));
 }
 
+/// A partial that a crash left goes when pages are read, and with the lock
+/// of a new download, before a count takes it for that download's.
 #[tokio::test]
 async fn a_partial_left_by_a_failed_download_does_not_stop_pages() {
     let f = PagedFixture::new("pages-stale-partial", 1 << 20).await;
-    std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(f.blob.with_extension("partial"))
-        .unwrap()
-        .write_all(b"interrupted")
-        .unwrap();
+    let interrupted = || {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(f.blob.with_extension("partial"))
+            .unwrap()
+            .write_all(b"interrupted")
+            .unwrap();
+    };
+    interrupted();
     f.read(0..10).await.unwrap();
     assert!(f.exists("sparse") && !f.exists("partial"));
+    interrupted();
+    let lock = f.mirror.download_lock(&f.blob).await.unwrap();
+    assert!(f.exists("sparse") && !f.exists("partial"));
+    lock.finish().await.unwrap();
 }
 
 /// A fill without room makes no request and counts no byte: the pinned size
@@ -2958,6 +3189,13 @@ async fn an_evicting_fill_without_room_makes_no_request() {
     let source = Arc::new(object_store::memory::InMemory::new());
     let files = numbered_files(&source, 2, 100_000).await;
     let (mirror, _lease) = pinned(&mirror, &files).await;
+    mirror.shared.test.disk.set([DISK_RESERVE + 99_999]);
+    assert_eq!(
+        mirror.prewarm(source.clone(), &files).await,
+        Err(MirrorCapacityExhausted)
+    );
+    assert_eq!(mirror.totals().requests, 0, "neither fits the disk");
+    mirror.shared.test.disk.set([]);
     // One file fits; the other cannot evict the first, which is pinned.
     assert_eq!(
         mirror.prewarm(source.clone(), &files).await,
@@ -3304,18 +3542,63 @@ async fn the_complete_file_replaces_pages_within_the_budget() {
     assert!(counted_on_disk(&f.directory) <= 150_000);
     gate.headers.notify_one();
     gate.half.notified().await;
-    // The partial is made and sized under the host lock, which a listing of
-    // the mirror takes too; this test reads without it, so it waits.
+    // The partial takes the place of the pages under the host lock, which a
+    // listing of the mirror takes too, so this test waits for it.
     let partial = f.blob.with_extension("partial");
     while std::fs::metadata(&partial).map_or(0, |meta| meta.len()) != PAGED_SIZE as u64 {
         tokio::task::yield_now().await;
     }
+    drop(f.mirror.locked().await.unwrap());
     assert!(!f.exists("sparse") && !f.exists("map"));
     assert!(counted_on_disk(&f.directory) <= 150_000);
     gate.body.notify_one();
     fill.await.unwrap().unwrap();
     assert!(f.exists("blob") && !f.exists("partial"));
     assert_eq!(counted_on_disk(&f.directory), PAGED_SIZE as u64);
+}
+
+/// A file takes the place of its pages in one step: whoever is next in line
+/// for the locks, before the cleanup of the fill, counts the file or the
+/// pages, never both. So it is when the fill is given up meanwhile, and when
+/// the pages cannot be removed, which fails the fill.
+#[tokio::test]
+async fn a_file_and_the_pages_it_replaces_are_never_counted_together() {
+    for stuck in [false, true] {
+        let f = PagedFixture::new("swap-one-step", 150_000).await;
+        f.read(0..100).await.unwrap();
+        let hold = &f.mirror.shared.test.reserve_hold;
+        let (release, held) = std::sync::mpsc::channel();
+        *crate::sync::lock(&hold.release) = Some(held);
+        let fill = tokio::spawn({
+            let (mirror, source, files) = (f.mirror.clone(), f.source.clone(), f.files.clone());
+            async move { mirror.prewarm(source, &files).await }
+        });
+        while !hold.entered.load(Ordering::SeqCst) {
+            assert!(!fill.is_finished(), "the fill reserved nothing");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let mut next = std::pin::pin!(f.mirror.locked());
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        let failing = if stuck {
+            // The mirror removes only files that are private to it.
+            let sparse = f.blob.with_extension("sparse");
+            std::fs::set_permissions(sparse, std::fs::Permissions::from_mode(0o644)).unwrap();
+            Some(fill)
+        } else {
+            fill.abort();
+            assert!(fill.await.unwrap_err().is_cancelled());
+            None
+        };
+        release.send(()).unwrap();
+        let locked = next.await.unwrap();
+        let there = ["partial", "sparse", "map"].map(|extension| f.exists(extension));
+        assert_eq!(there, [!stuck, stuck, stuck]);
+        assert!(counted_on_disk(&f.directory) <= 150_000);
+        drop(locked);
+        if let Some(fill) = failing {
+            assert_eq!(fill.await.unwrap(), Err(StorageUnavailable));
+        }
+    }
 }
 
 /// What another process, or the same one, counts while pages are replaced
@@ -3390,6 +3673,7 @@ async fn the_count_after_pages_are_replaced_is_what_the_disk_holds() {
         while std::fs::metadata(&partial).map_or(0, |meta| meta.len()) != PAGED_SIZE as u64 {
             tokio::task::yield_now().await;
         }
+        drop(ours.locked().await.unwrap());
         let disk = counted_on_disk(&directory);
         assert_eq!(other.used_bytes().unwrap(), disk, "same process: {same}");
         assert_eq!(ours.used_bytes().unwrap(), disk, "same process: {same}");
@@ -3914,17 +4198,24 @@ async fn two_live_publications_read_one_file_against_their_own_digest() {
     assert_eq!(mirror.used_bytes().unwrap(), size + 3);
     assert_eq!(counted_on_disk(&directory), size + 3);
     mirror.evict_unpinned().await.unwrap();
-    let cold = bound_mirror(&directory, budget).expecting(&files);
-    assert_eq!(
-        cold.wrap("s3$bucket", source)
-            .get_range(&path, 0..10)
-            .await
-            .unwrap(),
-        vec![0; 10]
-    );
-    assert_eq!(cold.shared.test.digests.load(Ordering::SeqCst), 1);
-    assert_eq!(cold.totals().requests, 0);
-    assert!(proof.exists(), "a full check backfills an older mirror");
+    for free in [DISK_RESERVE, u64::MAX] {
+        let cold = bound_mirror(&directory, budget).expecting(&files);
+        cold.shared.test.disk.set([free]);
+        assert_eq!(
+            cold.wrap("s3$bucket", source.clone())
+                .get_range(&path, 0..10)
+                .await
+                .unwrap(),
+            vec![0; 10]
+        );
+        assert_eq!(cold.shared.test.digests.load(Ordering::SeqCst), 1);
+        assert_eq!(cold.totals().requests, 0);
+        assert_eq!(
+            proof.exists(),
+            free > DISK_RESERVE,
+            "a full check backfills an older mirror whose disk has room"
+        );
+    }
     drop(second_lease);
     mirror.evict_unpinned().await.unwrap();
     assert!(!blob.exists() && !proof.exists());
@@ -3977,8 +4268,21 @@ async fn a_second_digest_for_a_pinned_name_is_refused_and_logged() {
     let path = format!("dataset.lance/{}", files[0].path);
     let name = mirror.blob_name("s3$bucket", &path).unwrap();
     assert!(!crate::sync::lock(&super::PIN_CONFLICTS_LOGGED).insert(name));
-    // The same file again is no conflict.
-    let (_again, _again_lease) = pinned(&mirror, &files).await;
+    // The same file again is no conflict, and a lease the disk refuses is gone.
+    let again = Arc::new(mirror.expecting(&files));
+    mirror
+        .shared
+        .test
+        .write_fails
+        .store(true, Ordering::Relaxed);
+    assert!(again.pin().await.is_err());
+    assert_eq!(leases(&directory), 1, "no lease for a refused pin");
+    mirror
+        .shared
+        .test
+        .write_fails
+        .store(false, Ordering::Relaxed);
+    let _again_lease = again.pin().await.unwrap();
     assert_eq!(leases(&directory), 2);
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -4501,7 +4805,7 @@ async fn long_etags_cache_pages_and_guard_unlinked_pages_and_eviction_overflow()
         .write_all(b"counted")
         .unwrap();
     let _locked = mirror.locked().await.unwrap();
-    assert!(!mirror.make_room_by_eviction(u64::MAX).unwrap());
+    assert!(!mirror.make_room_by_eviction(u64::MAX, 0).unwrap());
     std::fs::remove_dir_all(directory).unwrap();
 }
 

@@ -1,7 +1,7 @@
 """One Bitbucket Cloud repository per source."""
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Profile(Principal):
@@ -16,7 +16,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Bitbucket Cloud API origin, or a trusted test origin",
         default="https://api.bitbucket.org",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

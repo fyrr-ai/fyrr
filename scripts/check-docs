@@ -10,11 +10,11 @@ docs/cli.md: every command and subcommand of both builds, their flags,
 positional arguments and defaults match `--help`; documented flag ranges
 are probed (the bounds parse, one past them is a usage error).
 The namespace-deletion diagnostic table matches the writer's error catalog.
-docs/configuration.md, docs/identity.md, docs/tuning.md and
-docs/reader-writer.md: every key of schemas/config.schema.json is
-documented once, in one of them, with its default, `required` or `absent`,
-and its schema range;
-config/fyrr.example.toml, examples/local-cache/cache.toml and the Helm chart's
+docs/configuration.md, docs/identity.md, docs/tuning.md,
+docs/performance.md and docs/reader-writer.md: every key of
+schemas/config.schema.json is documented once, in one of them, with its
+default, `required` or `absent`, and its schema range;
+config/fyrr.example.toml, examples/local-cache/compose.yaml and the Helm chart's
 `config` block pass `config check --no-env`; the block listens on `reader.port`.
 docs/mcp-tools.md: every tool argument of fixtures/mcp/tools-list.json is
 documented with its schema ranges; the error table equals
@@ -42,6 +42,7 @@ import sys
 import tempfile
 import tomllib
 from pathlib import Path
+from textwrap import dedent
 
 ROOT = Path(__file__).resolve().parent.parent
 DASH = "\u2013"  # en dash, as the docs write ranges
@@ -60,6 +61,7 @@ CONFIG_DOCS = [
     "docs/configuration.md",
     "docs/identity.md",
     "docs/tuning.md",
+    "docs/performance.md",
     "docs/reader-writer.md",
 ]
 
@@ -394,21 +396,27 @@ def check_configuration(full=None):
         if node is None:
             fail(pages[path], f"`{'.'.join(path)}` is documented but not in the schema")
 
+    compose = "examples/local-cache/compose.yaml"
+    settings = dedent((ROOT / compose).read_text().split("  settings:\n    content: |\n", 1)[1])
+    tomllib.loads(settings)
     if full is None:
         return
-    for example in ("config/fyrr.example.toml", "examples/local-cache/cache.toml"):
-        check = run(
-            full,
-            "--config",
-            str(ROOT / example),
-            "config",
-            "check",
-            "--no-env",
-            env={**os.environ, "VIRTUAL_ENV": str(ROOT / "connectors/.venv")},
-        )
-        if check.returncode != 0:
-            fail(example, f"config check --no-env exits {check.returncode}")
-            print(check.stdout + check.stderr, file=sys.stderr)
+    with tempfile.NamedTemporaryFile("w", suffix=".toml") as file:
+        file.write(settings)
+        file.flush()
+        for example in ("config/fyrr.example.toml", compose):
+            check = run(
+                full,
+                "--config",
+                file.name if example == compose else str(ROOT / example),
+                "config",
+                "check",
+                "--no-env",
+                env={**os.environ, "VIRTUAL_ENV": str(ROOT / "connectors/.venv")},
+            )
+            if check.returncode != 0:
+                fail(example, f"config check --no-env exits {check.returncode}")
+                print(check.stdout + check.stderr, file=sys.stderr)
 
 
 def chart_config():
@@ -596,11 +604,11 @@ def render_routes(spec):
             lines = [
                 f"## `{method.upper()} {path}`",
                 "",
-                op["summary"],
+                f"{op['summary']}.",
                 "",
                 f"Served by: {' and '.join(op['tags'])}.",
                 "",
-                f"Needs: {op['description']}",
+                op["description"],
             ]
             parts = [
                 f"{label}: {', '.join(f'`{name}`' for name in names)}."
@@ -669,12 +677,16 @@ def check_api_reference():
 
 
 def render_docs_index():
-    """The README table of the documentation: the sections of site/lib/navigation.ts."""
+    """The README table of the documentation: the sections of site/lib/navigation.ts.
+    Of the connectors it lists the shared pages; docs/connectors/README.md lists the rest."""
     source = (ROOT / "site/lib/navigation.ts").read_text()
     navigation = json.loads(source.split("=", 1)[1].rsplit("as const", 1)[0])
     rows = [
         f"| {name} | "
-        + " \u00b7 ".join(f"[{title}](docs/{page})" for page, title, _ in pages)
+        + " \u00b7 ".join(
+            f"[{title}](docs/{page})"
+            for page, title, _ in (pages[:3] if name == "Connectors" else pages)
+        )
         + " |"
         for name, pages in navigation
     ]
@@ -763,20 +775,19 @@ def check_guarantees():
             held = row["Held by"]
             if held == "No test yet":
                 continue
-            tests = CODE.findall(held)
+            tests = re.findall(r'\]\(\.\./([^ )]+) "(\w+)"\)', held)
             if not tests:
                 fail(
                     where,
                     f"`{row['Statement'][:50]}...` names no test and is not `No test yet`",
                 )
-            for test in tests:
-                path, _, name = test.partition("::")
+            for path, name in tests:
                 file = ROOT / path
                 attributes = r"#\[(?:tokio::)?test(?:\([^)\n]*\))?\][^\n]*\n(?:\s*#\[[^\n]*\n)*\s*"
                 if not file.is_file() or not re.search(
                     rf"{attributes}(?:async )?fn {name}\b", file.read_text()
                 ):
-                    fail(where, f"`{test}` is not a test")
+                    fail(where, f"`{path}::{name}` is not a test")
 
 
 def limit_constants(text):
@@ -811,7 +822,8 @@ def check_limits():
         fail(where, str(error))
         return
     documented = {}
-    for row in table((ROOT / where).read_text()):
+    fixed = sections(ROOT / where, 2)["All fixed limits"]
+    for row in (row for part in fixed.split("\n### ") for row in table(part)):
         name = CODE.fullmatch(row["Constant"]).group(1)
         documented[name] = float(row["Value"].replace(",", ""))
     for name in sorted(set(expected) - set(documented)):

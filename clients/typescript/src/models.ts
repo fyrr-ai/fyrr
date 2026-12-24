@@ -40,7 +40,7 @@ export interface QueryRequest {
   offset?: number | null;
   /** Text per hit; default excerpt. */
   output?: OutputMode | null;
-  /** Default relevance; updated_at sorts newest first, null dates last. */
+  /** Default relevance; updated_at sorts newest first, null dates last. With query or a vector it sorts only the `limit` most relevant hits, so newer matches can be missing; without them it lists the newest documents. */
   order?: SearchOrder | null;
   /**
    * Listing order without query or queries, instead of order: 1-4 keys, the first most significant.
@@ -587,7 +587,7 @@ export interface NamespaceReport {
  * policy artifact, which each content manifest pins.
  */
 export interface NamespaceSettings {
-  embedding: EmbeddingIdentity;
+  embedding: EmbeddingIdentity | null;
   rerank?: RerankSettings | null;
   /** Fusion weight and output bounds. */
   retrieval: RetrievalConfig;
@@ -994,7 +994,7 @@ export type CacheState = "hot" | "warm" | "cold";
 export interface FetchOutput {
   documents: FetchedDocument[];
   next_cursor: string | null;
-  /** Single-lookup window status; list requests report status on each document. */
+  /** Whether the text of a window changed; for a list, of any document of this page. */
   document_changed: boolean;
   /** Codepoint range served for a window, after the content limit. */
   window: ServedWindow | null;

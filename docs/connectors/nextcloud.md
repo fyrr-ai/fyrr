@@ -2,27 +2,18 @@
 
 > **In short**
 >
-> - Set `scope.include_documents = true` for [PDF and Office files](#pdf-and-office-files).
-> - Reads UTF-8 `.txt` and `.md` files directly inside one Nextcloud folder.
-> - Every fixed reader can search every indexed file, including shared files.
+> - **Reads** the `.txt` and `.md` files directly in one Nextcloud folder, and
+>   [PDF and Office files](#pdf-and-office-files) if you turn them on.
+> - **Leaves out** subfolders and other formats.
+> - **Needs** an app password of an account that can read the folder.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
 ## Setup
 
-1. Choose a Nextcloud account with permission to list the folder and download
-   its files. Use a folder whose entire contents all fixed readers may see.
-   Fixed grants ignore Nextcloud permissions. Revoking a reader's
-   Nextcloud access leaves their access in fyrr unchanged.
-2. In the account's personal settings, open **Security** and create an app
-   password under **Devices & sessions**. Store it in the writer's environment.
-3. Install the `nextcloud` extra as described in
-   [shared configuration](README.md#shared-configuration).
-
-## Configuration
-
-Set `api_endpoint` to the trusted HTTPS origin hosting Nextcloud at its root.
-Use the user ID from the account's WebDAV path as `username`. The connector
-sends Basic credentials only to that origin and refuses redirects. HTTP is
-allowed on loopback for local tests.
+1. Choose a Nextcloud account that can list the folder and download its files.
+2. In the account's settings, open **Security** and create an app password under **Devices
+   & sessions**. Put it into `FYRR_NEXTCLOUD_PASSWORD` in the writer's environment.
+3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -40,56 +31,40 @@ app_password = { env = "FYRR_NEXTCLOUD_PASSWORD" }
 folder = "Team/Docs"
 ```
 
-Use a case-sensitive path relative to the user's files, without URL encoding
-or leading or trailing slashes. Empty components, `.`, `..`, backslashes,
-surrounding whitespace, nonprintable characters and percent escapes are
-rejected. The account root and public links are unsupported.
+- **`api_endpoint`** is the HTTPS address of the server. Nextcloud must run at its root,
+  not under a path.
+- **`username`** is the user ID as it stands in the account's WebDAV address.
+- **`folder`** is the path among the account's files, without a slash at either end. Upper
+  and lower case matter. Write it as it is, not URL-encoded. The account's root and public
+  links do not work.
 
-## Documents and limits
+## Documents
 
-Each scan lists the folder with [WebDAV PROPFIND](https://docs.nextcloud.com/server/stable/developer_manual/client_apis/WebDAV/basic.html)
-and `Depth: 1`. Nextcloud must return a readable collection and direct entries
-with unique paths and IDs. The connector checks the number of files and
-subfolders against `nc:contained-file-count` and `nc:contained-folder-count`
-before downloading anything. A partial response, an out-of-scope path or an
-unreadable entry stops the scan.
+Each file is one document. It holds the file's name and its text; Markdown stays as it is.
+Its ID is `nextcloud:` and Nextcloud's own file ID, so renaming a file keeps it.
 
-Filenames can contain Unicode spaces and literal text such as `%20`.
-The title omits surrounding whitespace. The URL uses the exact name.
-The connector rejects control characters, path separators and nested
-escapes for separators, dots or percent signs.
+| Field | Value |
+| --- | --- |
+| `source_type` | `nextcloud-file` |
+| `project` | The folder |
 
-The connector skips subfolders and other extensions. Extension matching
-ignores case. Each download uses `If-Match` with the listed ETag. A changed
-ETag or byte count stops the scan. Invalid UTF-8 and oversized documents go
-to quarantine. The HTTP limits are
-16 MiB per response and 10,000 requests per account and pass.
-Files exceeding the response limit or `writer.document_max_bytes` enter
-quarantine without a download. A content sync retains the last good revision.
-
-A missing file or one containing only whitespace disappears after two
-complete scans leave it out and the writer commits.
-
-The document contains the filename followed by the original text, including
-Markdown syntax. The title is the filename, `project` is the folder and the
-source URI is the authenticated WebDAV path without credentials. A rename
-within the folder preserves the root ID, `nextcloud:` followed by the
-instance-qualified `oc:id`.
+A file disappears from fyrr when it leaves the folder or no longer holds any text.
 
 ## PDF and Office files
 
-In `connectors/`, run `uv sync --locked --extra nextcloud --extra documents`.
-Set `include_documents = true` under `[sources.scope]` to extract text from
-PDF, DOCX, XLSX and PPTX files. The full image includes both extras.
-There is no OCR. Empty extractions remove the document. Invalid files
-enter quarantine. A worker startup failure stops the scan.
+Set `include_documents = true` under `[sources.scope]` and install the extra
+`documents`. [PDF and Office files](README.md#pdf-and-office-files) says what is read.
+
+## Limits
+
+- A file that changes while it is read stops the scan, and so does one that the account
+  cannot open. The next run tries again.
+- A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not downloaded.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure the
-[identity key and intervals](README.md#shared-configuration).
-Keep the primary account and add up to 64 profiles with distinct user IDs,
-Nextcloud accounts, app passwords and environment variables.
+First [set up `sync`](access.md#set-it-up). Each person needs a Nextcloud account and an
+app password of their own:
 
 ```toml
 [[sources.settings.profiles]]
@@ -98,19 +73,7 @@ username = "bob"
 app_password = { env = "FYRR_NEXTCLOUD_BOB_PASSWORD" }
 ```
 
-Verify who owns each account before linking a token such as
-`usr:profile:nextcloud-team-docs:bob` in the directory. An incorrect
-binding can expose private files.
-
-Permission and member syncs compare two passes with the primary account
-and each available reader. The folder and filename must match under each
-account's WebDAV root. A reader needs the same file ID, ETag and rendered
-content as the primary and indexed revision. A new ETag requires fresh
-proof even when the text stays the same. Only readers with a matching file
-appear as members.
-
-A missing personal password or failed personal scan excludes that reader.
-An empty profile list grants nobody access. A successful permission sync
-and commit can revoke access before a content deletion. Failed primary reads, reused
-passwords or inconsistent results can stop the run and leave prior grants
-in effect.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:nextcloud-team-docs:bob` to
+Bob. The folder must have the same path among his files as among those of the main
+account. A file that is saved again must be confirmed again for each person, even when its
+text is the same.

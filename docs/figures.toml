@@ -39,6 +39,8 @@ corpus = "benchmark.documents"
 
 [results."site/data/compare-results.json".values]
 documents = "benchmark.documents"
+searchable = "systems[id=fyrr,variant=default].metrics.ingest_searchable_docs.value"
+submitted = "systems[id=fyrr,variant=default].metrics.ingest_submitted_docs.value"
 repeat_p50 = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.value"
 repeat_p95 = "systems[id=fyrr,variant=default].metrics.warm_c1_p95_ms.value"
 searches = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.n"
@@ -47,29 +49,47 @@ recall = "systems[id=fyrr,variant=default].metrics.recall_at_10.value"
 questions = "systems[id=fyrr,variant=default].metrics.recall_at_10.n"
 other_a_recall = "systems[id=onyx,variant=default].metrics.recall_at_10.value"
 
+[results."docs/assets/handbook-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+
+[results."docs/assets/handbook-run.json".values]
+download = "download.total_bytes"
+idle = "memory.total_mib"
+documents = "documents"
+
 [[figure]]
 doc = "README.md"
-results = "site/data/compare-results.json"
-text = "## {} milliseconds. {} recall@10."
-values = ["repeat_p50", { at = "recall", format = ".0%" }]
+results = "docs/assets/handbook-run.json"
+text = "{} MB for both images and the embedding model"
+values = [{ at = "download", scale = 0.000001 }]
+
+[[figure]]
+doc = "README.md"
+results = "docs/assets/handbook-run.json"
+text = "{} MiB idle after searching {} documents"
+values = ["idle", "documents"]
 
 [[figure]]
 doc = "README.md"
 results = "site/data/compare-results.json"
-text = "a repeated search answers in {} ms at the median and {} ms at p95; a first ask, which waits for the embedding provider, in {} ms."
-values = ["repeat_p50", "repeat_p95", "first_ask_p50"]
+text = "{} of {} submitted documents searchable"
+values = ["searchable", "submitted"]
 
 [[figure]]
 doc = "README.md"
 results = "site/data/compare-results.json"
-text = "{} recall@10 over {} questions."
+text = "Median latency was {} ms for a repeated search and {} ms for a first search"
+values = ["repeat_p50", "first_ask_p50"]
+
+[[figure]]
+doc = "README.md"
+results = "site/data/compare-results.json"
+text = "{} recall@10 over {} questions"
 values = [{ at = "recall", format = ".1%" }, "questions"]
-
-[[figure]]
-doc = "README.md"
-results = "site/data/compare-results.json"
-text = "Measured on {} documents on local storage, {} searches each"
-values = ["documents", "searches"]
 
 [[figure]]
 doc = "site/src/page.html"
@@ -100,44 +120,26 @@ metric_month = 0.30
 # run of 2026-12-19 reported.
 spot_hour = 0.60
 
-[[requirement]]
-doc = "README.md"
-texts = ["about 10 GiB free"]
 
 # --- docs/ ------------------------------------------------------------------
-
-[[limit]]
-doc = "docs/architecture.md"
-texts = [
-  "the SHA-256 root of a tree over the file's 4 KiB",
-  "A file larger than 1 MiB also gets a **sidecar**",
-  "(`reader.version_check_interval`, 30 s",
-  "or index file of up to 2 MiB is copied whole on its first read",
-  "larger data or index file fetches only the 4 KiB pages it lacks",
-]
-
-[[limit]]
-doc = "docs/cli.md"
-texts = [
-  "commits after each coalescing timer (`writer.commit.coalescing_timer`, default 60 s)",
-  "does not fit the writer's 64 MiB sidecar memory: a file of more than about 3.7 TiB, or on local storage, which has no multipart upload, of more than about 16 GiB.",
-]
-
-[[example]]
-doc = "docs/configuration.md"
-texts = [
-  "unit: `\"500ms\"`, `\"30s\"`, `\"15m\"`, `\"1h\"`, `\"1d\"`.",
-]
 
 [[limit]]
 doc = "docs/configuration.md"
 texts = [
   "| `model` | `BAAI/bge-m3` | 1–512 UTF-8 bytes. |",
-  "Prefix of at most 4096 UTF-8 bytes before the text of that role",
-  "| absent | 1–128 UTF-8 bytes, sent as `input_type` only when configured. |",
-  "| `timeout` | `30s` | Of an embedding call with its retries",
-  "A reader keeps the vectors of recent queries, at most 16 MiB of them for each open namespace",
-  "lowercase letters, digits, `_` and `-`, at most 63 bytes.",
+  "Text before every document or query, at most 4096 UTF-8 bytes.",
+  "1–128 UTF-8 bytes that are sent as `input_type`.",
+  "| `timeout` | `30s` | Limit for one call with its retries.",
+  "keeps the vectors of recent queries in memory, at most 16 MiB of them",
+  "It holds up to 256 MiB for each source and namespace",
+  "an interval of `\"0s\"` is refused.",
+]
+
+[[example]]
+doc = "docs/configuration.md"
+texts = [
+  "| `\"500ms\"`, `\"30s\"`, `\"15m\"`, `\"1h\"`, `\"1d\"` |",
+  "| `\"16MiB\"`, `\"4096\"` |",
 ]
 
 [[limit]]
@@ -145,212 +147,51 @@ doc = "docs/connectors/airtable.md"
 texts = ["30 seconds before retrying the same page."]
 
 [[limit]]
-doc = "docs/connectors/authoring.md"
-texts = [
-  "(256) and 256 MiB (`writer.commit.group_max_bytes` where that is less)",
-  "the section's text must be one chunk (at most 16 KiB)",
-  "Cursors are opaque strings of at most 16 KiB.",
-]
-
-[[limit]]
-doc = "docs/connectors/bookstack.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/box.md"
-texts = [
-  "must each fit the smaller of `document_max_bytes` and 16 MiB.",
-]
-
-[[limit]]
-doc = "docs/connectors/README.md"
-texts = ["A document whose URL is over 4,096 bytes"]
-
-[[limit]]
-doc = "docs/connectors/local-files.md"
-texts = ["over 512 bytes, with a control character", "`file:` URI is over 4,096 bytes"]
-
-[[limit]]
-doc = "docs/connectors/onedrive.md"
-texts = ["Files larger than 16 MiB or `document_max_bytes` skip download"]
-
-[[limit]]
-doc = "docs/connectors/onenote.md"
-texts = ["including downloads and retries, with a limit of 16 MiB per response."]
-
-[[limit]]
 doc = "docs/connectors/confluence-dc.md"
 texts = ["16 MiB, the connector retries the same offset with half as many pages"]
 
 [[limit]]
-doc = "docs/connectors/rss.md"
-texts = ["16 MiB, 64 levels, 100,000 elements and attributes", "When absent or over 4,096 bytes", "512 bytes or hold a control character"]
-
-[[limit]]
 doc = "docs/connectors/web.md"
-texts = ["508 bytes in UTF-8", "16 MiB per response"]
-
-[[limit]]
-doc = "docs/connectors/zulip.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/github.md"
-texts = ["Responses are capped at 16 MiB; 10,000 pages per feed"]
-
-[[limit]]
-doc = "docs/connectors/discord.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/google-drive.md"
 texts = [
-  "it also limits address space to 768 MiB and CPU time to 15 seconds.",
-  "one section per sheet in row groups of at most 16 KiB",
-  "single header or row over 16 KiB is one section, which the writer cuts into 16 KiB records.",
-  "Exports over Google's 10 MB limit",
-  "JSON success and error bodies are streamed with a 16 MiB limit.",
-  "The cursor is capped at 16 KiB;",
+  "508 bytes in UTF-8",
+  "at most 16 MiB",
 ]
-
-[[example]]
-doc = "docs/connectors/google-drive.md"
-texts = ["429, rate-limit 403s, 5xx and transport errors"]
-
-[[limit]]
-doc = "docs/connectors/coda.md"
-texts = ["16 MiB per response and per page of line text."]
-
-[[limit]]
-doc = "docs/connectors/nextcloud.md"
-texts = ["16 MiB per response and 10,000 requests per account and pass."]
-
-[[limit]]
-doc = "docs/connectors/dropbox.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/gcs.md"
-texts = ["16 MiB per response"]
-
-[[limit]]
-doc = "docs/connectors/azure-blob.md"
-texts = ["16 MiB per response"]
-
-[[limit]]
-doc = "docs/connectors/google-calendar.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/gitbook.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/google-chat.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
 
 [[limit]]
 doc = "docs/connectors/azure-devops.md"
-texts = ["400 bytes in UTF-8", "16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/bitbucket.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/miro.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/zoom.md"
-texts = ["files over 16 MiB and byte count mismatches stop"]
-
-[[limit]]
-doc = "docs/connectors/servicenow.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/snowflake.md"
-texts = [
-  "synchronous responses within 25 seconds.",
-  "16 MiB per request. A scan allows up to 10,000 requests including retries.",
-]
-
-[[limit]]
-doc = "docs/connectors/s3.md"
-texts = ["`writer.document_max_bytes` or 16 MiB go there without a download."]
-
-[[limit]]
-doc = "docs/connectors/smb.md"
-texts = [
-  "`writer.document_max_bytes` or 16 MiB go to quarantine without reading",
-  "parser timeouts (20 seconds)",
-]
-
-[[limit]]
-doc = "docs/connectors/salesforce.md"
-texts = ["The response limit is 16 MiB per collection."]
-
-[[limit]]
-doc = "docs/connectors/dynamics-365.md"
-texts = ["The response limit is 16 MiB per request."]
-
-[[limit]]
-doc = "docs/connectors/intercom.md"
-texts = ["16 MiB per request. A scan allows up to 10,000 requests including retries."]
-
-[[limit]]
-doc = "docs/connectors/hubspot.md"
-texts = ["The response limit is 16 MiB per batch."]
-
-[[limit]]
-doc = "docs/connectors/imap.md"
-texts = ["A message above 16 MiB including\nattachments is quarantined, and each scan downloads its first 16 MiB."]
-
-[[limit]]
-doc = "docs/connectors/jira.md"
-texts = [
-  "Long text is split into units of at most 16 KiB.",
-  "Bounded JQL (8 KiB), IDs, lists, document depth and response sizes.",
-]
-
-[[example]]
-doc = "docs/connectors/jira.md"
-texts = ["At 200 ms a request,"]
-
-[[limit]]
-doc = "docs/connectors/notion.md"
-texts = ["Responses stop at 16 MiB, lists at 10,000 pages of up to 100 entries"]
-
-[[limit]]
-doc = "docs/connectors/slack.md"
-texts = ["exceeds 16 KiB, keyed by the first message's timestamp"]
+texts = ["400 bytes in UTF-8"]
 
 [[limit]]
 doc = "docs/deployment.md"
 texts = [
-  "complete method prefix within 200 ms or 256 rejection responses are already in flight",
-  "each probe, every 10 s, answers from the head",
-  "takes connections for 5 s more, because nodes still send it some, then drains its requests for up to 302 s, within a grace period of 310 s",
   "`writer.commit.coalescing_timer` (60 s).",
+  "asks `/readyz` every 10 s.",
+  "It accepts connections for 5 s more",
+  "finishes its requests for up to 302 s.",
+  "`reader.terminationGracePeriodSeconds`, 310 s by default.",
 ]
 
 [[limit]]
 doc = "docs/guides/bulk-loading.md"
-texts = ["A request is at most 50,000 rows and 256 MiB, and a row is at most 1 MiB, with at most 16 KiB of text"]
+texts = [
+  "A request is at most 50,000 rows and 256 MiB, and a row is at most 1 MiB, with at most 16 KiB of text",
+  "clients of fyrr stop after 30 seconds by default",
+]
 
 [[limit]]
 doc = "docs/identity.md"
 texts = [
   "| `max_state_bytes` | `16MiB` | 1 MiB to 256 MiB.",
   "| `max_snapshot_bytes` | `16MiB` | 1 MiB to 256 MiB.",
-  "Every key needs its own value of at most 16 KiB including the prefix.",
-  "non-empty string of at most 4,096 bytes.",
-  "Keycloak requires a nonempty realm of at most 256 bytes.",
-  "is tried 3 more times, after 0.25 s, 0.5 s and 1 s (or `Retry-After`, capped at 30 s, when sent)",
-  "At most 100,000 live users and groups combined; bodies at most 1 MiB.",
-  "A change has 30 seconds to read what is published",
-  "the request body and the resulting resource each have a 1 MiB limit.",
+  "at least 43 characters from `[A-Za-z0-9_-]`, at most 16 KiB in all.",
+  "The Keycloak realm, required for Keycloak: at most 256 bytes.",
+  "fyrr waits 0.25 s, 0.5 s and 1 s before them, or as long as the `Retry-After` of Keycloak says, at most 30 s.",
+  "an empty one or one over 4,096 bytes.",
+  "The body is over 1 MiB, or the directory is over",
+  "A change has 30 seconds to read and write what it publishes.",
+  "| `identity.max_snapshot_bytes` | `16MiB` | The snapshot of every directory",
+  "| `identity.max_state_bytes` | `16MiB` | The encrypted SCIM state",
+  "may each hold 1 MiB.",
 ]
 
 [[example]]
@@ -368,8 +209,8 @@ texts = [
 [[limit]]
 doc = "docs/lambda.md"
 texts = [
-  "(`reader.version_check_interval`, 30 s), runs it before it answers the request that woke it; the request waits up to 2 s for it.",
-  "or longer when the check takes more than 2 s;",
+  "(`reader.version_check_interval`, 30 s), the reader checks first",
+  "lets the request wait up to 2 s.",
 ]
 
 [[requirement]]
@@ -379,14 +220,17 @@ texts = ["[Bekko A25M Q8_0 (137 MB)]"]
 [[limit]]
 doc = "docs/local-cache.md"
 texts = [
-  "the folder every 30 seconds and commits pending changes every five seconds.",
   "gives vector matches 80% of the weight in [hybrid search]",
-  "fyrr splits long files into chunks of up to 16 KiB.",
+  "fyrr looks at the folder every 30 seconds",
+  "into chunks of up to 16 KiB",
 ]
 
 [[example]]
 doc = "docs/local-cache.md"
-texts = ["awk '$1 == \"full\" {print \"FYRR_IMAGE=\" $2}'"]
+texts = [
+  "awk '$1 <= 10001 && 10001 < $1 + $3 {print $2 + 10001 - $1}'",
+  "awk '$1 == \"full\" {print \"FYRR_IMAGE=\" $2}'",
+]
 
 [[requirement]]
 doc = "docs/quickstart.md"
@@ -400,44 +244,36 @@ texts = [
 ]
 
 [[limit]]
+doc = "docs/architecture.md"
+texts = [
+  "Each reader looks for a new version every 30 seconds (`reader.version_check_interval`)",
+  "a tree over pages of 4 KiB",
+  "For a file over 1 MiB the writer also stores that tree",
+  "It copies a file of up to 2 MiB whole.",
+  "only the pages of 4 KiB that it needs",
+]
+
+[[limit]]
+doc = "docs/cli.md"
+texts = [
+  "`writer.commit.coalescing_timer` (default 60 s)",
+  "over about 3.7 TiB on S3, or 16 GiB on local storage",
+]
+
+[[limit]]
 doc = "docs/software-factory.md"
 texts = [
   "start of the ticket body, at most 4,096 bytes",
-  "Every call has a deadline (`deadline_ms`, default 10 s)",
+  "It has a deadline (`deadline_ms`, default 10 s)",
+  "to 4,096 bytes of UTF-8",
 ]
 
 [[limit]]
 doc = "docs/guarantees.md"
 texts = [
-  # TURN = 10 s in crates/fyrr-writer/src/commit/direct.rs.
-  "leaves its lease to another process that waits for it, after about 10 seconds",
   "half a `writer.maintenance.step_max_duration` or 30 seconds, whichever is shorter",
-  # SCALAR_GROUP_SECONDS = 1.0 in crates/fyrr-writer/src/maintenance/budget.rs.
-  "as many other such indexes as an estimate puts at 1 s",
-  # Half of the default 300 s step_max_duration at TEXT_BYTES_PER_SECOND = 2e6 (budget.rs).
-  "a full-text index keeps about one segment for each 300 MB of its files with the default `step_max_duration`",
-]
-
-[[example]]
-doc = "docs/guarantees.md"
-texts = [
-  "the test sets the interval to 1 s and waits up to 60 s",
-  "The test sets the interval to 1 s.",
-]
-
-[[limit]]
-doc = "docs/http-users.md"
-texts = [
-  "after `writer.commit.coalescing_timer`, default 60 s",
-  "At most 16 KiB, signed with RS256",
-  "`sub` has 1–512 bytes.",
-  "The JWKS document may hold at most 16 keys in at most 256 KiB.",
-  "fetches it without redirects within 3 seconds, at most every 5 seconds",
-  "one over 128 bytes",
-  "at most every 5 seconds.",
-  "Bodies are limited to 1 MiB, headers to 64 and 32 KiB, connections to 256 and a request to 301 seconds.",
-  "`POST /admin/refresh` forces a head check, at most every 5 seconds",
-  "5 seconds; an in-flight refresh does not block current keys.",
+  "two version checks of the reader, 60 s by default",
+  "lets another waiting process in after about 10 seconds",
 ]
 
 [[example]]
@@ -447,86 +283,136 @@ texts = [
 ]
 
 [[limit]]
-doc = "docs/security.md"
+doc = "docs/http-users.md"
 texts = [
-  "(`reader.version_check_interval`, default and at most 30 s)",
-  "intervals after it was published (60 s by default)",
-  "or over 256 bytes, naming the key",
+  "| Size | At most 16 KiB |",
+  "16 keys, 256 KiB, 3 seconds. Redirects are not followed",
+  "at most 128 bytes. `alg`, `use` and `key_ops`",
+  "one call in 5 seconds gets `429`",
+  "60 seconds by default",
+  "| `sub` | 1–512 bytes |",
+  "at most once every 5 seconds",
 ]
 
 [[limit]]
 doc = "docs/mcp-tools.md"
 texts = [
-  "| `query` | 1–4096 bytes of UTF-8 text, not only white space.",
   "| `queries` | 2–16 query texts of 1–4096 bytes instead of `query`",
   "Frames over 1 MiB close the",
   "up to 800 ms (capped by `deadline_ms`, up to 48–64 waiters per namespace)",
   "Exact-match filters, 1–64 values of 1–512 UTF-8 bytes each.",
   "Exact-match filters, 1–64 values of 1–1024 UTF-8 bytes each.",
-  "the tokens of `text`, 1–4096 UTF-8 bytes",
   "| `deadline_ms` | 1–300000; default 10 s. |",
-  "It takes at most 512 bytes, and one that does not compile, or whose compiled form is over 256 KiB",
   "16 bytes, which is the order of its digits.",
   "A page holds at most 5 documents, 32 records and 64 KiB of text.",
   "share `reader.dedup_max_bytes` (default `128MiB`)",
   "1–4 scalar fields, 1–128 bytes each",
   "The [256 MiB aggregate result limit]",
-  "`search` takes `query` (1–4096 UTF-8 bytes)",
-  "`fetch` takes `id` (1–1367 bytes)",
   "from the first page of at most 64 KiB",
   "default to 10 s and cannot exceed 300 s.",
+  "The text to search: 1–4096 bytes of UTF-8 text",
+  "a hit holds the words of `text`, 1–4096 UTF-8 bytes",
+  "It takes at most 512 bytes. One that does not compile, or whose compiled form is over 256 KiB",
+  "**`search`** takes `query` (1–4096 UTF-8 bytes)",
+  "**`fetch`** takes `id` (1–1367 bytes)",
+  "with 1–64 values of 1–384 UTF-8 bytes each.",
+  "1–4096 UTF-8 bytes: the exact",
+  "1–512 UTF-8 bytes each: one document.",
+  "1–16384 UTF-8 bytes: the",
 ]
+
+[[limit]]
+doc = "docs/connectors/google-drive.md"
+texts = ["memberships of the directory together may take 16 MiB as"]
 
 [[limit]]
 doc = "docs/http-api.md"
 texts = [
-  "in UTF-8 bytes: the `x-maxUtf8Bytes` beside each `maxLength`.",
-  "request that finds none waits up to 5 seconds, then answers `503 busy`.",
-  "warms again once a namespace has ended or 5 seconds have passed",
-  "Each gets an eighth of the 128 MiB",
-  "The body is one JSON object, at most 1 MiB",
+  "They share 256 MiB or `writer.commit.group_max_bytes`",
+  "| Deadline | `deadline_ms`, default 10 s, at most 300 s |",
+  "counted in UTF-8 bytes: see `x-maxUtf8Bytes`",
+  "over HTTP. The body holds at most 1 MiB.",
+  "The body is over 1 MiB.",
+  "took longer than 301 seconds.",
+  "| Body | 1 MiB | `413 invalid_argument` |",
+  "| Headers | 64 fields, 32 KiB |",
+  "each write of the answer | 5 s without progress |",
+  "| 30 s in all, 5 s without data |",
+  "for up to 800 ms or until",
+  "waits up to 5 seconds until that one has stopped",
+  "the body took longer than 5 s to arrive",
+  "| Arrival of the whole body | 5 s |",
+  "(performance.md#size-the-memory-of-a-reader) of 128 MiB",
+  "the 8 others has 16 MiB",
+  "is not finished within 200 ms",
+]
+
+[[limit]]
+doc = "docs/http-write.md"
+texts = [
+  "writer retries for about 5 s.",
+  "A string of 1 to 512 bytes, without",
+  "At most 16 KiB, without a NUL character.",
+  "each at most 600 bytes. An open namespace",
+  "- **`set`** is a patch of at most 1 MiB",
+  "A busy one publishes for about 10 seconds",
+  "expect to wait about 10 seconds for each process",
+  "| Body | 256 MiB, or",
+  "| One row | 1 MiB |",
+  "| Text of a row | 16 KiB |",
+  "| `settings` | 64 KiB |",
+  "with 512 bytes for each row | 1.5 GiB |",
+  "| Pause while the body arrives | 30 seconds |",
+  "The writer counts bytes as they arrive, rounded up to 1 KiB,",
+  "and 8 MiB for each body",
+  "A `string` holds 4096 bytes.",
+  "the path exceeds 4096 bytes, or `If-Match` or `Idempotency-Key` exceeds 256 bytes.",
+  "One row is over 1 MiB.",
+  "One text is over 16 KiB.",
+  "`settings` is over 64 KiB.",
+  "it must arrive within 5 seconds.",
+]
+
+[[limit]]
+doc = "docs/http-search.md"
+texts = [
   "| `query` | The text to search, 1 to 4096 bytes. |",
   "| `text` | The phrase, 1–4096 UTF-8 bytes. |",
   "| `deadline_ms` | 1–300000; default 10 s. |",
   "share `reader.dedup_max_bytes` (default `128MiB`)",
-  "The reader sets aside the greater of 128 MiB and `dedup_max_bytes`",
-  "`dedup_max_bytes` from `128MiB` to `256MiB`, increase `memory_max_bytes` by 128 MiB to keep the same preparation capacity.",
-  "All namespaces in a reader share a separate 256 MiB limit",
-  "`504` when a request outlasts 301 seconds.",
-  "if the client sends no complete method prefix within 200 ms",
-  "waiting up to 800 ms (capped by `deadline_ms`) for a slot",
-  "| Body | 1 MiB | `413 invalid_argument`. |",
-  "| Headers | 64 fields, 32 KiB | `431` (see below). |",
-  "| Header read, and each write of the response | 5 s without progress |",
-  "once its request is answered | 30 s in all, 5 s without data |",
-  "| Deadline | `deadline_ms`, default 10 s, at most 300 s |",
-  "a patch row of at most 1 MiB without its `id`",
-  "The defaults are 1,000 rows and 8 MiB per body.",
-  # TURN = 10 s in crates/fyrr-writer/src/commit/direct.rs.
-  "one whose clients never pause publishes for about 10 seconds",
-  "so a write waits for about 10 seconds for each process that",
-  "most 16 KiB, and it is not chunked.",
-  "more than 512 bytes, or with surrounding whitespace",
-  "reader token of more than 600 bytes",
-  # LEASE_WAIT_TRIES (50) x LEASE_WAIT (100 ms) in crates/fyrr-writer/src/write_api/schema.rs.
-  "writer retries for about 5 s.",
-  "A body holds at most 256 MiB (`writer.commit.group_max_bytes`",
-  "with 512 bytes for each, 1.5 GiB (`413 request_too_large`).",
-  "Without a length it starts with 1 KiB",
-  "KiB and takes at least 1 KiB.",
-  "it waits up to 30 seconds each",
-  # Worst case of the pretty-printed `writes` member: 16 receipts of two sha256 digests and
-  # six u64::MAX counts, and a u64::MAX generation (crates/fyrr-core/src/publication.rs).
-  "add at most 8,338 bytes to the serialized head",
-  "A write exceeded 30 seconds of inactivity while reading the body or 5 minutes of total body read time. For `PATCH` and `DELETE` of a namespace, the whole body must arrive within 5 seconds.",
-  "`row_too_large` (1 MiB), `settings_too_large` (64 KiB)",
-  "exceeds its path (4096 bytes) or `If-Match`/`Idempotency-Key` (256 bytes) bound",
+  "every token of this text, 1–4096 UTF-8 bytes",
+  "at least one token of this text, 1–4096 UTF-8 bytes",
+  "the greater of 128 MiB and `dedup_max_bytes`",
+  "A `dedup_max_bytes` below 128 MiB frees no memory",
+  "share 256 MiB for `aggregate` results",
 ]
 
 [[example]]
-doc = "docs/http-api.md"
+doc = "docs/http-search.md"
 texts = [
   "jq -n --argjson extra \"$1\"",
+  "to go from `128MiB` to `256MiB`, add 128 MiB to `memory_max_bytes`",
+  "found 97% of the 10 nearest rows",
+]
+
+[[limit]]
+doc = "docs/limits.md"
+texts = [
+  "at most 5 documents, 32 records and 64 KiB of content",
+  "10 s by default, and 300 s at most",
+  "at most 50,000 rows and 256 MiB",
+  "an ID of at most 512 bytes",
+  "1,000 batches or 16 GiB of content",
+  "a link of at most 4,096 bytes",
+  "for a body over 1 MiB",
+  "as JSON (16 KiB)",
+  "of a connector (16 KiB)",
+  "of a write request (256 MiB)",
+  "after compiling (256 KiB)",
+  "of a request (10 s)",
+  "on one page of `fetch` (64 KiB)",
+  "A `fetch` cursor (16 KiB)",
+  "wait for a commit (16 GiB)",
 ]
 
 [[limit]]
@@ -534,112 +420,133 @@ doc = "docs/tuning.md"
 texts = [
   "lowercase letters, digits and `-`, at most 63 bytes",
   "lowercase, tokens under 40 bytes, no stemming",
-  "lowercase, tokens under 40 bytes. The analyzer's",
-  "either case; stored in 16 bytes)",
-  "(2 bytes per dimension, or 4 with `dense_element = \"f32\"`)",
-  "Lance decodes batches of about 1 MiB of vectors, 64 to 1,024 of them",
   "the request deadline (`deadline_ms`, 10 s by default)",
   "lowercase letters, digits and `_`, at most 128 bytes",
-  "`attribute_value_too_large` (a `string` over 4096 bytes)",
   "A list of at most 1024 words of 1–64 bytes",
   "One deadline for every provider call of a search (1ms–300s).",
-  "| `memory_max_bytes` | `2304MiB` | Memory budget for native caches, publication preparation and requests. Must exceed both 128 MiB and `dedup_max_bytes`.",
-  "| `dedup_max_bytes` | `128MiB` | Process-wide limit for [document deduplication](http-api.md#aggregate). At least 4 KiB, rounded down to whole 4 KiB pages. |",
-  "The preparation accounting allows each prepared reader 3 bytes per physical Lance row and 1 KiB per data file",
+  "Text of at most 4096 bytes",
+  "in either case. Stored in 16 bytes.",
+  "at 2 bytes per dimension, or 4 with `dense_element = \"f32\"`",
+  "the Base64 of `bytes` over 4096 bytes",
+  "at most 2048 bytes, without credentials",
+  "sent to the provider, at most 256 bytes",
+]
+
+[[limit]]
+doc = "docs/performance.md"
+texts = [
+  "the budget counts 3 bytes per physical row and 1 KiB per data file",
   "`32 MiB + (3 * R + 1024 * F) * (1 + C * (1 + reader_live))` bytes",
-  "live embeddings, plus the 32 MiB base.",
-  "in addition to the 32 MiB base.",
-  "keeps 4 bytes per physical row, up to 2 more for data files below 65,536 rows (at most 8 KiB for every 65,536 rows of a larger one), 392 bytes per data file",
+  "4 bytes per physical row, and up to 2 more in data files below 65,536 rows (at most 8 KiB for every 65,536 rows of a larger one), - 392 bytes per data file",
+  "128 bytes per vector segment",
   "The claim is 16 MiB, plus 160 bytes and 10 per frequency slot",
-  "A phrase adds 5 bytes per term for each position",
-  "With HTTP API keys the pool is 128 MiB smaller.",
-  "The shared authorization cache has a separate 128 MiB allowance.",
-  "the greater of 128 MiB and `dedup_max_bytes`.",
-  "Allow up to another 256 MiB outside `memory_max_bytes`",
   "Each claims 4 MiB, 1,200 stored vectors and the row state of one prepared reader",
-  "charged on demand in 4 KiB pages",
-  "Lance's default partition size is 2 GiB of builder memory",
-  "fit one step into one segment: 300 MB with the default",
   "about one segment for each 300 MB",
-  "fits the whole time of a step (600 MB by default)",
+  "| `memory_max_bytes` | `2304MiB` | Memory budget for caches, the preparation of versions, and requests. Must exceed both 128 MiB",
+  "| `dedup_max_bytes` | `128MiB` | What the whole process may use for [document deduplication](http-search.md#aggregate). At least 4 KiB, rounded down to whole 4 KiB pages.",
+  "That is 300 MB with the default",
+  "takes more than a whole step to read (600 MB by default)",
+  "the greater of 128 MiB and `dedup_max_bytes` |",
+  "At least 16 MiB for each scan while it runs",
+  "| Authorization cache of the configured namespace | 128 MiB |",
+  "with HTTP API keys | 128 MiB together |",
+  "**Up to 256 MiB** for all namespaces together",
+  "this comes on top of 32 MiB per namespace",
+  "the memory left for these scans is 128 MiB smaller",
+  "5 bytes more per term for each position",
+  "A row holds at most 16,384 bytes of text",
+  "at 8 bytes per number",
+  "batches of about 1 MiB of vectors",
+  "The [256 MiB](#size-the-memory-of-a-reader) hold the group keys",
+  "charged in 4 KiB pages",
 ]
 
 [[example]]
 doc = "docs/tuning.md"
 texts = [
   "a token of that many UTF-8 bytes or more is dropped",
+  "deadline = \"2s\"",
+]
+
+[[example]]
+doc = "docs/performance.md"
+texts = [
   "The driver sleeps 5 ms between probes.",
   "at 100%, 50%, 10%, 1% and 0.1% of the rows",
+  "delays the provider by 50 milliseconds",
 ]
 
 [[derived]]
-doc = "docs/tuning.md"
+doc = "docs/performance.md"
 text = "At 1,024 dimensions the margin is {}."
 values = [{ expr = "4 / 1024**0.5", format = ".1%" }]
 
 [[derived]]
-doc = "docs/tuning.md"
-text = "*L* is {} against about {} at 1 %, {} against about {} at 10 % and {} against about {} at 30 %."
-values = [
-  "-(-(256 * (1 / 0.99)**0.35) // 1)", "256 / 0.99",
-  "-(-(256 * (1 / 0.9)**0.35) // 1)", "256 / 0.9",
-  "-(-(256 * (1 / 0.7)**0.35) // 1)", "256 / 0.7",
-]
+doc = "docs/performance.md"
+text = "When 30% of the rows are deleted, a caller who may read every document needs about {} partitions instead of 256, or {} with the early stop."
+values = ["256 / 0.7", "-(-(256 * (1 / 0.7)**0.35) // 1)"]
 
 [[derived]]
-doc = "docs/tuning.md"
-text = "holds 1,200 vectors more often than without this rule ({} MiB at 8,192 dimensions of `f32`)"
+doc = "docs/performance.md"
+text = "which take {} MiB at 8,192 dimensions of `f32`"
 values = [{ expr = "1200 * 8192 * 4 / 2**20", format = ".1f" }]
 
+# Row state per prepared reader (crates/fyrr-reader/src/generation.rs,
+# `cold_bytes`): (3 bytes per row + 1 KiB per data file) times the request
+# copies plus the template, and a 32 MiB base.
 [[derived]]
-doc = "docs/tuning.md"
-text = "At 20,000 rows in one file, each prepared reader adds {} bytes; the default `C = 8` needs {} MiB of row state, or {} MiB with live embeddings"
+doc = "docs/performance.md"
+text = "| 20,000 rows in one file | {} MiB | {} MiB | {} MiB |"
 values = [
-  "3 * 20_000 + 1024",
+  { expr = "(3 * 20_000 + 1024) / 2**20", format = ".2f" },
   { expr = "(3 * 20_000 + 1024) * (1 + 8) / 2**20", format = ".2f" },
   { expr = "(3 * 20_000 + 1024) * (1 + 8 * 2) / 2**20", format = ".2f" },
 ]
 
 [[derived]]
-doc = "docs/tuning.md"
-text = "each prepared reader adds {} bytes ({} MiB). Eight requests in flight plus the template require {} bytes ({} MiB) of row state; with live embeddings, sixteen requests plus the template require {} bytes ({} MiB)"
+doc = "docs/performance.md"
+text = "| 1,000,000 rows in one file | {} MiB | {} MiB | {} MiB |"
 values = [
-  "3 * 1_000_000 + 1024",
   { expr = "(3 * 1_000_000 + 1024) / 2**20", format = ".2f" },
-  "(3 * 1_000_000 + 1024) * 9",
-  { expr = "(3 * 1_000_000 + 1024) * 9 / 2**20", format = ".2f" },
-  "(3 * 1_000_000 + 1024) * 17",
-  { expr = "(3 * 1_000_000 + 1024) * 17 / 2**20", format = ".2f" },
+  { expr = "(3 * 1_000_000 + 1024) * (1 + 8) / 2**20", format = ".2f" },
+  { expr = "(3 * 1_000_000 + 1024) * (1 + 8 * 2) / 2**20", format = ".2f" },
 ]
 
 # `EXTRA_COPY_BYTES`, `RESCORED_ROWS` vectors and the row state, in half of
 # `RESULT_BYTES` (crates/fyrr-reader/src/generation.rs).
 [[derived]]
-doc = "docs/tuning.md"
-text = "At 1,000,000 rows of 1,024 `f16` dimensions that is {} MiB, which lets {} more searches run than the eight."
+doc = "docs/performance.md"
+text = "At 1,000,000 rows of 1,024 `f16` dimensions that is {} MiB. The 128 MiB that they may take from the `aggregate` memory then hold {} of them."
 values = [
   { expr = "(4 * 2**20 + 1200 * 1024 * 2 + 3 * 1_000_000 + 1024) / 2**20", format = ".1f" },
   { expr = "128 * 2**20 // (4 * 2**20 + 1200 * 1024 * 2 + 3 * 1_000_000 + 1024)" },
 ]
 
 [[derived]]
-doc = "docs/tuning.md"
-text = "131,072 one-row files need {} GiB for eight requests"
-values = [{ expr = "(3 * 131_072 + 1024 * 131_072) * 9 / 2**30", format = ".2f" }]
+doc = "docs/performance.md"
+text = "| 131,072 files of one row each | {} MiB | {} GiB | {} GiB |"
+values = [
+  { expr = "(3 * 131_072 + 1024 * 131_072) / 2**20", format = ".2f" },
+  { expr = "(3 * 131_072 + 1024 * 131_072) * (1 + 8) / 2**30", format = ".2f" },
+  { expr = "(3 * 131_072 + 1024 * 131_072) * (1 + 8 * 2) / 2**30", format = ".2f" },
+]
 
 [[derived]]
-doc = "docs/tuning.md"
-text = "A phrase of 1,024 terms over one row in one index partition claims {} MiB at the default `max_unit_bytes`."
+doc = "docs/performance.md"
+text = "| `phrase` of 1,024 terms over one row in one index partition | {} MiB |"
 values = [{ expr = "(16 * 2**20 + (160 + 10 * 1024) + 5 * 8192 * 1024) / 2**20", format = ".0f" }]
 
 [[derived]]
-doc = "docs/tuning.md"
-text = "a `contains` of every row of 300,000 single-element array rows in 64 segments claims {} MiB."
-values = [{ expr = "(16 * 2**20 + 300_000 * (160 + 10 * 1)) / 2**20", format = ".0f" }]
+doc = "docs/performance.md"
+text = "each query reserves {} MiB, and four queries {} MiB"
+values = [
+  { expr = "1200 * 128 * 128 * 8 / 2**20", format = ".0f" },
+  { expr = "4 * 1200 * 128 * 128 * 8 / 2**20", format = ".0f" },
+]
 
 [[derived]]
-doc = "docs/tuning.md"
-text = "condition with no narrowing filter claims {} MiB of the pool"
+doc = "docs/performance.md"
+text = "| `contains` with one term over 3,000,000 rows in one segment, no other filter | {} MiB |"
 values = [{ expr = "(16 * 2**20 + 3_000_000 * (160 + 10 * 1)) / 2**20", format = ".0f" }]
 
 # --- docs/storage-costs.md -------------------------------------------------
@@ -651,7 +558,7 @@ values = [{ expr = "(16 * 2**20 + 3_000_000 * (160 + 10 * 1)) / 2**20", format =
 [[figure]]
 doc = "docs/storage-costs.md"
 results = "docs/investigations/query-10m-s3/trial-1/report.json"
-text = "a search on an empty mirror made from {} (`bm25`) to {} (`hybrid`) requests on average"
+text = "a search made from {} (text search) to {} (hybrid search) requests on average"
 values = [
   { at = "first_bm25_requests", format = ".2f" },
   { at = "first_hybrid_requests", format = ".2f" },
@@ -660,11 +567,8 @@ values = [
 [[figure]]
 doc = "docs/storage-costs.md"
 results = "docs/investigations/query-10m-s3/trial-1/report.json"
-text = "After a restart on the filled mirror a search made {}, and on the warm reader {}:"
-values = [
-  { at = "restart_bm25_requests", format = ".2f" },
-  { at = "warm_cached_bm25_requests", format = ".2f" },
-]
+text = "The version checks add {} for each search."
+values = [{ at = "warm_cached_bm25_requests", format = ".2f" }]
 
 [[figure]]
 doc = "docs/storage-costs.md"
@@ -700,6 +604,11 @@ values = [
   "2_592_000 / 300",
   { expr = "2_592_000 / 300 * (3 * get + put)", format = ".2f" },
 ]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "each of the two adds about ${} a month"
+values = [{ expr = "43_200 / 15 * (4 * put + 9 * get)", format = ".2f" }]
 
 [[derived]]
 doc = "docs/storage-costs.md"
@@ -747,7 +656,7 @@ values = [
 
 [[derived]]
 doc = "docs/storage-costs.md"
-text = "one head `GET` per timer, {} a month, ${}."
+text = "only this read remains: {} `GET` a month, ${}."
 values = ["43_200", { expr = "43_200 * get", format = ".3f" }]
 
 [[derived]]
@@ -764,6 +673,11 @@ values = ["2 * 3 + 2", { expr = "8 * get", format = ".7f" }]
 doc = "docs/storage-costs.md"
 text = "cost one `GET` each, ${} per {} requests."
 values = [{ expr = "1_000 * get", format = ".4f" }, "1_000"]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "That is at most {} `GET` a day, about ${}."
+values = ["24 * 60 * 60", { expr = "24 * 60 * 60 * get", format = ".2f" }]
 
 [[derived]]
 doc = "docs/storage-costs.md"
@@ -794,8 +708,11 @@ values = [
 
 [[derived]]
 doc = "docs/storage-costs.md"
-text = "1. **Readers:** `R` × ${} for the version check at 30 s."
-values = [{ expr = "2_592_000 / 30 * get", format = ".2f" }]
+text = "1. **Readers:** `R` × ${} for the version check at 30 s, or `R` × ${} with API keys."
+values = [
+  { expr = "2_592_000 / 30 * get", format = ".2f" },
+  { expr = "2 * 2_592_000 / 30 * get", format = ".2f" },
+]
 
 [[derived]]
 doc = "docs/storage-costs.md"
@@ -829,12 +746,10 @@ values = [
 
 [[derived]]
 doc = "docs/storage-costs.md"
-text = "the {} due content passes cost ${} and the {} wakes by the {} publications about ${},"
+text = "The sync workers cost ${} for {} reads of the sources, and about ${} because"
 values = [
-  "3 * 2_880",
   { expr = "3 * 2_880 * (4 * put + 9 * get)", format = ".2f" },
   "3 * 2_880",
-  "2_880",
   { expr = "3 * 2_880 * 8 * get", format = ".2f" },
 ]
 
@@ -845,7 +760,7 @@ values = ["2 * 43_200 / 15", { expr = "2 * 43_200 / 15 * put", format = ".2f" }]
 
 [[derived]]
 doc = "docs/storage-costs.md"
-text = "reads its head ({} `GET` a month)"
+text = "which costs {} `GET` a month for each"
 values = ["720"]
 
 [[limit]]
@@ -854,107 +769,72 @@ texts = [
   "`reader.version_check_interval` (30 s by default)",
   "index files up to 4 KiB with the same size and digest",
   "A data file of up to 2 MiB is downloaded whole",
-  "reader checks at least every 30 s",
-  "A file above the 2 MiB threshold",
   "`writer.commit.coalescing_timer` (60 s by default)",
-  "the whole immutable `index.idx` up to 64 KiB",
-  "each file above 1 MiB that a publication adds",
-  "A sidecar above 5 MiB that is read back (a file above about 1.25 GiB)",
-  "one `PUT` per 5 MiB part",
   "A scan of a publication without a file above 1 MiB",
   "one `PUT` and two `GET`s per new file above 1 MiB",
+  "`reader.version_check_interval` than 30 s saves nothing",
+  "up to 64 KiB, costs one `GET`",
+  "each data or index file above 1 MiB.",
+  "for a file above about 1.25 GiB",
+  "one `PUT` for each 5 MiB of the sidecar",
 ]
 
 # --- docs/operations.md ----------------------------------------------------
 
 [[derived]]
 doc = "docs/operations.md"
-text = """| 2 | {} | {} | {} | ${} |
-| 101 | {} | {} | {} | ${} |
-| 10,000 | {} | {} | {} | ${} |
-| 10,001 | {} | {} | {} | ${} |"""
+text = "With 10,000 namespaces, this costs about ${} in 30 days"
 values = [
-  "-(-2 // 10_000)", "-(-2 // 1_000)", "2 - 1",
-  { expr = "720 * (-(-2 // 1_000) * put + (2 - 1) * get)", format = ".3f" },
-  "-(-101 // 10_000)", "-(-101 // 1_000)", "101 - 1",
-  { expr = "720 * (-(-101 // 1_000) * put + (101 - 1) * get)", format = ".3f" },
-  "-(-10_000 // 10_000)", "-(-10_000 // 1_000)", "10_000 - 1",
-  { expr = "720 * (-(-10_000 // 1_000) * put + (10_000 - 1) * get)", format = ".3f" },
-  "-(-10_001 // 10_000)", "-(-10_001 // 1_000)", "10_001 - 1",
-  { expr = "720 * (-(-10_001 // 1_000) * put + (10_001 - 1) * get)", format = ".3f" },
+  { expr = "720 * (-(-10_000 // 1_000) * put + (10_000 - 1) * get)", format = ".2f" },
 ]
 
 [[limit]]
 doc = "docs/operations.md"
 texts = [
   "Histogram buckets are 5 ms to 120 s.",
-  "defaults to 60 seconds. If the source cannot be refreshed",
+  "The reader waits up to 5 s for the next bytes of an answer from S3.",
+  "can need more than 5 s before each first byte",
+  "for example `AWS_READ_TIMEOUT=20s`",
   "every `reader.version_check_interval` (30 s)",
-  "A file of a version larger than 1 MiB gets a sidecar",
-  "when its 64 MiB of sidecar memory were taken",
-  "in 5 MiB parts of a multipart upload once the sidecar is larger than one part (files above about 1.25 GiB)",
   "about 5.3 MiB for a 20 GiB file",
   "waits up to 30 s for its sidecars",
-  "a file of more than about 16 GiB has none",
   "half a `step_max_duration` or 30 seconds, whichever is shorter",
   "clients default to 30 seconds",
-  "one segment for each 300 MB of its files with the default `step_max_duration`",
   "take precedence for 10 seconds",
-  "The manifest cache holds at most 256 entries and 8 MiB.",
-  "The queue holds at most 512 MiB of arrays",
+  "is 60 seconds by default",
+  "Every file over 1 MiB of a published version gets one",
+  "about 16 GiB on local storage",
+  "smallest of 512 MiB, a quarter of",
+  "other old files for about 20 seconds",
+  "the writer builds sidecars within 64 MiB",
 ]
 
 # --- docs/reader-writer.md -------------------------------------------------
-# Row state per prepared reader (crates/fyrr-reader/src/generation.rs,
-# `cold_bytes`): (3 bytes per row + 1 KiB per data file) times the request
-# copies plus the template, and a 32 MiB base.
-
-[[derived]]
-doc = "docs/reader-writer.md"
-text = "20,000 rows in one file cost {} bytes ({} MiB)."
-values = ["3 * 20_000 + 1_024", { expr = "(3 * 20_000 + 1_024) / 2**20", format = ".2f" }]
-
-[[derived]]
-doc = "docs/reader-writer.md"
-text = "At eight and 20,000 rows, that is {} MiB ({} MiB with live embeddings) per namespace"
-values = [
-  { expr = "(3 * 20_000 + 1_024) * (8 + 1) / 2**20", format = ".2f" },
-  { expr = "(3 * 20_000 + 1_024) * (2 * 8 + 1) / 2**20", format = ".2f" },
-]
-
 # `crates/fyrr-writer/src/maintenance/budget.rs`: `SCALAR_GROUP_SECONDS`
 # times `SCALAR_ROWS_PER_SECOND`, split over ten indexes.
-[[derived]]
-doc = "docs/reader-writer.md"
-text = "at most {} rows for ten indexes."
-values = [{ expr = "1.0 * 3e6 / 28.1 // 10" }]
-
 [[limit]]
 doc = "docs/reader-writer.md"
 texts = [
-  "wait up to 800 ms (capped by `deadline_ms`)",
   "Disk limit of the mirror in bytes (8 GiB).",
+  "a sixteenth of its disk free, at least 1 MiB and at most 16 MiB",
   "| `version_check_interval` | `30s` |",
-  "caps the effective interval at 30 s",
-  "requests wait up to 2 s for that check",
-  # WARM_DELAY in crates/fyrr-reader/src/serve/scheduler/warming.rs.
   "30 seconds later at the earliest",
-  "row-state cost is **3 bytes per physical Lance row and 1 KiB per data file",
-  "plus its 32 MiB base reservation",
   "| `document_max_bytes` | `8MiB` |",
-  "records take more than 1.5 GiB of one column",
-  "and counts 512 bytes besides",
-  "Must be below 256 MiB and `commit.group_max_bytes`",
-  "each holding up to 2 GiB while building",
   "| `worker_memory_max_bytes` | `2GiB` |",
   "| `group_max_bytes` | `4GiB` |",
-  "Below 256 MiB it also bounds a connector batch",
-  "the largest cursors (about 193 KiB; the error names the exact bytes)",
-  "Below 256 MiB it must also leave room",
   "and 5 KiB for the rest of a quarantine marker",
   "or 16 GiB of its content",
-  "A full-text index whose files fit a step, 300 MB by default",
-  "take at most 1 s at the slowest rate measured, 3,000,000 rows of one index in 28.1 s",
+  "Requests wait up to 2 s for that check",
+  "It must be below 256 MiB and",
+  "Each holds up to 2 GiB while it builds",
+  "Below 256 MiB it has more effects",
+  "ends a permissions read, about 193 KiB",
+  "300 MB of index files",
+  "A value above 30 s only delays the start",
+  "further requests wait up to 800 ms for a place",
+  "1–2048 bytes: the",
+  "need more than 1.5 GiB for one field",
+  "16 to 8192 bytes. Both",
 ]
 
 [[example]]
@@ -964,6 +844,14 @@ texts = ["for example `threads = 2` on 4 CPUs and 8 GiB"]
 # --- docs/investigations/query-10m-s3.md -----------------------------------
 # The cost estimate of the planned run: the stated prices times the assumed
 # hours, sizes and request counts. A month is 30 days.
+
+[[limit]]
+doc = "docs/security.md"
+texts = [
+  "| Up to `reader.version_check_interval`, at most 30 s. At the latest two intervals after the publication, 60 s by default |",
+  "or one with a name over 256 bytes.",
+  "at most 60 seconds later",
+]
 
 [[derived]]
 doc = "docs/investigations/query-10m-s3.md"
@@ -1766,4 +1654,102 @@ texts = [
 
 [[limit]]
 doc = "docs/connectors/postgresql.md"
-texts = ["60 seconds", "16 MiB", "512 bytes"]
+texts = [
+  "60 seconds",
+  "16 MiB",
+  "a document ID over 512 bytes fails",
+]
+
+[[limit]]
+doc = "docs/connectors/README.md"
+texts = [
+  "A document whose link is over 4,096 bytes",
+  "16 MiB for each response",
+  "one that takes the parser over 20 seconds",
+  "768 MiB of memory and 15 seconds of processor time",
+]
+
+[[limit]]
+doc = "docs/connectors/authoring.md"
+texts = [
+  "The section's text must be one chunk (at most 16 KiB).",
+  "1 byte to 16 KiB",
+  "256 MiB, or `writer.commit.group_max_bytes` where that is less",
+]
+
+[[limit]]
+doc = "docs/connectors/azure-blob.md"
+texts = ["blobs over 16 MiB or `writer.document_max_bytes`"]
+
+[[limit]]
+doc = "docs/connectors/box.md"
+texts = ["over 16 MiB"]
+
+[[limit]]
+doc = "docs/connectors/coda.md"
+texts = ["16 MiB of text"]
+
+[[limit]]
+doc = "docs/connectors/dropbox.md"
+texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
+
+[[limit]]
+doc = "docs/connectors/gcs.md"
+texts = ["objects over 16 MiB or `writer.document_max_bytes`"]
+
+[[limit]]
+doc = "docs/connectors/google-drive.md"
+texts = [
+  "each group of rows of a sheet, up to 16 KiB",
+  "Google exports a document of up to 10 MB.",
+]
+
+[[limit]]
+doc = "docs/connectors/imap.md"
+texts = ["A message over 16 MiB with its attachments"]
+
+[[limit]]
+doc = "docs/connectors/local-files.md"
+texts = [
+  "such as one over 512 bytes or with a control character",
+  "more than 60 seconds for that each time",
+]
+
+[[limit]]
+doc = "docs/connectors/nextcloud.md"
+texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
+
+[[limit]]
+doc = "docs/connectors/onedrive.md"
+texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
+
+[[limit]]
+doc = "docs/connectors/rss.md"
+texts = ["A feed may have 16 MiB, 100,000 elements and attributes, and 64 levels."]
+
+[[limit]]
+doc = "docs/connectors/s3.md"
+texts = ["An object over 16 MiB or `writer.document_max_bytes`"]
+
+[[limit]]
+doc = "docs/connectors/salesforce.md"
+texts = ["its answer may have 16 MiB"]
+
+[[limit]]
+doc = "docs/connectors/slack.md"
+texts = ["with up to 16 KiB of text"]
+
+[[limit]]
+doc = "docs/connectors/smb.md"
+texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
+
+[[limit]]
+doc = "docs/connectors/snowflake.md"
+texts = [
+  "The query must finish within 25 seconds",
+  "over 512 bytes",
+]
+
+[[limit]]
+doc = "docs/connectors/zoom.md"
+texts = ["one over 16 MiB, or one that is not valid UTF-8 or WebVTT"]

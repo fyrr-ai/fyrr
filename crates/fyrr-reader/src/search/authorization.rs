@@ -1087,7 +1087,11 @@ impl PreparedReader {
         if let Some(principal) = identity.principal(&normalized) {
             return Ok((normalized, principal));
         }
-        Err(AuthorizationUnavailable)
+        Err(if identity.closed().is_some() {
+            RecoveryGateClosed
+        } else {
+            AuthorizationUnavailable
+        })
     }
 
     /// The HTTP subject key, or `None` over stdio.
@@ -1418,6 +1422,31 @@ impl PreparedReader {
         self.refresh_authorization_inner(rebuild, read).await
     }
 
+    /// A policy can change grants and settings while this publication is
+    /// pinned, but only a new namespace can change its embedding profile.
+    pub(super) async fn refreshed_policy(
+        &self,
+        head: &ServingHead,
+        load_error: ReaderError,
+    ) -> Result<Arc<PolicyArtifact>> {
+        let policy = self
+            .namespace
+            .policy_cache
+            .get_or_load(
+                &self.namespace.config,
+                self.control_store.as_ref(),
+                &self.namespace.control_root,
+                &head.incarnation,
+                &head.policy,
+            )
+            .await
+            .map_err(|_| load_error)?;
+        if policy.settings.embedding != self.manifest.settings.embedding {
+            return Err(AuthorizationUnavailable);
+        }
+        Ok(policy)
+    }
+
     pub(crate) async fn refresh_authorization(&mut self) -> Result<bool> {
         self.refresh_authorization_inner(true, &mut None).await
     }
@@ -1434,6 +1463,12 @@ impl PreparedReader {
                 .head_cache
                 .read_fresh(store.as_ref(), root)
                 .await
+        } else if self.current.early {
+            // The read of a later head, or of the rights it names, belongs to
+            // the check that runs and to the search that follows it.
+            (self.namespace.head_cache.held_in_memory())
+                .filter(|h| h.policy == self.head.policy && h.identity == self.head.identity)
+                .ok_or(fyrr_storage::StorageError::AuthorizationUnavailable)
         } else {
             self.namespace.head_cache.read(&store, root).await
         }
@@ -1457,17 +1492,8 @@ impl PreparedReader {
                     return Err(AuthorizationUnavailable);
                 }
                 self.policy = self
-                    .namespace
-                    .policy_cache
-                    .get_or_load(
-                        &self.namespace.config,
-                        store.as_ref(),
-                        root,
-                        &current.incarnation,
-                        &current.policy,
-                    )
-                    .await
-                    .map_err(|_| AuthorizationUnavailable)?;
+                    .refreshed_policy(&current, AuthorizationUnavailable)
+                    .await?;
                 if current.identity != self.head.identity {
                     self.identity = self
                         .namespace
@@ -1513,17 +1539,8 @@ impl PreparedReader {
         }
         if policy_changed {
             self.policy = self
-                .namespace
-                .policy_cache
-                .get_or_load(
-                    &self.namespace.config,
-                    store.as_ref(),
-                    root,
-                    &current.incarnation,
-                    &current.policy,
-                )
-                .await
-                .map_err(|_| AuthorizationUnavailable)?;
+                .refreshed_policy(&current, AuthorizationUnavailable)
+                .await?;
         }
         let identity_changed = current.identity != self.head.identity;
         // A principal resolved under the older identity is refused; a binding

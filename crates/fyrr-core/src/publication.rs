@@ -37,7 +37,10 @@ pub(crate) const POLICY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(5, 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(transform = stored_settings_required)]
 pub struct NamespaceSettings {
-    pub embedding: EmbeddingIdentity,
+    // Required even when null. The default schema describes hybrid namespaces.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "EmbeddingIdentity")]
+    pub embedding: Option<EmbeddingIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank: Option<RerankSettings>,
     #[serde(flatten)]
@@ -213,13 +216,30 @@ impl NamespaceSettings {
         Self::check_complete_raw(raw.get())
     }
 
+    /// Width of a stored vector, or zero when the column is absent.
+    pub fn vector_dimensions(&self) -> u32 {
+        self.embedding.as_ref().map_or(0, |e| e.dimensions)
+    }
+
+    /// The stored major and the presence of a profile must agree.
+    fn validate_stored<T: Contract>(&self, version: SchemaVersion) -> Result<(), String> {
+        if self.embedding.is_some() != (version.major == T::VERSION.major) {
+            return Err("settings.embedding does not match the schema major".into());
+        }
+        self.validate()
+    }
+
     /// The bounds a configuration file is held to, so that no stored settings
     /// can fail a build or a search later.
     pub fn validate(&self) -> Result<(), String> {
-        self.embedding.validate_profile()?;
+        if let Some(profile) = &self.embedding {
+            profile.validate_profile()?;
+        } else if !self.namespace.vectors.is_empty() {
+            return Err("a namespace without embeddings cannot have named vectors".into());
+        }
         let mut issues = Vec::new();
         let mut issue = |path: &str, message: String| issues.push(format!("{path}: {message}"));
-        crate::config::check_namespace(&self.namespace, self.embedding.dimensions, &mut issue);
+        crate::config::check_namespace(&self.namespace, self.vector_dimensions(), &mut issue);
         if let Some(rerank) = &self.rerank {
             crate::config::check_rerank(rerank, &mut issue);
         }
@@ -268,6 +288,7 @@ pub struct RetiredSource {
 impl Contract for PolicyArtifact {
     const NAME: &'static str = "policy-artifact";
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
+    const VECTORLESS_VERSION: Option<SchemaVersion> = Some(SchemaVersion::new(6, 0));
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
     const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;
@@ -293,7 +314,7 @@ impl Contract for PolicyArtifact {
                 return Err("retired_sources: purged before retired".into());
             }
         }
-        self.settings.validate()?;
+        self.settings.validate_stored::<Self>(self.schema_version)?;
         for (source, tokens) in &self.fixed_grants {
             check_id("fixed_grants.source", source)?;
             if tokens
@@ -682,6 +703,7 @@ impl Lease {
 impl Contract for ContentManifest {
     const NAME: &'static str = "content-manifest";
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
+    const VECTORLESS_VERSION: Option<SchemaVersion> = Some(SchemaVersion::new(7, 0));
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
     const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;
@@ -714,7 +736,15 @@ impl Contract for ContentManifest {
             check_object_key("files[].path", &file.path)?;
             check_digest("files[].digest", &file.digest)?;
         }
-        self.settings.validate()?;
+        self.settings.validate_stored::<Self>(self.schema_version)?;
+        if self.settings.embedding.is_none()
+            && self.indexes.iter().any(|index| {
+                index.name == crate::layout::NamespaceLayout::VECTOR_INDEX
+                    || index.partitions.is_some()
+            })
+        {
+            return Err("a namespace without embeddings cannot have vector indexes".into());
+        }
         if !self.indexes.iter().any(|index| index.name == "readers_idx") {
             // A publication lacking the readers index is refused.
             return Err("the readers index is missing".into());

@@ -1,4 +1,5 @@
 //! Optional scheduling; all durable state remains in S3 and the published head.
+pub(crate) mod file;
 mod namespace;
 mod router;
 mod supervisor;
@@ -40,6 +41,11 @@ pub(crate) async fn run(
         requested_admin.cancel();
     });
     let config = &loaded.config;
+    let (changed, changed_admin) = (stop.clone(), stop_admin.clone());
+    file::loaded(config, path, move || {
+        changed.store(true, Ordering::Release);
+        changed_admin.cancel();
+    });
     let period = config.writer.commit.coalescing_timer.as_duration();
     // Only sources need a head watcher. Count changes independently so that a
     // long commit cannot delay a worker retry after a rejection.
@@ -158,6 +164,9 @@ pub(crate) async fn run(
     // A task that panicked ends the service as the panic of its one loop did before.
     if let Some(panic) = panic {
         std::panic::resume_unwind(panic);
+    }
+    if file::changed() {
+        return Err(WriterError::ConfigurationChanged);
     }
     Ok(serde_json::json!({"stopped":true}))
 }

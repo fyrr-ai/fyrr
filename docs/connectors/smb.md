@@ -2,30 +2,26 @@
 
 > **In short**
 >
-> - Set `scope.include_documents = true` for [PDF and Office files](#pdf-and-office-files).
-> - Reads UTF-8 `.txt` and `.md` files directly inside one folder on an
->   encrypted SMB 3 disk share.
-> - Every fixed reader can search every indexed file. Choose [synchronized
->   access](#synchronized-access) to check each reader's SMB account.
+> - **Reads** the `.txt` and `.md` files directly in one folder of an SMB 3 share, and
+>   [PDF and Office files](#pdf-and-office-files) if you turn them on.
+> - **Leaves out** subfolders. A link in the folder stops the whole scan, and DFS shares do not
+>   work.
+> - **Needs** an SMB account that may only read, and a server that encrypts.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
 ## Setup
 
-1. Select a dedicated folder whose contents all readers may see. Grant the
-   SMB account list and read access only. Removing an individual reader's
-   SMB permissions does not revoke that reader's fixed access in fyrr.
-2. Use a trusted server with SMB encryption and authenticated sessions.
-   After authentication the connector requires encrypted responses, including
-   the connection to the share. Verify that the deployment supports the
-   server's authentication method. Kerberos on Linux needs additional
-   system and Python dependencies.
-   Disable server-side link traversal, including
-   [follow symlinks on Samba](https://www.samba.org/samba/docs/current/man-html/smb.conf.5.html#FOLLOWSYMLINKS).
-   A server that silently resolves links can expose files outside the folder.
-3. Install the `smb` extra as described in
-   [shared configuration](README.md#shared-configuration) and set
-   `FYRR_SMB_PASSWORD` in the writer's environment.
+1. Choose a folder directly under a share. Give an SMB account the right to list it and to read
+   its files, nothing more. Put its password into `FYRR_SMB_PASSWORD` in the writer's
+   environment.
+2. Turn on SMB encryption at the server. The connector refuses guest sessions and answers that
+   are not encrypted.
+3. Turn off links that the server follows by itself, such as [`follow symlinks` in
+   Samba](https://www.samba.org/samba/docs/current/man-html/smb.conf.5.html#FOLLOWSYMLINKS).
+   The connector cannot see them, so they could expose files outside the folder.
+4. Add the source, then [try it and publish it](README.md#add-a-source).
 
-## Configuration
+This example reads `\\files.example.org\Team\Docs`:
 
 ```toml
 [[sources]]
@@ -45,51 +41,40 @@ share = "Team"
 folder = "Docs"
 ```
 
-This example reads `\\files.example.org\Team\Docs`. Use a DNS name or IPv4
-address and a TCP port (default `445`). Specify a single folder name directly
-under the share. The share root, nested paths and `IPC$` are unsupported.
+- **`host`** is a DNS name or an IPv4 address.
+- **`folder`** is one name. The root of the share, a nested path and `IPC$` do not work.
 
-## Documents and limits
+Kerberos on Linux needs the packages that
+[`smbprotocol` lists](https://github.com/jborean93/smbprotocol#requirements).
 
-Each scan opens a fresh [SMB session](https://pypi.org/project/smbprotocol/)
-and enumerates the folder to completion. The connector refuses guest sessions,
-DFS shares, client-side symlink redirects and reported reparse points. It
-rejects names with a character below U+0020 or any of `/ \ : * ? " < > |`,
-duplicate entries and listings over 100,000 entries including directories and
-unrelated files. A failed listing, denied read, short read or detected change in size or
-timestamps stops the scan. Deletion requires two complete scans that both
-miss the file.
+## Documents
 
-Extension matching ignores case. The connector skips subdirectories and
-includes hidden files with matching extensions. It opens files for shared
-reading only, which can conflict with concurrent writes. Invalid UTF-8 and
-oversized documents go to quarantine. Files larger than
-`writer.document_max_bytes` or 16 MiB go to quarantine without reading
-their contents.
+Each file is one document. It holds the file's name and its text; Markdown stays as it is.
 
-The title is the filename, followed in the document by the original text
-including Markdown syntax. The project is the share. The root ID combines
-`smb:` with the SHA-256 digest of the credential-free, percent-encoded
-`smb://host:port/share/folder/filename` URI. Editing the file preserves its
-ID. Renaming it creates a new ID and removes the old one after confirmation.
+| Field | Value |
+| --- | --- |
+| `source_type` | `smb-file` |
+| `project` | The share |
+
+The ID is `smb:` and a hash of the file's address. So an edited file keeps its ID, and a
+renamed one is a new document. Hidden files are read too. A file disappears from fyrr when
+it leaves the folder or no longer holds any text.
 
 ## PDF and Office files
 
-Install `fyrr-connectors[smb,documents]` and set `include_documents = true`
-under `[sources.scope]` for PDF, DOCX, XLSX and PPTX. A PDF needs a text
-layer. Empty or whitespace-only text, including an empty extraction,
-removes the previous document. Invalid files, parser timeouts (20 seconds)
-and Linux CPU limit violations go to quarantine. A parser startup failure
-or unexpected exit stops the scan.
+Set `include_documents = true` under `[sources.scope]` and install the extra `documents`.
+[PDF and Office files](README.md#pdf-and-office-files) says what is read.
+
+## Limits
+
+- The folder may hold up to 100,000 entries, counting files that are not read.
+- A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not read.
+- The connector opens a file so that nobody can write to it at that moment. A file that it
+  cannot open, or that changes while it reads, stops the scan.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Keep the primary
-account and configure up to 64 personal accounts. Use distinct usernames,
-passwords and environment variables for all accounts. Verify the owner of
-each stable `user_id` and link the corresponding token in the directory.
-For this source, Alice's token is `usr:profile:smb-team-docs:alice`.
+First [set up `sync`](access.md#set-it-up). Each person needs an SMB account of their own:
 
 ```toml
 [[sources.settings.profiles]]
@@ -98,15 +83,8 @@ username = "alice"
 password = { env = "FYRR_SMB_ALICE_PASSWORD" }
 ```
 
-Member and permission runs repeat the primary and personal scans twice.
-Each reader needs permission to list the folder and read all matching
-files returned to that account. A denied login, missing personal password,
-incomplete listing or denied file read excludes that reader from the whole
-source for the pass. A primary read failure stops the run and previous
-grants can remain in effect.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:smb-team-docs:alice` to Alice.
 
-The file size, change time, last write time, text and metadata must match
-the indexed revision. A replacement needs a new permission proof even
-when only the timestamps changed. Only readers with a matching file appear
-as members. An empty profile list grants nobody access. Run members and
-permissions syncs and commit after changing a binding.
+The person must be able to list the folder and to read every file that the server lists for
+them. One file that they may not open costs them the whole source. A new version of a file must
+be confirmed again for each person, even when only its time changed.

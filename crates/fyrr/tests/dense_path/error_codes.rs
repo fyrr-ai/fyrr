@@ -472,3 +472,90 @@ fn a_provider_that_fails_in_its_sync_worker_is_named_on_local_storage() {
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+fn first_run_hints_name_the_setting_without_printing_private_values_on_local_storage() {
+    let (config, root) = setup_sized(Backend::Local, 1);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let folder = root.join("private složka");
+    let source = format!(
+        "\n[[sources]]\nid='notes'\ntype='local-files'\npermissions='fixed'\nreaders=['grp:allow']\n\
+         [sources.scope]\npaths=['{}']\ninclude=['**/*.md']\n",
+        folder.display()
+    );
+    std::fs::write(&config, format!("{text}{source}")).unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    let check = |output: Output, exit, expected: &[&str]| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(exit), "{}", report(&output));
+        for part in expected {
+            assert!(stderr.contains(part), "missing {part}: {stderr}");
+        }
+        for private in ["private", "fixture-subject", "grp:allow"] {
+            assert!(!stderr.contains(private), "{stderr}");
+        }
+        stderr.into_owned()
+    };
+    for dry in [false, true] {
+        let mut args = vec!["writer", "sync", "notes"];
+        if dry {
+            args.push("--dry-run");
+        }
+        let output = run(&config, &args);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("not_found"));
+        let stderr = check(output, 1, &["scope.paths", "not found"]);
+        assert_eq!(stderr.matches("scope.paths").count(), 1);
+        assert!(!stderr.contains("matched no files"));
+    }
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("private.txt"), "fixture document 0").unwrap();
+    for args in [
+        &["writer", "sync", "notes", "--dry-run"][..],
+        &["writer", "sync", "notes"],
+    ] {
+        check(
+            run(&config, args),
+            0,
+            &[
+                "notes",
+                "matched no files",
+                "scope.include",
+                "scope.exclude",
+            ],
+        );
+    }
+    success(&config, &["writer", "commit"]);
+    let search = ["reader", "search", "private query"];
+    check(
+        run(&config, &search),
+        1,
+        &["publication_unavailable", "writer sync", "writer commit"],
+    );
+    let stderr = check(run(&config, &["writer", "sync", "allowed"]), 0, &[]);
+    assert!(!stderr.contains("matched no files"));
+    success(&config, &["writer", "commit"]);
+    check(
+        run_with(&config, &search, &[("FYRR_TEST_SECRET", "")]),
+        1,
+        &[
+            "authorization_unavailable",
+            "identity.hashing_key",
+            "FYRR_TEST_SECRET",
+        ],
+    );
+    std::fs::write(
+        &config,
+        text.replace(&root.embedding.endpoint, "http://localhost:9/private"),
+    )
+    .unwrap();
+    let output = run_with(
+        &config,
+        &["writer", "sync", "allowed", "--full"],
+        &[("container", "podman")],
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("embedding_provider_unavailable"));
+    check(output, 1, &["embedding.endpoint", "container itself"]);
+    std::fs::remove_dir_all(storage_of(&config)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

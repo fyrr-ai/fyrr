@@ -1,4 +1,7 @@
 import { defineConfig } from 'fumadocs-mdx/config';
+import { createShikiHighlighter } from 'fumadocs-core/highlight/shiki';
+import { rehypeCodeFromHighlighter } from 'fumadocs-core/mdx-plugins/rehype-code.core';
+import { createHighlighter } from 'shiki';
 
 const theme = {
   name: 'fyrr',
@@ -13,5 +16,10 @@ const theme = {
 };
 export default defineConfig({ mdxOptions: {
   remarkImageOptions: false,
-  rehypeCodeOptions: { themes: { light: theme, dark: theme } },
+  // The built-in highlighter takes no TextMate theme, so Shiki replaces it.
+  rehypeCodeOptions: false,
+  rehypePlugins: [() => rehypeCodeFromHighlighter(({ transformers }) => createShikiHighlighter(
+    () => createHighlighter({ themes: [theme], langs: [] }),
+    { themes: { light: theme, dark: theme }, defaultColor: false, transformers },
+  ), { tokens: 'html' })],
 } });

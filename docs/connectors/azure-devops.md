@@ -1,22 +1,30 @@
 # Azure DevOps connector
 
-Each source reads one explicit selection of Wiki pages, work items or
-Git files in an Azure DevOps Services project through REST API 7.1.
-**Every fixed reader can search every selected document.** Use separate
-sources for different fixed audiences or configure [synchronized access](#synchronized-access).
+> **In short**
+>
+> - **Reads** the work items, wiki pages or Git files you list from one project in Azure
+>   DevOps Services. One source reads one of the three kinds.
+> - **Leaves out** comments and attachments.
+> - **Needs** a personal access token with read access to what you list.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
+> - **Tested** only against an imitation of the service, so start with test data
+>   ([what this means](README.md#all-connectors)).
 
 ## Setup
 
-1. Set a short-lived, organization-scoped
-   [personal access token](https://learn.microsoft.com/en-us/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate?view=azure-devops)
-   in `FYRR_AZURE_DEVOPS_PAT`. Grant Work Items Read for work items,
-   Code Read for Git, or Wiki Read and permission to read project
-   metadata for wiki pages. Renew it before expiry. The
-   default `api_endpoint` is `https://dev.azure.com`. An override receives
-   all configured tokens and must be trusted. Use HTTPS outside loopback.
-2. Set the organization slug and exact project name. Configure 1–100
-   distinct IDs or absolute paths. For installation and sync intervals,
-   see [shared configuration](README.md#shared-configuration).
+1. Create a [personal access
+   token](https://learn.microsoft.com/en-us/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate?view=azure-devops)
+   for the organization, with read access to:
+
+   | You read | Scope of the token |
+   | --- | --- |
+   | Work items | Work Items (Read) |
+   | Wiki pages | Wiki (Read), and permission to read the project's metadata |
+   | Git files | Code (Read) |
+
+2. Put it into `FYRR_AZURE_DEVOPS_PAT` in the writer's environment, and renew it before
+   it expires.
+3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -34,43 +42,45 @@ project = "Ops"
 work_item_ids = [42, 43]
 ```
 
-## Selecting content
+For wiki pages or Git files, replace `work_item_ids` with one of these. Each list holds 1
+to 100 entries:
 
-- [Work Items](https://learn.microsoft.com/en-us/rest/api/azure/devops/wit/work-items/list?view=azure-devops-rest-7.1)
-  use `work_item_ids`. The connector reads title, state and description
-  and checks that every requested ID belongs to the project. Comments
-  and attachments are excluded. Roots use `azure-devops:<organization>:work-item:<id>`.
-- For [Wiki pages](https://learn.microsoft.com/en-us/rest/api/azure/devops/wiki/pages/get-page?view=azure-devops-rest-7.1)
-  replace `work_item_ids` with `wiki_id` (lowercase wiki UUID) and
-  `paths = ["/Guide", "/Guide/Getting started"]`. The connector indexes
-  the page Markdown. Subpages require explicit paths.
-- For [Git files](https://learn.microsoft.com/en-us/rest/api/azure/devops/git/items/get?view=azure-devops-rest-7.1)
-  use `repository_id` (lowercase repository UUID) and
-  `paths = ["/README.md", "/docs/usage.txt"]`. Only text and Markdown
-  files on the default branch are supported.
+```toml
+# Wiki pages
+wiki_id = "11111111-1111-4111-8111-111111111111"        # lowercase UUID
+paths = ["/Guide", "/Guide/Getting started"]
 
-The connector checks wiki ownership against the project ID and repository
-ownership against the project name before requesting each selection.
-Use distinct absolute paths of at most 400 bytes in UTF-8. Without retries,
-a scan uses one work item request, or one request per path plus one
-repository lookup for Git or two metadata lookups for a wiki.
-The response limit is
-16 MiB per request. A scan allows up to 10,000 requests including retries.
+# Git files
+repository_id = "11111111-1111-4111-8111-111111111111"  # lowercase UUID
+paths = ["/README.md", "/docs/usage.txt"]
+```
 
-Wiki and file roots use `azure-devops:<wiki or file>:<uuid>:<path>`. A
-rename changes the root. Update the selection after a rename or removal.
-Missing IDs, failed reads, mismatched paths and unexpected continuations
-fail the scan. Previously indexed content can remain searchable until
-a successful update or deletion. Removing an ID or path from the selection
-allows two complete scans to confirm its absence before deletion.
+`project` is the exact name of the project. Paths are absolute and up to 400 bytes in
+UTF-8. List every wiki page you want: its subpages are not added on their own. Git files
+must end in `.txt` or `.md` and be on the default branch.
+
+## Documents
+
+| | Work item | Wiki page | Git file |
+| --- | --- | --- | --- |
+| Text | Title and description | Path and Markdown | Path and text |
+| `source_type` | `azure-devops-work-item` | `azure-devops-wiki` | `azure-devops-file` |
+| `project` | The project's name | The project's name | The project's name |
+| `status` | The work item's state | None | None |
+| ID | `azure-devops:<organization>:work-item:<id>` | `azure-devops:wiki:<uuid>:<path>` | `azure-devops:file:<uuid>:<path>` |
+
+A renamed page or file is a new document: change its path in the list.
+
+## Limits
+
+**One missing entry stops the whole scan.** When a work item, page or file is deleted or
+renamed, take it out of the list. Its old text stays searchable until the next successful
+sync and commit.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Keep the primary
-token and add up to 64 profiles. Use a unique, stable user ID and a
-separate personal access token for each reader. Verify token ownership
-before linking the profile. Different tokens can belong to the same account.
+First [set up `sync`](access.md#set-it-up). Each person needs a personal access token of
+their own:
 
 ```toml
 [[sources.settings.profiles]]
@@ -78,17 +88,6 @@ user_id = "alice"
 personal_access_token = { env = "FYRR_AZURE_DEVOPS_ALICE" }
 ```
 
-Link `usr:profile:azure-devops-ops:alice` to Alice in the directory.
-Sync members and permissions and commit after changing a binding.
-
-With profiles configured, permission and member runs read the selection
-twice as the primary account and each reader. Grants must agree across
-passes. Each document's rendered text and metadata must match the primary
-read and the indexed revision. A replacement needs fresh proof. Only
-readers with a matching document appear in the member snapshot.
-
-A missing personal token or incomplete personal read excludes the reader
-from the whole source for that pass. Split selections by access boundary.
-A successful permission sync with no profiles revokes all access.
-A primary failure, reused token or inconsistent grants can leave previous
-rights in effect. Monitor failed runs and retire a broken source.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:azure-devops-ops:alice` to
+Alice. She must be able to read everything on the list: one entry that she cannot read
+costs her the whole source. Use one source for each group of people with the same rights.

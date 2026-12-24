@@ -97,8 +97,8 @@ class _Base:
         backoff: float,
     ) -> None:
         self._urls = {
-            "reader": reader_url.rstrip("/"),
-            "writer": writer_url and writer_url.rstrip("/"),
+            "reader": _checked_url("reader_url", reader_url),
+            "writer": None if writer_url is None else _checked_url("writer_url", writer_url),
         }
         self._headers = {"Authorization": f"Bearer {_checked_key(api_key)}"}
         if isinstance(timeout, int | float):
@@ -243,6 +243,20 @@ def _certificate(error: BaseException | None) -> bool:
             return True
         error = error.__cause__ or error.__context__
     return False
+
+
+def _checked_url(name: str, value: str) -> str:
+    """The base URL without a trailing slash; never echoed in an error."""
+    try:
+        url = httpx.URL(value)
+    except httpx.InvalidURL:
+        url = httpx.URL()
+    if url.scheme not in ("http", "https") or not url.host:
+        raise ValueError(f"{name} must be an http or https URL")
+    # A password in a URL would be shown by an error or a log; the key goes in `api_key`.
+    if url.userinfo or "?" in value or "#" in value:
+        raise ValueError(f"{name} must be a base URL without credentials, query or fragment")
+    return value.rstrip("/")
 
 
 def _checked_key(api_key: str) -> str:

@@ -112,12 +112,16 @@ async fn create_new(
     // The dimension is chosen here and binds the namespace for good, and the
     // dense index cannot be built over any other. Stored settings that predate
     // this check are read as they are.
-    if !u64::from(settings.embedding.dimensions)
-        .is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
+    let profile = settings
+        .embedding
+        .as_ref()
+        .ok_or(WriterError::SettingsInvalid)?;
+    if !u64::from(profile.dimensions).is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
         || takes_row_key(&settings)
     {
         return Err(WriterError::SettingsInvalid);
     }
+    crate::serve::file::unchanged()?;
     let identity = configured_identity(config, 1)?;
     let policy = PolicyArtifact {
         fixed_grants: fixed_grants(config)?,
@@ -170,7 +174,15 @@ async fn create_new(
         return Err(WriterError::StorageUnavailable);
     }
     tokio::time::timeout_at(deadline, async {
-        let head = new_head(config, store, root, &identity, &policy).await?;
+        let head = new_head(config, store, root, &identity, &policy)
+            .await
+            .map_err(|error| match error {
+                WriterError::Storage(crate::StorageCause::NotImplemented) => {
+                    WriterError::ConditionalPutUnsupported
+                }
+                error => error,
+            })?;
+        check_conditional_put(config, store, &own[0], write_contract(&identity)).await?;
         if tokio::time::Instant::now() >= deadline {
             return Err(WriterError::StorageUnavailable);
         }
@@ -247,6 +259,29 @@ async fn clear_to_create(
     Ok(ClearToCreate::Sidecars(debris))
 }
 
+/// Refuses an S3 store that ignores a condition of a PUT, on which the lease and the
+/// head rely, with the object at `path`, which was just put as `bytes`. Local storage
+/// implements both conditions itself.
+pub(super) async fn check_conditional_put(
+    config: &Config,
+    store: &dyn ObjectStore,
+    path: &Path,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    if !matches!(
+        config.storage.backend(),
+        Some(fyrr_core::config::StorageBackend::S3 { .. })
+    ) {
+        return Ok(());
+    }
+    match fyrr_storage::probe_conditional_put(store, path, bytes.into()).await {
+        Err(object_store::Error::NotSupported { .. }) => {
+            Err(WriterError::ConditionalPutUnsupported)
+        }
+        result => Ok(result?),
+    }
+}
+
 /// Writes generation 1 of the identity and policy of a new namespace, and
 /// returns its head with no content: the head becomes visible, and the
 /// namespace exists, only when the caller writes `head.json`.
@@ -260,13 +295,18 @@ pub(super) async fn new_head(
     let mut incarnation = [0; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut incarnation)
         .map_err(|_| WriterError::RuntimeUnavailable)?;
+    // Side by side: the round trip this saves is the one a creation checks the store in.
+    let (identity_pointer, policy_pointer) = tokio::join!(
+        crate::prepare::put_generation(store, root, "identity", 1, identity),
+        crate::prepare::put_generation(store, root, "policy", 1, policy),
+    );
     Ok(ServingHead {
         schema_version: PUBLICATION_CONTRACT_VERSION,
         writes: None,
         namespace: config.namespace.name.clone(),
         content: None,
-        identity: crate::prepare::put_generation(store, root, "identity", 1, identity).await?,
-        policy: crate::prepare::put_generation(store, root, "policy", 1, policy).await?,
+        identity: identity_pointer?,
+        policy: policy_pointer?,
         recovering: identity.closed().is_some(),
         lease: None,
         rejected_envelope_ids: Vec::new(),
@@ -1286,12 +1326,51 @@ pub(super) async fn clear_listings(
     Ok(true)
 }
 
-/// The configured policy, when it differs from the one published.
+/// Whether `config` synchronizes `source`, which is still served by the reader list
+/// published while it was `fixed`.
+pub(crate) fn listed(config: &Config, policy: &PolicyArtifact, source: &str) -> bool {
+    policy.fixed_grants.contains_key(source)
+        && config
+            .sources
+            .iter()
+            .any(|s| s.id == source && s.permissions == fyrr_core::config::PermissionsMode::Sync)
+}
+
+/// The [`listed`] sources whose list ends in the commit of `envelopes`, which hold a
+/// whole read of their permissions, each with the documents it names. Content that waits
+/// behind an `open` rejection of the source may be older than that read: the list stays,
+/// and the next read is whole again.
+pub(super) fn ended_lists(
+    config: &Config,
+    policy: &PolicyArtifact,
+    envelopes: &[PreparedEnvelope],
+    open: &[String],
+) -> BTreeMap<String, BTreeSet<String>> {
+    if !(config.sources.iter()).any(|source| listed(config, policy, &source.id)) {
+        return BTreeMap::new();
+    }
+    let blocked = blocked_sources(open, policy);
+    let mut ended = crate::membership::whole_permission_reads(envelopes);
+    ended.retain(|source, _| listed(config, policy, source) && !blocked.contains(source));
+    ended
+}
+
+/// The configured policy, when it differs from the one published. A source that
+/// `config` does not hold as `fixed` keeps the reader list published for it: its
+/// rows state only the readers they were indexed with. The list goes when the
+/// source is retired, or with those of `ended` ([`ended_lists`]).
 pub(super) fn configured_policy(
     config: &Config,
     current_policy: &PolicyArtifact,
+    ended: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Option<PolicyArtifact>> {
-    let source_grants = fixed_grants(config)?;
+    let mut source_grants = fixed_grants(config)?;
+    for (source, readers) in &current_policy.fixed_grants {
+        if !current_policy.retired_sources.contains_key(source) && !ended.contains_key(source) {
+            let kept = source_grants.entry(source.clone());
+            kept.or_insert_with(|| readers.clone());
+        }
+    }
     if current_policy.fixed_grants == source_grants {
         return Ok(None);
     }
@@ -1307,11 +1386,13 @@ pub(super) async fn refresh_policy(
     head: &mut ServingHead,
     current_policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
+    ended: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(bool, bool)> {
     let acl_changed = envelopes
         .iter()
         .any(|e| matches!(&e.payload,EnvelopePayload::Permissions(p) if !p.documents.is_empty()));
-    let policy_changed = if let Some(mut policy) = configured_policy(config, current_policy)? {
+    let policy_changed = if let Some(mut policy) = configured_policy(config, current_policy, ended)?
+    {
         policy.generation = head
             .policy
             .generation
@@ -2383,7 +2464,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let mut other = settings;
-        other.embedding.dimensions = 256;
+        other.embedding.as_mut().unwrap().dimensions = 256;
         assert_eq!(
             create_in(&config, mem.as_ref(), &ns, other)
                 .await

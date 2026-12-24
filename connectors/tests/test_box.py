@@ -195,11 +195,7 @@ def test_document_extraction(box, monkeypatch):
 
 
 def test_download_origin(box, monkeypatch):
-    run, _, bodies, _, settings, _ = box
-    with monkeypatch.context() as patch:
-        patch.setitem(settings, "api_endpoint", "http://box.invalid")
-        with pytest.raises(ValueError, match="invalid_api_endpoint"):
-            run()
+    run, _, bodies, _, _, _ = box
     signed = "https://dl.boxcloud.com/opaque?sig=test"
     requests = []
     original = _http.session

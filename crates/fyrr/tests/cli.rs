@@ -298,7 +298,6 @@ fn config_show_reports_api_key_secret_issues() {
     );
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn reader_commands_require_configuration() {
     for args in [
@@ -318,6 +317,28 @@ fn reader_commands_require_configuration() {
             "{args:?}: {stderr}"
         );
     }
+    let missing_key = temp_config(
+        "missing-hashing-key",
+        "[namespace]\nname='notes'\n[storage]\nuri='file:///unused'\n[identity]\nstdio_user='me'\n",
+    );
+    let output = fyrr(
+        &[
+            "--config",
+            &config_arg(&missing_key),
+            "reader",
+            "search",
+            SENTINEL,
+        ],
+        false,
+    );
+    let (_, stderr) = text(&output);
+    assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stderr}");
+    assert!(
+        stderr.contains("error: configuration_invalid")
+            && stderr.contains("identity.hashing_key")
+            && stderr.contains("FYRR_IDENTITY_KEY"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -665,6 +686,21 @@ mod providers {
                 "sources[0].permissions",
                 "the provider supports only these connection types: fixed",
             ),
+            (
+                "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"fixed\"\nreaders = [\"grp:x\"]\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nowners = []\n".to_owned(),
+                "sources[0].scope.owners",
+                "required with permissions = \"fixed\"",
+            ),
+            (
+                "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nshared_with_me = true\n".to_owned(),
+                "sources[0].settings.admin_email",
+                "required with permissions = \"sync\"",
+            ),
+            (
+                "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nshared_with_me = true\n".to_owned(),
+                "sources[0].scope.shared_with_me",
+                "works only with permissions = \"fixed\"",
+            ),
         ] {
             let path_file = sandbox.input("fyrr.toml", &config_with(&extra));
             let output = fyrr(&["--config", &config_arg(&path_file), "config", "check", "--no-env"], false);
@@ -672,6 +708,71 @@ mod providers {
             assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stderr}");
             assert!(stderr.contains(&format!("error: {path}: {message}")), "{path}: {stderr}");
         }
+        // A directory finds nobody in a source whose people fyrr never reads, and a source
+        // whose rights fyrr never reads keeps the readers of the time when it was `fixed`.
+        let directory = "[identity.directory]\nprovider = \"snapshot\"\nsnapshot_file = \"/etc/fyrr/directory.json\"\n";
+        let members = "members = \"30m\"\n";
+        let unset = Some("intervals.members: not set");
+        let kept = Some("permissions: its connector reads no permissions");
+        for (provider, directory, members, expected) in [
+            ("sentinel-docs", directory, "", unset),
+            ("sentinel-docs", directory, members, None),
+            ("sentinel-docs", "", "", None),
+            ("incremental-content-only", "", "", kept),
+        ] {
+            let path = sandbox.input("fyrr.toml", &config_with(&format!(
+                "{directory}\n[[sources]]\nid = \"x\"\ntype = \"{provider}\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n{members}[sources.scope]\nfixture = \"{}\"\n",
+                fixture.display()
+            )));
+            let output = fyrr(
+                &[
+                    "--config",
+                    &config_arg(&path),
+                    "config",
+                    "check",
+                    "--no-env",
+                ],
+                false,
+            );
+            let (_, stderr) = text(&output);
+            assert!(output.status.success(), "{stderr}");
+            for warning in [unset, kept].into_iter().flatten() {
+                assert_eq!(
+                    stderr.contains(&format!("warning: sources[0].{warning}")),
+                    expected == Some(warning),
+                    "{provider} {directory}{members}: {stderr}"
+                );
+            }
+        }
+        // A path that is a symlink stays valid; the warning says where it leads.
+        let target = sandbox.output().join("žluťoučký docs");
+        std::fs::create_dir(&target).unwrap();
+        let link = sandbox.output().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let local = format!(
+            "\n[[sources]]\nid = \"x\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:x\"]\n[sources.scope]\npaths = [\"{}\", \"{}/\"]\n",
+            target.display(),
+            link.display()
+        );
+        let path = sandbox.input("fyrr.toml", &config_with(&local));
+        let output = fyrr(
+            &[
+                "--config",
+                &config_arg(&path),
+                "config",
+                "check",
+                "--no-env",
+            ],
+            false,
+        );
+        let (_, stderr) = text(&output);
+        assert!(output.status.success(), "{stderr}");
+        let warning = format!(
+            "warning: sources[0].scope.paths[1]: is a symlink: the source reads {:?}\n",
+            target.canonicalize().unwrap()
+        );
+        assert!(stderr.contains(&warning), "{stderr}");
+        assert_eq!(stderr.matches("is a symlink").count(), 1, "{stderr}");
     }
 
     #[test]
@@ -826,7 +927,11 @@ mod providers {
             ("die", "the provider failed"),
             ("abort", "the provider failed"),
             ("exit", "the provider failed"),
-            ("raise", "the provider failed"),
+            ("raise", "the provider failed\n"),
+            (
+                "raise-code",
+                "the provider failed: github_rate_wait_budget\n",
+            ),
         ];
         let mut config = String::new();
         for (mode, _) in modes {
@@ -1620,6 +1725,103 @@ fn a_local_root_written_before_0_2_0_is_refused_by_name() {
         assert!(
             stderr.contains(".fyrr-storage.lock") && stderr.contains("v0.2.0"),
             "{stderr}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The commands name what is wrong with the file or the storage directory: a
+/// fixed setting that differs, a directory open to others, a missing hashing key.
+#[test]
+#[cfg(feature = "writer")]
+fn a_command_names_the_setting_or_directory_that_is_wrong() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = common::target_tmp().join(format!("named here {}", std::process::id()));
+    let uri = format!("file://{}", root.display()).replace(' ', "%20");
+    // The reader fails at the listener if it gets that far, and never serves.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let configured = |name: &str, settings: &str| {
+        let text = format!(
+            "[storage]\nuri='{uri}'\n[identity]\nstdio_user='me'\nstdio_readers=['usr:me']\nhashing_key={{env='FYRR_IDENTITY_KEY'}}\n[[identity.api_keys]]\nname='agent'\nkey={{env='FYRR_TEST_API_KEY'}}\nreaders=['usr:me']\n[reader.http]\nlisten='{}'\npublic_url='http://127.0.0.1/mcp'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n{settings}",
+            taken.local_addr().unwrap()
+        );
+        config_arg(&temp_config(name, &text))
+    };
+    let run = |config: &str, key: Option<&str>, args: &[&str]| {
+        let mut command = common::fyrr();
+        command.env_remove("FYRR_IDENTITY_KEY");
+        command.envs(key.map(|key| ("FYRR_IDENTITY_KEY", key.repeat(32))));
+        let output = command
+            .args(["--config", config])
+            .args(args)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&output);
+        (output.status.code(), stdout, stderr)
+    };
+    let created = configured(
+        "named-created",
+        "model='m'\ndimensions=1024\n[namespace]\nname='notes'\n",
+    );
+    let differs = configured(
+        "named-differs",
+        "model='other'\ndimensions=1024\n[namespace]\nname='notes'\n[namespace.analyzer]\nlanguage='german'\n[namespace.attributes]\nstock='int'\n[namespace.rerank]\nendpoint='http://127.0.0.1:9/v1/rerank'\nmodel='r'\ncandidates=50\nweight=0.5\ndeadline='1s'\nspend_limit_microusd=100\nmax_call_cost_microusd=10\n",
+    );
+    let (code, stdout, stderr) = run(&created, Some("ab"), &["writer", "namespace", "create"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let fixed = [
+        "embedding.model",
+        "namespace.analyzer.language",
+        "namespace.attributes.stock",
+        "namespace.rerank",
+    ];
+    for args in [&["writer", "status"][..], &["writer", "commit"]] {
+        let (code, stdout, stderr) = run(&created, Some("ab"), args);
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        assert!(
+            !format!("{stdout}{stderr}").contains("fixed"),
+            "{stdout}{stderr}"
+        );
+        let (code, stdout, stderr) = run(&differs, Some("ab"), args);
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let mut named: Vec<&str> = report["fixed_settings_differ"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{stdout}"))
+            .iter()
+            .map(|path| path.as_str().unwrap())
+            .collect();
+        named.sort_unstable();
+        assert_eq!(named, fixed, "{args:?}");
+        for path in fixed {
+            assert!(stderr.contains(&format!("warning: {path}: ")), "{stderr}");
+        }
+        if args[1] == "status" {
+            assert_eq!(
+                report["warnings"],
+                serde_json::json!(["fixed_settings_differ"])
+            );
+            // DuckDB takes the address as it is written, percent signs included.
+            let dataset = root.join("namespaces/notes/dataset.lance");
+            assert_eq!(report["lance_dataset"], dataset.to_str().unwrap());
+        }
+    }
+
+    let (code, stdout, stderr) = run(&created, None, &["reader", "serve"]);
+    assert_eq!(code, Some(78), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("identity.hashing_key") && stderr.contains("FYRR_IDENTITY_KEY"),
+        "{stderr}"
+    );
+
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for args in [&["writer", "status"][..], &["reader", "check"]] {
+        let (code, stdout, stderr) = run(&created, Some("ab"), args);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert!(stderr.contains("error: storage_unavailable"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("{root:?}")) && stderr.contains("chmod 700"),
+            "{args:?}: {stderr}"
         );
     }
     std::fs::remove_dir_all(root).unwrap();

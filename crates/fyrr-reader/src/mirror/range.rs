@@ -29,10 +29,7 @@
 //! are evicted and swept with their stem. A complete `.blob` of the same
 //! object, written by `prewarm` or a whole read, supersedes them.
 use super::*;
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared as SharedFuture, WeakShared},
-};
+use crate::shared::{Shared as SharedFuture, WeakShared};
 use std::os::unix::fs::FileExt;
 
 pub(super) const PAGE: u64 = 4096;
@@ -177,7 +174,7 @@ impl FetchError {
 }
 
 type InFlightOutcome = std::result::Result<Arc<FetchedRun>, FetchError>;
-type SharedPageFetch = SharedFuture<BoxFuture<'static, InFlightOutcome>>;
+type SharedPageFetch = SharedFuture<InFlightOutcome>;
 
 /// An in-flight remote page run tracked per blob so concurrent cold misses
 /// of the same publication coalesce without outliving their last caller.
@@ -187,7 +184,7 @@ pub(super) struct InFlightRun {
     end: u64,
     size: u64,
     digest: Option<String>,
-    result: WeakShared<BoxFuture<'static, InFlightOutcome>>,
+    result: WeakShared<InFlightOutcome>,
 }
 impl std::fmt::Debug for InFlightRun {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -634,7 +631,7 @@ impl MirrorStore {
             id,
             removed: false,
         };
-        async move {
+        SharedFuture::new(Box::pin(async move {
             let outcome = async {
                 let _permit = semaphore
                     .acquire_owned()
@@ -650,16 +647,15 @@ impl MirrorStore {
                     return Err(FetchError::failure());
                 }
                 let header_tag = HeaderTag::from_raw(&raw_tag);
+                let run = fetched.bytes.len() as u64;
                 let pages = match pages {
-                    Some(existing) => {
-                        if existing.tag != header_tag {
-                            mirror.drop_pages(&blob).await;
-                            return Err(FetchError::failure());
-                        }
-                        Some(existing)
+                    Some(existing) if existing.tag != header_tag => {
+                        mirror.drop_pages(&blob).await;
+                        return Err(FetchError::failure());
                     }
-                    None => mirror
-                        .create_pages(&blob, size, &header_tag)
+                    Some(existing) if mirror.disk_fits(run) => Some(existing),
+                    _ => mirror
+                        .pages_with_room(&blob, size, &header_tag, run)
                         .await
                         .map_err(|_| FetchError::failure())?
                         .map(Arc::new),
@@ -668,12 +664,19 @@ impl MirrorStore {
                     let store_mirror = mirror.clone();
                     let store_blob = blob.clone();
                     let to_store = fetched.clone();
-                    tokio::task::spawn_blocking(move || {
-                        store_mirror.store_pages(&store_blob, &pages, &to_store)
+                    let kept = tokio::task::spawn_blocking(move || {
+                        store_mirror
+                            .store_pages(&store_blob, &pages, &to_store)
+                            .is_ok()
+                            && store_mirror.disk_fits(0)
                     })
                     .await
-                    .map_err(|_| FetchError::failure())?
                     .map_err(|_| FetchError::failure())?;
+                    // Runs stored at once each saw the same room: together
+                    // they may have filled the disk. The bytes are at hand.
+                    if !kept {
+                        mirror.drop_pages(&blob).await;
+                    }
                 }
                 Ok(Arc::new(FetchedRun {
                     first: fetched.first,
@@ -688,9 +691,7 @@ impl MirrorStore {
             // reused and subsequent readers see stored pages on disk.
             guard.remove();
             outcome
-        }
-        .boxed()
-        .shared()
+        }))
     }
     /// Answers `range` of a `data/` or `_indices/` object of `size` bytes from its pages,
     /// fetching the missing ones. File I/O and hashing run on the blocking pool.
@@ -866,7 +867,7 @@ impl MirrorStore {
                             counters.clone(),
                             semaphore.clone(),
                         );
-                        let weak = shared.downgrade().expect("unpolled page fetch future");
+                        let weak = shared.downgrade();
                         active.push(InFlightRun {
                             id,
                             first: run.0,
@@ -1006,6 +1007,10 @@ impl MirrorStore {
         if !Self::pages_still_linked(blob, pages) {
             return Ok(());
         }
+        #[cfg(test)]
+        if self.shared.test.write_fails.load(Ordering::Relaxed) {
+            return Err(Self::failure());
+        }
         // The run's pages with one write, then their entries with one: no
         // entry is written before its page.
         pages
@@ -1027,16 +1032,18 @@ impl MirrorStore {
         self.mark_verified(blob, pages, &(f.first..f.end).collect::<Vec<_>>());
         Ok(())
     }
-    /// Creates the stem's files inside the byte budget, or returns `None` when
-    /// they do not fit or the complete file exists (the read is then served
-    /// without keeping its pages). Creation holds the global locks, so a map
-    /// without a valid header seen here was left by a dead creator and is
+    /// The stem's files with room for a run of `run` bytes, created inside the
+    /// byte budget if there are none, or `None` when they or the run do not
+    /// fit, the disk refuses them or the complete file exists (the read is
+    /// then served without keeping its pages). It holds the global locks, so a
+    /// map without a valid header seen here was left by a dead creator and is
     /// replaced.
-    async fn create_pages(
+    async fn pages_with_room(
         &self,
         blob: &std::path::Path,
         size: u64,
         tag: &HeaderTag,
+        run: u64,
     ) -> Result<Option<Pages>> {
         let generation = fyrr_storage::random_tag()
             .map_err(|_| Self::failure())?
@@ -1058,11 +1065,19 @@ impl MirrorStore {
                 self.remove_pages(blob).map_err(|_| Self::failure())?;
                 return Err(Self::failure());
             }
-            return Ok(Some(pages));
+            let (_locked, room) = self.room(locked, 0, run, true).await?;
+            return Ok(room.then_some(pages));
         }
         self.remove_pages(blob).map_err(|_| Self::failure())?;
+        // The file counts at its length; of it only the run is written now.
+        let map_len = Self::map_len(size);
         let (_locked, room) = self
-            .room(locked, size.saturating_add(Self::map_len(size)), true)
+            .room(
+                locked,
+                size.saturating_add(map_len),
+                run.saturating_add(map_len),
+                true,
+            )
             .await?;
         if !room {
             return Ok(None);
@@ -1078,10 +1093,15 @@ impl MirrorStore {
             file.set_len(len)?;
             Ok(file)
         };
-        let sparse = create(&blob.with_extension("sparse"), size).map_err(|_| Self::failure())?;
-        let map = create(&blob.with_extension("map"), Self::map_len(size))
-            .map_err(|_| Self::failure())?;
-        map.write_all_at(&header, 0).map_err(|_| Self::failure())?;
+        let created = create(&blob.with_extension("sparse"), size).and_then(|sparse| {
+            let map = create(&blob.with_extension("map"), map_len)?;
+            map.write_all_at(&header, 0)?;
+            Ok((sparse, map))
+        });
+        let Ok((sparse, map)) = created else {
+            self.remove_pages(blob).map_err(|_| Self::failure())?;
+            return Ok(None);
+        };
         Ok(Some(Pages {
             sparse,
             map,

@@ -1,7 +1,7 @@
 """One Azure DevOps project and one explicit resource selection."""
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 _ID = "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
 
@@ -15,7 +15,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Trusted Azure DevOps HTTPS origin",
         default="https://dev.azure.com",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
     personal_access_token: Secret = secret(description="Read-only Azure DevOps PAT")
 

@@ -130,14 +130,15 @@ fn a_namespace_is_its_policy_over_the_process() {
 
     // The policy records no reranker: the file's is not used.
     let stored = new(&reranking, settings.clone()).unwrap();
-    assert_eq!(stored.embedding().identity(), settings.embedding);
+    assert_eq!(Some(stored.embedding().identity()), settings.embedding);
     assert_eq!(stored.rerank(), None);
 
-    settings.embedding.model = "policy-model".into();
-    settings.embedding.dimensions = 512;
-    settings.embedding.settings.send_dimensions = true;
-    settings.embedding.settings.roles.document.input_type = Some("passage".into());
-    settings.embedding.settings.roles.query.prefix = Some("query: ".into());
+    let embedding = settings.embedding.as_mut().unwrap();
+    embedding.model = "policy-model".into();
+    embedding.dimensions = 512;
+    embedding.settings.send_dimensions = true;
+    embedding.settings.roles.document.input_type = Some("passage".into());
+    embedding.settings.roles.query.prefix = Some("query: ".into());
     let mut rerank = reranking.namespace.rerank.clone().unwrap();
     rerank.settings.model = "policy-rerank".into();
     settings.rerank = Some(rerank.settings.clone());
@@ -150,9 +151,10 @@ fn a_namespace_is_its_policy_over_the_process() {
     assert_eq!(&old.namespace.settings, &settings.namespace);
     assert_eq!(namespace.embedding(), &old.embedding);
     let profile = namespace.embedding().identity();
-    assert_eq!(profile.model, settings.embedding.model);
-    assert_eq!(profile.dimensions, settings.embedding.dimensions);
-    assert_eq!(profile.settings, settings.embedding.settings);
+    let embedding = settings.embedding.as_ref().unwrap();
+    assert_eq!(profile.model, embedding.model);
+    assert_eq!(profile.dimensions, embedding.dimensions);
+    assert_eq!(profile.settings, embedding.settings);
     assert_eq!(namespace.embedding().endpoint, reranking.embedding.endpoint);
     assert_eq!(namespace.rerank(), Some(&rerank));
     assert_eq!(old.namespace.rerank, Some(rerank));
@@ -847,6 +849,14 @@ fn storage_rules_and_options() {
     assert!(
         !map.contains_key("aws_server_side_encryption") && !map.contains_key("aws_sse_kms_key_id")
     );
+    // Only the reader's stores end a silent read, unless the operator says when.
+    let secrets = [("FYRR_TEST_KEY", "key-id"), ("FYRR_TEST_SECRET", SENTINEL)];
+    let storage = &loaded.config.storage;
+    let mut reader = storage.reader_options(&env(&secrets)).unwrap().into_map();
+    assert_eq!(reader.remove("aws_read_timeout").as_deref(), Some("5s"));
+    assert_eq!(reader, map);
+    let set = [secrets[0], secrets[1], ("AWS_READ_TIMEOUT", "20s")];
+    assert_eq!(storage.reader_options(&env(&set)).unwrap().into_map(), map);
 }
 
 #[test]
@@ -899,7 +909,7 @@ fn local_storage_takes_a_canonical_file_uri_and_no_s3_keys() {
             loaded.config.storage.backend(),
             Some(StorageBackend::Local { root: root.into() })
         );
-        let options = loaded.config.storage.object_store_options(&env(&[]));
+        let options = loaded.config.storage.reader_options(&env(&[]));
         assert!(options.expect("no secrets").into_map().is_empty());
     }
     for uri in [
@@ -1235,6 +1245,22 @@ fn http_without_a_login_method_stays_valid_for_the_writer_and_the_check_warns() 
     );
     assert!(loaded.config.http_authentication_missing());
     assert!(!loaded.config.reader.http.as_ref().unwrap().public_read);
+    let effective = serde_json::to_value(&loaded.config.reader.http).unwrap();
+    assert_eq!(effective["user_requests_per_minute"], 120);
+    assert!(effective.get("group_requests_per_minute").is_none());
+    assert_error(&format!("{http}group_requests_per_minute=0"), "reader.http");
+    for limit in ["user_requests_per_minute", "group_requests_per_minute"] {
+        let raised = parse(&format!("{MINIMAL}{http}{limit}=5000")).unwrap();
+        assert_eq!(
+            raised
+                .config
+                .reader
+                .http
+                .unwrap()
+                .reader_requests_per_minute(),
+            5000
+        );
+    }
     let public = parse(&format!("{MINIMAL}{http}public_read=true\n")).unwrap();
     assert!(errors(&public).is_empty());
     assert!(!public.config.http_authentication_missing());

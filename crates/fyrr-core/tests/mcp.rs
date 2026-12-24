@@ -567,6 +567,14 @@ fn examples_round_trip_and_match_tool_schemas() {
     round_trip::<AggregateOutput>("aggregate-output.json", &aggregate["outputSchema"]);
     round_trip::<QueryRequest>("query-body.json", &published("query"));
     round_trip::<RecallRequest>("recall-body.json", &published("recall"));
+    // The offsets of the example hit, and of its window, are those of its text.
+    let example = |file: &str| common::read_json(&format!("fixtures/mcp/examples/{file}"));
+    let excerpt = &example("search-output.json")["hits"][0]["excerpt"];
+    let end = excerpt["text"].as_str().unwrap().chars().count();
+    assert_eq!(excerpt["end"], end);
+    for file in ["fetch-input-window.json", "fetch-output.json"] {
+        assert_eq!(example(file)["window"]["end"], end, "{file}");
+    }
     // Each example input is a call the reader serves.
     for (name, file) in INPUT_EXAMPLES {
         let text = common::read(&format!("fixtures/mcp/examples/{file}"));

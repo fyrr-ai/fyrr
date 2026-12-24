@@ -46,7 +46,7 @@ class QueryRequest(TypedDict):
     output: NotRequired[OutputMode | None]
     """Text per hit; default excerpt."""
     order: NotRequired[SearchOrder | None]
-    """Default relevance; updated_at sorts newest first, null dates last."""
+    """Default relevance; updated_at sorts newest first, null dates last. With query or a vector it sorts only the `limit` most relevant hits, so newer matches can be missing; without them it lists the newest documents."""
     order_by: NotRequired[list[OrderKey] | None]
     """Listing order without query or queries, instead of order: 1-4 keys, the first most significant.
     Nulls sort first ascending and last descending; ties are broken by the document key.
@@ -473,7 +473,7 @@ class NamespaceSettings(TypedDict):
     created; every reader and writer afterwards takes them from the namespace's
     policy artifact, which each content manifest pins.
     """
-    embedding: EmbeddingIdentity
+    embedding: EmbeddingIdentity | None
     rerank: NotRequired[RerankSettings | None]
     retrieval: RetrievalConfig
     """Fusion weight and output bounds."""
@@ -788,7 +788,7 @@ class FetchOutput(TypedDict):
     documents: list[FetchedDocument]
     next_cursor: str | None
     document_changed: bool
-    """Single-lookup window status; list requests report status on each document."""
+    """Whether the text of a window changed; for a list, of any document of this page."""
     window: ServedWindow | None
     """Codepoint range served for a window, after the content limit."""
     metadata: ResponseMetadata

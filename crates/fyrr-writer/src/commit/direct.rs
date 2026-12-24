@@ -574,6 +574,7 @@ pub(crate) async fn direct_with(
         return Ok(Tick {
             published: false,
             maintenance: Due::default(),
+            settings: None,
         });
     }
     let since = asked
@@ -653,7 +654,15 @@ async fn settle(
                 write.answer(Err(refused));
             }
         };
-        if !ApiError::from(error).retryable() || error == WriterError::PublicationSequenceOverflow {
+        // The file is only read again when the next write comes: none waits for its repair.
+        let file = matches!(
+            error,
+            WriterError::ConfigurationInvalid | WriterError::ConfigurationChanged
+        );
+        if file
+            || !ApiError::from(error).retryable()
+            || error == WriterError::PublicationSequenceOverflow
+        {
             // The head of an earlier try may hold one that is still taken.
             refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
                 true => ApiError::OUTCOME_UNKNOWN,
@@ -814,6 +823,7 @@ async fn publish_groups(
     Ok(Tick {
         published: lease.publications().await != before,
         maintenance,
+        settings: None,
     })
 }
 
@@ -1693,6 +1703,40 @@ pub(crate) mod tests {
             assert_eq!(answer.try_recv().unwrap().unwrap_err(), expected);
             assert!(queue.waiting.is_empty());
         }
+
+        // A put answered `501` leaves the write in the queue, as any storage failure.
+        let answered = fyrr_storage::hooked::Hooked::new(namespace_store(&config).unwrap().0)
+            .on_put(|_, _, _, _| async {
+                Err(object_store::Error::NotImplemented {
+                    operation: "conditional PUT".into(),
+                    implementer: "fixture".into(),
+                })
+            });
+        let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        let error =
+            crate::prepare::put_generation(&answered, &Path::from("ns"), "policy", 1, &policy)
+                .await
+                .unwrap_err();
+        let (writes, mut queue) = Queue::new();
+        let (w, mut answer) = write(&config, "inc-1");
+        assert!(writes.send(w).is_ok());
+        queue.take_in();
+        let name = &config.namespace.name;
+        let _ = settle(
+            &config,
+            name,
+            &mut queue,
+            Vec::new(),
+            None,
+            false,
+            Err(error),
+        )
+        .await;
+        assert!(answer.try_recv().is_err(), "{error:?}");
+        assert_eq!(queue.waiting.len(), 1);
 
         // Remove head.json: missing head still maps to `namespace_changed`.
         std::fs::remove_file(root.join("namespaces/settle-fail-fast/head.json")).unwrap();

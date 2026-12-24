@@ -3,7 +3,8 @@
 `fyrr_connectors.host` serves these functions to fyrr's worker over a socket.
 Content rows leave as Arrow record batches (the host sends them as Arrow IPC
 streams); other batches use JSON. Provider failures use closed diagnostics,
-without exception text or values.
+without exception text or values: of an error's text only a code of
+`failure_codes.txt` leaves, which the bundled connectors raise.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import os
 import traceback
 from collections.abc import Generator, Mapping
 from importlib import import_module, metadata
+from importlib.resources import files
 from typing import TYPE_CHECKING, Any
 
 from .arrow import rows_to_json
@@ -36,6 +38,8 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 _SDK_DIR = os.path.dirname(os.path.abspath(__file__))
+#: fyrr is built with the same list and drops any other code.
+FAILURE_CODES = frozenset(files(__package__).joinpath("failure_codes.txt").read_text().split())
 _BATCH_TYPES: dict[SyncKind, type] = {
     SyncKind.CONTENT: ContentBatch,
     SyncKind.PERMISSIONS: PermissionBatch,
@@ -48,9 +52,16 @@ class ProviderFailure(Exception):
     """A provider failed; `args[0]` is a value-free JSON description."""
 
 
+def failure_code(error: BaseException) -> str | None:
+    args = error.args
+    code = args[0] if len(args) == 1 else None
+    return code if type(code) is str and code in FAILURE_CODES else None
+
+
 def describe(error: BaseException) -> dict[str, Any]:
     """Exception type and the last code locations, without the message (or,
-    for the SDK's own violations, with its value-free message)."""
+    for the SDK's own violations, with its value-free message). An error whose
+    whole message is one of `FAILURE_CODES` is described by that code too."""
     frames = traceback.extract_tb(error.__traceback__)
     kind = type(error)
     described: dict[str, Any] = {
@@ -65,6 +76,8 @@ def describe(error: BaseException) -> dict[str, Any]:
     )
     if isinstance(error, ContractViolation | ConfigError) and raised_by_sdk:
         described["message"] = str(error)
+    if code := failure_code(error):
+        described["code"] = code
     return described
 
 
@@ -108,7 +121,10 @@ def discover(name: str | None = None) -> str:
             continue
         try:
             record["info"] = json.loads(json.dumps(entry.load()()))
-        except Exception:
+        except Exception as error:
+            if name is not None:
+                # As in run(), the host reports a single provider's failure separately.
+                raise ProviderFailure(json.dumps(describe(error))) from None
             record["error"] = {"type": "provider_failure"}
         providers.append(record)
     return json.dumps({"sdk_version": sdk_version(), "providers": providers})

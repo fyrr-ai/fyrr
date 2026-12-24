@@ -17,10 +17,11 @@ pub(super) fn format_error(
 /// The tool error of `code`, and of the member of the arguments that failed
 /// when `invalid_argument` names one.
 pub(super) fn tool_error(code: ReaderError, member: Option<&Member>) -> CallToolResult {
+    let message = code.tool_message().into();
     let code = code.mcp_code();
     CallToolResult::structured_error(json!(ToolError {
         code,
-        message: code.meaning().into(),
+        message,
         retryable: code.retryable(),
         member: member.map(|member| member.as_str().to_owned()),
     }))
@@ -172,9 +173,16 @@ impl ServerHandler for McpService {
             fyrr_core::config::McpFormat::Compact => &TOOLS_COMPACT,
             fyrr_core::config::McpFormat::Chatgpt => &TOOLS_CHATGPT,
         };
-        tools
+        let mut list = tools
             .clone()
-            .ok_or_else(|| rmcp::ErrorData::internal_error("storage_unavailable", None))
+            .ok_or_else(|| rmcp::ErrorData::internal_error("storage_unavailable", None))?;
+        if self.publication.read().await.vectorless
+            && let Some(tool) = list.tools.iter_mut().find(|t| t.name == "search")
+            && let Some(description) = &mut tool.description
+        {
+            *description = fyrr_core::mcp::keyword_description(description).into();
+        }
+        Ok(list)
     }
     async fn call_tool(
         &self,

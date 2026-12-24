@@ -70,7 +70,9 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(300);
 /// is read as a tree: a row holds a text of 16 KiB and attributes of 4 KiB each.
 pub(crate) const ROW_MAX_BYTES: usize = 1 << 20;
 const SETTINGS_MAX_BYTES: usize = 64 << 10;
-/// Requests the write API holds at once, waiting for their turn or their answer.
+/// Uploads in progress, independent of requests being prepared or committed.
+const UPLOADS: usize = 16;
+/// Complete requests waiting for their turn or their answer.
 const IN_FLIGHT: u32 = 8;
 
 /// How long a writer that stops waits for the files of refused requests to be
@@ -82,6 +84,9 @@ pub(crate) struct WriteApi {
     /// To the committer. It holds a write of each request in flight at most.
     queue: UnboundedSender<Write>,
     schema: SchemaAccess,
+    uploads: Semaphore,
+    next: tokio::sync::Mutex<()>,
+    upload_bytes: Arc<body::Budget>,
     /// All bodies in preparation together fit within the limit of one body.
     bytes: Arc<body::Budget>,
     /// The writer's bounded LRU of opened embedding caches and provider
@@ -143,6 +148,9 @@ impl WriteApi {
         Self {
             queue,
             schema: SchemaAccess { scheduler, stop },
+            uploads: Semaphore::new(UPLOADS),
+            next: tokio::sync::Mutex::new(()),
+            upload_bytes: body::Budget::new(max_body),
             bytes: body::Budget::new(max_body),
             embedding: Arc::default(),
             spent: Arc::default(),
@@ -233,7 +241,19 @@ api_errors! {
 }
 
 impl ApiError {
+    /// The answer to a request that may change something. An HTTP library
+    /// repeats one with `Retry-After` on its own, so only `busy` carries it:
+    /// after any other `503` the change may have been applied.
     pub(crate) fn response(self) -> Response {
+        self.reply(self == Self::BUSY)
+    }
+
+    /// The answer to a request that only reads, which is safe to repeat.
+    pub(crate) fn read_response(self) -> Response {
+        self.reply(self.retryable())
+    }
+
+    fn reply(self, retry_after: bool) -> Response {
         let mut reply = (
             StatusCode::from_u16(self.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(fyrr_core::http_api::ErrorBody {
@@ -242,7 +262,7 @@ impl ApiError {
             }),
         )
             .into_response();
-        if self.retryable() {
+        if retry_after {
             reply
                 .headers_mut()
                 .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
@@ -256,8 +276,8 @@ impl ApiError {
         reply
     }
 
-    /// Whether a later try may pass: what `Retry-After` asks for. A retry of
-    /// `newer_release_required` meets the same writer.
+    /// Whether a later try may pass. A retry of `newer_release_required` meets
+    /// the same writer.
     pub(crate) fn retryable(self) -> bool {
         self.0 == 503
             && !matches!(
@@ -279,6 +299,7 @@ impl From<WriterError> for ApiError {
             | W::AttributeRemoval
             | W::NamespaceChanged
             | W::ConditionalDeleteUnsupported
+            | W::ConditionalPutUnsupported
             | W::NamespaceNotPublished
             | W::NamespaceLayoutOld
             | W::StorageRootOld => 409,
@@ -345,7 +366,7 @@ pub(crate) mod fuzz {
 
 #[cfg(test)]
 mod api_error_tests {
-    use super::{ApiError, WriterError};
+    use super::{ApiError, Response, WriterError, header};
 
     /// Each writer code answers with main's status and code: the table main
     /// spelled out, and `503 unavailable` for any other.
@@ -364,6 +385,11 @@ mod api_error_tests {
                 W::ConditionalDeleteUnsupported,
                 409,
                 "conditional_delete_unsupported",
+            ),
+            (
+                W::ConditionalPutUnsupported,
+                409,
+                "conditional_put_unsupported",
             ),
             (W::NamespaceNotPublished, 409, "namespace_not_published"),
             (W::ApiNamespaceHasSources, 409, "namespace_not_writable"),
@@ -396,17 +422,22 @@ mod api_error_tests {
         }
     }
 
-    /// `Retry-After` on every 503 but `newer_release_required` and
-    /// `embedding_spend_limit_exceeded`.
+    /// A later try may pass after every 503 but `newer_release_required` and
+    /// `embedding_spend_limit_exceeded`. Only `busy` asks for one of a change.
     #[test]
     fn retryable_is_a_503_but_a_newer_release() {
+        let asks = |reply: Response| reply.headers().contains_key(header::RETRY_AFTER);
+        for error in [ApiError::UNAVAILABLE, ApiError::OUTCOME_UNKNOWN] {
+            assert!(!asks(error.response()) && asks(error.read_response()));
+        }
+        assert!(asks(ApiError::BUSY.response()));
         assert!(ApiError::UNAVAILABLE.retryable());
         assert!(ApiError::BUSY.retryable());
         assert!(ApiError::OUTCOME_UNKNOWN.retryable());
         assert!(!ApiError::NEWER_RELEASE_REQUIRED.retryable());
         assert!(!ApiError::EMBEDDING_SPEND_LIMIT_EXCEEDED.retryable());
         assert!(!ApiError::from(WriterError::NamespaceChanged).retryable());
-        // SCIM answers each with `503` and `Retry-After` by the same rule.
+        // SCIM answers each with `503`, and `Retry-After` when a later try may pass.
         let scim = |code| crate::scim::ScimError::from(code);
         assert!(scim(WriterError::CommitterBusy).retryable);
         assert!(scim(WriterError::HeadCasFailed).retryable);
@@ -425,6 +456,7 @@ impl From<fyrr_reader::ReaderError> for ApiError {
     fn from(error: fyrr_reader::ReaderError) -> Self {
         use fyrr_reader::ReaderError as R;
         match error {
+            R::Busy => Self::BUSY,
             R::Unauthorized => Self::UNAUTHORIZED,
             R::Forbidden => Self::FORBIDDEN,
             R::NamespaceLayoutOld => Self::NAMESPACE_LAYOUT_OLD,
@@ -469,13 +501,15 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         )
         .await?;
     let admin = grant.roles.contains(&ApiKeyRole::Admin);
-    let permit = api
-        .capacity
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::BUSY)?;
+    let permit = || {
+        api.capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::BUSY)
+    };
     let config = &config.named(namespace);
     if issue {
+        let _permit = permit()?;
         return retry::issue(config, &grant.subject).await;
     }
     let headers = request.headers();
@@ -499,9 +533,17 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     if length.is_some_and(|length| length > max) {
         return Err(ApiError::BODY_TOO_LARGE);
     }
-    let room = api.bytes.reserve(length).await;
-    let turn = api.order.arrive(&config.namespace.name);
-    let (bytes, room) = room.read(request.into_body()).await?;
+    let upload = api.uploads.try_acquire().map_err(|_| ApiError::BUSY)?;
+    let turn = api.order.upload(&config.namespace.name);
+    let (bytes, received) = api.upload_bytes.empty().read(request.into_body()).await?;
+    let permit = permit()?;
+    drop(upload);
+    // Take a turn and preparation space in the same order. Keep the upload
+    // charged until preparation takes over, even while waiting for space.
+    let next = api.next.lock().await;
+    let turn = turn.complete()?;
+    let room = api.bytes.reserve(Some(bytes.len() as u64)).await;
+    drop((next, received));
     // Parsed off the runtime; the body's bytes are gone once its rows exist.
     // The units go with the parse and come back with it: a caller that goes
     // away does not let other bodies in while this one is still in memory.
@@ -903,13 +945,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// `order.arrive` is taken on byte-room acquisition so a sibling
-    /// write waits while an earlier upload is in flight, and proceeds as soon as
-    /// the stalled upload fails or disconnects (bounded by `BODY_TIMEOUT`).
+    /// A stalled upload holds only its bytes and releases them on disconnect.
     #[tokio::test]
-    async fn a_stalled_upload_releases_order_turn_on_disconnect() {
+    async fn a_stalled_upload_does_not_hold_a_turn_and_releases_bytes_on_disconnect() {
         let (config, root, api, secret) = write_api_fixture("slow-upload").await;
-        let available = api.bytes.available();
+        let available = api.upload_bytes.available();
         let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
         let (sent_first, first_received) = tokio::sync::oneshot::channel::<()>();
         let slow_stream = futures::stream::unfold(
@@ -942,37 +982,25 @@ mod tests {
         });
         first_received.await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while api.bytes.available() == available {
+            while api.upload_bytes.available() == available {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("slow request did not start reading the body");
 
-        // A sibling write to the same namespace waits behind the earlier turn
-        // while the upload is open, then completes once the stalled body errors.
         let sibling = write_request("slow-upload", &secret, Some(2), Body::from("{}"));
-        let sibling_task = tokio::spawn({
-            let (api, config) = (api.clone(), config.clone());
-            async move { accept(&api, &config, sibling).await }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !sibling_task.is_finished(),
-            "sibling write bypassed earlier request's arrival order"
-        );
+        let result = tokio::time::timeout(Duration::from_secs(5), accept(&api, &config, sibling))
+            .await
+            .expect("sibling blocked behind an incomplete upload");
+        assert_eq!(result.err(), Some(ApiError::EMPTY_REQUEST));
         let _ = fail_tx.send(());
         let slow_err = tokio::time::timeout(Duration::from_secs(10), slow_task)
             .await
             .expect("disconnected upload did not finish")
             .unwrap();
         assert_eq!(slow_err.err(), Some(ApiError::BODY_INVALID));
-        let sibling_result = tokio::time::timeout(Duration::from_secs(10), sibling_task)
-            .await
-            .expect("sibling write remained stuck after stalled upload disconnected")
-            .unwrap();
-        assert_eq!(sibling_result.err(), Some(ApiError::EMPTY_REQUEST));
-        assert_eq!(api.bytes.available(), available);
+        assert_eq!(api.upload_bytes.available(), available);
 
         let _ = std::fs::remove_dir_all(root);
     }

@@ -9,13 +9,26 @@ import sys
 import threading
 from collections.abc import Iterator
 from typing import Any
+from urllib.error import HTTPError
 
 import pyarrow as pa
 import pytest
+import requests
 import sample_provider
+from fake_http import json_response
 
-from fyrr_connectors import Connector, ContentBatch, document_changes, host, provider_info, runtime
+from fyrr_connectors import (
+    Connector,
+    ContentBatch,
+    _http,
+    document_changes,
+    host,
+    provider_info,
+    runtime,
+)
 from fyrr_connectors._snapshot import SyncedSnapshot
+from fyrr_connectors.github.client import ApiError as GitHubError
+from fyrr_connectors.google_drive.client import ApiError as DriveError
 
 LIMITS = {"max_rows": 100, "max_bytes": 1 << 20, "document_max_bytes": 1 << 16}
 FRAME = struct.Struct(">cI")
@@ -113,6 +126,14 @@ class Noisy(Connector):
         rows = document_changes([])
         noisy = rows.replace_schema_metadata({**(rows.schema.metadata or {}), b"note": b"x" * 4096})
         yield ContentBatch(changes=noisy, cursor="1")
+
+
+class Failing(Connector):
+    error: Exception
+
+    def content(self, cursor):
+        raise self.error
+        yield
 
 
 class Plain(Connector):
@@ -245,7 +266,11 @@ def test_scan_permissions_require_revision_proofs_from_the_writer(
         served.send({**request, **flags})
         assert served.message() == {"t": "started"}
         served.send({"t": "next"})
-        assert served.message() == {"t": "failed"}
+        assert served.message() == {
+            "t": "failed",
+            "code": "revision_proofs_required",
+            "cause": "other",
+        }
 
     served.send({**request, "revisions": True, "revision_proofs": True})
     assert served.message() == {"t": "started"}
@@ -253,6 +278,107 @@ def test_scan_permissions_require_revision_proofs_from_the_writer(
     assert served.message() == {"t": "next_revisions"}
     served.send({"t": "revisions", "items": []})
     assert served.frame()[0] == b"H"
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (
+            ValueError("github_rate_wait_budget"),
+            {"code": "github_rate_wait_budget", "cause": "rate_limited"},
+        ),
+        (
+            ValueError("slack_auth_failure"),
+            {"code": "slack_auth_failure", "cause": "credential_refused"},
+        ),
+        (GitHubError(403, transient=True), {"code": "github_http_403", "cause": "rate_limited"}),
+        (GitHubError(403), {"code": "github_http_403", "cause": "permission_missing"}),
+        (DriveError(403, "userRateLimitExceeded", transient=True), {"cause": "rate_limited"}),
+        (DriveError(403, "private"), {"cause": "permission_missing"}),
+        (FileNotFoundError("private"), {"cause": "not_found"}),
+        (NotADirectoryError("private"), {"cause": "not_found"}),
+        (PermissionError("private"), {"cause": "not_readable"}),
+        *[
+            (HTTPError("private", status, "private", None, None), {"cause": cause})
+            for status, cause in [
+                (401, "credential_refused"),
+                (403, "permission_missing"),
+                (404, "not_found"),
+                (429, "rate_limited"),
+                (500, "other"),
+            ]
+        ],
+        # Only a listed code leaves: a text of the same shape may be private.
+        (ValueError("jana_novakova"), {}),
+        (ValueError("github_rate_wait_budget\n"), {}),
+        (ValueError("github_rate_wait_budget: Čtení"), {}),
+        (ValueError("github_rate_wait_budget", "private"), {}),
+        (ValueError(["github_rate_wait_budget"]), {}),
+        (ValueError(), {}),
+    ],
+)
+def test_a_failure_carries_only_a_listed_code(
+    served: Peer, monkeypatch: pytest.MonkeyPatch, error: Exception, code: dict[str, str]
+) -> None:
+    monkeypatch.setattr(Failing, "error", error, raising=False)
+    served.message()
+    start_run(served, use(monkeypatch, Failing))
+    served.send({"t": "next"})
+    assert served.message() == {"t": "failed", "cause": "other", **code}
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "retry_after", "code", "cause"),
+    [
+        (401, None, None, "http_failure", "credential_refused"),
+        (403, "insufficientPermissions", None, "http_failure", "permission_missing"),
+        (403, "insufficientPermissions", "180", "http_failure", "permission_missing"),
+        (403, "userRateLimitExceeded", None, "http_failure", "rate_limited"),
+        (403, "userRateLimitExceeded", "180", "http_failure", "rate_limited"),
+        (403, "rateLimitExceeded", None, "http_failure", "rate_limited"),
+        (404, None, None, "http_failure", "not_found"),
+        (429, None, "0", "rate_limited", "rate_limited"),
+        (500, None, None, "transient_failure", "other"),
+    ],
+)
+def test_shared_http_failures_keep_the_status_inside_the_host(
+    status, reason, retry_after, code, cause
+):
+    response = json_response(
+        requests.Request("GET", "https://private.invalid").prepare(),
+        status,
+        {"error": {"errors": [{"reason": reason}]}},
+        {"Retry-After": retry_after} if retry_after is not None else {"X-Private": "private"},
+    )
+
+    @_http.retry(_http.RetryPolicy(attempts=1), ValueError)
+    def read(response, *, _retry):
+        return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE, quota=False)
+
+    with pytest.raises(ValueError) as caught:
+        read(response)
+    assert host._failure(caught.value) == {"t": "failed", "code": code, "cause": cause}
+    assert caught.value.status == status
+
+
+def test_metadata_failures_send_only_the_cause(
+    served: Peer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable():
+        raise PermissionError("private")
+
+    monkeypatch.setattr(runtime, "_installed_providers", unavailable)
+    served.message()
+    served.send({"t": "inventory"})
+    assert served.message() == {"t": "failed", "cause": "not_readable"}
+
+    class Entry:
+        name = "private"
+        load = staticmethod(unavailable)
+
+    monkeypatch.setattr(runtime, "_installed_providers", lambda: [(Entry(), {})])
+    served.send({"t": "discover", "name": "private"})
+    assert served.message() == {"t": "failed", "cause": "not_readable"}
 
 
 def test_without_revisions_the_provider_has_no_callbacks(

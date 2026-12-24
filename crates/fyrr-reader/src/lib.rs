@@ -29,6 +29,7 @@ mod retrieval;
 mod routing;
 pub mod search;
 mod serve;
+mod shared;
 mod sync;
 mod telemetry;
 #[cfg(test)]

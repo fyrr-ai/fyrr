@@ -5,17 +5,22 @@ export const navigation = [
       [
         "quickstart.md",
         "Quickstart",
-        "Two folders, one toy model, no accounts. Ada still cannot read payroll."
+        "Index a folder of Markdown and search it from Claude Code, on one machine and without an account."
+      ],
+      [
+        "connect.md",
+        "Connect an agent",
+        "Add fyrr to Claude Code, Codex, ChatGPT or any other MCP client."
       ],
       [
         "local-cache.md",
         "Local cache with Docker Compose",
-        "Search a folder in another language. The index and model stay on your machine."
+        "Search your own notes by meaning, in any language. The index and the model stay on your machine."
       ],
       [
         "architecture.md",
         "How fyrr works",
-        "A writer, a reader and a bucket walk into a bar. Nobody brings a database."
+        "What happens between a sync and a search result, and the words the other pages use."
       ]
     ]
   ],
@@ -25,32 +30,32 @@ export const navigation = [
       [
         "guides/testing.md",
         "Test against local storage",
-        "A fyrr on a folder, in a temp directory, gone when the test ends."
+        "Start a throwaway fyrr in a temporary directory for the tests of your own code."
       ],
       [
         "guides/vector-search.md",
         "Vector search",
-        "Bring your own vectors. Pick the distance once."
+        "Store your own vectors, search them and filter the results."
       ],
       [
         "guides/full-text-search.md",
         "Full-text search",
-        "Words, stems and highlights."
+        "Find words and their forms, highlight what matched and tolerate typing errors."
       ],
       [
         "guides/hybrid-search.md",
         "Hybrid search with fusion",
-        "Two lanes, one ranking, and a thumb on the scale."
+        "Combine words and meaning in one ranking, and decide how much each counts."
       ],
       [
         "guides/permissions.md",
         "Permissions on written documents",
-        "Each row names who may read it. The rest never see it."
+        "Name the readers of each document you write, and see what everybody else gets."
       ],
       [
         "guides/bulk-loading.md",
         "Bulk loading",
-        "Batches in, a count out, and a safe retry."
+        "Send many documents in batches, and repeat a batch safely."
       ]
     ]
   ],
@@ -58,44 +63,59 @@ export const navigation = [
     "Run it",
     [
       [
-        "security.md",
-        "Security model",
-        "Strangers get no map. Not even a wrong one."
+        "deployment.md",
+        "Deployment",
+        "From a laptop to a bucket, a schedule and Kubernetes."
       ],
       [
         "http-users.md",
         "HTTP login and users",
-        "No token, no harbour. Every request shows its papers."
+        "Serve many people over HTTP, with a company login or API keys."
       ],
       [
-        "deployment.md",
-        "Deployment",
-        "Cron is a perfectly good captain."
-      ],
-      [
-        "lambda.md",
-        "AWS Lambda (experimental)",
-        "Run the reader with a private mirror per execution environment."
+        "security.md",
+        "Security model",
+        "What fyrr protects, how it decides who may read, and what it leaves to you."
       ],
       [
         "operations.md",
         "Operations",
-        "Keep the lamp lit. Roll back when the sea turns."
+        "Watch a running deployment, alert on trouble and keep its storage tidy."
+      ],
+      [
+        "blocked-sources.md",
+        "Retired and blocked sources",
+        "Stop serving a source, delete its data, or repair one that no longer publishes."
+      ],
+      [
+        "backup.md",
+        "Backup and restore",
+        "Go back to an earlier version, copy a namespace, and recover from a lost bucket."
+      ],
+      [
+        "upgrades.md",
+        "Compatibility and upgrades",
+        "What a release keeps compatible, and how to move to a new one."
+      ],
+      [
+        "duckdb.md",
+        "Query the data with DuckDB",
+        "Read the served tables with SQL, as the operator."
       ],
       [
         "storage-costs.md",
         "Storage request costs",
-        "Every request is a coin. Count them before you sail."
+        "How many object-store requests fyrr makes, and what they cost."
+      ],
+      [
+        "lambda.md",
+        "AWS Lambda (experimental)",
+        "Run the reader on demand, without a server that is always on."
       ],
       [
         "software-factory.md",
         "Software factories",
-        "A fleet with no one on deck. Every ship reads the same chart."
-      ],
-      [
-        "connect.md",
-        "Connect an agent",
-        "One line to come aboard. The chart room tells the crew where to look."
+        "Give a fleet of unattended coding agents the context behind each ticket."
       ]
     ]
   ],
@@ -103,94 +123,59 @@ export const navigation = [
     "Reference",
     [
       [
+        "cli.md",
+        "CLI",
+        "Every fyrr command, its flags and its failures."
+      ],
+      [
         "configuration.md",
         "Configuration",
-        "One TOML file. The secrets stay in the environment, where they belong."
+        "The fyrr.toml file: storage, embedding, sources and secrets."
       ],
       [
         "identity.md",
         "Identity and access",
-        "Who is aboard, and who vouches for them."
-      ],
-      [
-        "tuning.md",
-        "Tuning",
-        "Knobs for the curious. The defaults already sail."
-      ],
-      [
-        "investigations/query-10m-s3.md",
-        "Query benchmark at 10M rows on S3",
-        "Query latency, throughput, memory and recall at 10,000,000 rows on AWS S3, with the harness and runbook."
-      ],
-      [
-        "investigations/reader-memory-budget.md",
-        "Reader memory investigation",
-        "A controlled check of reader memory and retrieval behavior."
-      ],
-      [
-        "investigations/reader-query-and-fetch.md",
-        "Reader query and fetch costs",
-        "Release measurements of query latency, provider calls and document reads."
-      ],
-      [
-        "investigations/retrieval-evaluation.md",
-        "Retrieval evaluation",
-        "Measure document and passage relevance for two readers and check vector recall against exact results."
-      ],
-      [
-        "investigations/write-latency.md",
-        "Write latency investigation",
-        "How long a write takes to be answered and to be found by a strong read."
-      ],
-      [
-        "investigations/writer-handoff.md",
-        "Bounded API batch handoff",
-        "How the writer passes Arrow batches to the committer and when it falls back to staged files."
-      ],
-      [
-        "investigations/directory-pull-ordering.md",
-        "Directory pulls and write latency",
-        "Why a write can wait for Keycloak and how the writer keeps directory changes in order."
-      ],
-      [
-        "investigations/million-row-query.md",
-        "Million-row query investigation",
-        "Query latency, recall and cold-start cost at 3 million rows."
-      ],
-      [
-        "investigations/contract-load.md",
-        "Contract load investigation",
-        "What loading an identity artifact and parsing a search request cost in fyrr-core."
-      ],
-      [
-        "investigations/config-per-namespace.md",
-        "Config for the process and for one namespace",
-        "Design note: which configuration keys belong to the process and which to one namespace."
+        "The [identity] settings: people, groups, API keys and login."
       ],
       [
         "reader-writer.md",
         "Reader and writer",
-        "Two crews, two sets of limits."
+        "The [reader] and [writer] settings: memory, concurrency, schedules and maintenance."
       ],
       [
-        "cli.md",
-        "CLI",
-        "Everything fyrr --help says, with room to breathe."
+        "tuning.md",
+        "Namespace settings",
+        "The [namespace] settings: languages, attributes, vectors and indexes. Choose them before the first sync."
+      ],
+      [
+        "performance.md",
+        "Search performance and memory",
+        "Make searches faster or more exact, size the memory of a reader, and measure the result."
       ],
       [
         "mcp-tools.md",
         "MCP tools",
-        "Three tools. Your agent works out the rest."
+        "The four tools an agent calls: search, fetch, list_filters and aggregate."
       ],
       [
         "http-api.md",
         "HTTP JSON API",
-        "The same questions over plain JSON, for callers without MCP."
+        "Call fyrr from your own program: routes, roles, namespaces, errors and limits."
+      ],
+      [
+        "http-search.md",
+        "Search over HTTP",
+        "Everything a search request can ask for, and what comes back."
+      ],
+      [
+        "http-write.md",
+        "Write documents over HTTP",
+        "Add, change and delete documents, repeat a write safely, and look up its errors."
       ],
       [
         "api-reference.md",
         "API reference",
-        "Every route, who serves it, and who may call it."
+        "Every HTTP route: who serves it, which role it needs and the name of its schema."
       ],
       [
         "guarantees.md",
@@ -200,7 +185,7 @@ export const navigation = [
       [
         "limits.md",
         "Limits",
-        "Every bound in one table, checked against the code."
+        "Every fixed limit in one table."
       ]
     ]
   ],
@@ -209,63 +194,103 @@ export const navigation = [
     [
       [
         "connectors/README.md",
-        "Overview",
-        "Six harbours, and a shipyard for your own."
+        "All connectors",
+        "Add a source, and find the connector for your service."
       ],
       [
-        "connectors/local-files.md",
-        "Local files",
-        "The humblest island: a folder."
+        "connectors/access.md",
+        "Who can read synced documents",
+        "Show a source to a fixed list of readers, or take each person's rights from the source."
       ],
       [
-        "connectors/google-drive.md",
-        "Google Drive",
-        "Shared drives, and that one doc everybody can open by accident."
+        "connectors/authoring.md",
+        "Writing a provider",
+        "Write a connector of your own in Python."
       ],
       [
-        "connectors/notion.md",
-        "Notion",
-        "Pages, all the way down."
-      ],
-      [
-        "connectors/github.md",
-        "GitHub",
-        "Issues, pull requests and the README nobody updates."
-      ],
-      [
-        "connectors/slack.md",
-        "Slack",
-        "Where decisions go to be found again."
-      ],
-      [
-        "connectors/jira.md",
-        "Jira",
-        "Tickets, comments and the epic from 2019."
-      ],
-      [
-        "connectors/jira-dc.md",
-        "Jira Data Center",
-        "Project issues without a security level."
+        "connectors/airtable.md",
+        "Airtable",
+        "The fields you select from one table."
       ],
       [
         "connectors/asana.md",
         "Asana",
-        "Asana project tasks."
+        "Tasks in one project."
+      ],
+      [
+        "connectors/azure-blob.md",
+        "Azure Blob Storage",
+        "Text, PDF and Office files under one container prefix."
+      ],
+      [
+        "connectors/azure-devops.md",
+        "Azure DevOps",
+        "Work items, wiki pages or files in one project."
+      ],
+      [
+        "connectors/bitbucket.md",
+        "Bitbucket Cloud",
+        "Pull requests and comments in one repository."
+      ],
+      [
+        "connectors/bookstack.md",
+        "BookStack",
+        "Published pages in the books you select."
+      ],
+      [
+        "connectors/box.md",
+        "Box",
+        "Text, PDF and Office files in one folder."
+      ],
+      [
+        "connectors/clickup.md",
+        "ClickUp",
+        "Tasks and subtasks in one List."
+      ],
+      [
+        "connectors/coda.md",
+        "Coda",
+        "Visible pages of one document."
       ],
       [
         "connectors/confluence.md",
         "Confluence Cloud",
-        "Current pages in selected spaces."
+        "Pages in the spaces you select."
       ],
       [
         "connectors/confluence-dc.md",
         "Confluence Data Center",
-        "Rendered pages in one space."
+        "Pages in one space of your own server."
       ],
       [
-        "connectors/outline.md",
-        "Outline",
-        "Published documents in one collection."
+        "connectors/discord.md",
+        "Discord",
+        "Messages in one text channel."
+      ],
+      [
+        "connectors/discourse.md",
+        "Discourse",
+        "Public posts in the topics you select."
+      ],
+      [
+        "connectors/dropbox.md",
+        "Dropbox",
+        "Text, PDF and Office files in one folder."
+      ],
+      [
+        "connectors/dynamics-365.md",
+        "Dynamics 365",
+        "Active accounts in Dataverse."
+      ],
+      [
+        "connectors/gitbook.md",
+        "GitBook",
+        "Pages in one space."
+      ],
+      [
+        "connectors/github.md",
+        "GitHub",
+        "Issues, pull requests, docs and code from your repositories."
       ],
       [
         "connectors/gitlab.md",
@@ -273,89 +298,9 @@ export const navigation = [
         "Issues and merge requests in one project."
       ],
       [
-        "connectors/airtable.md",
-        "Airtable",
-        "Selected fields of Airtable records."
-      ],
-      [
-        "connectors/bookstack.md",
-        "BookStack",
-        "Published pages in selected books."
-      ],
-      [
-        "connectors/box.md",
-        "Box",
-        "Text and optional PDF and Office files in one folder."
-      ],
-      [
-        "connectors/onedrive.md",
-        "OneDrive",
-        "Files in one folder with optional delegated Graph access checks."
-      ],
-      [
-        "connectors/outlook.md",
-        "Outlook",
-        "Messages in one mail folder with optional delegated Graph access checks."
-      ],
-      [
-        "connectors/outlook-calendar.md",
-        "Outlook Calendar",
-        "Events in one Outlook calendar within a fixed UTC window."
-      ],
-      [
-        "connectors/sharepoint.md",
-        "SharePoint",
-        "Published modern pages and an optional document library folder."
-      ],
-      [
-        "connectors/teams.md",
-        "Microsoft Teams",
-        "Posts and replies in one channel with optional delegated Graph access checks."
-      ],
-      [
-        "connectors/onenote.md",
-        "OneNote",
-        "Pages in one section with optional delegated Graph access checks."
-      ],
-      [
-        "connectors/clickup.md",
-        "ClickUp",
-        "ClickUp tasks and subtasks in one List."
-      ],
-      [
-        "connectors/trello.md",
-        "Trello",
-        "Visible open cards on one board."
-      ],
-      [
-        "connectors/coda.md",
-        "Coda",
-        "Visible canvas pages in one document."
-      ],
-      [
-        "connectors/dropbox.md",
-        "Dropbox",
-        "Text and optional documents in one folder."
-      ],
-      [
-        "connectors/nextcloud.md",
-        "Nextcloud",
-        "Text and optional documents in one WebDAV folder."
-      ],
-      [
-        "connectors/gcs.md",
-        "Google Cloud Storage",
-        "Text and optional PDF and Office files under one object prefix."
-      ],
-      [
-        "connectors/azure-blob.md",
-        "Azure Blob Storage",
-        "Text and optional PDF and Office files under one container prefix."
-      ],
-      [
-        "connectors/gitbook.md",
-        "GitBook",
-        "Pages in one space at its active revision."
+        "connectors/gmail.md",
+        "Gmail",
+        "Messages with one label in one mailbox."
       ],
       [
         "connectors/google-calendar.md",
@@ -365,17 +310,17 @@ export const navigation = [
       [
         "connectors/google-chat.md",
         "Google Chat",
-        "Text messages in one named space with history enabled."
+        "Text messages in one named space."
       ],
       [
-        "connectors/azure-devops.md",
-        "Azure DevOps",
-        "Selected work items, wiki pages or Git files in one project."
+        "connectors/gcs.md",
+        "Google Cloud Storage",
+        "Text, PDF and Office files under one bucket prefix."
       ],
       [
-        "connectors/bitbucket.md",
-        "Bitbucket Cloud",
-        "Pull requests and published comments in one repository."
+        "connectors/google-drive.md",
+        "Google Drive",
+        "Docs, Sheets, Slides and uploaded files, with the rights people have in Drive."
       ],
       [
         "connectors/guru.md",
@@ -383,84 +328,14 @@ export const navigation = [
         "Published cards in one collection."
       ],
       [
-        "connectors/miro.md",
-        "Miro",
-        "Text from items on one board."
+        "connectors/hubspot.md",
+        "HubSpot",
+        "Deals or companies, with the properties you select."
       ],
       [
-        "connectors/zoom.md",
-        "Zoom",
-        "Cloud recording transcripts for one host and date range."
-      ],
-      [
-        "connectors/servicenow.md",
-        "ServiceNow",
-        "Published knowledge articles or selected incidents and comments."
-      ],
-      [
-        "connectors/snowflake.md",
-        "Snowflake",
-        "Selected columns of one Snowflake view."
-      ],
-      [
-        "connectors/zendesk.md",
-        "Zendesk",
-        "Public Help Center articles or selected tickets and public replies."
-      ],
-      [
-        "connectors/postgresql.md",
-        "PostgreSQL",
-        "Selected columns from one table or view."
-      ],
-      [
-        "connectors/s3.md",
-        "S3",
-        "Text and optional PDF and Office files under one bucket prefix."
-      ],
-      [
-        "connectors/smb.md",
-        "SMB",
-        "Text and optional PDF and Office files in one encrypted share folder."
-      ],
-      [
-        "connectors/salesforce.md",
-        "Salesforce",
-        "Selected records and fields of one object."
-      ],
-      [
-        "connectors/dynamics-365.md",
-        "Dynamics 365",
-        "Selected active Dataverse accounts."
-      ],
-      [
-        "connectors/discord.md",
-        "Discord",
-        "Messages and replies in one guild text channel."
-      ],
-      [
-        "connectors/discourse.md",
-        "Discourse",
-        "Public posts in selected topics."
-      ],
-      [
-        "connectors/mediawiki.md",
-        "MediaWiki and Wikipedia",
-        "Selected public pages by page ID."
-      ],
-      [
-        "connectors/rss.md",
-        "RSS and Atom",
-        "Current items in one public feed."
-      ],
-      [
-        "connectors/web.md",
-        "Web",
-        "Selected public HTML pages on one site."
-      ],
-      [
-        "connectors/zulip.md",
-        "Zulip",
-        "Messages in one channel."
+        "connectors/imap.md",
+        "IMAP",
+        "Messages in one mailbox of any mail server."
       ],
       [
         "connectors/intercom.md",
@@ -468,39 +343,209 @@ export const navigation = [
         "Public Help Center articles in one collection."
       ],
       [
-        "connectors/hubspot.md",
-        "HubSpot",
-        "Selected properties of deals or companies."
+        "connectors/jira.md",
+        "Jira Cloud",
+        "Issues and comments, each with its own readers."
       ],
       [
-        "connectors/gmail.md",
-        "Gmail",
-        "Messages with one label in one mailbox."
-      ],
-      [
-        "connectors/imap.md",
-        "IMAP",
-        "Subjects and inline bodies in one mailbox."
+        "connectors/jira-dc.md",
+        "Jira Data Center",
+        "Issues in one project of your own server."
       ],
       [
         "connectors/linear.md",
         "Linear",
-        "Unarchived issues in selected teams."
+        "Issues in the teams you select."
+      ],
+      [
+        "connectors/local-files.md",
+        "Local files",
+        "Files in directories on the writer's machine."
+      ],
+      [
+        "connectors/mediawiki.md",
+        "MediaWiki and Wikipedia",
+        "The public pages you select."
+      ],
+      [
+        "connectors/teams.md",
+        "Microsoft Teams",
+        "Posts and replies in one channel."
+      ],
+      [
+        "connectors/miro.md",
+        "Miro",
+        "Text on one board."
       ],
       [
         "connectors/monday.md",
         "monday.com",
-        "Active items and selected text columns on one board."
+        "Items on one board."
+      ],
+      [
+        "connectors/nextcloud.md",
+        "Nextcloud",
+        "Text, PDF and Office files in one folder."
+      ],
+      [
+        "connectors/notion.md",
+        "Notion",
+        "Pages and database rows under the pages you select."
+      ],
+      [
+        "connectors/onedrive.md",
+        "OneDrive",
+        "Text, PDF and Office files in one folder."
+      ],
+      [
+        "connectors/onenote.md",
+        "OneNote",
+        "Pages in one section."
+      ],
+      [
+        "connectors/outline.md",
+        "Outline",
+        "Published documents in one collection."
+      ],
+      [
+        "connectors/outlook.md",
+        "Outlook",
+        "Messages in one mail folder."
+      ],
+      [
+        "connectors/outlook-calendar.md",
+        "Outlook Calendar",
+        "Events in one calendar and date range."
+      ],
+      [
+        "connectors/postgresql.md",
+        "PostgreSQL",
+        "The columns you select from one table or view."
+      ],
+      [
+        "connectors/rss.md",
+        "RSS and Atom",
+        "Current items of one public feed."
+      ],
+      [
+        "connectors/s3.md",
+        "S3",
+        "Text, PDF and Office files under one bucket prefix."
+      ],
+      [
+        "connectors/salesforce.md",
+        "Salesforce",
+        "Records of one object, with the fields you select."
+      ],
+      [
+        "connectors/servicenow.md",
+        "ServiceNow",
+        "Knowledge articles, or incidents with their comments."
+      ],
+      [
+        "connectors/sharepoint.md",
+        "SharePoint",
+        "Pages of one site, and the files of a library folder."
+      ],
+      [
+        "connectors/slack.md",
+        "Slack",
+        "Conversations and threads in public and private channels."
+      ],
+      [
+        "connectors/smb.md",
+        "SMB",
+        "Text, PDF and Office files in one folder of an encrypted share."
+      ],
+      [
+        "connectors/snowflake.md",
+        "Snowflake",
+        "The columns you select from one view."
+      ],
+      [
+        "connectors/trello.md",
+        "Trello",
+        "Open cards on one board."
+      ],
+      [
+        "connectors/web.md",
+        "Web",
+        "The public HTML pages you select on one site."
       ],
       [
         "connectors/youtrack.md",
         "YouTrack",
-        "Unrestricted reported issues in one project."
+        "Unrestricted issues in one project."
       ],
       [
-        "connectors/authoring.md",
-        "Writing a provider",
-        "Bring your own island."
+        "connectors/zendesk.md",
+        "Zendesk",
+        "Public Help Center articles, or tickets with public replies."
+      ],
+      [
+        "connectors/zoom.md",
+        "Zoom",
+        "Transcripts of cloud recordings of one host."
+      ],
+      [
+        "connectors/zulip.md",
+        "Zulip",
+        "Messages in one channel."
+      ]
+    ]
+  ],
+  [
+    "Measurements",
+    [
+      [
+        "investigations/query-10m-s3.md",
+        "Queries over 10M rows on S3",
+        "Latency, throughput, memory and recall over 10,000,000 rows on AWS S3."
+      ],
+      [
+        "investigations/million-row-query.md",
+        "Queries over 3M rows",
+        "How to measure latency, recall and cold starts at 3,000,000 rows."
+      ],
+      [
+        "investigations/retrieval-evaluation.md",
+        "Retrieval evaluation",
+        "A fixed set of questions that shows whether a change makes search better or worse."
+      ],
+      [
+        "investigations/reader-query-and-fetch.md",
+        "Query and fetch costs",
+        "What a query and a document read cost the reader."
+      ],
+      [
+        "investigations/reader-memory-budget.md",
+        "Reader memory budget",
+        "How the memory budget of the reader changes its answers and its speed."
+      ],
+      [
+        "investigations/write-latency.md",
+        "Write latency",
+        "How long a write takes to be answered, and to be found."
+      ],
+      [
+        "investigations/writer-handoff.md",
+        "Batches inside the writer",
+        "How a written batch reaches the committer without a file."
+      ],
+      [
+        "investigations/directory-pull-ordering.md",
+        "Directory pulls and writes",
+        "Why a write can wait for Keycloak, and how the order of changes is kept."
+      ],
+      [
+        "investigations/contract-load.md",
+        "Contract load",
+        "What it costs to load an identity file and to parse a request."
+      ],
+      [
+        "investigations/config-per-namespace.md",
+        "Process and namespace settings",
+        "Design note: which settings belong to the process and which to one namespace."
       ]
     ]
   ]

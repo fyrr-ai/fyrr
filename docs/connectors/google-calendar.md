@@ -2,25 +2,24 @@
 
 > **In short**
 >
-> - Reads ordinary events from one explicitly selected calendar.
-> - Every fixed reader can search every indexed event, including past events.
+> - **Reads** the events of one Google calendar, past ones too.
+> - **Leaves out** cancelled, private and confidential events, guest lists, conference details and
+>   attachments.
+> - **Needs** an OAuth access token with `calendar.events.readonly`.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
+> - **Tested** only against an imitation of the service, so start with test data
+>   ([what this means](README.md#all-connectors)).
 
 ## Setup
 
-1. Enable the Google Calendar API and obtain an OAuth access token with
-   [`calendar.events.readonly`](https://developers.google.com/workspace/calendar/api/v3/reference/events/list).
-   The account needs to see event details. Free/busy access is insufficient.
-   Replace the token in the writer's environment before it expires.
-2. Copy the calendar ID from **Settings → Integrate calendar**.
-   Use the full ID including its domain. The `primary` alias is refused.
-3. Choose fixed readers who may see all descriptions and locations on this
-   calendar. Changing calendar access does not change the reader list in fyrr.
-
-## Configuration
-
-Install the `google-calendar` extra as described in [shared configuration](README.md#shared-configuration).
-`settings.api_endpoint` defaults to `https://www.googleapis.com`. Use only a trusted
-HTTPS origin for an override. It receives every configured bearer token.
+1. Turn on the Google Calendar API, and get an OAuth access token with
+   [`calendar.events.readonly`](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)
+   for an account that can see the details of events, not only free and busy times. Put it
+   into `FYRR_GOOGLE_CALENDAR_TOKEN` in the writer's environment. The connector does not
+   renew it: replace it before it expires.
+2. Copy the calendar ID from **Settings → Integrate calendar**. Use the whole ID with its
+   domain; the alias `primary` is refused.
+3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -36,36 +35,36 @@ access_token = { env = "FYRR_GOOGLE_CALENDAR_TOKEN" }
 calendar_id = "team@example.org"
 ```
 
-## Documents and limits
+## Documents
 
-Each `google-calendar-event` has the root ID `google-calendar:<calendar-id>:<event-id>`.
-The calendar ID becomes `project`, the event API endpoint becomes `source_uri`
-and `updated` becomes `updated_at`. Each document contains the event title,
-start, exclusive end, location and plain text from the description. Guest
-lists, conferencing fields and attachments are excluded. Meeting links or
-names written in the description remain searchable.
+Each event is one document with the ID `google-calendar:<calendar-id>:<event-id>`. It
+holds the title, the start and end, the location and the description. The end is
+exclusive, as in Google's API.
 
-The connector scans [default events](https://developers.google.com/workspace/calendar/api/v3/reference/events)
-without expanding recurring series. It indexes the series and any eligible
-exceptions returned by Google. It skips cancelled, private and confidential
-events and private copies. Events with default visibility are included even
-when the calendar itself is private.
+| Field | Value |
+| --- | --- |
+| `source_type` | `google-calendar-event` |
+| `project` | The calendar ID |
+| `status` | The event's status |
+| `updated_at` | When the event last changed |
 
-Each pass starts at the beginning and follows page tokens through empty
-pages. The final page must contain a sync token. A failed scan can leave
-older events searchable. Disappearing events, including newly private
-events, require two complete scans that both miss them and a writer
-commit for deletion. Each pass allows up to 100,000 events including
-skipped entries. The response limit is
-16 MiB per request. A scan allows up to 10,000 requests including retries.
+- Only ordinary events are read. Special types are left out, such as focus time, out of
+  office and working location.
+- An event with the default visibility is read, even when the calendar itself is private.
+- A repeating event is one document, not one for each date. A date that differs from the
+  series has a document of its own.
+- Names and meeting links that somebody wrote into the description are searchable.
+- An event that becomes private is removed with the next successful sync and commit.
+- The link of a search result leads to Google's API, not to the calendar's web page.
+
+## Limits
+
+A calendar can have up to 100,000 events, counting the ones that are left out. Google
+Calendar has a [quota for each minute](README.md#what-every-connector-does).
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Keep the primary
-token and add up to 64 profiles with unique, stable user IDs. Use a
-separate environment variable and a distinct OAuth access token for
-each account.
+First [set up `sync`](access.md#set-it-up). Each person needs an OAuth token of their own:
 
 ```toml
 [[sources.settings.profiles]]
@@ -73,20 +72,6 @@ user_id = "alice"
 access_token = { env = "FYRR_GOOGLE_CALENDAR_ALICE" }
 ```
 
-Verify that Alice owns the token before linking
-`usr:profile:team-events:alice` to her in the directory. A wrong binding
-can expose another person's calendar.
-
-With profiles configured, permission and member runs read the calendar
-twice as the primary account and each available reader. Both passes
-must agree on grants. A reader sees an event only when its extracted
-text and metadata match both the primary view and the indexed revision.
-A redacted description cannot grant access to the full description.
-New or changed events require fresh proof. Only readers with at least
-one matching event appear as members.
-
-A missing personal token or failed personal read excludes that reader
-from the pass. An empty profile list grants nobody access. A successful
-permission sync and commit can revoke access before content deletion.
-A failed primary read, reused credentials or inconsistent grants can
-stop the run and leave previous grants in effect.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:team-events:alice` to Alice.
+She gets an event only when she sees all of its details. An event that Google shows her
+without its description stays hidden from her.

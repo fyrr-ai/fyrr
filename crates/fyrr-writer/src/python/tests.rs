@@ -44,7 +44,7 @@ def say(message):
 def request():
     kind, length = struct.unpack(">cI", exact(5))
     return json.loads(exact(length))
-protocol = 99 if mode in ("other-protocol", "garbled-version") else 1
+protocol = 1 if mode in ("other-protocol", "garbled-version") else 2
 version = "9.9.9 <script>" if mode == "garbled-version" else "9.9.9"
 say({"t": "ready", "protocol": protocol, "sdk_version": version})
 while True:
@@ -56,6 +56,10 @@ while True:
             say({"t": "done"})
         elif mode in ("provider-error", "hang-on-eof"):
             say({"t": "failed"})
+        elif mode == "listed-code":
+            say({"t": "failed", "code": "github_rate_wait_budget", "cause": "rate_limited"})
+        elif mode == "private-code":
+            say({"t": "failed", "code": "jana_novakova", "cause": "private"})
         elif mode == "oversize":
             say({"t": "oversize"})
         elif mode == "bad-kind":
@@ -141,7 +145,7 @@ async fn the_handshake_refuses_another_protocol_and_names_the_sdk_as_a_closed_co
     assert_eq!(error.code(), "protocol_mismatch");
     let message = error.to_string();
     assert!(
-        message.contains("9.9.9") && message.contains("provider-host protocol 1"),
+        message.contains("9.9.9") && message.contains("provider-host protocol 2"),
         "{message}"
     );
     // A version that does not look like one is never printed.
@@ -376,6 +380,21 @@ async fn the_row_and_error_policies_map_each_failure_to_its_own_diagnostic() {
             W::ProviderFailure,
         ),
         (
+            RowPolicy::Forbidden,
+            ErrMap::NON_CONTENT,
+            "listed-code",
+            W::ProviderFailureCause(
+                Some("github_rate_wait_budget"),
+                crate::ProviderReason::RateLimited,
+            ),
+        ),
+        (
+            RowPolicy::Required,
+            ErrMap::CONTENT,
+            "private-code",
+            W::ProviderFailure,
+        ),
+        (
             RowPolicy::Required,
             ErrMap::CONTENT,
             "exit-early",
@@ -428,6 +447,14 @@ async fn a_dry_run_maps_failures_to_worker_diagnostics_and_runs_empty_providers(
     for (mode, expected) in [
         ("invalid-batch", Err(Diagnostic::BatchRejected)),
         ("provider-error", Err(Diagnostic::ProviderFailure)),
+        (
+            "listed-code",
+            Err(Diagnostic::ProviderDetail(
+                crate::python::FailureCode::parse("github_rate_wait_budget"),
+                crate::ProviderReason::RateLimited,
+            )),
+        ),
+        ("private-code", Err(Diagnostic::ProviderFailure)),
         ("exit-early", Err(Diagnostic::ProviderFailure)),
         ("bad-kind", Err(Diagnostic::BatchRejected)),
         ("bad-rows", Err(Diagnostic::BatchRejected)),

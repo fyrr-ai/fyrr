@@ -1,0 +1,221 @@
+# Who can read synced documents
+
+> **In short**
+>
+> - `permissions = "fixed"`: everybody you list in `readers` reads every
+>   document of the source.
+> - `permissions = "sync"`: each person reads only what they can open at the
+>   source. They see nothing until you
+>   [connect their account](#connect-accounts-to-people).
+> - When fyrr cannot read the rights of a source, the last published rights stay
+>   in force.
+
+## Choose a mode
+
+Every source in `fyrr.toml` uses one of two modes:
+
+| | `fixed` | `sync` |
+| --- | --- | --- |
+| Who reads a document | Everybody in `readers` | The people who can open it at the source |
+| Somebody loses access at the source | They keep reading it in fyrr until you remove them from `readers` and commit | They lose it in fyrr once the writer has read the change and committed it |
+| What you set up | A list of readers | Rights from the source, and whose account is whose |
+| Choose it when | Everybody on the list may see everything you index | People may see different documents |
+
+Choose before the first sync. A source keeps its mode: to change it,
+[purge the source](../blocked-sources.md#retiring-and-purging-sources) and add it
+again under a new `id`.
+
+## Fixed readers
+
+```toml
+permissions = "fixed"
+readers = ["grp:engineering", "usr:ada@example.com"]
+```
+
+fyrr indexes everything the connector's own account can read and shows all of it
+to everybody on the list. It never asks the source who else may open a document.
+
+- Give the connector an account that can open only what the whole list may see.
+- Use one source for each audience.
+- To add or remove a reader, edit `readers`, restart a running
+  `fyrr writer serve`, then run `fyrr writer commit`. No sync is needed, and the
+  change covers every document of the source.
+- **Do not forget the restart.** A running service reads the file only when it starts, and
+  [stops](../cli.md#serve) when the file names other readers.
+- **To stop serving the source, [retire or purge
+  it](../blocked-sources.md#retiring-and-purging-sources).** Deleting its block from the
+  file is not enough: the last published `readers` go on reading what is indexed.
+
+`usr:` and `grp:` names are [reader tokens](../identity.md#reader-tokens).
+
+**Use the group name that your directory gives.** A Keycloak group is
+`grp:keycloak:<group ID>`, and a SCIM group is `grp:scim:<id>`. A name of your own,
+such as `grp:engineering`, works only for stdio, for API keys and in a
+[directory snapshot](../identity.md#build-a-directory-snapshot). Nothing warns you
+about a name that nobody holds: nobody finds the documents.
+
+## Synchronized rights
+
+### Set it up
+
+1. Create an encryption key, unless `identity.encryption_key` is already set. Keep it in
+   the writer's environment. fyrr encrypts the users and groups it reads from sources with
+   it:
+
+   ```sh
+   export FYRR_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+   ```
+
+2. Set the mode and both intervals, and leave `readers` out:
+
+   ```toml
+   [identity]
+   encryption_key = { env = "FYRR_ENCRYPTION_KEY" }
+
+   [[sources]]
+   id = "asana-ops"
+   type = "asana"
+   permissions = "sync"
+
+   [sources.intervals]
+   permissions = "15m"   # how often to read who may open what
+   members = "15m"       # how often to read which accounts exist
+   ```
+
+   Without `members`, fyrr never learns which accounts exist, and nobody who
+   signs in through a directory finds anything in this source. `fyrr config check`
+   warns about it.
+
+3. Follow the connector's own page. Where the rights come from differs, as the
+   next section shows.
+4. [Connect accounts to people](#connect-accounts-to-people).
+5. Run `fyrr writer sync && fyrr writer commit`, or keep `fyrr writer serve`
+   running.
+
+### Where the rights come from
+
+| Way | What the connector does | Used by |
+| --- | --- | --- |
+| **Imported lists** | Reads who may open each document from the source's own lists of people and groups | Google Drive, Slack, Jira Cloud, GitHub, GitLab, Outline, Zulip |
+| **Listed accounts** | Checks the accounts you list, using its own account | Confluence Cloud, Discord, local files |
+| **Reader profiles** | Reads the source again as each person, with a credential of theirs | Most other connectors |
+| **Public pages** | Reads the source without a credential, as an anonymous visitor | Web, RSS and Atom, MediaWiki, Discourse, Zendesk Help Center |
+
+The [connector table](README.md#all-connectors) names the way for each connector.
+
+### Reader profiles
+
+Many services have no API that says who may open a document. For these, each
+person gives the connector a credential of their own, and the connector reads the
+source once more as that person. A person gets a document only when they see the
+same version of it as the connector's main account.
+
+Add one `profiles` table for each person, at most 64 for a source:
+
+```toml
+[[sources.settings.profiles]]
+user_id = "alice"
+token = { env = "FYRR_ASANA_ALICE" }
+```
+
+- `user_id` is a name you choose. Keep it stable: it becomes part of the person's
+  account name in fyrr, `usr:profile:asana-ops:alice`.
+- Give every person their own environment variable and their own credential. A run
+  fails when two accounts share one credential.
+- **Check whose credential it is.** fyrr tests what a credential can open, not whom
+  it belongs to. With the token of a service account in her profile, Alice reads
+  everything that the service account can.
+- After you add, change or remove a profile, restart a running
+  `fyrr writer serve`, then sync and commit.
+- Two connectors differ: [Notion](notion.md) allows more than 64 profiles, and
+  [Intercom](intercom.md#synchronized-access) needs only the `user_id`, without a credential.
+
+### Microsoft accounts
+
+OneDrive, SharePoint, OneNote, Outlook, Outlook Calendar and Teams use reader profiles
+too, and here fyrr also checks whose token it is:
+
+1. The person signs in with a work or school account and gives you a *delegated* token
+   for Microsoft Graph. It needs the permissions that the connector's page names, and
+   the right to read their own profile (`User.Read`).
+2. Ask Graph for their ID with that token: `GET /v1.0/me?$select=id,accountEnabled`.
+   Put the `id` into `user_id`, in lowercase:
+
+   ```toml
+   [[sources.settings.profiles]]
+   user_id = "44444444-4444-4444-8444-444444444444"
+   access_token = { env = "FYRR_GRAPH_ALICE" }
+   ```
+
+3. [Connect](#connect-accounts-to-people)
+   `usr:graph:graph.microsoft.com:44444444-4444-4444-8444-444444444444` to the person.
+   The account has the same name for all six connectors.
+
+A person reads nothing while Graph returns another ID or a disabled account. Personal
+Microsoft accounts have no such ID: use `fixed` for them.
+
+### Connect accounts to people
+
+A synchronized source knows people by their account at the source, such as
+`usr:profile:asana-ops:alice` or `usr:github.com:12345`. Each connector page shows
+the form. Tell fyrr whose account it is:
+
+| How the person reaches fyrr | What to do |
+| --- | --- |
+| Over stdio, one person per process | Add the account to `identity.stdio_readers`. Google Drive, Slack and Jira Cloud connect it on their own when [`stdio_user`](../identity.md#one-person-over-stdio) is the person's verified corporate e-mail address |
+| With an API key | Add the account to the `readers` of the [key](../identity.md#identityapi_keys) |
+| By signing in (OIDC) | Google Drive, Slack and Jira Cloud connect accounts on their own, by verified corporate e-mail. Every other source needs a link in a [directory snapshot](../identity.md#build-a-directory-snapshot) |
+
+Keycloak and SCIM provide no such links. Behind one of them, use `fixed` for the
+sources that need a link.
+
+After a change of the configuration, restart a running `fyrr writer serve`, then run
+`fyrr writer commit`. After you replace a directory snapshot, run
+`fyrr writer sync --directory`.
+
+### What readers see when something changes
+
+**When a document changes,** the connector decides what readers see:
+
+| What happens | Google Drive, Slack, Jira Cloud, GitHub | Every other connector |
+| --- | --- | --- |
+| A document is new | Nobody reads it until a permissions run confirms who may | The same |
+| A document has changed | Its readers get the new version with the next commit | Nobody reads it until a permissions run confirms who may read the new version |
+| A document goes into [quarantine](../architecture.md#terms) | Its readers keep the last good version. A Jira issue whose comment restrictions changed too leaves the index | After the next permissions run, nobody reads it until it is repaired and confirmed again |
+
+`fyrr writer sync` reads both, and the `fyrr writer commit` after it publishes both, one
+after the other.
+
+**When rights or accounts change,** all connectors do the same:
+
+| What happens | Result |
+| --- | --- |
+| A person loses access at the source | Rights to a document end with the next permissions run, and a group membership with the next members run, each after the commit that follows. A members run does not end a reader that you list in `stdio_readers` or on an API key: remove it there yourself |
+| One person's credential is missing, has expired or fails in both [passes](#what-a-run-costs) | That person reads nothing from this source until a later run succeeds. Nobody else is affected |
+| The list of profiles or accounts is empty | Nobody reads anything from this source |
+| The connector's main account fails, or the two passes find different people | The run fails, nothing is published, and **the last published rights stay in force** |
+
+The last row matters most. fyrr does not end rights because they are old, so a
+connector that stays broken keeps showing documents to people who have lost them
+at the source. [Alert on old permission reads](../operations.md#alert-on-source-reads).
+To stop serving a source for good, run `fyrr writer source retire SOURCE`.
+
+A change at the source reaches readers in three steps: the next permissions or members run,
+the commit after it, and the reader's next version check. The
+[security model](../security.md#revocation) gives the bounds.
+
+### What a run costs
+
+With reader profiles, a permissions run reads the source in two complete passes and grants
+only what both found. Each pass reads the source once as the main account and once as every
+person. A members run does the same again.
+
+With five profiles, a permissions run and a members run together read the source
+24 times: 2 runs × 2 passes × 6 accounts. For a large source or a strict API
+quota, choose longer intervals or a smaller scope.
+
+## How each connector does it
+
+Google Drive, Slack, Jira Cloud and GitHub describe their rules under
+**Permissions**. Every other page has a section **Synchronized access** with the
+credential each person needs and anything that differs from this page.

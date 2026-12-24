@@ -6,7 +6,7 @@ mod native;
 mod schema;
 
 use super::indexes::build_indexes;
-use super::namespace::{clear_listings, refresh_identity, refresh_policy};
+use super::namespace::{clear_listings, ended_lists, refresh_identity, refresh_policy};
 #[cfg(test)]
 use crate::commit::namespace::{keeps_inputs, unchanged_key};
 use accept::{RejectionFences, on_chains, superseded, verify_content};
@@ -42,7 +42,8 @@ pub(crate) async fn commit_one(
 }
 
 /// [`commit_one`]; unless it `configures`, the identity and the policy stay as they are
-/// published, whatever the configuration of this process is.
+/// published, whatever the configuration of this process is. `writer serve` configures only
+/// while its file names the rights it loaded.
 pub(crate) async fn commit_as(
     config: &Config,
     configures: bool,
@@ -53,6 +54,9 @@ pub(crate) async fn commit_as(
     api: Option<direct::ApiGroup<'_>>,
 ) -> Result<u64> {
     let preparation_start = std::time::Instant::now();
+    if configures {
+        crate::serve::file::unchanged()?;
+    }
     let (store, root) = namespace_store(config)?;
     let mut head = lease.head().await?;
     if head.namespace != config.namespace.name {
@@ -107,6 +111,10 @@ pub(crate) async fn commit_as(
             &envelopes,
         )
         .await?;
+    let ended = match configures {
+        true => ended_lists(config, current_policy, &envelopes, &taken.open_rejections),
+        false => BTreeMap::new(),
+    };
     let (policy_changed, acl_changed) = match configures {
         true => {
             refresh_policy(
@@ -116,6 +124,7 @@ pub(crate) async fn commit_as(
                 &mut head,
                 current_policy,
                 &envelopes,
+                &ended,
             )
             .await?
         }
@@ -199,6 +208,9 @@ pub(crate) async fn commit_as(
         sequence,
     )
     .await?;
+    for (source, named) in &ended {
+        work.close_unnamed(source, named).await?;
+    }
     stage(stage_timings, "data_commit", data_start);
     let native::ContentWork {
         dataset,

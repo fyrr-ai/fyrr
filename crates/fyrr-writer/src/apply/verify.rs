@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// a content change reads. Each scan reads every fragment that no index covers yet,
 /// which a publication of many documents has just written: 50,000 documents in
 /// pages of 1,000 read those fragments 50 times.
-pub(super) const PAGE_ROOTS: usize = 10_000;
+pub(crate) const PAGE_ROOTS: usize = 10_000;
 /// The roots a page takes whatever their rows: a page of [`verify_publication`]
 /// holds what it found of each, the IDs of its rows too.
 pub(super) const PAGE_MIN_ROOTS: usize = 1_000;

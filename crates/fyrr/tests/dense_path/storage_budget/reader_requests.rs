@@ -606,3 +606,115 @@ async fn public_queries_require_open_api_data_and_read_no_keys() {
         reader.stop().await;
     }
 }
+
+/// A storage read that goes silent ends after 5 s, within the deadline of the
+/// query, and costs one more request, for the missing bytes alone: a page that
+/// Lance reads and the head of a `strong` query, each through its own client,
+/// and a page of either namespace listing, which is asked for whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real executable, HTTP reader and S3; scripts/ci"]
+async fn a_silent_storage_read_is_asked_for_again_on_real_s3() {
+    let (_, root, text, namespace, key) =
+        keyed_on(Backend::S3, "readers=['grp:allow']\nroles=['read','list']");
+    // Nothing is kept on disk, so that a query reads its pages from storage.
+    let text = text.replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 4096", 1);
+    // The path and the range of each GET, the path whose next answer is cut
+    // short, with the bytes of it that arrive, and the path that was cut.
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<(usize, usize)>)>::new()));
+    let silent = Arc::new(Mutex::new(None::<(&str, usize)>));
+    let went = Arc::new(Mutex::new(None::<String>));
+    let hook: BoundaryHook = {
+        let seen = seen.clone();
+        Arc::new(move |request, headers, after| {
+            if !after && request.starts_with("GET ") {
+                let headers = String::from_utf8_lossy(headers).to_ascii_lowercase();
+                let range = headers.lines().find_map(|line| {
+                    let (start, end) = line.strip_prefix("range: bytes=")?.split_once('-')?;
+                    Some((start.parse().unwrap(), end.parse().unwrap()))
+                });
+                let path = request.split(' ').nth(1).unwrap().to_owned();
+                seen.lock().unwrap().push((path, range));
+            }
+            false
+        })
+    };
+    let (cut, gone) = (silent.clone(), went.clone());
+    let transform: super::super::boundary::ResponseTransform =
+        Arc::new(move |request, response| {
+            let mut cut = cut.lock().unwrap();
+            if let Some((_, arrives)) = cut.take_if(|(object, _)| request.contains(*object)) {
+                let body = response.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
+                // Without a byte of the body not even the headers arrive.
+                response.truncate(if arrives == 0 { 0 } else { body + arrives });
+                *gone.lock().unwrap() = request.split(' ').nth(1).map(str::to_owned);
+            }
+        });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = super::super::boundary::proxy_transform(
+        endpoint.clone(),
+        Arc::default(),
+        transform,
+        Some(hook),
+    );
+    let observed = root.join("observed.toml");
+    std::fs::write(&observed, text.replace_exactly(&endpoint, &proxy, 1)).unwrap();
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
+    // The documents or namespaces of the answer, and the storage reads for it.
+    let ask = async |route: &str| {
+        let from = seen.lock().unwrap().len();
+        let started = std::time::Instant::now();
+        let url = format!("{}/v1/namespaces{route}", reader.base);
+        let request = if route.ends_with("/query") {
+            let query = json!({"query": "ledger", "consistency": "strong"});
+            reader.client.post(url).json(&query)
+        } else {
+            reader.client.get(url)
+        };
+        let response = request.bearer_auth(&key).send().await.unwrap();
+        let (status, elapsed) = (response.status(), started.elapsed());
+        let answer: Value = response.json().await.unwrap();
+        assert_eq!(status, 200, "{route}: {answer} after {elapsed:?}");
+        let names: Vec<_> = answer["hits"]
+            .as_array()
+            .or(answer["namespaces"].as_array())
+            .unwrap()
+            .iter()
+            .map(|named| named.get("root_id").unwrap_or(named).clone())
+            .collect();
+        assert!(!names.is_empty(), "{route}: {answer}");
+        (elapsed, names, seen.lock().unwrap()[from..].to_vec())
+    };
+    let query = format!("/{namespace}/query");
+    ask(&query).await;
+    for (route, object, arrives) in [
+        (query.as_str(), "/dataset.lance/data/", 10),
+        (&query, "/head.json", 0),
+        ("", "list-type=2", 100),
+        ("?page_size=10", "list-type=2", 100),
+    ] {
+        let (_, names, plain) = ask(route).await;
+        *silent.lock().unwrap() = Some((object, arrives));
+        let (elapsed, again, mut reads) = ask(route).await;
+        let path = went.lock().unwrap().take().expect("an answer went silent");
+        assert!(elapsed >= Duration::from_secs(5), "{path}: {elapsed:?}");
+        assert_eq!(again, names, "{path}");
+        // Beside the reads of the plain request only the one for the rest.
+        for read in &plain {
+            let at = reads.iter().position(|r| r == read);
+            reads.swap_remove(at.unwrap_or_else(|| panic!("{read:?} is not in {reads:?}")));
+        }
+        let [(repeated, range)] = &reads[..] else {
+            panic!("{path}: {reads:?} beside {plain:?}");
+        };
+        assert_eq!(repeated, &path);
+        // Of a data page only the bytes that did not arrive are asked for.
+        let resumed = object.ends_with("/data/").then_some(arrives);
+        let continues = plain.iter().any(|(read, first)| {
+            let start = first.map_or(0, |(start, _)| start);
+            *read == path && range.map(|(from, _)| from) == resumed.map(|n| start + n)
+        });
+        assert!(continues, "{path}: {range:?} after {plain:?}");
+    }
+    reader.stop().await;
+    std::fs::remove_dir_all(root).unwrap();
+}

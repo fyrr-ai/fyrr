@@ -24,6 +24,7 @@ use crate::sync::{KindOutcome, PreparedReport};
 use crate::worker::Diagnostic;
 use host::Host;
 
+pub(crate) use failure_code::FailureCode;
 pub(crate) use host::StartError;
 pub(crate) use prepared::served_identity;
 
@@ -113,12 +114,15 @@ pub(crate) fn host_error_from_result(result: &[u8]) -> Option<StartError> {
 }
 
 /// Enumerates entry points without importing or executing providers.
-pub(crate) async fn inventory(host: &mut Host) -> Result<String, String> {
+pub(crate) async fn inventory(host: &mut Host) -> Result<String, crate::ProviderReason> {
     host.document(&serde_json::json!({"t": "inventory"})).await
 }
 
 /// Loads metadata for exactly one entry point.
-pub(crate) async fn discover_provider(host: &mut Host, name: &str) -> Result<String, String> {
+pub(crate) async fn discover_provider(
+    host: &mut Host,
+    name: &str,
+) -> Result<String, crate::ProviderReason> {
     host.document(&serde_json::json!({"t": "discover", "name": name}))
         .await
 }
@@ -132,7 +136,10 @@ async fn checked_provider(
     source: &fyrr_core::config::SourceConfig,
 ) -> Result<crate::providers::Discovery, String> {
     let discovery = crate::providers::parse_discovery(
-        discover_provider(host, &source.provider).await?.as_bytes(),
+        discover_provider(host, &source.provider)
+            .await
+            .map_err(|reason| reason.hint().unwrap_or("Python failure"))?
+            .as_bytes(),
     )?;
     if crate::providers::check_source(index, source, &discovery)
         .iter()
@@ -144,6 +151,7 @@ async fn checked_provider(
 }
 
 mod driver;
+mod failure_code;
 mod host;
 mod interpreter;
 mod ipc;
@@ -217,15 +225,13 @@ pub(crate) fn prepared_sync(
             cause: None,
         })
     });
-    let report = result
-        .unwrap_or_else(|error| PreparedReport {
-            source_id: source_id.to_owned(),
-            kinds: None,
-            error: Some(error),
-            next_due: None,
-            cause: None,
-        })
-        .with_cause();
+    let report = result.unwrap_or_else(|error| PreparedReport {
+        source_id: source_id.to_owned(),
+        kinds: None,
+        error: Some(error),
+        next_due: None,
+        cause: crate::sync::ProviderCause::of(error),
+    });
     let success = !report.failed();
     let sent = serde_json::to_vec(&report)
         .ok()

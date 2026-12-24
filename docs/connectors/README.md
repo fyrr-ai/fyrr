@@ -2,226 +2,319 @@
 
 > **In short**
 >
-> - The table links setup instructions for local files, Google Drive,
->   Notion, GitHub, Slack, Jira Cloud, Jira Data Center, Asana, Airtable,
->   ClickUp, Linear, monday.com, YouTrack, Confluence Cloud,
->   Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, OneNote, Microsoft Teams, SharePoint, Outlook Calendar, Outlook, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, SMB, Salesforce, Dynamics 365, Discord, Discourse, public web pages, RSS/Atom, MediaWiki, Zulip, PostgreSQL, IMAP, Intercom, HubSpot and Gmail.
-> - The rules every source shares, such as `sync` and `fixed` permissions,
->   reconcile listings and [quarantine](../architecture.md#terms).
-> - For a source of your own, see [writing a provider](authoring.md).
+> - A connector copies documents, and who may read them, from one service into
+>   fyrr. There are 57 of them, listed [below](#all-connectors).
+> - To add one, install it, give it a read-only credential, describe it in
+>   `fyrr.toml`, then sync and commit.
+> - Your service is not here? [Write a provider](authoring.md) in Python.
 
-A connector [provider](../architecture.md#terms) is a Python package. The
-`fyrr` binary contains no connectors and no Python: the commands that run
-connectors start a Python provider host in the environment `VIRTUAL_ENV`
-names (or the `python3` next to `fyrr` or on `PATH`; see
-[downloadable binaries](../deployment.md#downloadable-binaries)), which
-discovers providers through the `fyrr.connectors` entry point group. Each
-isolated worker process starts its own host and runs the providers in it.
-The bundled providers ship in the `fyrr-connectors` package (a wheel that
-each release publishes; install the wheel of this release, not the package
-from the index) and in the `fyrr` image. The image installs the remote provider extras (`google-drive`, `notion`, `github`, `slack`, `jira`, `jira-dc`,
-`asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `onenote`, `teams`, `sharepoint`, `outlook-calendar`, `outlook`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `snowflake`, `zendesk`, `postgresql`, `s3`, `smb`, `salesforce`, `dynamics-365`, `discord`, `discourse`, `mediawiki`, `rss`, `web`, `zulip`, `intercom`, `hubspot`, `gmail`, `imap`, `linear`, `monday`, `youtrack`, `confluence`,
-`confluence-dc`, `outline`, `gitlab`). The `imap` extra adds no dependencies. Without the package, commands
-that need providers stop with a message that says to
-install the release's wheel, with the extras you need, into a virtual
-environment and set `VIRTUAL_ENV`.
+## Add a source
 
-| Source `type` | Reads | Permission modes | Page |
-| --- | --- | --- | --- |
-| `local-files` | UTF-8 text and optional PDF and Office files | `fixed`, `sync` (Linux accounts) | [local-files](local-files.md) |
-| `google-drive` | Google Docs, Sheets and Slides exported to text | `sync`, `fixed` | [google-drive](google-drive.md) |
-| `notion` | pages and database rows under root pages | `sync` (personal access tokens), `fixed` | [notion](notion.md) |
-| `github` | issues, pull requests, branch prose; code opt-in | `sync` (private repositories), `fixed` | [github](github.md) |
-| `slack` | channel conversation windows and threads | `sync`, `fixed` | [slack](slack.md) |
-| `jira` | Jira Cloud issues with per-comment audiences | `sync`, `fixed` | [jira](jira.md) |
-| `jira-dc` | Issues without a security level in one Jira Data Center project | `fixed`, `sync` (reader credentials) | [jira-dc](jira-dc.md) |
-| `asana` | Tasks in one Asana project | `fixed`, `sync` (reader credentials) | [asana](asana.md) |
-| `airtable` | Selected fields from one Airtable table | `fixed`, `sync` (reader credentials) | [airtable](airtable.md) |
-| `bookstack` | Published pages in selected BookStack books | `fixed`, `sync` (reader credentials) | [bookstack](bookstack.md) |
-| `box` | Text and optional PDF and Office files in one Box folder | `fixed`, `sync` (reader credentials) | [box](box.md) |
-| `onedrive` | Text and optional PDF and Office files in one OneDrive folder | `fixed`, `sync` (delegated Graph tokens) | [onedrive](onedrive.md) |
-| `onenote` | Page titles and text in one OneNote section | `fixed`, `sync` (delegated Graph tokens) | [onenote](onenote.md) |
-| `teams` | Posts and replies in one Microsoft Teams channel | `fixed`, `sync` (delegated Graph tokens) | [teams](teams.md) |
-| `sharepoint` | Published modern pages and an optional library folder on one SharePoint site | `fixed`, `sync` (delegated Graph tokens) | [sharepoint](sharepoint.md) |
-| `outlook-calendar` | Normal-sensitivity events in one Outlook calendar and date range | `fixed`, `sync` (delegated Graph tokens) | [outlook-calendar](outlook-calendar.md) |
-| `outlook` | Messages in one Outlook mail folder | `fixed`, `sync` (delegated Graph tokens) | [outlook](outlook.md) |
-| `clickup` | Tasks and subtasks in one ClickUp List | `fixed`, `sync` (reader credentials) | [clickup](clickup.md) |
-| `trello` | Visible open cards on one Trello board | `fixed`, `sync` (reader credentials) | [trello](trello.md) |
-| `coda` | Visible canvas pages in one Coda document | `fixed`, `sync` (reader credentials) | [coda](coda.md) |
-| `dropbox` | Text and optional documents in one Dropbox folder | `fixed`, `sync` (reader credentials) | [dropbox](dropbox.md) |
-| `nextcloud` | Text and optional documents in one Nextcloud folder | `fixed`, `sync` (reader credentials) | [nextcloud](nextcloud.md) |
-| `gcs` | Text and optional PDF and Office files under one Google Cloud Storage prefix | `fixed`, `sync` (reader credentials) | [gcs](gcs.md) |
-| `azure-blob` | Text and optional PDF and Office files under one Azure Blob container prefix | `fixed`, `sync` (reader credentials) | [azure-blob](azure-blob.md) |
-| `gitbook` | Pages in one GitBook space at its active revision | `fixed`, `sync` (reader credentials) | [gitbook](gitbook.md) |
-| `google-calendar` | Events on one Google calendar | `fixed`, `sync` (reader credentials) | [google-calendar](google-calendar.md) |
-| `google-chat` | Text messages in one named space with history enabled | `fixed`, `sync` (reader credentials) | [google-chat](google-chat.md) |
-| `azure-devops` | Selected work items, wiki pages or Git files in one Azure DevOps project | `fixed`, `sync` (reader credentials) | [azure-devops](azure-devops.md) |
-| `bitbucket` | Pull requests and published comments in one Bitbucket Cloud repository | `fixed`, `sync` (reader credentials) | [bitbucket](bitbucket.md) |
-| `guru` | Published cards in one Guru collection | `fixed`, `sync` (reader credentials) | [guru](guru.md) |
-| `miro` | Text from items on one Miro board | `fixed`, `sync` (reader credentials) | [miro](miro.md) |
-| `zoom` | Cloud recording transcripts for one host and date range | `fixed`, `sync` (reader credentials) | [zoom](zoom.md) |
-| `servicenow` | Published knowledge articles or selected incidents and comments | `fixed`, `sync` (reader credentials) | [servicenow](servicenow.md) |
-| `snowflake` | Selected columns of one Snowflake view | `fixed`, `sync` (reader credentials) | [snowflake](snowflake.md) |
-| `zendesk` | Public Help Center articles or selected tickets and public replies | `fixed`, `sync` (anonymous access or reader credentials) | [zendesk](zendesk.md) |
-| `postgresql` | Selected columns from one table or view | `fixed`, `sync` (reader credentials) | [postgresql](postgresql.md) |
-| `s3` | Text and optional PDF and Office files under one bucket prefix | `fixed`, `sync` (reader credentials) | [s3](s3.md) |
-| `smb` | Text and optional PDF and Office files in one encrypted share folder | `fixed`, `sync` (reader credentials) | [smb](smb.md) |
-| `salesforce` | Selected records and fields of one Salesforce object | `fixed`, `sync` (personal OAuth tokens) | [salesforce](salesforce.md) |
-| `dynamics-365` | Selected active Dataverse accounts | `fixed`, `sync` (personal access tokens) | [dynamics-365](dynamics-365.md) |
-| `discord` | Messages and replies in one guild text channel | `sync` (channel history permissions), `fixed` | [discord](discord.md) |
-| `discourse` | Public posts in selected topics | `fixed`, `sync` (anonymous access) | [discourse](discourse.md) |
-| `mediawiki` | Selected public MediaWiki or Wikipedia pages | `fixed`, `sync` (anonymous access) | [mediawiki](mediawiki.md) |
-| `rss` | Current items in one public RSS or Atom feed | `fixed`, `sync` (anonymous access) | [rss](rss.md) |
-| `web` | Selected public HTML pages on one site | `fixed`, `sync` (anonymous access) | [web](web.md) |
-| `zulip` | Messages in one Zulip channel | `sync` (subscribers with full history), `fixed` | [zulip](zulip.md) |
-| `intercom` | Public Help Center articles in one collection | `fixed`, `sync` (configured profiles, public articles only) | [intercom](intercom.md) |
-| `hubspot` | Selected properties of HubSpot deals or companies | `fixed`, `sync` (user-level tokens and beta record permissions) | [hubspot](hubspot.md) |
-| `gmail` | Messages with one label in one Gmail mailbox | `fixed`, `sync` (reader credentials for the same mailbox) | [gmail](gmail.md) |
-| `imap` | Subjects and inline bodies in one mailbox | `fixed`, `sync` (reader credentials) | [imap](imap.md) |
-| `linear` | Unarchived issues in selected Linear teams | `fixed`, `sync` (reader credentials) | [linear](linear.md) |
-| `monday` | Active items and selected text columns on one monday.com board | `fixed`, `sync` (reader credentials) | [monday](monday.md) |
-| `youtrack` | Unrestricted reported issues in one YouTrack project | `fixed`, `sync` (reader credentials) | [youtrack](youtrack.md) |
-| `confluence` | Confluence Cloud pages in selected spaces | `sync` (page checks), `fixed` | [confluence](confluence.md) |
-| `confluence-dc` | Rendered current pages in one Confluence Data Center space | `fixed`, `sync` (reader credentials) | [confluence-dc](confluence-dc.md) |
-| `outline` | Published documents in one Outline collection | `sync` (document users), `fixed` | [outline](outline.md) |
-| `gitlab` | Issues and merge requests in one GitLab project | `sync` (private project members), `fixed` | [gitlab](gitlab.md) |
+A *source* is one `[[sources]]` table in `fyrr.toml`: one connector, one credential
+and one thing to read, such as a project or a folder. This example reads an Asana
+project. The steps are the same for every connector.
 
-**Maturity.** A [daily workflow](../../.github/workflows/live-connectors.yml)
-runs these connectors with the real CLI against a disposable real server or a
-test account at the provider. It finds a known document as an allowed reader,
-hides it from another one, removes the reader's access at the source and gives
-it back: Asana, Bitbucket, BookStack, Box, ClickUp, Coda, Confluence Cloud,
-Confluence Data Center, Discourse, GitLab, HubSpot, IMAP, Jira Cloud, Jira Data
-Center, Linear, local files, MediaWiki, monday.com, Nextcloud, Notion, Outline,
-PostgreSQL, RSS/Atom, Salesforce, SMB, Trello, web pages, YouTrack and Zulip.
+1. **Install the connector.** Its extra has the same name as its `type`. In a
+   checkout:
 
-The workflow also reads test accounts at Airtable, Discord, GitBook and
-ServiceNow, but does not change access there. S3 runs against a compatible
-server and Zendesk against a public help center. All other connectors have been
-tested only against synthetic APIs. The first run of a connector against its
-real service has often found defects, so try it on test data first.
+   ```sh
+   (cd connectors && uv sync --locked --extra asana)
+   ```
 
-Every provider page covers setup (credentials and API scopes), the
-`settings` and `scope` keys, what becomes a document, how permissions map
-to reader tokens (user and group grants), and known limits.
+   Name every extra you need in one command, because uv removes the others. The
+   contributors' `scripts/doctor` removes them too. With a downloaded binary,
+   [install the wheel](../deployment.md#downloadable-binaries) instead. The `fyrr`
+   image already has every connector, and `local-files` needs no extra.
+
+2. **Create a credential** at the service that can only read. Put it into the
+   writer's environment. The configuration names the variable, never the value:
+
+   ```sh
+   export FYRR_ASANA_TOKEN="…"
+   ```
+
+3. **Describe the source.** The connector's page has a block to copy:
+
+   ```toml
+   [[sources]]
+   id = "asana-ops"              # your name for it; never changes
+   type = "asana"
+   permissions = "fixed"         # or "sync"
+   readers = ["grp:ops"]         # who may read it; only with "fixed"
+
+   [sources.settings]            # how to connect
+   token = { env = "FYRR_ASANA_TOKEN" }
+
+   [sources.scope]               # what to read
+   project_gid = "1200123456789012"
+   ```
+
+   `fixed` shows every document to everybody in `readers`. `sync` gives each person
+   only what they can open at the source, and needs [a few more
+   steps](access.md#set-it-up): an encryption key, two intervals and accounts that
+   belong to people. [Who can read synced documents](access.md) helps you choose.
+
+4. **Try it.** A dry run reads the source and writes nothing:
+
+   ```console
+   $ fyrr config check
+   $ fyrr writer sync asana-ops --dry-run
+   source asana-ops (provider asana 0.1.4): ok
+     content      batches=1 upserts=2 deletes=0 sections=2 text_bytes=121 oversized=0 cursor_advanced=true
+     reconcile    batches=1 root_ids=2 complete=true cursor_advanced=true
+   dry run: 1 source(s) passed, 0 failed
+   ```
+
+5. **Publish.** Readers find the documents after the commit:
+
+   ```sh
+   fyrr writer sync asana-ops && fyrr writer commit
+   ```
+
+6. **Keep it up to date.** `fyrr writer serve` repeats the sync and the commit, by
+   default every 15 minutes for each source. [Scheduling](../deployment.md#scheduling)
+   shows cron instead.
+
+If a step says only that the provider failed, [find out why](#when-a-connector-fails).
+
+## All connectors
+
+**Rights with `sync`** says where the rights come from:
+[imported lists](access.md#where-the-rights-come-from), accounts you list,
+[reader profiles](access.md#reader-profiles) or public pages. Every connector also
+supports `fixed`.
+
+**Tested** says how far a connector is proven:
+
+- **Daily**: a [daily run](../../.github/workflows/live-connectors.yml) uses a real
+  server or account. It finds a document as an allowed reader, hides it from another
+  one, takes the access away at the source and gives it back.
+- **Reads daily**: the same run reads a real service but does not change access there.
+- **Simulated**: tested only against an imitation of the service. The first run
+  against the real one has often found defects, so start with test data.
+
+### Files and object storage
+
+| Connector | `type` | Reads | Rights with `sync` | Tested |
+| --- | --- | --- | --- | --- |
+| [Azure Blob Storage](azure-blob.md) | `azure-blob` | Files under one container prefix | Profiles | Simulated |
+| [Box](box.md) | `box` | Files in one folder | Profiles | Daily |
+| [Dropbox](dropbox.md) | `dropbox` | Files in one folder | Profiles | Simulated |
+| [Google Cloud Storage](gcs.md) | `gcs` | Files under one bucket prefix | Profiles | Simulated |
+| [Google Drive](google-drive.md) | `google-drive` | Docs, Sheets, Slides and uploaded files | Imported | Simulated |
+| [Local files](local-files.md) | `local-files` | Files in directories on the writer's host | Linux accounts you list | Daily |
+| [Nextcloud](nextcloud.md) | `nextcloud` | Files in one folder | Profiles | Daily |
+| [OneDrive](onedrive.md) | `onedrive` | Files in one folder | Profiles | Simulated |
+| [S3](s3.md) | `s3` | Files under one bucket prefix | Profiles | Reads daily, on a compatible server |
+| [SharePoint](sharepoint.md) | `sharepoint` | Pages of one site, and a library folder | Profiles | Simulated |
+| [SMB](smb.md) | `smb` | Files in one folder of an encrypted share | Profiles | Daily |
+
+### Documents and wikis
+
+| Connector | `type` | Reads | Rights with `sync` | Tested |
+| --- | --- | --- | --- | --- |
+| [BookStack](bookstack.md) | `bookstack` | Published pages in the books you select | Profiles | Daily |
+| [Coda](coda.md) | `coda` | Visible pages of one document | Profiles | Daily |
+| [Confluence Cloud](confluence.md) | `confluence` | Pages in the spaces you select | Accounts you list | Daily |
+| [Confluence Data Center](confluence-dc.md) | `confluence-dc` | Pages in one space | Profiles | Daily |
+| [GitBook](gitbook.md) | `gitbook` | Pages in one space | Profiles | Reads daily |
+| [Guru](guru.md) | `guru` | Published cards in one collection | Profiles | Simulated |
+| [MediaWiki and Wikipedia](mediawiki.md) | `mediawiki` | The public pages you select | Public | Daily |
+| [Miro](miro.md) | `miro` | Text on one board | Profiles | Simulated |
+| [Notion](notion.md) | `notion` | Pages and database rows under the pages you select | Profiles | Daily |
+| [OneNote](onenote.md) | `onenote` | Pages in one section | Profiles | Simulated |
+| [Outline](outline.md) | `outline` | Published documents in one collection | Imported | Daily |
+
+### Issues and code
+
+| Connector | `type` | Reads | Rights with `sync` | Tested |
+| --- | --- | --- | --- | --- |
+| [Asana](asana.md) | `asana` | Tasks in one project | Profiles | Daily |
+| [Azure DevOps](azure-devops.md) | `azure-devops` | Work items, wiki pages or files in one project | Profiles | Simulated |
+| [Bitbucket Cloud](bitbucket.md) | `bitbucket` | Pull requests and comments in one repository | Profiles | Daily |
+| [ClickUp](clickup.md) | `clickup` | Tasks and subtasks in one List | Profiles | Daily |
+| [GitHub](github.md) | `github` | Issues, pull requests and docs, and code if you ask for it | Imported, private repositories only | Simulated |
+| [GitLab](gitlab.md) | `gitlab` | Issues and merge requests in one project | Imported, private projects only | Daily |
+| [Jira Cloud](jira.md) | `jira` | Issues, with a separate audience for each comment | Imported | Daily |
+| [Jira Data Center](jira-dc.md) | `jira-dc` | Issues without a security level in one project | Profiles | Daily |
+| [Linear](linear.md) | `linear` | Issues in the teams you select | Profiles | Daily |
+| [monday.com](monday.md) | `monday` | Items on one board | Profiles | Daily |
+| [Trello](trello.md) | `trello` | Open cards on one board | Profiles | Daily |
+| [YouTrack](youtrack.md) | `youtrack` | Unrestricted issues in one project | Profiles | Daily |
+
+### Chat, mail, calendars and meetings
+
+| Connector | `type` | Reads | Rights with `sync` | Tested |
+| --- | --- | --- | --- | --- |
+| [Discord](discord.md) | `discord` | Messages in one text channel | Accounts you list | Reads daily |
+| [Gmail](gmail.md) | `gmail` | Messages with one label in one mailbox | Profiles | Simulated |
+| [Google Calendar](google-calendar.md) | `google-calendar` | Events on one calendar | Profiles | Simulated |
+| [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
+| [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |
+| [Microsoft Teams](teams.md) | `teams` | Posts and replies in one channel | Profiles | Simulated |
+| [Outlook](outlook.md) | `outlook` | Messages in one mail folder | Profiles | Simulated |
+| [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | Events in one calendar and date range | Profiles | Simulated |
+| [Slack](slack.md) | `slack` | Conversations and threads in public and private channels | Imported | Simulated |
+| [Zoom](zoom.md) | `zoom` | Transcripts of cloud recordings of one host | Profiles | Simulated |
+| [Zulip](zulip.md) | `zulip` | Messages in one channel | Imported | Daily |
+
+### Customers and support
+
+| Connector | `type` | Reads | Rights with `sync` | Tested |
+| --- | --- | --- | --- | --- |
+| [Dynamics 365](dynamics-365.md) | `dynamics-365` | Active accounts in Dataverse | Profiles | Simulated |
+| [HubSpot](hubspot.md) | `hubspot` | Deals or companies, with the properties you select | Profiles | Daily |
+| [Intercom](intercom.md) | `intercom` | Public Help Center articles in one collection | Profiles without credentials | Simulated |
+| [Salesforce](salesforce.md) | `salesforce` | Records of one object, with the fields you select | Profiles | Daily |
+| [ServiceNow](servicenow.md) | `servicenow` | Knowledge articles, or incidents with comments | Profiles | Reads daily |
+| [Zendesk](zendesk.md) | `zendesk` | Public Help Center articles, or tickets with public replies | Public, or profiles for tickets | Reads daily, public articles only |
+
+### Databases and tables
+
+| Connector | `type` | Reads | Rights with `sync` | Tested |
+| --- | --- | --- | --- | --- |
+| [Airtable](airtable.md) | `airtable` | The fields you select from one table | Profiles | Reads daily |
+| [PostgreSQL](postgresql.md) | `postgresql` | The columns you select from one table or view | Profiles | Daily |
+| [Snowflake](snowflake.md) | `snowflake` | The columns you select from one view | Profiles | Simulated |
+
+### Public web
+
+| Connector | `type` | Reads | Rights with `sync` | Tested |
+| --- | --- | --- | --- | --- |
+| [Discourse](discourse.md) | `discourse` | Public posts in the topics you select | Public | Daily |
+| [RSS and Atom](rss.md) | `rss` | Current items of one public feed | Public | Daily |
+| [Web](web.md) | `web` | The public HTML pages you select on one site | Public | Daily |
+
+## What every connector does
+
+A connector's page tells you only what is special about it. The rest is the same
+everywhere:
+
+- **New and changed documents** appear after the next sync and commit. With `sync`,
+  readers may also have to wait for
+  [the next permissions run](access.md#what-readers-see-when-something-changes).
+- **Deleted documents** disappear after a sync that is sure they are gone. Most connectors
+  read the whole source every time. When a document is missing, they read it all again in
+  the same run before they delete. GitHub, Google Drive, Jira Cloud, Notion and Slack read
+  only what changed. They find some deletions only in a complete listing, once a day by
+  default (`intervals.reconcile`). To run it at once:
+  `fyrr writer sync SOURCE --kind reconcile`.
+- **An incomplete answer** fails the run: a page that is missing, cut short or not what
+  the service documents. No document is deleted because it was missing from such an
+  answer. Changes that the run sent before stay, and the next run tries again.
+- **A document that cannot be read** goes into
+  [quarantine](../architecture.md#terms): invalid text, a damaged file, or text over
+  `writer.document_max_bytes`. With `fixed`, readers keep the last good version. With
+  `sync`, that [depends on the
+  connector](access.md#what-readers-see-when-something-changes). `fyrr writer status`
+  counts them.
+- **A document whose link is over 4,096 bytes** is left out by most connectors, as no
+  citation could hold the link. If it was indexed before, it is removed.
+- **A scan has bounds**: for most connectors 100,000 documents, 10,000 requests
+  including retries, and 16 MiB for each response. Split a larger source into several
+  with a narrower scope. Pages name the connectors with other bounds.
+- **Rate limits** are respected. The connector tries a request up to six times and
+  waits up to five minutes in all. When the service asks for more, or does not say for how
+  long, the run usually fails, and the next one tries again.
+- **Credentials are used as they are.** Unless its page says otherwise, a connector
+  does not renew a token. Replace it before it expires, and restart a running
+  `fyrr writer serve`: it keeps the environment it started with.
+- **`settings.api_endpoint`**, where a connector has it, is the server that receives
+  the requests and your credentials. For a cloud service, set it only to use a proxy or
+  a test server. It must be HTTPS: `config check` refuses `http://`, except for
+  `localhost`, `127.0.0.1` and `[::1]`.
+
+Gmail, Google Calendar, Google Chat and Miro have quotas for each minute and do not
+always say how long to wait. With `fixed`, the connector waits and repeats the request
+for about two minutes. With `sync` it fails at once, because waiting for one person
+would hold up the rights of everybody else.
+
+## When a connector fails
+
+A sync reports `provider_failure`, and names the connector's own code on stderr:
+
+```text
+error: source drive: content: provider_failure: google_drive_file_changed
+```
+
+A dry run says `the provider failed: google_drive_file_changed`, and the log of
+`fyrr writer serve` adds [`cause=google_drive_file_changed`](../operations.md#codes-of-a-failed-worker).
+The connector's page explains the common codes.
+
+fyrr shows only the codes that it knows from the bundled connectors. Any other message could
+contain private data, so you see `provider_failure` alone. `fyrr config check` finds unknown
+keys and wrong types, but not every mistake in `settings` and `scope`.
+
+To see the reason when there is no code, run the connector without fyrr:
+
+1. Install the extra `testkit` next to the one of the connector. The `fyrr` image does not
+   have it, so use a [virtual environment](../deployment.md#install-the-connectors) instead.
+2. Save this as `why.py`. Put in the `id` of your source and the kind that failed:
+   `content`, `reconcile`, `permissions` or `members`.
+
+   ```python
+   import tomllib
+
+   from fyrr_connectors import testkit
+
+   with open("fyrr.toml", "rb") as file:
+       sources = tomllib.load(file)["sources"]
+   source = next(s for s in sources if s["id"] == "asana-ops")
+   testkit.run_sync(
+       source["type"],
+       "content",
+       permissions=source.get("permissions", "sync"),
+       settings=source.get("settings"),
+       scope=source.get("scope"),
+   )
+   ```
+
+3. Run it with the Python that has the connector, in the writer's environment:
+   `"$VIRTUAL_ENV/bin/python" why.py`.
+
+The last line of the output names the reason. The script writes nothing to fyrr. It reads the source from the beginning, so on a
+large one it takes long and uses up requests.
+
+No output means that the read worked. The script knows neither where the last sync stopped
+nor what is indexed, so it cannot show a failure that depends on them.
+
+## PDF and Office files
+
+These connectors read `.txt` and `.md` files, and PDF, DOCX, XLSX and PPTX files when
+you ask for them: Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud,
+OneDrive, S3, SharePoint and SMB. [Local files](local-files.md) and
+[Google Drive](google-drive.md) can do it too, with settings of their own.
+
+1. Install the extra `documents` next to the one of the connector:
+
+   ```sh
+   (cd connectors && uv sync --locked --extra s3 --extra documents)
+   ```
+
+2. Turn it on in the source's scope:
+
+   ```toml
+   [sources.scope]               # for SharePoint: [sources.scope.library]
+   include_documents = true
+   ```
+
+What to expect:
+
+- A PDF needs a text layer. fyrr does no OCR, and refuses encrypted files.
+- From a Word file it reads the body and its tables, not comments, headers or
+  deleted text.
+- A file without any text is not indexed. If it was before, it is removed.
+- A damaged file, or one that takes the parser over 20 seconds, goes into quarantine.
+- Both the file and its text must fit `writer.document_max_bytes`.
+- The parser runs in a process of its own, without the connector's credentials. On
+  Linux it gets 768 MiB of memory and 15 seconds of processor time. If it cannot
+  start, the run fails and the next one tries again.
 
 ## Python versions
 
-The SDK and the bundled providers need Python 3.11 or newer. The connector
-test suite and `mypy` were run by hand under CPython 3.11, 3.12, 3.13 and 3.14
-for this release; CI runs the default, 3.13. The `fyrr`
-binary does not link Python, so the interpreter only has to be one the
-SDK supports; it need not match the one `fyrr` was built with.
+Connectors run in Python 3.11 or newer. This release was tested with 3.11 to 3.14.
 
-## Shared configuration
-
-In a checkout, install a remote provider's extra with
-`(cd connectors && uv sync --locked --extra slack)`, replacing `slack` with
-its source type. Rerun this after `scripts/doctor`, which syncs the
-environment without extras. The full image includes all bundled extras.
-A source's `settings.api_endpoint` can select a trusted proxy or test server;
-leave it at its default for the upstream API.
-Slack and Jira Cloud `settings.corporate_domains` default to
-`identity.directory.verified_domains`; only corporate e-mails in these domains
-link automatically to canonical users. Set `[]` to require explicit links.
-See [identity configuration](../identity.md).
-
-For `permissions = "sync"`, set `identity.encryption_key` and intervals:
-
-```toml
-[sources.intervals]
-permissions = "15m"
-members = "15m"
-```
-
-A failed or partial permission/member read publishes nothing and keeps the
-last published rights; the reader has no clock, so a source that stays broken
-is retired by the operator. See [revocation](../security.md#revocation).
-
-Common rules for every source:
-
-- `permissions = "sync"` publishes the source's own access rights and needs
-  `intervals.permissions`; `intervals.members` is optional and, when set,
-  its reads are recorded in `writer status` too. `permissions = "fixed"` grants the
-  configured `readers` to every document and makes no permission or member
-  reads.
-- Every source runs a full-ID listing on `intervals.reconcile` (1 day);
-  only a listing the provider marks complete may delete documents.
-- Documents over `document_max_bytes`, invalid text or a malformed
-  representation are quarantined: the last good revision stays visible and
-  `writer status` counts the quarantine. Only a [`jira`](jira.md#permissions)
-  issue whose comment restrictions changed as well leaves the index.
-- A document whose URL is over 4,096 bytes, as a long file path can be, is
-  skipped, and removed if it was indexed before: no citation can hold it.
-- The `gmail`, `google-calendar`, `google-chat` and `miro` APIs have a quota
-  per minute, and their refusal need not have a `Retry-After`. With
-  `permissions = "fixed"` the connector repeats such a request up to five
-  times within about two minutes. With `permissions = "sync"` it does not: a
-  permissions run publishes its revocations when it ends, so waiting for one
-  reader would hold up those of the others.
-- A connector that checks access with two complete passes over the source
-  grants a document only to the readers whom both passes found for it. From
-  the others it is hidden until the next run, also when it only changed in
-  between or a shifted page made one pass miss it. A reader with documents in
-  only one of the passes may have had a failed read: such grants are
-  inconsistent, and the run fails.
-- A failed permission scan keeps the previous grants. For
-  [Notion](notion.md#checking-each-readers-access),
-  [Jira Data Center](jira-dc.md#synchronized-access),
-  [Confluence Data Center](confluence-dc.md#synchronized-access),
-  [Asana](asana.md#synchronized-access),
-  [Airtable](airtable.md#synchronized-access),
-  [BookStack](bookstack.md#synchronized-access),
-  [Box](box.md#synchronized-access),
-  [OneDrive](onedrive.md#delegated-access-checks),
-  [Outlook](outlook.md#synchronized-access),
-  [Outlook Calendar](outlook-calendar.md#synchronized-access),
-  [SharePoint](sharepoint.md#delegated-access-checks),
-  [Microsoft Teams](teams.md#delegated-access-checks),
-  [OneNote](onenote.md#synchronized-access),
-  [ClickUp](clickup.md#synchronized-access),
-  [Trello](trello.md#synchronized-access),
-  [Coda](coda.md#synchronized-access),
-  [Dropbox](dropbox.md#synchronized-access),
-  [Nextcloud](nextcloud.md#synchronized-access),
-  [Google Cloud Storage](gcs.md#synchronized-access),
-  [Azure Blob Storage](azure-blob.md#synchronized-access),
-  [GitBook](gitbook.md#synchronized-access),
-  [Google Calendar](google-calendar.md#synchronized-access),
-  [Google Chat](google-chat.md#synchronized-access),
-  [Azure DevOps](azure-devops.md#synchronized-access),
-  [Bitbucket Cloud](bitbucket.md#synchronized-access),
-  [Guru](guru.md#synchronized-access),
-  [Miro](miro.md#synchronized-access),
-  [Zoom](zoom.md#synchronized-access),
-  [ServiceNow](servicenow.md#synchronized-access),
-  [Snowflake](snowflake.md#synchronized-access),
-  [Zendesk tickets](zendesk.md#synchronized-access),
-  [PostgreSQL](postgresql.md#synchronized-access),
-  [S3](s3.md#synchronized-access),
-  [SMB](smb.md#synchronized-access),
-  [Salesforce](salesforce.md#synchronized-access),
-  [Gmail](gmail.md#synchronized-access),
-  [IMAP](imap.md#synchronized-access),
-  [Dynamics 365](dynamics-365.md#synchronized-access),
-  [Linear](linear.md#synchronized-access),
-  [monday.com](monday.md#synchronized-access) and
-  [YouTrack](youtrack.md#synchronized-access), a failed personal read excludes
-  that reader from the result. A successful scan can revoke all grants.
-  [HubSpot](hubspot.md#synchronized-access) also requires a record-level
-  permission check. Two failed permission listings can revoke all grants.
-  [Discourse](discourse.md#synchronized-access),
-  [MediaWiki](mediawiki.md#synchronized-access),
-  [RSS and Atom](rss.md#synchronized-access), [Web](web.md#synchronized-access) and
-  [Zendesk Help Center](zendesk.md#synchronized-access) grant a public
-  principal access to matching revisions. Two failed anonymous reads can
-  revoke all public grants.
-  [Intercom](intercom.md#synchronized-access) checks public visibility for
-  explicitly configured profiles. It never uses personal credentials.
-- Settings secrets are `{ env = "VAR" }` references, validated by the
-  provider's schema (`fyrr config check`, `fyrr config schema`).
-- `fyrr writer sync --dry-run` runs the provider and validates its output
-  without writing anything.
-
-[Writing a provider](authoring.md) describes the SDK contract for your own
-sources.
+The `fyrr` binary itself contains no Python and no connector. It starts the Python of
+the environment that `VIRTUAL_ENV` names, or the `python3` next to `fyrr` or on
+`PATH`. Install the `fyrr-connectors` wheel of the same release there, not the package
+from PyPI. `fyrr writer providers` lists what it finds.

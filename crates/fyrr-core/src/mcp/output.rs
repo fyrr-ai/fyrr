@@ -94,7 +94,7 @@ pub struct Excerpt {
 pub struct FetchOutput {
     pub documents: Vec<FetchedDocument>,
     pub next_cursor: Option<String>,
-    /// Single-lookup window status; list requests report status on each document.
+    /// Whether the text of a window changed; for a list, of any document of this page.
     pub document_changed: bool,
     /// Codepoint range served for a window, after the content limit.
     pub window: Option<ServedWindow>,

@@ -8,25 +8,19 @@
 # publishes this script's output.
 #
 # Both binaries are compiled once (scripts/lib.sh release_binaries) and the
-# images package those files. A build host whose glibc is newer than the
-# runtime images' cannot do that: its binaries would not start in them. The
-# images then compile their own binaries in the pinned builder stage, and
-# manifest.txt records which happened as `image_binaries`.
+# images package those files. Both must run with glibc 2.34.
 #
 #   scripts/release [--version V] [--out DIR] [--binaries DIR] [--no-images]
-#                   [--prebuilt-images]
 #
 # --version V        artifact version (default: `git describe --tags --always`;
 #                    a dirty tree is refused)
 # --out DIR          output directory (default: target/release-artifacts)
 # --binaries DIR     assemble from DIR/fyrr and DIR/fyrr-reader instead of
 #                    compiling, for binaries built elsewhere from this commit
-#                    (for example in docker/Dockerfile's builder stage)
 # --no-images        skip the images (their row in manifest.txt is then n/e)
 #                    and the preflight's Docker checks (scripts/doctor --local,
 #                    which only warns about cargo-deny); compiling the binaries
 #                    on the host still requires the pinned mbx
-# --prebuilt-images  fail instead of compiling a second time for the images
 #
 # Output: DIR/fyrr-V/ with LICENSE and NOTICE, the full and reader-only
 # binaries, the SDK wheel, the generated schemas and MCP fixtures (with
@@ -43,7 +37,7 @@ cd "$ROOT"
 VERSION=""
 OUT="$ROOT/target/release-artifacts"
 IMAGES=1
-PREBUILT_ONLY=0
+readonly GLIBC_MAX=2.34
 SUPPLIED=""
 while (($#)); do
   case "$1" in
@@ -55,8 +49,7 @@ while (($#)); do
       shift 2
       ;;
     --no-images) IMAGES=0; shift ;;
-    --prebuilt-images) PREBUILT_ONLY=1; shift ;;
-    *) die "unknown argument $1 (use --version V, --out DIR, --binaries DIR, --no-images, --prebuilt-images)" ;;
+    *) die "unknown argument $1 (use --version V, --out DIR, --binaries DIR, --no-images)" ;;
   esac
 done
 
@@ -120,11 +113,31 @@ mkdir -- "$DIR"
 
 # Runtime facts come from the exported ELF, not the build host's libc version.
 binary_runtime() {
-  local binary="$1" dynamic headers symbols glibc interpreter needed rpath runpath
+  local binary="$1" dynamic headers symbols versions version glibc interpreter needed rpath runpath unsupported=0
   dynamic="$(LC_ALL=C readelf --dynamic "$binary")" || return 1
   headers="$(LC_ALL=C readelf --program-headers --wide "$binary")" || return 1
   symbols="$(LC_ALL=C readelf --version-info "$binary")" || return 1
-  glibc="$(sed -nE 's/.*Name: GLIBC_([0-9.]+).*/\1/p' <<<"$symbols" | sort -Vu | tail -n1)" || return 1
+  # readelf can succeed without reading VERNEED when section headers are stripped.
+  if [[ "$dynamic" == *"(VERNEED"* && "$symbols" != *"Name: "* ]]; then
+    echo "cannot read version requirements (VERNEED) for $(basename "$binary")" >&2
+    return 1
+  fi
+  versions="$(sed -nE 's/.*Name: GLIBC_([^[:space:]]+).*/\1/p' <<<"$symbols" | sort -Vru)" || return 1
+  glibc="$(head -n1 <<<"$versions")"
+  # Report every version over the limit. The newest reference may be weak.
+  while read -r version; do
+    [[ -n "$version" ]] || break
+    if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+      echo "$(basename "$binary") has unsupported requirement GLIBC_$version" >&2
+      unsupported=1
+      continue
+    fi
+    printf '%s\n' "$version" "$GLIBC_MAX" | sort -VC && continue
+    echo "$(basename "$binary") references GLIBC_$version (release limit is GLIBC_$GLIBC_MAX)" >&2
+    LC_ALL=C readelf --dyn-syms --wide "$binary" | grep -F "@GLIBC_$version " >&2
+    unsupported=1
+  done <<<"$versions"
+  ((unsupported == 0)) || return 1
   interpreter="$(sed -nE 's/.*Requesting program interpreter: ([^]]*)].*/\1/p' <<<"$headers")" || return 1
   needed="$(sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' <<<"$dynamic" | paste -sd, -)" || return 1
   rpath="$(sed -n 's/.*(RPATH).*\[\(.*\)\]/\1/p' <<<"$dynamic")" || return 1
@@ -155,8 +168,8 @@ else
 fi
 install -m 0755 "$BINARIES/fyrr" "$DIR/fyrr-$VERSION-$PLATFORM"
 install -m 0755 "$BINARIES/fyrr-reader" "$DIR/fyrr-reader-$VERSION-$PLATFORM"
-full_runtime="$(binary_runtime "$DIR/fyrr-$VERSION-$PLATFORM")" || die "cannot inspect full binary runtime"
-reader_runtime="$(binary_runtime "$DIR/fyrr-reader-$VERSION-$PLATFORM")" || die "cannot inspect reader binary runtime"
+full_runtime="$(binary_runtime "$DIR/fyrr-$VERSION-$PLATFORM")" || die "full binary failed runtime checks"
+reader_runtime="$(binary_runtime "$DIR/fyrr-reader-$VERSION-$PLATFORM")" || die "reader binary failed runtime checks"
 # The full binary embeds no Python: it must not need libpython, and it runs
 # without any interpreter on the host.
 if grep -qi 'libpython' <<<"$full_runtime"; then die "the full binary needs libpython"; fi
@@ -180,20 +193,9 @@ tar -czf "$DIR/fyrr-contracts-$VERSION.tar.gz" -C "$ROOT" LICENSE NOTICE schemas
 # --- images (built and tested by scripts/images) ------------------------------
 image_row="images  n/e  (--no-images)"
 image_tag=""
-image_binaries=""
 if ((IMAGES)); then
-  needed_glibc="$(printf '%s\n%s\n' "$full_runtime" "$reader_runtime" | awk '$1 == "glibc_symbols_max" {print $2}' | sort -V | tail -n1)"
-  if [[ "$(printf '%s\n%s\n' "$needed_glibc" "$IMAGE_GLIBC" | sort -V | tail -n1)" == "$IMAGE_GLIBC" ]]; then
-    image_binaries=release
-    image_source=(--binaries "$BINARIES")
-    log "packaging and testing both images from the release binaries with scripts/images"
-  else
-    ((!PREBUILT_ONLY)) || die "the release binaries need glibc $needed_glibc; the runtime images have $IMAGE_GLIBC (--prebuilt-images)"
-    image_binaries=builder
-    image_source=()
-    log "the release binaries need glibc $needed_glibc, newer than the runtime images' $IMAGE_GLIBC: scripts/images compiles in the builder stage"
-  fi
-  "$ROOT/scripts/images" "${image_source[@]}" >"$LOGS/images.log" 2>&1 || { tail -n 30 "$LOGS/images.log"; die "scripts/images failed (log: ${LOGS#"$ROOT"/}/images.log)"; }
+  log "packaging and testing both images from the release binaries with scripts/images"
+  "$ROOT/scripts/images" --binaries "$BINARIES" >"$LOGS/images.log" 2>&1 || { tail -n 30 "$LOGS/images.log"; die "scripts/images failed (log: ${LOGS#"$ROOT"/}/images.log)"; }
   image_tag="$(worktree_image_tag)"
   docker image save "fyrr:$image_tag" | gzip >"$DIR/fyrr-image-$VERSION-$PLATFORM.tar.gz"
   docker image save "fyrr-reader:$image_tag" | gzip >"$DIR/fyrr-reader-image-$VERSION-$PLATFORM.tar.gz"
@@ -223,7 +225,7 @@ fi
   echo "$image_row"
   if [[ -n "$image_tag" ]]; then
     echo "image_tag $image_tag"
-    echo "image_binaries $image_binaries"
+    echo "image_binaries release"
   fi
   echo
   echo "size  file"

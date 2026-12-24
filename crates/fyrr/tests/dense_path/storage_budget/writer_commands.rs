@@ -639,6 +639,124 @@ async fn a_permissions_read_that_changes_nothing_writes_its_cursor_three_times()
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Counts refer to the served documents and to confirmed content history.
+/// A source can finish without producing an envelope.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn status_distinguishes_empty_missing_and_unread_sources() {
+    use super::hosts::{command, worker_sync};
+    use super::incremental_source::{doc, fixture_host_at, input, publish};
+    let (worker, commit, root) =
+        fixture_host_at(4, true, "dense-fixture", setup_sized(Backend::Local, 4));
+    let seen = Seen::default();
+    let (observed, stop, _observer) = behind(
+        root.join("status.toml"),
+        &std::fs::read_to_string(&commit).unwrap(),
+        seen.hook(),
+    );
+    let status = || {
+        let mark = seen.len();
+        let report = command(&observed, &["writer", "status", "--sources"]);
+        assert!(seen.all(mark).iter().all(|r| !writes_storage(r)));
+        assert!(!report.to_string().contains("private-account"));
+        report["sources"]["incremental"].clone()
+    };
+    let default = command(&observed, &["writer", "status"]);
+    assert!(default.get("sources").is_none());
+    assert_eq!(status()["content_read"], "never");
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let mark = seen.len();
+    publish(&observed);
+    assert!(seen.all(mark).iter().all(|r| !writes_storage(r)));
+    let empty = status();
+    assert_eq!(empty["content_read"], "completed");
+    assert!(empty["last_read_at"].is_string() && empty["age_ms"].is_u64());
+    assert_eq!(empty["documents"], 0);
+    assert_eq!(empty["quarantine_entries"], json!({}));
+    assert!(empty["unlinked_accounts"].is_null());
+
+    let cursor = super::write_service::storage(&worker).join("cursors/incremental-content.json");
+    let stale = std::fs::read(&cursor).unwrap();
+    let text = std::fs::read_to_string(&worker).unwrap();
+    std::fs::write(&worker, text + "\n[writer]\ndocument_max_bytes='64KiB'\n").unwrap();
+    input(
+        &root,
+        json!({
+            "epoch":1,
+            "content":[[
+                {"id":"two","revision":"r1","texts":["fixture document 0","fixture document 1"],
+                 "section_readers":[["grp:group"],["grp:group"]]},
+                doc("big","r1",&"x".repeat(70*1024))
+            ]],
+            "permissions":[[{"id":"two","revision":"p1","readers":["grp:group"]}]],
+            "members":[{"users":[
+                {"id":"private-account","active":true},
+                {"id":"linked","active":true,"email":"fixture@example.test",
+                 "email_verification":"verified_corporate"}
+            ]}]
+        }),
+    );
+    worker_sync(
+        &worker,
+        &[
+            "incremental",
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+            "--kind",
+            "members",
+        ],
+    );
+    // Lose the cursor before the first publication of this source, then
+    // restore an older, valid cursor after the publication takes the skip.
+    let broken = || {
+        let report = command(&observed, &["writer", "status", "--sources"]);
+        assert_eq!(report["blocked_sources"], json!(["incremental"]));
+        let row = &report["sources"]["incremental"];
+        json!([
+            row["content_read"],
+            row["last_read_at"],
+            row["age_ms"],
+            row["quarantine_history"],
+            row["quarantine_entries"]
+        ])
+    };
+    let current = std::fs::read(&cursor).unwrap();
+    let saved = cursor.with_extension("saved");
+    std::fs::rename(&cursor, &saved).unwrap();
+    let lost = broken();
+    std::fs::rename(&saved, &cursor).unwrap();
+    let published = publish(&commit);
+    std::fs::write(&cursor, stale).unwrap();
+    let restored = broken();
+    std::fs::write(&cursor, current).unwrap();
+    let unknown = json!(["unknown", null, null, "incomplete", null]);
+    assert_eq!([lost, restored], [unknown.clone(), unknown]);
+
+    let read = status();
+    assert_eq!(read["documents"], 1, "{read} {published}");
+    assert_eq!(read["unlinked_accounts"], 1);
+    assert_eq!(read["quarantine_entries"], json!({"document_oversized":1}));
+
+    // Move the watermark past the skip so maintenance can prune it.
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("two","r2","fixture document 0")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(status()["quarantine_entries"], read["quarantine_entries"]);
+    fyrr_core::clock::advance(Duration::from_secs(4 * 24 * 3600)).unwrap();
+    command(&commit, &["writer", "maintain"]);
+    let missing = status();
+    assert_eq!(missing["content_read"], "completed");
+    assert_eq!(missing["quarantine_history"], "incomplete");
+    assert!(missing["quarantine_entries"].is_null());
+    assert_eq!(missing["documents"], 1);
+    stop.store(true, Ordering::SeqCst);
+}
+
 /// What `writer status` and `writer commit --receipt` read of the publication
 /// chain, on a namespace with four retained publications.
 /// Each manifest is named by its place in the chain, `p0` the served one.

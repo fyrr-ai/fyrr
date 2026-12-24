@@ -147,9 +147,13 @@ fn with_budget_key(config: &Path, args: &[&str], key: &str) {
 /// the configuration, its text, the name and the key. The reader has the
 /// longest interval: no check of its own during the test.
 fn keyed(rights: &str) -> (PathBuf, FixtureRoot, String, String, String) {
-    let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    keyed_on(Backend::Local, rights)
+}
+
+fn keyed_on(backend: Backend, rights: &str) -> (PathBuf, FixtureRoot, String, String, String) {
+    let (config, root) = setup_on(backend);
     let key = format!("fyrr_key_{:064}", 6);
     let text = format!(
         "{}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\n{rights}\n",

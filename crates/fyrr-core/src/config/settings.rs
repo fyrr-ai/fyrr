@@ -26,8 +26,15 @@ impl Namespace {
     #[must_use]
     pub fn new(process: Arc<Config>, name: &str, settings: Arc<NamespaceSettings>) -> Option<Self> {
         let rerank = reranker(process.namespace.rerank.as_ref(), settings.rerank.as_ref())?;
-        let mut embedding = process.embedding.clone();
-        embedding.take_profile(&settings.embedding);
+        let embedding =
+            settings
+                .embedding
+                .as_ref()
+                .map_or_else(EmbeddingConfig::default, |profile| {
+                    let mut config = process.embedding.clone();
+                    config.take_profile(profile);
+                    config
+                });
         Some(Self {
             process,
             name: name.to_owned(),
@@ -162,7 +169,7 @@ impl Config {
     #[must_use]
     pub fn namespace_settings(&self) -> NamespaceSettings {
         NamespaceSettings {
-            embedding: self.embedding.identity(),
+            embedding: Some(self.embedding.identity()),
             rerank: self
                 .namespace
                 .rerank
@@ -176,14 +183,15 @@ impl Config {
     /// place of the defaults the file supplies for a new namespace. What stays
     /// is process configuration: the embedding endpoint, credentials, spend and
     /// timeouts, the reranker's endpoint, credential, spend and deadline, and
-    /// everything outside `[namespace]` and the embedding profile. `None` when
+    /// everything outside `[namespace]` and the embedding profile. Writer
+    /// commands require an embedding profile. Also returns `None` when
     /// the namespace has a reranker and this configuration has no
     /// `[namespace.rerank]` to reach one with.
     #[must_use]
     pub fn with_settings(&self, settings: &NamespaceSettings) -> Option<Self> {
         let rerank = reranker(self.namespace.rerank.as_ref(), settings.rerank.as_ref())?;
         let mut config = self.clone();
-        config.embedding.take_profile(&settings.embedding);
+        config.embedding.take_profile(settings.embedding.as_ref()?);
         config.namespace.settings.clone_from(&settings.namespace);
         config.namespace.rerank = rerank;
         Some(config)

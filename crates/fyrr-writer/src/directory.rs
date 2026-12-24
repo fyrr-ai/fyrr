@@ -338,6 +338,7 @@ pub(crate) async fn prepare(
         .generation
         .checked_add(1)
         .ok_or(WriterError::IdentityGenerationOverflow)?;
+    crate::serve::file::unchanged()?;
     let configured = crate::commit::configured_identity(config, generation)?;
     let policy = crate::io::policy_in(config, store.as_ref(), &root, &head).await?;
     // Equal content returned above: `inputs` hold the new directory object, so

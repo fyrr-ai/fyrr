@@ -53,6 +53,8 @@ pub(crate) struct Candidate {
     lease_generation: u64,
     sequence: u64,
     rejection_generation: u32,
+    /// The publication it was prepared against, 0 before the first.
+    base: u64,
     created_at: chrono::DateTime<chrono::Utc>,
     complete: bool,
     part: bool,
@@ -71,6 +73,7 @@ impl Candidate {
             lease_generation: e.lease_generation,
             sequence: e.sequence,
             rejection_generation: e.rejection_generation,
+            base: e.base_head.as_ref().map_or(0, |base| base.content_sequence),
             created_at: e.created_at,
             complete: crate::apply::complete_read(&e),
             part: group::part_before(&e).is_some(),
@@ -169,6 +172,7 @@ pub(crate) fn select_group(
     let rotation = head.content.as_ref().map_or(0, |p| p.sequence);
     sort_for_selection(&mut pending, &unresolved, rotation);
     if head.content.is_some() {
+        hold_ending_reads(config, policy, &mut pending);
         return select_from_sorted(config, pending, head);
     }
     // The empty namespace's first IVF training takes everything.
@@ -190,6 +194,26 @@ pub(crate) fn select_group(
     let mut group = select_from_sorted(config, content, head)?;
     group.extend(owned(waiting)?);
     Ok(group)
+}
+
+/// Holds back the permissions reads of a source whose published reader list they end
+/// ([`listed`](super::listed)) while content of it waits that was prepared no later: its
+/// rows may state the readers of the time when the source was `fixed`, and the read that
+/// ends the list replaces those only in what is committed before it.
+fn hold_ending_reads(config: &Config, policy: &PolicyArtifact, pending: &mut Vec<Candidate>) {
+    let mut oldest: HashMap<String, u64> = HashMap::new();
+    for e in pending.iter() {
+        if e.kind == SyncKind::Content && super::listed(config, policy, &e.source_id) {
+            let base = oldest.entry(e.source_id.clone()).or_insert(e.base);
+            *base = e.base.min(*base);
+        }
+    }
+    pending.retain(|e| {
+        e.kind != SyncKind::Permissions
+            || oldest
+                .get(&e.source_id)
+                .is_none_or(|content| *content > e.base)
+    });
 }
 
 fn owned(group: Vec<Candidate>) -> Result<Vec<PreparedEnvelope>> {

@@ -10,6 +10,7 @@ fn readiness_wire_preserves_states_degradation_and_nulls() {
             let mut observed = Readiness {
                 check_failed: false,
                 ready: true,
+                vectorless: false,
                 state,
                 publication_id: "p".into(),
                 io: IoSnapshot {

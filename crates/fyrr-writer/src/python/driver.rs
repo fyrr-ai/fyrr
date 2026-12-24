@@ -1,8 +1,9 @@
 //! One provider boundary with explicit row and diagnostic policies.
+use super::failure_code::FailureCode;
 use super::host::{Bounds, Failure, Host, Revisions, Rows};
 use crate::batch::{BatchChecker, BatchRejection, KindStats};
 use crate::worker::Diagnostic;
-use crate::{Result, WriterError};
+use crate::{ProviderReason, Result, WriterError};
 use fyrr_core::connector::{ConnectorBatch, SyncKind};
 
 #[derive(Clone, Copy)]
@@ -13,7 +14,7 @@ pub(super) enum RowPolicy {
 }
 
 pub(super) struct ErrMap<E> {
-    provider: E,
+    provider: fn(Option<FailureCode>, ProviderReason) -> E,
     tuple: E,
     batch: E,
     pub(super) validation: fn(BatchRejection) -> E,
@@ -22,7 +23,7 @@ pub(super) struct ErrMap<E> {
 impl<E: Copy> ErrMap<E> {
     fn of(&self, failure: Failure) -> E {
         match failure {
-            Failure::Provider => self.provider,
+            Failure::Provider(code, reason) => (self.provider)(code, reason),
             Failure::Tuple => self.tuple,
             Failure::Batch => self.batch,
         }
@@ -31,7 +32,10 @@ impl<E: Copy> ErrMap<E> {
 
 impl ErrMap<Diagnostic> {
     pub(super) const DRY_RUN: Self = Self {
-        provider: Diagnostic::ProviderFailure,
+        provider: |code, reason| match (code, reason) {
+            (None, ProviderReason::Other) => Diagnostic::ProviderFailure,
+            _ => Diagnostic::ProviderDetail(code, reason),
+        },
         tuple: Diagnostic::BatchRejected,
         batch: Diagnostic::BatchRejected,
         validation: |_| Diagnostic::BatchRejected,
@@ -40,7 +44,10 @@ impl ErrMap<Diagnostic> {
 
 impl ErrMap<WriterError> {
     pub(super) const NON_CONTENT: Self = Self {
-        provider: WriterError::ProviderFailure,
+        provider: |code, reason| match (code, reason) {
+            (None, ProviderReason::Other) => WriterError::ProviderFailure,
+            _ => WriterError::ProviderFailureCause(code.map(FailureCode::as_str), reason),
+        },
         tuple: WriterError::BatchInvalid,
         batch: WriterError::BatchInvalid,
         validation: |rejection| match rejection {

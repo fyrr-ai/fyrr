@@ -193,8 +193,12 @@ def _quota_used_up(response) -> bool:
     status = response.status_code
     if status not in (403, 429) or "Retry-After" in response.headers:
         return False
+    return status == 429 or _has_quota_reason(response)
+
+
+def _has_quota_reason(response) -> bool:
     try:
-        return status == 429 or google_error(response, ValueError())[0] in RATE_LIMIT_REASONS
+        return google_error(response, ValueError())[0] in RATE_LIMIT_REASONS
     except (requests.RequestException, OSError, ValueError):
         return False
 
@@ -203,20 +207,29 @@ def json_response(response, retries, error, limit, http_error=None, *, quota=Fal
     """Strict JSON/200 status handling, with provider-selected diagnostics. `quota`: whether to
     wait for a used-up quota per minute."""
     policy, status = retries.policy, response.status_code
-    http_error = http_error or (lambda status, code: error(code))
+
+    def failure(code):
+        if http_error is not None:
+            return http_error(status, code)
+        exc = error(code)
+        exc.status = status
+        # Google's 403 for a used-up quota, where the caller cannot wait for it.
+        exc.transient = status == 403 and _has_quota_reason(response)
+        return exc
+
     if quota and _quota_used_up(response):
         # 4 to 64 seconds, 124 in all, to outlast the minute.
-        return Retry(http_error(status, "rate_limited"), 4 * 2**retries.attempt)
+        return Retry(failure("rate_limited"), 4 * 2**retries.attempt)
     if policy.retryable(status):
         wait = None
         if status == 429:
             wait = retry_after(response.headers.get("Retry-After", ""))
             if wait is None or wait > policy.budget:
-                raise error("rate_header_invalid")
+                raise failure("rate_header_invalid")
         code = "rate_limited" if status == 429 else policy.server_error
-        return Retry(http_error(status, code), wait)
+        return Retry(failure(code), wait)
     if status != 200:
-        raise http_error(status, dict(policy.status_errors).get(status, "http_failure"))
+        raise failure(dict(policy.status_errors).get(status, "http_failure"))
     return decode_json(
         read_body(response, limit, error("response_limit")), error("response_invalid")
     )

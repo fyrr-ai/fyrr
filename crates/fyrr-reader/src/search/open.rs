@@ -58,7 +58,7 @@ impl PreparedReader {
             store: control_backend,
             root: control_root,
             listing,
-        } = namespace_store_with_listing(&config)?;
+        } = reader_namespace_store(&config)?;
         let directory = match mirror {
             Some(directory) => directory,
             None => {
@@ -111,7 +111,7 @@ impl PreparedReader {
     fn storage_options(config: &Config) -> Result<fyrr_core::config::StorageOptions> {
         config
             .storage
-            .object_store_options(&ProcessEnvironment)
+            .reader_options(&ProcessEnvironment)
             .map_err(|_| StorageConfigurationInvalid)
     }
 
@@ -163,16 +163,17 @@ impl PreparedReader {
             Arc::new(policy.settings.clone()),
         )
         .ok_or(IncompatibleIndex)?;
-        let (queries, mut reranker) = previous
-            .map_or_default(|providers| (Some(providers.query_embeddings), providers.reranker));
+        let (queries, mut reranker) =
+            previous.map_or_default(|providers| (providers.query_embeddings, providers.reranker));
         let query_embeddings = match queries {
-            Some(shared) if shared.serves(published.embedding()) => shared,
+            _ if policy.settings.embedding.is_none() => None,
+            Some(shared) if shared.serves(published.embedding()) => Some(shared),
             // The first open, or a namespace recreated with another profile.
-            _ => embedding::QueryEmbeddings::charging(
+            _ => Some(embedding::QueryEmbeddings::charging(
                 published.embedding(),
                 preparation_budget.clone(),
                 &preparation_budget.spent,
-            )?,
+            )?),
         };
         // Binding checks which identical index files are already on disk.
         let mirror = namespace.mirror.clone();
@@ -566,6 +567,7 @@ impl PreparedReader {
         crate::readiness::Readiness {
             check_failed: false,
             ready: true,
+            vectorless: self.manifest.settings.embedding.is_none(),
             state,
             publication_id: self.manifest.publication_id.clone(),
             io,

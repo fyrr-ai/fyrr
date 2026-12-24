@@ -66,7 +66,7 @@ pub use log::{envelope_objects, pending};
 pub(crate) use namespace::sources_allowed;
 #[cfg(test)]
 pub(crate) use namespace::tests as namespace_tests;
-pub(crate) use namespace::{configured_identity, takes_row_key};
+pub(crate) use namespace::{configured_identity, listed, takes_row_key};
 pub(crate) use namespace::{create, set_read_only};
 pub(crate) use namespace::{create_with, in_use};
 pub use namespace::{delete, set_read_only_held};
@@ -144,6 +144,8 @@ pub(crate) struct Tick {
     pub published: bool,
     /// What maintenance the served version shows due.
     pub(crate) maintenance: Due,
+    /// The settings of the namespace, from the policy that `writer commit` read.
+    pub(crate) settings: Option<NamespaceSettings>,
 }
 
 /// What identifies a pinned dataset: the storage, the namespace, its
@@ -253,6 +255,7 @@ async fn tick(
         let tick = Tick {
             published: false,
             maintenance,
+            settings: Some(policy.settings),
         };
         return Ok((receipt, tick));
     }
@@ -271,6 +274,7 @@ async fn tick(
     let tick = Tick {
         published: true,
         maintenance,
+        settings: Some(policy.settings),
     };
     Ok((receipt, tick))
 }
@@ -324,7 +328,7 @@ pub(crate) async fn drain_authorization(
     let mut groups = 0;
     loop {
         // As before: the links a walk read by ID may be of any kind.
-        let remaining: Vec<_> =
+        let mut remaining: Vec<_> =
             pending_of::<select::Candidate>(config, &lease.head().await?, None, read, true)
                 .await?
                 .into_iter()
@@ -345,6 +349,11 @@ pub(crate) async fn drain_authorization(
         // under `StepDeadline` + `held_in_storage()`).
         let (store, root) = namespace_store(config)?;
         let policy = rewritable_policy(config, store.as_ref(), &root, &head).await?;
+        // A read that ends a published reader list follows the content that waits, which
+        // is not here.
+        remaining.retain(|e| {
+            e.kind() != SyncKind::Permissions || !listed(config, &policy, e.source_id())
+        });
         let group = commit_group(config, remaining, &head, &policy).await?;
         if group.is_empty() {
             return Ok(groups);
@@ -1244,7 +1253,7 @@ mod chain_tests {
         manifest.namespace = config.namespace.name.clone();
         manifest.incarnation = head.incarnation.clone();
         manifest.chunk_profile = crate::prepare::chunk_identity();
-        manifest.settings.embedding = config.embedding.identity();
+        manifest.settings.embedding = Some(config.embedding.identity());
         let manifest_rel = format!("publications/{}.json", manifest.publication_id);
         store
             .put(

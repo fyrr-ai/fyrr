@@ -13,7 +13,8 @@ use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use fyrr_core::config::{
-    Config, Issue, PROVIDER_PATTERN, PermissionsMode, SourceConfig, is_provider_name,
+    Config, DirectoryProvider, Issue, PROVIDER_PATTERN, PermissionsMode, SourceConfig,
+    is_provider_name,
 };
 use fyrr_core::connector::SyncKind;
 use fyrr_core::parse_contract;
@@ -303,6 +304,64 @@ pub(crate) fn check_sources(config: &Config, discovery: &Discovery) -> Vec<Issue
     let mut issues = Vec::new();
     for (index, source) in config.sources.iter().enumerate() {
         issues.extend(check_source(index, source, discovery));
+    }
+    issues
+}
+
+/// What only `fyrr config check` reports: a source that its connector refuses
+/// at every sync, and one whose people nobody in the directory can match. A
+/// sync does not ask, so one such source does not stop the others.
+pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    for (index, source) in config.sources.iter().enumerate() {
+        let at = |field: &str| format!("sources[{index}].{field}");
+        let sync = source.permissions == PermissionsMode::Sync;
+        if source.provider == "google-drive" {
+            // The rules of `GoogleDrive.__init__`, which no config schema can hold.
+            let empty = |value: Option<&Value>| match value {
+                None | Some(Value::Null) => true,
+                Some(Value::String(text)) => text.is_empty(),
+                Some(Value::Array(items)) => items.is_empty(),
+                Some(_) => false,
+            };
+            if sync && empty(source.settings.get("admin_email")) {
+                issues.push(Issue::error(
+                    at("settings.admin_email"),
+                    "required with permissions = \"sync\"",
+                ));
+            }
+            if !sync && empty(source.scope.get("owners")) {
+                issues.push(Issue::error(
+                    at("scope.owners"),
+                    "required with permissions = \"fixed\": whose Drive to read",
+                ));
+            }
+            if sync && source.scope.get("shared_with_me") == Some(&Value::Bool(true)) {
+                issues.push(Issue::error(
+                    at("scope.shared_with_me"),
+                    "works only with permissions = \"fixed\"",
+                ));
+            }
+        }
+        let info = discovery
+            .find(&source.provider)
+            .and_then(|provider| provider.info.as_ref());
+        if sync && info.is_some_and(|info| !info.sync_kinds.contains(&SyncKind::Permissions)) {
+            issues.push(Issue::warning(
+                at("permissions"),
+                "its connector reads no permissions: if the source was \"fixed\" before, its last published readers keep reading it until it is purged",
+            ));
+        }
+        if sync
+            && source.intervals.members.is_none()
+            && config.identity.directory.provider != DirectoryProvider::None
+            && info.is_some_and(|info| info.sync_kinds.contains(&SyncKind::Members))
+        {
+            issues.push(Issue::warning(
+                at("intervals.members"),
+                "not set: people who are linked through the directory find nothing in this source",
+            ));
+        }
     }
     issues
 }

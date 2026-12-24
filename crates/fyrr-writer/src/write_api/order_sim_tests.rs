@@ -218,7 +218,7 @@ impl Model for OrderModel {
                     } else {
                         req.scope.to_touches()
                     };
-                    turn.touches(touches);
+                    turn.touches(touches).unwrap();
                     req.decided = true;
                 }
             }
@@ -359,7 +359,7 @@ impl Model for OrderModel {
                         ));
                     }
                     turn.decided();
-                    turn.touches(req.scope.to_touches());
+                    turn.touches(req.scope.to_touches()).unwrap();
                     req.decided = true;
                 }
                 let turn = req.turn.take().unwrap();

@@ -2,12 +2,14 @@
 
 mod api_keys;
 mod gate;
-mod grants;
+pub(crate) mod grants;
 mod input;
 mod published;
 
-pub(crate) use api_keys::usable_api_keys;
-pub(crate) use gate::{awaited, clears_directory, directory_bound, pending, running};
+pub(crate) use api_keys::{reads_here, unusable_api_keys, usable_api_keys};
+pub(crate) use gate::{
+    awaited, clears_directory, directory_bound, pending, running, whole_permission_reads,
+};
 pub(crate) use input::{entry, inputs, referenced, unsynced};
 pub(crate) use published::{
     container_grants_of, published_container_grants, published_members_equal,

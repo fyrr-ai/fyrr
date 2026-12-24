@@ -1,14 +1,16 @@
 //! The `fyrr writer` subcommands, full build only.
 
 use crate::{Result, WriterError};
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Subcommand;
-use fyrr_core::config::{self, LoadedConfig};
+use fyrr_core::config::{self, Issue, LoadedConfig};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::exit;
+use fyrr_core::publication::NamespaceSettings;
 use fyrr_core::units::ConfigDuration;
 use fyrr_reader::artifact;
 use fyrr_storage::{StorageError, head_in, namespace_store};
@@ -85,7 +87,14 @@ pub enum WriterCommand {
     /// Show publications, envelopes, quarantine, backpressure and the last permission and member read per source.
     /// Counts are relative to the printed, pinned content_sequence and exact in
     /// a quiescent namespace. Concurrent commits and arrivals can overcount pending work.
-    Status,
+    Status {
+        /// Include per-source content, quarantine and account counts. Reads additional storage.
+        #[arg(long)]
+        sources: bool,
+        /// Print JSON even on a terminal.
+        #[arg(long)]
+        json: bool,
+    },
     /// Publish a retained version of a write API namespace again.
     Restore {
         /// Retained publication ID to restore through a new fenced Lance commit.
@@ -154,8 +163,9 @@ pub enum NamespaceAction {
     /// `identity.hashing_key` must be the source's. A copy that stopped is
     /// completed by running the command again.
     Copy {
-        /// A configuration file of the destination deployment: its `[storage]`
-        /// and `identity.hashing_key` are used, nothing else.
+        /// A configuration file of the destination deployment. Its `[storage]`,
+        /// `[identity]` and `[[sources]]` are used; the namespace keeps the
+        /// settings it was created with.
         #[arg(long)]
         to_config: std::path::PathBuf,
     },
@@ -265,7 +275,8 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
     fyrr_storage::written::enable();
     // Creating or deleting a namespace starts from the file's own settings.
     // A connector sync only starts workers, which take the settings themselves,
-    // and a commit takes them from the policy it reads at each tick.
+    // and a commit takes them from the policy it reads at each tick. Verify
+    // checks the policy itself.
     let existing = !matches!(
         command,
         WriterCommand::Namespace { .. }
@@ -276,9 +287,11 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             | WriterCommand::Commit { receipt: None, .. }
             | WriterCommand::Serve { .. }
             | WriterCommand::Keys
+            | WriterCommand::Verify
     );
     with_config(path, existing, |loaded, runtime| {
         let config = &loaded.config;
+        let left_out = keys_left_out(command, config);
         match command {
             WriterCommand::Providers | WriterCommand::Worker(_) => {
                 unreachable!("handled before config")
@@ -294,10 +307,11 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 directory,
             } => {
                 if *directory {
-                    return runtime_command(
-                        runtime,
-                        crate::directory_pull::pull(config, timeout.as_duration()),
-                    );
+                    return runtime_command(runtime, async {
+                        crate::directory_pull::pull(config, timeout.as_duration())
+                            .await
+                            .map(|report| with_keys_left_out(report, &left_out))
+                    });
                 }
                 let options = SyncOptions {
                     config_path: path,
@@ -322,14 +336,17 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 stage_timings,
                 receipt,
             } => runtime_command(runtime, async {
-                let result = if let Some(id) = receipt {
-                    crate::commit::receipt(config, id).await
-                } else {
-                    crate::commit::commit_until_stopped(config, *stage_timings, None, None)
-                        .await
-                        .map(|(receipt, _)| receipt)
-                };
-                result.map(|receipt| serde_json::json!(receipt))
+                if let Some(id) = receipt {
+                    let receipt = crate::commit::receipt(config, id).await?;
+                    return Ok(serde_json::json!(receipt));
+                }
+                let (receipt, tick) =
+                    crate::commit::commit_until_stopped(config, *stage_timings, None, None).await?;
+                let mut report = with_keys_left_out(serde_json::json!(receipt), &left_out);
+                if let Some(settings) = &tick.settings {
+                    warn_fixed_settings(loaded, settings, &mut report);
+                }
+                Ok(report)
             }),
             WriterCommand::Namespace {
                 action: NamespaceAction::Create,
@@ -418,12 +435,21 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     eprintln!("error: {error}");
                     return ExitCode::from(exit::FAILURE);
                 }
-                runtime_command(
-                    runtime,
-                    crate::serve::run(loaded, path, usize::from(*jobs), timeout.as_duration()),
-                )
+                runtime_command(runtime, async {
+                    crate::serve::run(loaded, path, usize::from(*jobs), timeout.as_duration())
+                        .await
+                        .map(|report| with_keys_left_out(report, &left_out))
+                })
             }
-            WriterCommand::Status => runtime_command(runtime, crate::envelopes::status(config)),
+            WriterCommand::Status { sources, json } => runtime_command(runtime, async {
+                let mut report = crate::envelopes::status(config, *sources).await?;
+                warn_fixed_settings(loaded, &config.namespace_settings(), &mut report);
+                Ok(if std::io::stdout().is_terminal() && !json {
+                    status_table(&report)
+                } else {
+                    report.to_string()
+                })
+            }),
             WriterCommand::Restore {
                 publication: Some(publication),
                 ..
@@ -445,19 +471,204 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
     })
 }
 
+/// The API keys that `command` cannot publish, because the secret is unset or
+/// malformed, by their path in the file: no output holds the name of a key. The
+/// others are published, so stderr says so of each one.
+#[allow(clippy::print_stderr)]
+fn keys_left_out(command: &WriterCommand, config: &config::Config) -> Vec<String> {
+    let here = |key: &config::ApiKeyConfig| crate::membership::reads_here(config, key);
+    let publishes = |key: &config::ApiKeyConfig| match command {
+        WriterCommand::Keys => true,
+        WriterCommand::Commit { receipt: None, .. }
+        | WriterCommand::Sync {
+            directory: true, ..
+        } => here(key),
+        // One without a committer or a directory publishes no identity; one with
+        // the write API also does so in namespaces of other names.
+        WriterCommand::Serve { .. } => {
+            (config.writer.serve.committer
+                || config.identity.directory.provider != config::DirectoryProvider::None)
+                && (here(key)
+                    || config.namespace.settings.write_api.is_some()
+                        && key.roles.contains(&config::ApiKeyRole::Read))
+        }
+        _ => false,
+    };
+    let mut paths = Vec::new();
+    for (index, key) in crate::membership::unusable_api_keys(config) {
+        if publishes(key) {
+            let path = format!("identity.api_keys[{index}].key");
+            let message = format!(
+                "not published: the variable {} is not set or holds no API key",
+                key.key.env
+            );
+            eprintln!("{}", Issue::warning(&path, message));
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn with_keys_left_out(mut report: serde_json::Value, paths: &[String]) -> serde_json::Value {
+    if !paths.is_empty() {
+        report["api_keys_left_out"] = serde_json::json!(paths);
+    }
+    report
+}
+
+/// Names in `report` and on stderr each fixed setting of the file that has no
+/// effect, because the namespace was created with another value.
+#[allow(clippy::print_stderr)]
+fn warn_fixed_settings(
+    loaded: &LoadedConfig,
+    recorded: &NamespaceSettings,
+    report: &mut serde_json::Value,
+) {
+    let paths = loaded.fixed_settings_that_differ(recorded);
+    if paths.is_empty() {
+        return;
+    }
+    for path in &paths {
+        let message = "has no effect: the namespace was created with another value, which is fixed";
+        eprintln!("{}", Issue::warning(path, message));
+    }
+    if let Some(serde_json::Value::Array(warnings)) = report.get_mut("warnings") {
+        warnings.push("fixed_settings_differ".into());
+    }
+    report["fixed_settings_differ"] = serde_json::json!(paths);
+}
+
 /// The closed error code, and what to do about it when it needs more than its name.
 #[allow(clippy::print_stderr)]
 fn report_error(error: &WriterError) {
     eprintln!("error: {error}");
-    if let Some(hint) = fyrr_storage::code_hint(error.as_str()) {
+    if let Some(hint) = error.provider_reason().hint() {
+        eprintln!("{hint}");
+    } else if let Some(hint) = fyrr_storage::code_hint(error.as_str(), None) {
         eprintln!("{hint}");
     }
 }
 
+fn status_table(report: &serde_json::Value) -> String {
+    use std::fmt::Write;
+    let mut table = String::new();
+    let _ = writeln!(
+        table,
+        "{:<13} {:<9} {:<12} WARNINGS",
+        "PUBLICATION", "PENDING", "BLOCKED"
+    );
+    let _ = writeln!(
+        table,
+        "{:<13} {:<9} {:<12} {}",
+        report["content_sequence"].to_string(),
+        report["pending_envelopes"].to_string(),
+        report["blocked_sources"].to_string(),
+        report["warnings"]
+    );
+    if let Some(recovery) = report.get("recovery") {
+        let state = if recovery["accepted_at"].is_null() {
+            "closed"
+        } else {
+            "open"
+        };
+        let _ = writeln!(
+            table,
+            "recovery {state}  accepted_at {}  rights_as_of {}",
+            recovery["accepted_at"], recovery["rights_as_of"]
+        );
+        for entry in recovery["pending"].as_array().into_iter().flatten() {
+            let _ = writeln!(table, "  pending  {entry}");
+        }
+    }
+    for field in [
+        "kept_reader_sources",
+        "unsynced_sources",
+        "retired_sources_configured",
+    ] {
+        if report[field].as_array().is_some_and(|ids| !ids.is_empty()) {
+            let _ = writeln!(table, "{field}  {}", report[field]);
+        }
+    }
+    if report["quarantine"]
+        .as_object()
+        .is_some_and(|q| !q.is_empty())
+    {
+        let _ = writeln!(
+            table,
+            "Quarantine entries in all retained envelopes  {}",
+            report["quarantine"]
+        );
+    }
+    if let Some(sources) = report["sources"].as_object() {
+        let width = sources
+            .keys()
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or_default()
+            .max(6);
+        let _ = writeln!(
+            table,
+            "\n{:<width$}  {:<20}  {:>9}  {:>5}  {:>8}  SKIPPED BY REASON",
+            "SOURCE", "LAST READ (UTC)", "AGE (s)", "DOCS", "UNLINKED"
+        );
+        for (id, row) in sources {
+            let at = row["last_read_at"]
+                .as_str()
+                .and_then(|s| s.get(..19))
+                .unwrap_or_else(|| row["content_read"].as_str().unwrap_or("unknown"));
+            let age = row["age_ms"]
+                .as_u64()
+                .map_or_else(|| "-".into(), |ms| (ms / 1000).to_string());
+            let accounts = match row.get("unlinked_accounts") {
+                None => "-".into(),
+                Some(v) if v.is_null() => "?".into(),
+                Some(v) => v.to_string(),
+            };
+            let skipped = match row["quarantine_entries"].as_object() {
+                None => "unknown".into(),
+                Some(counts) if counts.is_empty() => "0".into(),
+                Some(counts) => counts
+                    .iter()
+                    .map(|(reason, n)| format!("{reason}={n}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            let gap = if row["quarantine_history"] == "incomplete" {
+                " (incomplete)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                table,
+                "{id:<width$}  {at:<20}  {age:>9}  {:>5}  {accounts:>8}  {skipped}{gap}",
+                row["documents"].to_string()
+            );
+        }
+        let _ = writeln!(
+            table,
+            "{}",
+            report["quarantine_period"].as_str().unwrap_or_default()
+        );
+    } else {
+        for read in report["source_reads"].as_array().into_iter().flatten() {
+            let _ = writeln!(
+                table,
+                "{:<20} {:<12} {}",
+                read["source_id"].as_str().unwrap_or_default(),
+                read["kind"].as_str().unwrap_or_default(),
+                read["last_read_at"].as_str().unwrap_or("unknown")
+            );
+        }
+        table.push_str("Use --sources for document and account counts (extra storage reads).\n");
+    }
+    table.push_str("Use --json for all fields.");
+    table.replace(|c: char| c != '\n' && c.is_control(), " ")
+}
+
 #[allow(clippy::print_stdout, clippy::print_stderr)]
-fn runtime_command(
+fn runtime_command<T: std::fmt::Display>(
     runtime: &tokio::runtime::Runtime,
-    future: impl std::future::Future<Output = Result<serde_json::Value>>,
+    future: impl std::future::Future<Output = Result<T>>,
 ) -> ExitCode {
     match runtime.block_on(future) {
         Ok(report) => {
@@ -500,7 +711,8 @@ fn with_config(
 fn load_config(path: &Path) -> Result<LoadedConfig, ExitCode> {
     match config::load(path) {
         Ok(loaded) => {
-            let issues = loaded.validate();
+            let mut issues = loaded.validate();
+            issues.extend(fyrr_storage::local_root_not_private(&loaded.config));
             for issue in &issues {
                 eprintln!("{issue}");
             }
@@ -640,7 +852,12 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
                 };
                 match result {
                     Ok(json) if crate::worker::send(json.as_bytes()).is_ok() => ExitCode::SUCCESS,
-                    _ => ExitCode::from(exit::FAILURE),
+                    Err(reason) => {
+                        let _ =
+                            crate::worker::send(serde_json::json!(reason).to_string().as_bytes());
+                        ExitCode::from(exit::FAILURE)
+                    }
+                    Ok(_) => ExitCode::from(exit::FAILURE),
                 }
             })
         }
@@ -691,6 +908,34 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::build_runtime;
+
+    #[test]
+    fn status_table_shows_recovery_and_the_sources_behind_warnings() {
+        let mut report = serde_json::json!({
+            "recovery":{"accepted_at":null,"pending":[{"entry":"team:members","reason":"awaiting_read"}]},
+            "kept_reader_sources":["notes"],
+            "unsynced_sources":["archive"],
+            "retired_sources_configured":["old"],
+        });
+        let table = super::status_table(&report);
+        assert!(table.contains("recovery closed"));
+        assert!(table.contains("team:members") && table.contains("awaiting_read"));
+        for field in [
+            "kept_reader_sources",
+            "unsynced_sources",
+            "retired_sources_configured",
+        ] {
+            assert!(
+                table.lines().any(
+                    |line| line.starts_with(field) && line.contains(&report[field].to_string())
+                ),
+                "{table}"
+            );
+        }
+        report["recovery"] = serde_json::json!({"accepted_at":"2026-12-24T12:00:00Z","pending":[]});
+        let accepted = super::status_table(&report);
+        assert!(accepted.contains("recovery open") && accepted.contains("2026-12-24T12:00:00Z"));
+    }
 
     #[test]
     fn build_runtime_applies_configured_worker_threads_without_env_mutation() {

@@ -37,17 +37,11 @@ pub(super) async fn read_identity(
     root: &Path,
     head: &ServingHead,
 ) -> Result<(IdentityArtifact, Carried)> {
-    let stored = store
-        .get(&Path::from(format!("{root}/{}", head.identity.object)))
-        .await?
-        .bytes()
-        .await?;
-    let unavailable = fyrr_storage::StorageError::AuthorizationUnavailable;
-    if fyrr_core::limits::digest(&stored) != head.identity.digest {
-        return Err(unavailable.into());
-    }
-    let identity = fyrr_storage::parse_stored(&stored, unavailable)?;
-    if !fyrr_core::identity::inputs_known_whole(&stored) {
+    let stored = crate::io::named_bytes(store, root, &head.identity).await?;
+    let stored = stored.as_ref();
+    let identity =
+        fyrr_storage::parse_stored(stored, fyrr_storage::StorageError::AuthorizationUnavailable)?;
+    if !fyrr_core::identity::inputs_known_whole(stored) {
         return Err(WriterError::NewerReleaseRequired);
     }
     let carried = Carried::checked(from, store, root, carried(&identity)?).await?;
@@ -445,8 +439,9 @@ pub(super) struct Held<'a> {
 /// Required are the reads `to` runs and its directory; for a source of the
 /// copy that `to` does not configure, its permissions and its listing, and its
 /// members when they were carried; and what the source's own gate still waits
-/// for. A source `to` makes `fixed` is served by its grant and requires
-/// nothing, unless the copy carries its synchronized rights: such a copy is
+/// for. A source `to` leaves out that was served by a reader list, and holds no
+/// synchronized right, goes on being served by it and requires nothing. A source
+/// `to` makes `fixed` is served by its grant and requires nothing, unless the copy carries its synchronized rights: such a copy is
 /// refused. Every source whose rows, rights, cursors or watermarks the copy
 /// carries, the write API's aside, is dropped from the operators' literal
 /// readers while the gate is closed.
@@ -523,7 +518,8 @@ pub(super) fn recovery(to: &Config, held: Held<'_>) -> Result<Option<Recovery>> 
         }
     }
     for source in &origins {
-        if configured(source).is_none() {
+        let listed = held.fixed.contains_key(source) && !rights.contains_key(source);
+        if configured(source).is_none() && !listed {
             required.insert(format!("{source}:permissions"));
             required.insert(format!("{source}:reconcile"));
         }

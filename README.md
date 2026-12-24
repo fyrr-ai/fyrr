@@ -1,165 +1,147 @@
-<p align="center">
-  <a href="https://fyrr.dev"><img src="docs/assets/banner.png" alt="fyrr: serverless context layer for software factories and AI agents. No database. Just a bucket. The logo over a dithered sea chart of knowledge islands named after the apps it indexes." width="100%"></a>
-</p>
+# fyrr
 
-<p align="center"><b>Blazing-fast, serverless context layer for software factories and AI agents. No database. Just a bucket.</b></p>
+fyrr [searches your company's documents or your own](docs/architecture.md) for AI agents,
+and each person who asks through an [HTTP reader](docs/http-users.md) sees only
+[what they may read](docs/security.md#who-may-read-what).
 
-<p align="center">
-  <a href="https://fyrr.dev">Website</a> ·
-  <a href="https://fyrr.dev/docs/quickstart">Docs</a> ·
-  <a href="https://fyrr.dev/use-cases">Use cases</a> ·
-  <a href="https://fyrr.dev/compare">Compare</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
-</p>
+[Try the sample](docs/quickstart.md) · [Search your notes](#quick-start) ·
+[Connect an agent](docs/connect.md) · [Tested sources](#which-sources-have-been-tested) ·
+[Documentation](#documentation) · [Website](https://fyrr.dev)
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
-  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-orange.svg" alt="Rust 1.100+"></a>
-</p>
-
-> **Pre-1.0.** Some connectors are [checked daily](docs/connectors/README.md) against real
-> services, the others only against synthetic APIs.
-
-## For coding agents
-
-**Coding agents know your code. fyrr gives them everything else.** An agent
-that writes code on its own sees only the repository. It does not know why
-the ticket exists, what the team agreed in chat or what was already tried.
-fyrr lets it look that up.
-
-- **Understand: it reads the ticket and the discussion first.** Before it
-  writes code, the agent searches your tickets, chats, pull requests and docs
-  for what was asked, agreed and already tried
-  ([MCP tools](docs/mcp-tools.md)).
-- **Scale: run as many agents as you like.** Every agent searches the same
-  index straight from your S3 bucket. There is no server to grow when you add
-  more agents ([topology](docs/deployment.md#topology)).
-- **Protect: each agent sees only what it needs.** Let bug-fixing agents read
-  engineering docs and nothing else. If a malicious issue tricks one into
-  looking for salaries, it finds nothing ([security](docs/security.md)).
-- **Trace: see what the agent had read.** Every search result says which
-  version of your knowledge it came from. When a change goes wrong, you can
-  check what the agent knew.
-
-A software factory is a set of coding agents that turn tickets into pull
-requests with nobody watching each step.
-[Set one up with fyrr](docs/software-factory.md).
-
-## For people and their AI
-
-**Ask the whole company. Without asking the whole company.** The same context
-layer answers the AI apps your people already use. Everyone asks in their own
-words and gets only what they are allowed to read.
-
-- **Find: works in the AI you already use.** Plug fyrr into Claude, Cursor or
-  any MCP app. Ask there, and it searches your docs, chats, tickets and code
-  over stdio or Streamable HTTP ([MCP tools](docs/mcp-tools.md)).
-- **Protect: only what each person may read.** fyrr syncs each document's
-  access rules with its content and checks them inside the search, before
-  anything is ranked. A forbidden document looks exactly like one that does
-  not exist, and missing permission data refuses rather than guesses
-  ([how](docs/architecture.md#authorization), [security](docs/security.md)).
-- **Scale: as many readers as you need.** Readers only read from the bucket
-  and never coordinate, so you add more as you grow.
-- **Own: your data stays yours.** It runs in your own cloud. Text leaves it
-  only for the embedding model you choose.
-
-fyrr includes connectors for local files, Google Drive, Notion, GitHub,
-Slack, Jira Cloud, Jira Data Center, Asana, Airtable, ClickUp, Linear, monday.com,
-YouTrack, Confluence Cloud, Confluence Data Center, Outline, GitLab, BookStack, Box, OneDrive, OneNote, Microsoft Teams, SharePoint, Outlook Calendar, Outlook, Trello, Coda, Dropbox, Nextcloud, Google Cloud Storage, Azure Blob Storage, GitBook, Google Calendar, Google Chat, Azure DevOps, Bitbucket Cloud, Guru, Miro, Zoom, ServiceNow, Snowflake, Zendesk, S3, SMB, Salesforce, Dynamics 365, Discord, Discourse, public web pages, RSS/Atom, MediaWiki, Zulip, PostgreSQL, IMAP, Intercom, HubSpot and Gmail.
-The Python SDK lets you [write your own](docs/connectors/authoring.md).
-
-## 15 milliseconds. 95% recall@10.
-
-Fast enough for an agent to search at every step: a repeated search answers in
-15 ms at the median and 18 ms at p95; a first ask, which waits for the
-embedding provider, in 263 ms. Accurate enough to trust what comes back: on
-EnterpriseRAG-Bench, 94.8% recall@10 over 235 questions. Measured on 20,000
-documents on local storage, 250 searches each, one client
-([results](site/data/compare-results.json), with the date, commit and
-hardware). The [open comparison](https://fyrr.dev/compare) measures quality,
-latency, ingest and running cost against self-hosted alternatives, with its
-full protocol.
-
-## No database. Just a bucket.
-
-Everything fyrr knows lives as files in one S3 bucket, or in a private local
-directory. Small teams run nothing around the clock; a whole company adds one
-small service. The reader also runs on [AWS Lambda](docs/lambda.md)
-(experimental): no always-on reader server, pay per request.
-
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img src="docs/assets/architecture.svg" alt="Sources sync through the writer into S3 or local disk; the reader checks permissions before returning MCP results.">
-</picture>
-
-## From one laptop to the whole company.
-
-| Way | What runs |
+| Local setup | [fyrr 0.2.0 on Linux amd64, 24 December 2026](docs/assets/handbook-run.json) |
 | --- | --- |
-| **Just you** | Your files, notes and repos, searched by your coding agent. |
-| **A team** | One shared index, no server. Each teammate's agent searches it directly. |
-| **The company** | One index and one server, behind your company login. |
-| **Training & evals** | A fixed index that changes only when you update it. Search it in parallel. |
+| Download | 667 MB for both images and the embedding model, excluding Docker and your agent |
+| Memory | 239 MiB idle after searching 4 documents in the [sample handbook](examples/quickstart/handbook), excluding the agent |
+| What runs | [Docker Compose 2.23.1 or later](examples/local-cache/compose.yaml) runs the writer and a CPU embedding model. The agent starts a [reader](docs/local-cache.md#connect-an-agent) when it connects. |
+| License | [Apache-2.0](LICENSE). [No paid edition](#license). |
 
-Every way: no database. See [use cases](https://fyrr.dev/use-cases) and
-[deployment](docs/deployment.md).
+Of the [57 connectors](#which-sources-have-been-tested) in fyrr 0.2.1 on 24 December 2026,
+29 have daily tests for withdrawn access, 6 have daily read tests only and 22 have simulated tests only.
+
+**Why did checkout releases move to Tuesday?** Claude Code searches a
+[ticket](examples/quickstart/handbook/ticket.md), a [discussion](examples/quickstart/handbook/discussion.md)
+and a [decision](examples/quickstart/handbook/deploys.md) through [MCP](docs/mcp-tools.md).
+
+![Claude Code searches the handbook. A Friday checkout failure exposed a gap in weekend coverage. Tuesday gives the team three staffed days. The payments lead approves the rollback plan.](docs/assets/handbook.gif)
+
+<details>
+<summary>Repeat the recording</summary>
+
+From a checkout, use [Docker Compose](docs/quickstart.md), Bash, jq and a
+configured [Claude Code](docs/connect.md#claude-code). The [demo script](scripts/handbook-demo)
+connects only for this session. A hosted agent can send the sample text to its model provider.
+
+```sh
+(
+  export COMPOSE_PROJECT_NAME=fyrr-handbook
+  export FYRR_NOTES="$PWD/examples/quickstart/handbook"
+  trap 'docker compose -f examples/local-cache/compose.yaml down' EXIT
+  docker compose -f examples/local-cache/compose.yaml up --wait || exit 1
+  scripts/handbook-demo
+)
+```
+
+Recorded on 24 December 2026 with Claude Code 2.1.355 and local Qwen3.5-4B
+against the [setup above](docs/assets/handbook-run.json). The recording replays
+the script's output with shorter waits. Answers vary by model.
+
+</details>
+
+## Which sources have been tested?
+
+These groups follow the **Tested** column in the [connector table](docs/connectors/README.md#all-connectors)
+for fyrr 0.2.1 on 24 December 2026. See the [daily checks](.github/workflows/live-connectors.yml).
+
+| Tested | Sources |
+| --- | --- |
+| Daily on the real service, including withdrawn access (29) | Box, Local files, Nextcloud, SMB, BookStack, Coda, Confluence Cloud, Confluence Data Center, MediaWiki and Wikipedia, Notion, Outline, Asana, Bitbucket Cloud, ClickUp, GitLab, Jira Cloud, Jira Data Center, Linear, monday.com, Trello, YouTrack, IMAP, Zulip, HubSpot, Salesforce, PostgreSQL, Discourse, RSS and Atom, Web |
+| Daily reads from a real service or compatible server only (6) | S3 (compatible server), GitBook, Discord, ServiceNow, Zendesk (public articles only), Airtable |
+| Tested only against an imitation (22) | Azure Blob Storage, Dropbox, Google Cloud Storage, Google Drive, OneDrive, SharePoint, Guru, Miro, OneNote, Azure DevOps, GitHub, Gmail, Google Calendar, Google Chat, Microsoft Teams, Outlook, Outlook Calendar, Slack, Zoom, Dynamics 365, Intercom, Snowflake |
+
+[Add a source](docs/connectors/README.md#add-a-source) or
+[write a connector](docs/connectors/authoring.md) in Python.
 
 ## Quick start
 
-For a folder you edit often, [run a local cache with Docker Compose](docs/local-cache.md).
-fyrr watches for changes to Markdown and text files. A small multilingual
-model runs on your CPU, so you can search English notes in Czech, for example.
+Search a folder of Markdown and text files by meaning. [Docker Compose](docs/local-cache.md#start-and-search)
+runs fyrr and a multilingual model on your CPU. No clone, account or API key.
+Use an empty working directory and replace the notes path with your own, or
+[try the sample notes](docs/quickstart.md).
 
-With Docker, the [published image](docs/quickstart.md#fastest-the-published-image)
-indexes a Markdown folder and answers over MCP in a few commands, with no
-build.
-
-To build from source, follow the [quickstart](docs/quickstart.md) to search a Markdown folder from
-Claude Code using a private local directory. It needs Linux (x86-64 or aarch64) and the
-tools git, curl, openssl, Python 3.11+, rustup, uv, a C compiler (GCC 12+ or Clang 6+), jq,
-binutils, network access and about 10 GiB free; no accounts
-or embedding keys are needed. The guide also covers adding Slack and trying
-Ada/Grace permissions. For shared deployments, see
-[deployment](docs/deployment.md).
-
-After setup in the quickstart:
+**Linux and macOS**
 
 ```sh
-fyrr writer namespace create
-fyrr writer sync
-fyrr writer commit
-claude mcp add fyrr --scope user -- "$PWD/target/debug/fyrr" --config "$FYRR_CONFIG" reader serve
+curl -fsSLO https://raw.githubusercontent.com/fyrr-ai/fyrr/main/examples/local-cache/compose.yaml
+notes=$(printf '%s' "$HOME/notes" | sed "s/'/\\\\'/g")
+printf "FYRR_NOTES='%s'\n" "$notes" > .env
+docker compose up --wait || { docker compose logs --tail 1 check; false; }
 ```
 
-Start Claude Code from the same shell, so that the reader gets
-`FYRR_IDENTITY_KEY`, and ask:
+**Windows with Docker Desktop and WSL2** (PowerShell)
 
-> Use fyrr search and fetch to answer: How do I restore a backup? Quote the handbook.
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/fyrr-ai/fyrr/main/examples/local-cache/compose.yaml -OutFile compose.yaml
+$notes = "$HOME\notes".Replace("'", "\'")
+Set-Content -Encoding utf8 .env "FYRR_NOTES='$notes'"
+docker compose up --wait
+if ($LASTEXITCODE) { docker compose logs --tail 1 check; throw "Could not start fyrr" }
+```
 
-The example's top hit is `notes/backup.md`, with the answer:
-"To restore a backup, run the restore job and verify the checksum."
+Once the first notes are searchable, ask about your folder in either shell.
 
-## Limits
+```sh
+docker compose exec -T fyrr python3 /cache reader search 'How do I restore a backup?' --limit 3
+```
 
-- **You need a stable release.** fyrr is pre-1.0.
-  [Compatibility](docs/operations.md#compatibility) says what it promises from
-  v0.2.0 on; a breaking format change republishes data and migrates nothing.
-  [Releases](https://github.com/fyrr-ai/fyrr/releases) carry binaries, images
-  and the SDK wheel.
-- **You need proven cloud connectors.** GitHub, Slack, Google Drive, SharePoint,
-  Microsoft Teams and others have been tested only against synthetic APIs.
-  [Connectors](docs/connectors/README.md) lists what runs against real services.
-- **You need OCR.** [OneDrive](docs/connectors/onedrive.md#pdf-and-office-files)
-  and other file connectors can extract embedded text from PDF and Office
-  documents. Scanned images require separate OCR.
-- **You cannot send text to an embeddings service.** Document and query text
-  goes to the configured OpenAI-compatible `/embeddings` endpoint. You can
-  [run it on the same machine](docs/local-cache.md).
-- **You do not run Linux.** Linux (x86_64, aarch64) is the only supported
-  platform, for builds, binaries and images.
-- **You want TLS built in.** The HTTP listener speaks plain HTTP; outside
-  loopback it needs a TLS-terminating proxy.
+The [local cache](docs/local-cache.md) follows edits and deletions. You can
+[connect an agent](docs/local-cache.md#connect-an-agent),
+[deploy for a team](docs/deployment.md) or
+[build from source](docs/quickstart.md#build-from-source).
+
+## Who can read the index?
+
+A [writer](docs/architecture.md#the-two-halves) copies documents and access rules into
+a local directory or an S3 bucket. Readers search the last published version, even
+when the writer is offline.
+
+- **Personal notes or a shared bucket without a server.** Each agent runs a reader
+  with direct storage access. [Anyone who can read the bucket can read every document](docs/security.md#trust-boundaries).
+- **People with different permissions.** Keep storage credentials on the server.
+  An [HTTP reader](docs/http-users.md) checks published permissions
+  [before ranking results](docs/architecture.md#authorization).
+  [Revocations](docs/security.md#revocation) take effect after sync, publication and reader refresh.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+  <img src="docs/assets/architecture.svg" alt="The writer publishes an index to S3 or local disk. The reader checks permissions before returning MCP results.">
+</picture>
+
+[Choose a deployment](docs/deployment.md#topology) · [Set up coding agents](docs/software-factory.md) ·
+[Run a reader on AWS Lambda](docs/lambda.md) (experimental)
+
+## How fast and accurate was search?
+
+In [our own EnterpriseRAG-Bench run](site/data/compare-results.json) on
+17 November 2026, fyrr 0.1.0 made 19,999 of 20,000 submitted documents searchable
+and rejected one. We used local storage and one client.
+Median latency was 15 ms for a repeated search and 263 ms for a
+first search including the wait for the embedding service. We measured
+94.8% recall@10 over 235 questions. See the [protocol and comparison](https://fyrr.dev/compare).
+
+## When fyrr is not a fit
+
+- **You need a stable format.** An incompatible change requires you to
+  [publish your data again](docs/upgrades.md#compatibility).
+- **You need a proven integration.** Check [which sources have been tested](#which-sources-have-been-tested)
+  before relying on one.
+- **Your documents are scans.** The [PDF and Office readers](docs/connectors/README.md#pdf-and-office-files)
+  extract text but do no OCR.
+- **Your text cannot go to an external service.** Check which services
+  [receive text](docs/security.md#trust-boundaries) or use the [local model](docs/local-cache.md#the-embedding-model).
+- **You need native binaries outside Linux.** See the [supported platforms](docs/deployment.md#downloadable-binaries)
+  or use [Docker Desktop](docs/local-cache.md).
+- **You need built-in TLS.** Put a [TLS proxy](docs/http-users.md#3-start-the-writer-and-the-reader)
+  in front of the HTTP reader.
 
 ## Documentation
 
@@ -167,11 +149,12 @@ The example's top hit is `notes/backup.md`, with the answer:
 
 | Section | Pages |
 | --- | --- |
-| Get started | [Quickstart](docs/quickstart.md) · [Local cache with Docker Compose](docs/local-cache.md) · [How fyrr works](docs/architecture.md) |
+| Get started | [Quickstart](docs/quickstart.md) · [Connect an agent](docs/connect.md) · [Local cache with Docker Compose](docs/local-cache.md) · [How fyrr works](docs/architecture.md) |
 | Guides | [Test against local storage](docs/guides/testing.md) · [Vector search](docs/guides/vector-search.md) · [Full-text search](docs/guides/full-text-search.md) · [Hybrid search with fusion](docs/guides/hybrid-search.md) · [Permissions on written documents](docs/guides/permissions.md) · [Bulk loading](docs/guides/bulk-loading.md) |
-| Run it | [Security model](docs/security.md) · [HTTP login and users](docs/http-users.md) · [Deployment](docs/deployment.md) · [AWS Lambda (experimental)](docs/lambda.md) · [Operations](docs/operations.md) · [Storage request costs](docs/storage-costs.md) · [Software factories](docs/software-factory.md) · [Connect an agent](docs/connect.md) |
-| Reference | [Configuration](docs/configuration.md) · [Identity and access](docs/identity.md) · [Tuning](docs/tuning.md) · [Query benchmark at 10M rows on S3](docs/investigations/query-10m-s3.md) · [Reader memory investigation](docs/investigations/reader-memory-budget.md) · [Reader query and fetch costs](docs/investigations/reader-query-and-fetch.md) · [Retrieval evaluation](docs/investigations/retrieval-evaluation.md) · [Write latency investigation](docs/investigations/write-latency.md) · [Bounded API batch handoff](docs/investigations/writer-handoff.md) · [Directory pulls and write latency](docs/investigations/directory-pull-ordering.md) · [Million-row query investigation](docs/investigations/million-row-query.md) · [Contract load investigation](docs/investigations/contract-load.md) · [Config for the process and for one namespace](docs/investigations/config-per-namespace.md) · [Reader and writer](docs/reader-writer.md) · [CLI](docs/cli.md) · [MCP tools](docs/mcp-tools.md) · [HTTP JSON API](docs/http-api.md) · [API reference](docs/api-reference.md) · [Guarantees](docs/guarantees.md) · [Limits](docs/limits.md) |
-| Connectors | [Overview](docs/connectors/README.md) · [Local files](docs/connectors/local-files.md) · [Google Drive](docs/connectors/google-drive.md) · [Notion](docs/connectors/notion.md) · [GitHub](docs/connectors/github.md) · [Slack](docs/connectors/slack.md) · [Jira](docs/connectors/jira.md) · [Jira Data Center](docs/connectors/jira-dc.md) · [Asana](docs/connectors/asana.md) · [Confluence Cloud](docs/connectors/confluence.md) · [Confluence Data Center](docs/connectors/confluence-dc.md) · [Outline](docs/connectors/outline.md) · [GitLab](docs/connectors/gitlab.md) · [Airtable](docs/connectors/airtable.md) · [BookStack](docs/connectors/bookstack.md) · [Box](docs/connectors/box.md) · [OneDrive](docs/connectors/onedrive.md) · [Outlook](docs/connectors/outlook.md) · [Outlook Calendar](docs/connectors/outlook-calendar.md) · [SharePoint](docs/connectors/sharepoint.md) · [Microsoft Teams](docs/connectors/teams.md) · [OneNote](docs/connectors/onenote.md) · [ClickUp](docs/connectors/clickup.md) · [Trello](docs/connectors/trello.md) · [Coda](docs/connectors/coda.md) · [Dropbox](docs/connectors/dropbox.md) · [Nextcloud](docs/connectors/nextcloud.md) · [Google Cloud Storage](docs/connectors/gcs.md) · [Azure Blob Storage](docs/connectors/azure-blob.md) · [GitBook](docs/connectors/gitbook.md) · [Google Calendar](docs/connectors/google-calendar.md) · [Google Chat](docs/connectors/google-chat.md) · [Azure DevOps](docs/connectors/azure-devops.md) · [Bitbucket Cloud](docs/connectors/bitbucket.md) · [Guru](docs/connectors/guru.md) · [Miro](docs/connectors/miro.md) · [Zoom](docs/connectors/zoom.md) · [ServiceNow](docs/connectors/servicenow.md) · [Snowflake](docs/connectors/snowflake.md) · [Zendesk](docs/connectors/zendesk.md) · [PostgreSQL](docs/connectors/postgresql.md) · [S3](docs/connectors/s3.md) · [SMB](docs/connectors/smb.md) · [Salesforce](docs/connectors/salesforce.md) · [Dynamics 365](docs/connectors/dynamics-365.md) · [Discord](docs/connectors/discord.md) · [Discourse](docs/connectors/discourse.md) · [MediaWiki and Wikipedia](docs/connectors/mediawiki.md) · [RSS and Atom](docs/connectors/rss.md) · [Web](docs/connectors/web.md) · [Zulip](docs/connectors/zulip.md) · [Intercom](docs/connectors/intercom.md) · [HubSpot](docs/connectors/hubspot.md) · [Gmail](docs/connectors/gmail.md) · [IMAP](docs/connectors/imap.md) · [Linear](docs/connectors/linear.md) · [monday.com](docs/connectors/monday.md) · [YouTrack](docs/connectors/youtrack.md) · [Writing a provider](docs/connectors/authoring.md) |
+| Run it | [Deployment](docs/deployment.md) · [HTTP login and users](docs/http-users.md) · [Security model](docs/security.md) · [Operations](docs/operations.md) · [Retired and blocked sources](docs/blocked-sources.md) · [Backup and restore](docs/backup.md) · [Compatibility and upgrades](docs/upgrades.md) · [Query the data with DuckDB](docs/duckdb.md) · [Storage request costs](docs/storage-costs.md) · [AWS Lambda (experimental)](docs/lambda.md) · [Software factories](docs/software-factory.md) |
+| Reference | [CLI](docs/cli.md) · [Configuration](docs/configuration.md) · [Identity and access](docs/identity.md) · [Reader and writer](docs/reader-writer.md) · [Namespace settings](docs/tuning.md) · [Search performance and memory](docs/performance.md) · [MCP tools](docs/mcp-tools.md) · [HTTP JSON API](docs/http-api.md) · [Search over HTTP](docs/http-search.md) · [Write documents over HTTP](docs/http-write.md) · [API reference](docs/api-reference.md) · [Guarantees](docs/guarantees.md) · [Limits](docs/limits.md) |
+| Connectors | [All connectors](docs/connectors/README.md) · [Who can read synced documents](docs/connectors/access.md) · [Writing a provider](docs/connectors/authoring.md) |
+| Measurements | [Queries over 10M rows on S3](docs/investigations/query-10m-s3.md) · [Queries over 3M rows](docs/investigations/million-row-query.md) · [Retrieval evaluation](docs/investigations/retrieval-evaluation.md) · [Query and fetch costs](docs/investigations/reader-query-and-fetch.md) · [Reader memory budget](docs/investigations/reader-memory-budget.md) · [Write latency](docs/investigations/write-latency.md) · [Batches inside the writer](docs/investigations/writer-handoff.md) · [Directory pulls and writes](docs/investigations/directory-pull-ordering.md) · [Contract load](docs/investigations/contract-load.md) · [Process and namespace settings](docs/investigations/config-per-namespace.md) |
 
 <!-- docs-index:end -->
 
@@ -187,4 +170,5 @@ the contract rules. Report vulnerabilities privately as described in
 
 ## License
 
-fyrr is licensed under the [Apache License 2.0](LICENSE); see [NOTICE](NOTICE).
+All of fyrr is available under the [Apache License 2.0](LICENSE).
+There is no paid edition. See [NOTICE](NOTICE).

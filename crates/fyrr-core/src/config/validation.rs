@@ -199,7 +199,7 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
             || http.public_url.is_empty()
             || http.public_url.len() as u64 > URL_MAX_BYTES
             || http.user_requests_per_minute == 0
-            || http.group_requests_per_minute == 0
+            || http.group_requests_per_minute == Some(0)
         {
             error("reader.http", "invalid bounded HTTP configuration".into());
         }

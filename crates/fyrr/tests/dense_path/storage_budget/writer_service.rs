@@ -337,16 +337,16 @@ async fn api_write_stays_within_its_budget(conditional: bool) {
     }
 }
 
-/// Requests to the write API, without a published key too, read the published
-/// keys once each when sent one after the other, and share a read when sent
-/// together, also when their callers do not wait for the answer. A token past
-/// 16 KiB is refused before any read, here and on an admin route. A changed set
-/// is taken at the next request, also while a read runs, and keys that cannot
-/// be read refuse every request until they can.
+/// Unknown keys share the next read. A published key can start one at
+/// once, even when all places for unknown keys are taken. Only a read
+/// started after a request arrives can admit it or refuse its key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() {
-    use super::write_service::{READ_KEY, WRITE_KEY, Writer, configure, secret};
+    use super::write_service::{
+        READ_KEY, WRITE_KEY, Writer, configure, publish_keys, secret, vector,
+    };
+    use futures::{StreamExt, stream::FuturesUnordered};
     const UNKNOWN: usize = 999;
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
@@ -381,12 +381,54 @@ async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() 
     let forbidden = (403, json!({"error": "forbidden"}));
     let unavailable = (503, json!({"error": "unavailable"}));
 
+    // Distinct unknown keys arriving at different times share one read.
+    let start = std::time::Instant::now();
+    assert_eq!(writer.post(UNKNOWN, "any", &row).await, refused);
+    let mark = seen.len();
+    let burst = (1..=10).map(async |i| {
+        tokio::time::sleep(Duration::from_millis(20 * i as u64)).await;
+        let key = UNKNOWN + i;
+        match i % 3 {
+            0 => writer.frozen(key, "any", true).await,
+            1 => writer.deleted(key, "any").await,
+            _ => writer.post(key, "any", &row).await,
+        }
+    });
+    for answer in futures::future::join_all(burst).await {
+        assert_eq!(answer, refused);
+    }
+    assert_eq!(reads(mark), 1, "one read for ten unknown keys");
+    assert!(start.elapsed() >= Duration::from_secs(1));
+
     let mark = seen.len();
     for _ in 0..10 {
-        assert_eq!(writer.post(UNKNOWN, "dense-fixture", &row).await, refused);
         assert_eq!(writer.post(READ_KEY, "any", &row).await, forbidden);
     }
-    assert_eq!(reads(mark), 20, "one read per request");
+    assert_eq!(reads(mark), 10, "one read per published key request");
+
+    // The extra request finishes first. A known key starts a fresh read
+    // without waiting for the timer and the other 32 share it.
+    let mark = seen.len();
+    let mut waiting: FuturesUnordered<_> = (0..33)
+        .map(|i| writer.post(UNKNOWN + i, "any", &row))
+        .collect();
+    assert_eq!(
+        waiting.next().await.unwrap(),
+        (503, json!({"error":"busy"}))
+    );
+    assert_eq!(reads(mark), 0);
+    let known = std::time::Instant::now();
+    assert_eq!(writer.post(READ_KEY, "any", &row).await, forbidden);
+    while let Some(answer) = waiting.next().await {
+        assert_eq!(answer, refused);
+    }
+    drop(waiting);
+    assert_eq!(
+        reads(mark),
+        1,
+        "the published key's read served all waiters"
+    );
+    assert!(known.elapsed() < Duration::from_millis(900));
 
     // A token of 16 KiB is judged against a read of the keys; a longer one is
     // refused without a request to storage, on the write API and on an admin
@@ -477,6 +519,29 @@ async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() 
     std::fs::write(&keys, none).unwrap();
     assert_eq!(writer.post(WRITE_KEY, "any", &row).await, refused);
     assert_eq!(earlier.await.unwrap().unwrap().status(), 401);
+
+    // Publish the removed key again while two requests with it wait.
+    slow.store(false, Ordering::SeqCst);
+    assert_eq!(writer.post(WRITE_KEY, "any", &row).await, refused);
+    let mark = seen.len();
+    let body = json!({"upserts":[{"id":"new","text":"ledger","vector":vector(0, 1024)}]});
+    let (a, b, first) = tokio::join!(
+        writer.post(WRITE_KEY, "any", &body),
+        writer.post(WRITE_KEY, "other", &body),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            publish_keys(&config);
+            writer.post(WRITE_KEY, "dense-fixture", &body).await
+        }
+    );
+    let one = (200, json!({"upserted":1,"deleted":0}));
+    assert_eq!(first, one);
+    assert_eq!((a, b), (one.clone(), one));
+    assert_eq!(
+        reads(mark),
+        1,
+        "the waiting requests saw the new key together"
+    );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();

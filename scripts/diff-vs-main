@@ -1234,6 +1234,9 @@ fixture = "{self.root / "input.json"}"
             VIRTUAL_ENV=str(connectors["checkout"] / "connectors/.venv"),
             PYTHONPATH=self.providers,
         )
+        # Keep comparing authorization_cache counts and byte estimates on both sides.
+        if step["run"][0] == "reader":
+            environment["RUST_LOG"] = "debug"
         environment.update(step.get("env", {}))
         record = None
         if diagnostics:

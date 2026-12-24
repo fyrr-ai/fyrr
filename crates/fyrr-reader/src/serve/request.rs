@@ -96,6 +96,7 @@ impl McpService {
             response_claims,
             strong,
             queued: queued.clone(),
+            early: None,
         };
         if self.sender.try_send(job).is_err() {
             return Err(Busy);
@@ -211,12 +212,19 @@ enum Answer {
     Other(Value),
 }
 
-pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedReader {
+/// Answers `job` with what an early search found before it had waited so long,
+/// else runs its request.
+pub(super) async fn execute(
+    mut reader: PreparedReader,
+    job: Job,
+    found: Option<(fyrr_core::mcp::SearchOutput, Duration)>,
+) -> PreparedReader {
     let request = &job.request;
     let timing = &job.timing;
     let authorization_build_us = reader.current.admission_build_us;
-    let wait = u64::try_from(timing.arrived.elapsed().as_millis()).unwrap_or(u64::MAX);
-    crate::metrics::observe(&crate::metrics::QUEUE_WAIT, &[], timing.arrived.elapsed());
+    let waited = (found.as_ref()).map_or_else(|| timing.arrived.elapsed(), |found| found.1);
+    let wait = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+    crate::metrics::observe(&crate::metrics::QUEUE_WAIT, &[], waited);
     reader.current.grant = match job.access {
         RequestAccess::Authenticated(subject) => Some(subject.into_grant()),
         RequestAccess::Public | RequestAccess::Stdio => None,
@@ -227,6 +235,8 @@ pub(super) async fn execute(mut reader: PreparedReader, job: Job) -> PreparedRea
         Err(Cancelled)
     } else if Instant::now() >= timing.deadline {
         Err(DeadlineExceeded)
+    } else if let Some((output, _)) = found {
+        Ok(Answer::Search(Box::new(output)))
     } else {
         let granted = reader.head.clone();
         let work = async {
@@ -566,13 +576,14 @@ mod completion_grant_tests {
                 response_claims: Arc::default(),
                 strong: false,
                 queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                early: None,
             };
             (job, rx)
         };
 
         // Control: valid API key delivers the report and clears `reader.current.grant`.
         let (job, rx) = make_job(subject.clone());
-        let reader = execute(reader, job).await;
+        let reader = execute(reader, job, None).await;
         assert!(rx.await.unwrap().is_ok());
         assert!(reader.current.grant.is_none());
 
@@ -582,7 +593,7 @@ mod completion_grant_tests {
         tokio::time::pause();
         let (job, rx) = make_job(subject.clone());
         let deadline = job.timing.deadline;
-        let (reader, ()) = tokio::join!(execute(reader, job), async {
+        let (reader, ()) = tokio::join!(execute(reader, job, None), async {
             tokio::time::timeout(
                 Duration::from_secs(5),
                 hooks.building_answer.entered.notified(),
@@ -610,7 +621,7 @@ mod completion_grant_tests {
             let heads = reader.namespace.head_cache.clone();
             hooks.completion.enabled.store(true, Ordering::SeqCst);
             let (job, rx) = make_job(subject.clone());
-            let (finished, gets_before_release) = tokio::join!(execute(reader, job), async {
+            let (finished, gets_before_release) = tokio::join!(execute(reader, job, None), async {
                 tokio::time::timeout(Duration::from_secs(5), hooks.completion.entered.notified())
                     .await
                     .expect("execute reaches completion hook");

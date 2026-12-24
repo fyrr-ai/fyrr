@@ -1,4 +1,4 @@
-use super::namespace::new_head;
+use super::namespace::{configured_policy, listed, new_head};
 use super::publication::{PublishOptions, write_manifest};
 use super::{configured_identity, rewritable_policy};
 use crate::io::remove;
@@ -10,15 +10,13 @@ use fyrr_core::config::{Config, StorageBackend, StorageConfig};
 use fyrr_core::connector::{CursorState, SyncKind};
 #[cfg(test)]
 use fyrr_core::identity::Recovery;
-use fyrr_core::identity::{
-    IDENTITY_CONTRACT_VERSION, IdentityArtifact, IdentityInput, IdentityInputKind,
-};
+use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind};
 use fyrr_core::publication::{CommitLineage, ContentManifest, Lease, PolicyArtifact, ServingHead};
 use fyrr_core::write_contract;
 use fyrr_storage::{dataset_uri, hash_principal, namespace_store};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 mod inputs;
@@ -140,6 +138,15 @@ fn copy_claim_locally_live(state: &HeldCopyClaim, ttl: std::time::Duration) -> b
         && fyrr_core::clock::now() + margin_chrono < state.claim.expires_at
 }
 
+/// Why a claim could not be put, where no other copy is the reason.
+fn claim_failed(error: &object_store::Error) -> WriterError {
+    if fyrr_storage::conditional_put_unimplemented(error) {
+        WriterError::ConditionalPutUnsupported
+    } else {
+        WriterError::Storage(crate::StorageCause::of(error))
+    }
+}
+
 /// Atomically claims `COPY_CLAIM` under `root`. Adopts our own record if an S3
 /// 5xx retry turned a committed PUT into `412`, and takes over an expired claim
 /// via CAS `PutMode::Update`.
@@ -229,12 +236,12 @@ async fn acquire_copy_claim(
                             return Err(WriterError::NamespaceDeleting);
                         }
                         Err(object_store::Error::NotFound { .. }) => continue,
-                        Err(error) => return Err(error.into()),
+                        Err(error) => return Err(claim_failed(&error)),
                     }
                 }
                 return Err(WriterError::NamespaceDeleting);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(claim_failed(&error)),
         }
     }
     Err(WriterError::NamespaceDeleting)
@@ -422,6 +429,23 @@ impl CopyClaimGuard {
         .await
     }
 
+    /// Proves with the claim, put again as it is, that the store honors conditional PUT.
+    /// A renewal waits meanwhile, so that no older claim is put over a newer one.
+    async fn check_store(&self) -> Result<()> {
+        let budget = self.remaining_margin().await?;
+        let state = self.held.lock().await;
+        let bytes = serde_json::to_vec(&state.claim).map_err(|_| WriterError::LeaseInvalid)?;
+        let check = super::namespace::check_conditional_put(
+            &self.config,
+            self.store.as_ref(),
+            &self.path,
+            bytes,
+        );
+        tokio::time::timeout(budget, check)
+            .await
+            .map_err(|_| WriterError::LeaseLost)?
+    }
+
     /// Conditionally deletes our exact claim version via `If-Match` (never an
     /// unconditional DELETE), so a taken-over claim is never disturbed.
     async fn release(&self) {
@@ -446,6 +470,7 @@ async fn prepare_destination(
     let keepalive = claim.keepalive();
     let head_path = root.clone().join("head.json");
     let prepare = async {
+        claim.check_store().await?;
         let mut stale: Vec<(Path, String)> = Vec::new();
         let mut present = store.list(Some(root));
         while let Some(object) = present.try_next().await? {
@@ -672,10 +697,13 @@ fn is_pure_api_namespace(
 /// them.
 ///
 /// The copy is the version the source's head serves when the command starts,
-/// with the policy and identity the head names. Lance copies that version's
-/// files. The source is only read. The copy's head is written last, so a copy
-/// that stops earlier leaves no namespace, and the next run clears what it left
-/// and starts over.
+/// with the policy and identity the head names, except that the readers of
+/// `fixed` sources, stdio and API keys are those `to` names. A source that `to`
+/// does not name keeps the reader list published for it, as in a commit, and one
+/// that was `fixed` and `to` synchronizes admits nobody until its permissions are
+/// read. Lance copies that version's files. The source is only read. The copy's
+/// head is written last, so a copy that stops earlier leaves no namespace, and the
+/// next run clears what it left and starts over.
 ///
 /// A copy that carries synchronized rights, or whose configuration reads
 /// them, opens behind a recovery gate ([`inputs::recovery`]): its identity
@@ -772,13 +800,22 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         crate::secrets::check_key(from)?;
         crate::secrets::check_key(&destination)?;
     }
-    let new_policy = PolicyArtifact {
+    let mut new_policy = PolicyArtifact {
         generation: 1,
         read_only: false,
-        ..policy
+        ..configured_policy(&destination, &policy, &BTreeMap::new())?.unwrap_or(policy)
     };
+    // A source that the destination synchronizes waits for its rights like the others:
+    // its list admits nobody until a whole read of its permissions ends it.
+    for source in &destination.sources {
+        if listed(&destination, &new_policy, &source.id) {
+            new_policy
+                .fixed_grants
+                .insert(source.id.clone(), Vec::new());
+        }
+    }
     // The copy's first holder writes above every epoch the source wrote under.
-    let (epoch, new_identity) = if let Some(recovery) = &recovery {
+    let epoch = if recovery.is_some() {
         let epoch = head
             .lease
             .as_ref()
@@ -791,29 +828,21 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         for (_, state) in &cursors {
             copied_cursor_epoch(epoch, state.lease.as_ref().map_or(0, |lease| lease.epoch))?;
         }
-        let configured = configured_identity(&destination, 1)?;
-        let rebuilt = crate::membership::build(
-            &destination,
-            &[],
-            Some(recovery),
-            &new_policy,
-            &[],
-            configured,
-            epoch,
-            None,
-        )
-        .await?;
-        (epoch, rebuilt)
+        epoch
     } else {
-        (
-            1,
-            IdentityArtifact {
-                schema_version: IDENTITY_CONTRACT_VERSION,
-                generation: 1,
-                ..identity
-            },
-        )
+        1
     };
+    let new_identity = crate::membership::build(
+        &destination,
+        &[],
+        recovery.as_ref().or(identity.recovery.as_ref()),
+        &new_policy,
+        &[],
+        configured_identity(&destination, 1)?,
+        epoch,
+        None,
+    )
+    .await?;
     // A gate that opens at once refers to nothing it carried.
     let carried =
         (new_identity.recovery.is_some() && !carried.inputs.is_empty()).then_some(carried);
@@ -1331,6 +1360,41 @@ mod tests {
         assert!(store.head(&claim_path).await.is_ok());
         release_copy_claim(&config, store.as_ref(), &claim_path, &mut adopted).await;
         assert!(store.head(&claim_path).await.is_err());
+
+        // A store that does not implement the condition of the claim's PUT is named as
+        // such, for a first claim and for the takeover of an expired one.
+        let unimplemented = Arc::new(fyrr_storage::hooked::Hooked::new(store.clone()).on_put(
+            |_, _, _, _| async {
+                Err(object_store::Error::NotImplemented {
+                    operation: "conditional PUT".into(),
+                    implementer: "fixture".into(),
+                })
+            },
+        ));
+        let taken_over = Arc::new(fyrr_storage::hooked::Hooked::new(store.clone()).on_put(
+            |inner, location, payload, options| async move {
+                if matches!(options.mode, object_store::PutMode::Update(_)) {
+                    return Err(object_store::Error::NotImplemented {
+                        operation: "conditional PUT".into(),
+                        implementer: "fixture".into(),
+                    });
+                }
+                inner.put_opts(&location, payload, options).await
+            },
+        ));
+        store
+            .put(&claim_path, serde_json::to_vec(&expired).unwrap().into())
+            .await
+            .unwrap();
+        for unsuitable in [unimplemented, taken_over] {
+            assert_eq!(
+                acquire_copy_claim(&config.namespace.name, unsuitable.as_ref(), &ns)
+                    .await
+                    .err(),
+                Some(WriterError::ConditionalPutUnsupported)
+            );
+        }
+        store.delete(&claim_path).await.unwrap();
 
         // A stalled `head.json` publish (or a `refresh_and_verify` that exhausts the
         // claim's safety margin) must abort with `LeaseLost` instead of publishing

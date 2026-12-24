@@ -1,19 +1,21 @@
 # monday.com connector
 
-One source reads active items on one board. Each document includes the
-item name followed by nonempty text and long text values in configuration
-order. It links to the item and keeps the root ID
-`monday:board:<board_id>:item:<item_id>` across renames.
+> **In short**
+>
+> - **Reads** the active items of one board, with the text columns you select.
+> - **Leaves out** updates, attachments, mirrored values and subitems.
+> - **Needs** an API token of an account that can read the board and the columns.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
 ## Setup
 
-Store the dedicated account's [API v2 token](https://developer.monday.com/api-reference/docs/authentication)
-in `FYRR_MONDAY_TOKEN`. Give the account read access to the board, items
-and selected columns. Use the numeric board ID from the URL and one to 32
-unique [column IDs](https://developer.monday.com/api-reference/reference/columns).
-Use internal IDs such as `notes` even if a column has a different display name.
-See [shared configuration](README.md#shared-configuration) to install
-the `monday` extra.
+1. Get the [API token](https://developer.monday.com/api-reference/docs/authentication) of
+   an account that can read the board. Put it into `FYRR_MONDAY_TOKEN` in the writer's
+   environment.
+2. Copy the board ID from the board's URL.
+3. Find the [column IDs](https://developer.monday.com/api-reference/reference/columns).
+   The ID, such as `notes`, can differ from the name that monday.com shows.
+4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -30,33 +32,28 @@ board_id = 42
 column_ids = ["notes"]
 ```
 
-## Visibility and limits
+`column_ids` holds 1 to 32 columns of the types text and long text.
 
-**Every fixed reader can search every included item and selected column.**
-Changes to monday.com board, item or column permissions do not update these
-grants. Update the readers, sync content and commit when access changes.
-Check for quarantined items that retain the last good revision.
+## Documents
 
-The connector sends read-only GraphQL queries to `https://api.monday.com/v2`
-using [API version](https://developer.monday.com/api-reference/docs/api-versioning)
-`2026-10`. An override of `settings.api_endpoint` receives all configured
-tokens. Use a trusted HTTPS origin. HTTP is allowed only on loopback for tests.
+Each item is one document with the ID `monday:board:<board_id>:item:<item_id>`. It holds
+the item's name and the values of your columns, in your order. Empty values are left out.
+The ID stays when the item is renamed.
 
-The connector reads [board items](https://developer.monday.com/api-reference/reference/items-page)
-and follows [cursors](https://developer.monday.com/api-reference/reference/next-items-page).
-It does not request updates, attachments, mirrored values or separate subitem
-boards. Use boards where `items_count` matches the active items available
-to the account. GraphQL errors even with HTTP 200, repeated cursors,
-inconsistent counts, missing columns or unexpected column types stop the scan.
-Previously indexed items may stay visible until two complete scans miss
-them and the writer commits the deletion.
+| Field | Value |
+| --- | --- |
+| `source_type` | `monday-item` |
+| `project` | The board ID |
+| `updated_at` | When the item last changed |
+
+## Limits
+
+The account must be able to read every active item. If the number of items that monday.com
+reports for the board does not match the number read, the scan fails.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Keep the primary
-token and board scope. Add up to 64 profiles with unique, stable user IDs.
-Use a distinct personal token and environment variable for each account.
+First [set up `sync`](access.md#set-it-up). Each person needs an API token of their own:
 
 ```toml
 [[sources.settings.profiles]]
@@ -64,17 +61,4 @@ user_id = "alice"
 api_token = { env = "FYRR_MONDAY_ALICE" }
 ```
 
-Verify who owns each token and explicitly link `usr:profile:monday-plans:alice`
-to Alice in the directory. Binding a service token to a reader can expose
-private items. After changing a binding, sync members and permissions and commit.
-
-Permissions and members runs read the board twice as the primary account and
-as each reader. The grants must agree across passes. An item requires the
-same rendered text and metadata in the personal, primary and published
-revisions. A missing personal token or failed personal scan, even on the last
-page, excludes that reader from the whole board for that pass. Only readers
-with a matching item appear in the member snapshot. An empty profile list
-grants nobody access.
-
-A primary read failure, inconsistent grants or duplicate token values stop
-the run. Previously published grants can remain in effect.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:monday-plans:alice` to Alice.

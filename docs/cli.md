@@ -2,122 +2,766 @@
 
 > **In short**
 >
-> - Reference for every `fyrr config`, `fyrr reader` and `fyrr writer`
->   command, with flags, defaults and exit statuses.
+> - Look up any `fyrr config`, `fyrr reader` or `fyrr writer` command here: what it
+>   does, its flags, what it prints and what a failure means.
 > - The reader-only build has `reader` and `config` only.
-> - Look a command up here; the task-oriented pages are
->   [deployment](deployment.md) and [operations](operations.md).
+> - Setting up a deployment? Start with [deployment](deployment.md). Running one? See
+>   [operations](operations.md).
 
 ```
 fyrr [OPTIONS] <COMMAND>
 ```
 
-The only global option, `--config` (or `FYRR_CONFIG`), names the
-configuration file; the default is `fyrr.toml`. `fyrr --version` prints the
-version and the build (`full build` or `reader-only build`). Every
-subcommand accepts `--help`.
+For example, check the configuration, create the namespace, read the sources, publish and
+search:
 
-Exit status: `0` success, `1` failure (also a `sync` with any failed source),
-`2` usage error, `69` command unavailable in this build, `75` another
-[committer](architecture.md#terms) holds the namespace lease, `78` invalid configuration. Usage
-errors name the argument and the usage line; they never echo what was typed.
+```sh
+fyrr config check
+fyrr writer namespace create   # once
+fyrr writer sync
+fyrr writer commit
+fyrr reader search "refund policy" --limit 5
+```
 
-For storage failures, opt into private JSONL operation diagnostics with
-`FYRR_OBJECT_STORE_DIAGNOSTICS=/absolute/private/objects.jsonl`; see
-[object-store diagnostics](operations.md#object-store-diagnostics) for fields,
-privacy rules and unavailable transport facts.
+## Find what you need
 
-Terms such as serving head, publication and envelope are defined in
-[How fyrr works](architecture.md#terms).
+| You want to | Go to |
+| --- | --- |
+| Validate or inspect the configuration | [`fyrr config`](#fyrr-config) |
+| Search or serve MCP | [`fyrr reader`](#fyrr-reader) |
+| Read sources and publish | [Sync sources](#sync-sources), [Commit](#commit), [Serve](#serve) |
+| See what waits or is broken | [Status](#status) |
+| Clean up and check the stored data | [Maintain](#maintain), [Repair sidecars](#repair-sidecars) |
+| Create, freeze, list or delete a namespace | [Create, freeze and list namespaces](#create-freeze-and-list-namespaces), [Delete a namespace](#delete-a-namespace) |
+| Back up a namespace, or undo a change | [Copy a namespace](#copy-a-namespace), [Restore](#restore) |
+| Stop serving a source | [Retire and purge a source](#retire-and-purge-a-source) |
+| Publish API keys, store a credential | [Publish API keys](#publish-api-keys), [Store a credential](#store-a-credential) |
+
+## Global options and exit codes
+
+- **`--config FILE`**, or the variable `FYRR_CONFIG`, names the configuration file. The
+  default is `fyrr.toml`. It is the only global option, and every command accepts it.
+- **`fyrr --version`** prints the version and the build: `full build` or
+  `reader-only build`.
+- **`--help`** works on every command.
+
+| Exit code | What it means | What to do |
+| --- | --- | --- |
+| `0` | Success | Nothing |
+| `1` | Failure. A `sync` in which any source failed also exits 1 | Read the error on the command's output |
+| `2` | Usage error, such as an unknown option or source ID | Correct the command |
+| `69` | This build does not have the command | Use the full build for `fyrr writer` |
+| `75` | Another process holds the namespace lease, so it is publishing or maintaining | Run the command again later |
+| `78` | The configuration is invalid | Run `fyrr config check` |
+
+To investigate storage failures, set
+`FYRR_OBJECT_STORE_DIAGNOSTICS=/absolute/private/objects.jsonl`. fyrr then logs each
+storage operation to that private file. See
+[object-store diagnostics](operations.md#object-store-diagnostics).
+
+Words such as *serving head*, *publication*, *envelope* and *lease holder* (the committer)
+are explained in [How fyrr works](architecture.md#terms).
 
 ## `fyrr config`
 
 | Command | Effect |
 | --- | --- |
-| `config check [--no-env]` | Validates the file, its cross-field rules and, in the full build, every source against the installed [provider](architecture.md#terms)'s schema; then checks that every referenced environment variable is set unless `--no-env`. Prints warnings and errors with key paths, or with line and column if the file does not parse; exit 78 on invalid configuration, or 1 when installed providers cannot be discovered. |
-| `config show` | Prints every effective value with its origin (`default`, `file`, `env`), sorted by key. Secret fields are redacted; in the reader-only build, or when a provider is unknown or refused, a source's whole `settings` and `scope` are redacted. Exits 78 on invalid configuration, including missing, malformed or duplicate API-key secrets. |
-| `config schema` | Prints the configuration JSON Schema; the full build embeds each installed provider's `settings` and `scope` schema and applies it to `sources[]` by `type`. |
+| `config check [--no-env]` | Validates the file and prints warnings and errors. [Details](#check-the-configuration). |
+| `config show` | Prints every effective value with its origin. [Details](#show-the-configuration). |
+| `config schema` | Prints the JSON Schema of the configuration. The full build includes the `settings` and `scope` schema of each installed provider and applies it to `sources[]` by `type`. |
+
+### Check the configuration
+
+```sh
+fyrr config check --no-env
+```
+
+The command checks the file and the rules between its keys. The full build also checks
+every source against the schema of its installed [provider](architecture.md#terms). Last,
+it checks that every environment variable the file refers to is set. It skips a variable
+that [a stored credential](#store-a-credential) replaces, and does not check that the
+credential exists.
+
+- **`--no-env`** skips the check of the environment variables.
+- **Output:** each warning and error names the path of the key. If the file does not
+  parse, it names the line and column.
+- **Exit code:** `78` when the configuration is invalid, `1` when the installed providers
+  cannot be discovered.
+
+### Show the configuration
+
+`fyrr config show` prints the values sorted by key. The origin of a value is `default`,
+`file` or `env`.
+
+- **Secrets are redacted.** The whole `settings` and `scope` of a source are redacted in
+  the reader-only build, and when its provider is unknown or refused.
+- **Exit code:** `78` when the configuration is invalid. That includes missing, malformed
+  or duplicate API-key secrets.
 
 ## `fyrr reader`
 
 | Command | Effect |
 | --- | --- |
-| `reader check` | Runs the startup path without modifying S3 or calling providers (it may create and populate the local mirror): reads the serving head, policy and identity, admits the pinned publication. Prints readiness JSON; exits nonzero when not ready. |
-| `reader prewarm` | Verifies and prewarms the pinned immutable files into the mirror, without provider calls; prints readiness. |
-| `reader search QUERY [--limit N] [--output metadata\|excerpt\|content]` | Runs one search as the configured stdio subject (`identity.stdio_user`), also when the file has `[reader.http]`, and prints the same JSON as the MCP `search` tool, with `--limit` (default 50) documents and `--output` (default `excerpt`) text per hit. A subject that is absent or not published is `authorization_unavailable`. A query is required; query-less listing exists only through the MCP tool. A query may start with `-`; put `--` before one that is exactly an option such as `--limit`. |
-| `reader serve` | Serves MCP: over stdio for `identity.stdio_user`, or over Streamable HTTP at `/mcp` when `[reader.http]` is configured. |
+| `reader check` | Checks that the published version opens. [Details](#check-and-prewarm-a-reader). |
+| `reader prewarm` | Downloads the files of the served version into the local mirror, verifies them and prints readiness. It calls no provider. |
+| `reader search QUERY [--limit N] [--output metadata\|excerpt\|content] [--json]` | Runs one [search](#search-from-the-command-line). `--limit` (default `50`) bounds the documents, at most 75, `--output` (default `excerpt`) selects the text of each hit. |
+| `reader serve` | Serves MCP over stdio for `identity.stdio_user`. With `[reader.http]` it serves HTTP instead: MCP at `/mcp` and the [HTTP API](http-api.md). |
+
+### Check and prewarm a reader
+
+```sh
+fyrr reader check && fyrr reader prewarm
+```
+
+**`reader check`** opens the published version and prints a readiness JSON. If that fails,
+it exits 1 with a code such as `publication_unavailable`. It writes nothing to storage and
+calls no provider. It can pass although `reader serve` refuses to start, because it does not
+check how HTTP callers sign in. To check a running HTTP reader, call `GET /readyz`.
+
+**`reader prewarm`** also fills the mirror. Look at `warm_ready` in its output: it is `false`
+when the files do not fit the memory of the reader. If it fails with
+`mirror_capacity_exhausted`, raise `reader.mirror_max_bytes` or free disk space.
+
+### Search from the command line
+
+```sh
+fyrr reader search "refund policy" --limit 5 --output metadata
+```
+
+- **Terminal output (needs v0.3.0).** Each result shows its title, source and link
+  when available. Use `--json` to print the MCP `search` JSON on a terminal.
+  Pipes and redirected files always get JSON.
+- **Cache diagnostics (needs v0.3.0).** Set `RUST_LOG=debug` to see
+  `authorization_cache` counts on stderr.
+- **Who searches:** the search runs as `identity.stdio_user`, also when the file has
+  `[reader.http]`. If that user is not set or not published, the command fails with
+  `authorization_unavailable`. On a copy, `recovery_gate_closed` means that the user is not
+  known until the [recovery gate](#open-the-recovery-gate-of-a-copy) opens.
+- **`--output`** chooses the text of each hit: `excerpt` for a passage, `content` for the
+  whole text of the record, `metadata` for none.
+- **A query is required.** To list documents without one, use
+  [MCP or HTTP](mcp-tools.md#ordering-a-listing).
+- **Queries that start with `-`** are allowed. Put `--` before a query that is exactly an
+  option, such as `--limit`.
 
 ## `fyrr writer`
 
-The writer runs every provider in isolated `__worker` child processes. The
-`__worker` subcommand is internal.
-
 | Command | Effect |
 | --- | --- |
-| `writer providers` | Lists installed connector providers with distribution, version, SDK requirement and status (`ok` or a refusal reason); exits 1 if any is refused. |
-| `writer namespace create` | Creates the namespace's policy, identity and serving head, and records its embedding, index and retrieval settings from the configuration file. Idempotent for the same settings; other settings fail with `namespace_settings_fixed`. |
-| `writer namespace read-only ENABLED` | `ENABLED` is `true` or `false`. Freezes the namespace or thaws it, as a new policy generation under the namespace lease, and prints `{"read_only":…,"changed":…}`; a repeated call changes nothing. While it is frozen API writes and connector syncs of content or listings fail with `namespace_read_only`, syncs of permissions and members still run and commit, and envelopes prepared before the switch are still committed; maintenance and the switch itself still work. See [Freezing a namespace](http-api.md#freezing-a-namespace). |
-| `writer namespace copy --to-config FILE` | Copies the configured namespace, as the one version its head serves when the command starts, into the `[storage]` of the configuration file `FILE` (another bucket or region), under the same name. The source is only read, so it can be written meanwhile. The copy has the source's policy, identity, document metadata, publication sequence and cursor sequences, so readers find the same documents with the same access and the next write of a source is newer than every row the copy holds. The keyed hashes in the rows are made with the name, so a copy cannot take another name, and `FILE`'s `identity.hashing_key` must be the source's (`hashing_key_mismatch` otherwise, before anything is written). A copy in the same storage, which would need another name, and one into a storage that contains the source's or lies inside it (a directory or S3 prefix, by path segment), where removing the outer one removes both, fail with `copy_same_storage` before anything is written. The copy is a namespace of its own and writable, also when the source is frozen. It has no publication history, receipts, envelopes or stored credentials, and its connector cursors restart from the beginning of their source. A namespace whose rights are synchronized (`permissions = "sync"` sources or a directory), or a `FILE` that synchronizes them, gives a copy behind a recovery gate: the source's snapshots are carried, sealed with `FILE`'s `identity.encryption_key`, and until the reads they came from are made again the copy serves only the readers `FILE` names literally to its stdio subject and API keys, and no row of such a source through the row's readers (`copy_source_unsupported` when a source could not be read again). The head is written last: a copy that stopped leaves no namespace, and running the command again removes what it left and starts over; once the copy exists the command fails with `namespace_exists`. Run at most one copy to a destination at a time. Prints `{"copied":true,"namespace":…,"publication_sequence":…,"lance_version":…,"files":…,"bytes":…,"seconds":…,"origin_scan_seconds":…,"credentials_not_copied":…,"recovery":…}`, `recovery` being `null` or the reads the gate requires, the number of snapshots it carries, the time of the oldest and the time of the copy (`copied_at`). See [Backup and copy](operations.md#backup-and-copy) and, for the recovery sequence, [Recovering synchronized rights](operations.md#recovering-synchronized-rights). |
-| `writer namespace recovery confirm --directory` | For a copy behind a recovery gate whose directory is SCIM: run it once the identity provider has provisioned the directory again. The copy's SCIM API starts with no user of the source, and no SCIM change clears the gate's `directory` entry; this command clears it, for the directory the identity holds now, and the gate opens when nothing else is pending. With no SCIM change since the copy, it first publishes an empty directory; a run stopped after that finishes when run again. Prints `{"confirmed":"directory","object":…,"digest":…,"recovering":…}`, the directory object it confirmed and whether the gate is still closed; the log says the same. Fails with `recovery_not_pending` unless the directory is SCIM, the gate waits for it, and the directory the identity holds was read since the copy, names `scim`, and either holds SCIM state or is empty. |
-| `writer namespace recovery accept-backup-rights` | Opens a copy's recovery gate with the rights the copy carried, for when the reads they came from will not come, as when the upstream system is gone. A read that followed the copy keeps what it read, also a grant set it found empty; what was carried of the other reads is served. The gate keeps only `rights_as_of`, the oldest read the carried rights came from, `copied_at` and `accepted_at`, which `writer status` shows under `recovery`, and a copy of this namespace keeps that `rights_as_of`. Prints `{"accepted":true,"rights_as_of":…,"accepted_at":…,"inputs":…}`. Fails with `recovery_not_pending` unless a gate is closed. |
-| `writer namespace delete [--export DIR] [--delete-data NAME]` | Without either flag prints the deletion plan and deletes nothing. `--export DIR` checks the directory, a byte-for-byte export of the namespace's objects, against storage first; without it `--delete-data NAME` must repeat the namespace name (`delete_confirmation_invalid` otherwise). The command removes the serving head, then every object under the namespace's prefix, the deletion fence last, and prints `{"deleted":true}`. Run at most one `writer namespace create` or `delete` for a namespace at a time. A second `delete` that finds a deletion whose head is gone takes it over: the first one, if it still runs, stops with `namespace_deleting` or `storage_unavailable` and removes nothing more, also when the name is created again meanwhile. Stop every writer of the namespace first: the command waits until the fence is 1 minute old, the time a lease lives without a renewal, and, after the last pass, 1 minute more, and lists again. An object that appeared meanwhile is removed with `--delete-data` and fails the command with `export_invalid` with `--export`, which removes only the objects it verified. Only current objects are removed: on a versioned S3 bucket, noncurrent versions remain until a lifecycle rule expires them. An interrupted deletion finishes when the command is run again with the same confirmation (`--export` is then checked against the objects that remain); until then no source takes a cursor, and `writer namespace create` fails with `namespace_deleting` while any object remains under the namespace's prefix. Objects left by an interrupted `writer namespace create` are removed by the same command. Afterwards the name can be created again as a new namespace. The same deletion is [`DELETE /v1/namespaces/{namespace}`](http-api.md#deleting-a-namespace) on the writer listener. |
-| `writer namespace list [--prefix P] [--page-size N [--cursor C]]` | Prints `{"namespaces":[...]}`: the namespaces of the storage root, in name order, that start with `P` (lowercase letters, digits and `-`, 1 to 63 characters). One delimited listing of `namespaces/`, no other request. A name is listed while any object exists under it, so a namespace whose deletion has not finished is listed. An unpaged request above 10,000 matches fails with `too_many_namespaces`. With `--page-size` (1–1,000), follow `next_cursor` in [storage order](http-api.md#namespace-pages) using the same options and `--cursor`. The same list is `GET /v1/namespaces` on the [reader](http-api.md#listing-namespaces). |
-| `writer sync [SOURCES…] [--kind KIND]… [--full] [--dry-run] [--due] [--jobs N] [--timeout DURATION]` | Runs one worker per source (default: all configured sources), at most `--jobs` (default 4, 1–256) at once, each killed after `--timeout` (default `10m`), with a diagnostic naming the timeout and flag. When the worker of a source with `permissions = "sync"` is killed or crashes, another one reads the requested permissions and members at once, unless the first had nothing else to read, with a `--timeout` of its own, and prints its report (not with `--dry-run`). For large initial loads use e.g. `--full --timeout 1h`. A permission read stores its cursor only when it completes, and one that is stopped keeps the other worker out for up to a minute (`sync_busy`): raise `--timeout` for a source whose content and permissions together take longer. `--kind` selects `content`, `permissions`, `members` or `reconcile` (repeatable; default: every kind the provider implements and the connection type uses). `--full` prepares whole sources (bulk load). `--dry-run` runs the providers and validates their output without writing. `--due` runs only kinds whose configured interval has passed. The CLI rejects `--dry-run` combined with `--due`. |
-| `writer sync --directory [--timeout DURATION]` | Pulls one complete directory snapshot from the configured directory provider. The pull holds the namespace lease from before the read until its publication. Source IDs and connector-only options such as `--full` and `--jobs` cause a usage error. |
-| `writer commit [--stage-timings]` | Acquires the namespace lease and publishes pending envelopes in bounded groups. Prints the latest publication (ID, [Lance](architecture.md#terms) version, envelope IDs); a recovery-only publication has no envelope IDs. `--stage-timings` writes one `writer_stage stage=<name> elapsed_us=<n> end_us=<n>` line per stage to stderr. First `idle_check`: the head, the settings and every waiting envelope, read before the lease. Then per group, in order: `pending` (the reads that choose the group), `envelopes`, `grants` (identity and policy), `data_commit`, `verify` (the read-back of the written rows), `listings` (a recovery gate's listings), `index_append` (every index of a later publication), on a first publication `attribute_columns` (the row count included) and one line per index with `index_commit` for the shared vector and scalar index commit before `fts_idx`, `fts_idx` also when the analyzer or `fts_positions` changes, then `attribute_indexes` (on a later publication only the named vector indexes) and `publication`; after the last group `receipt`. A group that publishes no data ends early: at `data_commit` when it publishes only a changed identity or policy, at `verify` and `publication` when it publishes only rejections. A tick with nothing to commit writes `idle_check` and `receipt`, the read of the served publication. No stage covers the start of the process or taking and releasing the lease. A competing committer exits 75 at once. |
-| `writer commit --receipt ENVELOPE_ID` | Looks up the receipt of an earlier publication by envelope ID; writes nothing. One that no publication applied has no receipt: `receipt_unpublished`. `receipt_expired` is one that the oldest kept publication or one before it took and no kept one applied: it does not tell whether it was applied. A write of the write API has no envelope ID: its answer is its receipt. |
-| `writer serve [--jobs N] [--timeout DURATION]` | Foreground scheduler: runs due source workers and directory pulls, at most `--jobs` (default 4, 1–256) at once, each killed after `--timeout` (default `10m`), and commits after each coalescing timer (`writer.commit.coalescing_timer`, default 60 s). The retry of a source with `permissions = "sync"` whose worker was killed or crashed comes a minute later at the earliest and begins with a worker that reads only its permissions and members, so a permission read has to fit in `--timeout` without the content. `writer.serve.committer = false` keeps syncing without publishing. After a tick it runs maintenance, [in turns between the writes](operations.md#maintenance-and-waiting-writes), when the served manifest shows a vector index with more than 64 segments and two neighbors that fit one merge step, or, at most once an hour, a fragment with deletions or no maintenance for `writer.purge_window` minus 1 hour (or 3 days if shorter); with the write API it looks once an hour also at [the namespaces nobody writes to](operations.md#namespaces-nobody-writes-to). `writer.serve.maintenance = false` turns that off. `SIGINT`/`SIGTERM` stops the workers, finishes the current commit group or maintenance turn and releases the lease. |
-| `writer status` | Prints envelope and pending-envelope counts, quarantined entries per reason, the data files (`fragments`) and the segments of each index (`index_segments`) of the served version, the directory's identity generation, the age of the last permission and member read per source (`source_reads`), the sources whose content, permissions or listing chain is broken (`blocked_sources`), any sources with stored member or permission reads that the configuration now makes `fixed` or omits (`unsynced_sources`, present only when nonempty, see [sources](configuration.md#sources)) a value-free `warnings` list, and the namespace's [Lance](architecture.md#terms) dataset URI (`lance_dataset`) with the version its head serves (`lance_version`, `null` before the first publication) for [direct queries by an operator](operations.md#querying-the-served-version-with-duckdb), relative to the printed `content_sequence`. For pinned, disabled or pending string indexes, `string_indexes` shows the [requested and published kinds](http-api.md#namespace-report). On a copy behind a recovery gate it adds `recovery`: `rights_as_of`, `copied_at`, `accepted_at`, the reads the gate `required` and those `cleared`, and each read still `pending` as `{"entry":…,"reason":…}`, a snapshot directory's `stale_snapshot` entry with its `built_at` and `built_after`, its `snapshot_unverified` entry with its `cause` and `built_after` (see [Recovering synchronized rights](operations.md#recovering-synchronized-rights)). The gate is open once `recovery` is absent, or, after `writer namespace recovery accept-backup-rights`, once it has `accepted_at` set and an empty `pending`. Counts are exact in a quiescent namespace. |
-| `writer maintain` | Runs maintenance in bounded steps: purges unreadable rows, compacts, appends or merges index deltas and cleans retired versions and old envelopes. It gives the namespace lease up [between steps](operations.md#maintenance-and-waiting-writes) from time to time and goes on to the end of the run, until its version cleanup is complete or gets no further. A namespace deleted, or deleted and created again, during the run ends it: the command exits 0 with what it did, and a new namespace is maintained by a run of its own. |
-| `writer verify` | Scans the pinned publication completely: logical keys, document state, revisions, finite nonzero vectors, index coverage. Reports `incompatible_index` when index kinds, coverage or the publication's recorded analyzer and retrieval policy do not match the namespace's settings. A missing readers index remains `readers_index_missing`. Needs only namespace storage. |
-| `writer repair-sidecars` | Writes the [sidecar](operations.md#sidecars) of every file of the served publication that has none, or one of the right length that does not hold, and waits until each is written. It reads every sidecar of the publication whole once, one `GET` each. It takes the namespace lease only to list `pages/` and gives it back before the first sidecar is read or written, so commits go on meanwhile. Prints `{"written":…}`. A delete that removed the head meanwhile fails it with `namespace_deleting`; one that failed does not stop it. |
-| `writer restore PUBLICATION` | Publishes the Lance version of a retained publication of a write API namespace again, as a new version under the namespace lease: its documents come back with the readers they had then. A namespace of connector sources fails with `restore_unsupported`. Prints `{"restored":true,"lance_version":…,"from_publication":…}`. See [Restore](operations.md#restore). |
-| `writer restore --missing-head` | When the head names a publication manifest that is missing from storage, publishes the head's version again under the namespace lease, in a namespace of either kind, after the newest publication still in storage whose chain is whole; no version is written and none goes back, so every write the version holds stays. What a connector wrote after that publication the next commit takes again: a change the version holds is skipped, and a delete of a document already gone is refused as `revision_conflict`, so the document stays deleted. A multi-vector attribute's longest list is not known after it, and the reader sizes the memory of its searches as for a namespace of an older release. A head whose manifest is there is left as it is (`{"restored":false}`). Prints `{"restored":true,"lance_version":…,"after_publication":…,"missing_publication":…}`. Fails with `head_unrecoverable` when it cannot. See [Restore](operations.md#restore). |
-| `writer source retire SOURCE` | Denies the source to every reader from its next version check on and rejects its further envelopes. Final. |
-| `writer source purge SOURCE [--confirm]` | Without `--confirm` prints the plan (rows, envelopes, cursors). With it retires the source and deletes its rows, state, envelopes and cursors; each step is idempotent, so an interrupted purge is run again. Delete its `[[sources]]` block [afterwards](operations.md#retiring-and-purging-sources). It is the only recovery for a source in `blocked_sources`, such as one whose permissions cursor is lost (`permission_cursor_lost`): cursor objects are internal, never deleted, copied or restored by hand. See [Blocked sources](operations.md#blocked-sources). |
-| `writer keys` | Publishes the configured [API keys](identity.md#identityapi_keys) of the deployment as one artifact under the storage root, written by compare-and-swap: each key's keyed hash with its roles and namespace prefix, never a secret, name or reader token. The artifact replaces the published set and is not written again when current. If a secret is unset or malformed, or two keys share a secret, the command exits 1 (`configuration_invalid`) and leaves the published set unchanged. A competing publisher exits 75 (`committer_busy`). Needs no namespace and no lease. |
-| `writer credential --name NAME --from-env VARIABLE` | Stores the variable's value as an encrypted credential record under the namespace lease; `[writer.credentials]` maps a provider's environment reference to it. The record is written by compare-and-swap over the one it read. A writer whose lease ran out exits 1 (`lease_lost`) and leaves the value the next holder stored; a write whose reply was lost is not an error. |
+| `writer providers` | Lists the installed connector providers with distribution, version, SDK requirement and status: `ok` or why it is refused. Exits 1 if any is refused. See [providers in the image](deployment.md#providers-in-the-image). |
+| `writer namespace create` | Creates the namespace and records its fixed settings. [Details](#create-freeze-and-list-namespaces). |
+| `writer namespace read-only ENABLED` | Freezes (`true`) or thaws (`false`) the namespace. [Details](#create-freeze-and-list-namespaces). |
+| `writer namespace copy --to-config FILE` | Copies the served version into the storage that `FILE` configures. [Details](#copy-a-namespace). |
+| `writer namespace recovery confirm --directory` | On a copy: confirms that the identity provider has provisioned the SCIM directory again. [Details](#open-the-recovery-gate-of-a-copy). |
+| `writer namespace recovery accept-backup-rights` | On a copy: serves the rights from the backup, because they cannot be read again. [Details](#open-the-recovery-gate-of-a-copy). |
+| `writer namespace delete [--export DIR] [--delete-data NAME]` | Without a flag, prints the plan. With one, deletes the namespace and all its data. [Details](#delete-a-namespace). |
+| `writer namespace list [--prefix P] [--page-size N [--cursor C]]` | Prints the names of the namespaces in the storage root. [Details](#create-freeze-and-list-namespaces). |
+| `writer sync [SOURCES…] [--kind KIND]… [--full] [--dry-run] [--due] [--jobs N] [--timeout DURATION]` | Reads the sources and prepares what changed. Runs `--jobs` (default `4`, 1–256) sources at once and stops a worker after `--timeout` (default `10m`). [Details](#sync-sources). |
+| `writer sync --directory [--timeout DURATION]` | Reads the users and groups of the configured directory and publishes them. [Details](#sync-the-directory). |
+| `writer commit [--stage-timings]` | Publishes what the syncs prepared. [Details](#commit). |
+| `writer commit --receipt ENVELOPE_ID` | Prints which publication applied an envelope. Writes nothing. [Details](#look-up-a-receipt). |
+| `writer serve [--jobs N] [--timeout DURATION]` | Syncs, commits and maintains until you stop it. Runs `--jobs` (default `4`, 1–256) workers at once and stops each after `--timeout` (default `10m`). [Details](#serve). |
+| `writer status [--sources] [--json]` | Shows pending work, quarantine and the age of rights. Both flags need v0.3.0. [Details](#status). |
+| `writer maintain` | Removes deleted data, compacts files and updates indexes. [Details](#maintain). |
+| `writer verify` | Scans the whole served version for errors. [Details](#verify). |
+| `writer repair-sidecars` | Writes missing or damaged [sidecars](operations.md#sidecars). [Details](#repair-sidecars). |
+| `writer restore PUBLICATION` | Publishes an earlier version of a write API namespace again. [Details](#restore). |
+| `writer restore --missing-head` | Repairs a namespace whose current publication manifest is missing. [Details](#repair-a-missing-manifest). |
+| `writer source retire SOURCE` | Stops serving a source, for good. [Details](#retire-and-purge-a-source). |
+| `writer source purge SOURCE [--confirm]` | Without `--confirm`, prints the plan. With it, retires the source and deletes its data. [Details](#retire-and-purge-a-source). |
+| `writer keys` | Publishes the configured API keys. [Details](#publish-api-keys). |
+| `writer credential --name NAME --from-env VARIABLE` | Stores the value of a variable as an encrypted credential. [Details](#store-a-credential). |
 
-### Finding providers
+### Sync sources
 
-See [provider installation and discovery](deployment.md#providers-in-the-image).
+```sh
+fyrr writer sync                                # every configured source
+fyrr writer sync asana-ops --dry-run            # try one source, write nothing
+fyrr writer sync asana-ops --timeout 1h         # a large first load
+```
 
-### Namespace deletion failures
+A sync reads the sources, checks and embeds what changed, and stores it as envelopes.
+Readers see nothing until [`writer commit`](#commit) publishes it. Each source runs in a
+worker process of its own (`fyrr writer __worker` in the process list).
 
-| Code | Meaning |
+The namespace must exist: run [`writer namespace create`](#create-freeze-and-list-namespaces)
+once before the first sync. A dry run works without it.
+
+- **`SOURCES`** are the IDs of the sources to read. The default is every configured source.
+- **`--kind`** selects what to read: `content`, `permissions`, `members` or `reconcile`
+  (the complete list of documents, which finds deleted ones). Repeat it for several.
+  Without it, the sync reads every kind that the source uses, but `reconcile` only when its
+  interval has passed (`intervals.reconcile`, one day). `permissions` and `members` need
+  `permissions = "sync"`, and `members` also needs `intervals.members`. A kind that the
+  source does not use is skipped, also when you name it.
+- **`--full`** forgets the position in the source and reads it from the start. Use it when a
+  page tells you to, for example after you widen the scope of a source. A first sync does not
+  need it, and an interrupted one would start over.
+- **`--dry-run`** runs the providers and checks their output, and writes nothing. It
+  cannot be combined with `--due` or `--full`.
+- **`--due`** runs only the kinds whose configured interval has passed. Use it from cron.
+- **`--jobs`** is the number of sources read at once.
+- **`--timeout`** is the time limit of one worker. A worker that reaches it is killed, and
+  the error names the timeout and the flag.
+
+#### When a worker is killed
+
+With `permissions = "sync"`, a killed or crashed worker must not delay a change of rights.
+So a second worker starts at once and reads only the permissions and members. It has a full
+`--timeout` of its own and prints its own report. It does not start with `--dry-run`, or
+when the first worker read only permissions and members.
+
+If the first worker was killed while it read permissions, the second one can fail with
+`sync_busy` for up to a minute, and that read starts from its beginning. Raise `--timeout`
+for a source whose content and permissions together take longer than the limit.
+
+### Sync the directory
+
+```sh
+fyrr writer sync --directory
+```
+
+This reads one complete snapshot from the
+[directory provider](identity.md#identitydirectory) and publishes it, without a separate
+commit. It holds the namespace lease from before the read until the publication.
+`--timeout` applies. Source IDs and every other flag of `sync` are usage errors.
+
+It also publishes the API keys, and reports `api_keys_left_out` as
+[`writer commit`](#commit) does.
+
+### Commit
+
+```sh
+fyrr writer commit
+```
+
+The command takes the namespace lease and publishes the waiting envelopes in groups of
+[bounded size](reader-writer.md#writercommit). If another process holds the lease, it
+exits 75 at once.
+
+It prints the latest publication: its ID, its [Lance](architecture.md#terms) version and
+the envelope IDs. A publication that applied no envelope has no envelope IDs, for example one
+that only finished an interrupted commit.
+
+Two more fields appear only when they apply, each with a warning on stderr:
+
+- **`api_keys_left_out`** lists the [API keys](identity.md#publish-the-keys) whose variable
+  is not set or holds no API key, by their place in the file: `identity.api_keys[0].key` is
+  the first one. The commit publishes the others.
+- **`fixed_settings_differ`** names the settings of the file that have no effect, because the
+  namespace was created with [other values](tuning.md#what-is-fixed).
+
+#### Look up a receipt
+
+```sh
+fyrr writer commit --receipt ENVELOPE_ID
+```
+
+A receipt says which publication applied an envelope. A write through the write API has no
+envelope ID: its answer is its receipt.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `receipt_unpublished` | No publication has applied the envelope. | Run `fyrr writer commit` if [`writer status`](#status) shows envelopes that wait. |
+| `receipt_expired` | The envelope is older than the publications that fyrr still keeps. fyrr cannot tell whether it was applied. | Look for the document with a search. |
+
+#### Time the stages of a commit
+
+`--stage-timings` writes one line for each stage to stderr:
+`writer_stage stage=<name> elapsed_us=<n> end_us=<n>`. The stages come in this order:
+
+| Stage | What it covers |
 | --- | --- |
-| `conditional_delete_unsupported` | The S3 server did not prove that it honors conditional deletion. The serving head is retained; use a backend supporting `If-Match` on DELETE. |
-| `delete_confirmation_invalid` | `--delete-data` does not repeat the namespace name; nothing was deleted. |
-| `namespace_deleting` | Objects remain under the namespace's prefix, as after a deletion that removed the serving head and did not finish. Run `writer namespace delete` again before creating the namespace. During deletion, another command may have taken over. Wait for it to finish before retrying. If a listed object persists, such as the folder marker `x/` that an S3 console writes, remove it with the tool that made it and run the command again. |
+| `idle_check` | Once, before the lease: reads the head, the settings and every waiting envelope. |
+| `pending` | The reads that choose the group. This stage and the next ones repeat for each group. |
+| `envelopes` | Reads the envelopes of the group. |
+| `grants` | Identity and policy. |
+| `data_commit` | Writes the rows. |
+| `verify` | Reads the written rows back. |
+| `listings` | The listings that a [recovery gate](#open-the-recovery-gate-of-a-copy) needs. |
+| `index_append` | Adds the rows to every index. Not on a first publication. |
+| `attribute_columns` | First publication only. Includes the row count. |
+| One line for each index | First publication only. `index_commit` is the shared commit of the vector and scalar indexes and comes before `fts_idx`. `fts_idx` also appears when the analyzer or `fts_positions` changes. |
+| `attribute_indexes` | On a later publication, only the named vector indexes. |
+| `publication` | Publishes the group. |
+| `receipt` | Once, after the last group. |
 
-### Restore failures
+A group that publishes no data has fewer stages. It ends with `data_commit` when only the
+identity or policy changed, and with `verify` and `publication` when it holds only
+rejections. With nothing to commit you see `idle_check` and `receipt`. No stage covers the
+start of the process, or taking and releasing the lease.
 
-| Code | Meaning |
+### Serve
+
+```sh
+fyrr writer serve --jobs 4 --timeout 10m
+```
+
+One process in the foreground does the work of `sync`, `commit` and `maintain`:
+
+- **Sync:** it runs the sources and directory pulls that are due. `--jobs` and `--timeout`
+  work as in [Sync sources](#sync-sources).
+- **Commit:** it publishes after each `writer.commit.coalescing_timer` (default 60 s). With
+  `writer.serve.committer = false` you run `writer commit` yourself. Only the directory is
+  still published.
+- **Maintain:** after a commit tick it maintains the namespace when there is work for it,
+  [in turns between the writes](operations.md#maintenance-and-waiting-writes). With
+  `writer.serve.maintenance = false` it does not.
+- **Stop:** `SIGINT` or `SIGTERM` stops the workers, finishes the current commit group or
+  maintenance step, and releases the lease.
+
+At the start it lists on stderr each API key that it leaves out, as
+[`writer commit`](#commit) does. Its last line of output repeats them in
+`api_keys_left_out`.
+
+**When the file names other rights,** the service stops with `configuration_changed` before
+its next publication of rights, and exits 1. Start it again, or let its supervisor do it.
+Rights are everything under `[identity]`, and the `id`, `permissions` and `readers` of each
+source. Other edits do not stop it. While the file cannot be read or parsed, commits fail
+with `configuration_invalid`, a write over HTTP gets `503` at once, and the service goes on. fyrr compares only the file of its own
+host: edit it on every host that commits.
+
+**After a killed worker** of a source with `permissions = "sync"`, the retry comes at the
+earliest a minute later. It starts with a worker that reads only the permissions and
+members. So a permissions read must fit into `--timeout` without the content.
+
+[Maintenance and retention](operations.md#maintenance-and-retention) lists when maintenance
+starts.
+
+With the write API, it also looks once an hour at
+[the namespaces nobody writes to](operations.md#namespaces-nobody-writes-to).
+
+### Status
+
+```sh
+fyrr writer status
+```
+
+**To check whether a sync reached the index (needs v0.3.0),** run
+`fyrr writer status --sources`. A terminal shows a table. Pipe the output or add
+`--json` for JSON. For routine monitoring, leave out `--sources`. Only this flag
+scans the published documents and reads extra cursors and identity snapshots.
+
+Under `sources`, look up the source ID from your configuration.
+
+- `last_read_at` and `age_ms` give the last completed content read, including one
+  that found nothing. `content_read` is `completed`, `never` if no completion is
+  recorded, or `unknown` if the content chain is broken or the cursor is damaged or lost.
+- `documents` counts published documents once each, even with multiple sections.
+  A completed read with zero documents may be empty or still waiting for a commit.
+  A person's access can narrow what they find.
+- `quarantine_entries` counts skips by reason along the retained chain of content
+  envelopes confirmed by the cursor, including pending work. One document can count
+  more than once. The count stops at the first missing envelope. When maintenance
+  removes older history, `quarantine_history` is `incomplete`. Counts then give a
+  lower bound, with `null` for an unknown count and `{}` only for a known zero.
+- For `permissions = "sync"`, `unlinked_accounts` counts active accounts in the
+  published member snapshot that resolve to no person. Without a snapshot the count
+  is `null` (`?` in the table). Fixed sources show a dash.
+
+The standard JSON fields describe the served version and what waits behind it.
+
+| Field | What it shows |
 | --- | --- |
-| `restore_horizon_expired` | The publication is not retained, or older than `writer.purge_window`, or a file the restored publication would list is gone: a data or deletion file of its version, or a file of an index it keeps; or such a file holds other bytes than the publication records; or Lance recorded no file list for an index it keeps, so its files cannot be checked. Nothing but the lease was written. Restore another retained publication, newer or older ([Restore](operations.md#restore) shows how to list them), or copy a backup back. |
-| `restore_unsupported` | The namespace holds connector sources, or a source is retired and its purged rows would come back. A namespace of connector sources is a derived index: sync it again, or copy a backup back with `writer namespace copy`. Nothing was written. |
-| `head_unrecoverable` | `writer restore --missing-head` found no publication manifest left whose chain is whole, a file of the head's version gone or an index of it that Lance recorded no file list for, a version written after the head's, or a permission or member read pending after the publication it would follow, which the next commit could publish over newer rights. Nothing but the lease was written. Delete the namespace and build it again, or copy a backup back. |
+| `content_sequence` | The publication that the counts below refer to. They are exact only while nothing is being written. |
+| `envelopes`, `pending_envelopes` | All envelopes, and those that wait for a commit. |
+| `quarantine` | The number of [quarantined](architecture.md#terms) entries for each reason in all envelopes still in storage. |
+| `fragments`, `index_segments` | The number of data files, and of segments of each index. |
+| `directory` | The directory provider and, in `identity_generation`, the generation of the published users and groups. |
+| `source_reads` | The age of the last permissions and members read of each source. [Alert on it](operations.md#alert-on-source-reads). |
+| `blocked_sources` | Sources that cannot go on because an internal cursor or envelope is lost or damaged. See [blocked sources](blocked-sources.md#blocked-sources). |
+| `unsynced_sources` | Sources with stored rights that the configuration has since made `fixed` or left out. Present only when there are any. See [sources](configuration.md#sources). |
+| `kept_reader_sources` | Sources that their last published `fixed` readers go on reading, although the configuration does not name those readers any more. In a copy that made such a source `sync`, nobody reads it yet. Present only when there are any. See [why](blocked-sources.md#why-deleting-the-block-is-not-enough). |
+| `retired_sources_configured` | Retired sources whose `[[sources]]` block you can [delete](blocked-sources.md#retiring-and-purging-sources). |
+| `fixed_settings_differ` | The settings of the file that have no effect, because the namespace was created with [other values](tuning.md#what-is-fixed). Present only when there are any. |
+| `warnings` | Warning codes. They never contain values from your configuration or data. |
+| `lance_dataset`, `lance_version` | The address and version of the dataset. The address is a URI, or a plain path for a local directory whose URI has percent-encoded characters. They are for [direct queries by an operator](duckdb.md#querying-the-served-version-with-duckdb). The version is `null` before the first publication. |
+| `string_indexes` | The [requested and published kinds](http-api.md#namespace-report) of string indexes that are pinned, disabled or pending. |
+| `recovery` | Only on a copy that has a [recovery gate](#open-the-recovery-gate-of-a-copy), see below. |
+
+`recovery` holds `rights_as_of`, `copied_at`, `accepted_at`, the reads the gate `required`,
+those `cleared`, and those still `pending`. Each pending entry is
+`{"entry":…,"reason":…}`. For a directory snapshot, `stale_snapshot` adds `built_at` and
+`built_after`, and `snapshot_unverified` adds `cause` and `built_after`.
+[Recovering synchronized rights](backup.md#recovering-synchronized-rights) explains the
+reasons.
+
+The gate is open when `recovery` is absent. After
+`writer namespace recovery accept-backup-rights`, it is open when `accepted_at` is set and
+`pending` is empty.
+
+### Maintain
+
+```sh
+fyrr writer maintain
+```
+
+Maintenance removes the text of synchronized documents that nobody may read, compacts data
+files, updates and merges the indexes, and deletes old versions and old envelopes. It keeps
+documents that still wait for their first permissions read.
+[`writer serve`](#serve) does this on its own.
+
+- **It works in steps** and gives the namespace lease up
+  [between steps](operations.md#maintenance-and-waiting-writes) from time to time. The run
+  ends when the cleanup of old versions is complete or gets no further.
+- **If the namespace is deleted** during the run, also if it is created again, the command
+  exits 0 with what it did. Start another run for the new namespace.
+
+[Maintenance and retention](operations.md#maintenance-and-retention) says when deleted data
+is gone from storage.
+
+### Verify
+
+```sh
+fyrr writer verify
+```
+
+The command reads the whole served version. It checks the IDs, states and revisions of the
+documents, that every vector is finite and not zero, and that the indexes cover the rows. It
+also checks that the policy and the identity which the serving head names are there and
+undamaged. It needs access to the storage of the namespace and nothing else, so it does not
+open the encrypted snapshots of members and directories.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `authorization_unavailable` | The policy or the identity that the serving head names is missing or damaged. No reader serves this version, and no copy of it can be made. | Copy a backup back, or build the namespace again. |
+| `incompatible_index` | The kind or coverage of an index, or the recorded analyzer or retrieval policy, does not match the settings of the namespace. | Restore a retained publication, copy a backup back, or build the namespace again. |
+| `readers_index_missing` | The index of readers is missing. | The same. |
+
+### Repair sidecars
+
+```sh
+fyrr writer repair-sidecars
+```
+
+A [sidecar](operations.md#sidecars) holds the checksums of the pages of one large file. The
+command writes every sidecar of the served version that is missing or damaged. It waits
+until each is written and prints `{"written":…}`.
+
+- **Cost:** it reads every existing sidecar whole, with one `GET` each, and the file of each
+  sidecar that it writes.
+- **Commits go on meanwhile.** It holds the namespace lease only while it lists `pages/`.
+- **During a deletion:** if a delete has removed the serving head, the command fails with
+  `namespace_deleting`. A delete that failed does not stop it.
 
 ### Sidecar failures
 
-`writer repair-sidecars` fails with these; a writer that writes sidecars in the background logs them as `sidecar_failed code=…`, with the file's path, and goes on.
+`writer repair-sidecars` fails with these codes. A writer that writes sidecars in the
+background logs `sidecar_failed code=…` with the path of the file, and goes on.
 
-| Code | Meaning |
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `file_digest_mismatch` | Storage holds other bytes than the writer wrote: the length or digest of a file differs from its manifest. The file gets no sidecar. | Run `writer verify`. Then restore a retained publication or copy a backup back. |
+| `sidecar_too_large` | The file is too large for a sidecar: over about 3.7 TiB on S3, or 16 GiB on local storage, which has no multipart upload. | Nothing. Readers read the file without a sidecar. |
+| `storage_unavailable` | A sidecar was still missing after 10 minutes of retries. | Run the command again. |
+
+### Create, freeze and list namespaces
+
+```sh
+fyrr writer namespace create
+fyrr writer namespace read-only true
+fyrr writer namespace list --prefix acme
+```
+
+**Create** writes the policy, the identity and the serving head of the namespace. It records
+the embedding, index and retrieval settings of the configuration file. You can repeat it
+with the same settings. With other settings it fails with `namespace_settings_fixed`.
+
+On S3 it also checks that the service honors [conditional PUT](configuration.md#storage). If
+not, it fails with `conditional_put_unsupported`, and you need another service. No namespace
+exists then, but its policy and identity can be left. If the service honors conditional
+DELETE, `writer namespace delete --delete-data NAME` removes them.
+
+**Read-only** prints `{"read_only":…,"changed":…}`. A repeated call changes nothing. While
+the namespace is frozen:
+
+| Work | What happens |
 | --- | --- |
-| `file_digest_mismatch` | A file of the publication does not have the length and digest its manifest records: storage holds other bytes than the writer wrote. No sidecar is written for it. Run `writer verify`, and restore a retained publication or copy a backup back. |
-| `sidecar_too_large` | A file is so large that writing its sidecar does not fit the writer's 64 MiB sidecar memory: a file of more than about 3.7 TiB, or on local storage, which has no multipart upload, of more than about 16 GiB. It has no sidecar, and readers read it as before. |
-| `storage_unavailable` | A sidecar was still missing after 10 minutes of retries. Run the command again. |
+| API writes, and syncs of content or listings | Fail with `namespace_read_only` |
+| Syncs of permissions and members | Run and are committed |
+| Envelopes prepared before the switch | Are still committed |
+| Maintenance and the switch itself | Work |
+
+See [freezing a namespace](http-api.md#freezing-a-namespace).
+
+**List** prints `{"namespaces":[...]}` in name order. With `--page-size` it prints one page in
+[storage order](http-api.md#namespace-pages) instead.
+
+- **`--prefix`** keeps the names that start with it: 1 to 63 lowercase letters, digits
+  and `-`.
+- **`--page-size`** is 1–1,000. For the next page, repeat the command with the same options
+  and `--cursor` set to `next_cursor`.
+- Without `--page-size`, more than 10,000 matches fail with `too_many_namespaces`.
+- A name is listed while any object exists under it, so a namespace whose deletion has not
+  finished is listed too.
+
+On S3 the command makes one paid `LIST` request for each page of the storage. The reader has
+the same list at [`GET /v1/namespaces`](http-api.md#listing-namespaces).
+
+### Delete a namespace
+
+**This deletes all data of the namespace and cannot be undone.** Stop every writer of the
+namespace first.
+
+```sh
+fyrr writer namespace delete                      # prints the plan, deletes nothing
+fyrr writer namespace delete --export ./export    # deletes after checking the export
+fyrr writer namespace delete --delete-data acme   # deletes without an export
+```
+
+- **`--export DIR`** names a byte-for-byte export that you made before. `DIR` holds
+  `head.json` and the other objects of the namespace directly, at their paths below the
+  namespace. The command compares them with storage before it deletes anything.
+- **`--delete-data NAME`** deletes without an export. `NAME` must repeat the name of the
+  namespace.
+
+The command removes the serving head first, then every object under the prefix of the
+namespace. It waits a minute twice, so that the lease of a stopped writer runs out, and
+lists again after that. It prints `{"deleted":true}` when it is done, and you can then
+create the name again as a new namespace.
+
+- **Interrupted?** Run the command again with the same flag. `--export` is then compared
+  with the objects that remain. Until the deletion has finished, no source can sync, and
+  `writer namespace create` fails with `namespace_deleting`.
+- **An object that appears during the deletion** is removed with `--delete-data`. With
+  `--export` the command removes only what it verified and fails with `export_invalid`.
+- **Run one `create` or `delete` at a time** for a namespace. A second `delete` takes over a
+  deletion whose serving head is gone. The first one then stops with `namespace_deleting` or
+  `storage_unavailable`. It removes nothing more, even from a new namespace of that name.
+- **Versioned S3 buckets keep the data.** The command removes only current objects.
+  Noncurrent versions stay until a lifecycle rule expires them.
+- **After an interrupted `create`**, the same command removes the objects that it left.
+
+The writer listener has the same deletion as
+[`DELETE /v1/namespaces/{namespace}`](http-api.md#deleting-a-namespace).
+
+### Namespace deletion failures
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `conditional_delete_unsupported` | The S3 server did not prove that it honors conditional deletion. The serving head is kept. | Use a backend that supports `If-Match` on DELETE. |
+| `delete_confirmation_invalid` | `--delete-data` does not repeat the name of the namespace. Nothing was deleted. | Correct the name. |
+| `namespace_deleting` | Objects remain under the prefix of the namespace, or another command has taken over the deletion. | Wait for a running deletion, then run `writer namespace delete` again. See below if an object stays. |
+
+If an object stays, look at its name. An S3 console, for example, writes folder markers such
+as `x/`. Remove it with the tool that made it, then run the command again.
+
+### Copy a namespace
+
+```sh
+fyrr --config prod.toml writer namespace copy --to-config backup.toml
+```
+
+The command copies the version that is served when it starts into the `[storage]` of
+`backup.toml`, such as another bucket or region. The source is only read, so writes to it
+can go on. [Backup and copy](backup.md#backup-and-copy) shows a nightly backup.
+
+- **The storage must be another one.** It must not contain the storage of the source or lie
+  inside it.
+- **The name and `identity.hashing_key` stay the same.** The stored hashes depend on both.
+- **Run one copy at a time** to a destination.
+- **The copy continues the source.** It has the same documents, and goes on from the same
+  publication and cursor sequences. You can write to it, also when the source is
+  frozen.
+- **`backup.toml` says who may read** the `fixed` sources, and what the stdio user and the
+  API keys may read. A source that was `fixed` and for which `backup.toml` names no `readers`
+  keeps the published ones. Set the variables of the API keys for this command: a key without its
+  variable reads nothing until a `writer commit` that has it.
+- **Some things are not copied:** the publication history, receipts, envelopes, stored
+  credentials and the positions of the connectors, which read their sources from the start.
+- **Synchronized rights wait** behind a
+  [recovery gate](backup.md#recovering-synchronized-rights). This applies when the source or
+  `backup.toml` has `permissions = "sync"` sources or a directory. Until the rights are read
+  again, the copy serves only the readers that `backup.toml` names literally for its stdio
+  user and API keys, and of a synchronized source only one that keeps its published `readers`.
+- **Keep every source in `backup.toml`,** also the `fixed` ones. The gate also closes for a
+  source that has data in the copy, but no published `readers` and no `[[sources]]` block, and
+  nothing can then read its rights.
+- **If the copy stops**, run the command again. It removes what is left and starts over.
+  `namespace_exists` means the name is taken. Check which namespace is there.
+
+The command prints JSON with these fields:
+
+| Field | What it shows |
+| --- | --- |
+| `copied`, `namespace` | `true`, and the name |
+| `publication_sequence`, `lance_version` | The version that was copied |
+| `files`, `bytes`, `seconds`, `origin_scan_seconds` | The size and the time it took |
+| `credentials_not_copied` | How many stored credentials you must [store again](#store-a-credential) |
+| `recovery` | `null`, or the reads the gate requires, the number of snapshots carried, the time of the oldest one and the time of the copy (`copied_at`) |
 
 ### Namespace copy failures
 
-| Code | Meaning |
-| --- | --- |
-| `copy_incomplete` | A file of the version is missing in the copy, as when the source removed it while Lance copied. Nothing was published; run the command again. |
-| `copy_source_unsupported` | The copy could not read its synchronized rights again: a `permissions = "sync"` source of `--to-config` has a provider without a permissions read or a listing, or `--to-config` makes `fixed` a source whose synchronized rights the copy would carry. The error output names the source. Nothing was written. |
-| `copy_same_storage` | `--to-config` names the source's storage, or one that contains it or lies inside it. Use a directory or S3 prefix beside the source's. A copy under another name would need new hashes and is not supported. |
-| `copy_source_changed` | The source was deleted and created again while it was copied. Nothing was published. |
-| `hashing_key_mismatch` | The `identity.hashing_key` of `--to-config` is not the source's. Nothing was written. |
-| `recovery_not_pending` | `writer namespace recovery`: no recovery gate is closed, or, for `confirm --directory`, the directory is not SCIM, the gate does not wait for it, or the directory the identity holds was not read since the copy or does not name `scim`, or it holds no SCIM state and is not empty. Nothing was written. |
-| `namespace_deleting` | Another copy writes to the destination: wait until it ends. Or one was killed: run the copy again after a minute. Or objects that are not a copy's own remain under the namespace's prefix, as after a deletion that did not finish: complete the deletion first. |
-| `namespace_exists` | The destination already holds the namespace. |
-| `namespace_not_published` | The source has no content yet. |
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `conditional_put_unsupported` | The storage of `--to-config` does not honor [conditional PUT](configuration.md#storage). Nothing was copied. | Use another storage. |
+| `copy_incomplete` | A file of the version is missing in the copy, for example because the source removed it meanwhile. Nothing was published. | Run the command again. |
+| `copy_same_storage` | `--to-config` names the storage of the source, or one that contains it or lies inside it. Nothing was written. | Use a directory or S3 prefix beside the source's. A copy under another name is not supported. |
+| `copy_source_changed` | The source was deleted and created again during the copy. Nothing was published. | Run the command again to copy the new namespace. |
+| `copy_source_unsupported` | The copy could not read its synchronized rights again. The error names the source. Nothing was written. | See below. |
+| `hashing_key_mismatch` | The `identity.hashing_key` of `--to-config` is not the source's. Nothing was written. | Use the same key in both files. |
+| `namespace_deleting` | Another copy writes to the destination, a copy was killed there, or other objects remain under the prefix. | Wait for a running copy. After a killed one, run the command again a minute later. Otherwise [finish the deletion](#delete-a-namespace) first. |
+| `namespace_exists` | The destination already holds the namespace, also after a copy that finished. | Use a new storage, or delete the namespace there first. |
+| `namespace_not_published` | The source has no content yet. | Commit content first. |
+
+`copy_source_unsupported` has two causes. The provider of a `permissions = "sync"` source in
+`--to-config` cannot read permissions or list its documents. Or `--to-config` makes a source
+`fixed` whose synchronized rights the copy would carry.
+
+### Open the recovery gate of a copy
+
+The gate of a copy opens when all its rights have been read again. Two commands help when a
+normal sync cannot do that. Follow the steps in
+[recovering synchronized rights](backup.md#recovering-synchronized-rights).
+
+**The directory is SCIM.** Let the identity provider provision the copy again, then run:
+
+```sh
+fyrr writer namespace recovery confirm --directory
+```
+
+The SCIM API of a copy starts without users, and no SCIM change clears the `directory` entry
+of the gate. This command clears it for the directory that the copy holds at that moment. If
+nothing else is pending, the gate opens. Do not run it too early: without any SCIM change
+since the copy, it publishes an empty directory first. If it was interrupted, run it again.
+
+It prints `{"confirmed":"directory","object":…,"digest":…,"recovering":…}`: the directory
+object it confirmed, and whether the gate is still closed. The log says the same.
+
+**The rights will never be read again**, for example because the source system is gone. First
+make every read that can still come, then run:
+
+```sh
+fyrr writer namespace recovery accept-backup-rights
+```
+
+**This gives people the access they had in the backup, also if they have lost it since.**
+Rights that were read after the copy stay as read, also when the read found no reader. All
+other rights come from the backup.
+
+It prints `{"accepted":true,"rights_as_of":…,"accepted_at":…,"inputs":…}`. `rights_as_of` is
+the oldest read that the rights came from. `writer status` keeps showing it under `recovery`,
+with `copied_at` and `accepted_at`, and a copy of this namespace keeps it too.
+
+**`recovery_commit_required`** means that nothing was written, because finished reads wait for
+a commit. Run `fyrr writer commit`, then this command again.
+
+**`recovery_not_pending`** means that nothing was written, because no gate is closed. For
+`confirm --directory` it can also mean one of these:
+
+- The configured directory is not SCIM, or the gate does not wait for it.
+- The published users and groups come from before the copy, or from another provider.
+- The copy holds users or groups, but no SCIM state for them.
+
+### Restore
+
+```sh
+fyrr writer restore PUBLICATION_ID
+```
+
+The command publishes an earlier version of a write API namespace again, as a new version.
+The documents come back **with the readers they had then**.
+[Restore](backup.md#restore) shows how to find the ID of a publication.
+
+It prints `{"restored":true,"lance_version":…,"from_publication":…}`. It cannot restore a
+namespace of connector sources.
+
+#### Repair a missing manifest
+
+```sh
+fyrr writer restore --missing-head
+```
+
+Use this when every command fails with `storage_unavailable` because the manifest of the
+current publication is missing from storage. It works for both kinds of namespace and keeps
+every write of the current version.
+[When the publication manifest is missing](backup.md#when-the-publication-manifest-is-missing)
+says what happens to connector sources afterwards.
+
+It prints `{"restored":true,"lance_version":…,"after_publication":…,"missing_publication":…}`.
+When the manifest is there, it changes nothing and prints `{"restored":false}`.
+
+### Restore failures
+
+With each of these codes, nothing but the lease was written.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `restore_horizon_expired` | The publication is not retained, is older than `writer.purge_window`, or its files are not intact. | Restore another retained publication, newer or older, or copy a backup back. |
+| `restore_unsupported` | The namespace holds connector sources, or a retired source whose purged rows would come back. | Sync the sources again, or copy a backup back with `writer namespace copy`. |
+| `head_unrecoverable` | `--missing-head` cannot publish the current version safely. | Delete the namespace and build it again, or copy a backup back. |
+
+- **Files are not intact** when a data, deletion or index file that the restore needs is gone
+  or holds other bytes than the publication records. The same holds when Lance recorded no
+  list of files for an index that the restore keeps, because they cannot be checked.
+- **`head_unrecoverable`** has the causes listed under [when the publication manifest is
+  missing](backup.md#when-the-publication-manifest-is-missing). One more: Lance recorded
+  no list of files for an index of the current version.
+
+### Retire and purge a source
+
+```sh
+fyrr writer source retire asana-ops            # stop serving it
+fyrr writer source purge asana-ops             # print what a purge deletes
+fyrr writer source purge asana-ops --confirm   # retire it and delete its data
+```
+
+**Both are final.** To index the source again, add it under a new `id`.
+
+- **Retire** denies the source to every reader from its next version check on. Envelopes that
+  arrive later are rejected. The data stays in storage.
+- **Purge** without `--confirm` prints the number of rows, envelopes and cursors. With
+  `--confirm` it retires the source and deletes its rows, state, envelopes and cursors. If it
+  is interrupted, run it again.
+- **Afterwards**, delete the `[[sources]]` block. See
+  [retiring and purging sources](blocked-sources.md#retiring-and-purging-sources).
+
+**For a source in `blocked_sources`**, try a sync first. Most recover with it, and only
+the others need a purge: see [recover a blocked
+source](blocked-sources.md#recover-a-blocked-source). Never delete, copy or restore cursor
+objects by hand.
+
+### Publish API keys
+
+```sh
+fyrr writer keys
+```
+
+The command publishes the [API keys](identity.md#identityapi_keys) of the configuration for
+the whole deployment, as one object under the storage root. It replaces the published set, so
+a key that you removed from the file stops working. When the set is current, it writes nothing.
+
+- **What is stored:** a keyed hash of each key, its roles and its namespace prefix. The object
+  never holds a secret or a name. The `readers` of a key are not in it either:
+  `fyrr writer commit` publishes them in each namespace.
+- **Needs** neither a namespace nor a lease.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `configuration_invalid` (exit 1) | A secret is not set or malformed, or two keys share one. The published set is unchanged. | Correct the environment variables. A warning on stderr gives the variable of each key whose secret is not set or malformed. |
+| `committer_busy` (exit 75) | Another process publishes keys at the same time. | Run the command again. |
+
+### Store a credential
+
+```sh
+fyrr writer credential --name jira --from-env FYRR_JIRA_API_TOKEN
+```
+
+The command encrypts the value of the variable and stores it in the namespace. The namespace
+must exist, and [`identity.encryption_key`](identity.md) must be set. Without the key the
+command fails with `encryption_key_missing`.
+
+- **`--name`** is the name of the stored credential.
+- **`--from-env`** is the variable that holds the value. A secret is never passed on the
+  command line.
+
+To use the value, keep `{ env = "FYRR_JIRA_API_TOKEN" }` in the settings of the source, and map
+that variable to the stored name:
+
+```toml
+[writer.credentials]
+FYRR_JIRA_API_TOKEN = "jira"
+```
+
+If the command exits 1 with `lease_lost`, another writer took over the namespace meanwhile, and
+its value stays. Run the command again if you still want yours.

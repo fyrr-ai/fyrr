@@ -1,20 +1,21 @@
 # Confluence Data Center connector
 
-One source reads the title and rendered text of current pages in a single
-Confluence Data Center space. For Confluence Cloud use [confluence](confluence.md).
+> **In short**
+>
+> - **Reads** the current pages of one space, as the service account sees them.
+> - **Leaves out** comments, attachments, linked content and personal spaces.
+> - **Needs** a personal access token of an account that can read the space.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
+
+For Atlassian's cloud, use [Confluence Cloud](confluence.md).
 
 ## Setup
 
-Create a dedicated account with read access to the selected space and store its
-[personal access token](https://confluence.atlassian.com/enterprise/using-personal-access-tokens-1026032365.html)
-in `FYRR_CONFLUENCE_DC_TOKEN`. Set the HTTPS origin and the application context
-path separately. Use a trusted origin because it receives every token.
-Omit `context_path` at the origin root. Otherwise use slash-prefixed segments
-of ASCII letters, digits, underscores or hyphens, with no trailing slash.
-Set `space_key` to a global space key of 1–255 ASCII letters, digits or
-underscores. Match the exact case returned by the API. Personal spaces are unsupported.
-Install the `confluence-dc` extra as described in
-[shared configuration](README.md#shared-configuration).
+1. Create an account for the connector with read access to the space, and a [personal
+   access
+   token](https://confluence.atlassian.com/enterprise/using-personal-access-tokens-1026032365.html)
+   for it. Put the token into `FYRR_CONFLUENCE_DC_TOKEN` in the writer's environment.
+2. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -32,52 +33,46 @@ api_token = { env = "FYRR_CONFLUENCE_DC_TOKEN" }
 space_key = "DOCS"
 ```
 
-## Visibility and limits
+- **`api_endpoint`** is the HTTPS address of the server, without a path.
+- **`context_path`** is the path under which Confluence runs, without a trailing slash.
+  Leave it out when Confluence runs at the root.
+- **`space_key`** is the key of a global space, in the exact case that Confluence shows.
 
-**Every fixed reader can read every page visible to the service account** in
-the selected space, including restricted pages and any macro content rendered
-for that account. Choose readers accordingly. Access changes in Confluence
-do not update the reader list.
+`api_endpoint` and `context_path` together must be the base URL that is set in Confluence.
+Otherwise every scan fails. [The reason](README.md#when-a-connector-fails) is
+`confluence_dc_pagination_invalid`.
 
-The connector reads the [space page list](https://developer.atlassian.com/server/confluence/pagination-in-the-rest-api/)
-with `space`, `version` and `body.view` expanded. It extracts plain text from
-HTML and skips scripts, styles, templates, iframes and noscript content.
-It does not fetch comments, attachments or linked resources.
-Each `confluence-dc-page` document has a
-stable root ID of `confluence-dc:page:<numeric-id>` and includes the page
-link, space key, status and update time as metadata.
+With `fixed`, readers get every page that the account can open, restricted pages and the
+output of macros included.
 
-A scan starts at 25 pages per request. If the decoded HTTP response exceeds
-16 MiB, the connector retries the same offset with half as many pages and
-keeps the smaller batch size. A single page over that response limit stops
-the scan. A scan stops at 100,000 pages or 10,000 requests including retries,
-whichever comes first. Smaller batches can hit the request limit sooner.
+## Documents
 
-An unclosed skipped element puts the page into quarantine.
-A content sync alone leaves previously published text visible to existing
-readers. In sync mode a successful permission sync and commit revoke access
-to that page, even if they run before the content sync. Fixed readers can
-still see the old text until a replacement or deletion is published.
+Each page is one document with the ID `confluence-dc:page:<id>`. It holds the title and the
+text of the rendered page.
 
-The response base URL must match the configured site. The connector checks
-`_links.next` and constructs the next request locally. It expects offsets to
-advance by the number of results returned. Without a next link, the current
-batch must be the last. Unexpected list fields, HTTP `Link` headers,
-duplicate IDs, wrong spaces and non-current pages fail the scan.
+| Field | Value |
+| --- | --- |
+| `source_type` | `confluence-dc-page` |
+| `project` | The space key |
+| `status` | `current` |
+| `updated_at` | When the page last changed |
 
-When the [response includes a total count](https://developer.atlassian.com/server/confluence/rest/v1002/api-group-space/),
-every batch must report the same `totalCount` and the final number of pages
-read must match it. If that count includes pages hidden from the account,
-or changes mid-scan, the scan fails. Without a count, a truncated response
-that omits the next link can look complete. Deletion requires two complete
-scans that both miss the page and a writer commit.
+Scripts, styles and embedded frames are skipped. A page where one of them is never closed
+goes into quarantine.
+
+## Limits
+
+- The connector reads 25 pages in one request. If the answer is larger than 16 MiB, the
+  connector retries the same offset with half as many pages. One page over that size stops
+  the scan.
+- If Confluence reports a total number of pages, it must match the number of pages read.
+  The scan fails when that total counts pages that the account cannot open, or changes
+  meanwhile.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Keep the service
-account token. Add up to 64 profiles with unique, stable user IDs. Use a
-dedicated personal token and environment variable for each account.
+First [set up `sync`](access.md#set-it-up). Each person needs a personal access token of
+their own:
 
 ```toml
 [[sources.settings.profiles]]
@@ -85,18 +80,6 @@ user_id = "alice"
 api_token = { env = "FYRR_CONFLUENCE_DC_ALICE" }
 ```
 
-Check token ownership before linking `usr:profile:dc-handbook:alice` to
-Alice in the directory. A wrong binding can expose restricted pages. Sync
-members and permissions and commit after changing a binding.
-
-With profiles configured, permission and member runs read the space twice
-as the service account and each available reader. Both passes must agree
-on grants. Each reader gets only the pages whose rendered text and metadata
-match the service account and the published revision. Personalized macros
-can prevent a match. Only readers with at least one match appear as members.
-
-A missing personal token or a failed personal read, even on the last page,
-excludes that reader for the whole space on that pass. An empty profile
-list grants nobody access. A successful permission sync can revoke access
-before content deletion. Service account failures, inconsistent grants or
-duplicate tokens stop the run and can leave previous grants in effect.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:dc-handbook:alice` to Alice. A
+page must look the same to her as to the connector's account. A macro that shows each person
+something else hides the page from her.

@@ -206,6 +206,18 @@ impl Preparation<'_> {
         if full {
             state.cursor = None;
         }
+        // The first permissions read of a source that was `fixed` ends the reader list
+        // published for it: like one that replaces a rejection, it leaves nothing out, reads
+        // from the start and ends with an envelope.
+        let listed = kind == SyncKind::Permissions
+            && crate::commit::listed(
+                config,
+                &*crate::io::policy(config, &head).await?,
+                &source.id,
+            );
+        if listed {
+            state.cursor = None;
+        }
         // On a namespace behind a recovery gate, a permissions read learns
         // from the identity, read once, whether the gate waits for it: then
         // it reads from the start, compares its grants with none and ends
@@ -255,7 +267,7 @@ impl Preparation<'_> {
                     base: &base,
                     pending: &pending,
                     permission_stream,
-                    replaces_rejection,
+                    replaces_rejection: replaces_rejection || listed,
                     recovering: recovering.as_ref(),
                 },
                 RevisionView {
@@ -307,8 +319,9 @@ fn not_due(
 
 /// What a read of one kind writes against: the head it is based on, what of
 /// the source waits to be published, whether permissions travel with content,
-/// whether the read replaces a rejected generation, and what a permissions
-/// read learned of a recovery gate.
+/// whether the read replaces a rejected generation (or the reader list published
+/// while the source was `fixed`), and what a permissions read learned of a
+/// recovery gate.
 #[derive(Clone, Copy)]
 struct ReadContext<'a> {
     base: &'a Option<BaseHead>,
@@ -364,9 +377,9 @@ impl Preparation<'_> {
             (RowPolicy::Forbidden, ErrMap::NON_CONTENT)
         };
         let mut callbacks = RevisionCallbacks::new(view);
-        let mut host = kind_host(spare, self.credentials)
-            .await
-            .map_err(|error| WriterError::ProviderFailureStart(error.code()))?;
+        let mut host = kind_host(spare, self.credentials).await.map_err(|error| {
+            WriterError::ProviderFailureCause(Some(error.code()), crate::ProviderReason::Other)
+        })?;
         let limits = crate::batch::Limits::for_source(self.config, self.source);
         let source_json = crate::sync::source_json(self.source, limits);
         // shortcut: a members snapshot is held whole until the provider read

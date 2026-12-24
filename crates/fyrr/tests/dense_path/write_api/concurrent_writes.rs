@@ -1,6 +1,8 @@
 //! Requests that arrive together: the order they are published in, what
 //! one refused blocks, and the memory the bodies in preparation take.
 use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 /// The peak resident memory of a process, in bytes.
 fn peak_memory(pid: u32) -> u64 {
@@ -225,7 +227,21 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
         async move {
             for m in 0..REQUESTS {
                 let body = request(&format!("loop-{n}-{m}"));
-                assert_eq!(&writer.post(WRITE_KEY, "dense-fixture", &body).await, one);
+                // Two uploads of `shared` can finish in reverse order.
+                wait_until_async(
+                    "publish shared",
+                    Duration::from_secs(30),
+                    Duration::from_secs(1),
+                    async || {
+                        let answer = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+                        if answer == (503, json!({"error":"busy"})) {
+                            return Err(answer);
+                        }
+                        assert_eq!(&answer, one);
+                        Ok(())
+                    },
+                )
+                .await;
             }
         }
     }))
@@ -519,43 +535,62 @@ async fn identity_write_api_a_later_request_on_the_same_documents_is_published_a
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A request sent while an earlier one that changes the schema is still
-/// sending its body reads the namespace after that one: it is checked against
-/// the attribute the earlier one adds, as under the one slot.
+/// Wait for the writer to start reading before sending the next request.
+async fn upload(writer: &Writer, namespace: &str, framing: &str) -> TcpStream {
+    let host = writer.base.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(host).await.unwrap();
+    let headers = format!(
+        "POST /v1/namespaces/{namespace}/documents HTTP/1.1\r\nHost: {host}\r\n\
+         Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+         Expect: 100-continue\r\n{framing}\r\nConnection: close\r\n\r\n",
+        secret(WRITE_KEY)
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    const READY: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut reply = [0; READY.len()];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut reply))
+        .await
+        .expect("writer did not start reading the stream")
+        .unwrap();
+    assert_eq!(&reply, READY);
+    stream
+}
+
+async fn finish(mut stream: TcpStream, rest: &str) -> String {
+    stream.write_all(rest.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer
+}
+
+/// A complete request is checked before a pending schema change.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
-async fn identity_write_api_a_later_request_is_checked_against_the_schema_an_earlier_one_adds_on_storage()
- {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn identity_write_api_checks_the_schema_without_an_unfinished_upload_on_storage() {
     let (_config, root, writer) = started("open = true").await;
     let first = json!({"upserts": [{"id": "first", "text": "first", "vector": vector(0, 1024)}]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
-    // The earlier request adds `r` and sends its body slowly.
     let earlier = json!({"settings": {"attributes": {"r": "int"}}}).to_string();
-    let host = writer.base.strip_prefix("http://").unwrap().to_owned();
-    let mut stream = tokio::net::TcpStream::connect(&host).await.unwrap();
-    let head = format!(
-        "POST /v1/namespaces/dense-fixture/documents HTTP/1.1\r\nHost: {host}\r\n\
-         Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
-        secret(WRITE_KEY),
-        earlier.len()
-    );
-    let (start, rest) = earlier.split_at(10);
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(start.as_bytes()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    // The later one names `r` in its settings and in its row.
+    let stream = upload(
+        &writer,
+        "dense-fixture",
+        &format!("Content-Length: {}", earlier.len()),
+    )
+    .await;
     let later = json!({"settings": {"attributes": {"r": "int"}},
         "upserts": [{"id": "x", "text": "x", "vector": vector(0, 1024), "r": 1}]});
-    let (later, ()) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &later), async {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        stream.write_all(rest.as_bytes()).await.unwrap();
-    });
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).await.unwrap();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        writer.post(WRITE_KEY, "dense-fixture", &later),
+    )
+    .await;
+    assert_eq!(
+        answer.unwrap(),
+        (400, json!({"error":"schema_change_with_rows"}))
+    );
+    let answer = finish(stream, &earlier).await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-    assert_eq!(later, (200, json!({"upserted": 1, "deleted": 0})));
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &later).await.0, 200);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -594,14 +629,84 @@ async fn identity_write_api_a_later_filter_write_is_published_after_an_earlier_u
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A slow upload must not occupy the slots or bytes needed by a complete write.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_completes_writes_during_uploads_on_storage() {
+    let (config, root, writer) = started("open = true").await;
+    let ns = "dense-fixture";
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    assert_eq!(writer.post(WRITE_KEY, ns, &row("gone")).await.0, 200);
+    let mut results = Vec::new();
+    for (count, length, same) in [
+        (1, 4096, false),
+        (1, 4096, true),
+        (1, 256 << 20, false),
+        (3, 256 << 20, false),
+        (8, 4096, false),
+    ] {
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut uploads = Vec::new();
+            for i in 0..count {
+                let other = format!("other-{i}");
+                let mut stream = upload(
+                    &writer,
+                    if same { ns } else { &other },
+                    &format!("Content-Length: {length}"),
+                )
+                .await;
+                stream.write_all(b"{").await.unwrap();
+                uploads.push(stream);
+            }
+            let status = writer.post(WRITE_KEY, ns, &row("small")).await.0;
+            if same && status == 200 {
+                let mut body = json!({"deletes":["disjoint"]}).to_string();
+                body.push_str(&" ".repeat(length - body.len()));
+                let answer = finish(uploads.pop().unwrap(), &body[1..]).await;
+                assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            }
+            status
+        })
+        .await;
+        results.push((count, length, result.ok()));
+    }
+    assert!(results.iter().all(|r| r.2 == Some(200)), "{results:?}");
+    let late = row("gone").to_string();
+    let mut stream = upload(&writer, ns, &format!("Content-Length: {}", late.len())).await;
+    stream.write_all(&late.as_bytes()[..10]).await.unwrap();
+    let deleted = tokio::time::timeout(
+        Duration::from_secs(5),
+        writer.post(WRITE_KEY, ns, &json!({"deletes":["gone"]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted, (200, json!({"upserted":0,"deleted":1})));
+    let answer = finish(stream, &late[10..]).await;
+    assert!(
+        answer.starts_with("HTTP/1.1 503")
+            && answer.contains("retry-after: 1")
+            && answer.ends_with(r#"{"error":"busy"}"#),
+        "{answer}"
+    );
+    assert_eq!(stored(&config, "root_id = 'gone'").await.num_rows(), 0);
+
+    let mut uploads = Vec::new();
+    for _ in 0..16 {
+        uploads.push(upload(&writer, ns, "Content-Length: 4096").await);
+    }
+    assert_eq!(
+        writer.post(WRITE_KEY, ns, &row("extra")).await,
+        (503, json!({"error":"busy"}))
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The bodies in preparation together stay within the largest body: one that
 /// does not fit beside a body whose rows are still being embedded waits for
 /// it, and one that fits does not.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_bodies_in_preparation_stay_within_the_largest_body_on_storage() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
@@ -620,24 +725,7 @@ async fn identity_write_api_bodies_in_preparation_stay_within_the_largest_body_o
     let row = |id: &str| json!({"id": id, "text": id, "vector": vector(0, 1024)});
     let first = json!({"upserts": [row("first")]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
-    // The writer sends 100 Continue when it first polls the body, after taking
-    // space and a turn. Withhold the terminator until the other write is visible.
-    let host = writer.base.strip_prefix("http://").unwrap();
-    let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
-    let headers = format!(
-        "POST /v1/namespaces/dense-fixture/documents HTTP/1.1\r\nHost: {host}\r\n\
-         Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
-         Expect: 100-continue\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-        secret(WRITE_KEY)
-    );
-    stream.write_all(headers.as_bytes()).await.unwrap();
-    const READY: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
-    let mut reply = [0; READY.len()];
-    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut reply))
-        .await
-        .expect("writer did not start reading the stream")
-        .unwrap();
-    assert_eq!(&reply, READY);
+    let mut stream = upload(&writer, "dense-fixture", "Transfer-Encoding: chunked").await;
     let body = json!({"upserts": [row("streamed")]}).to_string();
     let start = format!("{:x}\r\n{body}\r\n", body.len());
     stream.write_all(start.as_bytes()).await.unwrap();
@@ -685,9 +773,7 @@ async fn identity_write_api_bodies_in_preparation_stay_within_the_largest_body_o
     // Once the other request is done, a single stream can use the whole limit.
     let padding = limit - body.len();
     let end = format!("{padding:x}\r\n{}\r\n0\r\n\r\n", " ".repeat(padding));
-    stream.write_all(end.as_bytes()).await.unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).await.unwrap();
+    let response = finish(stream, &end).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert_eq!(stored(&config, "root_id = 'streamed'").await.num_rows(), 1);
     assert_eq!(stored(&other, "root_id = 'small'").await.num_rows(), 1);

@@ -821,8 +821,7 @@ impl MirrorStore {
         // the partial file's length; only a fill that may evict, or a read,
         // evicts unpinned files for it. Without room a fill answers with the
         // manifest's head and a read goes past the mirror: no request is made
-        // for a body nobody keeps. The download flock is ours, so a partial of
-        // this name is dead.
+        // for a body nobody keeps.
         let mut reserved = None;
         // A read or an evicting fill of an object whose pages hold at least
         // its size reserves nothing before its request: after valid headers
@@ -830,20 +829,20 @@ impl MirrorStore {
         // request that fails leaves them to serve. A fill that may not evict
         // counts them, as main does, and without room answers from the head.
         if let Some(size) = expected_size {
-            Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
             let evict = fill.as_ref().is_none_or(|fill| fill.evict);
-            let paged_room = evict
-                && std::fs::symlink_metadata(file.with_extension("sparse"))
-                    .is_ok_and(|pages| pages.len() >= size);
+            // Pages are sparse: what they hold of the disk may be far less than
+            // the file needs, so the disk must have room beside them.
+            let paged_room = evict && Self::paged(&file, size) && self.disk_fits(size);
             let room = if size > self.shared.max_bytes {
                 Self::remember_oversized(&self.shared.oversized, file.clone());
                 false
             } else if paged_room {
                 true
             } else {
-                let room;
-                (locked, room) = self.room(locked, size, evict).await?;
-                room
+                // A partial that is left by a failed, cancelled or finished download
+                // is removed with its download lock, under the host lock.
+                (locked, reserved) = self.reserve(locked, &temporary, size, evict, false).await?;
+                reserved.is_some()
             };
             if !room {
                 if fill.is_some() {
@@ -855,18 +854,6 @@ impl MirrorStore {
                     false,
                     None,
                 ));
-            }
-            if !paged_room {
-                let output = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&temporary)
-                    .map_err(|_| Self::failure())?;
-                output.set_len(size).map_err(|_| Self::failure())?;
-                // A partial that is left by a failed, cancelled or finished download
-                // is removed with its download lock, under the host lock.
-                reserved = Some(output);
             }
         }
         drop(locked);
@@ -889,27 +876,23 @@ impl MirrorStore {
             reserved
         } else {
             let locked = self.locked().await.map_err(|_| Self::failure())?;
-            Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
-            // The complete file supersedes any pages of the same object; their
-            // room is released before the complete file reserves its own.
-            self.remove_pages(&file).map_err(|_| Self::failure())?;
-            let (locked, room) = self.room(locked, metadata.size, true).await?;
-            if !room {
-                drop(locked);
+            // The complete file supersedes any pages of the same object, which
+            // serve on if it finds no room.
+            let (locked, reserved) = self
+                .reserve(locked, &temporary, metadata.size, true, true)
+                .await?;
+            drop(locked);
+            let Some(output) = reserved else {
+                if fill.is_some() {
+                    let head = Self::head_result(location, &file, metadata.size);
+                    return Ok((head, true, None));
+                }
                 return Ok((
                     self.pass_through(location, options, counters).await?,
                     false,
                     None,
                 ));
-            }
-            let output = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|_| Self::failure())?;
-            // Sparse length reserves capacity across all processes before downloading.
-            output.set_len(metadata.size).map_err(|_| Self::failure())?;
+            };
             output
         };
         let mut stream = download.into_stream();
@@ -930,7 +913,12 @@ impl MirrorStore {
                 batched += chunk.len();
                 batch.push(chunk);
             }
-            if !batch.is_empty() && (ended || batched >= Self::WRITE_BATCH) {
+            // The last bytes wait for the end of the body: the read timeout of
+            // the client runs on while they are written, and a slow write would
+            // fail a complete download.
+            if !batch.is_empty()
+                && (ended || (batched >= Self::WRITE_BATCH && written < metadata.size))
+            {
                 (output, hash) = self
                     .write_chunks(output, hash, std::mem::take(&mut batch))
                     .await?;
@@ -1014,7 +1002,7 @@ impl MirrorStore {
     }
 
     /// Bytes of a download written and hashed at once.
-    const WRITE_BATCH: usize = 256 * 1024;
+    pub(super) const WRITE_BATCH: usize = 256 * 1024;
 
     /// Writes `chunks` to a download's partial file and updates its page-tree
     /// digest, off the runtime: a write to a busy disk can take a second, which
@@ -1079,56 +1067,185 @@ impl MirrorStore {
     // reported unchanged keeps its size. Only the evicting path below scans
     // the directory and the leases, and not again while nothing it found has
     // changed.
-    /// Whether `incoming` bytes fit, evicting unpinned files for them when
-    /// `evict`, on the blocking pool under `locked`, which it hands back.
+    /// Whether `incoming` more counted bytes fit the budget and `written` of
+    /// them the disk now, evicting unpinned files for them when `evict`, on
+    /// the blocking pool under `locked`, which it hands back.
     pub(super) async fn room(
         &self,
         locked: Locked,
         incoming: u64,
+        written: u64,
         evict: bool,
     ) -> Result<(Locked, bool)> {
         let (locked, room) = self
             .under(locked, move |mirror| {
                 if evict {
-                    mirror.make_room(incoming)
+                    mirror.make_room(incoming, written)
                 } else {
                     #[cfg(test)]
                     mirror.shared.test.walk_hold.wait(false);
-                    mirror.fits_without_eviction(incoming)
+                    mirror.fits_without_eviction(incoming, written)
                 }
             })
             .await
             .map_err(|_| Self::failure())?;
         Ok((locked, room?))
     }
+    /// Whether the object kept as `file` has pages that count at least `size`.
+    fn paged(file: &std::path::Path, size: u64) -> bool {
+        std::fs::symlink_metadata(file.with_extension("sparse"))
+            .is_ok_and(|pages| pages.len() >= size)
+    }
+    /// The partial of a download of `size` bytes, at that length, which
+    /// reserves its room across all processes, and with its blocks taken, so
+    /// that a disk that fills up meanwhile cannot fail the download. `None`
+    /// where the budget or the disk has no room.
+    ///
+    /// With `replace` it takes the place of the object's pages, which count
+    /// as its room in the budget and go once it has its blocks. Both happen in
+    /// one step under the locks, which a caller that gives up does not
+    /// interrupt, and if the pages cannot go the partial does. Only a crash in
+    /// that step, or a disk that removes neither, leaves both to be counted.
+    pub(super) async fn reserve(
+        &self,
+        locked: Locked,
+        partial: &std::path::Path,
+        size: u64,
+        evict: bool,
+        replace: bool,
+    ) -> Result<(Locked, Option<std::fs::File>)> {
+        let counted = if replace && Self::paged(partial, size) {
+            0
+        } else {
+            size
+        };
+        let (locked, room) = self.room(locked, counted, size, evict).await?;
+        if !room {
+            return Ok((locked, None));
+        }
+        let partial = partial.to_owned();
+        let (locked, reserved) = self
+            .under(locked, move |mirror| {
+                let reserved = Self::allocate(&partial, size);
+                #[cfg(test)]
+                mirror.shared.test.reserve_hold.wait(false);
+                let replaced = if replace && reserved.is_ok() {
+                    mirror.remove_pages(&partial.with_extension("blob"))
+                } else {
+                    Ok(())
+                };
+                if reserved.is_err() || replaced.is_err() {
+                    let _ = Self::remove_partial(&partial);
+                }
+                replaced.map(|()| reserved.ok())
+            })
+            .await
+            .map_err(|_| Self::failure())?;
+        Ok((locked, reserved.map_err(|_| Self::failure())?))
+    }
+    fn allocate(partial: &std::path::Path, size: u64) -> std::io::Result<std::fs::File> {
+        use rustix::{fs, io::Errno};
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(partial)?;
+        if size > 0 {
+            match rustix::io::retry_on_intr(|| {
+                fs::fallocate(&output, fs::FallocateFlags::empty(), 0, size)
+            }) {
+                Err(full @ (Errno::NOSPC | Errno::DQUOT)) => return Err(full.into()),
+                // Not every file system or sandbox lets a file take its blocks.
+                Err(_) => output.set_len(size)?,
+                Ok(()) => {}
+            }
+        }
+        Ok(output)
+    }
+    /// The bytes the mirror's disk has free, without end where it does not
+    /// say: some file systems report no size at all.
+    pub(super) fn disk_free(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(free) = self.shared.test.disk.free() {
+            return free;
+        }
+        rustix::fs::statvfs(&self.shared.directory)
+            .ok()
+            .filter(|disk| disk.f_blocks > 0)
+            .map_or(u64::MAX, |disk| disk.f_bavail.saturating_mul(disk.f_frsize))
+    }
+    /// Whether the disk takes `written` more bytes above its reserve.
+    pub(super) fn disk_fits(&self, written: u64) -> bool {
+        self.disk_free() >= written.saturating_add(self.shared.disk_reserve)
+    }
+    /// What this mirror could hold with everything else evicted from it. Page
+    /// files are counted at their length but give back only their blocks: one
+    /// `stat` for each, asked at most once for a failed warming.
+    pub(crate) fn capacity(&self) -> u64 {
+        let holes = crate::sync::lock(&self.shared.usage)
+            .sizes
+            .iter()
+            .filter(|(name, _)| Self::cache_name(name, ".sparse") || Self::cache_name(name, ".map"))
+            .fold(0_u64, |holes, (name, &(_, size))| {
+                let page_file = self.shared.directory.join(name);
+                let blocks = page_file
+                    .symlink_metadata()
+                    .map_or(0, |m| Self::allocated(&m));
+                holes.saturating_add(size.saturating_sub(blocks))
+            });
+        let held = self
+            .shared
+            .reported
+            .0
+            .load(Ordering::Relaxed)
+            .saturating_sub(holes);
+        self.disk_free()
+            .saturating_sub(self.shared.disk_reserve)
+            .saturating_add(held)
+            .min(self.shared.max_bytes)
+    }
+    /// Whether `incoming` bytes fit the budget next to `used`, and `written`
+    /// of them a disk with `free` bytes, above its reserve.
+    pub(super) fn fits(&self, used: u64, incoming: u64, free: u64, written: u64) -> bool {
+        used.saturating_add(incoming) <= self.shared.max_bytes
+            && free >= written.saturating_add(self.shared.disk_reserve)
+    }
+    /// What removing a file gives back to the disk: its blocks, as pages are
+    /// sparse.
+    fn allocated(meta: &std::fs::Metadata) -> u64 {
+        meta.blocks().saturating_mul(512)
+    }
     /// Optional proofs give way even to a non-evicting fill. No cached data
     /// or pinned blob loses room to a proof, even across processes.
-    fn fits_without_eviction(&self, incoming: u64) -> Result<bool> {
+    fn fits_without_eviction(&self, incoming: u64, written: u64) -> Result<bool> {
         let mut used = self.used_bytes()?;
-        if used.saturating_add(incoming) > self.shared.max_bytes {
+        let mut free = self.disk_free();
+        if !self.fits(used, incoming, free, written) {
             for (name, &(_, size)) in &crate::sync::lock(&self.shared.usage).sizes {
                 if Self::cache_name(name, ".proof") {
-                    Self::remove_partial(&self.shared.directory.join(name))
-                        .map_err(|_| Self::failure())?;
+                    let proof = self.shared.directory.join(name);
+                    let blocks = proof.symlink_metadata().map_or(0, |m| Self::allocated(&m));
+                    free = free.saturating_add(blocks);
+                    Self::remove_partial(&proof).map_err(|_| Self::failure())?;
                     used = used.saturating_sub(size);
-                    if used.saturating_add(incoming) <= self.shared.max_bytes {
+                    if self.fits(used, incoming, free, written) {
                         break;
                     }
                 }
             }
             self.shared.reported.set(used);
         }
-        Ok(used.saturating_add(incoming) <= self.shared.max_bytes)
+        Ok(self.fits(used, incoming, free, written))
     }
-    pub(super) fn make_room(&self, incoming: u64) -> Result<bool> {
-        if self.fits_without_eviction(incoming)? {
+    pub(super) fn make_room(&self, incoming: u64, written: u64) -> Result<bool> {
+        if self.fits_without_eviction(incoming, written)? {
             return Ok(true);
         }
         if let Some(used) = crate::sync::lock(&self.shared.usage).full_scan() {
             self.shared.reported.set(used);
-            return Ok(used.saturating_add(incoming) <= self.shared.max_bytes);
+            return Ok(self.fits(used, incoming, self.disk_free(), written));
         }
-        self.make_room_by_eviction(incoming)
+        self.make_room_by_eviction(incoming, written)
     }
 
     /// Whether a small data file of `size` fits next to what the mirror
@@ -1144,7 +1261,7 @@ impl MirrorStore {
         }
         // `used_bytes` records sizes and removes dead partials: global locks.
         let locked = self.locked().await.map_err(|_| Self::failure())?;
-        Ok(self.room(locked, size, false).await?.1)
+        Ok(self.room(locked, size, size, false).await?.1)
     }
     // Apparent bytes of every counted file and reservation. A dead
     // partial stays counted until the eviction path or a sweep
@@ -1276,8 +1393,10 @@ impl MirrorStore {
     }
 
     // The exact accounting: idle partials are removed, unpinned blobs are
-    // evicted oldest first until the incoming bytes fit.
-    pub(super) fn make_room_by_eviction(&self, incoming: u64) -> Result<bool> {
+    // evicted oldest first until the incoming bytes fit. The disk is asked
+    // once and what each removal gives back is added: some file systems free
+    // the blocks later, and would seem to need every file gone.
+    pub(super) fn make_room_by_eviction(&self, incoming: u64, written: u64) -> Result<bool> {
         OpenBlobs::shared().prune(&self.shared.directory);
         #[cfg(test)]
         self.shared
@@ -1344,11 +1463,13 @@ impl MirrorStore {
                 meta.modified().map_err(|_| Self::failure())?,
                 entry.path(),
                 meta.len(),
+                Self::allocated(&meta),
             ));
         }
         entries.sort_by_key(|entry| entry.0);
-        for (_, path, size) in entries {
-            if used.saturating_add(incoming) <= self.shared.max_bytes {
+        let mut free = self.disk_free();
+        for (_, path, size, blocks) in entries {
+            if self.fits(used, incoming, free, written) {
                 break;
             }
             let blob = path.with_extension("blob");
@@ -1359,13 +1480,19 @@ impl MirrorStore {
                 continue;
             }
             if path.extension().is_some_and(|e| e != "blob") {
-                let held: u64 = ["sparse", "map"]
+                let (held, blocks) = ["sparse", "map"]
                     .iter()
                     .filter_map(|e| blob.with_extension(e).symlink_metadata().ok())
-                    .fold(0_u64, |acc, meta| acc.saturating_add(meta.len()));
+                    .fold((0_u64, 0_u64), |(held, blocks), meta| {
+                        (
+                            held.saturating_add(meta.len()),
+                            blocks.saturating_add(Self::allocated(&meta)),
+                        )
+                    });
                 self.remove_pages(&blob).map_err(|_| Self::failure())?;
                 crate::metrics::add(&crate::metrics::MIRROR_EVICTIONS, &[], 1);
                 used = used.saturating_sub(held);
+                free = free.saturating_add(blocks);
                 continue;
             }
             Self::remove_partial(&path.with_extension("checksum")).map_err(|_| Self::failure())?;
@@ -1378,10 +1505,11 @@ impl MirrorStore {
             OpenBlobs::shared().evict(&path);
             crate::metrics::add(&crate::metrics::MIRROR_EVICTIONS, &[], 1);
             used = used.saturating_sub(size);
+            free = free.saturating_add(blocks);
         }
         OpenBlobs::shared().prune(&self.shared.directory);
         self.shared.reported.set(used);
-        let fits = used.saturating_add(incoming) <= self.shared.max_bytes;
+        let fits = self.fits(used, incoming, free, written);
         if !fits {
             // Every unpinned file is gone. Its own removals taken in, the
             // scan stands until something it found changes.

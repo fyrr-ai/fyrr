@@ -1,7 +1,7 @@
 """Read-only Guru credentials for one collection."""
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 GURU_ID = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
 
@@ -17,7 +17,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Guru API origin without the /api/v1 path",
         default="https://api.getguru.com",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

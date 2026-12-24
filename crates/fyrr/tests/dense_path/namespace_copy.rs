@@ -141,7 +141,7 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
         before,
         "the copy never modifies the source"
     );
-    // Measured on the native binary; docs/operations.md records the figure.
+    // Measured on the native binary.
     let megabytes = done["bytes"].as_f64().unwrap() / 1e6;
     let seconds = done["seconds"].as_f64().unwrap();
     eprintln!(
@@ -176,6 +176,47 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
         super::hosts::pinned_count(&config).await
     );
     visible(&backup);
+
+    // The readers of stdio and of `fixed` sources are those of the destination's
+    // file: one that lost a source since, or got one, reads what that file says.
+    let rights = |suffix: &str, edits: &[(&str, &str)]| {
+        let to = elsewhere(&config, suffix, None);
+        edited(&to, edits);
+        copied(&config, &to);
+        let reads = ["allowed", "denied"].map(|source| {
+            let mut client = super::mcp::Mcp::open(&to);
+            let found = client.call("fetch", json!({"source_id": source, "root_id": "0.txt"}));
+            let documents = found["structuredContent"]["documents"].as_array().unwrap();
+            !documents.is_empty()
+        });
+        let rights = || {
+            served(&to)
+                .0
+                .get("policy")
+                .cloned()
+                .zip(Some(served(&to).1))
+        };
+        let before = rights();
+        success(&to, &["writer", "commit"]);
+        assert_eq!(rights(), before, "a commit changes no right of {suffix}");
+        std::fs::remove_dir_all(storage_of(&to)).unwrap();
+        reads
+    };
+    let denied = "readers = [\"grp:deny\"]";
+    assert_eq!(
+        rights("grant", &[(denied, "readers = [\"grp:allow\"]")]),
+        [true, true]
+    );
+    assert_eq!(
+        rights(
+            "stdio",
+            &[(
+                "stdio_readers = [\"grp:allow\"]",
+                "stdio_readers = [\"grp:deny\"]"
+            )]
+        ),
+        [false, true]
+    );
 
     // A copy of the copy. Lance writes the version manifest of each copy at the
     // same path with other bytes: the third's records its own.
@@ -293,6 +334,32 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     assert_eq!(success(&live, &["writer", "verify"])["verified"], true);
     visible(&live);
 
+    // The identity and the policy its head names are part of a whole copy:
+    // without one, or with a damaged one, neither verify nor a copy of it passes.
+    let head = served(&live).0;
+    let onward = elsewhere(&config, "onward", None);
+    for named in ["identity", "policy"] {
+        let object = stopped.join(head[named]["object"].as_str().unwrap());
+        let whole = std::fs::read(&object).unwrap();
+        // Written in place, so that the file stays private.
+        std::fs::write(&object, [&whole[..], b"\n"].concat()).unwrap();
+        refused(
+            &run(&live, &["writer", "verify"]),
+            "authorization_unavailable",
+        );
+        std::fs::write(&object, whole).unwrap();
+        let aside = object.with_extension("aside");
+        std::fs::rename(&object, &aside).unwrap();
+        refused(
+            &run(&live, &["writer", "verify"]),
+            "authorization_unavailable",
+        );
+        let missing = copy(&live, &onward);
+        assert!(!missing.status.success(), "{}", report(&missing));
+        std::fs::rename(&aside, &object).unwrap();
+    }
+    assert_eq!(success(&live, &["writer", "verify"])["verified"], true);
+
     // A destination with another hashing key could not read the rows: refused,
     // and nothing is written there.
     let other = elsewhere(&config, "other", Some("FYRR_TEST_OTHER_KEY"));
@@ -402,6 +469,58 @@ async fn overlapping_destinations_are_refused_on_local_storage() {
 #[ignore = "real executable and RustFS fixture; scripts/ci"]
 async fn overlapping_destinations_are_refused_on_real_s3() {
     overlapping_destinations_are_refused(Backend::S3).await;
+}
+
+/// A store that carries a PUT out whatever its condition, or that does not know a
+/// condition, gets no namespace: neither a created nor a copied one. A copy leaves
+/// nothing. Creating again says the same, and the store that honors the conditions
+/// then takes the creation.
+#[tokio::test]
+#[ignore = "real executable and RustFS fixture; scripts/ci"]
+async fn a_store_without_conditional_put_gets_no_namespace_on_real_s3() {
+    use super::boundary::{ResponseTransform, proxied, proxy_transform};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (source, _source_root) = setup_sized(Backend::Local, 2);
+    success(&source, &["writer", "namespace", "create"]);
+    sync(&source);
+    success(&source, &["writer", "commit"]);
+    let ignored = "200 OK\r\nETag: \"fixture\"";
+    let unknown = "501 Not Implemented";
+    // `refusals`: only the answers that refuse a condition change. Otherwise every
+    // answer to a PUT does; the proxy lets the PUT itself through, so a copy would
+    // leave a claim that it was told it never got.
+    for (refusals, answer) in [(true, ignored), (true, unknown), (false, unknown)] {
+        let (config, _root) = setup_sized(Backend::S3, 0);
+        let transform: ResponseTransform = Arc::new(move |request, response| {
+            if request.starts_with("PUT ") && (!refusals || response.starts_with(b"HTTP/1.1 412")) {
+                *response =
+                    format!("HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .into_bytes();
+            }
+        });
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        let (proxy, _guard) =
+            proxy_transform(endpoint, Arc::new(AtomicBool::new(false)), transform, None);
+        let unsuitable = proxied(&config, &proxy);
+        let loaded = fyrr_core::config::load(&config).unwrap().config;
+        let (store, root) = fyrr_storage::namespace_store(&loaded).unwrap();
+        let left = async || -> Vec<_> {
+            let listed = store.list(Some(&root)).map_ok(|object| object.location);
+            listed.try_collect().await.unwrap()
+        };
+        if refusals {
+            refused(&copy(&source, &unsuitable), "conditional_put_unsupported");
+            assert_eq!(left().await, [], "a refused copy leaves nothing");
+        }
+        let create = ["writer", "namespace", "create"];
+        for _ in 0..2 {
+            refused(&run(&unsuitable, &create), "conditional_put_unsupported");
+            assert!(!left().await.contains(&root.clone().join("head.json")));
+        }
+        success(&config, &create);
+        // It exists now, and creating it again checks nothing.
+        success(&unsuitable, &create);
+    }
 }
 
 /// Pause both copies immediately before their final conditional renewal.
@@ -627,66 +746,49 @@ async fn a_copy_of_synchronized_rights_opens_closed_on_local_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A source the copy's configuration leaves out is required, and the readers
-/// of its rows admit no one while the gate is closed, though they are the
-/// literal tokens of a source that was fixed: once the copy's configuration
-/// takes away its grant, a reader that holds the token reads none of them. A
-/// copy of that copy still requires the source.
+/// A `fixed` source that the copy's configuration leaves out keeps the reader list
+/// published for it, not the readers its rows were indexed with, as in a commit without
+/// its block. So does a copy of that copy, and neither waits behind a gate for it.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
-async fn a_source_left_out_of_the_copy_is_withheld_on_local_storage() {
+async fn a_fixed_source_left_out_of_the_copy_keeps_its_published_readers_on_local_storage() {
     let (config, root) = setup_on(Backend::Local);
     success(&config, &["writer", "namespace", "create"]);
     sync(&config);
     success(&config, &["writer", "commit"]);
-    let to = elsewhere(&config, "withheld", None);
-    let text = std::fs::read_to_string(&to).unwrap();
-    let denied = text.find("[[sources]]\nid = \"denied\"").unwrap();
-    std::fs::write(
-        &to,
-        text[..denied].replace_exactly(
-            "stdio_readers = [\"grp:allow\"]",
-            "stdio_readers = [\"grp:allow\", \"grp:deny\"]",
-            1,
-        ),
-    )
-    .unwrap();
-    let done = copied(&config, &to);
-    let required = done["recovery"]["required"].as_array().unwrap().clone();
-    for entry in ["denied:permissions", "denied:reconcile"] {
-        assert!(required.contains(&json!(entry)), "{done}");
-    }
-    assert!(
-        !required
-            .iter()
-            .any(|e| e.as_str().unwrap().starts_with("allowed:")),
-        "a fixed source requires nothing: {done}"
+    // Indexed for `grp:deny`, published for `grp:kept`.
+    edited(
+        &config,
+        &[("readers = [\"grp:deny\"]", "readers = [\"grp:kept\"]")],
     );
-    // The copy holds the source's policy: the stdio subject reads the
-    // left-out source by its grant, so it holds the token `grp:deny`.
-    assert_eq!(fetch(&to, "denied", "0.txt").as_array().unwrap().len(), 1);
-    // The copy's first commit takes that grant away; the rows' reader
-    // `grp:deny` then admits no one.
-    success(&to, &["writer", "commit"]);
-    assert_eq!(fetch(&to, "denied", "0.txt"), json!([]));
-    assert_eq!(fetch(&to, "allowed", "0.txt").as_array().unwrap().len(), 1);
-
-    // A copy of the copy keeps waiting for the source.
-    let again = elsewhere(&to, "again", None);
-    let done = copied(&to, &again);
-    let required = done["recovery"]["required"].as_array().unwrap();
-    assert!(required.contains(&json!("denied:permissions")), "{done}");
-    let (_, identity) = served(&again);
-    assert!(
-        identity["recovery"]["drop"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("denied"))
-    );
-    success(&again, &["writer", "commit"]);
-    assert_eq!(fetch(&again, "denied", "0.txt"), json!([]));
-    for path in [&to, &again] {
-        std::fs::remove_dir_all(storage_of(path)).ok();
+    success(&config, &["writer", "commit"]);
+    for (reader, documents) in [("grp:deny", 0), ("grp:kept", 1)] {
+        let to = elsewhere(&config, &format!("left-out-{documents}"), None);
+        let text = std::fs::read_to_string(&to).unwrap();
+        let denied = text.find("[[sources]]\nid = \"denied\"").unwrap();
+        std::fs::write(&to, &text[..denied]).unwrap();
+        edited(
+            &to,
+            &[(
+                "stdio_readers = [\"grp:allow\"]",
+                &format!("stdio_readers = [\"grp:allow\", \"{reader}\"]"),
+            )],
+        );
+        let again = elsewhere(&to, &format!("again-{documents}"), None);
+        for (from, to) in [(&config, &to), (&to, &again)] {
+            let done = copied(from, to);
+            assert_eq!(done["recovery"], Value::Null, "{done}");
+            // Also after a commit.
+            for _ in 0..2 {
+                let denied = fetch(to, "denied", "0.txt");
+                assert_eq!(denied.as_array().unwrap().len(), documents, "{reader}");
+                assert_eq!(fetch(to, "allowed", "0.txt").as_array().unwrap().len(), 1);
+                success(to, &["writer", "commit"]);
+            }
+        }
+        for path in [&to, &again] {
+            std::fs::remove_dir_all(storage_of(path)).unwrap();
+        }
     }
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
@@ -1047,9 +1149,9 @@ async fn found_by(
 /// Over HTTP with API keys (#312, design r8 S/T and r2 §G3). The rows of a
 /// source `t` were written while it was fixed, so their readers are the
 /// literals `usr:alice` and `grp:staff`; the copy synchronizes `t` and a
-/// source `u`. While the gate is closed, no key reads either source. Once
-/// `t` has read its permissions, at the same revision, and its listing, its
-/// rows admit the keys that name `grp:staff` and `usr:alice`, and no key
+/// source `u`. While the gate is closed, no key reads either source, nor `t`
+/// between its permissions and its listing. Once `t` has read both, the permissions at the same
+/// revision, its rows admit the keys that name `grp:staff` and `usr:alice`, and no key
 /// reads anything of `u`, still pending, with no error. Once `u` has read both, the
 /// keys read as on main, and `u`'s rows as its fresh permissions grant them:
 /// a reader removed upstream after the rights were copied reads nothing of
@@ -1158,7 +1260,6 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
         assert!(required.contains(&json!(entry)), "{done}");
     }
     keyed(&to, &keys, &["writer", "keys"]);
-    // The copy's first commit takes the grant of `t` as a fixed source away.
     keyed(&to, &keys, &["writer", "commit"]);
     // Upstream, after the rights were copied: alice no longer reads `b`, bob
     // does; `t` states the readers its rows have, at their revision.
@@ -1191,6 +1292,12 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
         (fetched, found)
     };
     let none = ([0, 0, 0], BTreeSet::new());
+    let staff = ([1, 0, 0], BTreeSet::from(["t/x".to_owned()]));
+    let withheld = async |to: &Path| {
+        assert_eq!(reads(to, &carol).await, staff);
+        assert_eq!(reads(to, &alice).await, staff);
+        assert_eq!(reads(to, &bob).await, none);
+    };
     for key in keys {
         assert_eq!(reads(&to, key).await, none, "{}", key.name);
     }
@@ -1203,16 +1310,13 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
     keyed(
         &to,
         &keys,
-        &[
-            "writer",
-            "sync",
-            "t",
-            "--kind",
-            "permissions",
-            "--kind",
-            "reconcile",
-        ],
+        &["writer", "sync", "t", "--kind", "permissions"],
     );
+    keyed(&to, &keys, &["writer", "commit"]);
+    for key in keys {
+        assert_eq!(reads(&to, key).await, none, "{}", key.name);
+    }
+    keyed(&to, &keys, &["writer", "sync", "t", "--kind", "reconcile"]);
     keyed(&to, &keys, &["writer", "commit"]);
     assert_eq!(served(&to).0["recovering"], true);
     assert_eq!(
@@ -1220,12 +1324,6 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
         json!([{"entry":"u:permissions","reason":"awaiting_read"},
             {"entry":"u:reconcile","reason":"awaiting_read"}])
     );
-    let staff = ([1, 0, 0], BTreeSet::from(["t/x".to_owned()]));
-    let withheld = async |to: &Path| {
-        assert_eq!(reads(to, &carol).await, staff);
-        assert_eq!(reads(to, &alice).await, staff);
-        assert_eq!(reads(to, &bob).await, none);
-    };
     withheld(&to).await;
     // One of `u`'s reads clears; the other still withholds it.
     keyed(
@@ -1254,8 +1352,9 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
     assert_eq!(reads(&to, &carol).await, staff);
 
     // A separate copy of the same backup, whose operator accepts the rights
-    // it carried (r8): the keys read as the backup granted, while the first
-    // copy keeps what its fresh reads granted.
+    // it carried (r8): the keys read `u` as the backup granted, and `t`, which
+    // carried none, still waits for its read. The first copy keeps what its
+    // fresh reads granted.
     let forced = elsewhere(&config, "forced-http", None);
     edited(&forced, &[(fixed, sync)]);
     keyed(
@@ -1281,12 +1380,13 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
     assert_eq!(
         reads(&forced, &alice).await,
         (
-            [1, 1, 1],
-            BTreeSet::from(["t/x".to_owned(), "u/a".to_owned(), "u/b".to_owned()])
+            [0, 1, 1],
+            BTreeSet::from(["u/a".to_owned(), "u/b".to_owned()])
         )
     );
-    assert_eq!(reads(&forced, &bob).await, none);
-    assert_eq!(reads(&forced, &carol).await, staff);
+    for key in [&bob, &carol] {
+        assert_eq!(reads(&forced, key).await, none, "{}", key.name);
+    }
     assert_eq!(reads(&to, &alice).await.0, [1, 1, 0]);
     std::fs::remove_dir_all(storage_of(&forced)).unwrap();
     std::fs::remove_dir_all(storage_of(&to)).unwrap();
@@ -1469,10 +1569,8 @@ async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_lo
     // bob, a subject only the carried members knew, is no subject of it.
     assert_eq!(fetch(&to, "incremental", "a"), json!([]), "closed");
     assert_eq!(fetch(&to, "incremental", "b"), json!([]), "closed");
-    refused(
-        &run(&to_bob, &["reader", "search", "fixture query"]),
-        "authorization_unavailable",
-    );
+    // The reader says that the gate is closed, not that it cannot authorize bob.
+    refused(&run(&to_bob, &["reader", "check"]), "recovery_gate_closed");
 
     // The reads follow the copy, from the copy's own configuration.
     super::hosts::worker_sync(
@@ -1697,11 +1795,18 @@ async fn accepted_backup_rights_keep_what_reads_confirmed_and_their_date_on_loca
         &root,
         json!({"epoch":3,"permissions":[[folder]],"members":members}),
     );
-    super::hosts::worker_sync(
-        &to,
-        &["incremental", "--kind", "permissions", "--kind", "members"],
-    );
-    success(&to, &["writer", "commit"]);
+    // Each read that waits for a commit counts first.
+    for kind in ["members", "permissions"] {
+        super::hosts::worker_sync(&to, &["incremental", "--kind", kind]);
+        let (head, before) = served(&to);
+        let waiting = run(&to, &ACCEPT);
+        let hint = String::from_utf8_lossy(&waiting.stderr).contains("fyrr writer commit");
+        refused(&waiting, "recovery_commit_required");
+        assert!(hint, "{kind}: {waiting:?}");
+        let (after, identity) = served(&to);
+        assert_eq!((&after["policy"], &identity), (&head["policy"], &before));
+        success(&to, &["writer", "commit"]);
+    }
     let gate = recovery(&to);
     assert_eq!(
         gate["cleared"],

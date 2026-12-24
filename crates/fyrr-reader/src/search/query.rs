@@ -223,12 +223,48 @@ impl PreparedReader {
         Ok(result)
     }
 
+    /// Select the existing lexical lane before planning or reserving any
+    /// dense work. Apply the same rule to every arm, even on an empty grant.
+    fn lexical_request(args: &QueryRequest) -> Result<QueryRequest> {
+        let search = &args.search;
+        if args.members.retrieval == Some(Retrieval::Vector)
+            || search.vector.is_some()
+            || search.vectors.is_some()
+            || search.vector_attribute.is_some()
+            || search.exact == Some(true)
+        {
+            return Err(NamespaceHasNoVectors);
+        }
+        let mut request = args.clone();
+        if let Some(subs) = &mut request.members.sub_queries {
+            for sub in subs {
+                if sub.retrieval == Some(Retrieval::Vector)
+                    || sub.has_dense()
+                    || sub.vector_attribute.is_some()
+                {
+                    return Err(NamespaceHasNoVectors);
+                }
+                sub.retrieval = Some(Retrieval::Lexical);
+            }
+        } else {
+            request.members.retrieval = Some(Retrieval::Lexical);
+        }
+        Ok(request)
+    }
+
     async fn search_admitted(
         &mut self,
         args: &QueryRequest,
         embedding_deadline: Instant,
         mut telemetry: Telemetry,
     ) -> Result<SearchOutput> {
+        let lexical;
+        let args = if self.manifest.settings.embedding.is_none() && !args.is_listing() {
+            lexical = Self::lexical_request(args)?;
+            &lexical
+        } else {
+            args
+        };
         if let Some(subs) = &args.members.sub_queries {
             return self
                 .search_sub_queries(args, subs, embedding_deadline, telemetry)
@@ -302,7 +338,7 @@ impl PreparedReader {
             VectorSource::Supplied => search
                 .dense_key()
                 .map(|key| embedding::QueryWork::supplied(&key)),
-            VectorSource::Embedding => Some(self.providers().query_embeddings.prepare(queries)?),
+            VectorSource::Embedding => Some(self.prepare_embeddings(queries)?),
         };
         let dense_requested = vectors.as_ref().is_some_and(|work| {
             self.published().embedding().reader_live || work.vectors.iter().all(Result::is_ok)
@@ -364,14 +400,25 @@ impl PreparedReader {
                 || hybrid_mode == crate::retrieval::HybridMode::L2)
             && (text.attributes.is_empty() || single_string(text))
         {
+            // Ties repeat the search. Repeating a selective mask can cost
+            // more than starting with the entire ranking window.
+            let probe = self.generation_state == GenerationState::WarmReady
+                && self.current.filter.is_none()
+                && selected == self.manifest.stats.rows;
+            let warm_indexes = (probe
+                && vector_source == VectorSource::None
+                && batch.is_none()
+                && lexical_predicates.is_none()
+                && text.is_plain()
+                && self.unrestricted()
+                && self.generation.reservation.warm()
+                && self.has_local_fts_index())
+            .then_some(self.generation.publication.indexes.as_slice());
             LexicalTarget::Page {
                 source,
                 limit: k,
-                // Ties repeat the search. Repeating a selective mask can cost
-                // more than starting with the entire ranking window.
-                probe: self.generation_state == GenerationState::WarmReady
-                    && self.current.filter.is_none()
-                    && selected == self.manifest.stats.rows,
+                probe,
+                warm_indexes,
                 weight: (vector_source != VectorSource::None)
                     .then_some(1.0 - retrieval.dense_weight),
                 defer_keys: self.generation_state == GenerationState::WarmReady
@@ -655,7 +702,7 @@ impl PreparedReader {
         let mut work = if plan.texts.is_empty() {
             None
         } else {
-            let mut work = self.providers().query_embeddings.prepare(&plan.texts)?;
+            let mut work = self.prepare_embeddings(&plan.texts)?;
             let slot = self.embedding_slot(&work);
             if let Some(slot) = slot {
                 slot.release();
@@ -1168,6 +1215,14 @@ impl PreparedReader {
         })
     }
 
+    fn prepare_embeddings(&self, queries: &[&str]) -> Result<embedding::QueryWork> {
+        self.providers()
+            .query_embeddings
+            .as_ref()
+            .ok_or(NamespaceHasNoVectors)?
+            .prepare(queries)
+    }
+
     async fn embed_batch(
         &self,
         queries: &[&str],
@@ -1176,10 +1231,11 @@ impl PreparedReader {
     ) {
         let element = self.published().settings().dense_element;
         let admitted = self.selected_rows().max_len().unwrap_or(0) != 0;
-        self.providers()
-            .query_embeddings
-            .complete(work, queries, admitted, deadline, element)
-            .await;
+        if let Some(provider) = &self.providers().query_embeddings {
+            provider
+                .complete(work, queries, admitted, deadline, element)
+                .await;
+        }
     }
 
     async fn dense_batch(

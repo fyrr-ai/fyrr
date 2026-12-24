@@ -3,7 +3,7 @@
 import re
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 API_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 
@@ -17,7 +17,7 @@ class Settings(ConfigModel):
     access_token: Secret = secret(description="Salesforce OAuth access token")
     api_endpoint: str = setting(
         description="Salesforce instance origin from the OAuth response",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

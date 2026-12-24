@@ -1,7 +1,7 @@
 # From the review of #840 (Opus's probe `disconnect`): clients that go away in
 # the middle of a body, with a length and chunked, and one that stalls with a
-# small length while a small write is sent. On main the small write waits for
-# the stalled body; #840 answered it at once.
+# small length while a small write is sent. Compare the visible rows while it stalls,
+# then both complete answers and storage requests without a client timeout.
 
 # Whether the small write waits out the stalled one depends on timing on S3.
 storage = ["local"]
@@ -94,9 +94,19 @@ sleep = 0.5
 snapshot = false
 
 [[step]]
-name = "small while one stalls"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "s3", text = "s3", vector = { "$vector" = 0 } }] }, timeout = 10 }
+name = "send small while one stalls"
+http = { async = "small", measure = true, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "s3", text = "s3", vector = { "$vector" = 0 } }] }, timeout = 30 }
 sleep = 0.5
+snapshot = false
+
+[[step]]
+name = "small while one stalls"
+sleep = 5
+snapshot_parts = ["rows"]
+
+[[step]]
+name = "the small write"
+collect = "small"
 snapshot = false
 
 [[step]]
@@ -107,6 +117,10 @@ snapshot = false
 [[step]]
 name = "stop the writer"
 stop = "writer"
+
+[[expect]]
+match = '^small while one stalls \| state\.rows\._api/s3: - -> \["sha256:[0-9a-f]{64} [0-9a-f]{12}"\]$'
+why = "The small write is already visible while the earlier upload is incomplete."
 
 [[expect]]
 match = '^(small after the length \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|small after the length \| requests by kind GET dataset\.lance: 44 -> 43|small after the chunks \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|small after the chunks \| requests by kind GET dataset\.lance: 47 -> 46)$'

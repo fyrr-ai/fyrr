@@ -4,7 +4,7 @@ import re
 from typing import Literal
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Profile(Principal):
@@ -17,7 +17,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="HubSpot API origin or trusted proxy",
         default="https://api.hubapi.com",
-        pattern="^https?://[^/?#@]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

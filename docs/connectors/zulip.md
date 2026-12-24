@@ -1,38 +1,28 @@
 # Zulip connector
 
-One source reads the messages visible to a bot in one Zulip channel.
-Every [message request](https://zulip.com/api/get-messages) uses a
-[channel filter](https://zulip.com/api/construct-narrow) with the numeric
-channel ID. The connector never lists channels or indexes direct messages.
+> **In short**
+>
+> - **Reads** the messages of one Zulip channel that a bot can see.
+> - **Leaves out** direct messages, edit history, reactions and attachments.
+> - **Needs** a bot that is subscribed to the channel.
+> - **Rights with `sync`** come from Zulip: the channel's subscribers.
 
 ## Setup
 
-1. Create a generic bot in the Zulip organization and subscribe it to the
-   channel. Check how much history the bot can read. Channels with protected
-   history can hide messages sent before the bot joined.
-2. Use the bot's [Zulip credentials](https://zulip.com/api/api-keys).
-   Set `api_endpoint` to the organization's HTTPS origin without a trailing
-   slash or API path, and `bot_email` to the bot's email address. Set
-   `FYRR_ZULIP_API_KEY` in the writer's environment. The configured origin
-   receives both credentials via [HTTP Basic authentication](https://zulip.com/api/http-headers).
-   HTTP is allowed only on loopback for tests.
-3. Copy the numeric channel ID from Zulip. For example, the
-   [channel link](https://zulip.com/api/zulip-urls) ending in
-   `#narrow/channel/42-ops` gives `stream_id = 42`. The server must support the `channel`
-   filter and report the pagination and channel flags below.
-
-Install the `zulip` extra and set the [identity encryption key](README.md#shared-configuration)
-for synchronized permissions.
+1. Create a generic bot and subscribe it to the channel. When the channel's history is
+   protected, the bot sees only messages sent after it joined.
+2. Copy the bot's e-mail address and its [API key](https://zulip.com/api/api-keys). Put
+   the key into `FYRR_ZULIP_API_KEY` in the writer's environment.
+3. Find the channel's number in its [address](https://zulip.com/api/zulip-urls). In
+   `#narrow/channel/42-ops` it is `42`.
+4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
 id = "zulip-ops"
 type = "zulip"
-permissions = "sync"
-
-[sources.intervals]
-permissions = "15m"
-members = "15m"
+permissions = "fixed"
+readers = ["grp:ops"]
 
 [sources.settings]
 api_endpoint = "https://example.zulipchat.com"
@@ -43,53 +33,44 @@ api_key = { env = "FYRR_ZULIP_API_KEY" }
 stream_id = 42
 ```
 
-For a fixed audience, set `permissions = "fixed"` and `readers = ["grp:ops"]`
-under `[[sources]]` and omit the intervals above. **Every fixed reader can
-read the bot's entire indexed history**, including private and archived
-messages. Membership and channel restrictions do not revoke fixed access.
+With `fixed`, everybody in `readers` finds all the messages that the bot can read, also in
+a private channel.
 
-## Documents and limits
+## Documents
 
-Each message becomes one `zulip-message` document with root ID
-`zulip:<stream-id>:<message-id>`. The title is the topic or
-`Zulip message <id>`. The body is text extracted from rendered HTML.
-Metadata includes the channel ID, a link to the message and the last
-content edit time, falling back to the send time. The connector skips
-edit history and reactions and does not download attachments.
+Each message is one document with the ID `zulip:<channel>:<message-id>`. The title is the
+topic, or `Zulip message <id>`, and the text is the message as plain text.
 
-The scan requests up to 100 messages at a time, starting at the oldest
-and advancing past the last returned ID until Zulip reports `found_newest`.
-The first page must report `found_oldest`. A short page before the end,
-a repeated or decreasing message ID, ignored parameters, a direct message,
-a different channel or `history_limited` aborts the scan. Two complete
-scans must both miss a message before a content sync
-deletes it.
+| Field | Value |
+| --- | --- |
+| `source_type` | `zulip-message` |
+| `project` | The channel's number |
+| `updated_at` | When the message was last edited, or sent |
 
-A scan accepts up to 100,000 documents. The response limit is
-16 MiB per request. A scan allows up to 10,000 requests including retries.
-Each permissions or members run reads the full history twice. Allow enough
-time for both passes. If a scan fails, earlier grants remain in effect.
+One request reads 100 messages, and one channel may have up to 100,000. Each permissions
+run and each members run reads the whole history twice, so allow enough time. If Zulip
+limits how much of the history can be read, as some plans do, the scan fails.
 
-## Channel membership
+## Synchronized access
 
-For `permissions = "sync"`, the bot must be able to read
-[channel details](https://zulip.com/api/get-stream-by-id),
-[subscribers](https://zulip.com/api/get-subscribers) and the
-[user directory](https://zulip.com/api/get-users). Only active human
-subscribers receive grants, even for public channels. Private channels
-qualify under the same rule. The channel must explicitly report
-`is_archived = false` and `history_public_to_subscribers = true`. With
-protected history, membership alone cannot prove access to older messages,
-so the connector grants no messages in that channel.
+The channel's active subscribers can read its messages. Set the [encryption
+key](access.md#set-it-up), and the mode and the intervals instead of `readers`:
 
-Link trusted accounts to `usr:zulip:<host>:<user-id>` using the lowercase
-configured host including any explicit port and the numeric Zulip user ID.
-Only readers of matching revisions appear in the member snapshot.
+```toml
+permissions = "sync"
 
-New and edited messages start without readers. Two permission scans must
-agree on the readers and the stored message revision. A successful
-permissions sync and commit revoke access on unsubscribe, deactivation,
-archival, restricted history, disappearance or a changed revision.
-**Failed scans keep previous grants.** Monitor
-[permission reads](../operations.md#alert-on-source-reads) and
-[retire the source](../security.md#revocation) if access must stop sooner.
+[sources.intervals]
+permissions = "15m"
+members = "15m"
+```
+
+[Connect](access.md#connect-accounts-to-people) `usr:zulip:<host>:<user-id>` to each
+person. The host is the one in `api_endpoint`, in lowercase, with its port if it has one.
+The bot must be able to read the [channel](https://zulip.com/api/get-stream-by-id), its
+[subscribers](https://zulip.com/api/get-subscribers) and the [list of
+users](https://zulip.com/api/get-users).
+
+- **Being able to open a public channel is not enough.** A person has to be subscribed to it.
+- **Bots and deactivated users** get nothing.
+- **Nobody reads a channel that is archived, or whose history is protected.** There, being
+  subscribed does not prove that a person may see the older messages.

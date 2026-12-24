@@ -197,6 +197,7 @@
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_sync_worker_reads_no_more_manifests_as_the_history_grows": {"tier": "full", "seconds": 23.8},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_sync_worker_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 25},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_and_receipts_read_the_chain_no_more_than_main": {"tier": "full", "seconds": 14.8},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_distinguishes_empty_missing_and_unread_sources": {"tier": "full", "seconds": 15},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_without_envelopes_reads_the_chain_no_more_than_main": {"tier": "full", "seconds": 13.8},
       "full:fyrr:test:integration/dense_path::namespace_copy::an_expired_copy_cannot_publish_after_takeover_on_local_storage": {"tier": "quick", "seconds": 1.5, "traces": ["NamespaceCopy"]},
       "full:fyrr:test:integration/dense_path::namespace_delete::interrupted_delete_finishes_when_run_again_on_local_storage": {"tier": "quick", "seconds": 9.375, "traces": ["Purge"]}
@@ -425,6 +426,7 @@
     "backend": "s3",
     "cases": {
       "full:fyrr:test:integration/dense_path::dense_path_and_namespace_contracts_on_real_s3": {"tier": "full", "seconds": 33.538},
+      "full:fyrr:test:integration/dense_path::namespace_copy::a_store_without_conditional_put_gets_no_namespace_on_real_s3": {"tier": "full", "seconds": 10.0},
       "full:fyrr:test:integration/dense_path::namespace_copy::overlapping_destinations_are_refused_on_real_s3": {"tier": "full", "seconds": 10.0},
       "full:fyrr:test:integration/dense_path::namespace_delete::delete_rejects_publication_after_verification_on_real_s3": {"tier": "full", "seconds": 10.0},
       "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::http_delete_needs_a_store_with_conditional_delete_on_real_s3": {"tier": "full", "seconds": 10.0},
@@ -895,7 +897,8 @@
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_reads_each_stored_object_once_per_call_on_real_s3": {"tier": "full", "seconds": 30},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_answers_a_change_whose_head_write_outlasts_its_deadline_on_real_s3": {"tier": "full", "seconds": 60},
       "full:fyrr:test:integration/dense_path::incremental::provider_host::incremental_waiting_envelopes_are_read_conditionally_on_real_s3": {"tier": "full", "seconds": 30.86},
-      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3": {"tier": "full", "seconds": 60.0}
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3": {"tier": "full", "seconds": 60.0},
+      "full:fyrr:test:integration/dense_path::storage_budget::reader_requests::a_silent_storage_read_is_asked_for_again_on_real_s3": {"tier": "full", "seconds": 20}
     }
   }
 }

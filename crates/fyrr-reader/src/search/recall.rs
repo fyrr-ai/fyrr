@@ -120,6 +120,9 @@ impl PreparedReader {
     ) -> Result<RecallOutput> {
         args.validate().map_err(|_| InvalidArgument)?;
         let (_, _, mut telemetry, _pin) = self.request_prologue(true).await?;
+        if self.manifest.settings.embedding.is_none() {
+            return Err(NamespaceHasNoVectors);
+        }
         self.apply_filters(args.filter.as_ref(), None).await?;
         let rows = self.selected_rows().max_len().unwrap_or(0);
         let predicate = self.request_predicate()?;

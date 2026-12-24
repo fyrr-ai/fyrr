@@ -94,6 +94,7 @@ fn live_embedding_configuration_and_startup_keep_values_private() {
             "reader",
             "search",
             &query,
+            "--json",
         ],
         &[("EMBEDDING_SENTINEL_KEY", &secret)],
     );
@@ -2013,11 +2014,12 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
             "missing/rotated key refuses credential replacement",
         );
     }
-    let result = sandbox.run(args(vec!["writer", "status"]), &[]);
+    let result = sandbox.run(args(vec!["writer", "status", "--sources", "--json"]), &[]);
     assert!(result.status.success());
     let status: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(status["directory"]["encrypted_inputs"], true);
     assert_clean(&sentinels, &result, &sandbox, "status and HTTP logs");
+    assert_eq!(status["sources"]["incremental"]["unlinked_accounts"], 0);
 }
 
 /// The new local vector artifacts join the same stdout/stderr/file sentinel

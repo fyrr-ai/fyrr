@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "fyrr HTTP API",
-    "version": "4.1",
-    "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the query and fetch bodies follow."
+    "version": "4.2",
+    "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The query and fetch bodies follow MCP contract 4.1."
   },
   "tags": [
     {
@@ -434,7 +434,7 @@
           "writer"
         ],
         "summary": "Upsert, patch and delete documents, all or none; or change the schema",
-        "description": "Needs an API key with the `write` role.",
+        "description": "Needs an API key with the `write` role. `conditions`, `delete_where` and `patch_where` require an API key with both `admin` and `write`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/namespace"
@@ -665,7 +665,7 @@
                 "type": "null"
               }
             ],
-            "description": "Default relevance; updated_at sorts newest first, null dates last."
+            "description": "Default relevance; updated_at sorts newest first, null dates last. With query or a vector it sorts only the `limit` most relevant hits, so newer matches can be missing; without them it lists the newest documents."
           },
           "order_by": {
             "type": [
@@ -2316,7 +2316,14 @@
         "type": "object",
         "properties": {
           "embedding": {
-            "$ref": "#/components/schemas/EmbeddingIdentity"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EmbeddingIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "rerank": {
             "anyOf": [
@@ -3437,7 +3444,7 @@
           },
           "document_changed": {
             "type": "boolean",
-            "description": "Single-lookup window status; list requests report status on each document."
+            "description": "Whether the text of a window changed; for a list, of any document of this page."
           },
           "window": {
             "anyOf": [

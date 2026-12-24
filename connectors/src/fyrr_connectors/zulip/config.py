@@ -1,12 +1,12 @@
 """Zulip bot credentials and one channel per source."""
 
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Zulip organization origin without the /api/v1 path",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
     bot_email: str = setting(description="Zulip bot email address", pattern=r"^[^:@\s]+@[^:@\s]+$")
     api_key: Secret = secret(description="Zulip bot API key")

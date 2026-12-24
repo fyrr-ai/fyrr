@@ -2,7 +2,7 @@
 
 from .._files import FileScope
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 API = "https://api.dropboxapi.com"
 
@@ -17,7 +17,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Dropbox API origin or a trusted proxy for both metadata and downloads",
         default=API,
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

@@ -20,17 +20,8 @@ impl PreparedReader {
         let read_only = if current.policy == self.head.policy {
             self.policy.read_only
         } else {
-            self.namespace
-                .policy_cache
-                .get_or_load(
-                    &self.namespace.config,
-                    self.control_store.as_ref(),
-                    &self.namespace.control_root,
-                    &current.incarnation,
-                    &current.policy,
-                )
-                .await
-                .map_err(|_| StorageUnavailable)?
+            self.refreshed_policy(&current, StorageUnavailable)
+                .await?
                 .read_only
         };
         let manifest = &self.manifest;

@@ -94,7 +94,10 @@ pub async fn verify_indices(
         .iter()
         .map(|f| coverage_fragment(f.id))
         .collect();
-    if !metadata_columns_match(dataset.schema(), manifest, &indexes)
+    if manifest.settings.embedding.is_none()
+        && (dataset.schema().field("vector").is_some()
+            || indexes.iter().any(|i| i.name == Layout::VECTOR_INDEX))
+        || !metadata_columns_match(dataset.schema(), manifest, &indexes)
         || !attribute_columns_match(dataset.schema(), &built.attributes, &indexes)
         || !vector_columns_match(
             dataset.schema(),

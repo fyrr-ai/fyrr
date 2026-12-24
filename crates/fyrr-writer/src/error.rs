@@ -2,6 +2,47 @@
 
 pub type Result<T, E = WriterError> = std::result::Result<T, E>;
 
+/// The provider host's closed explanation, independent of the connector's own code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderReason {
+    NotFound,
+    NotReadable,
+    CredentialRefused,
+    PermissionMissing,
+    RateLimited,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl ProviderReason {
+    pub(crate) fn is_other(&self) -> bool {
+        *self == Self::Other
+    }
+
+    pub(crate) fn hint(self) -> Option<&'static str> {
+        Some(match self {
+            Self::NotFound => {
+                "The provider could not find a resource, so check the source settings and scope."
+            }
+            Self::NotReadable => {
+                "The provider could not read a resource, so check the writer's read permissions."
+            }
+            Self::CredentialRefused => {
+                "The provider refused authentication, so check the credentials in the source settings."
+            }
+            Self::PermissionMissing => {
+                "The provider denied access, so check the permissions granted to the connector."
+            }
+            Self::RateLimited => {
+                "The provider rate limit was reached, so wait before retrying the sync."
+            }
+            Self::Other => return None,
+        })
+    }
+}
+
 macro_rules! writer_errors {
     ($($name:ident => ($wire:literal, $provider:literal)),* $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,9 +56,9 @@ macro_rules! writer_errors {
             /// `provider_invalid` because the provider host did not start,
             /// with the closed code of why: logged, never sent.
             ProviderInvalidStart(&'static str),
-            /// `provider_failure` because the provider host did not start,
-            /// with the closed code of why: logged, never sent.
-            ProviderFailureStart(&'static str),
+            /// `provider_failure` with a host start or connector code when known
+            /// and the host's classification. Only the worker reports these.
+            ProviderFailureCause(Option<&'static str>, ProviderReason),
         }
 
         impl WriterError {
@@ -29,7 +70,7 @@ macro_rules! writer_errors {
                     Self::Storage(_) => Self::StorageUnavailable.as_str(),
                     Self::DirectoryPull(_) => Self::DirectoryPullFailed.as_str(),
                     Self::ProviderInvalidStart(_) => Self::ProviderInvalid.as_str(),
-                    Self::ProviderFailureStart(_) => Self::ProviderFailure.as_str(),
+                    Self::ProviderFailureCause(..) => Self::ProviderFailure.as_str(),
                 }
             }
             pub(crate) const fn provider_allowed(self) -> bool {
@@ -38,7 +79,7 @@ macro_rules! writer_errors {
                     Self::Storage(_) => Self::StorageUnavailable.provider_allowed(),
                     Self::DirectoryPull(_) => Self::DirectoryPullFailed.provider_allowed(),
                     Self::ProviderInvalidStart(_) => Self::ProviderInvalid.provider_allowed(),
-                    Self::ProviderFailureStart(_) => Self::ProviderFailure.provider_allowed(),
+                    Self::ProviderFailureCause(..) => Self::ProviderFailure.provider_allowed(),
                 }
             }
             pub(crate) fn parse(value: &str) -> Option<Self> {
@@ -99,6 +140,7 @@ writer_errors! {
     ChangedRowScanFailed => ("changed_row_scan_failed", false),
     ChangedRowsInvalid => ("changed_rows_invalid", false),
     CommitterBusy => ("committer_busy", false),
+    ConfigurationChanged => ("configuration_changed", false),
     ConfigInvalid => ("config_invalid", false),
     CredentialInvalid => ("credential_invalid", false),
     CredentialReferenceInvalid => ("credential_reference_invalid", false),
@@ -160,6 +202,7 @@ writer_errors! {
     DocumentInvalid => ("document_invalid", false),
     DocumentRevisionMissing => ("document_revision_missing", false),
     ConditionalDeleteUnsupported => ("conditional_delete_unsupported", false),
+    ConditionalPutUnsupported => ("conditional_put_unsupported", false),
     FilterInvalid => ("filter_invalid", false),
     FilterMatchesTooMany => ("filter_matches_too_many", false),
     ExportInvalid => ("export_invalid", false),
@@ -173,6 +216,7 @@ writer_errors! {
     CopyIncomplete => ("copy_incomplete", false),
     CopySourceChanged => ("copy_source_changed", false),
     RecoveryNotPending => ("recovery_not_pending", false),
+    RecoveryCommitRequired => ("recovery_commit_required", false),
     FileInventoryUnavailable => ("file_inventory_unavailable", false),
     FileDigestMismatch => ("file_digest_mismatch", false),
     SidecarTooLarge => ("sidecar_too_large", false),
@@ -282,16 +326,25 @@ impl WriterError {
     pub(crate) fn cause_field(self) -> String {
         match self {
             Self::DirectoryPull(cause) => format!(" cause={}", cause.as_str()),
-            Self::ProviderInvalidStart(cause) | Self::ProviderFailureStart(cause) => {
+            Self::ProviderInvalidStart(cause) | Self::ProviderFailureCause(Some(cause), _) => {
                 format!(" cause={cause}")
             }
             _ => StorageCause::field(self.cause()),
         }
     }
-    /// Why the provider host did not start, where that is this failure.
-    pub(crate) const fn start_cause(self) -> Option<&'static str> {
+    pub(crate) const fn provider_reason(self) -> ProviderReason {
         match self {
-            Self::ProviderInvalidStart(cause) | Self::ProviderFailureStart(cause) => Some(cause),
+            Self::ProviderFailureCause(_, reason) => reason,
+            _ => ProviderReason::Other,
+        }
+    }
+
+    /// The closed code of why the provider failed, where it is known.
+    pub(crate) const fn provider_cause(self) -> Option<&'static str> {
+        match self {
+            Self::ProviderInvalidStart(cause) | Self::ProviderFailureCause(Some(cause), _) => {
+                Some(cause)
+            }
             _ => None,
         }
     }
@@ -360,6 +413,8 @@ pub enum StorageCause {
     NotFound,
     PermissionDenied,
     Unauthenticated,
+    /// The store does not implement a conditional PUT.
+    NotImplemented,
     Unavailable,
     /// The writer's local scratch space (`TMPDIR`) could not be used.
     Scratch,
@@ -372,6 +427,7 @@ impl StorageCause {
             Self::NotFound => "not_found",
             Self::PermissionDenied => "permission_denied",
             Self::Unauthenticated => "unauthenticated",
+            Self::NotImplemented => "not_implemented",
             Self::Unavailable => "storage_unavailable",
             Self::Scratch => "scratch",
         }

@@ -72,3 +72,11 @@ requests = false
 [[expect]]
 match = '^copy \| report\[0\]: \{"bytes": \d+, (.*), "seconds": [\d.e-]+\} -> \{"bytes": \d+, \1, "seconds": [\d.e-]+\}$'
 why = "the bytes of the source's files vary between runs; every other field but the duration is equal"
+
+[[expect]]
+match = '^setup: namespace create \| (request PUT (already_exists|precondition) identity/1-\{hex\}\.json: 0 -> 1|requests by kind PUT identity: 1 -> 3)$'
+why = "creating a namespace on S3 puts its identity twice more, to prove that the store honors If-None-Match and If-Match"
+
+[[expect]]
+match = '^copy \| (request PUT (already_exists|precondition) \{unresolved\}: 0 -> 1|requests by kind PUT \{unresolved\}: 3 -> 5)$'
+why = "a copy to S3 puts its claim twice more, to prove that the store honors If-None-Match and If-Match"

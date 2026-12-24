@@ -160,10 +160,6 @@
       "shard": 3,
       "seconds": 7.9
     },
-    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_a_later_request_is_checked_against_the_schema_an_earlier_one_adds_on_storage": {
-      "shard": 2,
-      "seconds": 7.7
-    },
     "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_a_later_request_on_the_same_documents_is_published_after_an_earlier_one_on_storage": {
       "shard": 2,
       "seconds": 10.1
@@ -172,9 +168,17 @@
       "shard": 2,
       "seconds": 5.8
     },
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_checks_the_schema_without_an_unfinished_upload_on_storage": {
+      "shard": 2,
+      "seconds": 7.7
+    },
     "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_commits_disjoint_writes_of_a_publication_together_on_storage": {
       "shard": 3,
       "seconds": 5.1
+    },
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_completes_writes_during_uploads_on_storage": {
+      "shard": 2,
+      "seconds": 5.0
     },
     "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_concurrent_requests_inferring_attributes_both_succeed_on_storage": {
       "shard": 2,
@@ -1258,6 +1262,14 @@
       "shard": 3,
       "seconds": 11.1
     },
+    "full:fyrr:test:integration/dense_path::incremental::rights::incremental_a_published_fixed_reader_list_holds_until_it_is_replaced_on_storage": {
+      "shard": 5,
+      "seconds": 25.4
+    },
+    "full:fyrr:test:integration/dense_path::incremental::rights::incremental_a_source_switched_to_sync_is_read_by_whom_its_permissions_name_on_storage": {
+      "shard": 4,
+      "seconds": 34.0
+    },
     "full:fyrr:test:integration/dense_path::incremental::rights::incremental_a_removal_after_cleanup_publishes_on_storage": {
       "shard": 2,
       "seconds": 8.4
@@ -1265,6 +1277,10 @@
     "full:fyrr:test:integration/dense_path::incremental::rights::incremental_a_same_revision_restores_rights_narrowed_by_content_on_storage": {
       "shard": 3,
       "seconds": 10.0
+    },
+    "full:fyrr:test:integration/dense_path::incremental::rights::incremental_a_service_never_publishes_over_newer_rights_of_its_file_on_storage": {
+      "shard": 2,
+      "seconds": 18.5
     },
     "full:fyrr:test:integration/dense_path::incremental::rights::incremental_content_only_provider_empty_readers_narrow_to_nobody_on_storage": {
       "shard": 4,

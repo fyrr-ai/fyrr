@@ -273,6 +273,8 @@ struct Job {
     /// scheduler clears it when it takes the job, the caller when it answers
     /// a job whose deadline passed or that it left before that.
     queued: Arc<std::sync::atomic::AtomicBool>,
+    /// The search that runs while a strong read waits in the scheduler.
+    early: Option<scheduler::EarlySearch>,
 }
 #[cfg(test)]
 pub(crate) struct TestJob(Job);
@@ -314,6 +316,7 @@ impl McpService {
             prewarm,
             publication: Arc::new(tokio::sync::RwLock::new(crate::readiness::Readiness {
                 ready: true,
+                vectorless: false,
                 state: crate::generation::GenerationState::WarmReady,
                 publication_id: String::new(),
                 io: Default::default(),
@@ -542,6 +545,7 @@ pub(crate) async fn cache_test_enqueue_for(
             response_claims,
             strong: false,
             queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            early: None,
             timing: RequestTiming {
                 arrived: now,
                 deadline: now + within,

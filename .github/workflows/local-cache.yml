@@ -1,0 +1,124 @@
+name: local-cache
+
+on:
+  pull_request:
+    paths:
+      - "examples/local-cache/**"
+      - "examples/quickstart/handbook/**"
+      - ".github/workflows/local-cache.yml"
+  workflow_dispatch:
+  # release.yml publishes with GITHUB_TOKEN, so a release event won't start another workflow.
+  # Use only the tag from that run. Never check out its head or download its artifacts.
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  search:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # On workflow_run this is the published example on the default branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /examples/local-cache/compose.yaml
+            /examples/quickstart/handbook/
+
+      - name: Copy only the Compose file and sample notes
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          dir="$RUNNER_TEMP/local-cache"
+          mkdir "$dir"
+          cp examples/local-cache/compose.yaml "$dir/"
+          cp -R examples/quickstart/handbook "$dir/"
+          echo "FYRR_NOTES=$dir/handbook" > "$dir/.env"
+          if [[ "$EVENT" == workflow_run ]]; then
+            [[ "$TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]
+            echo "FYRR_IMAGE=ghcr.io/fyrr-ai/fyrr:${TAG#v}" >> "$dir/.env"
+          fi
+
+      - name: Start the cache and wait for a hit
+        working-directory: ${{ runner.temp }}/local-cache
+        timeout-minutes: 10
+        run: docker compose up --wait
+
+      - name: Search the handbook through the CLI and MCP stdio
+        working-directory: ${{ runner.temp }}/local-cache
+        timeout-minutes: 2
+        shell: python
+        run: |
+          import json
+          import re
+          import subprocess
+
+          reader = ["docker", "compose", "exec", "-T", "fyrr", "python3", "/cache", "reader"]
+          cases = [
+              ("Jak obnovím data ze zálohy?", ["backup.md"]),
+              ("Why did checkout releases move to Tuesday?", ["deploys.md", "discussion.md", "ticket.md"]),
+          ]
+
+          with subprocess.Popen(
+              [*reader, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+          ) as mcp:
+              def send(method, **fields):
+                  request = {"jsonrpc": "2.0", "method": method, **fields}
+                  print(json.dumps(request), file=mcp.stdin, flush=True)
+
+              def result(request_id):
+                  for line in mcp.stdout:
+                      reply = json.loads(line)
+                      if reply.get("id") == request_id:
+                          if "error" in reply or reply["result"].get("isError"):
+                              raise SystemExit(f"MCP request {request_id} failed: {reply}")
+                          return reply["result"]
+                  raise SystemExit(f"MCP closed before reply {request_id}")
+
+              send("initialize", id=1, params={
+                  "protocolVersion": "2025-11-25", "capabilities": {},
+                  "clientInfo": {"name": "local-cache", "version": "1"},
+              })
+              result(1)
+              send("notifications/initialized")
+
+              for request_id, (query, expected) in enumerate(cases, start=2):
+                  limit = len(expected)
+                  cli = json.loads(subprocess.check_output([*reader, "search", query, "--limit", str(limit)]))
+                  send("tools/call", id=request_id, params={
+                      "name": "search", "arguments": {"query": query, "limit": limit},
+                  })
+                  text = result(request_id)["content"][0]["text"]
+                  # The example uses compact MCP output, one numbered heading per hit.
+                  hits = {
+                      "CLI": sorted(hit["root_id"] for hit in cli["hits"]),
+                      "MCP": sorted(re.findall(r"^\[\d+\] (\S+)", text, re.MULTILINE)),
+                  }
+                  print(query, hits)
+                  if cli["metadata"]["degraded"] or "degraded:" in text:
+                      raise SystemExit(f"Degraded search for {query}")
+                  if any(ids != expected for ids in hits.values()):
+                      raise SystemExit(f"Expected {expected} on both readers")
+
+      - name: Show startup and search diagnostics
+        if: failure()
+        working-directory: ${{ runner.temp }}/local-cache
+        run: docker compose logs
+
+      - name: Remove the project and its volumes
+        if: always()
+        working-directory: ${{ runner.temp }}/local-cache
+        run: |
+          docker compose down -v
+          containers=$(docker compose ps -aq)
+          volumes=$(docker compose volumes -q)
+          [[ -z "$containers" && -z "$volumes" ]]

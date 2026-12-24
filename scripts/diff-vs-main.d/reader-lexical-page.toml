@@ -82,6 +82,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "rank a long Unicode BM25 page with content"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { query = "čaj med voda žluťoučký kůň úpěl běží řeka déšť čaj", retrieval = "lexical", limit = 2, fields = { scores = true }, output = "content", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
 name = "rank a tied BM25 page"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { query = "čaj", retrieval = "lexical", limit = 2, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
 snapshot = false

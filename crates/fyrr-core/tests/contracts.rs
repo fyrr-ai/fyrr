@@ -124,6 +124,42 @@ fn a_manifest_and_a_policy_hold_only_valid_attribute_schemas() {
 }
 
 #[test]
+fn vectorless_publications_require_explicit_null_and_their_own_major() {
+    fn check<T: Contract>(file: &str, version: &str) {
+        let mut document = common::read_json(file);
+        let mut next = with_version(&document, version);
+        assert!(parse::<T>(&next).is_err());
+        document["settings"]["embedding"] = Value::Null;
+        assert!(parse::<T>(&document).is_err());
+        next["settings"]["embedding"] = Value::Null;
+        if let Some(indexes) = next["indexes"].as_array_mut() {
+            assert!(parse::<T>(&with_version(&document, version)).is_err());
+            indexes.retain(|i| i["name"] != "vector_idx");
+        }
+        common::assert_valid(
+            &format!("schemas/{}-vectorless.schema.json", T::NAME),
+            &next,
+            file,
+        );
+        let stored = parse::<T>(&next).unwrap();
+        assert_eq!(
+            serde_json::to_value(stored).unwrap()["settings"].get("embedding"),
+            Some(&Value::Null)
+        );
+        next["settings"]["vectors"] = json!({"title_vector":{"dimensions":16}});
+        assert!(parse::<T>(&next).is_err());
+        next["settings"].as_object_mut().unwrap().remove("vectors");
+        next["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("embedding");
+        assert!(parse::<T>(&next).is_err());
+    }
+    check::<ContentManifest>("fixtures/contracts/content-manifest/manifest.json", "7.0");
+    check::<PolicyArtifact>("fixtures/contracts/policy-artifact/valid.json", "6.0");
+}
+
+#[test]
 fn manifest_comparison_ignores_only_the_built_indexes() {
     let manifest = parse::<ContentManifest>(&common::read_json(
         "fixtures/contracts/content-manifest/manifest.json",
@@ -140,7 +176,7 @@ fn manifest_comparison_ignores_only_the_built_indexes() {
     policy.namespace.fts_positions = !policy.namespace.fts_positions;
     assert!(!manifest.built_with(&policy));
     policy.namespace.fts_positions = manifest.settings.namespace.fts_positions;
-    policy.embedding.model.push('2');
+    policy.embedding.as_mut().unwrap().model.push('2');
     assert!(!manifest.built_with(&policy));
 }
 
@@ -532,7 +568,10 @@ fn add_future_fields(value: &mut Value) {
 
 /// A version whose major this build does not read.
 fn unread_major<T: Contract>() -> String {
-    format!("{}.0", T::VERSION.major + 1)
+    format!(
+        "{}.0",
+        T::VECTORLESS_VERSION.unwrap_or(T::VERSION).major + 1
+    )
 }
 
 fn unknown_major_rejected<T: Contract + std::fmt::Debug>() -> usize {

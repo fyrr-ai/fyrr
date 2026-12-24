@@ -2,62 +2,82 @@
 
 > **In short**
 >
-> - `fyrr reader serve` can serve many users over Streamable HTTP at `/mcp`;
->   each request carries the user's OIDC access token or an
->   [API key](#api-keys).
-> - With Keycloak it takes two Keycloak objects, about ten configuration
->   keys, a writer that pulls the users and a reader behind a TLS proxy.
-> - The [reference](#reference) at the end lists the exact token rules and
->   limits, also for identity providers other than Keycloak.
+> - One `fyrr reader serve` can answer many people and agents at one URL. Each request says
+>   who is asking, and fyrr shows only what they may read.
+> - **Agents** use an [API key](#api-keys). You need no identity provider for that.
+> - **People** sign in at your identity provider. With Keycloak, follow
+>   [the six steps](#sign-in-with-keycloak).
+> - The [reference](#reference) at the end has the exact rules for tokens, also for other
+>   identity providers.
 
-## What you get
+## Choose between keys and sign-in
 
-- Every user connects their own MCP client to one URL and signs in with the
-  identity [provider](architecture.md#terms); fyrr serves each of them only what they may read.
-- Users, groups and deactivations come from the directory on a schedule; a
-  deactivated user is refused at the next published pull.
-- One reader process serves everyone; readers and writers share only S3.
+| | API key | Sign-in (OIDC) |
+| --- | --- | --- |
+| Made for | Agents and services: one key for each role | People: everybody with their own rights |
+| You need | Nothing else | An identity provider, and a [directory](identity.md#identitydirectory) of its people |
+| What the caller may read | The `readers` that you write down for the key | What the person, their groups and their accounts at the sources may read |
+| Access ends | When you [revoke the key](#revoke-a-key) | When the person is disabled in the directory, and fyrr has read it again |
 
-The rules behind it (subjects, reader tokens, the canonical directory) are
-in the [security model](security.md).
+You can use both at the same time. A bearer that starts with `fyrr_key_` is an API key, and
+everything else is an access token.
+
+Readers and writers share only the storage. The [security model](security.md) explains the
+rules behind all this.
 
 ## API keys
 
-An API key needs no identity provider: it is a secret you issue to an agent
-role, with the reader tokens that role may read. Use one key per role.
+A key is a secret that you give to one agent role, with the reader tokens that this role may
+use.
 
-1. Generate the secret and keep it in your secret store:
+1. **Create the secret**, and keep it in your secret store:
 
    ```sh
    echo "fyrr_key_$(openssl rand -hex 32)"
    ```
 
-2. On every host that publishes identity (each `writer serve` and scheduled
-   `writer commit`), export the secret as an environment variable and add the
-   key to the [configuration file](identity.md#identityapi_keys):
+2. **Declare the key** in the [configuration](identity.md#identityapi_keys):
 
    ```toml
    [[identity.api_keys]]
-   name = "bugfix-agents"                    # unique ID
+   name = "bugfix-agents"                    # your name for it
    key = { env = "FYRR_API_KEY_BUGFIX" }
-   readers = ["grp:engineering"]             # as identity.stdio_readers
+   readers = ["grp:engineering"]             # what it may read
 
    [reader.http]
    listen = "127.0.0.1:8080"
    public_url = "https://fyrr.example.com/mcp"
    ```
 
-3. Publish with `fyrr writer commit` (or let `writer serve` do it), then
-   publish the keys with `fyrr writer keys` (a required step: readers refuse
-   every API key until it has run), and start
-   `fyrr reader serve` behind a TLS-terminating proxy as in
-   [step 3](#3-start-the-writer-and-the-reader). The reader needs the
-   namespace `hashing_key`, but no key's secret variable; on a reader host,
-   `fyrr config check` reports those variables as absent unless you run it
-   with `--no-env`. Without TLS the secret crosses the network in clear text:
-   do not expose the listener directly.
+   Set `FYRR_API_KEY_BUGFIX` wherever you run `fyrr writer serve`, `fyrr writer commit`,
+   `fyrr writer keys` or `fyrr writer sync --directory`. A changed directory also
+   republishes what keys may read.
 
-4. Connect a client with the secret in its environment:
+3. **Publish the key.** If `fyrr writer serve` already runs, restart it first: it reads the
+   file only when it starts. Then run both commands:
+
+   ```sh
+   fyrr writer commit     # what the key may read in this namespace
+   fyrr writer keys       # which keys exist in the whole deployment
+   ```
+
+   **`fyrr writer keys` replaces the whole set.** A key that is missing from this file stops
+   working, also one for another namespace. A running reader accepts a new key after its next
+   version check.
+
+4. **Start the reader** behind a proxy that terminates TLS, as in
+   [step 3 below](#3-start-the-writer-and-the-reader). Its file needs
+   `identity.hashing_key` and at least one `[[identity.api_keys]]` block. Without a block,
+   a private reader with OIDC rejects API keys with `401`. With neither keys nor OIDC,
+   a private reader refuses to start.
+
+   A reader does not need the secrets of the keys. So check its file with
+   `fyrr config check --no-env`, which does not look at variables. It does need the variable
+   of `identity.hashing_key`: without it, the reader does not start.
+
+   **Never expose the listener without TLS.** The secret would cross the network in clear text.
+
+5. **Connect a client** that has the secret in its environment:
 
    ```sh
    claude mcp add --transport http fyrr https://fyrr.example.com/mcp \
@@ -66,65 +86,84 @@ role, with the reader tokens that role may read. Use one key per role.
      --bearer-token-env-var FYRR_API_KEY_BUGFIX
    ```
 
-   The single quotes keep the literal `${FYRR_API_KEY_BUGFIX}` in what Claude
-   Code stores (`~/.claude.json` at the default scope, `.mcp.json` with
-   `--scope project`) and it expands the variable when it connects; the
-   shell must not expand it.
+   Keep the single quotes. Claude Code then stores the name of the variable instead of the
+   secret, and reads the variable when it connects. It stores it in `~/.claude.json`, or in
+   `.mcp.json` with `--scope project`.
 
-To revoke a key:
+A key can do more than read: see [roles](identity.md#roles).
 
-1. Remove it from the configuration on every host that publishes identity.
-2. Restart every running `writer serve` there, and let scheduled `writer
-   commit` jobs pick up the file. A running `writer serve` keeps the
-   configuration it started with and republishes a removed key at its next
-   commit.
-3. Publish: run `fyrr writer keys`, which is what readers check first, and
-   `fyrr writer commit` (or wait for the restarted service's next commit,
-   after `writer.commit.coalescing_timer`, default 60 s, unless
-   `writer.serve.committer = false`) to drop the key's grants. A commit
-   rebuilds the identity from the configuration even when no content changed.
-4. Send `POST /admin/refresh` to each reader; without that, a reader refuses
-   the key within two `reader.version_check_interval`s of `writer keys`.
+### Revoke a key
 
-[Identity](identity.md#identityapi_keys) describes the roles and the
-namespace prefix a key can carry.
+1. Remove the key from the configuration on every host that publishes.
+2. End the key, with all its roles:
 
-A reader that holds a usable head and identity answers an unknown, malformed
-or removed key with `401`, and without OIDC the challenge is a bare
-`WWW-Authenticate: Bearer`. When the reader cannot read the head or the
-identity, every caller gets `503 authorization_unavailable`. A key with a
-missing or malformed secret is left out of the identity by `writer commit`,
-which publishes the other keys as usual, and fails `writer keys`. See [security](security.md#api-keys) for
-what a key grants.
+   ```sh
+   fyrr writer keys
+   ```
 
-With `[identity.oidc]` as well, the reader accepts both: a bearer that
-starts with `fyrr_key_` is an API key, anything else an OIDC access token.
-A reader takes the key path only when its own configuration declares at least
-one `[[identity.api_keys]]`; otherwise a `fyrr_key_` bearer is an OIDC token
-and is refused as one.
+   **A commit alone is not enough.** The key could no longer read, but it could still write,
+   list and delete as far as its roles allow.
+3. Let every reader check at once: send it `SIGHUP`, or call
+   [`POST /admin/refresh`](#http-boundary) if you set `reader.http.operator_credential`.
+   Without this, a reader refuses the key at the latest two `reader.version_check_interval`
+   after `writer keys`, 60 seconds by default.
+4. Restart every `fyrr writer serve`, then run `fyrr writer commit`. This removes the
+   `readers` of the key from the namespace.
 
-## 1. Prepare Keycloak
+**If you only change the `readers` of a key,** step 4 is what counts, the restart included.
 
-In the realm your users sign in to, create two objects:
+### If a key does not work
 
-1. **A directory client, `fyrr-directory`.** A confidential OpenID Connect
-   client with *Client authentication* on and *Service accounts roles*
-   enabled (no other flows). Under *Service account roles*, assign the
-   `view-users` role of the `realm-management` client. Copy its client
-   secret from *Credentials*.
-2. **A client scope, `fyrr:read`.** OpenID Connect, *Include in token
-   scope* on. Under *Mappers*, add an *Audience* mapper with *Included
-   Custom Audience* `fyrr` and *Add to access token* on. Then open the
-   client your users sign in with (the one their MCP client uses) and add
-   `fyrr:read` under *Client scopes* as a **Default** scope. Its access tokens then carry `fyrr` in `aud` and
-   `fyrr:read` in `scope`; other audiences, such as `account`, may stay.
+| Answer | What it means | What to do |
+| --- | --- | --- |
+| `401 unauthorized` | The key is unknown, malformed or removed, or this namespace does not know it | Set the key's variable, run `fyrr writer commit` and `fyrr writer keys`, and compare the secret. Over the JSON API, also check the [name of the namespace](http-api.md#namespaces-that-do-not-exist) |
+| The same, for every key | The reader has another `identity.hashing_key` than the writer | Use the same value on both |
+| `403 forbidden` | The key lacks the role, or its prefix excludes the namespace | Change the [key](identity.md#roles) and publish it again |
+| `503 storage_unavailable` | The reader cannot read storage, the namespace, or the published keys (`fyrr writer keys` never ran) | Check storage access and the namespace, run `fyrr writer keys`, and check that the reader may read `api-keys.json` |
+| `503 authorization_unavailable`, for every caller | The reader cannot verify the published identity | Check that the published policy and identity are intact |
+| The same, for one key | The key holds more reader tokens than `max_tokens_per_user` allows | Give it fewer `readers`, or raise the [limit](identity.md#identity) on the reader |
+| `429 rate_limited` | The key sent more requests in a minute than `user_requests_per_minute` allows, 120 by default | Raise it in [`[reader.http]`](reader-writer.md#request-limits), or give each agent role its own key |
+| A search finds nothing | The `readers` of the key may read no document that matches | Compare them with the `readers` of the [source](connectors/access.md) |
 
-Users need an e-mail address that Keycloak marks as verified, in one of your
+**A commit does not fail on a missing variable.** It leaves the key out and publishes the
+rest, so that key gets `401`. It warns on stderr and lists the key in `api_keys_left_out`.
+`fyrr config check` finds the variable before.
+
+## Sign-in with Keycloak
+
+You create three objects in Keycloak and write about ten lines of configuration. A writer
+reads the people, and a reader answers them behind a TLS proxy. Every user then connects
+their own MCP client to one URL. People, groups and disabled accounts follow Keycloak on a
+schedule.
+
+### 1. Prepare Keycloak
+
+In the realm where your users sign in, create:
+
+1. **A client for the directory, `fyrr-directory`.** fyrr reads the people and groups with
+   it. A confidential OpenID Connect client with *Client authentication* on and only
+   *Service accounts roles* enabled. Under *Service account roles*, give it the role
+   `view-users` of the client `realm-management`. Copy its secret from *Credentials*.
+2. **A client scope, `fyrr:read`.** It marks the tokens that are meant for fyrr. Type OpenID
+   Connect, with *Include in token scope* on. Under *Mappers*, add an *Audience* mapper with
+   *Included Custom Audience* `fyrr` and *Add to access token* on.
+3. **A client for signing in, `fyrr-mcp`.** The MCP clients of your users sign them in
+   with it. A public OpenID Connect client with *Client authentication* off, only
+   *Standard flow* enabled, and PKCE with `S256`.
+   - *Valid redirect URIs*: `http://localhost/callback` for Claude Code, and
+     `http://127.0.0.1/callback/*` for Codex. Keycloak accepts every port for these two hosts.
+     Add the address of any other client that your users have.
+   - *Client scopes*: add `fyrr:read` as a **Default** scope.
+
+Access tokens then carry `fyrr` in `aud` and `fyrr:read` in `scope`. Other audiences, such as
+`account`, may stay.
+
+**Every user needs an e-mail address** that Keycloak marks as verified, in one of your
 corporate domains.
 
-## 2. Configure fyrr
+### 2. Configure fyrr
 
-Add these keys to the [configuration file](configuration.md):
+Add this to the [configuration](configuration.md):
 
 ```toml
 [identity]
@@ -147,40 +186,40 @@ listen = "127.0.0.1:8080"
 public_url = "https://fyrr.example.com/mcp"
 ```
 
-Nothing else is needed: the token issuer defaults to the realm
-(`https://sso.example.com/realms/acme`), the Keycloak token profile is on
-and the keys come from the realm's `protocol/openid-connect/certs`, all from
-this file, never from a token. Then check the file:
+fyrr derives the rest: the issuer is the realm (`https://sso.example.com/realms/acme`), the
+signing keys come from its `protocol/openid-connect/certs`, and tokens in the form of Keycloak
+are accepted. Check the file and look at the derived values:
 
 ```sh
 fyrr config check
-fyrr config show | grep identity.oidc    # the derived issuer and key URL
+fyrr config show | grep identity.oidc
 ```
 
-## 3. Start the writer and the reader
+**Rate limits (needs v0.3.0).** By default, each person can send 120 requests
+a minute and one reader accepts 1,200 in all. Only set `group_requests_per_minute`
+if members should share a limit. It applies to every published group, even a
+whole company. Earlier versions default to 120 per group. See
+[request limits](reader-writer.md#request-limits).
+
+### 3. Start the writer and the reader
+
+**The writer** creates the namespace once, then keeps running. It reads the sources and the
+directory on schedule. [Scheduling](deployment.md#scheduling) shows cron instead:
 
 ```sh
-fyrr writer namespace create      # once
-fyrr writer serve                 # keeps running: sources and the directory on schedule
+fyrr writer namespace create
+fyrr writer serve
 ```
 
-`writer serve` pulls the directory every `identity.directory.sync_interval`
-(15 minutes) and publishes changes by the next successful pull and commit;
-a membership change made during a pull may wait for the following pull.
-Document writes can finish during a Keycloak read. The directory then
-publishes after any write group in progress. A stop
-of `writer serve` ends a Keycloak pull's reads and releases the namespace lease;
-a snapshot file being read is read to its end first, and a publication under
-way is finished, before the service exits.
-[Scheduling](deployment.md#scheduling) shows the cron alternative. Every enabled
-user with a verified e-mail in `verified_domains` that no other enabled user has
-verified becomes a [canonical user](architecture.md#terms).
+It reads Keycloak every `identity.directory.sync_interval` (15 minutes) and publishes what
+changed. A user is known to fyrr when their account is enabled and their verified address is in
+`verified_domains`. [Who gets in](identity.md#keycloak) has the exceptions.
 
-Start the reader on the reader host, behind a TLS-terminating proxy that
-keeps the public `Host` header:
+**The reader** runs on its host behind a proxy that terminates TLS and passes the public `Host`
+header:
 
 ```sh
-fyrr reader serve                 # plain HTTP on reader.http.listen
+fyrr reader serve
 ```
 
 ```nginx
@@ -197,13 +236,18 @@ server {
 }
 ```
 
-Clients must not reach the listener directly.
+The listener speaks plain HTTP. Clients must not reach it directly.
 
-## 4. Grant access
+### 4. Grant access
 
-Each canonical user holds the reader token `usr:<lower-cased e-mail>` and
-`grp:keycloak:<group ID>` for each Keycloak group they belong to (the group
-ID is the UUID in the group's Keycloak URL). List them in a fixed source:
+Signed-in users see nothing until a source lets them. Each user holds two kinds of
+[reader tokens](identity.md#reader-tokens):
+
+- `usr:` and their e-mail address in lower case
+- `grp:keycloak:` and the group ID, for each of their groups. The ID is the UUID in the address
+  bar when you open the group in Keycloak.
+
+**A source with fixed readers** lists them:
 
 ```toml
 [[sources]]
@@ -211,74 +255,39 @@ id = "handbook"
 type = "local-files"
 permissions = "fixed"
 readers = ["grp:keycloak:11111111-2222-3333-4444-555555555555", "usr:ada@example.com"]
+
 [sources.scope]
 paths = ["/srv/handbook"]
 ```
 
-`permissions = "sync"` sources link their accounts to canonical users by
-verified corporate e-mail: Google Drive (its Workspace domain), Slack and
-Jira Cloud do this without extra work (Slack and Jira Cloud use `verified_domains`
-unless their `corporate_domains` is set). GitHub, Notion, local Linux
-accounts, [Jira Data Center profiles](connectors/jira-dc.md#synchronized-access),
-[Confluence Data Center profiles](connectors/confluence-dc.md#synchronized-access),
-[Asana profiles](connectors/asana.md#synchronized-access),
-[Airtable profiles](connectors/airtable.md#synchronized-access),
-[BookStack profiles](connectors/bookstack.md#synchronized-access),
-[PostgreSQL profiles](connectors/postgresql.md#synchronized-access),
-[Box profiles](connectors/box.md#synchronized-access),
-[OneDrive profiles](connectors/onedrive.md#delegated-access-checks),
-[Microsoft Teams profiles](connectors/teams.md#delegated-access-checks),
-[SharePoint profiles](connectors/sharepoint.md#delegated-access-checks),
-[Outlook profiles](connectors/outlook.md#synchronized-access),
-[Outlook Calendar profiles](connectors/outlook-calendar.md#synchronized-access),
-[OneNote profiles](connectors/onenote.md#synchronized-access),
-[ClickUp profiles](connectors/clickup.md#synchronized-access),
-[Trello profiles](connectors/trello.md#synchronized-access),
-[Coda profiles](connectors/coda.md#synchronized-access),
-[Dropbox profiles](connectors/dropbox.md#synchronized-access),
-[Nextcloud profiles](connectors/nextcloud.md#synchronized-access),
-[Google Cloud Storage profiles](connectors/gcs.md#synchronized-access),
-[Azure Blob Storage profiles](connectors/azure-blob.md#synchronized-access),
-[GitBook profiles](connectors/gitbook.md#synchronized-access),
-[Google Calendar profiles](connectors/google-calendar.md#synchronized-access),
-[Google Chat profiles](connectors/google-chat.md#synchronized-access),
-[Azure DevOps profiles](connectors/azure-devops.md#synchronized-access),
-[Bitbucket Cloud profiles](connectors/bitbucket.md#synchronized-access),
-[Guru profiles](connectors/guru.md#synchronized-access),
-[Miro profiles](connectors/miro.md#synchronized-access),
-[Zoom profiles](connectors/zoom.md#synchronized-access),
-[ServiceNow profiles](connectors/servicenow.md#synchronized-access),
-[Snowflake profiles](connectors/snowflake.md#synchronized-access),
-[Zendesk profiles and public principal](connectors/zendesk.md#synchronized-access),
-[S3 profiles](connectors/s3.md#synchronized-access),
-[SMB profiles](connectors/smb.md#synchronized-access),
-[Salesforce profiles](connectors/salesforce.md#synchronized-access),
-[IMAP profiles](connectors/imap.md#synchronized-access),
-[Dynamics 365 profiles](connectors/dynamics-365.md#synchronized-access),
-[HubSpot profiles](connectors/hubspot.md#synchronized-access),
-[Gmail profiles](connectors/gmail.md#synchronized-access),
-[Linear profiles](connectors/linear.md#synchronized-access),
-[monday.com profiles](connectors/monday.md#synchronized-access),
-[YouTrack profiles](connectors/youtrack.md#synchronized-access),
-[GitLab accounts](connectors/gitlab.md#readers-and-visibility),
-[Web public principal](connectors/web.md#synchronized-access),
-[Discourse public principal](connectors/discourse.md#synchronized-access),
-[MediaWiki public principal](connectors/mediawiki.md#synchronized-access),
-[RSS and Atom public principal](connectors/rss.md#synchronized-access),
-[Discord accounts](connectors/discord.md#synchronized-readers),
-[Zulip subscribers](connectors/zulip.md#channel-membership),
-[Intercom profiles](connectors/intercom.md#synchronized-access),
-[Outline accounts](connectors/outline.md#readers-and-visibility)
-and [Confluence Cloud accounts](connectors/confluence.md#page-permissions)
-need explicit links in a directory snapshot. With HTTP users alone, use
-`permissions = "fixed"` for these providers.
+Restart `fyrr writer serve` after you add a source or change its `readers`. It then reads and
+publishes the source on schedule. To do it at once, run
+`fyrr writer sync handbook && fyrr writer commit`.
 
-## 5. Connect an MCP client
+**A synchronized source** must know which account belongs to which user:
 
-Point the client at `https://fyrr.example.com/mcp`. Clients that discover
-OAuth settings read the issuer and scope from
-`/.well-known/oauth-protected-resource`; a 401 carries the same pointer in
-`WWW-Authenticate`. To check by hand with a user's access token:
+- **Google Drive, Slack and Jira Cloud** find out by verified corporate e-mail. You do nothing.
+  Slack and Jira Cloud use `verified_domains`, unless you set their `corporate_domains`. Google
+  Drive uses its Workspace domain.
+- **Every other connector** needs [links between accounts and
+  people](connectors/access.md#connect-accounts-to-people). Keycloak does not provide
+  them, so use `permissions = "fixed"` for these sources.
+
+### 5. Connect an MCP client
+
+Each user adds the reader with the client `fyrr-mcp` from step 1, then signs in:
+
+```sh
+claude mcp add --scope user --transport http --client-id fyrr-mcp fyrr https://fyrr.example.com/mcp
+codex mcp add fyrr --url https://fyrr.example.com/mcp --oauth-client-id fyrr-mcp
+```
+
+The ID is needed because Keycloak, as it is installed, does not let unknown clients
+register themselves. The client finds the issuer and the scope on its own, at
+`/.well-known/oauth-protected-resource`. The `WWW-Authenticate` header of a `401` points
+there too. [Connect an agent](connect.md) has the next steps and other clients.
+
+To test without a client, send a search with the access token of a user:
 
 ```sh
 curl https://fyrr.example.com/mcp \
@@ -289,122 +298,124 @@ curl https://fyrr.example.com/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"backup"}}}'
 ```
 
-## 6. Troubleshooting
+### 6. Troubleshooting
 
-| Symptom | Cause and fix |
-| --- | --- |
-| `401 unauthorized` | The token failed a [token rule](#tokens): usually the audience (`fyrr:read` is not a default scope of the sign-in client, or its Audience mapper does not add `fyrr` to the access token), an expired token, or a token from another realm. Decode it and compare `iss`, `aud`, `scope` and `typ`. |
-| `503 authorization_unavailable` | The token is valid but its subject is not bound: the user is not yet in a published directory pull, is disabled, has no verified e-mail in `verified_domains`, or another enabled account has verified the same e-mail. It also means the keys could not be fetched. Check `fyrr writer status`. |
-| A user is missing although the e-mail looks right | Keycloak does not mark it verified. Users federated from LDAP need *Trust Email* on the LDAP provider, or a verified flag set by an administrator. |
-| A user from LDAP gets `503 authorization_unavailable` although Keycloak lists them | Keycloak lists the user but cannot store them, for example because two people in LDAP have the same e-mail, or one has the e-mail of a local account. While Keycloak fails to import one of them, others who are new in LDAP can be left out too. Give each their own address. A sign-in or *Sync all users* on the LDAP provider stores the others, and the next pull maps them. |
-| Two users with the same e-mail both get `503 authorization_unavailable` | The realm allows *Duplicate emails*, and an address that several enabled accounts have verified maps to none of them. Give each its own address: the next pull maps them. With all but one disabled that one can sign in again, but accounts of a source with this address link to nobody while a disabled account has it verified. |
-| `403 host_mismatch` | The proxy does not pass the public `Host`: set `proxy_set_header Host $host`. The reader logs `http refused code=host_mismatch`. |
-| `403 invalid_argument` | The request had an `Origin` header: browsers cannot call `/mcp` directly. |
-| `config check` reports `identity.oidc.issuer` | The configured issuer differs from the directory's; leave `issuer` out to take the directory's. |
+| What you see | Usual cause | What to do |
+| --- | --- | --- |
+| The client cannot sign in, or says that it cannot register | It does not name a client that Keycloak knows | Add the reader again with the client ID `fyrr-mcp` ([step 5](#5-connect-an-mcp-client)) |
+| Keycloak shows an error about `redirect_uri` | The address of this MCP client is not among the *Valid redirect URIs* of `fyrr-mcp` | Add it there. Codex prints its address when you add the reader |
+| `401 unauthorized` | The token breaks a [rule](#tokens): most often its audience or scope, or it expired or comes from another realm | Decode it and compare `iss`, `aud`, `scope` and `typ`. If `fyrr` is not in `aud`, check that `fyrr:read` is a *Default* scope of `fyrr-mcp` and that its *Audience* mapper adds to the access token |
+| `429 rate_limited` for many people | A shared allowance is exhausted | Check `limit=group` or `limit=reader` in the [reader log](reader-writer.md#request-limits) (needs v0.3.0) |
+| `503 authorization_unavailable` for one user | fyrr does not know the user yet, the account is disabled, or it has no verified address in `verified_domains` | Correct the account, then run `fyrr writer sync --directory`. `fyrr writer status` shows the published directory |
+| The same for two users with one address | The realm allows *Duplicate emails*. An address that several enabled accounts have verified belongs to nobody | Give each account its own address. Disabling the others lets the last one sign in, but does not link its accounts at the sources |
+| The same for a user from LDAP whose address looks right | Keycloak does not mark the address as verified | Turn on *Trust Email* for the LDAP provider, or let an administrator mark it |
+| The same for a user from LDAP whom Keycloak lists | Keycloak cannot store the user, for example because two people in LDAP have one address, or a local account has it. While one import fails, other new people from LDAP can be missing too | Give each their own address. A sign-in or *Sync all users* on the LDAP provider stores the others, and the next read finds them |
+| `503 authorization_unavailable` for everybody | The reader could not fetch the signing keys | Check that the reader reaches `identity.oidc.jwks_url` |
+| `403 host_mismatch`, and `http refused code=host_mismatch` in the reader's log | The proxy does not pass the public `Host` | Set `proxy_set_header Host $host` |
+| `403 invalid_argument` | The request has an `Origin` header | Do not call `/mcp` from a web page. The reader refuses all browsers |
+| `config check` names `identity.oidc.issuer` | It differs from the issuer of the directory | Leave `issuer` out. fyrr then takes the one of the directory |
 
 ## Reference
 
 ### Tokens
 
-A request is served only when every rule holds. Invalid tokens receive
-`401 unauthorized` with a `WWW-Authenticate` header; unavailable keys or
-subject bindings return `503 authorization_unavailable`.
+fyrr serves a request with an access token only if all of this holds:
 
-- At most 16 KiB, signed with RS256 by a key from `identity.oidc.jwks_url`
-  whose `kid` is in the header. The key URL is pinned by the operator;
-  header fields such as `jku` are ignored.
-- Header `typ` is `at+jwt` (RFC 9068), or `JWT` with claim `typ = "Bearer"`
-  when `identity.oidc.keycloak = true`.
-- `iss` equals `identity.oidc.issuer`; `aud`, a string or an array,
-  contains `identity.oidc.audience`; the space-separated `scope` contains
-  `identity.oidc.scope` (`fyrr:read`).
-- `exp` is in the future and `nbf`, when present, in the past, with no
-  leeway; `sub` has 1–512 bytes.
-- The subject (`iss` and `sub`) must be bound to an active canonical user in
-  the published identity, or the request gets `503
-  authorization_unavailable`.
+| Part of the token | Rule |
+| --- | --- |
+| Size | At most 16 KiB |
+| Signature | RS256, by a key from `identity.oidc.jwks_url` whose `kid` is in the header. fyrr ignores header fields that name another key, such as `jku` |
+| `typ` in the header | `at+jwt` (RFC 9068). With `identity.oidc.keycloak = true`: `JWT`, and a claim `typ` of `Bearer` |
+| `iss` | Exactly `identity.oidc.issuer` |
+| `aud` | A string or an array that contains `identity.oidc.audience` |
+| `scope` | Separated by spaces, and contains `identity.oidc.scope` (`fyrr:read`) |
+| `exp`, `nbf` | `exp` is in the future. `nbf`, if there, is not. No tolerance |
+| `sub` | 1–512 bytes |
 
-### Keys
+A token that breaks a rule gets `401 unauthorized` with a `WWW-Authenticate` header. If the
+token is valid, but its `iss` and `sub` name no active person in the published directory, the
+answer is `503 authorization_unavailable`.
 
-The JWKS document may hold at most 16 keys in at most 256 KiB. The reader
-fetches it without redirects within 3 seconds, at most every 5 seconds (also on
-an unknown `kid`), and trusts it for 5 minutes. A fetch fails, and the previous
-set stays trusted until 5 minutes after its own fetch, when the document breaks
-these limits, when a key has no `kid`, an empty one, one over 128 bytes or one
-that another key has, or when no key is an RSA key with exponent 65537
-(`AQAB`), an `n` of 342 to 683 base64url characters (2048 to 4096 bits) and
-`alg`, `use` and `key_ops`, where present, of `RS256`, `sig` and a list holding
+### Signing keys
+
+The reader fetches the keys (JWKS) from `identity.oidc.jwks_url`:
+
+- **How often:** when a request needs them, at most once every 5 seconds. A token with an
+  unknown `kid` also makes it fetch them.
+- **How long it trusts them:** for 5 minutes after a successful fetch. So a key that you
+  withdraw can still be accepted for up to 5 minutes.
+- **Limits:** 16 keys, 256 KiB, 3 seconds. Redirects are not followed.
+
+**What a key must look like:** RSA with exponent 65537 (`AQAB`) and 2048 to 4096 bits, and
+a `kid` of its own in printable ASCII without spaces, at most 128 bytes. `alg`, `use` and
+`key_ops` may be missing. If they are there, they must be `RS256`, `sig` and a list with
 `verify`.
 
-A set that passes is trusted as a whole. Within it, a key can verify tokens
-only when it meets those conditions on type, exponent, `n` and metadata
-itself, its `kid` is printable ASCII without spaces, and its `n` decodes as
-unpadded base64url to an odd modulus of 2048 to 4096 bits without leading zero
-bytes; any other key is unusable, and a token naming it gets `401`. The reader
-decodes each key once, when it fetches the set. Without trusted keys, or while
-the trusted set holds no key that can verify tokens, `/readyz` and every
-request whose token passes the header checks get `503
-authorization_unavailable`; a token with a malformed header gets `401` before
-the keys are consulted. While a fresh set holds no usable key, `/readyz`
-fetches nothing until the set is 5 minutes old, so behind a load balancer that
-follows the probe a corrected set is picked up within 5 minutes; a request
-with an unknown `kid` triggers a fetch at admission after the body arrives,
-at most every 5 seconds.
+- **The whole set is refused** when one of these holds. The previous set then stays trusted
+  until its 5 minutes are over.
+  - The set breaks a limit.
+  - A `kid` is missing, empty, too long or used twice.
+  - No key in it is usable by type, exponent, length (`n` of 342 to 683 base64url characters)
+    and metadata.
+- **A single key that is not usable** does not spoil the others. A token that names it gets
+  `401`.
+- **While a fetch runs,** requests go on with the current keys. Once these are older than 5
+  minutes, requests wait for the fetch, within their deadline. If it fails, they are refused.
+- **Without a usable key,** `/readyz` and every token whose header is well formed get
+  `503 authorization_unavailable`. A malformed header gets `401`.
+- **After you correct the set,** the reader finds it at the next request once its keys are 5
+  minutes old. A health check of `/readyz` is such a request. One with an unknown `kid` makes
+  it look sooner.
 
 ### HTTP boundary
 
-- The `Host` header must equal the authority of `public_url` on every route
-  except `/readyz` (`403 host_mismatch`). Requests with an `Origin` header
-  are refused on every route.
-- Bodies are limited to 1 MiB, headers to 64 and 32 KiB, connections to 256
-  and a request to 301 seconds. Each canonical user and each group has
-  `user_requests_per_minute` and `group_requests_per_minute` (120); over
-  them, `429 rate_limited`.
-- On `/mcp` and the `/v1/` routes the reader checks the bearer before
-  reading the body. It returns `401` for a missing or malformed bearer,
-  an API key absent from a current local copy, or an OIDC token that fails
-  verification with a known, fresh signing key. This check uses only
-  in-memory data. A key published during upload can get one `401`.
-  If the reader lacks a current copy or the signing key ID is unknown,
-  the decision waits for admission. Once the body arrives, admission
-  checks the credentials again, including expiry and removal, and applies
-  the role, namespace, identity and rate checks. Any signing key refresh
-  uses the call's remaining deadline, measured from arrival.
-- `GET /readyz` is 200 when the reader can serve, else 503. It reads no
-  storage: it answers from the head the last version check read, and is 503
-  once a check fails or that head is two check intervals old. When API keys
-  are the sole configured authentication method (no OIDC), `/readyz` also
-  requires a fresh in-memory copy of `api-keys.json` and answers `503
-  authorization_unavailable` without one. With the public
-  `Host` the body names the serving publication; with any other `Host`, as
-  health probes send it, the body is empty. Until the namespace has a first
-  content publication, the reader answers every request, `/readyz` included,
-  `503 {"error":"publication_unavailable"}` under any `Host`, and opens the
-  namespace again at every version check.
-- `POST /admin/refresh` forces a head check, at most every 5 seconds
-  (`429` with `Retry-After: 5` before that), with
-  `Authorization: Bearer` and the value of `reader.http.operator_credential`;
-  without that key the route does not exist (404). Readers pick up new
-  versions on their own every `reader.version_check_interval`.
-- `POST /v1/namespaces/{namespace}/query` and `.../fetch` are the
-  [HTTP JSON API](http-api.md) for `search` and `fetch`; they pass the same
-  checks as `/mcp` and serve the namespace the path names.
+What the reader checks before it answers. [Limits](http-api.md#limits) has the numbers for
+connections, sizes, deadlines and requests per minute.
+
+- **`Host`** must be the host and port of `public_url`, on every route except `/readyz`.
+  Otherwise the answer is `403 host_mismatch`.
+- **`Origin`** is refused on every route, so browsers cannot call the reader.
+- **The bearer is checked twice** on `/mcp` and the `/v1/` routes:
+  1. **Before the body is read,** only against what is in memory. The reader answers `401`
+     at once to a missing or malformed bearer, to an API key that is not in its copy of the
+     published keys, and to a token that fails with a known signing key.
+  2. **When the body has arrived,** completely: again for expiry and removal, then for the
+     role, the namespace, the person and the rate. This is also when the reader fetches
+     missing keys, within the deadline of the request.
+
+| Route | What it does |
+| --- | --- |
+| `/mcp` | [MCP](mcp-tools.md) for the configured namespace |
+| `/v1/…` | The [HTTP JSON API](http-api.md), for the namespace in the path. People who sign in reach only the namespace that the reader is configured for |
+| `GET /readyz` | `200` when the reader can serve, else `503` |
+| `POST /admin/refresh` | Makes the reader look for a new version at once |
+
+**`GET /readyz`** makes no storage request, so use it for health checks:
+
+- It is `503` once a version check has failed, or when the last good one is two intervals old.
+  With API keys as the only way in, it also needs a current copy of the published keys. Without
+  one it answers `503 authorization_unavailable`, while other requests get
+  `503 storage_unavailable`.
+- With the public `Host`, the body names the version that is served. With any other `Host`, as
+  health probes send it, the body is empty.
+- Until the first content is published, the reader answers every request with
+  `503 {"error":"publication_unavailable"}`, under any `Host`. It looks again at every version
+  check.
+
+**`POST /admin/refresh`** needs `Authorization: Bearer` with the value of
+`reader.http.operator_credential`. Without that setting the route does not exist (`404`).
+More than one call in 5 seconds gets `429` with `Retry-After: 5`. You need it only when a
+change must not wait: readers find new versions on their own every
+`reader.version_check_interval`.
 
 ### Other directories
 
-Use a [SCIM or snapshot directory](identity.md#other-directory-providers) to
-bind subjects when not using Keycloak.
+With another identity provider, set `issuer`, `audience` and `jwks_url` in
+[`[identity.oidc]`](identity.md#identityoidc), and tell fyrr who the people are with a
+[SCIM directory](identity.md#other-directory-providers) or a
+[directory snapshot](identity.md#build-a-directory-snapshot).
 
-The writer's administration listener serves `/admin/status` and the SCIM
-endpoints with two separate credentials, and `DELETE /v1/namespaces/{namespace}`
-to an API key with the `admin` role; a non-loopback listener requires
-TLS termination in front of it, declared with `tls_terminated = true`. All
-keys are in [identity](identity.md) and
-[reader settings](reader-writer.md#readerhttp).
-
-A signing key withdrawn by the identity provider remains trusted for up to
-5 minutes after the last successful JWKS fetch. Stale keys fail closed
-when refresh fails. Unknown key IDs trigger at most one refresh attempt per
-5 seconds; an in-flight refresh does not block current keys. Once the keys
-are older than 5 minutes, requests wait for the refresh in flight, within
-their deadline, and share its result.
+SCIM uses the writer's administration listener, which also serves `/admin/status` and the
+[write API](http-write.md). SCIM and the operator have separate credentials. A
+listener that is not on loopback needs TLS in front of it and `tls_terminated = true`
+([administration listener](reader-writer.md#the-administration-listener)).

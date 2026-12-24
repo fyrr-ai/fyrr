@@ -69,7 +69,7 @@ the actual request count.
 If the caller already has multiple independent changes, submit them together.
 Each request shares publication, lease and index work. This changes when the
 rows become visible together. Keep ordered changes separate and send an
-atomic change in one request. The [write API](../http-api.md#write-documents)
+atomic change in one request. The [write API](../http-write.md)
 and its retry rules are unchanged.
 
 Run with the Python client's dependencies installed. Use a fresh prefix per

@@ -380,6 +380,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         (0..rows as u64).map(|row| ((row / 50) << 32) | (row % 50)),
     ));
     let store = dataset.object_store(None).await.unwrap();
+    let indexes = dataset.load_indices().await.unwrap();
     for (query, ties, fetched, bound_hits, matches) in [
         // 6, 24 and 96 rows: the first fetch that goes past the 43 best.
         ("beacon", 43, 6 + 24 + 96, 0, 150),
@@ -493,6 +494,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
                         source: "source",
                         limit: LIMIT,
                         probe: true,
+                        warm_indexes: None,
                         weight,
                         defer_keys: false,
                     },
@@ -533,6 +535,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
                     source: "source",
                     limit: LIMIT,
                     probe: true,
+                    warm_indexes: Some(&indexes),
                     weight: None,
                     defer_keys: true,
                 },
@@ -561,19 +564,40 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         }
     }
 
-    let indexes = dataset.load_indices().await.unwrap();
     let first = async |query: &str, mask: &RowAddrMask| {
-        PreparedReader::warm_matches(&dataset, &indexes, mask, query, LEXICAL_CANDIDATES + 1).await
+        PreparedReader::warm_matches(
+            &dataset,
+            &indexes,
+            mask,
+            query,
+            LEXICAL_CANDIDATES + 1,
+            true,
+        )
+        .await
     };
     // "beacon" alone has too few postings for an estimate. With "flood pad"
     // only the 200 flood rows beat the estimate. A missing grant for any of
     // them must fail even though this short window would be discarded.
     assert!(first("beacon", &eligible).await.unwrap().is_none());
+    // A plain page uses the prepared query even when the term has
+    // fewer postings than its first window.
+    let short = PreparedReader::warm_matches(&dataset, &indexes, &eligible, "gamma", 11, false)
+        .await
+        .unwrap()
+        .expect("plain BM25 page without a score floor");
+    assert_eq!(short.len(), 10);
     let denied = eligible
         .clone()
         .also_block([3_u64 << 32].into_iter().collect());
     assert!(matches!(
         first("flood pad", &denied).await,
+        Err(AuthorizationUnavailable)
+    ));
+    // A long plain page also checks rows discarded by the initial score
+    // estimate. The seven absent terms leave the same short first window.
+    let long = "flood pad žluťoučký kůň úpěl běží řeka déšť čaj";
+    assert!(matches!(
+        PreparedReader::warm_matches(&dataset, &indexes, &denied, long, 201, false).await,
         Err(AuthorizationUnavailable)
     ));
     for query in ["pad", "flood pad", "beacon flood pad pad"] {
@@ -633,11 +657,17 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
     assert_eq!(search(true).await, search(false).await);
     // WarmCandidates reuses the speculative WAND floor for unrestricted
     // candidate scans and returns the exact same keyed rows as Candidates.
-    let warm_51 =
-        PreparedReader::warm_matches(&dataset, &indexes, &eligible, "beacon flood pad pad", 51)
-            .await
-            .unwrap()
-            .expect("warm floor path taken at window 51");
+    let warm_51 = PreparedReader::warm_matches(
+        &dataset,
+        &indexes,
+        &eligible,
+        "beacon flood pad pad",
+        51,
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("warm floor path taken at window 51");
     assert_eq!(warm_51.len(), 51);
     let (warm_cand, warm_fetched, _, warm_widened) = PreparedReader::lexical_lane(
         &dataset,
@@ -3918,7 +3948,7 @@ async fn synthetic_reader_in(
             PublicationResources::new(
                 Namespace::configured(config.clone()),
                 Providers {
-                    query_embeddings,
+                    query_embeddings: Some(query_embeddings),
                     reranker: None,
                 },
                 dataset.clone(),
@@ -4714,7 +4744,7 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
         "../../../../fixtures/contracts/content-manifest/manifest.json"
     ))
     .unwrap();
-    manifest.settings.embedding.dimensions = 0;
+    manifest.settings.embedding.as_mut().unwrap().dimensions = 0;
     manifest.indexes = vec![fyrr_core::publication::IndexIdentity {
         name: Layout::VECTOR_INDEX.into(),
         uuid: vector_uuid.clone(),

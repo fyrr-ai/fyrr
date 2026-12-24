@@ -532,6 +532,23 @@ async fn last_key_revocation_reaches_a_running_reader() {
     reader.stop().await;
 }
 
+/// The command warned of exactly the keys at these places of the file, by their
+/// variable, never by secret or name.
+fn keys_left_out(output: &Output, keys: &[(usize, &Key)]) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warned = stderr.matches("warning: identity.api_keys[").count();
+    assert_eq!(warned, keys.len(), "{stderr}");
+    for (index, key) in keys {
+        let path = format!("warning: identity.api_keys[{index}].key: ");
+        assert!(
+            stderr.contains(&path) && stderr.contains(key.variable),
+            "{stderr}"
+        );
+        let output = report(output);
+        assert!(!output.contains(&key.secret) && !output.contains(key.name));
+    }
+}
+
 #[tokio::test]
 #[ignore = "real writer, HTTP MCP executable and local storage; scripts/ci"]
 async fn bad_secret_does_not_block_revocation() {
@@ -548,6 +565,19 @@ async fn bad_secret_does_not_block_revocation() {
     let present = [&good, &other, &malformed];
     let published = deployment.publish(&all, &present, "");
     assert!(published.status.success(), "{}", report(&published));
+    let bad = [(2, &malformed), (3, &unset)];
+    let left_out = json!(["identity.api_keys[2].key", "identity.api_keys[3].key"]);
+    keys_left_out(&published, &bad);
+    let receipt: Value = serde_json::from_slice(&published.stdout).unwrap();
+    assert_eq!(receipt["api_keys_left_out"], left_out);
+    let pulled = writer(&deployment.commit, &present)
+        .args(["writer", "sync", "--directory"])
+        .output()
+        .unwrap();
+    assert!(pulled.status.success(), "{}", report(&pulled));
+    keys_left_out(&pulled, &bad);
+    let pulled: Value = serde_json::from_slice(&pulled.stdout).unwrap();
+    assert_eq!(pulled["api_keys_left_out"], left_out);
     let (_, before) = identity(&deployment.commit).await;
     let cfg = fyrr_core::config::load(&deployment.commit).unwrap().config;
     let bound = |key: &Key| {
@@ -575,8 +605,10 @@ async fn bad_secret_does_not_block_revocation() {
         .output()
         .unwrap();
     assert!(!refused.status.success(), "{}", report(&refused));
+    keys_left_out(&refused, &bad);
     let keyed = deployment.keys(&[&good, &other]);
     assert!(keyed.status.success(), "{}", report(&keyed));
+    keys_left_out(&keyed, &[]);
 
     let mut reader =
         Reader::start_appended(&deployment.shipped(), &deployment.root, key_http).await;
@@ -613,6 +645,10 @@ async fn bad_secret_does_not_block_revocation() {
 async fn oidc_and_keys_coexist() {
     let key = Key::new("nm-both-q7x", "FYRR_TEST_API_KEY_BOTH", 51, "usr:u1");
     let deployment = Deployment::new().await;
+    let issuer = &deployment.issuer;
+    let config = fyrr_core::config::load(&deployment.commit).unwrap().config;
+    let mut team = directory_snapshot(&config, &issuer.url, 20);
+    super::http_reader::publish_directory(&deployment.commit, &deployment.root, &mut team);
     let published = deployment.publish(&[&key], &[&key], "");
     assert!(published.status.success(), "{}", report(&published));
     let mut reader = Reader::start(
@@ -660,6 +696,80 @@ async fn oidc_and_keys_coexist() {
         .unwrap();
     assert_eq!(metadata.status(), 200);
     reader.stop().await;
+
+    // Twenty people share one published group. Use the shipped admission
+    // cache and leave both request limits out of the reader configuration.
+    let shipped = deployment.shipped();
+    let mut defaults = Reader::start_appended(&shipped, &deployment.root, |address, base| {
+        format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n", issuer.url)
+    }).await;
+    let tokens: Vec<_> = (0..20)
+        .map(|i| issuer.token(&format!("subject-{i}"), json!({}), json!({})))
+        .collect();
+    let ping = async |token: &str, want: u16| {
+        let response = defaults.rpc(token, 1, "ping", json!({})).await;
+        assert_eq!(response.status(), want);
+        response.bytes().await.unwrap();
+    };
+    let start = std::time::Instant::now();
+    for token in &tokens {
+        for _ in 0..30 {
+            ping(token, 200).await;
+        }
+    }
+    // A JSON query and MCP calls spend one allowance, once per request.
+    for (token, used) in [(&tokens[0], 30), (&key.secret, 0)] {
+        assert_eq!(
+            path_query(&defaults, token, &deployment.namespace).await.0,
+            200
+        );
+        for _ in used + 1..120 {
+            ping(token, 200).await;
+        }
+        ping(token, 429).await;
+    }
+    // 600 + 90 + 120 + 390 = 1200. A different user still has quota.
+    for token in &tokens[1..14] {
+        for _ in 0..30 {
+            ping(token, 200).await;
+        }
+    }
+    ping(&tokens[19], 429).await;
+    assert!(start.elapsed() < Duration::from_secs(60));
+    defaults.stop().await;
+
+    let mut limited = Reader::start(&shipped, &deployment.root, issuer, 120, 1).await;
+    assert_eq!(
+        limited.rpc(&tokens[0], 1, "ping", json!({})).await.status(),
+        200
+    );
+    assert_eq!(
+        limited.rpc(&tokens[1], 2, "ping", json!({})).await.status(),
+        429
+    );
+    limited.stop().await;
+    for (server, kinds) in [
+        (&defaults, &["user", "key", "reader"][..]),
+        (&limited, &["group"][..]),
+    ] {
+        let log = server.stderr_text();
+        let limits: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("telemetry rate_limited limit="))
+            .collect();
+        assert_eq!(limits, kinds);
+        for private in [
+            key.name,
+            &key.secret,
+            "subject-",
+            "http-0@example.test",
+            "grp:team",
+            &team.groups[0].token,
+            &team.users[0].key,
+        ] {
+            assert!(!log.contains(private));
+        }
+    }
 
     // A reader whose own configuration declares no key takes a published key
     // for an OIDC token and refuses it with the OIDC challenge.
@@ -852,7 +962,7 @@ async fn an_oidc_subject_reads_the_configured_namespace_only() {
     let loaded = fyrr_core::config::load(&config).unwrap().config;
     std::fs::write(
         &directory,
-        write_contract(&directory_snapshot(&loaded, &deployment.issuer.url)),
+        write_contract(&directory_snapshot(&loaded, &deployment.issuer.url, 4)),
     )
     .unwrap();
     let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
