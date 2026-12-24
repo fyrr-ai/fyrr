@@ -270,6 +270,7 @@ curl -H "Authorization: Bearer $FYRR_KEY" \
 | --- | --- |
 | `namespace`, `publication_id` | The namespace, and the published version that the answer describes. |
 | `settings` | The namespace's [settings](configuration.md). |
+| `settings.embedding` | The embedding profile or `null` for a [keyword-only namespace](upgrades.md#namespace-formats) (needs v0.3.0). |
 | `settings.dense_metric`, `settings.dense_element` | How vectors are compared (`cosine`, `squared_l2` or `dot`) and stored (`f16` or `f32`). Both are fixed when the namespace is created. |
 | `settings.attributes` | The typed [attributes](tuning.md#namespaceattributes), name to type. Absent when there are none. |
 | `settings.vectors` | The named [vector attributes](tuning.md#namespacevectors). Absent when there are none. |
@@ -488,6 +489,7 @@ Wait for the seconds in `Retry-After` first: 60 after `429` and 1 after `503`.
 
 | Code | Status | What it means | What to do |
 | --- | --- | --- | --- |
+| `namespace_has_no_vectors` | `400` | A [keyword-only namespace](upgrades.md#namespace-formats) has no vectors (needs v0.3.0). | Search with words and omit vector options. |
 | `invalid_argument` | `400` | The body or an argument is invalid. | Correct the [member](#which-member-failed) that the answer names. |
 | `invalid_argument` | `404` | `{namespace}` is not a [namespace name](#routes). | Correct the name. |
 | `invalid_argument` | `413` | The body is over 1 MiB. | Send a smaller body. |

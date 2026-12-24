@@ -587,7 +587,7 @@ export interface NamespaceReport {
  * policy artifact, which each content manifest pins.
  */
 export interface NamespaceSettings {
-  embedding: EmbeddingIdentity;
+  embedding: EmbeddingIdentity | null;
   rerank?: RerankSettings | null;
   /** Fusion weight and output bounds. */
   retrieval: RetrievalConfig;

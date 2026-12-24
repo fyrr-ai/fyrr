@@ -207,6 +207,10 @@ documents, and with `reader_live = true` the reader embeds queries.
 | `spend` | absent | What fyrr may spend: `limit_microusd` and `max_call_microusd`. **Required with an `endpoint`**: without it a sync fails with `embedding_spend_limit_required`. See [the spending limit](#the-spending-limit). |
 | `local_cache` | absent (`$XDG_CACHE_HOME/fyrr/writer-embeddings`, else `~/.cache/fyrr/writer-embeddings`) | Where the writer keeps the vectors of documents. See [the vector cache](#the-vector-cache). |
 
+A reader can omit `[embedding]`. In a [keyword-only namespace](upgrades.md#namespace-formats)
+(needs v0.3.0), search matches words and phrases. Try other words if the first search
+misses a document. The reader reports no degraded lane and makes no embedding calls.
+
 ### Vector search needs a query vector
 
 With `reader_live = true`, the reader sends the text of a query to the service, after it has

@@ -316,6 +316,7 @@ impl McpService {
             prewarm,
             publication: Arc::new(tokio::sync::RwLock::new(crate::readiness::Readiness {
                 ready: true,
+                vectorless: false,
                 state: crate::generation::GenerationState::WarmReady,
                 publication_id: String::new(),
                 io: Default::default(),

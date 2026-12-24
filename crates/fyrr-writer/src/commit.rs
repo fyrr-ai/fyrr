@@ -1253,7 +1253,7 @@ mod chain_tests {
         manifest.namespace = config.namespace.name.clone();
         manifest.incarnation = head.incarnation.clone();
         manifest.chunk_profile = crate::prepare::chunk_identity();
-        manifest.settings.embedding = config.embedding.identity();
+        manifest.settings.embedding = Some(config.embedding.identity());
         let manifest_rel = format!("publications/{}.json", manifest.publication_id);
         store
             .put(

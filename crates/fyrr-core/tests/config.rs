@@ -130,14 +130,15 @@ fn a_namespace_is_its_policy_over_the_process() {
 
     // The policy records no reranker: the file's is not used.
     let stored = new(&reranking, settings.clone()).unwrap();
-    assert_eq!(stored.embedding().identity(), settings.embedding);
+    assert_eq!(Some(stored.embedding().identity()), settings.embedding);
     assert_eq!(stored.rerank(), None);
 
-    settings.embedding.model = "policy-model".into();
-    settings.embedding.dimensions = 512;
-    settings.embedding.settings.send_dimensions = true;
-    settings.embedding.settings.roles.document.input_type = Some("passage".into());
-    settings.embedding.settings.roles.query.prefix = Some("query: ".into());
+    let embedding = settings.embedding.as_mut().unwrap();
+    embedding.model = "policy-model".into();
+    embedding.dimensions = 512;
+    embedding.settings.send_dimensions = true;
+    embedding.settings.roles.document.input_type = Some("passage".into());
+    embedding.settings.roles.query.prefix = Some("query: ".into());
     let mut rerank = reranking.namespace.rerank.clone().unwrap();
     rerank.settings.model = "policy-rerank".into();
     settings.rerank = Some(rerank.settings.clone());
@@ -150,9 +151,10 @@ fn a_namespace_is_its_policy_over_the_process() {
     assert_eq!(&old.namespace.settings, &settings.namespace);
     assert_eq!(namespace.embedding(), &old.embedding);
     let profile = namespace.embedding().identity();
-    assert_eq!(profile.model, settings.embedding.model);
-    assert_eq!(profile.dimensions, settings.embedding.dimensions);
-    assert_eq!(profile.settings, settings.embedding.settings);
+    let embedding = settings.embedding.as_ref().unwrap();
+    assert_eq!(profile.model, embedding.model);
+    assert_eq!(profile.dimensions, embedding.dimensions);
+    assert_eq!(profile.settings, embedding.settings);
     assert_eq!(namespace.embedding().endpoint, reranking.embedding.endpoint);
     assert_eq!(namespace.rerank(), Some(&rerank));
     assert_eq!(old.namespace.rerank, Some(rerank));

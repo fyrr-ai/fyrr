@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use fyrr_core::connector::document_changes_arrow_schema;
 use fyrr_core::directory::DirectorySnapshot;
-use fyrr_core::envelope::RejectionMarker;
+use fyrr_core::envelope::{EmbeddingIdentity, RejectionMarker};
 use fyrr_core::http_api::{
     AggregateRequest, DeleteNamespaceRequest, DeleteNamespaceResponse, ErrorBody, FetchRequest,
     NamespaceList, NamespaceReport, PatchNamespaceRequest, PatchNamespaceResponse, QueryRequest,
@@ -280,7 +280,11 @@ fn openapi() -> Value {
     // (`bounded_text`), as `tools/list` states it.
     schemas.values_mut().for_each(length_in_bytes);
     let diagnostics = answers.subschema_for::<SearchDiagnostics>();
+    // A report covers both stored formats. Only a keyword-only namespace
+    // returns null, and the field is required in both.
+    let embedding = answers.subschema_for::<Option<EmbeddingIdentity>>();
     schemas.extend(answers.take_definitions(false));
+    schemas.get_mut("NamespaceSettings").unwrap()["properties"]["embedding"] = json!(embedding);
     schemas.get_mut("Telemetry").unwrap()["properties"]["diagnostics"] = json!(diagnostics);
     // The query route also answers what `fields` asks for. The MCP schema of a
     // hit leaves these out (`schemars(skip)`) to keep `tools/list` small.
@@ -336,10 +340,10 @@ fn openapi() -> Value {
         "openapi": "3.1.0",
         "info": {
             "title": "fyrr HTTP API",
-            "version": MCP_CONTRACT_VERSION.to_string(),
-            "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of \
-                the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the \
-                query and fetch bodies follow.",
+            "version": "4.2",
+            "description": format!("The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of \
+                the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The query and fetch bodies follow \
+                MCP contract {MCP_CONTRACT_VERSION}."),
         },
         "tags": [{"name": "reader"}, {"name": "writer"}],
         "security": [{"bearer": []}],
@@ -404,6 +408,30 @@ pub(super) fn schema_file<T: Contract + JsonSchema>() -> GeneratedFile {
     }
 }
 
+/// Keep the released vector-bearing schemas byte-for-byte unchanged.
+fn vectorless_schema<T: Contract + JsonSchema>() -> GeneratedFile {
+    let version = T::VECTORLESS_VERSION.expect("a vectorless contract");
+    let mut value = contract_schema::<T>();
+    value["x-fyrr-schema-version"] = json!(version);
+    value["properties"]["schema_version"]["pattern"] = json!(format!("^{}[.]", version.major));
+    let defs = &mut value["$defs"];
+    defs.as_object_mut()
+        .unwrap()
+        .retain(|name, _| !name.starts_with("Embedding") && name != "VectorAttribute");
+    let settings = &mut defs["NamespaceSettings"]["properties"];
+    settings["embedding"] = json!({"type":"null"});
+    settings["vectors"] = json!({"type":"object","maxProperties":0});
+    if let Some(index) = defs.get_mut("IndexIdentity") {
+        index["properties"]["partitions"] = json!({"type":"null"});
+        index["properties"]["name"]["not"] =
+            json!({"const":fyrr_core::layout::NamespaceLayout::VECTOR_INDEX});
+    }
+    GeneratedFile {
+        path: format!("schemas/{}-vectorless.schema.json", T::NAME),
+        contents: pretty(&value),
+    }
+}
+
 /// Published schemas the Python SDK ships inside its package (published path,
 /// packaged copy), so the provider test kit validates against them outside
 /// this repository.
@@ -429,6 +457,8 @@ pub(super) fn generated_files() -> Vec<GeneratedFile> {
     sort_keys(&mut arrow);
     let mut files = published_files(&arrow);
     files.extend(crate::common::for_each_contract!(schema_file));
+    files.push(vectorless_schema::<fyrr_core::publication::ContentManifest>());
+    files.push(vectorless_schema::<PolicyArtifact>());
     for (published, shipped) in SDK_COPIES {
         let contents = files
             .iter()

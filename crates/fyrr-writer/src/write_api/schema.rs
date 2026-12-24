@@ -36,7 +36,7 @@ pub(super) fn laid_over(
     // that binds them is derived unless the request sends it: a wrong one is
     // refused by the settings' validation, or differs from an existing namespace's.
     if request.is_none_or(|request| request.pointer("/embedding/fingerprint").is_none()) {
-        let embedding = &mut settings.embedding;
+        let embedding = settings.embedding.as_mut().ok_or(invalid)?;
         embedding.fingerprint = embedding
             .settings
             .fingerprint(&embedding.model, embedding.dimensions);
