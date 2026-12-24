@@ -33,6 +33,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   and the log now say so (`directory_of_another_provider`).
 - `config check` warns about a `sync` source of public pages when people sign in: its one
   account can be linked to one person only.
+- The documentation says how to undo a change of `identity.hashing_key`, and that a new key
+  needs a new `storage.uri`.
 - Unknown API keys trigger at most one storage read per second per writer process.
 - A slow upload no longer holds up complete writes. If a later write to the same document goes ahead, the late upload gets `503 busy` with `Retry-After: 1`.
 

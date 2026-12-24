@@ -101,7 +101,14 @@ Do not change them in place:
   `fyrr writer keys`, and people from a directory wait until the directory is published again
   with the new key. Even then, documents of `sync` sources and of the
   [write API](http-write.md) match nobody until they are written again, and a
-  sync does not write unchanged documents again. To replace the key, build a new namespace.
+  sync does not write unchanged documents again, not even with `--full`. **No command refuses
+  the new key or warns about it.**
+  - **To undo the change**, set the old value on every host, restart a running
+    `fyrr writer serve`, and run `fyrr writer commit`. If you ran `fyrr writer keys` or published
+    the directory with the new key, do that again too.
+  - **To replace the key**, build every namespace of the deployment again under a new
+    `storage.uri`, then point the readers there. In the old location, `fyrr writer keys` with the
+    new key takes the API keys away from the namespaces that still use the old one.
 - **A new `encryption_key`** makes stored snapshots unreadable for the writer. To replace
   it, [copy the namespace](backup.md#change-the-encryption-key).
 
