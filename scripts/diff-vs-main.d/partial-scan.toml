@@ -1,0 +1,52 @@
+# The second page fails. Only the first may reach the reader after commit.
+storage = ["local"]
+
+[fixture]
+documents = 1
+
+[fixture.fake]
+script = "test_web.py"
+source = """
+[[sources]]
+id = "site"
+type = "web"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+api_endpoint = "{endpoint}"
+[sources.scope]
+paths = ["/first", "/missing"]
+"""
+
+[[step]]
+name = "read until the 404"
+run = ["writer", "sync", "site", "--kind", "content"]
+want = 1
+snapshot = false
+
+[[step]]
+name = "publish the first page"
+host = "commit"
+run = ["writer", "commit"]
+snapshot_parts = ["rows"]
+
+[[expect]]
+match = '^read until the 404 \| report\[0\]: .*"paid_calls": 0, "provider_calls": 1.* -> .*"paid_calls": 1, "provider_calls": 2'
+why = "The failed sync embeds the first page."
+
+[[expect]]
+match = '^read until the 404 \| (request (GET|PUT) ok |requests by kind (GET|PUT) )(dataset\.lance|head\.json|cursors|envelopes)\S* (0 -> 1|2 -> 3|3 -> 5|5 -> 6)$'
+why = "The writer stages one document, its envelope and its cursor."
+
+[[expect]]
+match = '^publish the first page \| report\[0\]: .* -> \{"envelope_ids": \["env:site/content/1/0"\]'
+why = "The commit publishes one new envelope."
+
+[[expect]]
+match = '^publish the first page \| (request (GET|HEAD|LIST|PUT) (ok|not_found)|requests by kind (GET|HEAD|LIST|PUT)) (dataset\.lance|head\.json|cursors|envelopes|policy|publications)[/:]'
+why = "The commit indexes the page and publishes the new head."
+
+[[expect]]
+match = '^publish the first page \| state\.rows\.site/web:/first: - -> \["sha256:'
+why = "The reader finds the page read before the 404."
+required = true

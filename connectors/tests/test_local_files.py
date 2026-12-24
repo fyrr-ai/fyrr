@@ -788,12 +788,13 @@ def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
 
     (tmp_path / "input.DOCX").write_bytes(word(""))
     (tmp_path / "plain.txt").write_bytes(b"")
+    (tmp_path / "first úvod.txt").write_text("Příliš žluťoučký kůň")
     # A parser that cannot start must not turn a replacement into a delete or quarantine.
     with monkeypatch.context() as patch:
         patch.setattr(sys, "executable", "/bin/false")
         with pytest.raises(ValueError, match="document_worker_failed"):
             writer.sync([tmp_path], include_documents=True)
-    assert not writer.pending
+    assert list(writer.pending) == ["first úvod.txt"]
     changes = writer.sync([tmp_path], include_documents=True)
     emptied = ["input.DOCX", "plain.txt"]
     assert sorted((row["root_id"], row["op"]) for row in changes) == [

@@ -78,13 +78,17 @@ def test_only_confirmed_absence_can_delete(monkeypatch):
         else:
             assert complete and listed == sorted(set(first + second))
 
-    # The changes are handed over before the second walk, which fails here.
-    scan = Scan("a", "!")
-    scan.context = replace(scan.context, limits=replace(scan.context.limits, max_rows=2))
-    content = scan.content(None)
-    assert next(content).changes.to_pylist()[0]["root_id"] == "a"
-    with pytest.raises(ValueError, match="lost_page"):
-        next(content)
+    # A failure in either walk leaves the first walk's upserts and no deletes.
+    for walks in (("a!",), ("a", "!"), ("abc!",)):
+        scan = Scan(*walks)
+        scan.context = replace(scan.context, limits=replace(scan.context.limits, max_rows=2))
+        batches = []
+        with pytest.raises(ValueError, match="lost_page"):
+            batches.extend(scan.content(None))
+        rows = [row for batch in batches for row in batch.changes.to_pylist()]
+        assert [(row["op"], row["root_id"]) for row in rows] == [
+            ("upsert", root) for root in walks[0].rstrip("!")
+        ]
 
 
 def test_every_durable_prefix_replays_once_and_reader_changes_republish():

@@ -22,6 +22,7 @@ from .connector import (
     SettingsT,
     SourceUser,
     SyncKind,
+    _scan_batches,
 )
 from .validate import (
     MAX_ID_BYTES,
@@ -135,8 +136,9 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             live = lookup(gone)
             yield from (Delete(root_id=root) for root in gone if root in live)
 
-    def _batches(self, changes: Iterable[Upsert | Delete]) -> Iterator[ContentBatch]:
-        batcher = ContentBatcher(self.context.limits)
+    def _batches(
+        self, changes: Iterable[Upsert | Delete], batcher: ContentBatcher
+    ) -> Iterator[ContentBatch]:
         for change in changes:
             row = batcher.encode(change)
             if batcher.oversized(row) and isinstance(change, Upsert):
@@ -152,9 +154,12 @@ class Snapshot(Connector[SettingsT, ScopeT]):
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
         seen: set[str] = set()
-        # The new and changed documents go out before the second walk, which can fail.
-        yield from self._batches(self._upserts(known, seen))
-        yield from self._batches(self._deletes(known.keys() - seen))
+        batcher = ContentBatcher(self.context.limits)
+        # Only a complete first walk can tell us what might be missing.
+        yield from _scan_batches(
+            self._batches(self._upserts(known, seen), batcher), batcher, cursor
+        )
+        yield from self._batches(self._deletes(known.keys() - seen), batcher)
 
 
 @dataclass(frozen=True)
