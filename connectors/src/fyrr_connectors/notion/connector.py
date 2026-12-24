@@ -286,7 +286,6 @@ class Notion(SyncedSnapshot[Settings, Scope]):
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         live = self._open()
-        limits = self.context.limits
         state = Cursor.decode(cursor)
         state.root_revisions = {
             key: value for key, value in state.root_revisions.items() if key in live
@@ -301,8 +300,32 @@ class Notion(SyncedSnapshot[Settings, Scope]):
         # A batch carries the walk's position as of its last page. The
         # watermark moves only with the last batch of the pass: after a crash
         # search is read again and the revision lookup skips what is durable.
-        durable, sent = state.encode(), cursor
-        batcher = ContentBatcher(limits)
+        batcher = ContentBatcher(self.context.limits)
+        resume = cursor or state.encode()
+        # A published revision can make search or a resumed database walk
+        # skip the page and its children. Only hand over finished subtrees.
+        unfinished: list[str] = []
+        deferred: set[str] = set()
+        try:
+            for batch in self._content(state, cursor, batcher, unfinished, deferred):
+                resume = batch.cursor
+                deferred.clear()
+                yield batch
+        except Exception:
+            rows = batcher._pending_upserts(deferred.union(unfinished))
+            if rows is not None:
+                yield ContentBatch(changes=rows, cursor=resume)
+            raise
+
+    def _content(
+        self,
+        state: Cursor,
+        sent: str | None,
+        batcher: ContentBatcher,
+        unfinished: list[str],
+        deferred: set[str],
+    ) -> Iterator[ContentBatch]:
+        durable = state.encode()
         #: The documents handed over in this run: the delete if that came last.
         handed: dict[str, Delete | None] = {}
 
@@ -331,6 +354,9 @@ class Notion(SyncedSnapshot[Settings, Scope]):
             if batcher.full or not batcher.fits(encoded):
                 yield flush()
             batcher.add(encoded)
+            if isinstance(change, Delete):
+                # If the delete is omitted, its ancestors must still lead to it.
+                deferred.update(unfinished)
             handed[change.root_id] = change if isinstance(change, Delete) else None
             self._cached[change.root_id] = (
                 change.source_revision if isinstance(change, Upsert) else None
@@ -338,6 +364,8 @@ class Notion(SyncedSnapshot[Settings, Scope]):
 
         def walks() -> Iterator[ContentBatch]:
             nonlocal durable
+            # A parent found by search stays pending across all its child walks.
+            base = len(unfinished)
             while state.walks:
                 kind, start = state.walks[0]
                 endpoint = "pages" if kind == "page" else "databases"
@@ -345,21 +373,31 @@ class Notion(SyncedSnapshot[Settings, Scope]):
                 root = self._tree.root_of(start, endpoint)
                 visits = self._tree.walk(Ref(kind, start), state.path, self._done) if root else ()
                 for visit in visits:
+                    unfinished[base:] = visit.path[:-1]
                     self._lookup(visit.batch)
                     ref = visit.ref if visit.ref.page is not None else self._tree.page(visit.ref.id)
                     actual_root = self._tree.scope(ref) if ref is not None else None
                     if ref is not None and actual_root is not None:
+                        copied = len(self._tree.copied)
                         change, visit.children = self._examine(ref, actual_root, descend=True)
+                        if visit.children:
+                            unfinished.append(ref.id)
                         if change is not None:
                             yield from hand(change)
+                        # A synced copy can leave children for the end of the run.
+                        # Mark their path after hand, which can flush the previous batch.
+                        if len(self._tree.copied) > copied:
+                            deferred.update(unfinished, [ref.id])
                     state.path = list(visit.path[:PATH_LEVELS])
                     state.since = earlier(self._unsettled, state.since)
                     durable = state.encode()
+                del unfinished[base:]
                 del state.walks[0]
                 state.path = []
                 durable = state.encode()
 
         yield from walks()
+        assert state.since is not None
         head = state.since
         for hints in changed(self._client, state.since):
             self._lookup([ident(hint.get("id")) for hint in hints])
@@ -401,15 +439,20 @@ class Notion(SyncedSnapshot[Settings, Scope]):
                 if root is None and not trashed(ref.page):
                     # Outside the roots. One that left them leaves at the listing.
                     continue
+                copied = len(self._tree.copied)
                 change, children = self._examine(ref, root or "", descend=False)
                 if change is not None:
                     yield from hand(change)
+                if len(self._tree.copied) > copied:
+                    deferred.add(page_id)
                 queued = [(child.kind, child.id) for child in children]
                 if queued:
                     # With the page's own change, so a crash loses neither.
+                    unfinished.append(page_id)
                     state.walks = queued if len(queued) <= MAX_WALKS else [("page", page_id)]
                     durable = state.encode()
                     yield from walks()
+                    unfinished.pop()
         state.since = earlier(self._unsettled, head)
         durable = state.encode()
         if batcher or durable != sent:

@@ -450,8 +450,12 @@ class ContentBatcher:
     def __len__(self) -> int:
         return len(self._pending)
 
-    def _pending_upserts(self) -> pa.RecordBatch | None:
-        rows = [e.rows for e in self._pending.values() if isinstance(e.change, Upsert)]
+    def _pending_upserts(self, exclude: Collection[str] = ()) -> pa.RecordBatch | None:
+        rows = [
+            entry.rows
+            for root, entry in self._pending.items()
+            if isinstance(entry.change, Upsert) and root not in exclude
+        ]
         return join_document_changes(rows) if rows else None
 
     def take(self) -> tuple[list[Upsert | Delete], pa.RecordBatch]:

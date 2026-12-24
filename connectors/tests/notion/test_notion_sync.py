@@ -140,15 +140,28 @@ def test_a_rate_limit_or_an_outage_fails_the_sync_and_keeps_the_cursor(
     notion: FakeNotion, index: Index
 ) -> None:
     _world(notion)
+    notion.page("parent", "root", blocks=[block("paragraph", "Parent.")])
+    notion.page("child", "parent", blocks=[block("paragraph", "Child.")])
     index.sync()
     cursor = index.cursor
     notion.page("plan", blocks=[block("paragraph", "Changed.")])
+    notion.trash("task-empty")
+    # Only the parent's edit leads to the emptied child.
+    notion.hidden.add(ident("child"))
+    notion.page("child", title="", blocks=[])
+    notion.page("parent", blocks=[block("paragraph", "Edited parent.")])
+    notion.page("notes", blocks=[block("paragraph", "Příliš žluťoučký kůň.")])
     children = f"/v1/blocks/{ident('plan')}/children"
     notion.fail(lambda path, _: path == children, 429, "rate_limited", times=RetryPolicy.attempts)
     with pytest.raises(ApiError) as caught:
         index.sync()
     assert caught.value.transient and index.cursor == cursor
-    assert text(index.sync()["plan"]) == "Plan 2026\n\nChanged."
+    assert list(index.batches[-1]) == ["notes"]
+    assert "task-empty" in index.published()
+    retry = index.sync()
+    assert sorted(retry) == ["child", "parent", "plan", "task-empty"]
+    assert retry["task-empty"]["op"] == retry["child"]["op"] == "delete"
+    assert text(retry["plan"]) == "Plan 2026\n\nChanged."
 
 
 @pytest.mark.parametrize("status", [401, 403])

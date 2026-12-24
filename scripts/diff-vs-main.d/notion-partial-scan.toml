@@ -1,0 +1,62 @@
+storage = ["local"]
+
+[fixture]
+documents = 1
+env = { FYRR_TEST_NOTION_TOKEN = "fake-integration-secret" }
+
+[fixture.fake]
+script = "notion/fake_notion.py"
+source = """
+[[sources]]
+id = "notion"
+type = "notion"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+token = { env = "FYRR_TEST_NOTION_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+root_pages = ["7c26efed-680e-5524-a21f-39014aecde94"]
+"""
+
+[[step]]
+name = "read until the failure"
+fake = [
+  { op = "user", args = { name = "ada", display = "Ada Example" } },
+  { op = "page", args = { name = "root", title = "Handbook" } },
+  { op = "page", args = { name = "first", parent = "root", blocks = [
+    { kind = "paragraph", text = "Příliš žluťoučký kůň.", children = [], name = "", data = {} },
+  ] } },
+  { op = "page", args = { name = "second", parent = "root" } },
+  { op = "fail", args = { match = { path = "/blocks/491986c2-8ffd-5b2a-956b-bf788bd4952a/children$" }, status = 503, retry_after = "61" } },
+]
+run = ["writer", "sync", "notion", "--kind", "content"]
+want = 1
+snapshot = false
+
+[[step]]
+name = "publish the first page"
+host = "commit"
+run = ["writer", "commit"]
+snapshot_parts = ["rows"]
+
+[[expect]]
+match = '^read until the failure \| report\[0\]: .*"paid_calls": 0, "provider_calls": 1.* -> .*"paid_calls": 1, "provider_calls": 2'
+why = "The failed sync embeds the first page."
+
+[[expect]]
+match = '^read until the failure \| (request (GET|PUT) ok |requests by kind (GET|PUT) )(dataset\.lance|head\.json|cursors|envelopes)\S* (0 -> 1|2 -> 3|4 -> 5|5 -> 6)$'
+why = "The writer stages one document, its envelope and its cursor."
+
+[[expect]]
+match = '^publish the first page \| report\[0\]: .* -> \{"envelope_ids": \["env:notion/content/1/0"\]'
+why = "The commit publishes one new envelope."
+
+[[expect]]
+match = '^publish the first page \| (request (GET|HEAD|LIST|PUT) (ok|not_found)|requests by kind (GET|HEAD|LIST|PUT)) (dataset\.lance|head\.json|cursors|envelopes|policy|publications)[/:]'
+why = "The commit indexes the page and publishes the new head."
+
+[[expect]]
+match = '^publish the first page \| state\.rows\.notion/795fe1d1-c477-5f67-8ee3-1f0e87f6fbe3: - -> \["sha256:'
+why = "The reader finds the page read before the failure."
+required = true

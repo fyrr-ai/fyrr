@@ -124,6 +124,111 @@ def test_a_deep_walk_keeps_a_bounded_path(
     assert len(index.published()) == 6
 
 
+@pytest.mark.parametrize("first", [True, False])
+def test_a_failed_walk_retries_the_parent_and_its_unlisted_children(
+    notion: FakeNotion, index: Index, first: bool
+) -> None:
+    notion.page("parent", "root" if first else None, blocks=_note("Parent."))
+    notion.page("done", "parent", blocks=_note("Done."))
+    notion.page("child", "parent", blocks=_note("Child."))
+    notion.hidden.update(map(ident, ("child", "done")))
+    if not first:
+        index.sync()
+        notion.move("parent", "root")
+        notion.hidden.add(ident("root"))
+    path = f"/v1/blocks/{ident('child')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert index.published() == ["done"]
+    assert list(index.sync()) == ["parent", "child"]
+
+
+def _copy_above_original() -> list[dict]:
+    return [
+        block("synced_block", synced_from="parent/original"),
+        block("synced_block", "", block("toggle", "Open", name="container"), name="original"),
+    ]
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_failed_row_reordered_before_the_checkpoint_still_leads_to_its_child(
+    notion: FakeNotion, index: Index, copied: bool
+) -> None:
+    notion.database("rows", "root")
+    first = notion.row("first", "rows", title="First")
+    blocks = _copy_above_original() if copied else []
+    parent = notion.row("parent", "rows", title="Parent", blocks=blocks)
+    notion.pages[parent]["created"] = notion.pages[first]["created"]
+    if copied:
+        notion.row("done", "rows", title="Done")
+    else:
+        notion.page("done", "parent", blocks=_note("Done."))
+    notion.page("inner", "parent", under="container" if copied else "", blocks=_note("Inner."))
+    notion.row("later", "rows", title="Later")
+    notion.hidden.update(notion.pages)
+    index.limits["max_rows"] = 1
+    assert _first(index, 1) == ["first"]
+    index.limits["max_rows"] = 100
+    cursor = index.cursor
+    # The copy leaves inner for the end of the run. The ordinary walk reads it now.
+    failing = "later" if copied else "inner"
+    path = f"/v1/blocks/{ident(failing)}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert index.cursor == cursor
+    partial = index.published()
+    notion.sources[ident("rows#0")]["rows"][:2] = [parent, first]
+    index.sync()
+    assert index.published() == ["done", "first", "inner", "later", "parent"]
+    assert partial == ["done", "first"]
+
+
+def test_search_retries_a_page_whose_synced_copy_left_a_child_for_later(
+    notion: FakeNotion, index: Index
+) -> None:
+    index.sync()
+    notion.page("later", "root", blocks=_note("Later."))
+    notion.page("done", "root", blocks=_note("Done."))
+    notion.page("parent", "root", blocks=_copy_above_original())
+    notion.page("inner", "parent", under="container", blocks=_note("Inner."))
+    notion.hidden.update(map(ident, ("root", "inner")))
+    # Handing over parent flushes the previous batch of newer edits.
+    index.limits["max_rows"] = 3
+    for n in range(3):
+        notion.page(f"new-{n}", "root", blocks=_note("New."))
+    path = f"/v1/blocks/{ident('later')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    partial = list(index.batches[-1])
+    assert sorted(index.sync()) == ["inner", "later", "parent"]
+    assert partial == ["done"]
+
+
+def test_a_failing_child_leaves_search_free_to_find_newer_edits(
+    notion: FakeNotion, index: Index
+) -> None:
+    notion.page("parent", "root", blocks=_note("Old."))
+    notion.page("child", "parent", blocks=_note("Child."))
+    index.sync()
+    cursor = index.cursor
+    notion.hidden.update(map(ident, ("root", "child")))
+    path = f"/v1/blocks/{ident('child')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=3 * RetryPolicy.attempts)
+    for n in range(3):
+        notion.page("parent", blocks=_note(f"Edit {n}."))
+        name = f"new-{n}"
+        notion.page(name, "root", blocks=_note("New."))
+        notion.page(f"leaf-{n}", name, blocks=_note("Leaf."))
+        with pytest.raises(ApiError):
+            index.sync()
+        assert name in index.published()
+        assert index.cursor == cursor
+    assert list(index.sync()) == ["parent"]
+
+
 def test_a_failed_read_anywhere_in_the_walk_leaves_no_complete_listing(
     notion: FakeNotion, index: Index
 ) -> None:
