@@ -526,7 +526,7 @@ What happens to the text of a document that nobody may read depends on where it 
 | --- | --- |
 | From a source with `permissions = "sync"`, and a permissions read says that nobody may read it | Maintenance removes it |
 | From such a source, and it waits for a permissions read: it is new, came back after a delete, or its new content needs one | Stays while it waits |
-| Written through the write API | **Stays until you delete the document** |
+| Written through the write API | **Stays until you delete the document**. A later [patch](http-write.md) can name readers again without sending the text |
 | From a source that is not in the configuration of the writer | Stays until you [purge the source](blocked-sources.md#retiring-and-purging-sources), which is final |
 
 If a later permissions read names readers again, most connectors send the text again on their

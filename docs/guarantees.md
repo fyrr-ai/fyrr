@@ -137,6 +137,8 @@ to shorten the wait.
 
 - Maintenance removes it from the current version first. It removes each older version when
   that version is `writer.purge_window` old and has not been served for an hour.
+- A [temporary file](operations.md#temporary-files) of a sync or a write can hold it longer,
+  until the first maintenance after the file is 7 days old.
 - This has [no hard bound](operations.md#what-a-delete-leaves-and-until-when). `writer
   serve` must run with the write API and maintenance on.
 - A namespace with a reranker needs a `writer serve` that has `[namespace.rerank]`. Another

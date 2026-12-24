@@ -251,7 +251,8 @@ current version has no age limit.
 Maintenance deletes a version only when it has reached this age and was replaced at least an
 hour ago. So the window also decides
 [how long deleted text stays in storage](operations.md#what-a-delete-leaves-and-until-when)
-and how far back [`writer restore`](backup.md#restore) reaches.
+and how far back [`writer restore`](backup.md#restore) reaches. It does not shorten the time of
+[temporary files](operations.md#temporary-files), which can hold deleted text for over 7 days.
 
 Use the same value in every `writer serve` of a deployment, because each one maintains all
 namespaces that are written through the API.

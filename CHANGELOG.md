@@ -21,6 +21,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The documentation says that `retention_days` does not remove an indexed document
+  that did not change, and that temporary files can outlast `writer.purge_window`.
 - The `search` tool description and the API schema say that `order: "updated_at"`
   with a query sorts only the `limit` most relevant hits.
 - If a scan fails, `writer sync` keeps the documents already read and

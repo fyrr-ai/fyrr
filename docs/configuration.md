@@ -324,7 +324,7 @@ branch = "main"
 | `intervals.members` | absent | How often to read the people and groups of the source. Refused with `fixed`. **Set it for every `sync` source.** |
 | `intervals.reconcile` | `1d` | How often to list all documents, to find those that were deleted. |
 | `row_error` | absent | The most rows that the source may have. A long document takes several. A sync that would exceed it fails with `source_row_limit`. |
-| `retention_days` | absent | At least 1. Leaves out documents that were last changed longer ago, counted when fyrr reads them. An indexed document that has become too old leaves when fyrr reads it again. |
+| `retention_days` | absent | At least 1. Leaves out new and changed documents whose last change is longer ago. [It does not remove indexed documents](#what-retention_days-does-not-do) that did not change. |
 | `settings` | `{}` | How to connect. The page of the connector lists the keys. |
 | `scope` | `{}` | What to read. The page of the connector lists the keys. |
 
@@ -336,12 +336,24 @@ branch = "main"
 - **Every bundled connector supports both modes.** A connector of your own may support only
   one, and then it refuses the other.
 
+### What `retention_days` does not do
+
+- **It does not remove an indexed document that only grew too old.** fyrr checks the age when
+  the connector sends a document, and most connectors send only new and changed ones. `--full`
+  does not change this. To apply a new value to all documents,
+  [purge the source](blocked-sources.md#retiring-and-purging-sources), then add it under a
+  new `id`.
+- **It keeps every document without a time of its last change.** Some connectors, such as
+  `s3`, `smb` and `web`, give none. `local-files` gives one only with
+  `settings.metadata = true`.
+
 ### Change or remove a source
 
 | You want to | Do this |
 | --- | --- |
 | Change the `readers` of a `fixed` source | Edit the list, restart a running `fyrr writer serve`, then run `fyrr writer commit` |
 | Change `scope` or `settings` | Edit them, then sync and commit. With a smaller scope, the other documents leave the index at the latest after the next complete listing (`intervals.reconcile`) |
+| Change `retention_days` | Edit it, then sync and commit. It applies to [new and changed documents](#what-retention_days-does-not-do) |
 | Change `permissions` | [Purge the source](blocked-sources.md#retiring-and-purging-sources), then add it under a new `id` |
 | Stop serving the source | [Retire or purge it](blocked-sources.md#retiring-and-purging-sources), then delete its `[[sources]]` block |
 
