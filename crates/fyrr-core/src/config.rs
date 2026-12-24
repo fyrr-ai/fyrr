@@ -52,7 +52,7 @@ use crate::units::{ByteSize, ConfigDuration};
 
 /// Configuration schema revision: adding a storage backend changes the URI
 /// contract beyond an optional field, so it starts a new major revision.
-pub(crate) const CONFIG_SCHEMA_VERSION: crate::SchemaVersion = crate::SchemaVersion::new(6, 2);
+pub(crate) const CONFIG_SCHEMA_VERSION: crate::SchemaVersion = crate::SchemaVersion::new(6, 3);
 
 /// The whole configuration file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -698,14 +698,24 @@ pub struct HttpConfig {
     #[serde(default = "default_requests_per_minute")]
     #[schemars(range(min = 1))]
     pub user_requests_per_minute: u32,
-    #[serde(default = "default_requests_per_minute")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
-    pub group_requests_per_minute: u32,
+    pub group_requests_per_minute: Option<u32>,
     /// Address of an extra listener that serves `GET /metrics` in the
     /// Prometheus text format; absent, there is none. It has no authentication
     /// and carries no namespace name, identity, query or document text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_listen: Option<String>,
+}
+
+impl HttpConfig {
+    /// Keep a reader-wide ceiling even without groups. An explicit allowance
+    /// above the default must remain usable by one user, key or group.
+    pub fn reader_requests_per_minute(&self) -> u32 {
+        1_200
+            .max(self.user_requests_per_minute)
+            .max(self.group_requests_per_minute.unwrap_or(0))
+    }
 }
 
 impl fmt::Debug for HttpConfig {

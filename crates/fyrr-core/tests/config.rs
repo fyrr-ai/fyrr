@@ -1243,6 +1243,22 @@ fn http_without_a_login_method_stays_valid_for_the_writer_and_the_check_warns() 
     );
     assert!(loaded.config.http_authentication_missing());
     assert!(!loaded.config.reader.http.as_ref().unwrap().public_read);
+    let effective = serde_json::to_value(&loaded.config.reader.http).unwrap();
+    assert_eq!(effective["user_requests_per_minute"], 120);
+    assert!(effective.get("group_requests_per_minute").is_none());
+    assert_error(&format!("{http}group_requests_per_minute=0"), "reader.http");
+    for limit in ["user_requests_per_minute", "group_requests_per_minute"] {
+        let raised = parse(&format!("{MINIMAL}{http}{limit}=5000")).unwrap();
+        assert_eq!(
+            raised
+                .config
+                .reader
+                .http
+                .unwrap()
+                .reader_requests_per_minute(),
+            5000
+        );
+    }
     let public = parse(&format!("{MINIMAL}{http}public_read=true\n")).unwrap();
     assert!(errors(&public).is_empty());
     assert!(!public.config.http_authentication_missing());

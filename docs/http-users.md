@@ -195,9 +195,11 @@ fyrr config check
 fyrr config show | grep identity.oidc
 ```
 
-**Large groups:** all members of a group together may send 120 requests a minute. Raise
-`group_requests_per_minute` in [`[reader.http]`](reader-writer.md#request-limits) when a
-group has many members.
+**Rate limits (needs v0.3.0).** By default, each person can send 120 requests
+a minute and one reader accepts 1,200 in all. Only set `group_requests_per_minute`
+if members should share a limit. It applies to every published group, even a
+whole company. Earlier versions default to 120 per group. See
+[request limits](reader-writer.md#request-limits).
 
 ### 3. Start the writer and the reader
 
@@ -303,7 +305,7 @@ curl https://fyrr.example.com/mcp \
 | The client cannot sign in, or says that it cannot register | It does not name a client that Keycloak knows | Add the reader again with the client ID `fyrr-mcp` ([step 5](#5-connect-an-mcp-client)) |
 | Keycloak shows an error about `redirect_uri` | The address of this MCP client is not among the *Valid redirect URIs* of `fyrr-mcp` | Add it there. Codex prints its address when you add the reader |
 | `401 unauthorized` | The token breaks a [rule](#tokens): most often its audience or scope, or it expired or comes from another realm | Decode it and compare `iss`, `aud`, `scope` and `typ`. If `fyrr` is not in `aud`, check that `fyrr:read` is a *Default* scope of `fyrr-mcp` and that its *Audience* mapper adds to the access token |
-| `429 rate_limited` for many people | The members of a group together sent more than `group_requests_per_minute` | [Raise it](#2-configure-fyrr) |
+| `429 rate_limited` for many people | A shared allowance is exhausted | Check `limit=group` or `limit=reader` in the [reader log](reader-writer.md#request-limits) (needs v0.3.0) |
 | `503 authorization_unavailable` for one user | fyrr does not know the user yet, the account is disabled, or it has no verified address in `verified_domains` | Correct the account, then run `fyrr writer sync --directory`. `fyrr writer status` shows the published directory |
 | The same for two users with one address | The realm allows *Duplicate emails*. An address that several enabled accounts have verified belongs to nobody | Give each account its own address. Disabling the others lets the last one sign in, but does not link its accounts at the sources |
 | The same for a user from LDAP whose address looks right | Keycloak does not mark the address as verified | Turn on *Trust Email* for the LDAP provider, or let an administrator mark it |

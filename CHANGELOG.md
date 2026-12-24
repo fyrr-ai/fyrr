@@ -9,6 +9,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- HTTP readers now allow 120 requests per minute per user or key and 1,200 per reader by default. [Group limits](docs/reader-writer.md#request-limits) apply only when configured. The log names the limit behind a `429`.
 - `reader search` lists hits on a terminal and keeps JSON for pipes and `--json`. Set `RUST_LOG=debug` to see `authorization_cache` counts.
 - `writer sync` and `reader search` suggest fixes for first-run errors, and `writer sync` names a local source whose file patterns match nothing.
 - `writer sync` distinguishes missing folders from denied access and suggests fixes for authentication, permission and rate-limit failures. Install the matching `fyrr-connectors` wheel with the writer.

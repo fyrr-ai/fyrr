@@ -500,7 +500,7 @@ Wait for the seconds in `Retry-After` first: 60 after `429` and 1 after `503`.
 | `deadline_exceeded` | `408` | The deadline passed, while waiting or while running. Or the body took longer than 5 s to arrive. | Raise `deadline_ms`, or ask for less. For a slow body `deadline_ms` does not help: send it faster. |
 | `stale_cursor` | `409` | A cursor expired or no longer fits, see [below](#stale-cursors). | Start again without the cursor. |
 | `embedding_provider_refused` | `424` | The provider refused the text of an `exact` or `retrieval: "vector"` query. | Correct the endpoint, model or key in the reader's `[embedding]`. The same request fails until then. |
-| `rate_limited` | `429` | A user, group or key used up its [requests per minute](#limits), or too many cancellation notices came. | Wait for `Retry-After`. |
+| `rate_limited` | `429` | A user, group, key or reader used up its [requests per minute](#limits), or too many cancellation notices came. | Wait for `Retry-After`. |
 | `cancelled` | `499` | The request was cancelled. The caller has normally gone. | Nothing. |
 | `busy` | `503` | The reader is at a limit, see [below](#when-the-reader-is-busy). | Wait and send it again. |
 | `authorization_unavailable` | `503` | The rights of the caller cannot be decided. | Send it again. If it stays, check the caller's account and the published identity. |
@@ -578,7 +578,7 @@ bounds of single arguments.
 | --- | --- | --- |
 | Open connections | 256 | `503 busy` with `Retry-After: 1`, see [below](#connections). |
 | Requests of one namespace | `reader.concurrency` and a queue, see [below](#requests-at-once) | `503 busy`, or `408 deadline_exceeded`. |
-| Requests per minute | `user_requests_per_minute` and `group_requests_per_minute`, default 120 each | `429 rate_limited` |
+| Requests per minute | 120 per user or key, 1,200 per reader by default, optional [group limit](reader-writer.md#request-limits) (needs v0.3.0) | `429 rate_limited` |
 | Deadline | `deadline_ms`, default 10 s, at most 300 s | `408 deadline_exceeded` |
 | Body | 1 MiB | `413 invalid_argument` |
 | Arrival of the whole body | 5 s | `408 deadline_exceeded` |

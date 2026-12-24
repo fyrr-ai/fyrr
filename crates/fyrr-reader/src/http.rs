@@ -722,7 +722,7 @@ async fn accounted(mut request: Request, next: Next) -> Response {
 /// Only the configured query route can install this access marker.
 #[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
 async fn admit_public(state: &HttpState, call: Call) -> Result<Request, Response> {
-    timeout_at(call.deadline, spend(state, "public"))
+    timeout_at(call.deadline, spend(state, None))
         .await?
         .map_err(|code| refusal(state, false, code))?;
     let mut request = Request::from_parts(call.parts, axum::body::Body::empty());
@@ -747,7 +747,10 @@ async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<
         let fingerprint = Sha256::digest(token.unwrap_or_default().as_bytes()).into();
         let mut limits = timeout_at(deadline, state.control_limits.lock()).await?;
         if !limits.before_auth(fingerprint) {
-            return Err(error(StatusCode::TOO_MANY_REQUESTS, RateLimited));
+            return Err(error(
+                StatusCode::TOO_MANY_REQUESTS,
+                limits::rate_limited("control"),
+            ));
         }
         Some((cancel, fingerprint, permit))
     } else {
@@ -799,10 +802,9 @@ async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<
         let (principal, groups, identity, read) = admit().await?;
         subject.identity = Some(identity);
         subject.read_storage = opened || read;
-        // `open_named` counts the key of a route that names a namespace; MCP
-        // names none, and its key shares that allowance.
-        let api_key = subject.api_key_hash().filter(|_| named.is_none());
-        count_principal(state, deadline, api_key, principal, groups).await?;
+        // Named routes already spent their reader and subject allowances.
+        let mcp = named.is_none().then_some(&subject);
+        count_principal(state, deadline, mcp, principal, groups).await?;
     }
     if let Some(key) = subject.api_key.as_mut() {
         key.grant = Some(crate::auth::ApiKeyGrantCheck::new(
@@ -923,7 +925,7 @@ async fn open_named(
         if !needs.principal {
             timeout_at(deadline, async {
                 state.admission.scope(subject, needs.roles).await?;
-                spend(state, subject.api_key_hash().unwrap_or(&subject.key)).await
+                spend(state, Some(subject)).await
             })
             .await?
             .map_err(refuse)?;
@@ -935,7 +937,7 @@ async fn open_named(
             .admission
             .grant(subject, needs.roles, needs.also, name)
             .await?;
-        spend(state, subject.api_key_hash().unwrap_or(&subject.key)).await?;
+        spend(state, Some(subject)).await?;
         if strong && subject.api_key.is_some() {
             state
                 .admission
@@ -1288,7 +1290,10 @@ async fn refresh(State(state): State<Arc<HttpState>>, request: Request) -> Respo
     }
     let mut refresh = state.refresh.lock().await;
     if refresh.is_some_and(|t| t.elapsed() < MIN_REFRESH_INTERVAL) {
-        let mut response = error(StatusCode::TOO_MANY_REQUESTS, RateLimited);
+        let mut response = error(
+            StatusCode::TOO_MANY_REQUESTS,
+            limits::rate_limited("refresh"),
+        );
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, MIN_REFRESH_INTERVAL.as_secs().into());
