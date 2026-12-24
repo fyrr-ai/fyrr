@@ -30,7 +30,7 @@ ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 #: credential never travels to another machine unencrypted.
 ORIGIN = (
     r"^(?:https://[^/?#@\\\s\x00-\x1f\x7f]+"
-    r"|http://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?)$"
+    r"|http://(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?)$"
 )
 #: Schema keyword marking a secret property.
 SECRET_MARK = "x-fyrr-secret"

@@ -355,6 +355,8 @@ def test_no_connector_sends_a_credential_to_another_machine_unencrypted() -> Non
     assert without == ["imap", "local-files", "postgresql", "smb"]
     with pytest.raises(ValueError, match="invalid_api_endpoint"), client("http://example.org", {}):
         pass
+    with client("http://LOCALHOST:8080", {}):  # A host name has no case.
+        pass
 
 
 def test_local_files_grants_every_configured_reader(tmp_path) -> None:
