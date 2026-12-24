@@ -29,6 +29,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   and Slack. The run still reports the error.
 - The Linux downloads of `fyrr` and `fyrr-reader` now target glibc 2.34 for
   Ubuntu 22.04, Debian 12 and Rocky Linux 9.
+- A `local-files` folder that is suddenly empty, such as the mount point of an
+  unmounted disk, no longer deletes its documents. The sync fails with
+  `local_files_root_empty`. If you emptied the folder on purpose,
+  [put any file in it](docs/connectors/local-files.md#an-empty-directory).
 - Google Drive with `sync` reads the members of a domain or group with more than 16,384 people.
   A directory too large to store fails its members run, not every commit.
 - Unknown API keys trigger at most one storage read per second per writer process.
