@@ -744,6 +744,42 @@ mod providers {
                 );
             }
         }
+        // A public connector gives one account, which a directory links to one person: it
+        // says so to people who sign in, unless the source is `fixed` or reads as people.
+        let oidc = "[identity.oidc]\nissuer = \"https://sso.example\"\naudience = \"fyrr\"\njwks_url = \"https://sso.example/certs\"\n";
+        let sync = "permissions = \"sync\"\nintervals = { permissions = \"1h\", members = \"1h\" }";
+        let fixed = "permissions = \"fixed\"\nreaders = [\"grp:x\"]";
+        let web = "type = \"web\"\nsettings = { api_endpoint = \"https://example.com\" }\nscope = { paths = [\"/\"] }";
+        let zendesk =
+            "type = \"zendesk\"\nsettings = { api_endpoint = \"https://acme.zendesk.com\"";
+        let articles = format!("{zendesk} }}\nscope = {{ locale = \"en-us\", section_ids = [1] }}");
+        let tickets = format!(
+            "{zendesk}, access_token = {{ env = \"KEY\" }} }}\nscope = {{ ticket_ids = [1] }}"
+        );
+        for (oidc, mode, provider, expected) in [
+            (oidc, sync, web, true),
+            (oidc, sync, &articles, true),
+            (oidc, sync, &tickets, false),
+            (oidc, fixed, web, false),
+            ("", sync, web, false),
+        ] {
+            let path = sandbox.input(
+                "fyrr.toml",
+                &config_with(&format!(
+                    "{oidc}\n[[sources]]\nid = \"x\"\n{mode}\n{provider}\n"
+                )),
+            );
+            let config = config_arg(&path);
+            let output = fyrr(&["--config", &config, "config", "check", "--no-env"], false);
+            let (_, stderr) = text(&output);
+            assert!(output.status.success(), "{stderr}");
+            let warning = "warning: sources[0].permissions: people who sign in cannot share its only account, \"usr:public:x\"";
+            assert_eq!(
+                stderr.contains(warning),
+                expected,
+                "{mode} {provider}: {stderr}"
+            );
+        }
         // A path that is a symlink stays valid; the warning says where it leads.
         let target = sandbox.output().join("žluťoučký docs");
         std::fs::create_dir(&target).unwrap();

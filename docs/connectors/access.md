@@ -169,6 +169,11 @@ the form. Tell fyrr whose account it is:
 Keycloak and SCIM provide no such links. Behind one of them, use `fixed` for the
 sources that need a link.
 
+**A source of [public pages](#where-the-rights-come-from) has one account for everybody,**
+and a directory snapshot can link it to one person only. For people who sign in, use `fixed`
+and list a group that all of them have. `config check` warns about such a source when the
+file has `[identity.oidc]`.
+
 After a change of the configuration, restart a running `fyrr writer serve`, then run
 `fyrr writer commit`. After you replace a directory snapshot, run
 `fyrr writer sync --directory`.
