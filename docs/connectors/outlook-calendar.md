@@ -1,36 +1,30 @@
 # Outlook Calendar connector
 
-One source reads the [Microsoft Graph calendar view](https://learn.microsoft.com/en-us/graph/api/calendar-list-calendarview?view=graph-rest-1.0)
-of a single work or school calendar. Graph expands recurring meetings into
-individual occurrences and exceptions in the selected window.
-
-Only events with normal sensitivity are indexed. The connector skips
-personal, private and confidential events, drafts and cancellations.
-**Every fixed reader can search every indexed appointment.** Normal event
-bodies can contain private notes, meeting links and access codes. Choose a
-calendar that all fixed readers may see. Sharing changes do not revoke
-fixed grants.
+> **In short**
+>
+> - **Reads** the events of one work or school calendar between two dates.
+> - **Leaves out** cancelled events, drafts, events marked private, personal or
+>   confidential, attendees and attachments.
+> - **Needs** a Microsoft Graph token.
+> - **Rights with `sync`** come from
+>   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
+> - **Tested** only against an imitation of the service, so start with test data
+>   ([what this means](README.md#all-connectors)).
 
 ## Setup
 
-1. Install the `outlook-calendar` extra as described in
-   [shared configuration](README.md#shared-configuration).
-   Obtain a delegated Graph token with
-   [Calendars.Read](https://learn.microsoft.com/en-us/graph/permissions-reference#calendarsread)
-   for the owner, or `Calendars.Read.Shared` and full event details for
-   a shared calendar. Basic access can omit event bodies.
-   Set `FYRR_OUTLOOK_CALENDAR_TOKEN` in the writer environment. Replace it
-   before expiry and restart the writer. Any override of
-   `settings.api_endpoint` (default `https://graph.microsoft.com`) receives
-   every token. Use a trusted HTTPS origin.
-2. Use the owner's lowercase Microsoft Entra object ID for `owner_id`.
-   Copy the case-sensitive calendar ID without URL encoding from the
-   [owner's calendars](https://learn.microsoft.com/en-us/graph/api/user-list-calendars?view=graph-rest-1.0).
-   Every account reads `/v1.0/users/{owner_id}/calendars/{calendar_id}/calendarView`
-   in the same mailbox.
-3. Choose a fixed window of 1 to 366 days. Both dates are at midnight UTC.
-   The start is inclusive and the end exclusive. Events spanning the
-   start boundary are included.
+1. Get a delegated Microsoft Graph token. Put it into `FYRR_OUTLOOK_CALENDAR_TOKEN` in the
+   writer's environment. It needs one of these permissions:
+   - [`Calendars.Read`](https://learn.microsoft.com/en-us/graph/permissions-reference#calendarsread)
+     for the account's own calendar;
+   - `Calendars.Read.Shared` for a calendar shared with it, with all event details.
+2. Find the owner of the calendar: `owner_id` is their Microsoft Entra object ID, in
+   lowercase.
+3. [List the owner's
+   calendars](https://learn.microsoft.com/en-us/graph/api/user-list-calendars?view=graph-rest-1.0)
+   and copy the `id` of the one you want into `calendar_id`, exactly as it is.
+4. Choose the dates, at most 366 days.
+5. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -49,39 +43,39 @@ start_date = "2026-03-01"
 end_date = "2026-04-01"
 ```
 
+- **`start_date`** and **`end_date`** are at midnight UTC. The end date itself is not
+  included. An event that crosses the start date is.
+- With `fixed`, everybody in `readers` finds every event, with the notes, meeting links and
+  access codes in its text. Choose a calendar that all of them may see.
+- The connector does not renew the token. Replace it before it expires, then restart the
+  writer.
+
+## Documents
+
+Each event is one document; a repeating meeting gives one for every date. The ID is
+`outlook-calendar:<owner-id>:<calendar-id>:<event-id>`. The document holds the subject, or
+`(No subject)`, the start and end in UTC, and the text of the invitation.
+
+| Field | Value |
+| --- | --- |
+| `source_type` | `outlook-calendar-event` |
+| `project` | The calendar ID |
+
+An event is removed when it is deleted, cancelled, marked private or no longer between the
+two dates.
+
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure the identity key,
-intervals and [delegated Graph profiles](onedrive.md#delegated-access-checks).
-Keep the calendar scope above. Give each reader a distinct delegated token
-with the calendar permissions above and access to their own Graph profile.
-Link each account explicitly to `usr:graph:<host>:<user-id>`.
+First [set up `sync`](access.md#set-it-up). Each person needs a delegated token of their
+own with a permission from [Setup](#setup). They must see the full details: somebody who
+sees only free and busy times finds nothing. [Microsoft
+accounts](access.md#microsoft-accounts) shows how to find their ID and connect them:
 
-Each permission or member sync checks the enabled user's Entra ID via
-`/me` and reads the entire window with that user's token. A reader must see
-the same event ID, `changeKey`, rendered text and metadata as the primary
-account and the index. A free/busy view cannot prove access to missing
-details. A denied or incomplete scan excludes that reader. Only readers
-with a match appear as members. No group or anonymous grants are inferred.
-Two scans must agree. Primary errors or inconsistent grants stop the sync
-and can leave previous grants in place until the next successful commit.
+```toml
+[[sources.settings.profiles]]
+user_id = "44444444-4444-4444-8444-444444444444"
+access_token = { env = "FYRR_GRAPH_ALICE" }
+```
 
-## Documents and deletions
-
-Each `outlook-calendar-event` contains the subject, UTC times and inline body.
-The connector extracts text from HTML and stores the Outlook web link as
-the source URI. It does not request attendees, attachments or online
-meeting details separately. The root ID combines `outlook-calendar:`,
-the owner ID, calendar ID and case-sensitive
-[immutable event ID](https://learn.microsoft.com/en-us/graph/outlook-immutable-id)
-separated by colons. A new `changeKey` requires fresh proof even for
-unchanged text.
-
-Each scan requests pages of 25 events. An event that Graph repeats on the next
-page, because another one was added meanwhile, is read once. Missing
-visibility flags, other duplicate IDs and invalid pages fail the scan. Events
-outside the window are left out:
-in a calendar whose time zone is not UTC, Graph also lists all-day events of
-the day before or after it. Changing the window, marking a meeting private or
-cancelling it can remove previously indexed events. Deletion requires two
-complete scans that both leave the event out and a writer commit.
+A new version of an event must be confirmed again for each person, even when its text is the
+same.

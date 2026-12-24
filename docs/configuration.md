@@ -2,87 +2,159 @@
 
 > **In short**
 >
-> - One TOML file holds the whole deployment; this page covers the file,
->   secrets, `[storage]`, `[embedding]` and `[[sources]]`.
-> - Most deployments set only these tables and `[identity]`, which has
->   [its own page](identity.md).
-> - `[namespace]` is in [tuning](tuning.md); `[reader]` and `[writer]` are in
->   [reader and writer settings](reader-writer.md).
+> - One TOML file, `fyrr.toml`, describes the whole deployment. Every writer and reader
+>   uses the same one.
+> - Start from the [complete example](#a-complete-example). Most deployments need nothing
+>   beyond its tables.
+> - This page covers secrets, `[storage]`, `[embedding]` and `[[sources]]`. The
+>   [other tables](#where-each-setting-is-described) have their own pages.
+> - Run `fyrr config check` after every change.
 
-`fyrr` reads `fyrr.toml` in the
-working directory, `--config PATH` or `FYRR_CONFIG`. Unknown keys are
-rejected, and error messages name the key path, or the line and column if the
-file does not parse, without quoting a value.
-`schemas/config.schema.json` is the generated JSON Schema for editors;
-`fyrr config check`, `config show` and `config schema` are described in the
-[CLI reference](cli.md#fyrr-config). Most deployments set only `[storage]`,
-`[embedding]`, `[identity]` and `[[sources]]`; the keys under
-[Advanced tuning](tuning.md#advanced-tuning) are best left at their defaults.
+## A complete example
 
-The default `[namespace.retrieval]` policy gives the dense lane weight `0.5`
-and spreads the head of an answer over the sources. These settings are
-recorded with each published version. They are defaults for a namespace created from this
-file: the namespace keeps the settings it was created with, whatever a
-process's file says ([upgrades](operations.md#upgrades)).
+```toml
+[namespace]
+name = "acme"                                      # the name of your index
+
+[storage]
+uri = "s3://acme-fyrr/prod"                        # or file:///var/lib/fyrr on one host
+region = "eu-central-1"
+
+[embedding]                                        # any OpenAI-compatible service
+endpoint = "https://embeddings.example.com/v1"
+model = "BAAI/bge-m3"
+dimensions = 1024
+api_key = { env = "FYRR_EMBEDDING_API_KEY" }
+reader_live = true                                 # searches may call the service too
+
+[embedding.spend]                                  # millionths of a US dollar
+limit_microusd = 50000000
+max_call_microusd = 2000
+
+[identity]                                         # who searches, over stdio
+stdio_user = "ada@example.com"
+stdio_readers = ["grp:engineering"]
+hashing_key = { env = "FYRR_IDENTITY_KEY" }
+
+[[sources]]                                        # what to index, and who may read it
+id = "handbook"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:engineering"]
+
+[sources.scope]
+paths = ["/srv/handbook"]
+```
+
+Check the file, then look at the settings in effect. The second command hides secrets:
+
+```sh
+fyrr config check
+fyrr config show
+```
+
+[`config/fyrr.example.toml`](../config/fyrr.example.toml) shows more of the tables. It is an
+example of the format and leaves out keys that a running deployment may need, such as
+`[embedding.spend]`. For a real deployment, follow the
+[minimal production setup](deployment.md#minimal-production-setup).
+
+### Where each setting is described
+
+| Table | What it sets | Page |
+| --- | --- | --- |
+| `[storage]`, `[embedding]`, `[[sources]]` | Where the index lives, who makes the vectors, what is indexed | This page |
+| `[identity]` | Who calls, and what they may read | [Identity](identity.md) |
+| `[namespace]` | Name, language, attributes, vectors, ranking | [Namespace settings](tuning.md) |
+| `[reader]`, `[writer]` | HTTP, cache, limits, schedules, maintenance | [Reader and writer settings](reader-writer.md), and for search depth and memory [Search performance and memory](performance.md) |
+
+### How fyrr reads the file
+
+- **Where it looks:** `fyrr.toml` in the working directory, `--config PATH`, or the path in
+  `FYRR_CONFIG`.
+- **Mistakes stop it.** An unknown key is an error. The message names the key, or the line
+  and column if the file does not parse. It never shows a value.
+- **Mistakes that would only show later are found by `config check`,** for example a missing
+  `identity.hashing_key`, or a missing `identity.encryption_key` with a
+  `permissions = "sync"` source. More about the [`config` commands](cli.md#fyrr-config).
+- **Restart `fyrr writer serve` and `fyrr reader serve` after a change.** Each of them keeps
+  the file it started with. The syncs that `writer serve` starts do read the new file. But
+  until you restart it, it publishes with the old lists of readers: those of `fixed`
+  sources, of `stdio_readers` and of API keys.
+- **A new or changed API key** also needs [`fyrr writer keys`](identity.md#publish-the-keys).
+- **Some settings are fixed when the namespace is created:** the embedding model and most of
+  `[namespace]`. The namespace then keeps them, whatever a file says
+  ([what is fixed](tuning.md#what-is-fixed)).
+- **For your editor**, `schemas/config.schema.json` is the JSON Schema of the file.
 
 ## Secrets
 
-A secret is always a reference to an environment variable:
+The file never holds a secret. It names an environment variable instead:
 
 ```toml
 secret_access_key = { env = "FYRR_S3_SECRET_ACCESS_KEY" }
 ```
 
-A literal in a secret field is refused. So is a string under a secret-like
-key (`token`, `password`, `secret`, `api_key`, `credential`, …) anywhere in
-a source's `settings` or `scope`, including inside arrays. Provider schemas
-mark their own secret fields (`x-fyrr-secret`); those accept only an
-environment reference too. Variable names match `^[A-Z_][A-Z0-9_]*$`.
+- Names of variables use capital letters, digits and `_`, and do not start with a digit
+  (`^[A-Z_][A-Z0-9_]*$`).
+- fyrr refuses a secret that is written into the file. In the `settings` and `scope` of a
+  source, this covers every field that the connector marks as secret, and every key that
+  looks like one: `token`, `password`, `secret`, `api_key`, `credential` and similar, also
+  inside lists.
+- To keep a connector's credential encrypted in storage instead of the environment, use
+  [`fyrr writer credential`](cli.md#store-a-credential).
 
-Durations and byte sizes are TOML strings. A duration is an integer with a
-unit: `"500ms"`, `"30s"`, `"15m"`, `"1h"`, `"1d"`. A byte size is an integer
-with `B`, `KiB`, `MiB`, `GiB` or `TiB`, or without a unit for bytes
-(`"4096"`); a bare TOML integer is refused. Keys documented as an integer,
-such as `reader.mirror_max_bytes`, take a TOML integer instead.
+### Durations and sizes
+
+| Kind | How to write it | Examples |
+| --- | --- | --- |
+| Duration | A string: an integer with `ms`, `s`, `m`, `h` or `d` | `"500ms"`, `"30s"`, `"15m"`, `"1h"`, `"1d"` |
+| Byte size | A string: an integer with `B`, `KiB`, `MiB`, `GiB` or `TiB`. Without a unit it means bytes | `"16MiB"`, `"4096"` |
+| Integer | A number without quotes, where the key says so | `reader.mirror_max_bytes = 8589934592` |
+
+Durations and byte sizes need the quotes, and no leading zero. Zero does not switch a job off:
+an interval of `"0s"` is refused.
 
 ## `[storage]`
 
+Writers and readers share nothing but this storage.
+
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `uri` | required | `s3://bucket[/prefix]` for S3 or an S3-compatible service, or `file:///absolute/path` for a directory on this host ([local storage](#local-storage)). |
-| `region` | `us-east-1` | |
-| `endpoint` | absent | Endpoint of an S3-compatible service; absent uses `AWS_ENDPOINT_URL` when set, otherwise AWS S3. |
-| `allow_http` | `false` | Allow a plain-HTTP endpoint (development only). |
-| `virtual_hosted_style` | `false` | Virtual-hosted-style requests instead of path-style. |
-| `kms_key_id` | absent | KMS key (ID, ARN or alias) that encrypts every object fyrr writes; absent, the bucket's default encryption applies. See [encryption at rest](security.md#encryption-at-rest). |
-| `access_key_id`, `secret_access_key`, `session_token` | absent | Set `access_key_id` and `secret_access_key` together; `session_token` requires both. Otherwise uses the environment and role sources below. |
+| `uri` | required | `s3://bucket[/prefix]` for S3 or a compatible service, or `file:///absolute/path` for a directory on this host ([local storage](#local-storage)). |
+| `region` | `us-east-1` | Region of the bucket. |
+| `endpoint` | absent | Address of an S3-compatible service. The variable `AWS_ENDPOINT_URL_S3` overrides it. Without both, fyrr uses `AWS_ENDPOINT_URL`, then `AWS_ENDPOINT`, then AWS S3. |
+| `allow_http` | `false` | Allows an endpoint without TLS. For development only. |
+| `virtual_hosted_style` | `false` | Puts the bucket into the host name instead of the path. |
+| `kms_key_id` | absent | KMS key (ID, ARN or alias) that encrypts every object fyrr writes. Without it the bucket's default encryption applies. See [encryption at rest](security.md#encryption-at-rest). |
+| `access_key_id`, `secret_access_key`, `session_token` | absent | Credentials as `{ env = "VAR" }`. Set the first two together. `session_token` needs both. |
 
-An S3 prefix has no `.`, `..` or empty segments (slashes at its end are
-ignored) and holds only ASCII letters, digits, spaces and `!$&'()+,-.:;=@_`;
-it is never percent-decoded. `config check` and every other command refuse any
-other prefix, which fyrr and [Lance](architecture.md#terms) would read as two
-different ones.
+**The prefix** may hold ASCII letters, digits, spaces and `!$&'()+,-.:;=@_`, but no empty,
+`.` or `..` part. Any other prefix is refused. Slashes at its end are ignored, and it is
+never percent-decoded.
 
-All keys but `uri` configure S3 access; with a `file://` URI, `config check`
-refuses each of them, also one that repeats its default.
+**Only `uri` works with a `file://` directory.** `config check` refuses every other key, also
+one that repeats its default.
 
-An S3-compatible service must honor `If-None-Match: *` and `If-Match` on PUT:
-the namespace lease and the serving head are replaced only under these
-conditions. Creating or copying a namespace checks both and fails with
-`conditional_put_unsupported` where one is not honored. A namespace that
-already exists is not checked. Deleting a namespace also needs `If-Match`
-[on DELETE](operations.md#upgrades).
+**An S3-compatible service must honor conditional requests.** fyrr replaces the lease and the
+serving head of a namespace only with a PUT under `If-None-Match: *` or `If-Match`. It checks
+both when you create or copy a namespace. If the service does not honor one, the command
+fails with `conditional_put_unsupported`, and you need another service. A namespace that
+already exists is not checked. To delete a namespace, the service must also honor `If-Match`
+[on DELETE](cli.md#namespace-deletion-failures).
 
-S3 uses explicit credential references or `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY` and optional `AWS_SESSION_TOKEN`. Without static
-credentials, it tries web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` and
-`AWS_ROLE_ARN`), container role credentials, then an EC2 instance profile.
+### S3 credentials
 
-Set `AWS_EC2_METADATA_DISABLED=true` on a non-EC2 host when no role credentials
-are available. It disables only the EC2 metadata fallback and reports
-`storage_unavailable` immediately instead of waiting for metadata discovery.
-Explicit credentials, web identity and ECS/EKS container credentials remain
-enabled. Leave it unset on EC2 when using the instance's role.
+fyrr takes the first of these that it finds:
+
+1. The keys in the file, as above.
+2. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optionally `AWS_SESSION_TOKEN`.
+3. Web identity: `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`.
+4. The role of an ECS or EKS container.
+5. The role of the EC2 instance.
+
+**On a host outside EC2, set `AWS_EC2_METADATA_DISABLED=true`.** Without credentials, fyrr
+then reports `storage_unavailable` at once instead of waiting for step 5. The other steps
+still work. Leave it unset on EC2 when you use the role of the instance.
 
 ### Local storage
 
@@ -91,136 +163,184 @@ enabled. Leave it unset on EC2 when using the instance's role.
 uri = "file:///var/lib/fyrr"
 ```
 
-Use local storage for one host and user:
+Use a local directory when one host runs everything:
 
-- Writers and readers run as the same user. The root must be private,
-  owned by that user and have no symlink ancestors; new roots use mode 0700.
-- Use a local filesystem with user extended attributes and `fsync`. NFS,
-  SMB/CIFS, AFS, Ceph and 9p are detected and refused. FUSE, virtiofs,
-  Lustre and other remote or synchronized filesystems remain unsupported.
-- The URI must be absolute, without a host, query, `.`, `..` or empty
-  segments; percent-encode reserved characters (`file:///srv/my%20data`).
-- Back up the whole root with its extended attributes and coordination file;
-  never edit its objects. To move between local storage and S3, sync into a
-  fresh namespace on the other storage.
-- The filesystem keeps a directory after its last object is deleted, where S3
-  has no empty prefix, so the [namespace list](http-api.md#listing-namespaces)
-  can still show the name of a namespace that was deleted completely.
+- **One user.** Writers and readers run as the same user, who owns the directory. It must be
+  private, and no part of its path may be a symlink. fyrr creates a new one with mode 0700.
+- **A real local file system** with extended attributes and `fsync`. NFS, SMB/CIFS, AFS, Ceph
+  and 9p are detected and refused. FUSE, virtiofs, Lustre and other remote or synchronized
+  file systems are not supported either.
+- **An absolute path** without a host, a query, or empty, `.` or `..` parts. Percent-encode
+  reserved characters: `file:///srv/my%20data`.
+- **Back up the whole directory**, with its extended attributes. Never edit the files in
+  it.
+- **To move between a directory and S3**, copy the namespace with
+  [`fyrr writer namespace copy`](cli.md#copy-a-namespace).
+- **An empty directory can stay behind.** After a namespace was deleted completely, the
+  [namespace list](http-api.md#listing-namespaces) can still show its name.
 
-See [local storage mechanics](architecture.md#local-storage) for coordination,
-cleanup and mirror behavior. The configuration schema is revision `6.2`.
+[Local storage mechanics](architecture.md#local-storage) explains atomic writes, extended
+attributes and locking.
 
 ## `[embedding]`
 
-The [provider](architecture.md#terms) must implement the OpenAI-compatible embeddings protocol.
-The table is optional: without it no document is embedded, and every document
-carries its own vector (the [write API](http-api.md#write-documents)'s `vector`,
-a connector section's `vector`).
+fyrr calls an embeddings service that speaks the OpenAI protocol. The writer embeds
+documents, and with `reader_live = true` the reader embeds queries.
+
+**Choose the model before you create the namespace.** The model, `dimensions`,
+`send_dimensions` and the `roles` are fixed for its life. Another model needs a
+[new namespace](upgrades.md#switch-to-a-fresh-namespace). The same holds for the
+[language](tuning.md#the-analyzer-of-the-text) of the full-text search, so choose both now.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `endpoint` | `""` | Base URL of the embeddings API (`…/v1`). Empty, a document without a vector is refused; `config check` warns about it when there are `[[sources]]`. |
+| `endpoint` | `""` | Base URL of the service, ending in `/v1`. Empty means [no service](#without-an-embeddings-service). |
 | `model` | `BAAI/bge-m3` | 1–512 UTF-8 bytes. |
-| `dimensions` | `1024` | 1–8192; must match the model. A new namespace needs a multiple of 8, which the dense index requires. |
-| `send_dimensions` | `false` | Send `dimensions` in the request. |
-| `roles.document.prefix`, `roles.query.prefix` | absent | Prefix of at most 4096 UTF-8 bytes before the text of that role; set both for a model that wants one prefix everywhere. |
-| `roles.document.input_type`, `roles.query.input_type` | absent | 1–128 UTF-8 bytes, sent as `input_type` only when configured. |
+| `dimensions` | `1024` | 1–8192. Must match the model, and be a multiple of 8 for a new namespace. |
+| `send_dimensions` | `false` | Sends `dimensions` in each request, for models that can shorten their vectors. |
+| `roles.document.prefix`, `roles.query.prefix` | absent | Text before every document or query, at most 4096 UTF-8 bytes. Set both for a model that wants the same prefix everywhere. |
+| `roles.document.input_type`, `roles.query.input_type` | absent | 1–128 UTF-8 bytes that are sent as `input_type`. |
 | `api_key` | absent | `{ env = "VAR" }`. |
-| `batch_size` | `32` | 1–2048 documents per request. |
-| `timeout` | `30s` | Of an embedding call with its retries, at most three; must be greater than zero. |
-| `reader_live` | `false` | Permit readers to embed queries after authorization. When disabled, a default text query without a vector degrades to lexical search. [Vector retrieval](http-api.md#retrieval) that requires embedding fails. Lexical retrieval and supplied vectors need no embedding. |
-| `spend` | absent | Required for live calls: `limit_microusd` and `max_call_microusd` (1 to `limit_microusd`), in millionths of a US dollar. The scope is one reader process, one `writer sync` invocation (split evenly across its sources), one source run under `writer serve`, or the write API of one `writer serve` process (all its requests together: once used up, a write whose texts need embedding is refused with `embedding_spend_limit_exceeded` until the limit is raised or the process starts again), including retries; it is not an account-wide cap. |
-| `local_cache` | absent (`$XDG_CACHE_HOME/fyrr/writer-embeddings`) | Writer document-vector cache directory. It and its per-source directories must be private to the writer's user (mode 0700 when created); otherwise embedding fails with `embedding_local_cache_configuration_invalid`. On a mount whose mode the writer cannot change (an `emptyDir` or a volume with `fsGroup`), point it at a subdirectory of the mount, which the writer creates with mode 0700. |
+| `batch_size` | `32` | 1–2048 texts of documents in one request. |
+| `timeout` | `30s` | Limit for one call with its retries. Must be greater than zero. |
+| `reader_live` | `false` | Lets readers embed queries. See [vector search](#vector-search-needs-a-query-vector). |
+| `spend` | absent | What fyrr may spend: `limit_microusd` and `max_call_microusd`. **Required with an `endpoint`**: without it a sync fails with `embedding_spend_limit_required`. See [the spending limit](#the-spending-limit). |
+| `local_cache` | absent (`$XDG_CACHE_HOME/fyrr/writer-embeddings`, else `~/.cache/fyrr/writer-embeddings`) | Where the writer keeps the vectors of documents. See [the vector cache](#the-vector-cache). |
 
-A reader keeps the vectors of recent queries, at most 16 MiB of them for each open
+### Vector search needs a query vector
+
+With `reader_live = true`, the reader sends the text of a query to the service, after it has
+checked the caller. Without it:
+
+- a normal search answers from the text index alone and says that it is degraded,
+- a search that [demands vectors](http-search.md#retrieval) fails,
+- a search that brings its own vector works.
+
+### The spending limit
+
+```toml
+[embedding.spend]
+limit_microusd = 50000000    # 50 US dollars
+max_call_microusd = 2000     # what one request may cost at most
+```
+
+Both amounts are millionths of a US dollar, and `max_call_microusd` is at most
+`limit_microusd`. **Every request counts as `max_call_microusd`, whatever it really costs**,
+also one that only checks the model. This example therefore allows 25,000 requests. When the
+limit is used up, a sync that needs the service fails with `embedding_spend_limit_exceeded`,
+and a normal search answers from the text index alone.
+
+**It is not a limit for your account.** It starts again with every process or run:
+
+| Who calls | What shares one limit |
+| --- | --- |
+| A reader | The whole process |
+| `fyrr writer sync` | One run of the command, split evenly across its sources |
+| `fyrr writer serve`, for sources | One run of one source |
+| `fyrr writer serve`, for the write API | All its requests together. Once it is used up, a write that needs vectors fails with `embedding_spend_limit_exceeded` until you raise it or restart the process |
+
+**How many requests run at once.** A long text is sent in at most 4 requests at a time. So
+your service sees up to 4 × `--jobs` requests at once from `writer sync` or `writer serve`,
+and 4 more from the write API, for all its namespaces together. After a `429`, a `5xx` or a
+lost connection, the rest of that text goes out one request at a time.
+
+**Failed requests count too.** A request is tried at most 4 times, and every try counts, also
+when it is unknown whether the service did the work. While the service is down, a long text
+can therefore use up 16 tries (4 requests × 4) before it fails. The
+[check of the model](#the-check-of-the-model) can use up 12 more (3 requests × 4).
+
+### The vector cache
+
+The writer keeps the vectors of documents in `local_cache`, so that you do not pay again for
+an unchanged text. Vectors that arrived before a text failed are kept too.
+
+- It holds up to 256 MiB for each source and namespace, and drops the oldest vectors when it
+  is full. They are paid for again when they are next needed, and so are all of them on
+  another host.
+- The directory and the ones inside must be private to the writer's user (mode 0700).
+  Otherwise embedding fails with `embedding_local_cache_configuration_invalid`.
+- On a mount whose mode the writer cannot change, such as an `emptyDir` or a volume with
+  `fsGroup`, point it at a subdirectory. The writer creates that with mode 0700.
+
+The reader keeps the vectors of recent queries in memory, at most 16 MiB of them for each open
 namespace, within its memory budget.
 
-The writer checks `model` against the provider's model catalog
-(`GET embeddings/models`, then `GET models`; where neither exists, one probe
-embedding of a fixed text) when it starts and before its first document
-embedding. A reader does not: a query sends only its embedding request, and the
-reader refuses a response that names another model, holds another number of
-vectors or of dimensions, or holds a vector that is zero or not finite. A
-provider that embeds with another model of the same dimensions and names no
-model in its response, or names the configured one, is not caught by the
-reader.
+### The check of the model
 
-The writer declares its spend before every call and reserves
-`max_call_microusd` even for an ambiguous timeout. It sends the batches of one
-text at most 4 at a time, and each call retries on its own (at most three
-retries, each reserving again), so up to 16 attempts of one text are reserved at
-once. A client that has not checked the model yet (the write API's, at its first
-text) checks it before the first batch, once: up to 12 more attempts (the
-catalog, `GET models` and a probe embedding, each with its retries). After an
-attempt answered `429` or `5xx`, or failed in transport, the text's next
-batches go out one at a time; after a batch fails none goes out, the
-calls already sent finish and their vectors are cached, and the text fails. A
-provider that is down thus costs a text up to 16 reserved attempts before it
-fails, 4 times what one call at a time would reserve. Each text being embedded
-at once may send one provider up to 4 embedding calls at a time: up to
-4 × `--jobs` for `writer sync` and `writer serve`, and 4 more for the write API
-of `writer serve`. All namespaces in the write API share those 4 slots and
-the process spend limit. Requests for the same embedding cache take turns.
-A cache hit in another namespace can proceed while a provider call is pending.
+- **The writer** looks for `model` in the catalog of the service (`GET embeddings/models`, on
+  a `404` `GET models`). A catalog without the model fails the check. If both answer `404`,
+  the writer embeds a short fixed text instead. It checks at every content sync, even when
+  nothing changed, and before the first text that a client of the write API needs embedded.
+- **The reader** makes no such check. It refuses an answer that names another model, has
+  another number of vectors or dimensions, or holds a vector that is zero or not finite.
+- **What the reader cannot notice:** a service that uses another model with the same
+  `dimensions` and does not say so. Search results are then wrong. Keep the service on the
+  model that the namespace was created with.
 
-The model, dimensions, prefixes,
-roles and `send_dimensions` are recorded when the namespace is created and bind
-it for its life: a process whose file differs serves the namespace with its own
-profile, and a change needs a fresh namespace ([upgrades](operations.md#upgrades)).
+### Without an embeddings service
+
+Leave out `[embedding]` when every document brings its own vector: the `vector` of the
+[write API](http-write.md), or the vector that a connector delivers. A document
+without a vector is refused. `config check` warns when the file also has `[[sources]]`.
 
 ## `[[sources]]`
 
+One `[[sources]]` block for each source. This one reads a GitHub repository with the rights
+that people have there:
+
+```toml
+[[sources]]
+id = "github"
+type = "github"
+permissions = "sync"
+
+[sources.intervals]
+permissions = "15m"
+members = "15m"
+
+[sources.settings]                  # how to connect
+app_id = 12345
+installation_id = 67890
+account_id = 24680
+private_key = { env = "FYRR_GITHUB_APP_KEY" }
+
+[[sources.scope.repositories]]      # what to read
+id = 13579
+branch = "main"
+```
+
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `id` | required | Stable for the life of the source: lowercase letters, digits, `_` and `-`, at most 63 bytes. `container`, `grp` and `usr` are reserved and refused. |
-| `type` | required | Provider name, for example `local-files`, `google-drive`, `notion`, `github`, `slack`, `jira`. |
-| `permissions` | `sync` | `sync` maps the source's own permissions; `fixed` grants the listed `readers` to every document. |
-| `readers` | `[]` | Reader tokens of a fixed connection; at least one. Refused under `sync`. |
-| `intervals.content` | `15m` | |
-| `intervals.permissions` | absent | Required for `sync`, refused for `fixed`. |
-| `intervals.members` | absent | Membership snapshot interval; refused for `fixed`. |
-| `intervals.reconcile` | `1d` | Full-ID listing interval. |
-| `row_error` | absent | A sync that would give the source more rows than this fails. |
-| `retention_days` | absent | At least 1: retention of incoming documents. |
-| `settings` | `{}` | Provider connection settings, validated by the provider's schema. |
-| `scope` | `{}` | What to sync, validated by the provider's schema. |
+| `id` | required | Your name for the source: at most 63 lowercase letters, digits, `_` and `-`, first a letter or a digit. Do not change it after the first sync. `container`, `grp` and `usr` are reserved. |
+| `type` | required | The connector, for example `github`, `notion` or `local-files`. See [all connectors](connectors/README.md#all-connectors). |
+| `permissions` | `sync` | `sync` uses the rights of the source. `fixed` shows every document to everybody in `readers`. See [choose a mode](connectors/access.md#choose-a-mode). |
+| `readers` | `[]` | The [reader tokens](identity.md#reader-tokens) that may read a `fixed` source, at least one. Refused with `sync`. |
+| `intervals.content` | `15m` | How often to read new and changed documents. |
+| `intervals.permissions` | absent | How often to read who may open what. Required with `sync`, refused with `fixed`. |
+| `intervals.members` | absent | How often to read the people and groups of the source. Refused with `fixed`. **Set it for every `sync` source.** |
+| `intervals.reconcile` | `1d` | How often to list all documents, to find those that were deleted. |
+| `row_error` | absent | The most rows that the source may have. A long document takes several. A sync that would exceed it fails with `source_row_limit`. |
+| `retention_days` | absent | At least 1. Leaves out documents that were last changed longer ago, counted when fyrr reads them. An indexed document that has become too old leaves when fyrr reads it again. |
+| `settings` | `{}` | How to connect. The page of the connector lists the keys. |
+| `scope` | `{}` | What to read. The page of the connector lists the keys. |
 
-A fixed connection makes no permission or member reads; `config check` warns
-that every listed reader may read every document. Providers that support
-only one mode refuse the other.
-The [connector pages](connectors/README.md) list each provider's `settings`
-and `scope`.
+- **Without `intervals.members`, a `sync` source can look empty.** fyrr does not learn which
+  people and groups exist there, so whoever is linked through a directory finds nothing.
+  `config check` does not warn about it.
+- **With `fixed`, fyrr never asks the source who may read.** `config check` reminds you that
+  every reader on the list sees every document.
+- **Every bundled connector supports both modes.** A connector of your own may support only
+  one, and then it refuses the other.
 
-A source's `permissions` mode is fixed for its life. The rows of a `sync`
-source carry readers scoped by its `id`, and its stored member and permission
-reads grant those readers. If you switch the source to `fixed` or remove it
-without [retiring it](operations.md#retiring-and-purging-sources), the writer
-keeps the stored reads. They stop granting access when the next commit applies
-the configuration or the writer publishes a changed directory. A directory
-sync that returns unchanged leaves the published rights in effect.
+### Change or remove a source
 
-`writer status` warns `unsynced_source_inputs` and lists the affected sources in
-`unsynced_sources`. Once the writer rebuilds the identity, rows that still
-carry only the source's scoped readers are unreadable until republished or
-the source is retired. To change the mode, purge the source
-(`writer source purge SOURCE --confirm`) and sync it under a new `id`; to
-remove a source, retire or purge it before deleting its block. Making the
-source `sync` again grants its stored reads again until its next members and
-permission reads replace them.
+| You want to | Do this |
+| --- | --- |
+| Change the `readers` of a `fixed` source | Edit the list, restart a running `fyrr writer serve`, then run `fyrr writer commit` |
+| Change `scope` or `settings` | Edit them, then sync and commit. With a smaller scope, the other documents leave the index at the latest after the next complete listing (`intervals.reconcile`) |
+| Change `permissions` | [Purge the source](blocked-sources.md#retiring-and-purging-sources), then add it under a new `id` |
+| Stop serving the source | [Retire or purge it](blocked-sources.md#retiring-and-purging-sources), then delete its `[[sources]]` block |
 
-## Example
-
-`config/fyrr.example.toml` is a configuration-validation example: it shows
-the shape of a deployment with a fixed and a synced source, and the test
-suite checks that it passes `config check --no-env`. It omits keys a running
-deployment may need, such as `[embedding.spend]`;
-[minimal production setup](deployment.md#minimal-production-setup) shows a
-configuration that runs.
-
-`config check` refuses a file that would fail only at run time: without
-`identity.hashing_key`, or without `identity.encryption_key` while a
-`permissions = "sync"` source exists ([identity](identity.md#identity)).
-
-```sh
-fyrr --config config/fyrr.example.toml config check --no-env
-```
+**Do not just delete the `[[sources]]` block of a source that people must no longer
+read.** Its documents stay in the index. With `fixed`, people go on
+reading them ([why](blocked-sources.md#why-deleting-the-block-is-not-enough)).

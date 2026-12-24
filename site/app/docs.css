@@ -21,6 +21,7 @@
   .toc a { display: block; padding: 4px 0; color: var(--fg-dim); transition: color .15s; }
   .toc a:hover, .toc a.is-on { color: var(--fg); }
   .toc a.toc--3 { padding-left: 12px; }
+  .toc a.toc--4 { padding-left: 24px; }
 
   /* ===== prose ===== */
   .prose { min-width: 0; font-size: 16px; line-height: 1.7; color: #d6d6d6; }
@@ -52,8 +53,8 @@
   .prose blockquote li + li { margin-top: 4px; }
   .prose .table { overflow-x: auto; border-top: 1px solid var(--line); }
   .prose table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.55; }
-  .prose th { padding: 10px 14px 10px 0; text-align: left; font-weight: 400; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--fg-dim); border-bottom: 1px solid var(--line); white-space: nowrap; }
-  .prose td { padding: 10px 14px 10px 0; vertical-align: top; border-bottom: 1px solid var(--line); }
+  .prose th { padding: 10px 14px; text-align: left; font-weight: 400; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--fg-dim); border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .prose td { padding: 10px 14px; vertical-align: top; border-bottom: 1px solid var(--line); }
   .prose td:first-child { color: var(--fg); }
   .prose td:first-child code { white-space: nowrap; overflow-wrap: normal; }
   .prose img { display: block; max-width: 100%; height: auto; margin: 28px 0; }

@@ -2,263 +2,480 @@
 
 > **In short**
 >
-> - The `[identity]` table: the stdio subject, the hashing and encryption
->   keys, and how long permission and directory reads stay valid.
-> - `[identity.directory]` selects where [canonical users](architecture.md#terms) and groups come from;
->   `[identity.oidc]` holds the OIDC settings for HTTP MCP and
->   `[[identity.api_keys]]` declares keys with explicit grants.
-> - Read it when you set up who may read: one user over stdio, or many users
->   over HTTP.
+> - These are the `[identity…]` settings: who calls fyrr, how they prove it, and which
+>   documents they may read.
+> - Pick [how people reach fyrr](#choose-how-people-reach-fyrr) first. Each way needs other
+>   settings.
+> - Keep [`hashing_key`](#the-two-keys) the same on every host and for the life of the
+>   namespace.
+> - [HTTP login and users](http-users.md) sets up API keys and Keycloak step by step.
 
-The rest of the configuration file is described in
-[configuration](configuration.md), [tuning](tuning.md) and
-[reader and writer settings](reader-writer.md); what these keys protect is
-in the [security model](security.md).
+## Choose how people reach fyrr
+
+| How people reach fyrr | Who is calling | What you set |
+| --- | --- | --- |
+| Over stdio: the MCP client starts `fyrr reader serve` | One person per process | `stdio_user` and `stdio_readers` in [`[identity]`](#identity) |
+| Over HTTP with an API key | One agent role per key | [`[[identity.api_keys]]`](#identityapi_keys) |
+| Over HTTP by signing in | Every person with their own account | [`[identity.oidc]`](#identityoidc) and a [directory](#identitydirectory) that knows the people |
+
+API keys and sign-in work side by side. A reader with `[reader.http]` does not start
+without at least one of them, unless [`public_read`](reader-writer.md#readerhttp) is on.
+`config check` warns when both are missing. The writer needs neither, so you can remove
+the last key and still publish that change.
+
+### Reader tokens
+
+A *reader token* is the right to read as somebody: `usr:<id>` for a person, `grp:<id>` for
+a group. A document lists the tokens that may read it. A caller reads the documents that
+list at least one of the caller's tokens.
+
+| Who | Their reader token |
+| --- | --- |
+| A person from a directory | `usr:` and the e-mail address in lower case: `usr:ada@example.com` |
+| A Keycloak group | `grp:keycloak:` and the group's ID in Keycloak |
+| A SCIM group | `grp:scim:` and the `id` that fyrr returned when the group was created |
+| A person or group that you define yourself | Any name you choose: `usr:me`, `grp:engineering` |
+| An account at a synchronized source | Its form is on the [page of the connector](connectors/README.md), for example `usr:github.com:12345` |
+
+You write them in the `readers` of a [source with fixed readers](configuration.md#sources),
+in `stdio_readers`, and in the `readers` of an API key.
+
+**A token in `stdio_readers` or of an API key counts in every source.** It also opens what a
+`sync` source shares with an account or group of that name. For each `sync` source it counts
+once more toward `max_tokens_per_user`.
 
 ## `[identity]`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `stdio_user` | absent | The subject of the stdio MCP transport (one process, one identity). |
-| `stdio_readers` | `[]` | Reader tokens (`usr:<id>`, `grp:<id>`) of the stdio subject. |
-| `hashing_key` | required | Namespace HMAC key, `{ env = "VAR" }`; the same value on every writer and reader. Only hashed reader tokens and [principal](architecture.md#terms) keys enter the published artifacts and rows. After a change, the `readers` that the [write API](http-api.md#write-documents) stored before it match nobody until the documents are written again. |
-| `encryption_key` | absent | 32 random bytes as 64 hexadecimal characters, `{ env = "VAR" }`; a separate secret from `hashing_key`. Encrypts persisted identity inputs (directory snapshots, membership, SCIM state, stored credentials). `config check` requires it with a `permissions = "sync"` source, a `snapshot` or `keycloak` directory, or writer administration. |
-| `max_tokens_per_user` | `5000` | 1–8192. A subject with more reader tokens gets `authorization_unavailable`; other subjects are unaffected. |
-| `max_state_bytes` | `16MiB` | 1 MiB to 256 MiB. The most the encrypted SCIM state may hold, as JSON; see [directory sizes](#directory-sizes). |
-| `max_snapshot_bytes` | `16MiB` | 1 MiB to 256 MiB. The most a directory snapshot may hold, as it is written; see [directory sizes](#directory-sizes). |
-| `oidc` | absent | OIDC settings for HTTP MCP, see below. |
-| `api_keys` | `[]` | `[[identity.api_keys]]` tables: bearer keys for HTTP MCP, see below. |
-| `directory` | see below | Canonical directory. |
+| `stdio_user` | absent | The person a stdio reader acts for. Capital letters and spaces around the name are ignored. |
+| `stdio_readers` | `[]` | The reader tokens of that person (`usr:<id>`, `grp:<id>`). See [one person over stdio](#one-person-over-stdio). |
+| `hashing_key` | required | `{ env = "VAR" }`: the secret for the hashes of people and groups. See [the two keys](#the-two-keys). |
+| `encryption_key` | absent | `{ env = "VAR" }`: the secret for stored people, groups and credentials. See [the two keys](#the-two-keys). |
+| `max_tokens_per_user` | `5000` | 1–8192. A caller with more reader tokens gets `authorization_unavailable`. Other callers are unaffected. |
+| `max_state_bytes` | `16MiB` | 1 MiB to 256 MiB. The most that the encrypted SCIM state may hold, as JSON. See [directory sizes](#directory-sizes). |
+| `max_snapshot_bytes` | `16MiB` | 1 MiB to 256 MiB. The most that a directory snapshot may hold, as it is written. See [directory sizes](#directory-sizes). |
+| `oidc` | absent | Sign-in over HTTP. See [`[identity.oidc]`](#identityoidc). |
+| `api_keys` | `[]` | Keys for HTTP callers. See [`[[identity.api_keys]]`](#identityapi_keys). |
+| `directory` | see below | Where people and groups come from. See [`[identity.directory]`](#identitydirectory). |
 
-### `[[identity.api_keys]]`
+### One person over stdio
 
-An API key lets a client without an identity provider use `[reader.http]`.
-The operator declares what each key may read, as `stdio_user` and
-`stdio_readers` do for stdio. [HTTP login and users](http-users.md#api-keys)
-walks through it.
+```toml
+[identity]
+stdio_user = "ada@example.com"
+stdio_readers = ["usr:ada@example.com", "grp:engineering"]
+hashing_key = { env = "FYRR_IDENTITY_KEY" }
+```
+
+- **Without a directory**, the person holds what `stdio_readers` lists. If `stdio_user` is
+  their e-mail address, synchronized Google Drive, Slack and Jira Cloud sources that confirm
+  this address add the person's account and groups. Slack and Jira Cloud then need
+  `settings.corporate_domains`.
+- **With a directory**, `stdio_user` must be the e-mail address of an active person in it.
+  They hold `stdio_readers`, their own token, their groups and their linked accounts. If
+  `stdio_user` is not active in the directory, stdio requests fail with
+  `authorization_unavailable`, whatever `stdio_readers` says. **`stdio_readers` also counts
+  when this person signs in over HTTP.**
+- **For any other synchronized source**, add the person's account at the source to
+  `stdio_readers` ([connect accounts to
+  people](connectors/access.md#connect-accounts-to-people)).
+
+To publish a change, restart a running `fyrr writer serve`, then run `fyrr writer commit`.
+
+### The two keys
+
+Create each with `openssl rand -hex 32`. Use two different secrets, and keep both.
+
+| | `hashing_key` | `encryption_key` |
+| --- | --- | --- |
+| What it does | Published files hold people and groups only as keyed hashes (HMAC-SHA256), never by name | Encrypts what the writer stores for itself: directory snapshots, membership lists, SCIM state and credentials |
+| Who needs its value | Every writer and every reader, the same value on all | The writer |
+| When you need it | Always | With a `permissions = "sync"` source, a `snapshot` or `keycloak` directory, or `[writer.serve.admin]`, which SCIM uses. `config check` tells you |
+| Format | Any text | 64 hexadecimal characters, which are 32 random bytes |
+
+Do not change them in place:
+
+- **A new `hashing_key` locks everybody out.** People get `503 authorization_unavailable`,
+  and API keys get `401`. A commit alone does not repair this: API keys also need
+  `fyrr writer keys`, and people from a directory wait until the directory is published again
+  with the new key. Even then, documents of `sync` sources and of the
+  [write API](http-write.md) match nobody until they are written again, and a
+  sync does not write unchanged documents again. To replace the key, build a new namespace.
+- **A new `encryption_key`** makes stored snapshots unreadable for the writer. To replace
+  it, [copy the namespace](backup.md#change-the-encryption-key).
+
+## `[[identity.api_keys]]`
+
+An API key lets a client call fyrr over HTTP without an identity provider. You state in the
+configuration what each key may read and do:
+
+```toml
+[[identity.api_keys]]
+name = "bugfix-agents"
+key = { env = "FYRR_API_KEY_BUGFIX" }
+readers = ["grp:engineering"]
+```
+
+[HTTP login and users](http-users.md#api-keys) shows how to create, connect and revoke one.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `name` | required | Unique ID like a source ID (`[a-z0-9][a-z0-9_-]{0,62}`). It names the key in this file; the artifacts hold only its hash. |
-| `key` | required | `{ env = "VAR" }`: the secret, `fyrr_key_` followed by at least 43 characters from `[A-Za-z0-9_-]`. Generate it with `echo "fyrr_key_$(openssl rand -hex 32)"`. Every key needs its own value of at most 16 KiB including the prefix. |
-| `readers` | `[]` | Required with the `read` role: at least one reader token (`usr:<id>`, `grp:<id>`) the key acts with, as `stdio_readers`, including source-scoped tokens for `permissions = "sync"` sources. A key without the `read` role needs none. |
-| `roles` | `["read"]` | What the key may do over HTTP: `read` (search and fetch, over `/mcp` and the [JSON API](http-api.md)), `write`, `list` and `admin`. At least one. A route whose role the key lacks answers `403 forbidden`. `admin` allows `DELETE /v1/namespaces/{namespace}` on the writer's administration listener, which [deletes the namespace](http-api.md#deleting-a-namespace) and its data; the name must be repeated in the JSON body (`{"namespace":"NAME"}`). It also allows `PATCH /v1/namespaces/{namespace}` there with `{"read_only":true}`, which [freezes the namespace](http-api.md#freezing-a-namespace) (`false` thaws it). `list` or `admin` allows `GET /v1/namespaces/{namespace}` on the reader, the [namespace report](http-api.md#namespace-report), and `GET /v1/namespaces`, the [namespace list](http-api.md#listing-namespaces), which shows the names under the key's `namespace_prefix` only. `admin` with `read` allows `POST /v1/namespaces/{namespace}/recall`, the [recall report](http-api.md#recall) of the vector index. Only `read`, `list` and `admin` have reader routes today; the other roles are granted so that later routes need no new key. |
-| `namespace_prefix` | absent | The key acts only in namespaces whose name starts with this (at most 63 characters from `[a-z0-9-]`). In any other namespace it answers `403 forbidden`. |
+| `name` | required | Unique ID in the form of a source ID (`[a-z0-9][a-z0-9_-]{0,62}`). It names the key in this file. Storage holds only its hash. |
+| `key` | required | `{ env = "VAR" }`: the secret. It is `fyrr_key_` and at least 43 characters from `[A-Za-z0-9_-]`, at most 16 KiB in all. Every key needs its own. |
+| `readers` | `[]` | The [reader tokens](#reader-tokens) that the key acts with. A key with the role `read` needs at least one, other keys need none. |
+| `roles` | `["read"]` | What the key may do: `read`, `write`, `list`, `admin`. At least one. See [roles](#roles). |
+| `namespace_prefix` | absent | Limits the key to namespaces whose name starts with this: at most 63 characters from `[a-z0-9-]`. Elsewhere it gets `403 forbidden`. |
 
-Only the **writer** reads the secret, so the reader needs no key in its
-environment. Every host that publishes identity needs every key's variable:
-a host without one publishes identity without that key's binding. `config
-check` reports a variable that is unset, a secret of the wrong shape and two
-keys with the same secret; `config check --no-env` skips that. The writer
-skips a key whose secret is missing or malformed and publishes every other
-key; two keys with the same secret stop its commit.
+Create a secret with `echo "fyrr_key_$(openssl rand -hex 32)"`.
 
-`fyrr writer keys` publishes the keys of the configuration, each as a keyed
-hash with its roles and prefix, in one object under the storage root
-(`api-keys.json`, above `namespaces/`) by compare-and-swap; it writes nothing
-when the object is current. It is a required step: a reader that declares
-keys refuses every API key (`503 storage_unavailable`) until it can read the
-object, and refuses a key that is not in it (`401`). The object is the
-deployment's whole key set, so run the command from a configuration that
-declares every key, on a host that has all their variables; a key whose
-variable is unset or malformed fails the run. The hash in it names no
-namespace, so the namespaces of a deployment share one `hashing_key`.
+### Roles
 
-What a key may read still comes from `readers` in each namespace's identity,
-published by `writer commit` (a key is bound only where it holds `read` and
-its prefix matches the namespace name), so declare the key in the
-configuration of every namespace where it reads. A reader reads the object
-at startup, on each version check, on `SIGHUP`, on `POST /admin/refresh`
-and when a stale copy wakes the refresh loop. An admitted key making a
-[strong read](http-api.md#consistency) also checks the object. If overlapping
-reads return different keys or grants, the reader drops its copy and tries
-one fresh `GET` to resolve the conflict. It refuses every key (`503`) while
-the copy is missing or older than two intervals.
+| Role | What the key may do |
+| --- | --- |
+| `read` | Search and fetch what its `readers` may read, over `/mcp` and the [JSON API](http-api.md) |
+| `write` | [Write documents](http-write.md). Changes by filter and conditions need `admin` too |
+| `list` | See the [report of a namespace](http-api.md#namespace-report) and the [list of namespaces](http-api.md#listing-namespaces), limited to its `namespace_prefix` |
+| `admin` | What `list` may do. Also [freeze](http-api.md#freezing-a-namespace) and [delete](http-api.md#deleting-a-namespace) a namespace. With `read` too: search [diagnostics](http-search.md#executed-search-path) and the [recall](http-search.md#recall) of the vector index |
 
-The [write API](http-api.md#write-documents) and the namespace routes
-of the writer's administration listener answer a request from a read of the
-object that started after the request arrived: they refuse a removed key and
-take a new one at the next request. One read runs at a time, and the requests
-that arrive meanwhile share the next one. They refuse every key
-(`503 unavailable`) while the object cannot be read. A namespace route judges
-the key before it takes any of the listener's capacity, so a request with a key
-that is not published never holds back SCIM or the operator's routes.
+A key without the role that a route needs gets `403 forbidden`.
+[Routes](http-api.md#routes) lists the role of each route.
 
-`reader serve` over HTTP needs `[identity.oidc]`, an API key or both, and
-refuses to start without them; `config check` warns about it. The writer does
-not need either, so removing the last key still publishes and revokes it.
+### Publish the keys
 
-### `[identity.directory]`
+Two commands publish two different things. A new key can read after both:
+
+| Command | What it publishes | Where |
+| --- | --- | --- |
+| `fyrr writer keys` | Which keys exist, with their roles and prefixes, for the whole deployment | `api-keys.json` under the storage root |
+| `fyrr writer commit` | What each key may read in this namespace | The identity of the namespace |
+
+- **`writer keys` replaces the whole set.** Run it from a configuration that declares every
+  key of the deployment, on a host that has all their variables. One variable that is unset
+  or malformed fails the run. It writes nothing when the set is current.
+- **Declare a key in the configuration of every namespace where it reads.** A commit gives
+  it readers only if it has the role `read` and its prefix fits the namespace.
+- **All namespaces of a deployment share one `hashing_key`**, because they share the set of
+  keys.
+- **Only the writer needs the secrets.** A reader needs no key's variable, but its file must
+  declare at least one key. Without one, a private reader refuses every key with `401`, or
+  does not start if it has no OIDC either.
+- **Set the variable of every key wherever you commit or run `fyrr writer sync --directory`.**
+  Both leave out a key whose secret is missing or malformed, and publish the others. The key
+  then reads nothing.
+- **Two keys with the same secret** stop the commit.
+- **`config check` finds** unset variables, malformed secrets and duplicates. With `--no-env`
+  it does not look at the variables.
+
+[If a key does not work](http-users.md#if-a-key-does-not-work) lists what each answer means.
+[Security](security.md#api-keys) says how soon a removed key stops working.
+
+## `[identity.oidc]`
+
+People sign in at your identity provider, and their MCP client sends the access token with
+each request. fyrr checks the token against these settings and looks the person up in the
+[directory](#identitydirectory).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `provider` | `none` | `none`, `snapshot`, `keycloak` or `scim`. |
-| `sync_interval` | `15m` | Pull interval of `writer serve` for the `keycloak` and `snapshot` providers. SCIM pushes need none. |
-| `credentials` | absent | `{ env = "VAR" }`: a Keycloak admin bearer token, a Keycloak client secret when `client_id` is set, or the SCIM [provider](architecture.md#terms) credential. |
-| `endpoint` | absent | Keycloak base URL: HTTPS, or HTTP to a loopback address such as `127.0.0.1`. HTTP to a name such as `localhost` is refused. |
-| `realm` | absent | Keycloak requires a nonempty realm of at most 256 bytes. |
-| `client_id` | absent | Optional Keycloak service-account client. |
-| `issuer` | absent | Issuer under which the directory binds OIDC subjects; required for SCIM. For Keycloak use HTTPS or, as for `endpoint`, HTTP to a loopback address. A Keycloak directory without it uses `<endpoint>/realms/<realm>`. |
-| `verified_domains` | `[]` | Corporate e-mail domains accepted for canonical users; required for SCIM and Keycloak. Slack and Jira sources without `settings.corporate_domains` use the same list. |
-| `snapshot_file` | absent | A complete directory snapshot file for `provider = "snapshot"`. |
-| `max_clock_skew` | `10m` | How far the clock of the machine that builds `snapshot_file` may run ahead of the writer's. At most `24h`. A copy behind a recovery gate takes the file for a directory read after the copy only when its `built_at` is later than the latest of the copy (`copied_at`), its rights (`rights_as_of`) and the directory it carried, by more than this ([Backup and copy](operations.md#backup-and-copy)). |
+| `issuer` | required | The exact `iss` of accepted tokens. With a Keycloak directory it defaults to the issuer of the directory. |
+| `audience` | required | The token's `aud`, a string or an array, must contain it. |
+| `jwks_url` | required | Where the reader fetches the signing keys. With `keycloak = true` it defaults to `<issuer>/protocol/openid-connect/certs`. |
+| `scope` | `fyrr:read` | The scope that a token must have. |
+| `keycloak` | `false` | Accepts Keycloak's `JWT`/`Bearer` access tokens instead of `at+jwt`. On by default when `issuer` comes from a Keycloak directory. |
 
-The reader holds no directory clock: a published directory read is served
-until a newer publication replaces it. An unchanged pull publishes nothing. A
-pull that started before the published read, by its host's clock, is refused as
-stale (`directory_snapshot_stale`).
+- **With a Keycloak or SCIM directory**, `issuer` must equal the issuer of the directory,
+  which binds every person. `config check` refuses a difference.
+- **No setting is taken from a token.** All defaults come from this file, and a key you set
+  always wins. A token never chooses the URL of the signing keys. `fyrr config show` prints
+  the values in effect.
+- [Tokens](http-users.md#tokens) lists every rule that a token must meet.
 
-Keycloak directory snapshots are bounded to 100,000 users, 100,000 groups
-and 1,000,000 combined user/group membership edges, and to
-`identity.max_snapshot_bytes`, which binds first at the default (see
-[directory sizes](#directory-sizes)). A pull of U users and G groups makes
-about 2U + G + U/100 + 7 requests: the user and group counts before and after
-the read, the pages of users and of top-level groups, one read of each group's
-children, and one membership page followed by a count per user. A user in 100
-groups or more has its membership pages read between two counts of them instead,
-which must agree. Up to 16 users, or the children of up to 16
-groups, are read at once; each user's own reads stay in order, and the first
-user that fails, in user order, fails the pull. A request that times out, loses
-its connection or is answered 5xx or 429 is tried 3 more times, after 0.25 s,
-0.5 s and 1 s (or `Retry-After`, capped at 30 s, when sent), before it fails
-the pull. The whole pull, retries included, uses `--timeout` (default `10m`).
+## `[identity.directory]`
 
-Keycloak counts the organization groups of a user and does not list them. When
-the list holds fewer groups than the count, the pull reads both once more. If
-nothing changed, the user gets the listed groups. Otherwise the pull fails with
-`directory_pull_incomplete`.
+The directory is the list of people and their groups. You need one when people sign in, or
+when fyrr must know which account at a source belongs to whom.
 
-Keycloak also lists users of a federated directory such as LDAP that it does
-not store and leaves out of the count. When the user list and the count differ,
-the pull reads the list once more and keeps the users that have the same ID in
-both reads. With *Import Users* off, these include the federated users. A user
-whom Keycloak cannot store has another ID in each read and is left out. If the
-two reads do not name the same users, a page of the second does not continue the
-one before, or the kept users that Keycloak stores are not as many as it counted,
-the pull fails with `directory_pull_incomplete`.
-While Keycloak cannot reach the federated directory, it does not list users that
-it does not store, and lists the others as disabled unless they are in its user
-cache. A pull in that time can take their access away: they get
-`authorization_unavailable` until a later pull finds them again.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `provider` | `none` | `none`, `keycloak`, `scim` or `snapshot`. See [choose a provider](#choose-a-provider). |
+| `sync_interval` | `15m` | How often `writer serve` reads a `keycloak` or `snapshot` directory. SCIM pushes its changes and needs none. |
+| `verified_domains` | `[]` | Your corporate e-mail domains, required for Keycloak and SCIM. Only people with an address in them get access. |
+| `credentials` | absent | `{ env = "VAR" }`: for Keycloak the client secret, or an admin bearer token without `client_id`. For SCIM the token that your identity provider sends. |
+| `endpoint` | absent | Base URL of Keycloak: HTTPS, or HTTP to a loopback address such as `127.0.0.1`. HTTP to a name such as `localhost` is refused. |
+| `realm` | absent | The Keycloak realm, required for Keycloak: at most 256 bytes. |
+| `client_id` | absent | The Keycloak client whose service account reads the directory. |
+| `issuer` | absent | The issuer that people sign in with, required for SCIM. For Keycloak it defaults to `<endpoint>/realms/<realm>`, and the URL rule of `endpoint` applies. |
+| `snapshot_file` | absent | Path of the [directory snapshot](#build-a-directory-snapshot), required for `snapshot`. |
+| `max_clock_skew` | `10m` | At most `24h`: how far the clock of the machine that builds `snapshot_file` may run ahead of the writer's. |
 
-An address in `verified_domains` that several enabled accounts have verified
-(the realm setting *Duplicate emails*) maps to none of them. Their requests get
-`503 authorization_unavailable`, and the other users are published. Once a
-single enabled account has the address, the next pull maps it again.
+Slack and Jira sources without `settings.corporate_domains` use `verified_domains` too.
 
-Keycloak counts can detect a short page but cannot give all requests a
-common point in time. If a group moves from user A to user B after the
-writer checks A and before it reads B, the publication can grant the group
-to both users until the next successful pull. See
-[source revocation timing](security.md#source-polling).
+### Choose a provider
 
-If membership must come from one revision, use the `snapshot` provider
-with a consistent export from the source. Finish writing the file before
-replacing `snapshot_file` atomically, and install exports in source order.
-An older file installed last can restore a revoked grant. The writer does
-not use `built_at` to order files.
+| Provider | Choose it when | How changes arrive |
+| --- | --- | --- |
+| `none` | You use stdio or API keys only | Nothing is read |
+| `keycloak` | People sign in with Keycloak | The writer reads people and groups every `sync_interval` |
+| `scim` | Your identity provider can push people and groups over SCIM 2.0 | The provider pushes them to the writer |
+| `snapshot` | You have another list of people, or a synchronized source needs [account links](connectors/access.md#connect-accounts-to-people) | You build a file. The writer reads it every `sync_interval` |
 
-With `client_id`, the writer uses the service account to request a new
-access token once the positive `expires_in` lifetime returned by Keycloak
-has elapsed (measured from the start of the token request, minus a bounded
-safety margin for lifetimes longer than one second). Concurrent pages share
-that exchange. A request that returns `401` after expiry can retry once. An
-earlier `401` or any `403` fails the pull. The original `--timeout` covers all
-exchanges.
+To read a `keycloak` or `snapshot` directory at once, run `fyrr writer sync --directory`.
 
-A token supplied directly or issued without a usable lifetime must last
-for the whole read. A failed pull publishes no directory snapshot.
+**The last published directory stays in force** until a newer one replaces it, however old it
+is. A failed read publishes nothing, so people who left keep their access until a later read
+succeeds. [Watch for failed reads](operations.md#causes-of-a-failed-directory-pull).
+
+### Keycloak
+
+[HTTP login and users](http-users.md#1-prepare-keycloak) has the steps. This section
+explains who gets in, and why a read can fail.
+
+**Who gets in.** A person needs an enabled account and a verified e-mail address in
+`verified_domains`.
+
+- **Two enabled accounts with the same verified address** (the realm setting *Duplicate
+  emails*): the address belongs to neither. Their requests get
+  `503 authorization_unavailable`, and everybody else is published. Once a single enabled
+  account has the address, the next read maps it again.
+- **Organization groups are left out.** Keycloak counts them but does not list them. The
+  person gets the groups that are listed.
+- **People from LDAP or another federated directory** are included, also with *Import Users*
+  off. A person whom Keycloak cannot store is left out.
+- **While Keycloak cannot reach the federated directory**, it leaves out the people it does
+  not store. It lists the others as disabled, unless they are in its user cache. A read in
+  that time can take their access away. They get `authorization_unavailable` until a later
+  read finds them again.
+
+**How much a read asks for.** With U users and G groups, a read makes about
+2U + G + U/100 + 7 requests, for up to 16 users or groups at once. The whole read, retries
+included, must finish within `--timeout` (default `10m`). A request that times out, loses its
+connection or gets a `5xx` or `429` is tried 3 more times. fyrr waits 0.25 s, 0.5 s and 1 s
+before them, or as long as the `Retry-After` of Keycloak says, at most 30 s.
+
+**With `client_id`**, the writer requests a new access token when the old one expires. A
+`401` after the expiry is tried once more. An earlier `401` and any `403` fail the read. A
+token that you supply yourself, or one without a usable lifetime, must last for the whole
+read.
+
+**A group that moves during a read** can count twice. Keycloak cannot show all people at one
+point in time. If a group moves from Ada to Bob after the writer read Ada and before it reads
+Bob, both hold the group until the next successful read
+([source polling](security.md#source-polling)). If that is not acceptable, export one
+consistent revision and publish it as a [snapshot](#build-a-directory-snapshot).
 
 ### Other directory providers
 
-- `scim`: pushes users and groups to `[writer.serve.admin]`, binding subjects
-  under `identity.directory.issuer` (which must match the OIDC issuer).
-  At most 100,000 live users and groups combined; bodies at most 1 MiB.
-  PUT, PATCH and DELETE require `If-Match: <meta.version>` (428 if missing,
-  412 if stale). Lists support `startIndex`, `count` up to 1,000 and `eq`
-  filters on `userName` (users only), `displayName`, `id` or `externalId`.
-  A PATCH `remove` of `members` or `emails` with a `value` array removes the
-  entries whose `value` it names, whatever their other keys. A name that is not
-  in the list is no error, nor is an absent list. Member names compare without
-  regard to ASCII case, emails as the directory compares addresses (Unicode
-  lower case, spaces around them ignored). Without `value`, or with a null one,
-  it removes the whole list. Each entry needs a `value` that is a non-empty
-  string of at most 4,096 bytes. An entry without one, an empty array and any
-  other `value` answer `400` and change nothing.
-  Projections, sorting and bulk operations are unsupported. Map `subjects`
-  (`issuer`, `subject`) in the custom user extension
-  `urn:fyrr:params:scim:schemas:extension:identity:2.0:User` and support
-  conditional writes.
-  The reader token of a group is `grp:scim:<id>`; the answer to
-  `POST /scim/v2/Groups` gives the `id`. A group that is created again gets a
-  new one, also in a copy of the namespace: change the token wherever `readers`
-  names it.
-  If a commit, a write turn, a maintenance step or another change holds
-  the namespace lease, a change returns `503` with `Retry-After: 1` at
-  once and publishes nothing. The provider should retry after one second.
-  To preserve order, finish retrying a change before sending the next one.
-  A read that finds no namespace and a change refused because
-  `writer.serve.committer = false` return `503` without that header.
-  A change that cannot read the head while taking the lease follows the
-  write API's storage error rule and includes the header, even if the
-  head is missing.
-  A change has 30 seconds to read what is published and write its state,
-  snapshot and identity; past them it answers `503` and publishes nothing,
-  which a provider retries. The head write that publishes a change is not
-  under that deadline: once sent, it is awaited. When it fails, the release
-  of the lease reads the stored head and writes it back under the version it
-  read, after which the failed write can no longer land: a head with the new
-  identity answers the change as published, one with the identity it read
-  answers `503`. A release that fails answers `500` and logs
-  `writer_service event=scim_failed status=500 code=outcome_unknown`: the
-  change may be published, so check the resource before repeating it.
-- `snapshot`: pulls a complete hashed directory snapshot from `snapshot_file`
-  (`schemas/directory-snapshot.schema.json`); subject bindings name issuers.
-  `fyrr writer sync --directory` publishes the file at once. A pull publishes
-  whatever the file holds when it reads it, without SCIM state, and dates it
-  by when it read it. The file's `built_at` decides one thing only: whether
-  the pull clears the `directory` read of a copy's recovery gate, which needs
-  a file built after the copy. Write the instant the file was built there; a
-  file with a constant `built_at` keeps that gate closed until the file is
-  built again. A file of another `namespace` or
-  `hashing`, or one that breaks the schema, is refused
-  (`directory_snapshot_invalid`).
+#### SCIM
+
+Your identity provider pushes people and groups to `/scim/v2` on the writer's
+[administration listener](reader-writer.md#the-administration-listener):
+
+```toml
+[identity]
+hashing_key = { env = "FYRR_IDENTITY_KEY" }
+encryption_key = { env = "FYRR_ENCRYPTION_KEY" }
+
+[identity.directory]
+provider = "scim"
+issuer = "https://sso.example.com"
+credentials = { env = "FYRR_SCIM_TOKEN" }
+verified_domains = ["example.com"]
+
+[writer.serve.admin]
+listen = "127.0.0.1:8081"
+operator_token = { env = "FYRR_OPERATOR_TOKEN" }
+```
+
+What the identity provider must do:
+
+- **Say how the person signs in.** Map the pairs of `issuer` and `subject` to `subjects` in
+  the user extension `urn:fyrr:params:scim:schemas:extension:identity:2.0:User`. The issuer
+  must be `identity.directory.issuer`.
+- **Send `active` with every `PUT`.** Without it, `POST` and `PUT` set `active` to `true`.
+- **Send a corporate e-mail address.** fyrr takes the primary address, else the first one,
+  else `userName`. A person whose address is not in `verified_domains` gets no access.
+- **Send the version with each change.** `PUT`, `PATCH` and `DELETE` need
+  `If-Match: <meta.version>`.
+- **Send changes one after another.** Finish the retries of one change before you send the
+  next, or their order is lost.
+
+**The reader token of a group** is `grp:scim:<id>`. The answer to `POST /scim/v2/Groups`
+gives the `id`. A group that is created again gets a new `id`, also in a copy of the
+namespace. Change the token wherever `readers` names it.
+
+**Lists** take `startIndex`, `count` up to 1,000, and `eq` filters on `userName` (users
+only), `displayName`, `id` or `externalId`. Projections, sorting and bulk operations are not
+supported.
+
+**Removing members or e-mail addresses with `PATCH`:**
+
+- With a `value` array, `remove` takes out the entries whose `value` it names. Other fields
+  of an entry are ignored. An entry that is not in the list is no error, nor is a list that
+  does not exist.
+- Without `value`, or with `null`, it removes the whole list.
+- Names of members compare without regard to ASCII case. Addresses compare in Unicode lower
+  case, without the spaces around them.
+
+| Answer | What it means | What to do |
+| --- | --- | --- |
+| `400` | The request is not valid. In a `remove`, for example, `value` is an empty array, or an entry has no `value`, an empty one or one over 4,096 bytes. Nothing changed | Correct the request |
+| `409` | Another person has the same user name or address. Or the namespace holds the directory of another provider, which SCIM cannot take over | Correct the person, or use a new namespace |
+| `412` | The resource changed since you read it | Read it again, then repeat with its `meta.version` |
+| `413` | The body is over 1 MiB, or the directory is over [its size](#directory-sizes) | Send less, or raise the limit |
+| `428` | `If-Match` is missing | Send it |
+| `503` with `Retry-After: 1` | Another change, a commit, a write or maintenance is busy, or the state of the namespace could not be read. Nothing was published | Try again after one second. If it goes on, check that the namespace exists |
+| `503` without it | A read found no namespace | Create the namespace |
+| The same | This writer has `writer.serve.committer = false` and takes no changes | Send changes to the writer that commits |
+| The same | The namespace is read-only, or a newer fyrr release has written it | [Make it writable](http-api.md#freezing-a-namespace), or upgrade the writer |
+| `500` | The change may or may not be published. The log says `event=scim_failed status=500 code=outcome_unknown` | Read the resource before you repeat the change |
+
+A change has 30 seconds to read and write what it publishes. After that it answers `503` and
+publishes nothing. Once the last write has started, which makes the change visible, the
+answer waits for storage, however long that takes.
+
+#### Snapshot file
+
+`snapshot_file` holds the complete directory, in the format of
+`schemas/directory-snapshot.schema.json`. The [next section](#build-a-directory-snapshot)
+builds one. Two rules for whoever replaces it:
+
+- **Replace the file in one step.** Write a new file completely, then rename it over the old
+  one.
+- **Install exports in the order in which they were made.** The writer publishes what the
+  file holds when it reads it, and does not compare `built_at`. An older file installed last
+  can bring back a right that was revoked.
+
+`built_at` must be the time when the file was built. The writer refuses a file that is dated
+more than `max_clock_skew` ahead of its own clock. A copy of a namespace also needs a file
+that was [built after the copy](backup.md#snapshot-files). Until then, it serves none of the
+rights that it carried.
+
+### Build a directory snapshot
+
+A snapshot names people, their groups, and which account at a synchronized source belongs to
+whom. All names in it are hashed with `hashing_key`. This script needs only Python 3.11 or
+newer:
+
+```python
+import datetime, hashlib, hmac, json, os
+
+NAMESPACE = "company"                           # namespace.name
+ISSUER = "https://sso.example.com/realms/acme"  # identity.oidc.issuer
+KEY = os.environ["FYRR_IDENTITY_KEY"].encode()  # the value of identity.hashing_key
+
+PEOPLE = {
+    "alice@example.com": {
+        "subject": "5f0c1c1e-alice",            # `sub` in her access token
+        "groups": ["engineering"],              # she gets grp:engineering
+        "accounts": {"asana-ops": "profile:asana-ops:alice"},  # source ID: her account
+    },
+}
+
+
+def hashed(kind, value):
+    parts = [part.encode() for part in ("fyrr-hmac-2", NAMESPACE, kind, value)]
+    message = b"".join(len(part).to_bytes(8, "big") + part for part in parts)
+    return f"{kind}:{hmac.new(KEY, message, hashlib.sha256).hexdigest()}"
+
+
+users, groups, links = [], {}, []
+for person, entry in PEOPLE.items():
+    key = hashed("key", person)
+    subjects = []
+    if "subject" in entry:
+        subject = f"oidc:{len(ISSUER.encode())}:{ISSUER}{entry['subject']}"
+        subjects.append(hashed("key", subject))
+    users.append({"key": key, "token": hashed("tok", "usr:" + person),
+                  "active": entry.get("active", True), "subjects": subjects})
+    for group in entry["groups"]:
+        groups.setdefault(hashed("tok", "grp:" + group), []).append(key)
+    for source, account in entry["accounts"].items():
+        links.append({"source": source, "user": hashed("key", account), "principal": key})
+
+snapshot = {
+    "schema_version": "1.1",
+    "namespace": NAMESPACE,
+    "provider": "people-file",
+    "built_at": datetime.datetime.now(datetime.UTC).isoformat(),
+    "hashing": {"algorithm": "hmac-sha256", "key_id": "namespace-v1"},
+    "users": users,
+    "groups": [{"token": token, "members": members} for token, members in groups.items()],
+    "links": links,
+}
+with open("directory.json.new", "w") as file:
+    json.dump(snapshot, file)
+os.replace("directory.json.new", "directory.json")
+```
+
+Point fyrr at the file:
+
+```toml
+[identity.directory]
+provider = "snapshot"
+snapshot_file = "/etc/fyrr/directory.json"
+```
+
+Then publish it, now and after every change:
+
+```sh
+fyrr writer sync --directory
+```
+
+What goes into `PEOPLE`:
+
+- **The person** is their e-mail address in lower case. Their reader token is `usr:` and this
+  address.
+- **`subject`** is what a person needs to sign in over HTTP. Leave it out for
+  people who only use stdio.
+- **`accounts`** connects accounts at `sync` sources. The key is the `id` of the source. The
+  value is the account without its `usr:`, in the form that the page of the connector shows.
+- **When somebody leaves**, remove them, or add `"active": False` to their entry. Either
+  ends their access.
+
+How links behave:
+
+- A link counts for one source. Repeat it for each source.
+- A link that names two people grants nobody.
+- A link wins over the match by verified corporate e-mail.
+- **The source needs `intervals.members`.** Without it, people who are linked through a
+  directory find nothing, and `config check` does not warn
+  ([sources](configuration.md#sources)).
 
 ### Directory sizes
 
-Two byte bounds hold a directory, besides the counts above:
-
-- `identity.max_snapshot_bytes` bounds the directory snapshot: its users,
-  groups and memberships as written.
-- `identity.max_state_bytes` bounds the encrypted SCIM state: the users and
-  groups with the attributes the provider pushed.
-
-How many users and memberships fit the default bounds is not yet measured:
-no committed results file records it. A user grows with each membership and
-each attribute it carries, so a directory with many memberships per user
-reaches the snapshot bound before the counts above.
-Keycloak stops a pull whose counts cannot fit before it reads the users
-(`directory_pull_limit`), and a pull, a snapshot file or a SCIM change over a
-bound publishes nothing. SCIM returns HTTP 413 without a `scimType` field.
-For a PATCH, the request body and the resulting resource each have a 1 MiB
-limit. A filtered edit can temporarily exceed that size if a later operation
-in the same PATCH reduces the result. All operations succeed or fail together.
-Every SCIM change seals and writes the whole state again, so each change
-takes longer as the state grows toward a large bound. A SCIM
-directory needs both bounds: its snapshot grows with it. A bound lowered under
-what is stored refuses further SCIM changes until it is raised again; what is
-stored still reads, and other identity publications go on.
-
-### `[identity.oidc]`
-
-| Key | Default | Meaning |
+| Limit | Value | Applies to |
 | --- | --- | --- |
-| `issuer` | required | Exact `iss` of accepted tokens. With a `keycloak` directory it defaults to the directory issuer. With a `keycloak` or `scim` directory it must equal that issuer, which binds every subject; `config check` refuses a mismatch. |
-| `audience` | required | The token's `aud`, a string or an array, must contain it. |
-| `jwks_url` | required | Operator-pinned key endpoint; token headers never choose a URL. With `keycloak = true` it defaults to `<issuer>/protocol/openid-connect/certs`. |
-| `scope` | `fyrr:read` | Required scope. |
-| `keycloak` | `false` | Accept Keycloak's `JWT`/`Bearer` access-token profile instead of `at+jwt`. On by default when `issuer` comes from a Keycloak directory. |
+| Users, groups, links | 100,000 of each | Keycloak and snapshot |
+| Users and groups together | 100,000 | SCIM |
+| Memberships | 1,000,000, and 100,000 in one group | Every directory |
+| `identity.max_snapshot_bytes` | `16MiB` | The snapshot of every directory: its users, groups and memberships as written |
+| `identity.max_state_bytes` | `16MiB` | The encrypted SCIM state: users and groups with the attributes that were pushed |
 
-The derived values come from the configuration file only, never from a
-token, and an explicit key always wins. `fyrr config show` prints the
-effective values.
+**The byte limits are usually reached first** when people have many memberships, because
+every membership adds to them. How many people fit into the defaults is not measured.
+
+- **Over a limit, nothing is published.** Keycloak stops before it reads the users when their
+  number cannot fit (`directory_pull_limit`). SCIM answers `413` without a `scimType`.
+- **With SCIM, raise both byte limits together**, because the snapshot grows with the state.
+- **Each SCIM change writes the whole state again**, so changes get slower as it grows.
+- **A SCIM request and the resource it results in** may each hold 1 MiB. Inside one `PATCH`,
+  a step may exceed that if a later step makes the resource smaller. All steps succeed or
+  fail together.
+- **If you lower a limit below what is stored**, further SCIM changes are refused until you
+  raise it again. What is stored still works, and other changes of identity go on.
+
+### When a directory is not published
+
+`fyrr writer sync --directory` prints the code, and `fyrr writer serve` logs it:
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `directory_pull_failed` | Keycloak refused, or did not answer as expected | Look up the [cause](operations.md#causes-of-a-failed-directory-pull) in the log |
+| `directory_pull_incomplete` | People, groups or their counts did not agree, also at a second look | None at first: the next read can succeed. If it repeats, look for a cause under [Keycloak](#keycloak) |
+| `directory_pull_timeout` | The read took longer than `--timeout` | Raise it |
+| `directory_pull_limit` | The directory is over a [limit](#directory-sizes) | Raise `identity.max_snapshot_bytes`, or publish fewer people |
+| `directory_pull_unsupported` | The provider is `none` or `scim`, so there is nothing to read | Leave out `--directory` |
+| `directory_snapshot_unavailable` | `snapshot_file` is missing or cannot be read | Check the path and its permissions |
+| `directory_snapshot_invalid` | The file breaks the schema, is for another `namespace` or `hashing`, or its `built_at` is more than `max_clock_skew` ahead | Build it again, and check the clocks of both machines |
+| `directory_snapshot_stale` | The read started before the published one, by the clock of its host | Synchronize the clocks of the writer hosts |

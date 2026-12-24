@@ -1,103 +1,87 @@
 # GitLab connector
 
-One source reads the titles and descriptions of [issues](https://docs.gitlab.com/api/issues/#list-project-issues)
-and [merge requests](https://docs.gitlab.com/api/merge_requests/#list-project-merge-requests)
-in one GitLab project, across all states.
+> **In short**
+>
+> - **Reads** the titles and descriptions of the issues and merge requests of one project, open
+>   and closed.
+> - **Leaves out** confidential and internal issues, comments, attachments, diffs and code.
+> - **Needs** a project access token with `read_api`.
+> - **Rights with `sync`** come from [the members of a private project](#synchronized-access).
 
 ## Setup
 
-Use a [project access token](https://docs.gitlab.com/user/project/settings/project_access_tokens/)
-with the [`read_api` scope](https://docs.gitlab.com/security/tokens/access_token_scopes/)
-and the Reporter role or higher. Verify that the token can list both issues
-and merge requests. Store it in `FYRR_GITLAB_TOKEN`. Copy the project's
-numeric ID from GitLab. See [shared configuration](README.md#shared-configuration)
-for installation and sync intervals.
-
-Install the `gitlab` extra and set the
-[identity encryption key](README.md#shared-configuration) for this example.
+1. Create a [project access
+   token](https://docs.gitlab.com/user/project/settings/project_access_tokens/) with the
+   scope `read_api` and the role Reporter or higher. Put it into `FYRR_GITLAB_TOKEN` in
+   the writer's environment.
+2. Copy the numeric ID of the project.
+3. For `sync`, set the [encryption key](access.md#set-it-up).
+4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
 id = "platform"
 type = "gitlab"
-permissions = "sync"
+permissions = "sync"                 # or "fixed" with readers = ["grp:platform"]
 
-[sources.intervals]
+[sources.intervals]                  # only with sync
 permissions = "15m"
 members = "15m"
 
 [sources.settings]
 token = { env = "FYRR_GITLAB_TOKEN" }
-api_endpoint = "https://gitlab.com"  # default, or your GitLab HTTPS origin
+api_endpoint = "https://gitlab.com"  # default, or your own GitLab
 
 [sources.scope]
 project_id = 42
 ```
 
-Use the origin alone, without a path or trailing slash. The connector adds
-`/api/v4` and sends the token in the `PRIVATE-TOKEN` header.
+`api_endpoint` is the HTTPS address of GitLab, without a path or a trailing slash. A proxy in
+front of it must keep GitLab's
+[pagination headers](https://docs.gitlab.com/api/rest/#pagination).
 
-## Readers and visibility
+## Documents
 
-With `permissions = "sync"`, only active Reporter, Developer,
-Maintainer and Owner accounts in a private project qualify. The token must read
-[project settings](https://docs.gitlab.com/api/projects/) and
-[effective members](https://docs.gitlab.com/api/project_members/), including
-inherited membership. The connector requests active memberships and checks
-the returned account state and [role](https://docs.gitlab.com/user/permissions/).
-Verify that `members/all?state=active` returns only active memberships.
-If present, `membership_state` must also be `active`. Each account must
-have `state = "active"`, `locked = false` and an explicit `expires_at`,
-either null or a date after today in UTC. Missing or malformed values
-exclude the account. Both lists require a private project with issues,
-merge requests and the repository set to `enabled` or `private`.
+Each issue and each merge request is one document with its title and description. The ID is
+`gitlab:project:<project-id>:issue:<id>` or `gitlab:project:<project-id>:merge-request:<id>`.
 
-New and changed documents start without readers. Each permissions or
-members run reads the grants for the writer's current revisions twice
-and publishes what both reads find. A successful permissions sync and commit revoke access
-for missing or ineligible members, expired memberships, changed revisions
-and hidden documents. Readers do not check expiry between syncs.
-Each pass with eligible members reads the full issue and merge request
-history. A change to `updated_at` alone creates a new revision that needs
-fresh proof. A document that changes during a run, or that one pass misses
-because a page boundary shifts, has no readers until the next run. Before
-enabling sync on a busy project, check that complete runs finish within
-your revocation window.
+| Field | Value |
+| --- | --- |
+| `source_type` | `gitlab-issue` or `gitlab-merge-request` |
+| `project` | The project ID |
+| `status` | The state of the issue or merge request |
+| `updated_at` | When it last changed |
 
-**A failed run leaves the previous grants in effect.** Monitor
-[permission reads](../operations.md#alert-on-source-reads) and
-[retire the source](../security.md#revocation) if access must stop sooner.
+An issue that becomes confidential is removed with the next successful sync and commit.
 
-Map trusted GitLab identities to `usr:gitlab:<host>:<numeric-user-id>` using
-the lowercase configured host including any explicit port. For example, account
-42 on GitLab.com maps to `usr:gitlab:gitlab.com:42`. The connector does not use
-email addresses, grant public access or model additional SSO and network
-restrictions. Use this mode only where project roles determine document access.
+## Limits
 
-For a fixed audience, set `permissions = "fixed"` and add
-`readers = ["grp:platform"]` under `[[sources]]`. **Every fixed reader can read
-both lists**, including merge requests from forks. Update fixed grants manually
-when project membership changes.
+A source can have up to 100,000 issues and merge requests together. One request reads 100 of
+them.
 
-The connector requests non-confidential issues and checks each issue's
-`confidential` flag. It excludes records marked confidential or internal.
-It never requests comments, internal notes, attachments, diffs or code.
-If an indexed issue becomes confidential, the previous copy can remain
-searchable until a successful sync confirms its absence.
+## Synchronized access
 
-## Documents and limits
+With `sync`, the members of the project read its issues and merge requests. The project must be
+private, and its issues, merge requests and repository must be open to all its members or to
+members only.
 
-Each issue or merge request has a stable key built from the project ID,
-kind and GitLab record ID. Metadata includes its web URL, numeric project
-ID, state and update time.
+A member reads the documents when all of this is true:
 
-Each scan reads both lists in creation order, 100 records per page.
-Preserve GitLab's [pagination headers](https://docs.gitlab.com/api/rest/#pagination),
-including `X-Page` and `X-Next-Page` (empty on the last page). A project
-mismatch, ambiguous visibility or inconsistent pagination fails the scan.
-Issues and merge requests created during the scan join at the end and do not
-fail it. A total that shrinks does.
-Each list can contain up to 100,000 distinct records. The combined
-document limit is 100,000 indexed records. Duplicate IDs within a list
-abort the scan, including duplicates of hidden records. Deletion requires
-two complete scans that both miss the document.
+- Their role is Reporter, Developer, Maintainer or Owner, also when they inherit it from a
+  group.
+- Their account is active and not locked.
+- Their membership has not expired.
+
+[Connect](access.md#connect-accounts-to-people) each member's account to a person. The
+account is `usr:gitlab:<host>:<user-id>`, so user 42 on GitLab.com is
+`usr:gitlab:gitlab.com:42`.
+
+Know these limits before you rely on it:
+
+- Use it only when the role in the project decides who reads what. Extra rules, such as single
+  sign-on or allowed networks, are not copied.
+- An issue that changes while a run reads the project has no readers until the next run.
+  So on a busy project, check that a run finishes well within your interval.
+- A membership that expires between two runs ends with the next one.
+
+`fixed` works for any project. Its readers then also get merge requests from forks.

@@ -141,7 +141,7 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
         before,
         "the copy never modifies the source"
     );
-    // Measured on the native binary; docs/operations.md records the figure.
+    // Measured on the native binary.
     let megabytes = done["bytes"].as_f64().unwrap() / 1e6;
     let seconds = done["seconds"].as_f64().unwrap();
     eprintln!(

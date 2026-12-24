@@ -2,178 +2,152 @@
 
 > **In short**
 >
-> - Reads UTF-8 text files from directories on the writer host.
-> - Set `scope.include_documents = true` for [PDF and Office files](#pdf-and-office-files).
-> - Choose fixed readers or check selected Linux accounts against each file.
+> - **Reads** UTF-8 text files in directories on the writer's host, and
+>   [PDF and Office files](#pdf-and-office-files) if you turn them on.
+> - **Leaves out** symlinks inside the directories.
+> - **Needs** no credential and no extra. The writer must be able to read the directories.
+> - **Rights with `sync`** come from the file system, for
+>   [the Linux accounts you list](#synchronized-access).
 
-To search your own Markdown and text files with a local embedding model,
-follow [Local cache with Docker Compose](../local-cache.md).
+To search your own notes with a local embedding model, follow
+[Local cache with Docker Compose](../local-cache.md).
 
-## Configuration
+## Setup
+
+1. Give the writer's account the right to read the directories. In a container, mount them
+   read-only.
+2. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
 id = "handbook"
 type = "local-files"
 permissions = "fixed"
-readers = ["grp:engineering"]       # one or more reader tokens
+readers = ["grp:engineering"]
 
 [sources.settings]
-metadata = false                    # optional: record title and updated_at
-markdown_sections = false           # optional: split Markdown at ATX headings
-
-[sources.scope]
-paths = ["/srv/docs"]               # one or more directories
-include = ["**/*.md", "**/*.txt"]   # relative Path.match patterns; default ["**/*"]
-exclude = [".git/", "drafts/"]      # relative POSIX globs to skip; default []
-```
-
-`include` uses Python `Path.match`: patterns match from the end of the relative
-path, and a leading `**/` is also tried without that prefix. Do not assume
-arbitrary recursive `**` glob semantics in `include`.
-
-`exclude` matches relative POSIX paths using `*` within a segment and `**`
-across zero or more segments. Patterns without a leading or internal `/` match
-at any depth (aside from a trailing `/`, which restricts the pattern to
-directories), while patterns with a leading or internal `/` are anchored at the
-root unless they start with `**/`. Directories matched by `exclude` are pruned
-before they are opened, so excluded subtrees are never walked:
-
-- `.git/` or `**/node_modules/**` prunes matching directories at any depth.
-- `/drafts/`, `.git/**`, or `drafts/**` prunes only the top-level directory
-  beneath each root.
-- `*.tmp` skips both files and directories named `*.tmp` at any depth.
-
-`[sources.settings]` is optional; both flags default to `false` for backward
-compatibility:
-
-- `metadata = true` populates `metadata.updated_at` (UTC file modification time
-  from the open file descriptor) and `metadata.title`: for `.md` / `.markdown`
-  files, the top-level YAML frontmatter `title` scalar if present, else the
-  first CommonMark ATX `# ` H1 heading outside fenced code blocks, else the
-  file stem; for other files (and quarantined files, unless omitted to fit
-  the batch bound), the file stem.
-- `markdown_sections = true` splits valid `.md` and `.markdown` files into
-  sections at CommonMark ATX headings (`#` through `######`) outside fenced
-  code blocks and frontmatter, each heading section carrying
-  `location = { kind = "heading", label = ..., index = ... }`. Leading text
-  before the first heading has no location; Markdown files without headings and
-  non-Markdown files are emitted as a single section. Split sections normalize
-  line endings to LF and trim outer whitespace.
-
-## PDF and Office files
-
-Install `fyrr-connectors[documents]` in the writer environment. Under
-`[sources.scope]`, set `include_documents = true` and make sure `include`
-matches the files you want, for example `["**/*.md", "**/*.docx", "**/*.pdf"]`.
-The connector recognizes PDF, DOCX, XLSX and PPTX extensions regardless of
-case. It reads the text layer of PDFs and the main story of Word documents.
-Each file produces a single text section.
-
-Both the file and its extracted text must fit `document_max_bytes`.
-A rejected or oversized file goes to quarantine. A successful extraction
-with no text removes any previous document, even when metadata is enabled.
-Files that hit the parser's 20-second timeout or the Linux CPU time
-limit go to quarantine. A worker startup failure or unexpected exit
-stops the sync for retry.
-
-Enabling extraction changes the revision of matching binary files. To remove
-them from the index, exclude them from the scope. Disabling extraction alone
-makes the connector try to read them as UTF-8 text.
-
-## Checking Linux file access
-
-Use `permissions = "sync"` to check a list of trusted local accounts. Set
-the [identity encryption key](README.md#shared-configuration), configure
-the sync intervals and omit `readers`.
-
-```toml
-[[sources]]
-id = "handbook"
-type = "local-files"
-permissions = "sync"
-
-[sources.intervals]
-permissions = "15m"
-members = "15m"
-
-[[sources.settings.profiles]]
-username = "alice"
-uid = 1001
+metadata = true
+markdown_sections = true
 
 [sources.scope]
 paths = ["/srv/docs"]
-include = ["**/*.md"]
+include = ["**/*.md", "**/*.txt"]
+exclude = [".git/", "drafts/"]
 ```
 
-Use the login name and numeric UID on the writer host. Map this example
-to `usr:local-files:handbook:1001:alice` using an explicit identity link.
-Repeat the profile table for other accounts. An empty list grants no access.
-Missing accounts, a name or UID mismatch and UID zero cannot grant access.
-Remove links before reusing a name and UID or moving to a different host.
+| Key | Meaning |
+| --- | --- |
+| `scope.paths` | One or more directories. With `fixed`, a path that is itself a symlink is followed, so check where it leads |
+| `scope.include` | Patterns of files to read, by default all |
+| `scope.exclude` | Patterns of files and directories to skip, by default none. A skipped directory is not opened at all |
+| `settings.metadata` | Give each document a title and the time of its last change. Off by default |
+| `settings.markdown_sections` | Split Markdown files at their headings, so that a result names the heading. Off by default |
 
-The connector launches an isolated Python process for each account.
-It opens the absolute path from the filesystem root and reads the file as
-that account. The operating system checks directory traversal and file ACLs.
-Each parent directory must also be readable. Symlinks anywhere in the path
-are refused. The file revision must match both the writer's view and the
-account's read. A changed, removed, denied or quarantined file loses its
-grants after a successful permissions sync and commit. A denied directory
-during the writer's scan clears access for the source. A failed sync keeps
-the last published grants.
+When you change one of the last two, the next sync publishes every file again. Text that
+did not change keeps its embedding.
 
-An unprivileged writer can check its own local account. Other accounts need
-a writer already able to set the child UID, GID and supplementary groups.
-Keep the interpreter and its standard library trusted and accessible to the
-accounts being checked. The probe requires Linux with `/proc` and sealable memory files, checks that
-it has no effective capabilities and receives the selected file paths.
-A failed, malformed or timed-out probe grants that account nothing. Check the results
-before relying on the configuration. Each permission or member sync checks
-the selection twice, so use small scopes.
+### Choose the files
+
+`include` compares a pattern with the end of the path: `**/*.md` finds every Markdown
+file, in any directory. Do not put `**` in the middle of a pattern here. It does not mean
+"any number of directories", as it does in `exclude`.
+
+`exclude` works much like `.gitignore`, but `!` has no special meaning:
+
+| Pattern | Skips |
+| --- | --- |
+| `.git/` or `**/node_modules/**` | Directories with this name, anywhere |
+| `/drafts/` or `drafts/**` | Only the directory `drafts` directly under one of the `paths` |
+| `*.tmp` | Files and directories with this ending, anywhere |
 
 ## Documents
 
-- Every regular file beneath a path that matches `include` and does not match
-  `exclude` is one document. With one path the [`root_id`](../architecture.md#terms) is the relative path; with
-  several it is `<path index>/<relative path>`. Symlinks are skipped, and
-  directories are walked without following links.
-- A path that is no valid ID gets `sha256//` and its SHA-256 digest instead: one
-  over 512 bytes, with a control character, with whitespace at either end or not
-  in UTF-8. A file whose percent-encoded `file:` URI is over 4,096 bytes is
-  skipped.
-- Changing `paths` needs no other step. Going from one path to several, or
-  back, changes every ID: the next content sync publishes each file under its
-  new ID and deletes the old one. Appending a path keeps the IDs of the paths
-  before it; reordering paths moves files under each other's IDs, with their
-  own source URIs.
-- An invalid UTF-8 text file or any file over `document_max_bytes` goes
-  to quarantine. With fixed readers the last good revision stays visible.
-  An empty file has no document: emptying a file removes the previous one.
-- UTF-8 text extraction replaces NUL and other C0 controls with spaces, preserving tabs,
-  LF and CR (when `markdown_sections = true`, split Markdown sections normalize
-  line endings to LF and trim outer whitespace). Invalid UTF-8 and oversized
-  files still follow the quarantine path. Content digests and embedding inputs
-  use the extracted text; source revisions continue to use the original bytes.
-- With default settings, revisions hash the file bytes, its source URI and the
-  configured readers; an unchanged file is not republished. When `metadata` or
-  `markdown_sections` is enabled, the revision also covers the extraction mode
-  and (when `metadata = true`) the file's modification time so metadata and
-  section changes always advance `source_revision`; unchanged section text
-  still reuses cached embeddings. A content sync deletes every previously
-  indexed file it no longer finds: one that was removed, stopped matching
-  `include`, began matching `exclude`, or became a symlink. The complete
-  listing at `intervals.reconcile` catches any it missed.
-- An unreadable non-excluded directory, or an entry whose type cannot be read,
-  fails the content sync (`provider_failure`) and deletes nothing.
+Each file is one document. Its ID is the path within the directory, such as `ops/backup.md`.
+
+| Field | Value |
+| --- | --- |
+| `source_type` | `local-files` |
+| `title` | With `metadata`: the `title` from the front matter of a Markdown file, else its first `#` heading, else the file's name without its ending |
+| `updated_at` | With `metadata`: when the file last changed |
+
+- **Several `paths`:** the ID starts with the number of the directory, such as
+  `0/ops/backup.md`.
+- **Going from one path to several, or back,** gives every file a new ID. The next sync
+  publishes them again and deletes the old ones. A path added at the end changes nothing
+  for the others.
+- **A file is removed** from the index when it is deleted, emptied, excluded, no longer
+  matches the patterns or becomes a symlink. The next sync finds this, and the commit after
+  it removes the document.
+- **An unusual path,** such as one over 512 bytes or with a control character, gets the ID
+  `sha256//` with a hash.
+- **Control characters** in the text become spaces.
+
+## PDF and Office files
+
+1. Install the `documents` extra of the connectors package, as in
+   [PDF and Office files](README.md#pdf-and-office-files). That section also says what is read.
+2. Turn it on, and make sure that `include` matches the files:
+
+   ```toml
+   [sources.scope]
+   paths = ["/srv/docs"]
+   include = ["**/*.md", "**/*.docx", "**/*.pdf"]
+   include_documents = true
+   ```
+
+To take these files out of the index again, exclude them. If you only turn the setting
+off, the connector tries to read them as text.
 
 ## Limits
 
-- Binary extraction is opt-in. The include and exclude patterns still apply.
-- With fixed readers, every configured token holder reads every file.
-- Synchronized access supports up to 256 accounts and 100,000 files.
-- The writer process must be able to read the directories; in the `fyrr`
-  image mount them read-only.
-- With `row_error` set, changing `paths` needs room for the old and the new
-  rows together: the new IDs are written before the old ones are deleted. Until
-  there is room, the content sync reports `source_row_limit` and publishes
-  nothing; raise `row_error` or restore `paths`.
+- **A file that is not UTF-8,** or is over `writer.document_max_bytes`, goes into
+  [quarantine](../architecture.md#terms).
+- **A file or directory that the writer cannot open** fails the sync, and nothing is
+  deleted. Exclude it, or give the writer access.
+- **A change of `paths` needs room for both sets** when the source has a
+  [`row_error`](../configuration.md#sources) limit, because the new documents are written
+  before the old ones are deleted. Until there is room, the sync reports
+  `source_row_limit` and publishes nothing.
+- **With `sync`,** one source may have 256 accounts and 100,000 files.
+
+## Synchronized access
+
+With `sync`, the operating system decides. For each account that you list, the connector
+starts a separate process that opens every file as that account. The rights of directories
+and files, with ACLs, apply as they are. This works on Linux only.
+
+1. The writer must be able to act as the accounts. A writer without root rights can check
+   only its own.
+2. Use this source, with the login name and the number of each account (`id -u alice`):
+
+   ```toml
+   [[sources]]
+   id = "handbook"
+   type = "local-files"
+   permissions = "sync"
+
+   [sources.intervals]
+   permissions = "15m"
+   members = "15m"
+
+   [[sources.settings.profiles]]
+   username = "alice"
+   uid = 1001
+
+   [sources.scope]
+   paths = ["/srv/docs"]
+   include = ["**/*.md"]
+   ```
+
+3. [Connect](access.md#connect-accounts-to-people) `usr:local-files:handbook:1001:alice`
+   to Alice.
+4. Look at the results before you rely on them: search as an allowed person and as another one.
+
+- **The account must be able to read every directory on the way** from `/` to the file.
+  The right to pass through (`x`) is not enough. None of the directories may be a symlink.
+- **An account that does not exist,** has another number, or is root gets nothing.
+- **Remove the link** before somebody else gets the same name and number, or when you move
+  to another host.
+- **A directory that the writer itself may not open** takes the whole source from everybody.
+- **Keep the source small.** Each run opens all files twice for each account. An account
+  that needs more than 60 seconds for that each time reads nothing.

@@ -2,145 +2,376 @@
 
 > **In short**
 >
-> - `[reader]` bounds concurrency, the local mirror, version checks and
->   response size; `[reader.http]` turns on Streamable HTTP MCP.
-> - `[writer]` sets retention windows, document and envelope limits, commit
->   groups, maintenance, backpressure and `writer serve`.
-> - Keys have defaults or may stay absent, except `listen` and `public_url`
->   in `[reader.http]` and `listen` and `operator_token` in `[writer.serve.admin]`.
+> - This page lists the `[reader…]` and `[writer…]` settings of `fyrr.toml`. The defaults
+>   suit most deployments, so change a setting only for one of the goals below.
+> - Only four keys are required: `listen` and `public_url` in `[reader.http]`, and
+>   `listen` and `operator_token` in `[writer.serve.admin]`. You need them only when you use
+>   those tables.
+> - Search depth and reader memory are on
+>   [Search performance and memory](performance.md).
 
-Durations and byte sizes are written as described under
-[secrets](configuration.md#secrets). The `[reader]` keys for search depth
-and memory are under [advanced tuning](tuning.md#advanced-tuning).
+For example, an HTTP reader and a small writer host:
+
+```toml
+[reader.http]
+listen = "127.0.0.1:8080"
+public_url = "https://fyrr.example.com/mcp"
+
+[writer]
+threads = 2
+```
+
+## Find the setting for your goal
+
+| Goal | Setting |
+| --- | --- |
+| Run more searches at once | [`reader.concurrency`](#concurrency-and-memory) |
+| Leave CPU time for other services on the host | [`writer.threads`](#writer), and on more than 8 CPUs [`reader.concurrency = 8`](#searches-beyond-eight) |
+| Use less memory in the reader | Lower `reader.concurrency`, and [`reader.memory_max_bytes`](performance.md#reader-search-and-memory) |
+| Use less memory in the writer | [`writer.threads`](#writer), `writer.worker_memory_max_bytes`, and fewer [`--jobs`](cli.md#serve) |
+| Use less disk in the reader | [`reader.mirror_max_bytes`](#the-local-mirror) |
+| See changes sooner | Shorter [`reader.version_check_interval`](#fresh-results), [`writer.commit.coalescing_timer`](#writercommit) and source [intervals](configuration.md#sources) |
+| Index larger documents | [`writer.document_max_bytes`](#document-size) |
+| Make an idle writer cheaper | Longer `writer.commit.coalescing_timer`: each tick [reads storage](storage-costs.md), also when nothing changed |
+| Make writes wait less for maintenance | Shorter [`writer.maintenance.step_max_duration`](#what-a-maintenance-step-does) |
+| Send shorter answers to an agent | [`reader.mcp_format`](#mcp-replies) and [`reader.max_response_bytes`](#response-size) |
+
+[Secrets](configuration.md#secrets) explains how to write durations, byte sizes and
+secrets.
 
 ## `[reader]`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `concurrency` | absent (one per CPU thread, at least 8 and at most 32; 8 with `embedding.reader_live`) | 1–64 requests doing native work at once per namespace. Absent, only [single searches of a warm version](#searches-beyond-eight) run beyond eight. Each namespace admits up to twice this many requests into its scheduler; on HTTP, up to `clamp(concurrency * 4, 48, 64)` further requests wait up to 800 ms (capped by `deadline_ms`) for a slot before getting `busy`. Stdio refuses beyond twice `concurrency` immediately. |
-| `filter_count_max_rows` | `1000000` | 1–10,000,000 authorized rows one `list_filters` or [`aggregate`](http-api.md#aggregate) call may inspect; over it, `scan_limit_exceeded`. |
-| `mirror_path` | absent (`$XDG_CACHE_HOME/fyrr/<namespace>`, else `~/.cache/fyrr/<namespace>`) | Private local directory of immutable read-through files (mode 0700, files 0600, owned by the process, not a symlink), created on first use. The default does not depend on the working directory; a relative `mirror_path` resolves against it. Without the setting and without an absolute `XDG_CACHE_HOME` or `HOME`, the reader refuses to start (`storage_configuration_invalid`). |
-| `mirror_max_bytes` | `8589934592` | Disk limit of the mirror in bytes (8 GiB). An integer; unit suffixes are refused. A data file read in pages counts at its full length plus a page map of about 1/256 of it from its first page; an object that does not fit is read from storage without being kept. The mirror also leaves a sixteenth of its disk free, at least 1 MiB and at most 16 MiB: when the disk is fuller than that, it evicts and reads past the mirror as at its limit. |
-| `version_check_interval` | `30s` | How often the reader reads the serving head; the background scheduler caps the effective interval at 30 s. The read finds new publications and is what requests check their grants against, so a published revocation or membership change takes effect with the next check, at the latest two intervals after it was published. `SIGHUP`, `POST /admin/refresh` and an HTTP JSON request with [`consistency: "strong"`](http-api.md#consistency) start a check at once. A reader that did not run for a second or more (an environment frozen between requests, a suspended host) and finds a check due starts it at once; requests wait up to 2 s for that check (at most half of their deadline), then are answered from the version the reader holds, flagged `stale_version` when a newer one is published. A namespace opened by [request path](http-api.md#routes) stops its checks after one interval without a request, and its next request waits for a check and is answered from it. |
-| `max_response_bytes` | absent | 4096–16777216: budget for a serialized search result as it is sent: the whole MCP tool result (the JSON answer and its text copy in `structured` mode, or the plain-text reply in `compact` mode), or the JSON body of an HTTP route. Over it, whole hits are dropped from the end of the rank order (each query keeps at least four), then the lowest-ranked hits lose their excerpt or content; `truncated` and `omitted_bytes` report what was removed. In `chatgpt` mode it also bounds a `fetch` result, whose text is cut to fit. |
-| `mcp_format` | `structured` | Wire format of MCP tool replies on stdio and HTTP: `structured` sends `outputSchema` in `tools/list` and both `structuredContent` and its JSON text copy in `tools/call`; `compact` omits `outputSchema` and `structuredContent` and returns concise plain text in `content[0].text` to cut token use for LLM agents (see [MCP tools](mcp-tools.md#transport)); `chatgpt` offers only the `search` and `fetch` that [ChatGPT connectors](mcp-tools.md#chatgpt-connectors) call. HTTP JSON routes are unchanged. |
-| `instructions` | absent (built-in text) | 0–4096 characters sent to MCP clients as `instructions` in the `initialize` result, on stdio and HTTP. Absent sends the [built-in text](mcp-tools.md#transport); a non-empty string replaces it; an empty string `""` sends no `instructions`. Not a secret. |
-| `http` | absent | Streamable HTTP MCP, see below. |
+| `concurrency` | absent (one per CPU thread, at least 8 and at most 32; 8 with `embedding.reader_live`) | 1–64 requests that search at once in each namespace. See [concurrency and memory](#concurrency-and-memory). |
+| `filter_count_max_rows` | `1000000` | 1–10,000,000 authorized rows that one `list_filters` or [`aggregate`](http-search.md#aggregate) call may inspect. A call that needs more fails with `scan_limit_exceeded`. |
+| `mirror_path` | absent (`$XDG_CACHE_HOME/fyrr/<namespace>`, else `~/.cache/fyrr/<namespace>`) | Private directory for the local copies of published files. See [the local mirror](#the-local-mirror). |
+| `mirror_max_bytes` | `8589934592` | Disk limit of the mirror in bytes (8 GiB). Write an integer without a unit. |
+| `version_check_interval` | `30s` | How often the reader looks for a new publication and for changed access. A value above 30 s only delays the start of an HTTP reader that waits for the first publication. A reader that already serves never waits longer than that. See [fresh results](#fresh-results). |
+| `max_response_bytes` | absent | 4096–16777216: the most bytes that one search result may have. Absent, there is no such limit. See [response size](#response-size). |
+| `mcp_format` | `structured` | Format of MCP tool replies: `structured`, `compact` or `chatgpt`. See [MCP replies](#mcp-replies). |
+| `instructions` | absent (built-in text) | 0–4096 characters that the reader sends to MCP clients as `instructions`. See [MCP replies](#mcp-replies). |
+| `http` | absent | Serves MCP over Streamable HTTP. See [`[reader.http]`](#readerhttp). |
 
-A reader gives up preparing a version to serve after 15 minutes.
+The memory limit of the reader, `reader.memory_max_bytes`, is one of the keys in
+[Reader search and memory](performance.md#reader-search-and-memory).
 
-The default supports eight simultaneous clients even on two-core hosts, where
-embedding and storage waits can overlap, and more
-[searches](#searches-beyond-eight) where there are more CPU threads. Set
-`concurrency` explicitly (1–64) for your workload. Each request uses an
-independent prepared reader; shared native caches are not multiplied by
-concurrency. Its accounted private row-state cost is **3 bytes per physical
-Lance row and 1 KiB per data file per prepared reader**: 20,000 rows in one
-file cost 61,024 bytes (0.06 MiB). Documents can span many rows. Each open
-namespace has its own queue and reserves memory for `concurrency` request
-copies of its template, eight without the setting. With
-`embedding.reader_live = true` a request can keep its copy while waiting
-for a provider and let another request use its execution slot. This doubles
-the allowance for copies. At eight and 20,000 rows, that is 0.52 MiB
-(0.99 MiB with live embeddings) per namespace, plus its 32 MiB
-base reservation. These are derived preparation allowances, not measured total
-RSS or a ceiling on per-request scan and response allocations. See
-[memory sizing](tuning.md#reader-search-and-memory) before raising concurrency.
-The idle resident memory each prepared reader adds is not yet measured: no
-run has committed a results file. Active requests and handover require
-additional space.
+### Concurrency and memory
+
+The default serves eight clients at once, even on a host with two cores, because requests
+also wait for embeddings and storage. With more CPU threads it runs
+[more searches](#searches-beyond-eight).
+
+**When all slots are taken**, more requests wait:
+
+1. Up to `concurrency` more requests wait for a slot until their deadline.
+2. Over HTTP, 48 to 64 further requests wait up to 800 ms for a place in that queue. Then
+   they get `busy`, or `deadline_exceeded` if `deadline_ms` ends first.
+3. Every other request gets `busy` at once. Over stdio, that is each one that does not fit
+   into the first queue.
+
+**Memory grows with `concurrency`.** Each open namespace has its own queue and reserves
+memory for `concurrency` requests, or for eight without the setting. Read
+[memory sizing](performance.md#size-the-memory-of-a-reader) before you raise it.
+
+The memory for one request grows with the rows and the data files of the namespace, and
+`embedding.reader_live = true` almost doubles the total.
+[Row state of prepared readers](performance.md#row-state-of-prepared-readers) has the formula
+and examples.
 
 ### Searches beyond eight
 
-Without `concurrency`, a namespace reserves memory for eight requests on every
-host, so more CPU threads never keep one from opening. A further search starts
-while all of these hold:
+Without `concurrency`, a namespace reserves memory for eight requests on every host. A
+further search starts while all of these hold:
 
-- Fewer requests run than the process may use CPU threads, and fewer than 32.
-- The served version is warm, and the reader knows of no newer one. Opening a
-  version competes with no more than eight requests. A new version is warmed
-  in a moment without requests, 30 seconds later at the earliest unless a
-  [prewarm](http-api.md#prewarm) is in progress. A namespace that always has a
-  request running keeps to eight until there is such a moment.
-- It is one search, not a listing, without `queries`, `sub_queries`,
-  `contains`, `phrase`, `fields`, `exact` or a reranker. Live embeddings rule
-  out all of them.
-- The [memory it may hold](tuning.md#reader-search-and-memory) fits.
+- **A CPU thread is free.** Fewer requests run than the process may use CPU threads, and
+  fewer than 32.
+- **The served version is warm**, and the reader knows of no newer one. The reader warms a
+  new version in a moment without requests, 30 seconds later at the earliest unless a
+  [prewarm](http-api.md#prewarm) is in progress. A namespace that always has a request
+  running stays at eight until such a moment comes.
+- **It is one plain search.** It is not a listing and has no `queries`, `sub_queries`,
+  `contains`, `phrase`, `fields`, `exact` or reranker. `embedding.reader_live` is off.
+- **Its memory fits** into the [reader's budget](performance.md#size-the-memory-of-a-reader).
 
-It can start before an older request that needs one of the eight. Filters,
-exact fallbacks and long unindexed tails are still scanned by at most eight
-requests at once. While only eight can run, the others admitted wait for them
-up to their deadline. Set `concurrency` to let every kind of request use the
-same number, with memory reserved for each.
+Such a search can start before an older request that needs one of the eight slots. At most
+eight requests at once scan rows for filters, exact fallbacks and long unindexed tails. All
+other admitted requests wait up to their deadline.
 
-These searches can keep every CPU thread busy, which slows down a writer or
-another service on the same host. Set `concurrency = 8` there to leave CPU time
-for it.
+- **To let every kind of request use the same number**, set `concurrency`. The reader then
+  reserves memory for each.
+- **To leave CPU time** for a writer or another service on the same host, set
+  `concurrency = 8`. Otherwise these searches can keep every CPU thread busy.
+
+### The local mirror
+
+The mirror keeps copies of published files, so that a warm search does not read storage.
+
+- **Location:** the reader creates the directory on first use. A relative `mirror_path`
+  starts at the working directory. The default does not depend on it.
+- **Access:** the directory must belong to the user of the process, have mode 0700 and not
+  be a symlink. Its files have mode 0600.
+- **No home directory?** Without `mirror_path` and without an absolute `XDG_CACHE_HOME` or
+  `HOME`, the reader does not start (`storage_configuration_invalid`). Set `mirror_path`.
+- **Size:** a file that is read in pages counts with its full length from the first page on,
+  plus about 1/256 for a page map. A file that does not fit is read from storage each time.
+- **Free space:** the mirror leaves a sixteenth of its disk free, at least 1 MiB and at
+  most 16 MiB. On a fuller disk, the reader removes old files and reads from storage what
+  does not fit, as at the limit. It goes on answering [when the disk is
+  full](operations.md#when-the-disk-of-the-mirror-is-full).
+
+### Fresh results
+
+At each version check the reader finds new publications and changed access. A published
+revocation or change of membership takes effect with the next check, at the latest two
+intervals after it was published.
+
+- **Check at once:** send `SIGHUP`, call `POST /admin/refresh`, or send an HTTP JSON request
+  with [`consistency: "strong"`](http-search.md#consistency).
+- **After a pause:** a reader that did not run for a second or more, for example on a
+  suspended host, starts a check that is due at once. Requests wait up to 2 s for that check,
+  and at most half of their deadline. Then the reader answers from the version it holds. It
+  adds `stale_version` when a newer one is published.
+- **Namespaces opened by [request path](http-api.md#routes):** their checks stop after one
+  interval without a request. The next request waits for a check and is answered from it.
+- **Preparing a new version** may take up to 15 minutes. After that the reader gives up.
+
+### Response size
+
+`max_response_bytes` counts the bytes as they are sent: the whole MCP tool result, or the JSON
+body of an HTTP route. In `structured` mode that includes both the JSON and its text copy.
+
+When a result is larger, the reader shortens it in this order:
+
+1. It drops the lowest-ranked hits, but leaves four for each query.
+2. It removes the excerpt or content of the lowest-ranked hits.
+3. It drops more hits. If none would be left, the request fails with `busy`.
+
+`truncated` and `omitted_bytes` report what was removed. In `chatgpt` mode the limit also
+applies to `fetch`, whose text is cut to fit.
+
+### MCP replies
+
+These settings apply over stdio and HTTP. The HTTP JSON routes do not change.
+
+| `mcp_format` | What the client gets |
+| --- | --- |
+| `structured` | `outputSchema` in `tools/list`. Each `tools/call` returns `structuredContent` and the same JSON as text. |
+| `compact` | Short plain text in `content[0].text`, without `outputSchema` and `structuredContent`. It [saves tokens](mcp-tools.md#transport) for LLM agents. |
+| `chatgpt` | Only the `search` and `fetch` tools that [ChatGPT connectors](mcp-tools.md#chatgpt-connectors) call. |
+
+`instructions` is part of the `initialize` result. If the key is absent, the reader sends the
+[built-in text](mcp-tools.md#transport). Your own text replaces it, and an empty string `""`
+sends none. Clients see the text, so do not put a secret into it.
 
 ### `[reader.http]`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `listen` | required | IP socket address (`IP:port`). The listener speaks plain HTTP; see [HTTP boundary](http-users.md#http-boundary). |
-| `public_url` | required | 1–2048 characters: the `https://…/mcp` URL clients use (the path must be `/mcp`; plain HTTP only on loopback); the `Host` header must match its authority on every route except `/readyz`. |
-| `public_read` | `false` | Allow anonymous `POST /v1/namespaces/{namespace}/query` only for the configured namespace. Both policy and data must describe an open API-only publication (`write_api.open = true`). Public queries share one `user_requests_per_minute` allowance. |
-| `operator_credential` | absent | `{ env = "VAR" }` for `POST /admin/refresh`; separate from OIDC access tokens and API keys. Absent, the route is not served (404); readers still pick up new versions with their version check. |
-| `user_requests_per_minute` | `120` | At least 1, per [canonical user](architecture.md#terms); linked subjects share it. Each API key is counted as one user, with one allowance for `/mcp` and the `/v1/` routes of every namespace; cancellations do not spend it. |
-| `group_requests_per_minute` | `120` | At least 1, per published group membership. |
-| `metrics_listen` | absent | IP socket address (`IP:port`) of an extra listener that serves `GET /metrics` in the Prometheus text format; absent, there is none. It has no authentication: bind it to a loopback or private address. See [Metrics](operations.md#metrics). |
+| `listen` | required | Socket address (`IP:port`). The listener speaks plain HTTP: put a TLS proxy before it, see [HTTP boundary](http-users.md#http-boundary). |
+| `public_url` | required | 1–2048 bytes: the `https://…/mcp` URL that clients use. See [the public URL](#the-public-url). |
+| `public_read` | `false` | Lets anybody query the configured namespace without signing in. See [public queries](#public-queries). |
+| `operator_credential` | absent | `{ env = "VAR" }`: the credential for `POST /admin/refresh`. Absent, the route answers 404, and the reader still finds new versions with its version check. |
+| `user_requests_per_minute` | `120` | At least 1 request a minute for each user. See [request limits](#request-limits). |
+| `group_requests_per_minute` | `120` | At least 1 request a minute for each published group, counted over its members. |
+| `metrics_listen` | absent | Socket address (`IP:port`) of an extra listener for `GET /metrics`, see [metrics](operations.md#metrics). **It has no authentication:** bind it to a loopback or private address. |
 
-With `public_read = true`, the reader can start without OIDC or API keys.
-It refuses namespace listing and requests for other namespaces. Requests
-with an `Authorization` header, diagnostics, and all other protected routes
-still use their usual authentication. Both `cached` and `strong` check the
-live head before and after the search. A closed or replaced publication
-returns 503. During a publication change, cached queries can return 503
-until the reader catches up.
+`operator_credential` is separate from OIDC access tokens and API keys.
+
+#### The public URL
+
+- The path must be `/mcp`, without a query, fragment or credentials.
+- Plain `http://` is allowed only for a loopback address.
+- The `Host` header of each request must match the host and port of this URL. Only `/readyz`
+  accepts any `Host`.
+
+#### Public queries
+
+**With `public_read = true`, everybody who reaches the reader can search the configured
+namespace.** It opens one route, `POST /v1/namespaces/{namespace}/query`. The published policy
+and data must both belong to an open namespace that only the write API fills
+(`write_api.open = true`).
+
+- The reader can start without OIDC or API keys.
+- All public queries share one `user_requests_per_minute` allowance.
+- The reader refuses to list namespaces and refuses requests for other namespaces.
+- Requests with an `Authorization` header, diagnostics and all other protected routes still
+  need the usual authentication.
+- `cached` and `strong` queries both check the serving head in storage before and after the
+  search. If the namespace was closed or replaced, the answer is 503. During a new
+  publication, `cached` queries can answer 503 until the reader has caught up.
+
+#### Request limits
+
+- **A user** is a [canonical user](architecture.md#terms). All accounts linked to one person
+  share one allowance.
+- **An API key** counts as one user. It has one allowance for `/mcp` and the `/v1/` routes of
+  every namespace.
+- Cancellations do not count.
 
 ## `[writer]`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `purge_window` | `1d` | Maximum age of a previous version the reader may still [serve during a refresh](operations.md#reader-refresh), measured from publication. A current version has no age limit. Maintenance can delete a version only once it reaches this age and at least an hour has passed since its replacement. See [what a delete leaves](operations.md#what-a-delete-leaves-and-until-when). Must exceed 1 hour. Use the same value in every `writer serve` of a deployment, since each maintains all namespaces written through the API. |
-| `document_max_bytes` | `8MiB` | Larger documents are quarantined, of every source, and those whose records take more than 1.5 GiB of one column: each holds the readers and containers of the document, its metadata and revisions, and counts 512 bytes besides. A delete is never quarantined for its size. Must be below 256 MiB and `commit.group_max_bytes`: a document never spans connector batches or [envelopes](architecture.md#terms). |
-| `threads` | absent | At least 1. Bounds the CPU threads of each writer process: its async runtime, [Lance](architecture.md#terms)'s compute runtime, the parallel-iterator pool used by vector index builds, and the full-text build (`threads / 2` workers, at least 1, each holding up to 2 GiB while building). Absent uses every CPU. `fyrr writer sync` and `serve` run up to `--jobs` provider workers, each with the same bound. On a small host start with half its cores, for example `threads = 2` on 4 CPUs and 8 GiB. |
-| `worker_memory_max_bytes` | `2GiB` | Committed-memory ceiling (`RLIMIT_DATA`) of one [provider](architecture.md#terms) worker and, separately, of the Python host that worker starts: each process may commit this much, so a worker with its host may use up to twice it. |
-| `credentials` | `{}` | Maps a provider's environment reference to a stored credential name (`fyrr writer credential`). |
+| `purge_window` | `1d` | How long old versions stay in use and in storage. Must exceed 1 hour. See [the purge window](#the-purge-window). |
+| `document_max_bytes` | `8MiB` | Larger documents are [quarantined](architecture.md#terms). See [document size](#document-size). |
+| `threads` | absent | At least 1: the CPU threads of each writer process. Absent, it uses every CPU. See [CPU threads](#cpu-threads). |
+| `worker_memory_max_bytes` | `2GiB` | Memory that one [provider](architecture.md#terms) worker may commit (`RLIMIT_DATA`). The Python host that it starts has the same limit of its own, so plan for twice the value. |
+| `credentials` | `{}` | Maps the environment reference of a provider to the name of a [stored credential](cli.md#store-a-credential). |
+
+### The purge window
+
+`purge_window` is the greatest age, measured from publication, at which the reader may still
+[serve a previous version](operations.md#reader-refresh) while it prepares a new one. The
+current version has no age limit.
+
+Maintenance deletes a version only when it has reached this age and was replaced at least an
+hour ago. So the window also decides
+[how long deleted text stays in storage](operations.md#what-a-delete-leaves-and-until-when)
+and how far back [`writer restore`](backup.md#restore) reaches.
+
+Use the same value in every `writer serve` of a deployment, because each one maintains all
+namespaces that are written through the API.
+
+### Document size
+
+`document_max_bytes` applies to the documents of every source. It must be below 256 MiB and
+below `commit.group_max_bytes`, because a document is never split between batches or
+[envelopes](architecture.md#terms).
+
+- **Metadata counts too.** fyrr splits a document into chunks, and every chunk repeats its
+  readers and metadata. A document whose chunks need more than 1.5 GiB for one field is also
+  quarantined. This happens to long documents with very many readers or much metadata.
+- **A delete** is never quarantined for its size.
+
+### CPU threads
+
+`threads` bounds the async runtime, the compute threads of [Lance](architecture.md#terms), the
+build of vector indexes and the build of full-text indexes.
+
+- **Memory:** a full-text build runs `threads / 2` workers, at least 1. Each holds up to 2 GiB
+  while it builds.
+- **Workers:** `writer sync` and `writer serve` run up to `--jobs` provider workers at once.
+  Each has the same bound of its own.
+- **On a small host**, start with half its cores, for example `threads = 2` on 4 CPUs and
+  8 GiB.
 
 ### `[writer.commit]`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `group_max_bytes` | `4GiB` | Bytes per publication group, which also collects at most 1,000,000 rows and 1,000 envelopes, but for [what is published whole](limits.md); a page of content holds no more than a group. Below 256 MiB it also bounds a connector batch, a part of a permission read and the body of a write request. A listing or members envelope is measured as the batch that it came from, and one a little under a small bound can be stored over it and is then refused. Must hold the envelope that ends a permission read with the largest cursors (about 193 KiB; the error names the exact bytes). Below 256 MiB it must also leave room in a batch for the readers of each fixed `local-files` source, which every row of it holds: their bytes, 4 more for each reader, and 5 KiB for the rest of a quarantine marker. |
-| `coalescing_timer` | `1m` | `writer serve` closes a group after this long. |
+| `group_max_bytes` | `4GiB` | The most bytes that one publication collects. See [the size of a group](#the-size-of-a-group). |
+| `coalescing_timer` | `1m` | How often `writer serve` publishes what waits. |
 
-While 1,000 content envelopes of a source, or 16 GiB of its content, wait for a
-publication, a content sync of that source is refused (`content_backpressure`), except
-`--full`; its permissions and members, and the other sources, still publish. A sync that
-started below these bounds finishes.
+#### The size of a group
 
-A pending [envelope](architecture.md#terms) older than 3 days is rejected, which forces a
-re-scan; a listing of which a part is applied is finished, unless one of its parts is
-gone or of another read, which rejects the rest. The lease of a namespace and
-of a source's cursor expires one minute after its last renewal.
+A group also collects at most 1,000,000 rows and 1,000 envelopes. Some work is [published
+whole](limits.md#publication-groups) and may exceed these limits. One page of content that
+a connector returns holds no more than a group.
+
+**Change `group_max_bytes` only with a reason.** Below 256 MiB it has more effects:
+
+- It also bounds a connector batch, a part of a permissions read and the body of a write
+  request.
+- It must hold the envelope that ends a permissions read, about 193 KiB. The error names the
+  exact number of bytes.
+- For each fixed `local-files` source it must leave room for the readers, because every row
+  holds them. That takes their bytes, 4 more for each reader, and 5 KiB for the rest of a
+  quarantine marker.
+- If you lower it, waiting envelopes above the new limit are rejected, and their source is
+  read again.
+
+#### When too much waits
+
+- **Too much content:** while 1,000 content envelopes of a source, or 16 GiB of its content,
+  wait for a publication, a new content sync of that source fails with
+  `content_backpressure`. Run `writer commit`. A sync that is already running finishes, and
+  `--full` is allowed. Permissions, members and all other sources go on.
+- **Too old:** an [envelope](architecture.md#terms) that has waited for more than 3 days
+  is rejected, and its source is read again. A `reconcile` listing that is already applied
+  in part is finished. If one of its parts is gone or belongs to another read, the rest is
+  rejected.
+- **Lost process:** the lease of a namespace, and that of a source's cursor, expires one
+  minute after its last renewal. Another process can then take over.
 
 ### `[writer.maintenance]`, `[writer.serve]`
 
-Each namespace publishes changes in sequence. While `writer serve` reads
-Keycloak, its own document queue can publish using the same namespace
-lease. When the read finishes, the directory goes next, after any group
-already in progress. Other processes, writes that need a schema change,
-and maintenance still wait for the lease.
-Across namespaces, the write API can publish in two other namespaces alongside
-the configured namespace. Up to two namespaces can run maintenance at once.
-With one runtime worker, each limit falls to one. The oldest eligible writes
-start first, but different namespaces can finish in either order. Concurrent
-work can increase peak memory and storage traffic.
-
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `maintenance.step_max_duration` | `5m` | Time budget of one lease-held maintenance step. The work of a step is sized to half of it at the slowest rate measured on 2 writer threads; the other half covers opening segments and publishing. A step of a vector index publishes a valid version and is one of three kinds. **Train**: when the vectors of the index ask for twice the partitions of the newest model, or for the most whose training fits, a step trains a model of that many partitions on a sample of the whole table and encodes the smallest segment with it. Training fits up to 4,096 partitions of 128 dimensions and about 1,720 of 1,024 by default; when the vectors ask for more than that, the step trains as many as fit, and near that limit a model grows only for a quarter more partitions or more. **Encode**: while a segment has an older model, a step encodes the oldest such segments again against the newest one: about 215,000 rows against 4,096 partitions of 128 dimensions by default, and fewer as partitions or dimensions grow. Of a larger segment it encodes the first fragments that fit, and the segment keeps serving the others until a later step reaches them. **Copy**: once every segment has the newest model, a step copies neighboring segments into one, of at most 11,250,000 rows of 128 dimensions by default, and, for an index larger than an encode step, of at most twice the rows outside the largest segment, so that a large segment is copied again only when the others together reach half its size. Encode and copy steps count vectors, not rows: a row of a multi-vector attribute counts as many as the data files of its fragment have room for, and a copy step joins neighboring segments by their vectors. A compaction step rewrites fragments and adds their rows again to every index, so it takes at most half the rows one step encodes against the largest models of all vector indexes at once: 107,000 for one column of 128 dimensions by default, and fewer where the data files have many bytes, for the other indexes, or room for many vectors of a multi-vector attribute. It takes the fragments with deletions first, at most 64 a step and the first of them always, whatever its size; then it joins runs of neighboring fragments, at most 128 a step. After a compaction step that ran out of time, the run goes on with one fragment with deletions or two neighbors a step. If two neighbors do not fit the time either, the run joins no more and goes on to the merges and the cleanup; a fragment with deletions that does not fit it fails the run. Lance joins neighbors only if the same segments of every index answer for them, so the fragments of single publications join after a merge of their segments: in the run after it, or in the same one if the merge came first, as that of a crowded index does. If every row of the one segment a model was trained into is deleted before another step encodes against it, Lance drops that segment and the model with it; later writes follow the older model until a step trains it again. An index whose step runs out of time, or a crowded index (above 64 segments) that no step can merge, is skipped by that writer process for the rest of the run and until the next content publication, the first with a `telemetry index_merge=skipped` line on stderr; the other indexes and the later steps of the run still go ahead. A full-text index whose files fit a step, 300 MB by default, merges in one; a larger one merges neighboring segments into one of at most that, one a step, and rewrites the segments that hold documents of fragments that are gone, one a step, if reading one fits the whole step ([full-text partitions](tuning.md#full-text-partitions)). The other indexes merge all their segments in one step, and several of them together in one step while their rows times their number take at most 1 s at the slowest rate measured, 3,000,000 rows of one index in 28.1 s: at most 10,676 rows for ten indexes. |
-| `serve.committer` | `true` | Run the [committer](architecture.md#terms) role in `writer serve`; off keeps polling and leaves publication to batch `commit` jobs. |
-| `serve.maintenance` | `true` | Run [`writer maintain`](cli.md) from `writer serve` when the served version has work for it, of the configured namespace, of those written through it and, with the write API on, of [those nobody writes to](operations.md#namespaces-nobody-writes-to); off leaves maintenance to you. Needs `serve.committer`. |
-| `serve.metrics_listen` | absent | IP socket address (`IP:port`) of an extra listener that serves `GET /metrics` in the Prometheus text format; absent, there is none. It has no authentication: bind it to a loopback or private address. See [Metrics](operations.md#metrics). |
-| `serve.admin` | absent | Writer administration listener: `listen`, `operator_token = { env = "VAR" }`, `tls_terminated` (required for a non-loopback listener). Needs `identity.encryption_key`. |
+| `maintenance.step_max_duration` | `5m` | Time limit of most maintenance steps. A write can wait that long, and longer for [a few kinds of work](operations.md#how-long-a-step-takes). See [what a maintenance step does](#what-a-maintenance-step-does). |
+| `serve.committer` | `true` | `writer serve` publishes what the syncs prepared. With `false` you run [`writer commit`](cli.md#commit) yourself. The write API and SCIM need `true`. |
+| `serve.maintenance` | `true` | `writer serve` runs [maintenance](cli.md#maintain) when it is due. With `false` you run `writer maintain` yourself. Needs `serve.committer`. |
+| `serve.metrics_listen` | absent | Socket address (`IP:port`) of an extra listener for `GET /metrics`, see [metrics](operations.md#metrics). **It has no authentication:** bind it to a loopback or private address. |
+| `serve.admin` | absent | The administration listener: `listen`, `operator_token = { env = "VAR" }` and `tls_terminated`. See [the administration listener](#the-administration-listener). |
+
+`serve.maintenance` covers the configured namespace, those written through it and, with the
+write API on, [those nobody writes to](operations.md#namespaces-nobody-writes-to).
+
+#### The administration listener
+
+The [write API](http-write.md) and
+[SCIM](identity.md#other-directory-providers) use this listener.
+
+- **`listen`** is its socket address, and **`operator_token`** the secret of the operator,
+  16 to 8192 bytes. Both are required. SCIM has a secret of its own
+  (`identity.directory.credentials`), which must be another one.
+- **`tls_terminated = true`** is required when the address is not a loopback address. Set it
+  only when a TLS proxy stands before the listener.
+- It needs `identity.encryption_key`.
+
+#### What a maintenance step does
+
+A maintenance run is a series of steps. Each step publishes a valid version and can be
+followed by [waiting writes](operations.md#maintenance-and-waiting-writes).
+
+- **Shorter `step_max_duration`**, such as `1m`: writes wait less. The same work takes more
+  steps and publications, and the indexes keep more and smaller parts.
+- **Longer:** larger indexes can be merged further, and writes can wait longer.
+
+fyrr plans the work of a step for half the time. The other half is for opening files and
+publishing. A vector index consists of parts called *segments*, and groups its vectors into
+*partitions*. With the default of `5m`:
+
+| Step | What it does | Largest amount in one step |
+| --- | --- | --- |
+| Train | Gives a grown vector index a model with more partitions | 4,096 partitions of 128 dimensions, or about 1,720 of 1,024 |
+| Encode | Moves the rows of a vector index to the newest model | About 215,000 rows against 4,096 partitions of 128 dimensions |
+| Copy | Joins neighboring parts (segments) of a vector index | 11,250,000 rows of 128 dimensions |
+| Compact | Removes deleted rows and joins small data files (fragments) | 107,000 rows with one vector column of 128 dimensions |
+| Merge text | Joins segments of a full-text index | 300 MB of index files |
+| Merge other indexes | Joins all segments of an index | No limit by size. The step is ended after `step_max_duration` |
+
+More dimensions, partitions, vector columns or bytes in a row lower these amounts. For a
+multi-vector attribute, count its vectors and not its rows.
+
+**When a step runs out of time,** raise `step_max_duration`, or `writer.threads` if you have
+limited it. Until then:
+
+| What does not fit | What happens |
+| --- | --- |
+| A merge of an index | This process skips the index for the rest of the run, and until the next content publication. The first time, stderr shows `telemetry index_merge=skipped`. |
+| Any two neighbors of an index with more than 64 segments | The index is skipped without that line. Look at `index_segments` in `fyrr writer status`. |
+| Two neighboring data files | The run stops joining files and goes on with the indexes and the cleanup. |
+| One data file with deleted rows | **The run fails.** |
+| One segment of a full-text index with deleted documents | It is not rewritten, and its scores [still count the deleted documents](performance.md#scores-after-updates-and-deletions). |
+
+Two things look odd in the status but are normal. A full-text index that is larger than
+one step keeps [several segments](performance.md#merging-of-text-indexes). And after many
+small writes, data files can sometimes be joined only in the next run, when their indexes
+are merged.
+
+#### What runs at the same time
+
+In one namespace, changes are published one after another. While `writer serve` reads a
+directory from Keycloak or a snapshot, it can still publish documents of the configured
+namespace. The directory goes next when its read is complete. Other processes, writes that
+[change the schema](http-write.md#changing-the-schema), and maintenance wait.
+
+Across namespaces, `writer serve` can
+
+- publish API writes in two other namespaces beside the configured one, and
+- maintain two namespaces.
+
+With `writer.threads = 1`, or on a host with one CPU, each of these limits is one. The
+oldest waiting writes start first, but namespaces can finish in any order. Parallel work
+raises peak memory and storage traffic.

@@ -1,32 +1,25 @@
 # Snowflake connector
 
-One source reads selected columns from one Snowflake view with the
-[SQL API](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests).
-The connector generates two read-only statements. It checks the view in
-[INFORMATION_SCHEMA.VIEWS](https://docs.snowflake.com/en/sql-reference/info-schema/views)
-and reads the requested projection from that view. It accepts no SQL
-expressions, filters or user-supplied queries.
-
-**Every fixed reader can search every selected row.** Create a dedicated
-view containing only approved data. Use a dedicated role with USAGE on
-the warehouse, database and schema, and SELECT on just that view. Keep the
-key stable, unique, non-null and safe to expose in document IDs and links.
-Snowflake policies apply to the account and role making the query.
-Changes to individual reader grants in Snowflake do not update fixed
-access in fyrr.
+> **In short**
+>
+> - **Reads** the columns you select from one Snowflake view. Each row is a document.
+> - **Leaves out** every other column. It accepts no SQL of your own: the view decides which
+>   rows and values it sees.
+> - **Needs** an OAuth access token and a role that may only read the view.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
+> - **Tested** only against an imitation of the service, so start with test data
+>   ([what this means](README.md#all-connectors)).
 
 ## Setup
 
-Set `FYRR_SNOWFLAKE_TOKEN` to an
-[OAuth access token](https://docs.snowflake.com/en/developer-guide/sql-api/authenticating)
-on the writer and renew it externally. Set `api_endpoint` to the trusted
-account HTTPS origin without a path. This origin receives the token.
-
-Use uppercase names of up to 63 ASCII letters, digits or underscores,
-starting with a letter or underscore. Select 1–64 unique columns excluding
-the key. The first is the title, falling back to the key when blank. Cast
-dates and other formatted values to display text in the view. For setup
-and intervals see [shared configuration](README.md#shared-configuration).
+1. Create a view with nothing but the data you want to index. Convert dates and other formatted
+   values to text in the view.
+2. Create a role with `USAGE` on the warehouse, the database and the schema, and `SELECT` on
+   this view only.
+3. Get an [OAuth access
+   token](https://docs.snowflake.com/en/developer-guide/sql-api/authenticating) and put it
+   into `FYRR_SNOWFLAKE_TOKEN` in the writer's environment.
+4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -49,30 +42,42 @@ key = "ID"
 columns = ["TITLE", "BODY"]
 ```
 
-## Documents and deletions
+- **`key`** is a unique column that is never empty and never changes. Readers see it in the
+  document's ID and link.
+- **`columns`** holds 1 to 64 columns without the key. The first one is the title.
+- **Names** of the warehouse, the roles, the database, the schema, the view and the
+  columns have up to 63 capital ASCII letters, digits or underscores, and do not start
+  with a digit.
 
-Each `snowflake-row` has the root `snowflake:<database>.<schema>.<view>:<encoded-key>`
-and a source URN. Each non-null column after the title contributes a
-line with the column name and value.
+The connector does not renew the token: replace it before it expires.
 
-Each scan runs queries that can consume warehouse credits. Use a small
-view that supports synchronous responses within 25 seconds. The connector
-checks the returned column order and counts every
-[result partition](https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses).
-The response limit is 16 MiB per request. A scan allows up to 10,000 requests including retries.
-Async responses, truncated results, duplicate keys and views over 100,000
-rows fail the scan. Two complete scans must both miss a key
-before its deletion. An empty view can remove every indexed row on commit.
+## Documents
+
+Each row is one document with the ID `snowflake:<database>.<schema>.<view>:<key>`. The title is
+the value of the first column, or the key when it is empty. Every other column that has a value
+gives a line `name: value`.
+
+| Field | Value |
+| --- | --- |
+| `source_type` | `snowflake-row` |
+| `project` | `<database>.<schema>.<view>` |
+
+A row has no web address, so its link is `urn:fyrr:<source>:<document>`. An empty view removes
+every document of the source.
+
+## Limits
+
+- One scan reads up to 100,000 rows.
+- A key that is empty or repeated, or a document ID over 512 bytes, fails the scan. Special
+  characters in a key count for more, because the ID holds them percent-encoded.
+- The query must finish within 25 seconds, so keep the view small.
+- Every scan runs two queries, and with reader profiles two more for each person in each pass.
+  They use warehouse credits.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Keep the primary
-integration account. Add up to 64 personal OAuth profiles for the same
-account origin and warehouse. Use a distinct environment variable and token
-per user. Set `user_id` to the exact name returned by `CURRENT_USER()`.
-Bind the corresponding principal, for example
-`usr:profile:snowflake-guides:ALICE`, only to that person.
+First [set up `sync`](access.md#set-it-up). Each person needs a personal OAuth token for
+the same Snowflake account, and a role:
 
 ```toml
 [[sources.settings.profiles]]
@@ -81,20 +86,12 @@ access_token = { env = "FYRR_SNOWFLAKE_ALICE_TOKEN" }
 role = "GUIDES_READER"
 ```
 
-Choose roles that enforce the intended row and masking policies. Check
-secondary role grants as well. The view query checks the active role and
-user. The primary user cannot be a reader profile. Each personal read
-repeats the projection with that user's token and role. A row is granted
-only when its rendered content and metadata match the primary and indexed
-revision. Changed content needs fresh proof. Only readers with matching
-rows appear as members.
+`user_id` is exactly what `CURRENT_USER()` returns for the person. The connector checks
+both the user and the role. [Connect](access.md#connect-accounts-to-people)
+`usr:profile:snowflake-guides:ALICE` to Alice.
 
-Permission and member scans make two passes, each of which can run two
-queries per account plus partition requests. A missing token, wrong user
-or role, denied query or incomplete personal read excludes that reader
-for the whole pass. Both passes must agree on grants. A successful
-permission sync and commit can revoke access before content deletion.
-Removing all profiles revokes all grants on the next such commit.
-A failed primary read, reused credential or unstable grant set can stop
-publication and leave previous grants in effect. Monitor failures and
-renew tokens externally.
+- A person finds a row only when they see the same values in all selected columns. A
+  masked value hides the whole row from them.
+- Choose roles for which your row and masking policies apply. Check the secondary roles of each
+  person too.
+- The user of the main token cannot also be one of the profiles. The run would fail.

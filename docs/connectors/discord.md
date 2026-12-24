@@ -1,21 +1,25 @@
 # Discord connector
 
-One source reads [messages](https://docs.discord.com/developers/resources/message#get-channel-messages)
-from one server text channel through Discord REST API v10. It checks the
-server (guild) ID, channel ID and [channel type](https://docs.discord.com/developers/resources/channel#channel-types)
-before requesting history. It never reads direct messages or follows threads.
+> **In short**
+>
+> - **Reads** the messages and inline replies of one text channel on one server.
+> - **Leaves out** direct messages, threads, attachments, embeds and system messages.
+> - **Needs** a bot with **Message Content Intent**.
+> - **Rights with `sync`** come from the channel, for
+>   [the accounts you list](#synchronized-access).
 
 ## Setup
 
 1. Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications).
-   Enable **Message Content Intent** on the Bot page and obtain approval
-   if Discord requires it.
-2. Install the bot in the server. Grant it **View Channel** and **Read
-   Message History** in the selected channel. Set `FYRR_DISCORD_TOKEN` in
-   the writer's environment to the raw bot token without the `Bot ` prefix.
-3. Enable Developer Mode in Discord and copy the server and channel IDs.
-   Use decimal strings for both. See [shared configuration](README.md#shared-configuration)
-   for installation and sync intervals.
+   Turn on **Message Content Intent** on its Bot page, and get Discord's approval if it asks
+   for one.
+2. Add the bot to the server. In the channel, allow it **View Channel** and **Read Message
+   History**.
+3. Put the bot's token into `FYRR_DISCORD_TOKEN` in the writer's environment, without the
+   word `Bot`.
+4. Turn on Developer Mode in Discord, and copy the IDs of the server and the channel. Keep
+   the quotes.
+5. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -32,80 +36,60 @@ guild_id = "123456789012345678"
 channel_id = "234567890123456789"
 ```
 
-The default `settings.api_endpoint` is `https://discord.com`. Any replacement
-origin receives the bot token. Only HTTPS and local loopback HTTP are supported.
+With `fixed`, every reader gets the whole history of the channel.
 
-**Every fixed reader can read every indexed message.** In fixed mode, Discord
-role and membership changes do not revoke access in fyrr. Verify that every
-reader may see the entire channel history.
+## Documents
 
-## Synchronized readers
+Each message with text is one document with the ID
+`discord:<guild-id>:<channel-id>:<message-id>`. Its title is `Discord message <id>`.
 
-Set the [identity encryption key](README.md#shared-configuration) and copy
-the user IDs of up to 64 candidates in Developer Mode. Use the following
-configuration instead of the fixed reader example.
+| Field | Value |
+| --- | --- |
+| `source_type` | `discord-message` |
+| `project` | The channel ID |
+| `updated_at` | When the message was last edited, or else sent |
 
-```toml
-[[sources]]
-id = "discord-ops"
-type = "discord"
-permissions = "sync"
+## Limits
 
-[sources.intervals]
-permissions = "15m"
-members = "15m"
+- **Keep the bot's Read Message History permission.** Without it, Discord can answer with an
+  empty history, and the next sync then removes the messages from fyrr.
+- Without Message Content Intent, Discord hides the text of messages. The scan then fails
+  and removes nothing. [The reason](README.md#when-a-connector-fails) is
+  `discord_message_content_required`.
 
-[sources.settings]
-bot_token = { env = "FYRR_DISCORD_TOKEN" }
+## Synchronized access
 
-[sources.scope]
-guild_id = "123456789012345678"
-channel_id = "234567890123456789"
-user_ids = ["345678901234567890"]
-```
+The bot checks which of the accounts you list can read the channel:
 
-Map verified accounts to `usr:discord:<host>:<guild-id>:<user-id>` using
-the lowercase API host including any explicit port. The example grants
-`usr:discord:discord.com:123456789012345678:345678901234567890` only if
-the member can see the channel and read its history. An empty list grants
-nobody access.
+1. Copy the user IDs of up to 64 people in Developer Mode.
+2. Set the [encryption key](access.md#set-it-up), and use this source instead of the one above:
 
-For messages matching an indexed revision, permissions and members scans
-check the guild, the channel and each
-[individual membership](https://docs.discord.com/developers/resources/guild#get-guild-member).
-The connector applies [Discord's permission order](https://docs.discord.com/developers/topics/permissions#permission-overwrites)
-for the server owner, administrators, `@everyone`, roles and user overrides.
-It excludes bots, system users, voice guests and members without explicit
-`pending=false` and member flags. A membership 404 removes the user.
-Only channels marked `nsfw=false` in default or safe guilds are eligible.
-The bot cannot verify a member's age.
+   ```toml
+   [[sources]]
+   id = "discord-ops"
+   type = "discord"
+   permissions = "sync"
 
-New or edited messages have no readers until two matching scans confirm
-access to the indexed revision. A failed read preserves the previously
-published rights. Run a permissions sync and commit to publish revocations.
+   [sources.intervals]
+   permissions = "15m"
+   members = "15m"
 
-## Documents and limits
+   [sources.settings]
+   bot_token = { env = "FYRR_DISCORD_TOKEN" }
 
-Each ordinary message or inline reply with text becomes a `discord-message`
-document with root ID `discord:<guild-id>:<channel-id>:<message-id>`. Its
-title is `Discord message <id>`. Metadata includes the Discord message link,
-channel ID and edit time or, for unedited messages, the send time. The body
-keeps the original message text. Referenced messages, attachments, embeds,
-system events and ephemeral responses are excluded.
+   [sources.scope]
+   guild_id = "123456789012345678"
+   channel_id = "234567890123456789"
+   user_ids = ["345678901234567890"]
+   ```
 
-A scan accepts up to 100,000 documents. The response limit is
-16 MiB per request. A scan allows up to 10,000 requests including retries.
-Each permissions or members run reads the full history twice. Allow enough
-time for both passes. If a scan fails, earlier grants remain in effect.
+3. [Connect](access.md#connect-accounts-to-people) each account to a person. Here it is
+   `usr:discord:discord.com:123456789012345678:345678901234567890`: the host, the server and
+   the user.
 
-- On the first blank message or reply in each scan, the connector checks
-  the bot's [application flags](https://docs.discord.com/developers/resources/application#application-flags).
-  Without Message Content Intent, Discord can hide text. The scan fails
-  with `discord_message_content_required` to prevent false deletions.
-  With the intent, messages without text are skipped.
-- Each scan requests up to 100 messages at a time, newest first, until
-  Discord returns an empty page. Repeated or out-of-order IDs and messages
-  outside the selected channel fail the scan.
-- If the bot loses **Read Message History**, Discord can return an empty
-  history. Two such scans can then remove indexed messages. A failed
-  scan leaves previous documents readable.
+A person reads the messages when they are a full member of the server, can see the channel
+and can read its history. The connector applies [Discord's own
+rules](https://docs.discord.com/developers/topics/permissions#permission-overwrites) for
+the owner, administrators, roles and single members. It refuses bots, voice guests,
+members who have not finished joining, and channels or servers with an age limit, because
+a bot cannot check a member's age.

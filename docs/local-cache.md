@@ -1,99 +1,69 @@
 # Local cache with Docker Compose
 
-Keep your notes in their usual folder. fyrr indexes Markdown and plain text,
-updates the index as you edit, and answers searches over the CLI or MCP.
-Both fyrr and the embedding model run on your CPU. You need Linux,
-Docker Compose with `up --wait`, and a checkout of the
-[fyrr repository](https://github.com/fyrr-ai/fyrr). No GPU or API key is
-required.
+> **In short**
+>
+> - Search your own notes by meaning, on one machine. fyrr and the embedding model both
+>   run on your CPU, without a GPU or an API key.
+> - Your notes stay in their folder. fyrr reads Markdown and plain text and follows your
+>   edits.
+> - You ask in any language, in the terminal or through an agent over MCP.
+> - To find an exact string, `rg -F` in the folder is quicker, and works during the first
+>   import.
 
-Use this cache when you remember the meaning of a note, especially if you
-ask in a different language. For a known literal string, `rg -F` in the
-original folder works immediately, even during the first import.
+## What you need
 
-## Choose a folder
-
-Start in the repository root. Try the sample handbook first, or replace
-`$PWD/../quickstart/handbook` with the absolute path to your notes, such as
-`$HOME/notes`. If `.env` already exists, edit it instead. An exported
-`FYRR_NOTES` in your shell takes precedence over the file.
-
-```sh
-cd examples/local-cache
-(set -C; printf "FYRR_NOTES='%s'\n" "$PWD/../quickstart/handbook" > .env)
-```
-
-Choose a trusted folder readable by the container's user (UID 10001).
-The [Compose file](../examples/local-cache/compose.yaml) mounts it read-only.
-The [local files connector](connectors/local-files.md) includes nested
-`.md`, `.markdown` and `.txt` files in UTF-8, splits Markdown files by
-headings into sections, and records each file's `title` and `updated_at`
-modification time. It skips symlinks and excludes `.git`, `node_modules`,
-`target`, `.venv`, `.obsidian` and `.trash` by default (edit
-`sources.scope.exclude` in [`cache.toml`](../examples/local-cache/cache.toml)
-to add more). Other matching files, including hidden ones, are visible to the
-same local reader.
-
-By default, the embedding server auto-detects physical CPU cores
-(`--threads -1`). To cap background CPU usage, add `FYRR_EMBED_THREADS=4` to
-`.env`.
+- Linux with Docker Compose that knows `up --wait`.
+- A checkout of the [fyrr repository](https://github.com/fyrr-ai/fyrr).
+- A folder of `.md`, `.markdown` or `.txt` files in UTF-8. A sample handbook is included.
 
 ## Start and search
 
-The example uses the 0.2.0 image. To test a checkout instead,
-[build the image locally](#use-a-local-build) first. Run the remaining
-commands from `examples/local-cache`.
+1. **Choose the folder.** From the root of the repository:
 
-```sh
-docker compose up --wait
-docker compose exec -T fyrr cache reader search 'Jak obnovím data ze zálohy?' --limit 3
-```
+   ```sh
+   cd examples/local-cache
+   (set -C; printf "FYRR_NOTES='%s'\n" "$PWD/../quickstart/handbook" > .env)
+   ```
 
-The Czech question asks how to restore a backup. The sample's first hit
-is [`backup.md`](../examples/quickstart/handbook/backup.md), in English.
-With your own folder, ask about one of your documents.
+   This uses the sample. For your own notes, put an absolute path such as `$HOME/notes`
+   in its place. When `.env` already exists, edit it instead. A
+   `FYRR_NOTES` exported in your shell wins over the file.
 
-- The first start downloads the images and [Bekko A25M Q8_0 (137 MB)](https://huggingface.co/hotchpotch/bekko-embedding-v1-a25m-GGUF).
-  Only the download job has external network access. It checks the SHA-256
-  digest before the model starts and replaces a damaged copy only after
-  verifying the new download. The writer and embedding server share an
-  internal network with no published ports.
-- `--wait` waits for the first sync and commit. Watch startup stages
-  (`creating namespace`, `initial sync`, `committing index`, `serving`) in
-  another terminal with `docker compose logs -f fyrr`. The writer then scans
-  the folder every 30 seconds and commits pending changes every five seconds.
-  Open MCP readers check for new commits every five seconds. Allow extra
-  time for embedding new text.
+   The container's user (UID 10001) must be able to read the folder
+   ([permission denied](#permission-denied)). Every agent that you connect can read all
+   indexed files.
 
-## Check the cache
+2. **Start the cache.** Run this and all later commands in `examples/local-cache`:
 
-```sh
-docker compose ps
-docker compose exec -T fyrr cache health
-```
+   ```sh
+   docker compose up --wait
+   ```
 
-The first import can take minutes on a CPU. `fyrr` stays in `starting`
-until the initial sync and commit finish and the scheduler starts. Then
-`cache health` checks the embedding server and the scheduler's
-[failed source count](operations.md#metrics) on loopback. It exits nonzero
-on failure. Two consecutive failures ten seconds apart mark the service
-`unhealthy`. The next successful probe clears it.
+   The first start downloads the images and
+   [Bekko A25M Q8_0 (137 MB)](https://huggingface.co/hotchpotch/bekko-embedding-v1-a25m-GGUF).
+   Then it indexes your notes, which can take minutes. To watch it, run
+   `docker compose logs -f fyrr` in another terminal. The stages are `creating namespace`,
+   `initial sync`, `committing index` and `serving`.
 
-- If the model is down, a query can return only keyword matches. Look for
-  `dense` in `metadata.degraded`. Run `docker compose up --wait` to bring
-  back a stopped service.
-- If a sync fails, check `docker compose logs fyrr` for `worker_failed`
-  and `retry_at`. Fix the cause, such as an unreadable subdirectory.
-  The scheduler retries automatically. The last published data stays readable.
-- A healthy service can still have unpublished edits or quarantined files.
-  Check `pending_envelopes` and `quarantine` in
-  `docker compose exec -T fyrr cache writer status`. To test the published
-  index itself, run `docker compose exec -T fyrr cache reader check`.
+3. **Search:**
+
+   ```sh
+   docker compose exec -T fyrr cache reader search 'Jak obnovím data ze zálohy?' --limit 3
+   ```
+
+   `cache` is a small script in the container. It loads the identity key and runs `fyrr`
+   with the rest of the line.
+
+   The Czech question asks how to restore a backup. The first hit in the sample is the
+   English [`backup.md`](../examples/quickstart/handbook/backup.md). In your own folder,
+   ask about one of your documents.
+
+From here on, fyrr looks at the folder every 30 seconds, and publishes and picks up
+changes every five seconds. New text also needs time for its embedding.
 
 ## Connect an agent
 
-Run one command from this directory. The absolute paths let the agent start
-a stdio reader from any project. Keep the Compose services running.
+Run one of these commands in `examples/local-cache`, and keep the cache running:
 
 ```sh
 codex mcp add fyrr -- docker compose --env-file "$PWD/.env" -f "$PWD/compose.yaml" exec -T fyrr cache reader serve
@@ -101,52 +71,68 @@ codex mcp add fyrr -- docker compose --env-file "$PWD/.env" -f "$PWD/compose.yam
 claude mcp add fyrr --scope user -- docker compose --env-file "$PWD/.env" -f "$PWD/compose.yaml" exec -T fyrr cache reader serve
 ```
 
-The agent can read every indexed file. A hosted agent can send search
-results to its own model provider.
+The commands contain absolute paths, so the agent can start its reader from any project.
+Keep one MCP session open for several searches: it reuses the reader and the embeddings of
+your queries.
 
-Keep the MCP session open for repeated searches. It reuses the reader and
-cached query vectors. [`cache.toml`](../examples/local-cache/cache.toml) sets
-[`reader.mcp_format = "compact"`](reader-writer.md#reader) so MCP replies send
-concise plain text without `outputSchema` or duplicated `structuredContent`
-JSON, and sets [`reader.instructions`](reader-writer.md#reader) tailored to
-local notes so agents know when to search by meaning, pass `phrase`, sort by
-recency, or open a hit's `root_id` directly.
+**A hosted agent can send what it finds to its model provider.**
 
-For a known error message or identifier, ask the agent to pass a `phrase`
-filter to the [search tool](mcp-tools.md#search). For example, the following
-arguments find the sample backup procedure.
+Agents can also use other arguments of the [search tool](mcp-tools.md#search):
 
-```json
-{"query":"how to recover data","phrase":{"text":"restore job"},"limit":3}
+- **A known error message or name.** `phrase` finds words that follow each other.
+  Punctuation and case may differ.
+
+  ```json
+  {"query":"how to recover data","phrase":{"text":"restore job"},"limit":3}
+  ```
+
+- **Recent notes,** by the time a file last changed:
+
+  ```json
+  {"order":"updated_at","limit":5}
+  ```
+
+  ```json
+  {"query":"backup restore","updated_after":"2026-01-01T00:00:00Z","limit":5}
+  ```
+
+The example's [`cache.toml`](../examples/local-cache/cache.toml) is set up for agents. It
+[answers in short plain text](reader-writer.md#reader) (`reader.mcp_format = "compact"`),
+tells the agent when to search (`reader.instructions`), and stores the
+[token positions](tuning.md#the-size-of-the-positions) that `phrase` needs.
+
+## Check that it works
+
+```sh
+docker compose ps
+docker compose exec -T fyrr cache health
 ```
 
-The example stores [token positions](tuning.md#the-size-of-the-positions)
-to support this filter. It matches consecutive tokens, so punctuation or
-case can differ from an exact byte match.
+`fyrr` is `starting` until the first import has finished. After that, `cache health`
+checks the embedding server and [failed syncs](operations.md#metrics), and exits nonzero
+when one of them fails. Two failures in a row, ten seconds apart, make the service
+`unhealthy` until the next good check.
 
-Because each note carries its file modification time in `updated_at`, an agent
-can also list recent notes or restrict a search to recent edits:
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| `degraded: dense` in an answer to the agent, `"degraded":["dense"]` in the terminal | The model did not answer in time. Matches by meaning can be missing | Search again. If it stays, run `docker compose up --wait` |
+| `worker_failed` and `retry_at` in `docker compose logs fyrr` | A sync failed. The last published notes stay searchable | Fix the cause, such as a directory that cannot be read. fyrr tries again on its own |
+| Healthy, but every search fails with `publication_unavailable` | Nothing is published, because the folder has no file that fyrr indexes | Check `FYRR_NOTES` in `.env` |
+| Healthy, but an edit is missing | The edit waits for publication, or the file is in [quarantine](architecture.md#terms) | Look at `pending_envelopes` (waiting batches) and `quarantine` in `docker compose exec -T fyrr cache writer status` |
 
-```json
-{"order":"updated_at","limit":5}
-```
+To test the published index itself, run `docker compose exec -T fyrr cache reader check`.
 
-```json
-{"query":"backup restore","updated_after":"2026-01-01T00:00:00Z","limit":5}
-```
+## Stop, switch folders, start over
 
-## Stop and reuse the cache
+| You want to | Do this |
+| --- | --- |
+| Stop, and keep everything | `docker compose down` |
+| Start again | `docker compose up --wait`. Files that did not change need no new embedding |
+| Index another folder | Delete the cache first, as below |
+| Keep two folders apart | Give the second one a project of its own: `FYRR_NOTES="$HOME/other" docker compose -p my-other-notes up --wait`. Use the same variable and `-p` in every later command for it |
+| Move from 0.1.x to 0.2.0 | Delete the cache. The [compatibility promise](upgrades.md#compatibility) starts with 0.2.0 |
 
-`docker compose down` keeps the model, index, cached document vectors and
-generated identity key in Docker volumes. Run `docker compose up --wait`
-again to pick up changes made while stopped. Unchanged files need no new
-embeddings. Treat the volumes as private copies of the documents. Removing
-a file from search can leave previous versions on disk.
-
-To switch to a different folder cleanly, discard the cache first so nothing
-from the old folder can remain visible—in particular, a quarantined (invalid
-UTF-8 or oversized) file in the new folder with the same relative path would
-otherwise keep the old folder's last valid revision readable:
+To delete the cache and switch to another folder:
 
 ```sh
 docker compose down --volumes
@@ -154,76 +140,93 @@ docker compose down --volumes
 docker compose up --wait
 ```
 
-To keep separate folders isolated with their own caches, run each in its own
-Compose project (`docker compose -p my-other-notes ...`). `docker compose down --volumes`
-discards **all** cached data including the key and model, and leaves the
-original files untouched.
+**`docker compose down --volumes` deletes all cached data,** also the identity key and the
+model. Your original files are not touched. Do not skip it when you switch: a file in the
+new folder that cannot be indexed would keep showing the old folder's file of the same
+name.
 
-Start with a fresh cache when moving from 0.1.x to 0.2.0. The
-[compatibility promise](operations.md#compatibility) starts with 0.2.0.
+The volumes hold private copies of your notes. A file that you remove from the folder
+disappears from search, but earlier versions of it can remain on disk.
 
-## Why this model
+## Change what is indexed
 
-[Bekko A25M](https://huggingface.co/hotchpotch/bekko-embedding-v1-a25m)
-supports over 100 languages. Its author provides CPU weights for llama.cpp
-under the MIT license. It encodes documents and queries without prompts
-into 384-dimensional vectors. The [configuration](../examples/local-cache/cache.toml)
-gives vector matches 80% of the weight in [hybrid search](guides/hybrid-search.md)
-so common words in the question are less likely to outrank a passage in
-another language.
+The [Compose file](../examples/local-cache/compose.yaml) mounts your folder read-only. The
+[local files connector](connectors/local-files.md) reads it with these settings from
+`cache.toml`:
 
-fyrr splits long files into chunks of up to 16 KiB. Bekko accepts 8,192
-tokens per input. A chunk of dense text such as encoded binary data can
-exceed that limit and fail the sync. Move such files outside the indexed
-folder or split them into smaller files, then retry `docker compose up --wait`.
-
-### Alternative models
-
-Bekko A25M is chosen for fast CPU indexing and small memory footprint. If you
-prefer higher retrieval quality at the cost of slower CPU embedding and more
-RAM, you can swap in another GGUF embedding model supported by `llama.cpp`
-(such as Voyage 4 Nano or EmbeddingGemma):
-
-1. In [`compose.yaml`](../examples/local-cache/compose.yaml), update the
-   download URL, SHA-256 digest, `--model`, `--alias`, `--pooling`, and
-   `--ctx-size` (`parallel × model_max_tokens`, with `--batch-size` and
-   `--ubatch-size` equal to `model_max_tokens`).
-2. In [`cache.toml`](../examples/local-cache/cache.toml), update
-   `embedding.model`, `embedding.dimensions`, and any required
-   `embedding.roles.document.prefix` / `embedding.roles.query.prefix`.
-3. Recreate the volumes so the index and cached vectors are rebuilt with the
-   new model: `docker compose down --volumes && docker compose up --wait`.
+- **Read:** `.md`, `.markdown` and `.txt` files in all subfolders, hidden ones too.
+- **Skipped:** symlinks, and the directories `.git`, `node_modules`, `target`, `.venv`,
+  `.obsidian` and `.trash`. Add your own to `sources.scope.exclude`.
+- **Stored with each file:** its `title`, and the time it last changed as `updated_at`.
+  Markdown files are split at their headings.
 
 ## Troubleshooting
 
-- **Permission denied on `FYRR_NOTES` (`provider_failure`)**: the `fyrr`
-  container runs as UID `10001` so it owns its private state under
-  `/home/fyrr` inside the `cache` volume. Do not override `user:` in
-  `compose.yaml` (fyrr refuses a data directory owned by another UID).
-  Instead, grant UID `10001` read and directory-traverse access on the host:
+### Permission denied
 
-  ```sh
-  # Grant only UID 10001 read/traverse access (keeps 0700 for other local users):
-  setfacl -m u:10001:x "$HOME"
-  setfacl -R -m u:10001:rX -m d:u:10001:rX "$HOME/notes"
-  ```
+`provider_failure` for `FYRR_NOTES` means that UID `10001`, the user of the `fyrr`
+container, cannot read the folder. Give it access on the host. This keeps the folder
+closed to other local users:
 
-- **First `docker compose up --wait` takes a long time**: run
-  `docker compose logs -f fyrr` in another terminal to watch the startup
-  stages and sync progress. Unchanged files reuse cached vectors on later
-  starts. Set `FYRR_EMBED_THREADS` in `.env` if the embedding server is using
-  too much or too little CPU.
-- **Sync fails on a dense or non-UTF-8 file**: non-UTF-8 files and files over
-  `writer.document_max_bytes` are quarantined automatically; chunks over 8,192
-  tokens fail the embedding call. Add noise directories to
-  `sources.scope.exclude` in `cache.toml` or move binary/generated files out
-  of `FYRR_NOTES`.
+```sh
+# Grant only UID 10001 read/traverse access (keeps 0700 for other local users):
+setfacl -m u:10001:x "$HOME"
+setfacl -R -m u:10001:rX -m d:u:10001:rX "$HOME/notes"
+```
+
+Do not change `user:` in `compose.yaml`. fyrr refuses to open its index, in the
+`cache` volume, when it belongs to another UID.
+
+### The first start takes long
+
+Embedding on a CPU is slow, but it happens once for each text.
+`docker compose logs -f fyrr` shows the progress. The model uses all physical cores by
+default (`--threads -1`). To limit it, add `FYRR_EMBED_THREADS=4` to `.env`.
+
+### A file is not found or breaks the sync
+
+| File | What happens |
+| --- | --- |
+| Not UTF-8, or over `writer.document_max_bytes` | It goes into quarantine. Everything else works |
+| Very dense text, such as encoded binary data | The sync fails |
+
+The second case comes from the model. fyrr splits long files into chunks of up to 16 KiB,
+and Bekko accepts 8,192 tokens per chunk. Dense text can exceed that. Move such files out
+of the folder, split them, or add their directory to `sources.scope.exclude`. Then run
+`docker compose up --wait` again.
+
+## The embedding model
+
+[Bekko A25M](https://huggingface.co/hotchpotch/bekko-embedding-v1-a25m) is small and fast
+on a CPU, and knows over 100 languages. Its license is MIT. It makes vectors with 384
+dimensions and needs no prompts. `cache.toml` gives vector matches 80% of the weight in
+[hybrid search](guides/hybrid-search.md), so that a passage in another language can win
+over common words of your question.
+
+**fyrr and the model have no internet access.** Only the job that downloads the model
+does. That job never sees the notes, and it checks the model's SHA-256 before the model
+starts. fyrr and the model share an internal network and publish no ports.
+
+### Use another model
+
+You can use any GGUF embedding model that `llama.cpp` supports, such as Voyage 4 Nano or
+EmbeddingGemma. A larger one can find better matches, but is slower and needs more memory.
+
+1. In [`compose.yaml`](../examples/local-cache/compose.yaml), change the download URL, the
+   SHA-256 digest, `--model`, `--alias` and `--pooling`. Set `--batch-size` and
+   `--ubatch-size` to the most tokens that the model accepts, and `--ctx-size` to that
+   number times `--parallel`.
+2. In [`cache.toml`](../examples/local-cache/cache.toml), change `embedding.model` and
+   `embedding.dimensions`. If the model needs prompts, set
+   `embedding.roles.document.prefix` and `embedding.roles.query.prefix`.
+3. Build the index again: `docker compose down --volumes && docker compose up --wait`.
 
 ## Use a local build
 
-From `examples/local-cache`, after creating `.env`, run the repository's
-[image checks](deployment.md#images). They require the
-[build tools](../CONTRIBUTING.md) and can take a while on the first run.
+The example uses the 0.2.0 image. To test a checkout instead, create `.env` as above and
+then run this in `examples/local-cache`. It builds and
+[tests the images](deployment.md#images), needs the [build tools](../CONTRIBUTING.md) and
+takes a while the first time:
 
 ```sh
 (
@@ -235,5 +238,5 @@ From `examples/local-cache`, after creating `.env`, run the repository's
 awk '$1 == "full" {print "FYRR_IMAGE=" $2}' ../../target/images/sizes.txt >> .env
 ```
 
-Return to [Start and search](#start-and-search). Remove the `FYRR_IMAGE`
-line from `.env` to use the published image again.
+Then [start the cache](#start-and-search). To return to the published image, remove the
+`FYRR_IMAGE` line from `.env`.

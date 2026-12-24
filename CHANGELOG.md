@@ -26,14 +26,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - On S3, a reader gives up a connection that delivers nothing for 5 s and asks
   again for what is missing, instead of waiting up to 30 s. `AWS_READ_TIMEOUT`
-  [sets another limit](docs/operations.md#reader-refresh).
+  [sets another limit](docs/operations.md#when-s3-goes-silent).
 
 ## [0.2.0] - 2026-12-23
 
 **Recreate your namespaces.** 0.2.0 does not read what 0.1.x stored. Publish
 your sources into a new namespace, on local storage also in a new root
 (`storage.uri`), then switch the readers to it.
-[Compatibility](docs/operations.md#compatibility) has the steps, and says what
+[Compatibility](docs/upgrades.md#compatibility) has the steps, and says what
 fyrr promises to keep from this release on.
 
 0.1.1 was tagged but never published, so its changes ship here for the first
@@ -83,22 +83,22 @@ The main changes:
   carries it as `fyrr-openapi-<version>.json`.
 - `query`, `fetch`, `aggregate` and `recall` take `consistency`. With `"strong"`
   the answer includes every write acknowledged before the request
-  ([Consistency](docs/http-api.md#consistency)).
+  ([Consistency](docs/http-search.md#consistency)).
 - The JSON `query` route takes `retrieval`. `"lexical"` or `"vector"` searches
-  one way instead of both ([Retrieval](docs/http-api.md#retrieval)).
+  one way instead of both ([Retrieval](docs/http-search.md#retrieval)).
 - A hybrid search can blend its two rankings by reciprocal rank:
   `namespace.retrieval.fusion = "rrf"`, or `fusion` on one request. The default
   stays `"l2"`. Fused `sub_queries` run their text searches beside the vector
-  ones ([Fusion](docs/http-api.md#fusion-and-reranking)).
+  ones ([Fusion](docs/http-search.md#fusion-and-reranking)).
 - `"diagnostics": true` on a JSON `query` reports
-  [how the search ran](docs/http-api.md#executed-search-path): its candidate
+  [how the search ran](docs/http-search.md#executed-search-path): its candidate
   limits, filters and fallbacks. It needs an API key with `admin` and `read`.
 - `reader.http.public_read = true` answers anonymous `query` requests on the
   configured namespace. It must be an open namespace of the write API
   (`write_api.open = true`), and the reader then serves no other
   ([reader settings](docs/reader-writer.md#readerhttp)).
 - A write can carry an `idempotency_key` from the new `write-key` route.
-  [Repeating it](docs/http-api.md#retrying-a-write) after a lost reply returns
+  [Repeating it](docs/http-write.md#retrying-a-write) after a lost reply returns
   the first result and writes nothing again, until 16 more keyed writes have
   succeeded. Upgrade all writers before you use one: it raises the serving head
   to 4.3, which older writers refuse.
@@ -119,7 +119,7 @@ The main changes:
 - A [Helm chart](docs/deployment.md#kubernetes) runs the readers and one writer of
   a namespace on Kubernetes 1.30 or newer.
 - `fyrr writer status` prints the namespace's Lance dataset and the version it
-  serves, for [queries with DuckDB](docs/operations.md#querying-the-served-version-with-duckdb).
+  serves, for [queries with DuckDB](docs/duckdb.md#querying-the-served-version-with-duckdb).
 - [Namespace pages](docs/http-api.md#namespace-pages) let HTTP, CLI, Python
   and TypeScript callers list more than 10,000 names under one prefix.
   Upgrade readers before using the new SDK iterators.
@@ -212,7 +212,7 @@ The main changes:
   first character excepted. It applies to the text ranking only, takes at most 32
   different terms that take edits, and is refused with `query_match: "all"` and for an
   n-gram index. The MCP `search` tool does not take it. See
-  [matching tokens](docs/http-api.md#matching-tokens).
+  [matching tokens](docs/http-search.md#matching-tokens).
 - The `writer_service event=worker_failed` line of `fyrr writer serve` carries
   `at=` (when the service saw the worker fail) and `retry_at=` (when it runs
   the source again), both RFC 3339 in UTC.
@@ -275,7 +275,7 @@ The main changes:
   applies. Both work for text, vector and fused rankings, and read only rows
   the caller may read. They are refused with a listing, `queries` and
   `sub_queries`. The MCP `search` tool does not take them. See
-  [Grouping and caps](docs/http-api.md#grouping-and-caps).
+  [Grouping and caps](docs/http-search.md#grouping-and-caps).
 
 - The JSON `query` route takes `boosts`: 1 to 8 terms added to the relevance
   score of a text, vector or fused ranking, each a weight times an
@@ -285,7 +285,7 @@ The main changes:
   clock). A document among the lanes' candidates can reach the first rank
   through a boost, `source_cap` still applies, and only rows the
   caller may read are boosted. They do not go with `sub_queries` or `fusion`. The MCP
-  `search` tool does not take them. See [Boosts](docs/http-api.md#boosts).
+  `search` tool does not take them. See [Boosts](docs/http-search.md#boosts).
 
 - `namespace.dense_metric` (`cosine`, the default, `squared_l2` or `dot`) and
   `namespace.dense_element` (`f16`, the default, or `f32`) set the distance of
@@ -305,7 +305,7 @@ The main changes:
   namespace's full-text analyzer (stemming, folding, case) reduces it, so a
   stemmed match is marked. At most 100 ranges per excerpt. The MCP tools do
   not take it, and a request without it answers as before. See
-  [Returned fields](docs/http-api.md#returned-fields).
+  [Returned fields](docs/http-search.md#returned-fields).
 
 - The `query` route of the HTTP API takes `sub_queries`: 1 to 16 searches in
   one request, each with its own `filter`, ranking (`query` text, `vector`, or
@@ -314,7 +314,7 @@ The main changes:
   Every sub-query passes the same permissions as a single query, and the
   memory, response size, `max_documents` and deadline bound the whole request.
   It is no tool argument, so the MCP contract is unchanged. See
-  [Sub-queries](docs/http-api.md#sub-queries).
+  [Sub-queries](docs/http-search.md#sub-queries).
 - `writer namespace copy --to-config FILE` copies the configured namespace, as
   the one version it serves, into the `[storage]` of another configuration file
   (another bucket or region) under the same name. The copy is independent and
@@ -323,7 +323,7 @@ The main changes:
   storage, which would need another name and so other hashes, or in one that
   contains the source's storage or lies inside it is not supported
   (`copy_same_storage`); an interrupted copy leaves no namespace and the same
-  command completes it. See [Backup and copy](docs/operations.md#backup-and-copy).
+  command completes it. See [Backup and copy](docs/backup.md#backup-and-copy).
 - `filter` tests the text of a `string` with `starts_with`, `contains`,
   `matches` (a regular expression) and the negations `not_starts_with`,
   `not_contains` and `not_matches`. A prefix is answered from the B-tree of a
@@ -342,19 +342,19 @@ The main changes:
   the reranker's candidate count, deadline and spend limit still apply.
   Neither is a tool argument, so the MCP contract is unchanged. A request
   without them is answered as before. See
-  [Fusion and reranking](docs/http-api.md#fusion-and-reranking).
+  [Fusion and reranking](docs/http-search.md#fusion-and-reranking).
 - `POST /v1/namespaces/{namespace}/aggregate` on the reader computes `count`,
   `sum`, `avg`, `min` and `max` over the documents a caller may read and a
   `filter` selects, optionally grouped by up to four scalar fields, in key
   order. The MCP `aggregate` tool takes the same arguments and answers the
   same, so an agent counts what it may read in one call. `list_filters` now
-  runs the same scan. See [Aggregate](docs/http-api.md#aggregate).
+  runs the same scan. See [Aggregate](docs/http-search.md#aggregate).
 - `POST /v1/namespaces/{namespace}/recall` on the reader (an API key with the
   `admin` and `read` roles) measures the vector index against an exact search on up to 100
   stored vectors, optionally under a filter, and returns `recall_at_10`,
   `recall_at_75` and the row counts, never a document. It runs within the
   request deadline and holds one query slot. It has no MCP tool. See
-  [Recall](docs/http-api.md#recall) and
+  [Recall](docs/http-search.md#recall) and
   [Vector recall](docs/operations.md#vector-recall).
 - `fyrr writer namespace read-only true|false` and `PATCH /v1/namespaces/{namespace}`
   with `{"read_only": …}` (an API key with the `admin` role) freeze a namespace or
@@ -385,14 +385,14 @@ The main changes:
   the `write` role authenticates it. A namespace takes its documents from
   connectors or from the API, as it was created. The path names any namespace
   the key may write, and the first request for a name creates it. See
-  [HTTP write API](docs/http-api.md#write-documents).
+  [HTTP write API](docs/http-write.md).
 - The write API takes `patches`: rows that write some attributes, the readers
   or the text, with its vector, of an existing document. What a patch does not
   name stays as stored, the vector included, and nothing is embedded. A patch of
   a document that does not exist is skipped and counted in the answer
   (`patched`, `skipped`). A `vector` without the text, or a text without its
   vector, is refused. See
-  [HTTP write API](docs/http-api.md#write-documents).
+  [HTTP write API](docs/http-write.md).
 - A schema says per attribute whether it has an index (`attribute_indexes`, the
   default is the index of its type) and whether a `string` also has a
   full-text or an n-gram index. A filter or sort on an attribute without an
@@ -405,7 +405,7 @@ The main changes:
   (`attribute_type_change_refused`, `attribute_removal_refused`); a schema
   change carries nothing else and waits for the first publication of its
   namespace (`schema_change_with_rows`, `namespace_not_published`). See
-  [Changing the schema](docs/http-api.md#changing-the-schema) and
+  [Changing the schema](docs/http-write.md#changing-the-schema) and
   [`[namespace.attribute_indexes]`](docs/tuning.md#namespaceattribute_indexes).
 - The full-text index of an attribute has its own `analyzer`: the tokenizer
   (`simple`, `whitespace`, `unicode` for Unicode word segmentation, which finds
@@ -424,14 +424,14 @@ The main changes:
   filter apply before the rest of the request, patches by filter next. A filter
   write ignores row permissions and needs an API key with the `admin` role
   besides `write`. See
-  [HTTP write API](docs/http-api.md#write-documents).
+  [HTTP write API](docs/http-write.md).
 - The write API takes `conditions`: a filter by the `id` of an upsert, a patch
   or a delete that the stored document must meet when the committer applies
   the change, which may compare it with the change's own row. A change whose
   condition is not met writes nothing and is counted in `skipped`; a document
   that is not there meets the condition of an upsert only. Setting conditions
   needs an API key with the `admin` role besides `write`. See
-  [Conditions](docs/http-api.md#conditions).
+  [Conditions](docs/http-write.md#conditions).
 - A row of the write API may carry its own `vector`, and so may a section of a
   connector document (the optional `vector` column of the document-change
   contract, version 1.4). Such a row is stored with that vector and its text is
@@ -440,13 +440,13 @@ The main changes:
   if it was not given, also in a patch. A creating request declares the
   namespace's vector `model` and `dimensions` in `settings.embedding`, and a
   deployment whose documents all carry vectors needs no `[embedding]` table.
-  See [HTTP write API](docs/http-api.md#write-documents).
+  See [HTTP write API](docs/http-write.md).
 - The JSON `query` route takes `fields`: the typed attributes to return (an
   `include` list, or all of them but an `exclude` list), the vector of a row as
   an array of numbers, and with `scores` the raw lexical score and vector
   distance next to the final score. Only those columns are read, and only of
   rows the caller may read. The MCP tools keep their output. See
-  [Returned fields](docs/http-api.md#returned-fields).
+  [Returned fields](docs/http-search.md#returned-fields).
 - `search` takes a `vector`, a query vector used instead of an embedding of the
   query text; alone, it searches the dense lane only and makes no embedding
   call. `exact: true` scans every row that passes the filters and the caller's
@@ -558,7 +558,7 @@ The main changes:
   more HTTP requests wait at most 800 ms for a place instead of getting `busy`
   at once.
 - Linux binaries and images use jemalloc as their memory allocator
-  ([tuning](docs/tuning.md#allocator-tuning-jemalloc)).
+  ([tuning](docs/performance.md#allocator-tuning-jemalloc)).
 - `reader.concurrency` now defaults to one request per CPU thread, at least 8
   and at most 32, instead of 8. [Beyond eight](docs/reader-writer.md#searches-beyond-eight)
   in a namespace only single searches of a warm version run. They take up to
@@ -641,7 +641,7 @@ The main changes:
 - [Storage requests](docs/storage-costs.md) drop on vector appends, commit
   receipts and writer status reports. Readers share one verified copy of
   identical small index files within a publication.
-- The [write API](docs/http-api.md#write-documents) keeps the current
+- The [write API](docs/http-write.md) keeps the current
   publication when every change in a group is skipped and there is no
   other work to publish. Readers can reuse it and the writer saves two
   storage writes.
@@ -673,7 +673,7 @@ The main changes:
   in either direction. Deleted rows the index still holds, state markers and
   rows of a retired source count as indexed rows, so the stop can apply to a
   caller who may read every document. `probe_widening = 1` restores the
-  [previous rule](docs/tuning.md#callers-who-read-few-rows). The stop does not
+  [previous rule](docs/performance.md#callers-who-read-few-rows). The stop does not
   apply to searches with a request filter or in a segment whose indexed rows
   the caller may all read. The reader counts the partitions it searches in
   `fyrr_reader_dense_partitions_searched_total`.
@@ -775,7 +775,7 @@ The main changes:
   ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
 - The first publication of a write API namespace leaves out the index on
   `author`, `project`, `updated_at` or the connector label list when the column
-  has no values, and the [content manifest](docs/operations.md#compatibility)
+  has no values, and the [content manifest](docs/upgrades.md#compatibility)
   says so. A connector namespace has all four indexes.
 - The reader uses document properties verified at publication to choose
   how to look up documents, count them and run lexical searches. A connector
@@ -959,7 +959,7 @@ The main changes:
   one merge of the whole index passed `writer.maintenance.step_max_duration` as it grew and
   was then skipped. Such an index keeps several segments; documents and scores are those of
   one, except while a segment larger than a step holds documents of rows that are gone. See
-  [full-text partitions](docs/tuning.md#full-text-partitions).
+  [full-text partitions](docs/performance.md#full-text-partitions).
 - Over HTTP, the first `fetch`, full-text, named-vector or `exact` search of a subject
   no longer walks every partition of the vector index: the subject's partition maps are
   built by its first search that probes that index. The index is still opened by the
@@ -993,7 +993,7 @@ The main changes:
   the filter leaves rows whose compressed distances are flat: those of a query whose own
   neighborhood it excludes. More of their nearest rows are found, and such a query reads up to
   four times the stored vectors
-  ([dense search under a request filter](docs/tuning.md#dense-search-under-a-request-filter)).
+  ([dense search under a request filter](docs/performance.md#dense-search-under-a-request-filter)).
 - A text query whose score ties need more than one search reads the keys of its
   candidates once and not with every search, and asks for four times as many rows in
   the next search instead of twice as many. Hits and their order do not change;
@@ -1031,7 +1031,7 @@ The main changes:
   in an array of floats.
 - `contains` and `query_attributes` take an attribute indexed with the `ngram` tokenizer:
   `all` asks for every n-gram of the text that the analyzer keeps
-  ([matching tokens](docs/http-api.md#matching-tokens)).
+  ([matching tokens](docs/http-search.md#matching-tokens)).
 - A build no longer needs `protoc` or `unzip`.
 - **Breaking:** a `list_filters` that matches more readable rows than
   `reader.filter_count_max_rows` fails with the new code `scan_limit_exceeded`, which is
@@ -1056,7 +1056,7 @@ The main changes:
   code `newer_release_required` (`503` over HTTP). Readers read a newer minor as
   before. A document that is written again takes the minor of its writer: a policy, and
   the policy, identity and cursors of a copy, kept the one they were read with.
-  See [compatibility](docs/operations.md#compatibility).
+  See [compatibility](docs/upgrades.md#compatibility).
 - Readers need nothing of the writer's `inputs` in the identity artifact: an identity
   without them, or with a form of them that a build does not know, is served, and only
   the writer refuses it (`newer_release_required`). `directory` marks an identity that
@@ -1093,7 +1093,7 @@ The main changes:
   configuration that sets one fails `config check`. Delete them: their defaults are
   fixed. A connector batch, a part of a permission read and the body of a write request
   hold at most 256 MiB, and a write request at most 50,000 rows
-  ([request limits](docs/http-api.md#write-documents)). A publication collects at most
+  ([request limits](docs/http-write.md#request-limits)). A publication collects at most
   1,000,000 rows; a permission read, a members snapshot and all that waits for the first
   publication are published whole, as before. A content sync is refused while 1,000
   content envelopes or 16 GiB of content wait, except `--full`, as before.
@@ -1125,11 +1125,11 @@ The main changes:
   after one and 116 after twelve. An envelope that was refused before it was applied
   no longer blocks its source when it is lost, and `fyrr writer status` no longer
   fails on a lost older manifest. A namespace with content of an unreleased build is
-  refused; recreate those. See [operations](docs/operations.md#blocked-sources).
+  refused; recreate those. See [operations](docs/blocked-sources.md#blocked-sources).
 - **Breaking: `writer rollback` is removed.** It restored the publication before
   the served one, which after a maintenance, a settings change or a refused write
   has the same documents. Use `writer restore PUBLICATION`; see
-  [Restore](docs/operations.md#restore) for how to find the ID.
+  [Restore](docs/backup.md#restore) for how to find the ID.
 - **Breaking: `writer directory --snapshot FILE` is removed.** Set
   `provider = "snapshot"` and `snapshot_file` in `[identity.directory]` and run
   `writer sync --directory`; for one publication under another provider, in a
@@ -1155,7 +1155,7 @@ The main changes:
     that Lance reads: export `LANCE_FTS_SEARCH_CHUNK` to the reader and
     `LANCE_FTS_PARTITION_SIZE` to the writer instead. The reader's line
     `telemetry fts_search=layout` is gone. See
-    [tuning](docs/tuning.md#full-text-partitions).
+    [tuning](docs/performance.md#full-text-partitions).
   - `reader.memory_headroom_bytes` is always 128 MiB, its default. A file that set less
     raises its budget by the difference: `memory_max_bytes = "768MiB"` with a headroom of
     64 MiB is `memory_max_bytes = "832MiB"`. `memory_max_bytes` must exceed 128 MiB.
@@ -1185,7 +1185,7 @@ The main changes:
   write leaves no data file. A process that always has a write for a namespace
   leaves its lease to other processes after 10 seconds. Stop a `fyrr writer serve`
   of an earlier build before this one starts on the same namespace. See
-  [HTTP write API](docs/http-api.md#write-documents).
+  [HTTP write API](docs/http-write.md).
 
 - `writer restore` is a plain Lance restore under the namespace lease, for a namespace written through the write API only: its
   documents come back with the readers they had then. A namespace of connector
@@ -1291,13 +1291,13 @@ The main changes:
   `blocked_sources`; the other sources go on publishing. Before, `writer
   commit` and `writer status` failed with `publication_invalid` for every
   source; they still do for an unreadable envelope that no chain names. See
-  [operations](docs/operations.md#blocked-sources).
+  [operations](docs/blocked-sources.md#blocked-sources).
 - A cursor that does not parse blocks only its source, as an unreadable
   envelope does: `fyrr writer status` lists it in `blocked_sources`, the other
   sources go on publishing, and a purge of the source clears it. Before,
   `writer commit` and `writer status` failed with `cursor_invalid` for every
   source, and a purge of the source on local storage failed with
-  `publication_invalid`. See [operations](docs/operations.md#blocked-sources).
+  `publication_invalid`. See [operations](docs/blocked-sources.md#blocked-sources).
 - `fyrr writer status` lists in `blocked_sources` a source whose chain a
   publication applied and whose cursor is lost, whether the configuration
   lists the source or not. Before, it did not report a lost permissions cursor
@@ -1313,7 +1313,7 @@ The main changes:
   kind=KIND` in place of `telemetry permissions=blocked`. A lost content
   cursor makes a new one that confirms what was published, and the connector
   reads the source again from the start. See
-  [operations](docs/operations.md#blocked-sources).
+  [operations](docs/blocked-sources.md#blocked-sources).
 - A listing (`reconcile`) counts only once the cursor write confirmed it, as
   content and permission envelopes do: one whose worker died before its cursor
   write deletes nothing, and the next listing redoes it. `blocked_sources` also
@@ -1322,7 +1322,7 @@ The main changes:
   a new one that confirms what was published. A listing that an earlier build
   left unpublished is not applied; the next one is. A listing read no longer
   lists and reads the envelope log. See
-  [operations](docs/operations.md#blocked-sources).
+  [operations](docs/blocked-sources.md#blocked-sources).
 - A members read counts only once the cursor write that completes it confirmed
   it, whole or not at all. A worker that died before that write changes no rights,
   and the next read redoes it. A source whose confirmed members envelope does not
@@ -1330,7 +1330,7 @@ The main changes:
   the envelope is put back, or a members read has completed under a new cursor;
   before, an unreadable one failed `writer commit` for every source. A members
   snapshot that an earlier build left unpublished is not applied; the next read
-  is. A members read no longer lists and reads the envelope log. See [operations](docs/operations.md#blocked-sources).
+  is. A members read no longer lists and reads the envelope log. See [operations](docs/blocked-sources.md#blocked-sources).
 - A permission read is published whole, in one publication, or not at all:
   its roots are written in parts and an envelope without roots ends the read
   and moves the cursor, and the committer writes the rows a read rewrites in
@@ -1344,7 +1344,7 @@ The main changes:
   `permission_cursor_lost` when the cursor of such a source is missing.
   Cursor objects are internal: never delete, copy or restore them; a lost
   cursor blocks its source until `fyrr writer source purge`. See
-  [operations](docs/operations.md#blocked-sources).
+  [operations](docs/blocked-sources.md#blocked-sources).
 - The excerpt of a hit is chosen with the tokens of the full-text index of its
   namespace, as the lexical lane and `highlights` are. A passage whose only
   match is a stemmed or folded word can be the one returned. See
@@ -1396,7 +1396,7 @@ The main changes:
   namespace again with other settings fails with `namespace_settings_fixed`.
   Changing a setting means a new namespace; the in-place rebuild or
   republication that followed an edit of these keys is gone. See
-  [upgrades](docs/operations.md#upgrades).
+  [upgrades](docs/upgrades.md#upgrades).
 - `writer serve` no longer takes the cursor lease, or lists the envelopes,
   to find that a kind of a source is not due: it reads the head and the
   kind's cursor, which are read only. Each sync worker reports when its
@@ -1533,11 +1533,11 @@ The main changes:
   partitions: nearest first, until they hold as many of the caller's rows as
   `nprobes` partitions of average size hold. Recall of such callers no longer
   drops with their share of the rows; see
-  [tuning](docs/tuning.md#callers-who-read-few-rows).
+  [tuning](docs/performance.md#callers-who-read-few-rows).
 - A search with a request filter searches the vector index when that reads
   fewer bytes than the exact scan of the selected rows, and then probes
   partitions until they are expected to hold enough selected rows; see
-  [tuning](docs/tuning.md#dense-search-under-a-request-filter). A filtered
+  [tuning](docs/performance.md#dense-search-under-a-request-filter). A filtered
   selection on the index returns approximate dense candidates, as an
   unfiltered search does.
 - A search with a request filter (sources, authors, time range, labels)
@@ -1572,7 +1572,7 @@ The main changes:
 - The reader no longer samples every 100th dense search in the background: the
   `telemetry` events with `recall_*` fields and the metric
   `fyrr_reader_recall_samples_total` are gone. Measure recall with
-  [`POST /v1/namespaces/{namespace}/recall`](docs/http-api.md#recall).
+  [`POST /v1/namespaces/{namespace}/recall`](docs/http-search.md#recall).
 
 ### Fixed
 
@@ -1603,7 +1603,7 @@ The main changes:
   The busier and larger the source, the fewer syncs passed.
 - With `permissions = "fixed"`, the `gmail`, `google-calendar`, `google-chat`
   and `miro` connectors wait when a
-  [quota per minute](docs/connectors/README.md#shared-configuration) is used
+  [quota per minute](docs/connectors/README.md#what-every-connector-does) is used
   up, instead of failing at once. Before, a Gmail label of 100 messages
   never synced.
 - One ordinary file or folder no longer stops a whole source: a name with a line
@@ -1743,7 +1743,7 @@ The main changes:
   revision arrives: a redelivered content revision and an unchanged permission
   revision are skipped, and `writer namespace copy` and `writer restore` carry
   rows as stored. To apply the rule to every row, [publish a fresh
-  namespace alongside the old one](docs/operations.md#upgrades). Sync the
+  namespace alongside the old one](docs/upgrades.md#upgrades). Sync the
   sources, commit and verify the new namespace before switching readers.
 - When the namespace was deleted, or deleted and created again, while several
   of the reader's head reads were in flight, the read that ended last decided:

@@ -1,15 +1,17 @@
 # Web connector
 
-Use `type = "web"` to index specific public HTML pages on one HTTPS site.
-The connector requests only the listed paths. It never follows redirects,
-links, canonical URLs or embedded resources.
+> **In short**
+>
+> - **Reads** the public HTML pages you list, on one HTTPS site.
+> - **Never follows** links, redirects or embedded content, and runs no JavaScript.
+> - **Needs** no credential.
+> - **Rights with `sync`** come from [public pages](#synchronized-access).
 
 ## Setup
 
-Choose pages you have permission to index. Check the site's terms and
-`robots.txt` before adding paths. The connector does not fetch `robots.txt`.
-See [shared configuration](README.md#shared-configuration) for installation
-and sync intervals.
+1. Choose pages that you may index. Check the site's terms and its `robots.txt`
+   yourself: the connector does not read that file.
+2. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -25,57 +27,60 @@ api_endpoint = "https://docs.example.org"
 paths = ["/", "/guide/", "/reference/api.html"]
 ```
 
-Set `api_endpoint` to an HTTPS origin with a DNS name, an optional port and
-no trailing slash. Enter 1 to 256 unique absolute paths. Each path uses
-up to 508 bytes in UTF-8. Use letters, numbers, `_`, `-`, `.`, `~` and
-single slashes.
-Enter Unicode directly, for example `/čas/`. Percent escapes, query strings,
-fragments and `.` or `..` path segments are rejected.
+- **`api_endpoint`** is the site: HTTPS, a DNS name, an optional port, no trailing slash.
+- **`paths`** holds 1 to 256 absolute paths of up to 508 bytes in UTF-8. Use letters,
+  numbers, `_`, `-`, `.`, `~` and single slashes, and write Unicode as it is, such as
+  `/čas/`. Query strings, fragments, percent signs, `.` and `..` are refused.
 
-## Readers and documents
+**Check that `api_endpoint` cannot lead to private pages.** The connector asks for the
+pages from the writer's network, without cookies or credentials. It does not check which
+server the name points to. It ignores `HTTP_PROXY` and `HTTPS_PROXY`, so the writer must
+reach the site directly.
 
-**Every fixed reader can search every indexed page.** The connector uses
-anonymous requests without cookies, credentials or environment proxies.
-Verify that the writer's network cannot reach private content through the
-configured name.
-The connector does not enforce a network boundary.
+## Documents
 
-Each path identifies one document. Its title comes from `<title>` or falls
-back to the path. Its link uses the configured origin and path. Text comes
-from the HTML response. The connector skips scripts, styles, templates,
-iframes, SVG, `noscript`, `hidden`, `aria-hidden="true"`, `data-nosnippet` and
-simple inline styles such as `display: none` and `visibility: hidden`.
-It runs no JavaScript and cannot determine visibility from stylesheets.
-Do not rely on presentation rules to protect private text.
+Each path is one document with the ID `web:<path>`. It holds the page's title and its
+text. A page without a title is called by its path.
 
-## Scan limits
+| Field | Value |
+| --- | --- |
+| `source_type` | `web-page` |
 
-The connector identifies itself as `FyrrBot/<SDK version>`. It excludes
-pages with `noindex`, `none`, `noarchive`, `nosnippet` or `max-snippet:0` in
-[robots directives](https://developers.google.com/search/docs/crawling-indexing/robots-meta-tag)
-from `<meta name="robots">`, `<meta name="FyrrBot">` or any `X-Robots-Tag`
-header. A `nofollow` directive alone permits indexing.
+The connector skips scripts, styles, templates, frames, SVG, `noscript` and content that
+the HTML marks as hidden: `hidden`, `aria-hidden="true"`, `data-nosnippet`, and inline
+`display: none` or `visibility: hidden`. It cannot see what a stylesheet hides, so do not
+rely on styles to keep text private.
 
-Each page must return HTTP 200, no content range, and `Content-Type: text/html`
-with an optional UTF-8 charset. The connector requests uncompressed pages
-and accepts up to 16 MiB per response. Compressed pages, invalid UTF-8,
-conflicting encoding declarations, unclosed hidden elements,
-empty body text, redirects and HTTP errors including 404 stop the scan.
-Remove obsolete paths from the scope. Earlier copies can remain searchable
-until content sync or reconciliation confirms deletion with two complete
-scans that both leave the page out.
+## Pages that ask not to be indexed
+
+The connector calls itself `FyrrBot/<SDK version>`. It leaves out a page with `noindex`,
+`none`, `noarchive`, `nosnippet` or `max-snippet:0` in its [robots
+directives](https://developers.google.com/search/docs/crawling-indexing/robots-meta-tag):
+`<meta name="robots">`, `<meta name="FyrrBot">` or an `X-Robots-Tag` header. A page with
+only `nofollow` is indexed.
+
+## Limits
+
+**One bad page stops the whole scan**, so remove paths that no longer exist. Each page
+must:
+
+- answer with status 200, without a redirect;
+- be `text/html` in UTF-8, uncompressed, and at most 16 MiB;
+- contain some text, and close every element that the connector [skips](#documents).
+
+A page that you remove from `paths` stays searchable until the next successful sync and
+commit.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Explicitly link
-`usr:public:public-docs` in the directory for the example source. This
-principal represents an anonymous visitor. It appears in the member snapshot
-only when at least one indexed revision matches. Anyone linked to it can
-search all confirmed public pages in that source.
+With `sync`, fyrr checks that anybody can read the pages, and you decide who finds them:
 
-Two anonymous scans must agree on grants for the indexed revisions. A
-changed page needs fresh proof. A failed read of any path invalidates the
-entire anonymous scan. Two such failures can revoke all public grants.
-If only one of the scans finds any page, the run stops and can leave
-previous grants in force.
+1. [Set up `sync`](access.md#set-it-up) in a new source: the encryption key, the mode and both
+   intervals, without `readers`.
+2. Add `usr:public:public-docs` to the `readers` of each API key, or to
+   `identity.stdio_readers`, that may find them. The last part is the source's `id`. **For
+   people who sign in, use `fixed` instead.** A directory snapshot can link this account
+   to one person only: linked to several, it gives access to none of them.
+
+All of them see the same pages. If one page fails in both passes, nobody can read the source
+until a later run succeeds.
