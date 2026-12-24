@@ -714,7 +714,9 @@ def test_late_replies_before_the_first_window_are_read_in_their_order(
     assert found == [first[3:], second[3:], first[1:3], first[:1], second[1:3], second[:1]]
 
 
-@pytest.mark.parametrize("reason", ["too long", "hidden by the plan", "an outage"])
+@pytest.mark.parametrize(
+    "reason", ["too long", "hidden by the plan", "an outage", "rate limit", "offline"]
+)
 def test_a_time_before_the_first_window_that_slack_does_not_list_is_skipped(
     slack, slack_index, monkeypatch, reason
 ):
@@ -731,17 +733,34 @@ def test_a_time_before_the_first_window_that_slack_does_not_list_is_skipped(
         status, body, headers = answer(method, params, token)
         if params.get("oldest") == "0.000000":
             asked.append(params)
+            if reason == "offline":
+                raise OSError
+            if reason == "rate limit":
+                return 429, {}, {"Retry-After": "300"}
             body = {**body, "is_limited": reason == "hidden by the plan"}
             if reason == "an outage":
                 body = {"ok": False, "error": "fatal_error"}
+                if len(asked) == 1:
+                    slack.channels["C001"].update(name="renamed")
         return status, body, headers
 
     monkeypatch.setattr(slack, "handle", handle)
     monkeypatch.setattr(connector, "EARLY", 2)
     slack.post(text="News.")
+    if reason in ("rate limit", "offline"):
+        code = "rate_wait_budget" if reason == "rate limit" else "transport_failure"
+        with pytest.raises(ApiError, match=code):
+            slack_index.sync()
+        assert slack.requests[-1][0] == "conversations.history"
+        assert "News." not in bodies(slack_index.published)
+        return
     if reason == "an outage":
         with pytest.raises(ApiError, match="slack_failure"):
             slack_index.sync()
+        assert "News." not in bodies(slack_index.published)
+        with pytest.raises(ApiError, match="slack_failure"):
+            slack_index.sync()
+        assert "News." in bodies(slack_index.published)
         return
     found = 2 if reason == "too long" else 0
     assert bodies(slack_index.sync()).split() == ["News.", *["Seen."] * found]

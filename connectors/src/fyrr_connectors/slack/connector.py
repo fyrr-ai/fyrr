@@ -30,6 +30,7 @@ from ..connector import (
     SourceGroup,
     SourceUser,
     SyncKind,
+    _scan_batches,
 )
 from . import render, threads
 from .auth import Identity
@@ -562,8 +563,7 @@ class Slack(Connector[Settings, Scope]):
             for key in [key for key in pending if key.split(":")[2] == identity]:
                 del pending[key], weights[key]
 
-        def flush():
-            nonlocal kept
+        def check():
             for identity in sorted(self.unchecked & {key.split(":")[2] for key in pending}):
                 self.unchecked.discard(identity)
                 try:
@@ -571,6 +571,24 @@ class Slack(Connector[Settings, Scope]):
                         raise ValueError("slack_channel_changed_during_read")
                 except ApiError as error:
                     lose(identity, error)
+
+        def partial():
+            # A failed history read cannot bypass the channel check. If the check
+            # also fails, preserve the original error and hand over nothing.
+            try:
+                check()
+            except (ApiError, ValueError):
+                return ()
+            return pending.values()
+
+        def flush():
+            nonlocal kept
+            try:
+                check()
+            except Exception:
+                # Never retry a failed check as part of the partial batch.
+                pending.clear()
+                raise
             self.state.channels = {
                 key: value for key, value in self.state.channels.items() if key in self.channels
             }
@@ -662,23 +680,37 @@ class Slack(Connector[Settings, Scope]):
             state = self.state.channels.get(channel.id, ChannelCursor())
             return not state.step, state.since
 
-        # What is new in every channel comes before the rotation of any, and the first read
-        # of a channel, which can take several runs, after what is new in the others. The
-        # channel read longest ago is first, so that no channel waits for the same others in
-        # each run that is stopped.
-        order = sorted(self.channels.values(), key=place)
-        for read in (self._news, self._rotation, self._early, self._again):
-            channels = [channel for channel in order if channel.id in self.channels]
-            if read == self._early:
-                channels = self._waiting(channels)
-            for channel in channels:
-                if channel.id not in self.channels:
-                    continue
-                try:
-                    yield from read(channel, hand)
-                except ApiError as error:
-                    lose(channel.id, error)
-        yield flush()
+        def scan():
+            # What is new in every channel comes before the rotation of any, and the first read
+            # of a channel, which can take several runs, after what is new in the others. The
+            # channel read longest ago is first, so that no channel waits for the same others in
+            # each run that is stopped.
+            order = sorted(self.channels.values(), key=place)
+            for read in (self._news, self._rotation, self._early, self._again):
+                channels = [channel for channel in order if channel.id in self.channels]
+                if read == self._early:
+                    channels = self._waiting(channels)
+                for channel in channels:
+                    if channel.id not in self.channels:
+                        continue
+                    try:
+                        yield from read(channel, hand)
+                    except ApiError as error:
+                        # Do not start a second retry cycle to check channels
+                        # when the connection or rate budget is exhausted.
+                        if error.code in {
+                            "transport_failure",
+                            "rate_limited",
+                            "rate_wait_budget",
+                            "rate_header_invalid",
+                        }:
+                            for key in list(pending):
+                                if key.split(":")[2] in self.unchecked:
+                                    del pending[key]
+                        lose(channel.id, error)
+            yield flush()
+
+        yield from _scan_batches(scan(), partial, kept)
 
     def listing(self, cursor):
         self._open(token=cursor)

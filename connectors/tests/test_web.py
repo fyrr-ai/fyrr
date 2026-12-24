@@ -10,11 +10,7 @@ from fyrr_connectors import SDK_VERSION, ConfigError, runtime, testkit
 from fyrr_connectors.web.config import Scope, Settings
 
 
-@pytest.fixture
-def site():
-    calls = []
-    replies: dict[str, Answer | list[Answer]] = {}
-
+def _serve(replies, calls):
     class Handler(JsonHandler):
         def do_GET(self):
             auth = ("Authorization", "Proxy-Authorization", "Cookie")
@@ -30,7 +26,14 @@ def site():
             self.end_headers()
             self.wfile.write(body)
 
-    with Serving(Handler) as server:
+    return Serving(Handler)
+
+
+@pytest.fixture
+def site():
+    calls = []
+    replies: dict[str, Answer | list[Answer]] = {}
+    with _serve(replies, calls) as server:
 
         def run(*paths, kind="content"):
             return testkit.run_sync(
@@ -218,6 +221,13 @@ def test_public_revisions(site):
         )
         indexed[state] = {row["root_id"]: row["source_revision"] for row in rows}
 
+    partial = source({page: "old"}, "failed").content(None)
+    [row] = next(partial).changes.to_pylist()
+    assert row["root_id"] == home
+    assert not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
+    with pytest.raises(ValueError, match="http_failure"):
+        next(partial)
+
     def visible(view, published):
         if view in ("failed", "malformed"):
             return set()
@@ -248,3 +258,14 @@ def test_public_revisions(site):
     assert not any(auth for _, _, auth in calls)
     [change] = next(source(known, "excluded", "excluded").content(None)).changes.to_pylist()
     assert (change["op"], change["root_id"]) == ("delete", page)
+
+
+if __name__ == "__main__":
+    # A two-page source for scripts/diff-vs-main.
+    import json
+    import sys
+
+    page = (200, b"<p>First page</p>", {"Content-Type": "text/html"})
+    with _serve({"/first": page}, []) as server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()
