@@ -33,7 +33,7 @@ mod error;
 mod io;
 #[cfg(test)]
 mod io_probe;
-pub use error::{PullCause, Result, StorageCause, WriterError};
+pub use error::{ProviderReason, PullCause, Result, StorageCause, WriterError};
 
 pub mod apply;
 mod batch;

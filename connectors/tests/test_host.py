@@ -9,6 +9,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from typing import Any
+from urllib.error import HTTPError
 
 import pyarrow as pa
 import pytest
@@ -253,7 +254,11 @@ def test_scan_permissions_require_revision_proofs_from_the_writer(
         served.send({**request, **flags})
         assert served.message() == {"t": "started"}
         served.send({"t": "next"})
-        assert served.message() == {"t": "failed", "code": "revision_proofs_required"}
+        assert served.message() == {
+            "t": "failed",
+            "code": "revision_proofs_required",
+            "cause": "other",
+        }
 
     served.send({**request, "revisions": True, "revision_proofs": True})
     assert served.message() == {"t": "started"}
@@ -266,7 +271,27 @@ def test_scan_permissions_require_revision_proofs_from_the_writer(
 @pytest.mark.parametrize(
     ("error", "code"),
     [
-        (ValueError("github_rate_wait_budget"), {"code": "github_rate_wait_budget"}),
+        (
+            ValueError("github_rate_wait_budget"),
+            {"code": "github_rate_wait_budget", "cause": "rate_limited"},
+        ),
+        (
+            ValueError("slack_auth_failure"),
+            {"code": "slack_auth_failure", "cause": "credential_refused"},
+        ),
+        (FileNotFoundError("private"), {"cause": "not_found"}),
+        (NotADirectoryError("private"), {"cause": "not_found"}),
+        (PermissionError("private"), {"cause": "not_readable"}),
+        *[
+            (HTTPError("private", status, "private", None, None), {"cause": cause})
+            for status, cause in [
+                (401, "credential_refused"),
+                (403, "permission_missing"),
+                (404, "not_found"),
+                (429, "rate_limited"),
+                (500, "other"),
+            ]
+        ],
         # Only a listed code leaves: a text of the same shape may be private.
         (ValueError("jana_novakova"), {}),
         (ValueError("github_rate_wait_budget\n"), {}),
@@ -283,7 +308,27 @@ def test_a_failure_carries_only_a_listed_code(
     served.message()
     start_run(served, use(monkeypatch, Failing))
     served.send({"t": "next"})
-    assert served.message() == {"t": "failed", **code}
+    assert served.message() == {"t": "failed", "cause": "other", **code}
+
+
+def test_metadata_failures_send_only_the_cause(
+    served: Peer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable():
+        raise PermissionError("private")
+
+    monkeypatch.setattr(runtime, "_installed_providers", unavailable)
+    served.message()
+    served.send({"t": "inventory"})
+    assert served.message() == {"t": "failed", "cause": "not_readable"}
+
+    class Entry:
+        name = "private"
+        load = staticmethod(unavailable)
+
+    monkeypatch.setattr(runtime, "_installed_providers", lambda: [(Entry(), {})])
+    served.send({"t": "discover", "name": "private"})
+    assert served.message() == {"t": "failed", "cause": "not_readable"}
 
 
 def test_without_revisions_the_provider_has_no_callbacks(

@@ -44,7 +44,7 @@ The host sends ``ready`` first; the worker then sends one request at a time:
 ``run``
     ``started``. The worker then sends ``next`` once per batch and gets a
     batch (``H``, or ``B`` and ``A``), ``done``, ``failed`` or ``oversize``.
-    ``failed`` has a ``code`` when the provider raised one of
+    ``failed`` always has a closed ``cause``, plus a ``code`` for one of
     `runtime.FAILURE_CODES`; a worker that does not know the member ignores it.
     While a ``next`` runs, the provider may call back: the host sends
     ``lookup_revisions`` or ``next_revisions`` and blocks for the worker's
@@ -73,7 +73,7 @@ from . import runtime
 from .arrow import CONTRACT_KEY, VERSION_KEY
 
 #: Bumped when the frame layout or the messages change incompatibly.
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 JSON, DOCUMENT, HEADER, BATCH, ROWS = b"J", b"R", b"H", b"B", b"A"
 _FRAME = struct.Struct(">cI")
@@ -87,6 +87,60 @@ _SMALL = 1 << 16
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,255}")
 _MAX_ENV_VARIABLES = 256
 _MAX_ENV_VALUE = 1 << 20
+
+
+def _cause(error: BaseException, code: str | None) -> str:
+    if code == "source_unavailable" and error.__cause__ is not None:
+        # The local walk wraps errors to keep an incomplete listing from looking empty.
+        error = error.__cause__
+    if isinstance(error, FileNotFoundError | NotADirectoryError):
+        return "not_found"
+    if isinstance(error, PermissionError):
+        return "not_readable"
+    if code in {
+        "slack_auth_failure",
+        "jira_auth_failure",
+        "github_http_401",
+        "notion_api_401_unauthorized",
+    }:
+        return "credential_refused"
+    if code in {"github_http_403", "notion_api_403_restricted_resource"}:
+        return "permission_missing"
+    if code in {
+        "github_http_404",
+        "notion_api_404_object_not_found",
+        "slack_thread_not_found",
+        "slack_user_not_found",
+    }:
+        return "not_found"
+    if code and (code == "github_http_429" or code.endswith(("rate_limited", "rate_wait_budget"))):
+        return "rate_limited"
+    # urllib and the SDK's ApiError carry status directly, requests on the response.
+    status = getattr(error, "status", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if type(status) is int:
+        return {
+            401: "credential_refused",
+            403: "permission_missing",
+            404: "not_found",
+            429: "rate_limited",
+        }.get(status, "other")
+    return "other"
+
+
+def _failure(error: BaseException) -> dict[str, str]:
+    # Only the two closed fields cross the socket, never the description or traceback.
+    try:
+        # The runtime wraps the original exception in a value-free description.
+        if isinstance(error, runtime.ProviderFailure) and error.__context__ is not None:
+            error = error.__context__
+        code = runtime.failure_code(error)
+        cause = _cause(error, code)
+    except Exception:
+        # A provider exception can itself raise on attribute access.
+        return {"t": "failed", "cause": "other"}
+    return {"t": "failed", "cause": cause, **({"code": code} if code else {})}
 
 
 def _may_set(name: str) -> bool:
@@ -288,8 +342,8 @@ class Host:
     def _document(self, produce: Callable[[], str]) -> None:
         try:
             document = produce().encode()
-        except Exception:
-            self._connection.send_json({"t": "failed"})
+        except Exception as error:
+            self._connection.send_json(_failure(error))
             return
         self._connection.send(DOCUMENT, document)
 
@@ -311,15 +365,15 @@ class Host:
                 view,
                 revision_proofs=request.get("revision_proofs") is True,
             )
-        except Exception:
-            self._connection.send_json({"t": "failed"})
+        except Exception as error:
+            self._connection.send_json(_failure(error))
             return
         self._connection.send_json({"t": "started"})
 
     def _next(self) -> None:
         connection = self._connection
         if self._run is None:
-            connection.send_json({"t": "failed"})
+            connection.send_json({"t": "failed", "cause": "other"})
             return
         callbacks = self._callbacks
         if callbacks:
@@ -333,14 +387,9 @@ class Host:
             return
         except ProtocolError:
             raise
-        except runtime.ProviderFailure as failure:
+        except BaseException as error:
             self._run = None
-            code = json.loads(failure.args[0]).get("code")
-            connection.send_json({"t": "failed", "code": code} if code else {"t": "failed"})
-            return
-        except BaseException:
-            self._run = None
-            connection.send_json({"t": "failed"})
+            connection.send_json(_failure(error))
             return
         finally:
             if callbacks:
