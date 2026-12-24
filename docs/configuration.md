@@ -77,9 +77,9 @@ example of the format and leaves out keys that a running deployment may need, su
   `identity.hashing_key`, or a missing `identity.encryption_key` with a
   `permissions = "sync"` source. More about the [`config` commands](cli.md#fyrr-config).
 - **Restart `fyrr writer serve` and `fyrr reader serve` after a change.** Each of them keeps
-  the file it started with. The syncs that `writer serve` starts do read the new file. But
-  until you restart it, it publishes with the old lists of readers: those of `fixed`
-  sources, of `stdio_readers` and of API keys.
+  the file it started with. The syncs that `writer serve` starts do read the new file. If
+  the file names other rights than `writer serve` loaded, the service stops with
+  [`configuration_changed`](cli.md#serve) instead of publishing the old ones.
 - **A new or changed API key** also needs [`fyrr writer keys`](identity.md#publish-the-keys).
 - **Some settings are fixed when the namespace is created:** the embedding model and most of
   `[namespace]`. The namespace then keeps them, whatever a file says

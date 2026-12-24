@@ -100,6 +100,7 @@ writer_errors! {
     ChangedRowScanFailed => ("changed_row_scan_failed", false),
     ChangedRowsInvalid => ("changed_rows_invalid", false),
     CommitterBusy => ("committer_busy", false),
+    ConfigurationChanged => ("configuration_changed", false),
     ConfigInvalid => ("config_invalid", false),
     CredentialInvalid => ("credential_invalid", false),
     CredentialReferenceInvalid => ("credential_reference_invalid", false),

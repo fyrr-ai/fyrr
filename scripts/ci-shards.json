@@ -1274,6 +1274,10 @@
       "shard": 3,
       "seconds": 10.0
     },
+    "full:fyrr:test:integration/dense_path::incremental::rights::incremental_a_service_never_publishes_over_newer_rights_of_its_file_on_storage": {
+      "shard": 2,
+      "seconds": 18.5
+    },
     "full:fyrr:test:integration/dense_path::incremental::rights::incremental_content_only_provider_empty_readers_narrow_to_nobody_on_storage": {
       "shard": 4,
       "seconds": 11.3

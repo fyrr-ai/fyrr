@@ -42,7 +42,8 @@ pub(crate) async fn commit_one(
 }
 
 /// [`commit_one`]; unless it `configures`, the identity and the policy stay as they are
-/// published, whatever the configuration of this process is.
+/// published, whatever the configuration of this process is. `writer serve` configures only
+/// while its file names the rights it loaded.
 pub(crate) async fn commit_as(
     config: &Config,
     configures: bool,
@@ -53,6 +54,9 @@ pub(crate) async fn commit_as(
     api: Option<direct::ApiGroup<'_>>,
 ) -> Result<u64> {
     let preparation_start = std::time::Instant::now();
+    if configures {
+        crate::serve::file::unchanged()?;
+    }
     let (store, root) = namespace_store(config)?;
     let mut head = lease.head().await?;
     if head.namespace != config.namespace.name {

@@ -309,6 +309,13 @@ At the start it lists on stderr each API key that it leaves out, as
 [`writer commit`](#commit) does. Its last line of output repeats them in
 `api_keys_left_out`.
 
+**When the file names other rights,** the service stops with `configuration_changed` before
+its next publication of rights, and exits 1. Start it again, or let its supervisor do it.
+Rights are everything under `[identity]`, and the `id`, `permissions` and `readers` of each
+source. Other edits do not stop it. While the file cannot be read or parsed, commits fail
+with `configuration_invalid`, a write over HTTP gets `503` at once, and the service goes on. fyrr compares only the file of its own
+host: edit it on every host that commits.
+
 **After a killed worker** of a source with `permissions = "sync"`, the retry comes at the
 earliest a minute later. It starts with a worker that reads only the permissions and
 members. So a permissions read must fit into `--timeout` without the content.

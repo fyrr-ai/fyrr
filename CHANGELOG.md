@@ -65,6 +65,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `writer namespace copy` publishes the readers that the destination's file names
   for `fixed` sources, stdio and API keys, also without a recovery gate. A source
   that was `fixed` and for which that file names no readers keeps the published ones.
+- `writer serve` stops with `configuration_changed` when its file names other
+  rights than it loaded, instead of publishing over newer ones. While the file
+  does not load, a write is answered with `503` at once.
 
 ### Added
 

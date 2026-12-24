@@ -905,3 +905,117 @@ async fn incremental_a_source_switched_to_sync_is_read_by_whom_its_permissions_n
         assert_eq!(readable(), none, "{end:?}");
     }
 }
+
+/// `writer serve` publishes content while its file names the rights it loaded,
+/// whatever else changes in it. Once the file names others, it stops instead of
+/// publishing over them, and started again it publishes with them: a reader who
+/// was removed stays removed, and one who was added stays.
+#[tokio::test]
+#[ignore = "real CLI service and local storage; scripts/ci"]
+async fn incremental_a_service_never_publishes_over_newer_rights_of_its_file_on_storage() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (worker, commit, root) = fixture();
+    let synced = "type='incremental-test'\npermissions='sync'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n";
+    for config in [&worker, &commit] {
+        let text = std::fs::read_to_string(config).unwrap().replace_exactly(
+            synced,
+            "type='incremental-test'\npermissions='fixed'\nreaders=['grp:allow']\n",
+            1,
+        );
+        std::fs::write(config, text).unwrap();
+    }
+    let service = commit.with_file_name("service.toml");
+    let edit = |old: &str, new: &str| {
+        let text = std::fs::read_to_string(&service).unwrap();
+        std::fs::write(&service, text.replace_exactly(old, new, 1)).unwrap();
+    };
+    let text = std::fs::read_to_string(&commit).unwrap();
+    std::fs::write(
+        &service,
+        format!("{text}\n[writer.commit]\ncoalescing_timer='1s'\n"),
+    )
+    .unwrap();
+    let reads = || {
+        let fetch = json!({"source_id":"incremental","root_id":"a"});
+        let answer = super::mcp::Mcp::open(&worker).call("fetch", fetch);
+        answer["structuredContent"]["documents"][0]["root_id"] == "a"
+    };
+    let content = |epoch: u64| {
+        let doc = doc("a", &format!("r{epoch}"), "fixture document 0");
+        input(&root, json!({"epoch":epoch,"content":[[doc]]}));
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+    };
+    let sequence = async || {
+        let content = publication(&commit).await.0.content;
+        content.map_or(0, |content| content.sequence)
+    };
+    let published = async |after: u64| {
+        wait_until_async(
+            "the service publishes the content",
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis(100),
+            async || (sequence().await > after).then_some(()).ok_or(after),
+        )
+        .await;
+    };
+    let serve = || {
+        let mut command = super::hosts::worker_command(&service);
+        command.args(["writer", "serve", "--jobs", "1"]);
+        super::hosts::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)))
+    };
+    content(1);
+    publish(&service);
+    assert!(reads());
+
+    let mut epoch = 1;
+    let (allow, deny) = ("readers=['grp:allow']", "readers=['grp:deny']");
+    for (old, new) in [
+        (allow, deny),
+        (deny, allow),
+        (
+            "stdio_readers = [\"grp:allow\"]",
+            "stdio_readers = [\"grp:none\"]",
+        ),
+        (
+            "stdio_readers = [\"grp:none\"]",
+            "stdio_readers = [\"grp:allow\"]",
+        ),
+    ] {
+        let mut process = serve();
+        // An edit that names no right does not stop it.
+        edit("coalescing_timer='1s'", "coalescing_timer='1s'\n# edited");
+        epoch += 1;
+        let before = sequence().await;
+        content(epoch);
+        published(before).await;
+        assert!(process.child().try_wait().unwrap().is_none());
+
+        edit(old, new);
+        // The service may hold the lease, and may stop before this commit.
+        wait_until_async(
+            "the new rights are published",
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis(100),
+            async || {
+                let commit = super::hosts::host_command(&service)
+                    .args(["writer", "commit"])
+                    .output()
+                    .unwrap();
+                commit.status.success().then_some(()).ok_or(report(&commit))
+            },
+        )
+        .await;
+        let stopped = process.finish_bounded();
+        assert!(!stopped.status.success(), "{}", report(&stopped));
+        assert!(
+            report(&stopped).contains("error: configuration_changed"),
+            "{}",
+            report(&stopped)
+        );
+        assert_eq!(reads(), new.contains("grp:allow"), "{new}");
+        let after = publication(&commit).await.0;
+        publish(&service);
+        assert_eq!(publication(&commit).await.0.policy, after.policy, "{new}");
+        assert_eq!(publication(&commit).await.0.identity, after.identity);
+    }
+}

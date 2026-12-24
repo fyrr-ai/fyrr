@@ -118,6 +118,7 @@ async fn create_new(
     {
         return Err(WriterError::SettingsInvalid);
     }
+    crate::serve::file::unchanged()?;
     let identity = configured_identity(config, 1)?;
     let policy = PolicyArtifact {
         fixed_grants: fixed_grants(config)?,

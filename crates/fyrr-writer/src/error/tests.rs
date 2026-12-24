@@ -55,6 +55,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("changed_row_scan_failed", false),
         ("changed_rows_invalid", false),
         ("committer_busy", false),
+        ("configuration_changed", false),
         ("config_invalid", false),
         ("credential_invalid", false),
         ("credential_reference_invalid", false),
