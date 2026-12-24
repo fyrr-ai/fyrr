@@ -112,6 +112,7 @@ loader.exec_module(rows)
         # read the head under running version checks.
         (["crates/fyrr-reader/src/head_cache.rs"], READ + STORAGE_READER),
         (["crates/fyrr-reader/src/head_cache/order.rs"], READ + STORAGE_READER),
+        (["crates/fyrr-reader/src/shared.rs"], READ + STORAGE_READER),
         (["crates/fyrr-storage/src/dataset.rs"], READ + STORAGE_READER),
         (
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
@@ -254,6 +255,7 @@ loader.exec_module(rows)
         "reader-open",
         "reader-head-cache",
         "reader-head-cache-module",
+        "reader-shared-future",
         "reader-dataset",
         "writer",
         "writer-copy",

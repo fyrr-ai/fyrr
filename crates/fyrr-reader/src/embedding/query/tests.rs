@@ -373,9 +373,7 @@ async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_exp
     cache.remember(cache.key("late-cached"), Arc::clone(&late_cached_vec));
     let resolved_call = {
         let resolved_vec = Arc::clone(&resolved_vec);
-        async move { Ok(Arc::new(vec![resolved_vec])) }
-            .boxed()
-            .shared()
+        Shared::new(Box::pin(async move { Ok(Arc::new(vec![resolved_vec])) }))
     };
     let _ = resolved_call.clone().await;
     cache.cache.lock().unwrap().pending.insert(
@@ -383,7 +381,7 @@ async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_exp
         Pending {
             position: 0,
             width: 1,
-            call: resolved_call.downgrade().unwrap(),
+            call: resolved_call.downgrade(),
         },
     );
     let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
@@ -415,12 +413,10 @@ async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_exp
     let polled = Arc::new(AtomicBool::new(false));
     let guarded_call = {
         let polled = Arc::clone(&polled);
-        async move {
+        Shared::new(Box::pin(async move {
             polled.store(true, Ordering::SeqCst);
             Ok(Arc::new(Vec::new()))
-        }
-        .boxed()
-        .shared()
+        }))
     };
     let (_, wait_res, _) = wait_batch(
         Batch {
@@ -443,18 +439,16 @@ async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_exp
     //    and succeeds.
     let mut work_expired_retry = cache.prepare(&["subset-expired"]).unwrap();
     let deadline_soon = std::time::Instant::now() + std::time::Duration::from_millis(15);
-    let shared_refused_expired = async move {
+    let shared_refused_expired = Shared::new(Box::pin(async move {
         std::thread::sleep(std::time::Duration::from_millis(30));
         Err(ReaderError::EmbeddingProviderRefused)
-    }
-    .boxed()
-    .shared();
+    }));
     cache.cache.lock().unwrap().pending.insert(
         cache.key("subset-expired"),
         Pending {
             position: 0,
             width: 2,
-            call: shared_refused_expired.downgrade().unwrap(),
+            call: shared_refused_expired.downgrade(),
         },
     );
     cache
@@ -475,15 +469,15 @@ async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_exp
     drop(shared_refused_expired);
 
     let mut work_retry_ok = cache.prepare(&["subset-ok"]).unwrap();
-    let shared_refused_ok = async move { Err(ReaderError::EmbeddingProviderRefused) }
-        .boxed()
-        .shared();
+    let shared_refused_ok = Shared::new(Box::pin(async move {
+        Err(ReaderError::EmbeddingProviderRefused)
+    }));
     cache.cache.lock().unwrap().pending.insert(
         cache.key("subset-ok"),
         Pending {
             position: 0,
             width: 2,
-            call: shared_refused_ok.downgrade().unwrap(),
+            call: shared_refused_ok.downgrade(),
         },
     );
     cache

@@ -7,6 +7,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- A request could miss the end of a read it shared with another request when
+  that one was cancelled or timed out, and then wait until its own deadline.
+
 ### Added
 
 - Creating or copying a namespace on S3 checks that the store honors

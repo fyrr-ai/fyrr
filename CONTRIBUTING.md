@@ -386,7 +386,8 @@ sources to `local: retrieval-publication` and `local: tools`, the reader's
 authentication, HTTP and serving code also to `local: identity`, its probe
 walk and dense lane (`routing.rs`, `search/dense.rs`) also to
 `local: identity` and `local: maintenance`, its mirror,
-scheduler, preparation and serving-head cache also to the reader's `local storage` rows
+scheduler, preparation, serving-head cache and shared futures (`shared.rs`) also
+to the reader's `local storage` rows
 (`reader requests`, `reader version checks`, `reader prewarm and API keys`),
 `fyrr-storage`'s `lib.rs` and `local.rs` to these and the writer's `local storage`
 rows (`idle writer`, `writer service`, `writer`), writer

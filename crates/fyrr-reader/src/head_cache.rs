@@ -346,7 +346,7 @@ impl<T: Contract> HeldHead<T> {
 
 /// A head read and the instant it started.
 type HeadRead<T> = (tokio::time::Instant, Result<Arc<T>, StorageError>);
-type SharedHeadRead<T> = futures::future::Shared<futures::future::BoxFuture<'static, HeadRead<T>>>;
+type SharedHeadRead<T> = crate::shared::Shared<HeadRead<T>>;
 impl HeadCache {
     pub(crate) fn new(config: &Config) -> Self {
         Self::for_file(config, "head.json")
@@ -563,11 +563,10 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                         }
                         outcome
                     });
-                    let reading =
-                        futures::FutureExt::shared(futures::FutureExt::boxed(async move {
-                            task.await
-                                .unwrap_or((started, Err(StorageError::StorageUnavailable)))
-                        }));
+                    let reading = SharedHeadRead::new(Box::pin(async move {
+                        task.await
+                            .unwrap_or((started, Err(StorageError::StorageUnavailable)))
+                    }));
                     state.reading = Some((started, extra, reading.clone()));
                     reading
                 }
@@ -664,11 +663,10 @@ impl<T: Contract + Clone + PartialEq + Send + Sync + 'static> HeadCache<T> {
                             }
                             outcome
                         });
-                        let reading =
-                            futures::FutureExt::shared(futures::FutureExt::boxed(async move {
-                                task.await
-                                    .unwrap_or((started, Err(StorageError::StorageUnavailable)))
-                            }));
+                        let reading = SharedHeadRead::new(Box::pin(async move {
+                            task.await
+                                .unwrap_or((started, Err(StorageError::StorageUnavailable)))
+                        }));
                         state.strong_reading = Some((started, reading.clone()));
                         (false, reading)
                     }
