@@ -73,6 +73,11 @@ export const navigation = [
         "Share one HTTPS address and give each person an API key that controls which documents they can search."
       ],
       [
+        "team-login.md",
+        "Company sign-in with Keycloak",
+        "Connect the team server to Google Workspace or Microsoft Entra ID and remove access when a person leaves."
+      ],
+      [
         "http-users.md",
         "HTTP login and users",
         "Serve many people over HTTP, with a company login or API keys."

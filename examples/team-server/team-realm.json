@@ -1,0 +1,64 @@
+{
+  "realm": "team",
+  "enabled": true,
+  "attributes": {"CreateDefaultClientScopes": "true"},
+  "identityProviders": [{
+    "alias": "company",
+    "providerId": "${IDP}",
+    "enabled": true,
+    "trustEmail": true,
+    "config": {
+      "clientId": "${IDP_CLIENT_ID}",
+      "clientSecret": "${IDP_CLIENT_SECRET}",
+      "hostedDomain": "${COMPANY_DOMAIN}",
+      "tenantId": "${TENANT_ID}"
+    }
+  }],
+  "groups": [
+    {"name": "team", "id": "19249955-246b-4acd-9747-9cdf802dfb3c"},
+    {"name": "finance", "id": "e3512596-f9d7-4964-bc51-4391200755df"}
+  ],
+  "defaultGroups": ["/team"],
+  "clientScopes": [{
+    "name": "fyrr:read",
+    "protocol": "openid-connect",
+    "attributes": {"include.in.token.scope": "true"},
+    "protocolMappers": [{
+      "name": "fyrr",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-audience-mapper",
+      "config": {"included.custom.audience": "fyrr", "access.token.claim": "true"}
+    }]
+  }],
+  "clients": [
+    {
+      "clientId": "fyrr-mcp",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "attributes": {"pkce.code.challenge.method": "S256"},
+      "defaultClientScopes": ["basic", "email", "profile", "fyrr:read"],
+      "redirectUris": [
+        "http://localhost/callback",
+        "https://claude.ai/api/mcp/auth_callback",
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        "http://localhost:8787/callback",
+        "http://127.0.0.1/callback",
+        "http://127.0.0.1/callback/*"
+      ]
+    },
+    {
+      "clientId": "fyrr-directory",
+      "secret": "${FYRR_DIRECTORY_CLIENT_SECRET}",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true
+    }
+  ],
+  "users": [{
+    "username": "service-account-fyrr-directory",
+    "enabled": true,
+    "serviceAccountClientId": "fyrr-directory",
+    "clientRoles": {"realm-management": ["view-users"]}
+  }]
+}

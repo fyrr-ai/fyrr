@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Run once in a fresh copy. Keep the two index keys for the life of the index.
+set -euo pipefail
+set -C
+: "${FYRR_HOST:?}" "${SSO_HOST:?}" "${COMPANY_DOMAIN:?}"
+case "${IDP:?}" in
+  google) ;;
+  microsoft)
+    if [[ ! ${TENANT_ID:-} =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]; then
+      echo "Set TENANT_ID to your directory (tenant) ID." >&2
+      exit 1
+    fi ;;
+  *) echo "Use IDP=google or IDP=microsoft." >&2; exit 1 ;;
+esac
+(
+  umask 077
+  cat > .env <<EOF
+COMPOSE_PROJECT_NAME=fyrr-login
+COMPOSE_FILE=compose.yaml:keycloak.yaml
+FYRR_HOST=$FYRR_HOST
+SSO_HOST=$SSO_HOST
+COMPANY_DOMAIN=$COMPANY_DOMAIN
+IDP=$IDP
+TENANT_ID=${TENANT_ID:-}
+IDP_CLIENT_ID=
+IDP_CLIENT_SECRET=
+KC_BOOTSTRAP_ADMIN_PASSWORD=$(openssl rand -hex 32)
+FYRR_IDENTITY_KEY=$(openssl rand -hex 32)
+FYRR_ENCRYPTION_KEY=$(openssl rand -hex 32)
+FYRR_DIRECTORY_CLIENT_SECRET=$(openssl rand -hex 32)
+EOF
+)
+sed -i -e '/^# BEGIN ada$/,/^# END grace$/d' \
+  -e '/^\[identity\]$/a encryption_key = { env = "FYRR_ENCRYPTION_KEY" }' \
+  -e 's/grp:team/grp:keycloak:19249955-246b-4acd-9747-9cdf802dfb3c/g' \
+  -e 's/grp:finance/grp:keycloak:e3512596-f9d7-4964-bc51-4391200755df/g' fyrr.toml
+cat >> fyrr.toml <<EOF
+
+[identity.directory]
+provider = "keycloak"
+endpoint = "https://$SSO_HOST"
+realm = "team"
+client_id = "fyrr-directory"
+credentials = { env = "FYRR_DIRECTORY_CLIENT_SECRET" }
+verified_domains = ["$COMPANY_DOMAIN"]
+sync_interval = "30s"
+
+[identity.oidc]
+audience = "fyrr"
+EOF

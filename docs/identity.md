@@ -236,6 +236,7 @@ succeeds. [Watch for failed reads](operations.md#causes-of-a-failed-directory-pu
 
 ### Keycloak
 
+For Google Workspace or Microsoft Entra ID, see the [team server realm and offboarding steps](team-login.md).
 [HTTP login and users](http-users.md#1-prepare-keycloak) has the steps. This section
 explains who gets in, and why a read can fail.
 

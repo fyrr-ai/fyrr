@@ -1,0 +1,60 @@
+services:
+  keycloak:
+    # Keycloak 26.7.5, linux/amd64. Import only on the first start.
+    image: quay.io/keycloak/keycloak@sha256:6529db34610ce6328824218dce3bbe55c4ba4757bc5c8a09b5a4c746e28b6e9d
+    restart: unless-stopped
+    command: [start, --import-realm, --db=dev-file]
+    environment:
+      KC_HOSTNAME: https://${SSO_HOST:?}
+      KC_HTTP_ENABLED: "true"
+      KC_HTTP_PORT: 8180
+      KC_PROXY_HEADERS: xforwarded
+      KC_BOOTSTRAP_ADMIN_USERNAME: bootstrap
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?}
+      FYRR_DIRECTORY_CLIENT_SECRET: ${FYRR_DIRECTORY_CLIENT_SECRET:?}
+      COMPANY_DOMAIN: ${COMPANY_DOMAIN:?}
+      IDP: ${IDP:?}
+      IDP_CLIENT_ID: ${IDP_CLIENT_ID:?}
+      IDP_CLIENT_SECRET: ${IDP_CLIENT_SECRET:?}
+      TENANT_ID: ${TENANT_ID:-}
+    volumes:
+      - keycloak:/opt/keycloak/data
+      - ./team-realm.json:/opt/keycloak/data/import/team-realm.json:ro
+
+  caddy:
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "https://${SSO_HOST:?}/realms/team/.well-known/openid-configuration"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+    networks:
+      default:
+        aliases: ["${SSO_HOST:?}"]
+      proxy:
+        aliases: ["${SSO_HOST:?}"]
+
+  writer:
+    depends_on:
+      caddy:
+        condition: service_healthy
+    env_file: !reset []
+    environment:
+      FYRR_DIRECTORY_CLIENT_SECRET: ${FYRR_DIRECTORY_CLIENT_SECRET:?}
+      FYRR_ENCRYPTION_KEY: ${FYRR_ENCRYPTION_KEY:?}
+    command:
+      - |
+        fyrr writer namespace create
+        exec fyrr writer serve
+
+configs:
+  proxy:
+    content: |
+      https://${FYRR_HOST:?} {
+          reverse_proxy reader:8080
+      }
+      https://${SSO_HOST:?} {
+          reverse_proxy keycloak:8180
+      }
+
+volumes:
+  keycloak:
