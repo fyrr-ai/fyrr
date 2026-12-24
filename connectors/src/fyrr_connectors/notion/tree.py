@@ -118,6 +118,8 @@ class Tree:
         #: shown before it on the same page, reached: the walk passes them by as
         #: seen. By ID, in the order they were met.
         self.copied: dict[str, Ref] = {}
+        #: Parents that left work in `copied`, even if read again in this run.
+        self.copying: set[str] = set()
         #: The pages read for `copied`.
         self.shown: set[str] = set()
         self._nodes = 0
@@ -188,6 +190,7 @@ class Tree:
                 # The original, after a copy showed its blocks: they are seen.
                 for ref in shown.pop(block_id, ()):
                     self.copied.setdefault(ref.id, ref)
+                    self.copying.add(page_id)
             if text is not None:
                 text.block(indent, block)
             if block.get("has_children") is True:
@@ -307,6 +310,7 @@ class Tree:
         resume: Sequence[str] = (),
         done: Callable[[Ref, tuple[str, ...]], bool] = lambda _ref, _batch: True,
         visited: set[str] | None = None,
+        unfinished: list[str] | None = None,
     ) -> Iterator[Visit]:
         """Depth-first from `start`, a page before what lies beneath it; a
         database is passed through to its rows. `resume` is the path of the
@@ -321,9 +325,14 @@ class Tree:
         visited = set() if visited is None else visited
         #: Databases walked but for their `done` rows.
         rechecked: set[str] = set()
+        # Keep any search parent across its separate child walks.
+        base = len(unfinished) if unfinished is not None else 0
         levels = [_Level(lambda: iter([[start]]), (), resume[0] if resume else None)]
         while levels:
             level = levels[-1]
+            # A sibling database can fail before the next page is yielded.
+            if unfinished is not None:
+                unfinished[base:] = level.path
             if not level.left:
                 refs = next(level.lists, None)
                 if refs is not None:

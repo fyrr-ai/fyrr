@@ -144,6 +144,20 @@ def test_a_failed_walk_retries_the_parent_and_its_unlisted_children(
     assert list(index.sync()) == ["parent", "child"]
 
 
+def test_a_failed_database_only_holds_back_its_ancestors(notion: FakeNotion, index: Index) -> None:
+    notion.page("root", blocks=_note("Root."))
+    notion.page("plan", "root", blocks=_note("Plan."))
+    notion.page("notes", "plan", blocks=_note("Notes."))
+    notion.database("tasks", "root")
+    notion.row("task", "tasks", title="Task")
+    path = f"/v1/databases/{ident('tasks')}"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert index.published() == ["notes", "plan"]
+    assert sorted(index.sync()) == ["root", "task"]
+
+
 def _copy_above_original() -> list[dict]:
     return [
         block("synced_block", synced_from="parent/original"),
@@ -205,6 +219,29 @@ def test_search_retries_a_page_whose_synced_copy_left_a_child_for_later(
     partial = list(index.batches[-1])
     assert sorted(index.sync()) == ["inner", "later", "parent"]
     assert partial == ["done"]
+
+
+def test_a_second_read_of_a_synced_copy_still_leaves_its_child_for_retry(
+    notion: FakeNotion, index: Index
+) -> None:
+    notion.page("q", "root", blocks=_note("Q."))
+    notion.page("parent", "q", blocks=_copy_above_original())
+    notion.page("x", "root", blocks=_note("X."))
+    index.sync()
+    notion.page("x", blocks=_note("Edited X."))
+    notion.page("inner", "parent", under="container", blocks=_note("Inner."))
+    notion.hidden.update(map(ident, ("root", "inner")))
+    notion.page("q", blocks=_note("Edited Q."))
+    # Search finds q first. Edit parent during that walk, before its own search hint.
+    notion.after(
+        lambda path, _: path == f"/v1/blocks/{ident('parent')}/children",
+        lambda: notion.page("parent", title="Edited again"),
+    )
+    path = f"/v1/blocks/{ident('x')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert sorted(index.sync()) == ["inner", "parent", "x"]
 
 
 def test_a_failing_child_leaves_search_free_to_find_newer_edits(

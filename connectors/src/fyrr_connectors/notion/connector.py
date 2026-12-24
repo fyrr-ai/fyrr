@@ -364,21 +364,21 @@ class Notion(SyncedSnapshot[Settings, Scope]):
 
         def walks() -> Iterator[ContentBatch]:
             nonlocal durable
-            # A parent found by search stays pending across all its child walks.
-            base = len(unfinished)
             while state.walks:
                 kind, start = state.walks[0]
                 endpoint = "pages" if kind == "page" else "databases"
                 # None: it left the roots while it waited; the listing removes it.
                 root = self._tree.root_of(start, endpoint)
-                visits = self._tree.walk(Ref(kind, start), state.path, self._done) if root else ()
+                visits = (
+                    self._tree.walk(Ref(kind, start), state.path, self._done, unfinished=unfinished)
+                    if root
+                    else ()
+                )
                 for visit in visits:
-                    unfinished[base:] = visit.path[:-1]
                     self._lookup(visit.batch)
                     ref = visit.ref if visit.ref.page is not None else self._tree.page(visit.ref.id)
                     actual_root = self._tree.scope(ref) if ref is not None else None
                     if ref is not None and actual_root is not None:
-                        copied = len(self._tree.copied)
                         change, visit.children = self._examine(ref, actual_root, descend=True)
                         if visit.children:
                             unfinished.append(ref.id)
@@ -386,12 +386,11 @@ class Notion(SyncedSnapshot[Settings, Scope]):
                             yield from hand(change)
                         # A synced copy can leave children for the end of the run.
                         # Mark their path after hand, which can flush the previous batch.
-                        if len(self._tree.copied) > copied:
+                        if ref.id in self._tree.copying:
                             deferred.update(unfinished, [ref.id])
                     state.path = list(visit.path[:PATH_LEVELS])
                     state.since = earlier(self._unsettled, state.since)
                     durable = state.encode()
-                del unfinished[base:]
                 del state.walks[0]
                 state.path = []
                 durable = state.encode()
@@ -439,11 +438,10 @@ class Notion(SyncedSnapshot[Settings, Scope]):
                 if root is None and not trashed(ref.page):
                     # Outside the roots. One that left them leaves at the listing.
                     continue
-                copied = len(self._tree.copied)
                 change, children = self._examine(ref, root or "", descend=False)
                 if change is not None:
                     yield from hand(change)
-                if len(self._tree.copied) > copied:
+                if page_id in self._tree.copying:
                     deferred.add(page_id)
                 queued = [(child.kind, child.id) for child in children]
                 if queued:
