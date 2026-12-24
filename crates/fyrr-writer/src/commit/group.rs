@@ -6,7 +6,7 @@ mod native;
 mod schema;
 
 use super::indexes::build_indexes;
-use super::namespace::{clear_listings, refresh_identity, refresh_policy};
+use super::namespace::{clear_listings, ended_lists, refresh_identity, refresh_policy};
 #[cfg(test)]
 use crate::commit::namespace::{keeps_inputs, unchanged_key};
 use accept::{RejectionFences, on_chains, superseded, verify_content};
@@ -107,6 +107,10 @@ pub(crate) async fn commit_as(
             &envelopes,
         )
         .await?;
+    let ended = match configures {
+        true => ended_lists(config, current_policy, &envelopes, &taken.open_rejections),
+        false => BTreeMap::new(),
+    };
     let (policy_changed, acl_changed) = match configures {
         true => {
             refresh_policy(
@@ -116,6 +120,7 @@ pub(crate) async fn commit_as(
                 &mut head,
                 current_policy,
                 &envelopes,
+                &ended,
             )
             .await?
         }
@@ -199,6 +204,9 @@ pub(crate) async fn commit_as(
         sequence,
     )
     .await?;
+    for (source, named) in &ended {
+        work.close_unnamed(source, named).await?;
+    }
     stage(stage_timings, "data_commit", data_start);
     let native::ContentWork {
         dataset,

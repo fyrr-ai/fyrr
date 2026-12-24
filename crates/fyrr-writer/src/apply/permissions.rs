@@ -3,8 +3,8 @@
 use super::steps::STEP_ROWS;
 use super::steps::{Steps, in_steps};
 use super::{
-    PermissionState, SourceTokens, content_state, deleted, effective_readers, keys_filter,
-    marker_row, own_readers, state_source, strings, with_state,
+    DocumentState, PermissionState, SourceTokens, content_state, deleted, effective_readers,
+    keys_filter, marker_row, own_readers, sql, state, state_source, strings, with_state,
 };
 use crate::{Result, WriterError};
 use futures::TryStreamExt;
@@ -44,7 +44,6 @@ pub(crate) async fn permissions(
     let previous = content_state(dataset, &envelope.source_id, &roots, &BTreeSet::new())
         .await?
         .0;
-    let mut steps = Steps::default();
     let hasher = fyrr_storage::Hasher::new(config);
     let tokens = SourceTokens::new(config, &hasher, &envelope.source_id);
     // Each changed document, with its state and permission.
@@ -79,10 +78,64 @@ pub(crate) async fn permissions(
         state.permission = Some(permission);
         writes.push((document.root_id.clone(), state));
     }
+    write_permissions(config, dataset, &envelope.source_id, &writes).await
+}
+
+/// The documents of `source` that are not `named` and hold readers, each with its state
+/// without them: that of a synchronized document which no permissions read has named yet.
+pub(crate) async fn unnamed(
+    dataset: &Dataset,
+    source: &str,
+    named: &BTreeSet<String>,
+) -> Result<Vec<(String, DocumentState)>> {
+    let mut scan = dataset.scan();
+    scan.project(&["root_id", "metadata_json"])
+        .map_err(|_| WriterError::ChangedRowsInvalid)?
+        .filter(&format!(
+            "source_id IN ({},{})",
+            sql(source),
+            sql(&state_source(source))
+        ))
+        .map_err(|_| WriterError::ChangedRowsInvalid)?;
+    let mut stream = in_steps(&mut scan)
+        .try_into_stream()
+        .await
+        .map_err(|_| WriterError::ChangedRowScanFailed)?;
+    let mut closed = BTreeMap::new();
+    while let Some(rows) = stream
+        .try_next()
+        .await
+        .map_err(|_| WriterError::ChangedRowScanFailed)?
+    {
+        let roots = strings(&rows, "root_id")?;
+        for row in 0..rows.num_rows() {
+            let root = roots.value(row);
+            if named.contains(root) || closed.contains_key(root) {
+                continue;
+            }
+            let mut state = state(&rows, row)?;
+            let permission = state.permission.replace(PermissionState::default());
+            if permission.is_some_and(|permission| !permission.readers.is_empty()) {
+                closed.insert(root.to_owned(), state);
+            }
+        }
+    }
+    Ok(closed.into_iter().collect())
+}
+
+/// The rows of the documents `writes` of `source` with the state and the readers given:
+/// the filters of the rows they replace, and their fragments.
+pub(crate) async fn write_permissions(
+    config: &Config,
+    dataset: &Dataset,
+    source: &str,
+    writes: &[(String, DocumentState)],
+) -> Result<(Vec<String>, Vec<lance::table::format::Fragment>)> {
+    let mut steps = Steps::default();
     // The rows of the changed roots, a page of roots at a time. Only a root with
     // rows is deleted: the delete reads the version this scan read.
     let mut changed = Vec::new();
-    let marker_source = state_source(&envelope.source_id);
+    let marker_source = state_source(source);
     for page in writes.chunks(256) {
         let of_root: BTreeMap<&str, usize> = page
             .iter()
@@ -91,7 +144,7 @@ pub(crate) async fn permissions(
             .collect();
         let roots: Vec<String> = of_root.keys().map(|root| (*root).to_owned()).collect();
         let mut scan = dataset.scan();
-        scan.filter(&keys_filter(&envelope.source_id, &roots))
+        scan.filter(&keys_filter(source, &roots))
             .map_err(|_| WriterError::ChangedRowsInvalid)?;
         let mut stream = in_steps(&mut scan)
             .try_into_stream()
@@ -133,7 +186,7 @@ pub(crate) async fn permissions(
                 let marker = marker_row(
                     config.embedding.dimensions,
                     config.namespace.settings.dense_element,
-                    &envelope.source_id,
+                    source,
                     root,
                     state,
                 )?;
@@ -141,10 +194,7 @@ pub(crate) async fn permissions(
             }
         }
     }
-    Ok((
-        deleted(&envelope.source_id, &changed),
-        steps.finish(config).await?,
-    ))
+    Ok((deleted(source, &changed), steps.finish(config).await?))
 }
 
 #[cfg(test)]

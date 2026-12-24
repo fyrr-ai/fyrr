@@ -1258,6 +1258,14 @@
       "shard": 3,
       "seconds": 11.1
     },
+    "full:fyrr:test:integration/dense_path::incremental::rights::incremental_a_published_fixed_reader_list_holds_until_it_is_replaced_on_storage": {
+      "shard": 5,
+      "seconds": 25.4
+    },
+    "full:fyrr:test:integration/dense_path::incremental::rights::incremental_a_source_switched_to_sync_is_read_by_whom_its_permissions_name_on_storage": {
+      "shard": 4,
+      "seconds": 34.0
+    },
     "full:fyrr:test:integration/dense_path::incremental::rights::incremental_a_removal_after_cleanup_publishes_on_storage": {
       "shard": 2,
       "seconds": 8.4

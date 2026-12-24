@@ -382,6 +382,28 @@ impl<'a> ContentWork<'a> {
         Ok(())
     }
 
+    /// Ends the readers that the documents of `source` were indexed with while it was
+    /// `fixed`: from here on its permissions reads say who reads them, and nobody reads
+    /// one that the whole read `named` none for.
+    pub(super) async fn close_unnamed(
+        &mut self,
+        source: &str,
+        named: &BTreeSet<String>,
+    ) -> Result<()> {
+        let (config, lease) = (self.config, self.lease);
+        let Some(ds) = &mut self.dataset else {
+            return Ok(());
+        };
+        let closed = crate::apply::unnamed(ds, source, named).await?;
+        self.acl_changed |= !closed.is_empty();
+        for page in closed.chunks(crate::apply::PAGE_ROOTS) {
+            let (keys, fragments) =
+                crate::apply::write_permissions(config, ds, source, page).await?;
+            apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn apply_non_content(
         &mut self,

@@ -549,7 +549,7 @@ pub(crate) async fn idle(
     } else {
         waits::<false>(config, head, policy, inputs, read).await?
     };
-    if !waiting || configured_policy(config, policy)?.is_some() {
+    if !waiting || configured_policy(config, policy, &BTreeMap::new())?.is_some() {
         return Ok(false);
     }
     Ok(!native::interrupted_after(config, head, pins)

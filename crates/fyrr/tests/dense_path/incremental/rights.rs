@@ -666,3 +666,242 @@ async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_stora
     publish(&commit);
     check(4).await;
 }
+
+/// The reader list published for a `fixed` source holds until something
+/// replaces it. Rows keep the readers they were indexed with, and those give no
+/// right back, and take none away, when the block of the source is deleted. A
+/// source switched to `sync` keeps the list until a whole permissions read of it
+/// is published, also when it was synchronized before.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_published_fixed_reader_list_holds_until_it_is_replaced_on_storage() {
+    let (worker, commit, root) = fixture();
+    let synced = "type='incremental-test'\npermissions='sync'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n";
+    let fixed = |reader: &str| {
+        format!("type='incremental-test'\npermissions='fixed'\nreaders=['{reader}']\n")
+    };
+    let files = [&worker, &commit].map(|config| (config, std::fs::read_to_string(config).unwrap()));
+    let configure = |block: Option<&str>| {
+        for (config, text) in &files {
+            let text = match block {
+                Some(block) => text.replace_exactly(synced, block, 1),
+                None => text[..text.find("[[sources]]\nid='incremental'").unwrap()].to_owned(),
+            };
+            std::fs::write(config, text).unwrap();
+        }
+    };
+    let reads = || {
+        let fetch = json!({"source_id":"incremental","root_id":"a"});
+        let answer = super::mcp::Mcp::open(&worker).call("fetch", fetch);
+        answer["structuredContent"]["documents"][0]["root_id"] == "a"
+    };
+    let sync = |kind: &str| worker_sync(&worker, &["incremental", "--kind", kind]);
+    initial(&root);
+
+    // The person over stdio holds `grp:allow`.
+    for (indexed, published) in [("grp:allow", "grp:deny"), ("grp:deny", "grp:allow")] {
+        configure(Some(&fixed(indexed)));
+        let mut data: Value =
+            serde_json::from_slice(&std::fs::read(root.join("input.json")).unwrap()).unwrap();
+        data["epoch"] = json!(indexed);
+        data["content"][0][0]["revision"] = json!(format!("indexed for {indexed}"));
+        input(&root, data);
+        sync("content");
+        publish(&commit);
+        assert_eq!(reads(), indexed == "grp:allow");
+        configure(Some(&fixed(published)));
+        publish(&commit);
+        assert_eq!(reads(), published == "grp:allow");
+        configure(None);
+        publish(&commit);
+        assert_eq!(reads(), published == "grp:allow", "the block is deleted");
+        let (before, _) = publication(&commit).await;
+        publish(&commit);
+        let (after, _) = publication(&commit).await;
+        assert_eq!(after.policy, before.policy, "nothing more to publish");
+    }
+
+    // Indexed for `grp:allow`, published for `grp:deny`, then synchronized.
+    configure(Some(&fixed("grp:allow")));
+    input(
+        &root,
+        json!({"epoch":3,"content":[[doc("a","r3","fixture document 0")]]}),
+    );
+    sync("content");
+    publish(&commit);
+    configure(Some(&fixed("grp:deny")));
+    publish(&commit);
+    configure(Some(synced));
+    publish(&commit);
+    assert!(!reads(), "no permissions read yet");
+    let grant = |epoch: u64, readers: Value| {
+        let log = json!([{"id":"a","revision":"p1","readers":readers}]);
+        let mut data = json!({"epoch":epoch,"permission_log":log});
+        data["members"] = json!([{"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}],"groups":[]}]);
+        data
+    };
+    input(&root, grant(4, json!(["usr:u"])));
+    sync("members");
+    sync("permissions");
+    publish(&commit);
+    assert!(reads(), "the source grants it");
+
+    // `fixed` for a while: its cursor would hide the rights read before.
+    configure(Some(&fixed("grp:deny")));
+    publish(&commit);
+    assert!(!reads());
+    configure(Some(synced));
+    publish(&commit);
+    assert!(!reads(), "the published list holds");
+    sync("permissions");
+    publish(&commit);
+    assert!(reads(), "the source still grants it");
+}
+
+/// The whole permissions read that ends the published reader list of a source that
+/// was `fixed` says who reads each of its documents: whom the source names, and nobody
+/// where it names none, whatever readers the rows were indexed with. Until such a read
+/// is published the list holds, for those it lets in and those it does not.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_source_switched_to_sync_is_read_by_whom_its_permissions_name_on_storage() {
+    let (worker, commit, root) = fixture();
+    let synced = "type='incremental-test'\npermissions='sync'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n";
+    let files = [&worker, &commit].map(|config| (config, std::fs::read_to_string(config).unwrap()));
+    let configure = |reader: Option<&str>| {
+        for (config, text) in &files {
+            let text = match reader {
+                Some(reader) => text.replace_exactly(
+                    synced,
+                    &format!(
+                        "type='incremental-test'\npermissions='fixed'\nreaders=['{reader}']\n"
+                    ),
+                    1,
+                ),
+                None => text.clone(),
+            };
+            std::fs::write(config, text).unwrap();
+        }
+    };
+    let readable = || {
+        let mut mcp = super::mcp::Mcp::open(&worker);
+        ["a", "b", "c"].map(|id| {
+            let answer = mcp.call("fetch", json!({"source_id":"incremental","root_id":id}));
+            answer["structuredContent"]["documents"][0]["root_id"] == id
+        })
+    };
+    let sync = |kind: &str| {
+        let output = worker_command(&worker)
+            .args(["writer", "sync", "incremental", "--kind", kind])
+            .output()
+            .unwrap();
+        output.status.success()
+    };
+    let mut epoch = 1;
+    let mut content = |ids: &[&str]| {
+        epoch += 1;
+        let docs: Vec<_> = (ids.iter())
+            .map(|id| {
+                doc(
+                    id,
+                    &format!("r{epoch}"),
+                    &format!("fixture document {epoch}"),
+                )
+            })
+            .collect();
+        input(&root, json!({"epoch":epoch,"content":[docs]}));
+        assert!(sync("content"));
+        epoch
+    };
+    // The person over stdio holds `grp:allow`, and is `usr:u` of the source.
+    let grant = |epoch: u64, batches: &[&[&str]], fail_at: Option<usize>| {
+        let batch = |ids: &&[&str]| -> Vec<Value> {
+            (ids.iter())
+                .map(|id| json!({"id":id,"revision":format!("p{epoch}"),"readers":["usr:u"]}))
+                .collect()
+        };
+        let batches: Vec<_> = batches.iter().map(batch).collect();
+        input(
+            &root,
+            json!({"epoch":epoch,"permissions":batches,"fail_permissions_at":fail_at}),
+        );
+        assert_eq!(sync("permissions"), fail_at.is_none());
+    };
+    initial(&root);
+    assert!(sync("members"));
+    publish(&commit);
+
+    let (all, none) = ([true; 3], [false; 3]);
+    let cases: [(_, _, &[&[&str]], _, _); 7] = [
+        ("some", "grp:deny", &[&["a"]], None, [true, false, false]),
+        ("an empty batch", "grp:deny", &[&[]], None, none),
+        ("no batch", "grp:deny", &[], None, none),
+        ("failed", "grp:allow", &[&["a"]], Some(0), all),
+        ("in part", "grp:allow", &[&["a"], &["b"]], Some(1), all),
+        ("in part", "grp:deny", &[&["a"], &["b"]], Some(1), none),
+        ("all", "grp:allow", &[&["a", "b"], &["c"]], None, all),
+    ];
+    for (named, published, batches, fail_at, expected) in cases {
+        let case = format!("published for {published}, then a read naming {named}");
+        configure(Some("grp:allow"));
+        content(&["a", "b"]);
+        publish(&commit);
+        configure(Some(published));
+        publish(&commit);
+        // Prepared while the source was `fixed`, and published after that.
+        configure(Some("grp:allow"));
+        let epoch = content(&["c"]);
+        configure(None);
+        grant(epoch, batches, fail_at);
+        // Maintenance publishes rights without the content that waits.
+        command(&commit, &["writer", "maintain"]);
+        publish(&commit);
+        assert_eq!(readable(), expected, "{case}");
+        if fail_at.is_some() {
+            grant(epoch + 1, &[&["b"]], None);
+            publish(&commit);
+            assert_eq!(readable(), [false, true, false], "{case}, then a whole one");
+        }
+        if expected != all {
+            let before = readable();
+            content(&["c"]);
+            publish(&commit);
+            assert_eq!(readable(), before, "{case}, then indexed again");
+        }
+    }
+
+    // A whole read that is refused: content waits for the one that replaces it, and the
+    // list ends with the read after that content.
+    configure(Some("grp:allow"));
+    content(&["a", "b"]);
+    publish(&commit);
+    configure(None);
+    grant(100, &[&["a"]], None);
+    let refused = permission_envelopes(&worker).await.pop().unwrap();
+    age(&worker, &refused.envelope_id, 4).await;
+    publish(&commit);
+    assert!(resolved(&commit, &refused.envelope_id).await.1);
+    configure(Some("grp:allow"));
+    content(&["c"]);
+    configure(None);
+    for (epoch, expected) in [(101, all), (102, [false, true, true])] {
+        grant(epoch, &[&["b", "c"]], None);
+        publish(&commit);
+        assert_eq!(readable(), expected, "{epoch} after a refused read");
+    }
+
+    configure(Some("grp:allow"));
+    let epoch = content(&["a", "b", "c"]);
+    publish(&commit);
+    assert_eq!(readable(), all);
+    configure(None);
+    grant(epoch, &[&["a"]], None);
+    for end in [
+        &["retire", "incremental"][..],
+        &["purge", "incremental", "--confirm"],
+    ] {
+        command(&commit, &[&["writer", "source"], end].concat());
+        publish(&commit);
+        assert_eq!(readable(), none, "{end:?}");
+    }
+}

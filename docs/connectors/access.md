@@ -43,7 +43,7 @@ to everybody on the list. It never asks the source who else may open a document.
 - **Do not forget the restart.** A running service reads the file only when it starts.
 - **To stop serving the source, [retire or purge
   it](../blocked-sources.md#retiring-and-purging-sources).** Deleting its block from the
-  file is not enough: people go on reading what is indexed.
+  file is not enough: the last published `readers` go on reading what is indexed.
 
 `usr:` and `grp:` names are [reader tokens](../identity.md#reader-tokens).
 

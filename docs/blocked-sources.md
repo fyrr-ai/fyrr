@@ -22,7 +22,7 @@
 | | Retire | Purge | Only delete the block |
 | --- | --- | --- | --- |
 | Command | `fyrr writer source retire SOURCE_ID` | `fyrr writer source purge SOURCE_ID --confirm` | None |
-| Readers | Lose the source at their next version check | Lose the source at their next version check | **Can keep reading it** |
+| Readers | Lose the source at their next version check | Lose the source at their next version check | **The last published readers of a `fixed` source keep reading it** |
 | Stored data | Stays | Deleted | Stays |
 | Can you undo it? | No | No | Yes, put the block back |
 | Use it when | You must end access at once | You want the data gone, change `permissions`, or recover a blocked source | Never on its own |
@@ -75,16 +75,19 @@ that takes. No reader is served the source from them. A copy you made earlier wi
 
 Without its block, a source is no longer synced, but it is not retired either:
 
-- **With `permissions = "fixed"`**, the documents stay in the index and people go on reading
-  them. Retire or purge the source before you delete its block.
+- **With `permissions = "fixed"`**, the documents stay in the index, and the last published
+  `readers` go on reading them. Nobody else can. Retire or purge the source before you
+  delete its block.
 - **With `permissions = "sync"`**, the stored rights stop granting access at the next
   commit that applies the configuration, or when a changed directory is published. A
   directory sync that finds no change leaves the published rights in effect. If you put the
   block back, the stored rights apply again until the next permissions and members reads
   replace them.
 
-The same holds when you switch a source from `sync` to `fixed`. Do not change the mode of a
-source: purge it and add it under a new `id`. If `fyrr writer status` warns
+Do not change the mode of a source: purge it and add it under a new `id`. From `sync` to
+`fixed`, the stored rights stop granting access in the same way, and `readers` applies. From
+`fixed` to `sync`, the last published `readers` apply until a complete permissions read is
+committed. After that, nobody reads a document that the read does not name. If `fyrr writer status` warns
 `unsynced_source_inputs`, a `sync` source was removed or switched without being retired.
 Check the sources in `unsynced_sources` ([sources](configuration.md#sources)).
 

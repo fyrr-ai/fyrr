@@ -342,5 +342,5 @@ branch = "main"
 | Stop serving the source | [Retire or purge it](blocked-sources.md#retiring-and-purging-sources), then delete its `[[sources]]` block |
 
 **Do not just delete the `[[sources]]` block of a source that people must no longer
-read.** Its documents stay in the index. With `fixed`, people go on
+read.** Its documents stay in the index. With `fixed`, the last published `readers` go on
 reading them ([why](blocked-sources.md#why-deleting-the-block-is-not-enough)).

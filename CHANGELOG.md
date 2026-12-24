@@ -54,6 +54,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   characters, such as a space, as a path that DuckDB can open.
 - The help of `writer namespace copy` says what the file in `--to-config` is
   used for.
+- A `fixed` source whose `[[sources]]` block is deleted keeps the `readers` that
+  were published last. A source switched from `fixed` to `sync` keeps them until
+  a complete permissions read is committed. From then on a document that the
+  read does not name is readable by nobody.
 
 ### Added
 
