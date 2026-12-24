@@ -117,7 +117,7 @@ configs:
           from fyrr_connectors.local_files import _compile_excludes
 
           scope = tomllib.loads(template)["sources"][0]["scope"]
-          excludes = _compile_excludes(scope["exclude"])
+          excludes = _compile_excludes(scope.get("exclude", []))
           root = Path("/notes")
           fix = ("Grant read and directory traversal access to the host UID mapped to "
                  "container UID 10001, or choose another FYRR_NOTES.")
@@ -176,12 +176,38 @@ configs:
               urlopen("http://embeddings:8080/health", timeout=2).close()
           except (OSError, HTTPException) as error:
               sys.exit(f"Health check failed: {error}")
-          # Probe the index once per start, without embedding a query every five seconds.
+          # List one hit over MCP without queuing a query behind the import's embeddings.
           if not ready.exists():
-              result = subprocess.check_output(
-                  ["fyrr", "reader", "search", "notes", "--limit", "1", "--output", "metadata"]
-              )
-              if not json.loads(result)["hits"]:
+              try:
+                  with subprocess.Popen(
+                      ["fyrr", "reader", "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                      text=True,
+                  ) as reader:
+                      def send(method, **fields):
+                          request = {"jsonrpc": "2.0", "method": method, **fields}
+                          print(json.dumps(request), file=reader.stdin, flush=True)
+
+                      def result(request_id):
+                          for line in reader.stdout:
+                              reply = json.loads(line)
+                              if reply.get("id") == request_id:
+                                  return reply.get("result", {})
+                          sys.exit(f"{folder}: waiting for the first publication")
+
+                      send("initialize", id=1, params={
+                          "protocolVersion": "2025-11-25", "capabilities": {},
+                          "clientInfo": {"name": "cache", "version": "1"},
+                      })
+                      result(1)
+                      send("notifications/initialized")
+                      send("tools/call", id=2, params={
+                          "name": "search", "arguments": {"order": "updated_at", "limit": 1},
+                      })
+                      page = result(2)
+              except (OSError, ValueError) as error:
+                  sys.exit(f"Reader check failed: {error}")
+              # Compact MCP results number hits from one.
+              if not any(item.get("text", "").startswith("[1] ") for item in page.get("content", [])):
                   sys.exit(f"{folder}: no searchable notes yet")
               ready.touch()
           print("ready")

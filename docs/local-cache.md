@@ -155,11 +155,12 @@ matching files and subfolders. It cannot count what is inside a closed directory
 On Linux, container UID 10001 can map to a different host UID, especially with
 rootless Docker. Read the mapping from the check container and grant that host
 UID read and directory traversal access. Replace `$HOME/notes` with your folder.
+If `setfacl` is missing, install the `acl` package.
 
 ```sh
 host_uid=$(docker compose run --rm --no-deps --entrypoint cat check /proc/self/uid_map |
   awk '$1 <= 10001 && 10001 < $1 + $3 {print $2 + 10001 - $1}')
-test -n "$host_uid" && setfacl -R -m "u:$host_uid:rX" -m "d:u:$host_uid:rX" "$HOME/notes"
+test -n "$host_uid" && setfacl -R -m "u:${host_uid}:rX" -m "d:u:${host_uid}:rX" "$HOME/notes"
 ```
 
 On Docker Desktop, make sure Docker can share the folder. Run
