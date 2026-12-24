@@ -147,7 +147,6 @@ def test_verified_personal_pages(
         ({"profiles": [ada, {**bob, "user_id": ada["user_id"]}]}, "duplicate user ID"),
         ({"profiles": [ada, {**bob, "token": ada["token"]}]}, "dedicated token"),
         ({"profiles": [{**ada, "token": remote.settings["token"]}]}, "dedicated token"),
-        ({"api_endpoint": "http://example.org"}, "HTTPS origin"),
     ):
         with pytest.raises(ConfigError, match=error):
             Settings.parse({**remote.settings, **overrides})

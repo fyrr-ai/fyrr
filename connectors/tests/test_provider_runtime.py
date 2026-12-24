@@ -2,6 +2,7 @@
 provider test kit."""
 
 import json
+import re
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -18,11 +19,14 @@ from fyrr_connectors import (
     SourceGroup,
     SourceUser,
     SyncKind,
+    bundled,
     document_changes,
     provider_info,
     runtime,
     testkit,
 )
+from fyrr_connectors._snapshot_http import client
+from fyrr_connectors.config import ConfigError
 from fyrr_connectors.validate import MAX_READERS
 
 SENTINEL = "SENTINEL-rt-0b52"
@@ -316,6 +320,41 @@ def test_bundled_lazy_metadata_matches_the_real_connector_contract(provider):
         revision_orders=info["revision_orders"],
     )
     assert info == real
+
+
+def test_no_connector_sends_a_credential_to_another_machine_unencrypted() -> None:
+    jira = {
+        "site_url": "https://example.atlassian.net",
+        "cloud_id": "11111111-2222-4333-8444-555555555555",
+        "api_token": {"env": "FYRR_TEST_JIRA"},
+    }
+    without = []
+    for name in BUNDLED:
+        settings = runtime.connector_class(getattr(bundled, name.replace("-", "_"))()).Settings
+        field = settings.json_schema()["properties"].get("api_endpoint")
+        if field is None:
+            without.append(name)
+            continue
+        for origin, allowed in (
+            ("https://example.org", True),
+            ("http://127.0.0.1:8080", True),
+            ("http://example.org", False),
+            ("http://127.0.0.1.example.org", False),
+            ("http://127.0.0.1:80@example.org", False),
+            ("http://10.0.0.1:8080", False),
+        ):
+            if name == "jira":  # Checks its origins itself: they may end with a slash.
+                try:
+                    settings.parse({**jira, "api_endpoint": origin})
+                    accepted = True
+                except ConfigError:
+                    accepted = False
+            else:
+                accepted = re.search(field["pattern"], origin) is not None
+            assert accepted is allowed, (name, origin)
+    assert without == ["imap", "local-files", "postgresql", "smb"]
+    with pytest.raises(ValueError, match="invalid_api_endpoint"), client("http://example.org", {}):
+        pass
 
 
 def test_local_files_grants_every_configured_reader(tmp_path) -> None:

@@ -26,6 +26,12 @@ from typing import (
 )
 
 ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+#: The pattern of a service's origin: HTTPS, or HTTP on this machine for a test server. A
+#: credential never travels to another machine unencrypted.
+ORIGIN = (
+    r"^(?:https://[^/?#@\\\s\x00-\x1f\x7f]+"
+    r"|http://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?)$"
+)
 #: Schema keyword marking a secret property.
 SECRET_MARK = "x-fyrr-secret"
 SECRET_IN_FILE = 'secrets are never stored in the config file; write { env = "VAR_NAME" } instead'

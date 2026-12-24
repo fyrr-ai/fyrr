@@ -1,7 +1,7 @@
 """Credentials and scope for Google Calendar."""
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class AccessToken(Principal):
@@ -16,7 +16,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Trusted Google Calendar API origin without the version path",
         default="https://www.googleapis.com",
-        pattern=r"^https?://[^/?#@\\\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

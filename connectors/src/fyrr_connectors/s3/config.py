@@ -4,7 +4,7 @@ import re
 
 from .._files import FileScope
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 _REGION = r"^[a-z0-9][a-z0-9-]{0,62}$"
 _BUCKET = r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
@@ -25,7 +25,7 @@ class Settings(ConfigModel):
     api_endpoint: str | None = setting(
         description="Trusted path-style S3 origin, defaults to the regional AWS endpoint",
         default=None,
-        pattern=r"^https?://[^/?#@\\\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

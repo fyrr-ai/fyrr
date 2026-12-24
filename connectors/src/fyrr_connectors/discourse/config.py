@@ -1,12 +1,12 @@
 """One forum and an explicit set of public topics."""
 
-from ..config import ConfigError, ConfigModel, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, setting
 
 
 class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Discourse origin, e.g. https://meta.discourse.org",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
 

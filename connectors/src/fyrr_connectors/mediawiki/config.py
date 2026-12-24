@@ -1,12 +1,12 @@
 """One wiki and an explicit set of public pages."""
 
-from ..config import ConfigError, ConfigModel, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, setting
 
 
 class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Wiki origin, e.g. https://en.wikipedia.org",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
     script_path: str = setting(
         description="Directory containing api.php and index.php, empty for the site root",

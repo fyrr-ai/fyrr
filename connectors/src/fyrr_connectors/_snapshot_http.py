@@ -1,9 +1,10 @@
 """HTTP transport for scan-based providers."""
 
+import re
 from contextlib import contextmanager
-from urllib.parse import urlsplit
 
 from . import _http
+from .config import ORIGIN
 
 
 @contextmanager
@@ -12,19 +13,7 @@ def client(origin, headers, *, quota=None):
     request waits for it. A permissions run that waits for one reader would hold up the
     revocations of the others."""
     origin = origin.rstrip("/")
-    url = urlsplit(origin)
-    if (
-        not url.hostname
-        or url.username is not None
-        or url.path
-        or url.query
-        or url.fragment
-        or "\\" in origin
-        or not (
-            url.scheme == "https"
-            or (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1"))
-        )
-    ):
+    if not re.fullmatch(ORIGIN, origin):
         raise ValueError("invalid_api_endpoint")
     with _http.session(headers) as session:
         # Keep proxy and CA settings, but never let .netrc supply or replace credentials.

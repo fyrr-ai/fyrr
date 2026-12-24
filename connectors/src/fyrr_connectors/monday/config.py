@@ -3,7 +3,7 @@
 import re
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Profile(Principal):
@@ -16,7 +16,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="monday.com API origin or trusted test origin",
         default="https://api.monday.com",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

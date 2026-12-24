@@ -1,7 +1,7 @@
 """Common settings for Atlassian Data Center deployments."""
 
 from ._profiles import Principal, profiles
-from .config import ConfigError, ConfigModel, Secret, secret, setting
+from .config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class ApiToken(Principal):
@@ -12,7 +12,7 @@ class Settings(ConfigModel):
     profiles: list[ApiToken] = profiles()
     api_endpoint: str = setting(
         description="Trusted HTTPS origin of the Data Center deployment",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
     api_token: Secret = secret(description="Personal access token for a read-only service account")
     context_path: str = setting(

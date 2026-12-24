@@ -3,7 +3,7 @@
 import re
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
@@ -18,7 +18,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Linear API origin, or a trusted proxy or test server",
         default="https://api.linear.app",
-        pattern="^https?://[^/?#@]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

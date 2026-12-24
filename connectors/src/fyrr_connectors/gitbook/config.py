@@ -1,7 +1,7 @@
 """Credentials and one explicit GitBook space."""
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 ENTITY_ID = "^[a-zA-Z0-9_-]+$"
 
@@ -16,7 +16,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="GitBook API origin without the /v1 path",
         default="https://api.gitbook.com",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

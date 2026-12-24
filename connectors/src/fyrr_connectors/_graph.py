@@ -4,7 +4,7 @@ import re
 from collections.abc import Iterator
 from urllib.parse import unquote, urlsplit
 
-from .config import ConfigModel, Secret, secret, setting
+from .config import ORIGIN, ConfigModel, Secret, secret, setting
 
 _ODATA_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9]*)\('((?:[^']|'')+)'\)$")
 
@@ -26,7 +26,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Trusted Microsoft Graph origin without the version path",
         default="https://graph.microsoft.com",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def headers(self) -> dict[str, str]:

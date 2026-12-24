@@ -1,6 +1,6 @@
 """Confluence Cloud tenant and explicit space IDs."""
 
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 from ..jira.members import account_id
 
 
@@ -17,7 +17,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Cloud gateway, trusted proxy or loopback test origin",
         default="https://api.atlassian.com",
-        pattern=r"^https?://[^/?#]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

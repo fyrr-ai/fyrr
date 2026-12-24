@@ -1,7 +1,7 @@
 """Credentials and one explicit Coda document."""
 
 from .._profiles import Principal, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class ApiToken(Principal):
@@ -14,7 +14,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Coda API origin without the /apis/v1 path",
         default="https://coda.io",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

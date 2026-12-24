@@ -1,7 +1,7 @@
 """One ClickUp List per source."""
 
 from .._profiles import Token, profiles
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Settings(ConfigModel):
@@ -10,7 +10,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="ClickUp API origin, or a trusted proxy or test server",
         default="https://api.clickup.com",
-        pattern="^https?://[^/?#@]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):

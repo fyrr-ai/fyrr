@@ -1,7 +1,7 @@
 """Published articles from one Intercom Help Center collection."""
 
 from .._profiles import Principal
-from ..config import ConfigError, ConfigModel, Secret, secret, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Settings(ConfigModel):
@@ -14,7 +14,7 @@ class Settings(ConfigModel):
     api_endpoint: str = setting(
         description="Regional Intercom API origin or trusted test origin",
         default="https://api.intercom.io",
-        pattern=r"^https?://[^/?#@\s]+$",
+        pattern=ORIGIN,
     )
 
     def __post_init__(self):
