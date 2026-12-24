@@ -181,7 +181,7 @@ impl Generation {
 #[derive(Clone, Debug)]
 pub(crate) struct Providers {
     pub(crate) reranker: Option<Arc<crate::provider::rerank::Reranker>>,
-    pub(crate) query_embeddings: Arc<embedding::QueryEmbeddings>,
+    pub(crate) query_embeddings: Option<Arc<embedding::QueryEmbeddings>>,
 }
 
 /// Opened once per publication and shared across warm upgrades.

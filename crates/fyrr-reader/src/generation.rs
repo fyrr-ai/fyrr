@@ -404,7 +404,7 @@ impl PreparationReservation {
     fn extra_bytes(manifest: &ContentManifest, rows: u64) -> u64 {
         let settings = &manifest.settings;
         let vector =
-            u64::from(settings.embedding.dimensions) * settings.namespace.dense_element.bytes();
+            u64::from(settings.vector_dimensions()) * settings.namespace.dense_element.bytes();
         Self::copy_bytes(manifest, rows)
             .saturating_add(vector.saturating_mul(crate::retrieval::RESCORED_ROWS))
             .saturating_add(EXTRA_COPY_BYTES)
@@ -494,7 +494,7 @@ impl PreparationReservation {
         // Bound variable partition scratch by the encoded index input and add
         // fixed scratch per vector UUID before opening any of those roots.
         let cpus = lance_core::utils::tokio::get_num_compute_intensive_cpus() as u64;
-        let dim = u64::from(manifest.settings.embedding.dimensions);
+        let dim = u64::from(manifest.settings.vector_dimensions());
         let padded_dim = dim.div_ceil(64) * 64;
         let roots = manifest
             .indexes

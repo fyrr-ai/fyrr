@@ -473,7 +473,7 @@ class NamespaceSettings(TypedDict):
     created; every reader and writer afterwards takes them from the namespace's
     policy artifact, which each content manifest pins.
     """
-    embedding: EmbeddingIdentity
+    embedding: EmbeddingIdentity | None
     rerank: NotRequired[RerankSettings | None]
     retrieval: RetrievalConfig
     """Fusion weight and output bounds."""

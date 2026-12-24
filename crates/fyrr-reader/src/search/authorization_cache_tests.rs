@@ -2034,8 +2034,8 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     .unwrap();
     // The profile is unchanged. Reuse its query cache, never its admission.
     assert!(Arc::ptr_eq(
-        &new.providers().query_embeddings,
-        &old.providers().query_embeddings
+        new.providers().query_embeddings.as_ref().unwrap(),
+        old.providers().query_embeddings.as_ref().unwrap()
     ));
     // The new generation reads its head through the backend it was given.
     assert!(Arc::ptr_eq(

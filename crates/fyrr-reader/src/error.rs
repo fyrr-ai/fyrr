@@ -62,6 +62,7 @@ errors! {
     IndexRowsInvalid => ("index_rows_invalid", StorageUnavailable),
     InvalidArgument => ("invalid_argument", InvalidArgument),
     MirrorCapacityExhausted => ("mirror_capacity_exhausted", StorageUnavailable),
+    NamespaceHasNoVectors => ("namespace_has_no_vectors", InvalidArgument),
     NamespaceLayoutOld => ("namespace_layout_old", StorageUnavailable),
     PartitionMapUnavailable => ("partition_map_unavailable", StorageUnavailable),
     PreparationBudgetExhausted => ("preparation_budget_exhausted", StorageUnavailable),
@@ -123,6 +124,15 @@ impl std::fmt::Display for ReaderError {
 }
 impl std::error::Error for ReaderError {}
 impl ReaderError {
+    pub(crate) const fn tool_message(self) -> &'static str {
+        match self {
+            Self::NamespaceHasNoVectors => {
+                "this namespace has no vectors; search with words instead"
+            }
+            _ => self.mcp_code().meaning(),
+        }
+    }
+
     /// Logs a failure that a client is answered under another code: the closed
     /// set of `mcp_code` does not tell a storage blip from a fault that no
     /// retry fixes, so the operator gets the fixed name of this one beside it.

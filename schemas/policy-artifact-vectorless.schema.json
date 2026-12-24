@@ -1,0 +1,568 @@
+{
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "$ref": "#/$defs/SchemaVersion",
+      "pattern": "^6[.]"
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "generation": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "settings": {
+      "$ref": "#/$defs/NamespaceSettings",
+      "description": "Fixed for the life of the namespace but its attributes and their\nindexes, which only grow and change by a schema request."
+    },
+    "fixed_grants": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "description": "Source-wide fixed grants: the hashed reader tokens of every source with\n`permissions = \"fixed\"`. Rows of other sources carry their own readers."
+    },
+    "row_acl_sequence": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Old pins predating a row-ACL change cannot authorize with their old rows."
+    },
+    "retired_sources": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/RetiredSource"
+      },
+      "description": "Retired sources: readers deny them at once and the committer\nrejects their envelopes. An entry is never removed."
+    },
+    "read_only": {
+      "type": "boolean",
+      "description": "The namespace is frozen: API writes and connector syncs are refused\nwhile it stays readable. An envelope that was prepared before the\nswitch is still committed."
+    }
+  },
+  "required": [
+    "schema_version",
+    "namespace",
+    "generation",
+    "settings",
+    "fixed_grants"
+  ],
+  "description": "Immutable policy generation used by the reader's admission path.",
+  "title": "PolicyArtifact",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "SchemaVersion": {
+      "description": "Contract schema version `<major>.<minor>`. Readers accept any minor of their major and reject other majors.",
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])\\.(?:0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])(?![\\s\\S])"
+    },
+    "NamespaceSettings": {
+      "type": "object",
+      "properties": {
+        "embedding": {
+          "type": "null"
+        },
+        "rerank": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RerankSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retrieval": {
+          "$ref": "#/$defs/RetrievalConfig",
+          "description": "Fusion weight and output bounds.",
+          "default": {
+            "dense_weight": 0.5,
+            "source_cap": 2,
+            "max_documents": 75
+          },
+          "required": [
+            "dense_weight",
+            "source_cap",
+            "max_documents"
+          ]
+        },
+        "fts_positions": {
+          "type": "boolean",
+          "description": "Token positions in the `searchable_text` index; a `phrase` condition needs them.",
+          "default": false
+        },
+        "analyzer": {
+          "$ref": "#/$defs/Analyzer",
+          "description": "How the full-text index of `searchable_text` cuts a text into terms: the\ntokenizer, the language, the stop words and the other settings of an\nattribute's analyzer. The index, the highlights and the excerpts of a hit\nall use it. Absent: the `simple` tokenizer, lowercase, tokens under 40 bytes,\nno stemming, stop words or folding. Fixed when the namespace is created.",
+          "default": {
+            "tokenizer": "simple",
+            "ascii_folding": false,
+            "max_token_length": 40,
+            "ngram_min_length": 3,
+            "ngram_max_length": 3,
+            "prefix_only": false
+          },
+          "required": [
+            "tokenizer",
+            "ascii_folding",
+            "max_token_length",
+            "ngram_min_length",
+            "ngram_max_length",
+            "prefix_only"
+          ]
+        },
+        "dense_rq_bits": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 1,
+          "maximum": 9,
+          "description": "RaBitQ bits per dimension of the dense vector index.",
+          "default": 1
+        },
+        "dense_partition_rows": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 32,
+          "description": "Target rows per partition of the dense vector index.",
+          "maximum": 4096,
+          "default": 550
+        },
+        "dense_metric": {
+          "$ref": "#/$defs/DenseMetric",
+          "description": "The distance the dense index and the rescoring measure, fixed for the\nlife of the namespace: `cosine`, `squared_l2` or `dot`.",
+          "default": "cosine"
+        },
+        "dense_element": {
+          "$ref": "#/$defs/DenseElement",
+          "description": "The element type the vectors are stored in, fixed for the life of the\nnamespace: `f16` or `f32`.",
+          "default": "f16"
+        },
+        "attributes": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/AttributeType"
+          },
+          "description": "Typed attributes declared for a new namespace: name to `string`, `int`,\n`float`, `bool` or `datetime`. Each is a nullable column with its own\nindex. A request that changes the schema adds attributes and never\nchanges or removes one."
+        },
+        "attribute_indexes": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/AttributeIndex"
+          },
+          "description": "The attributes whose indexes differ from the default (the scalar index\nof the attribute's type): `index = false` leaves the attribute to a scan\nof the table, `full_text` and `ngram` add a text index to a `string`\n(`full_text` also to an array of strings, one document per element),\nand `analyzer` sets how the full-text index cuts a text into terms. An\nindex switched on is built by the next maintenance."
+        },
+        "vectors": {
+          "type": "object",
+          "maxProperties": 0
+        },
+        "write_api": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WriteApiSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present: the writer serves `POST /v1/namespaces/{namespace}/documents`,\nand a namespace created from this file or through that route takes its\ndocuments only from the API (no `[[sources]]`). The keys are the\ndefaults of a new namespace; an existing one keeps its own."
+        }
+      },
+      "required": [
+        "embedding",
+        "retrieval",
+        "fts_positions",
+        "analyzer",
+        "dense_rq_bits",
+        "dense_partition_rows",
+        "dense_metric",
+        "dense_element"
+      ],
+      "description": "The index and retrieval settings a namespace is created with and keeps for\nits life. The process configuration only supplies them when the namespace is\ncreated; every reader and writer afterwards takes them from the namespace's\npolicy artifact, which each content manifest pins."
+    },
+    "RerankSettings": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "candidates": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1,
+          "description": "Authorized composed documents to rerank before the request limit.",
+          "maximum": 75
+        },
+        "weight": {
+          "type": "number",
+          "format": "double",
+          "description": "Logistic population-z score blend; 1 uses raw reranker order, 0 fusion order.",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "text_chars": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 200,
+          "description": "Optional per-candidate text bound in characters: send the window with the\nmost distinct query terms instead of the whole record. Absent sends the\nwhole record.",
+          "maximum": 32768
+        }
+      },
+      "required": [
+        "model",
+        "candidates",
+        "weight"
+      ],
+      "description": "What of a reranker decides results: recorded in the namespace when it is\ncreated. The endpoint, credential, spend caps and deadline stay process\nconfiguration ([`RerankConfig`])."
+    },
+    "RetrievalConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dense_weight": {
+          "type": "number",
+          "format": "double",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5
+        },
+        "source_cap": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Soft cap of documents per source; zero disables it.",
+          "maximum": 75,
+          "default": 2
+        },
+        "max_documents": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1,
+          "description": "Total unique documents in a multi-query response.",
+          "maximum": 320,
+          "default": 75
+        },
+        "fusion": {
+          "$ref": "#/$defs/HybridFusion",
+          "description": "How hybrid search combines the dense and lexical lanes of one query."
+        },
+        "rrf_rank_constant": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "description": "Rank constant `k` for hybrid reciprocal rank fusion; default 60."
+        }
+      },
+      "description": "Retrieval policy bound into each publication's ranking identity."
+    },
+    "HybridFusion": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "l2",
+          "description": "Unit-L2 normalized weighted sum (with sigmoid fallback when the dense\nlane has fewer than 75 candidates)."
+        },
+        {
+          "type": "string",
+          "const": "rrf",
+          "description": "Reciprocal rank fusion, scaled into `(0, 1]` by `(k + 1) / (k + rank)`\nand weighted by `dense_weight`."
+        }
+      ],
+      "description": "How hybrid search combines the dense and lexical lanes of one query."
+    },
+    "Analyzer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tokenizer": {
+          "$ref": "#/$defs/Tokenizer",
+          "default": "simple"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Language"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Stems the terms and removes the stop words of the language. Absent: no\nstemming, and no stop words but `stop_words`."
+        },
+        "stop_words": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "The stop words to remove instead of the language's: compared with a term\nafter it is lowercased and stemmed."
+        },
+        "ascii_folding": {
+          "type": "boolean",
+          "default": false
+        },
+        "max_token_length": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "description": "Tokens of this many UTF-8 bytes or more are dropped: a token is kept when it is\nshorter than this.",
+          "maximum": 1024,
+          "default": 40
+        },
+        "ngram_min_length": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "description": "Only with the `ngram` tokenizer.",
+          "maximum": 16,
+          "default": 3
+        },
+        "ngram_max_length": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "description": "Only with the `ngram` tokenizer; not below `ngram_min_length`.",
+          "maximum": 16,
+          "default": 3
+        },
+        "prefix_only": {
+          "type": "boolean",
+          "description": "Only with the `ngram` tokenizer: only the n-grams that start a token.",
+          "default": false
+        }
+      },
+      "description": "The settings of a full-text index that decide which terms a text yields.\nA text is lowercased always. Changing them on an attribute changes its index,\nwhich the writer's maintenance rebuilds while the old one keeps serving; the\nanalyzer of `searchable_text` is fixed when the namespace is created."
+    },
+    "Tokenizer": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "simple",
+          "description": "Runs of letters and digits: a text in Chinese, Japanese or Korean is one\ntoken per run of such characters."
+        },
+        {
+          "type": "string",
+          "const": "whitespace",
+          "description": "Runs of characters that are not white space."
+        },
+        {
+          "type": "string",
+          "const": "unicode",
+          "description": "Unicode word segmentation, which finds the words of a text in Chinese or\nJapanese by a dictionary."
+        },
+        {
+          "type": "string",
+          "const": "ngram",
+          "description": "Every substring of a token between `ngram_min_length` and\n`ngram_max_length` characters, or only the ones that start it."
+        }
+      ],
+      "description": "The way a text is cut into tokens."
+    },
+    "Language": {
+      "type": "string",
+      "enum": [
+        "arabic",
+        "danish",
+        "dutch",
+        "english",
+        "finnish",
+        "french",
+        "german",
+        "greek",
+        "hungarian",
+        "italian",
+        "norwegian",
+        "portuguese",
+        "romanian",
+        "russian",
+        "spanish",
+        "swedish",
+        "tamil",
+        "turkish"
+      ],
+      "description": "A language with a stemmer and a stop-word list."
+    },
+    "DenseMetric": {
+      "type": "string",
+      "enum": [
+        "cosine",
+        "squared_l2",
+        "dot"
+      ],
+      "description": "The distance of the dense index. Lance's IVF_RQ index supports all three on\n16-bit and 32-bit float vectors. Its `_distance` is lower for a nearer row:\n`cosine` is one minus the cosine similarity, `squared_l2` the squared\nEuclidean distance and `dot` one minus the dot product."
+    },
+    "DenseElement": {
+      "type": "string",
+      "enum": [
+        "f16",
+        "f32"
+      ],
+      "description": "The element type of a stored vector. A 16-bit float halves the vector\ncolumn; a 32-bit one keeps the numbers the caller sent."
+    },
+    "AttributeType": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "string",
+            "bool"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "int",
+          "description": "64-bit signed integer."
+        },
+        {
+          "type": "string",
+          "const": "float",
+          "description": "64-bit float."
+        },
+        {
+          "type": "string",
+          "const": "datetime",
+          "description": "An RFC 3339 string in requests, stored as UTC microseconds."
+        },
+        {
+          "type": "string",
+          "const": "uint",
+          "description": "64-bit unsigned integer."
+        },
+        {
+          "type": "string",
+          "const": "uuid",
+          "description": "A UUID as 8-4-4-4-12 hexadecimal digits in requests, stored in 16 bytes."
+        },
+        {
+          "type": "string",
+          "const": "bytes",
+          "description": "Base64 in requests. Stored, never filtered, sorted or indexed."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "array": {
+              "$ref": "#/$defs/ElementType"
+            }
+          },
+          "required": [
+            "array"
+          ],
+          "additionalProperties": false,
+          "description": "A list of values of one scalar type, written `{\"array\": \"string\"}`."
+        }
+      ],
+      "description": "The type of an attribute."
+    },
+    "ElementType": {
+      "type": "string",
+      "enum": [
+        "string",
+        "int",
+        "float",
+        "bool",
+        "datetime",
+        "uint",
+        "uuid"
+      ],
+      "description": "The type of the elements of an array: every scalar type but `bytes`."
+    },
+    "AttributeIndex": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "index": {
+          "$ref": "#/$defs/FilterIndex",
+          "default": true
+        },
+        "full_text": {
+          "type": "boolean",
+          "default": false
+        },
+        "ngram": {
+          "type": "boolean",
+          "default": false
+        },
+        "analyzer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Analyzer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "The indexes an attribute has: the scalar one unless it says otherwise, and a\nfull-text or an n-gram index when it asks for one. An attribute without an\nindex is still filtered and sorted: by a scan of the table. The settings of\nthe analyzer belong to the full-text index: without one they are kept and not\nused. An index without an analyzer takes the namespace's text analyzer settings."
+    },
+    "FilterIndex": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/StringIndex"
+        }
+      ],
+      "description": "Choose automatically with `true`, scan with `false`, or pin a string index."
+    },
+    "StringIndex": {
+      "type": "string",
+      "enum": [
+        "bitmap",
+        "btree"
+      ]
+    },
+    "WriteApiSettings": {
+      "type": "object",
+      "properties": {
+        "text_attribute": {
+          "type": "string",
+          "description": "The key of a row that holds its text: embedded, full-text indexed and\nreturned as the content of the record. It is not a typed attribute and\nnot one of `attributes`.",
+          "default": "text"
+        },
+        "open": {
+          "type": "boolean",
+          "description": "`false`: a row is readable by the reader tokens it names, and a row\nthat names none by nobody. `true`: every authenticated subject of the\ndeployment reads every row, and a write that names readers is refused.",
+          "default": false
+        }
+      },
+      "description": "How a namespace written through the HTTP API stores and shows its rows. Fixed\nfor the life of the namespace."
+    },
+    "RetiredSource": {
+      "type": "object",
+      "properties": {
+        "retired_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "purged_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "retired_at"
+      ],
+      "description": "When a source was retired and, once its data was removed, purged."
+    }
+  },
+  "x-fyrr-contract": "policy-artifact",
+  "x-fyrr-schema-version": "6.0"
+}

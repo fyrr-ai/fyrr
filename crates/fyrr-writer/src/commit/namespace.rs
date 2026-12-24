@@ -112,8 +112,11 @@ async fn create_new(
     // The dimension is chosen here and binds the namespace for good, and the
     // dense index cannot be built over any other. Stored settings that predate
     // this check are read as they are.
-    if !u64::from(settings.embedding.dimensions)
-        .is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
+    let profile = settings
+        .embedding
+        .as_ref()
+        .ok_or(WriterError::SettingsInvalid)?;
+    if !u64::from(profile.dimensions).is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
         || takes_row_key(&settings)
     {
         return Err(WriterError::SettingsInvalid);
@@ -2461,7 +2464,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let mut other = settings;
-        other.embedding.dimensions = 256;
+        other.embedding.as_mut().unwrap().dimensions = 256;
         assert_eq!(
             create_in(&config, mem.as_ref(), &ns, other)
                 .await

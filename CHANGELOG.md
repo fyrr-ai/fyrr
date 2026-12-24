@@ -7,6 +7,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- Readers can serve keyword-only namespaces (manifest 7.0, policy 6.0) without an embedding service. Namespaces with vectors keep their existing formats.
+
 ### Changed
 
 - `reader search` lists hits on a terminal and keeps JSON for pipes and `--json`. Set `RUST_LOG=debug` to see `authorization_cache` counts.

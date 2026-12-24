@@ -47,7 +47,7 @@
 
 ### Go back to an older release
 
-- **Readers** of the older release go on serving what the newer release wrote.
+- **Readers** of the older release keep serving the [namespace formats](#namespace-formats) they support.
 - **Writers** of the older release go on until the newer one has written a
   [metadata file](#refusal-codes) of a newer minor version. After that they fail with
   `newer_release_required`. To write again, put the newer release back.
@@ -85,7 +85,7 @@ the readers they were indexed for.
 
 ### Upgrade across a major
 
-A build reads one major of each metadata file and migrates nothing.
+A build reads the majors it supports for each [namespace format](#namespace-formats) and migrates nothing.
 
 1. [Copy](backup.md#backup-and-copy) the namespace with the release that wrote it, where a
    copy is supported. This is your way back. A newer release refuses to copy a namespace
@@ -239,7 +239,7 @@ Each contract has a version `major.minor`:
 
 | Promised | Described by | Its version |
 | --- | --- | --- |
-| HTTP API | [`schemas/openapi.json`](../schemas/openapi.json) | `info.version`, the same as that of the MCP contract |
+| HTTP API | [`schemas/openapi.json`](../schemas/openapi.json) | `info.version`, 4.2 for the additional namespace format (needs v0.3.0) |
 | MCP tools | [MCP tools](mcp-tools.md), `fixtures/mcp/tools-list.json` | `_meta["fyrr/schema_version"]` of each tool |
 | Configuration file | `schemas/config.schema.json` | `x-fyrr-schema-version` |
 | Command line | [CLI](cli.md) | None of its own |
@@ -251,6 +251,22 @@ Each contract has a version `major.minor`:
 The *serving head* is the object that names the served publication. The *content manifest*
 describes the files of that publication. [Terms](architecture.md#terms) explains the
 others.
+
+### Namespace formats
+
+Readers from v0.3.0 can open two formats. Existing namespaces keep their format and
+need no migration.
+
+| Namespace | Content manifest | Policy | `settings.embedding` |
+| --- | --- | --- | --- |
+| With vectors, including vectors supplied by clients | 6.0 or 6.1 | 5.0 | Embedding profile |
+| Keyword search only (needs v0.3.0) | [7.0](../schemas/content-manifest-vectorless.schema.json) | [6.0](../schemas/policy-artifact-vectorless.schema.json) | Explicit `null` |
+
+A keyword-only publication has no vector column or vector index. Readers of v0.2.0
+and v0.2.1 refuse its manifest with `publication_invalid`. Upgrade all readers before
+serving it. To add vectors later, [create a fresh namespace](#switch-to-a-fresh-namespace)
+and read the sources again. Changing the reader's `[embedding]` section cannot change
+the format of an existing namespace.
 
 ### How long it holds
 

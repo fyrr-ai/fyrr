@@ -26,7 +26,7 @@ pub(crate) fn tool_error(code: ReaderError, member: Option<&Member>) -> CallTool
     if let Some(member) = member {
         let _ = write!(text, ", member={}", member.as_str());
     }
-    let _ = write!(text, "): {}", err.meaning());
+    let _ = write!(text, "): {}", code.tool_message());
     CallToolResult::error(vec![ContentBlock::text(text)])
 }
 

@@ -168,8 +168,8 @@ impl PreparedReader {
     }
 
     /// The columns `fields` returns: the attributes it includes, or every one
-    /// of the namespace but those it excludes. An included name the namespace
-    /// does not declare is invalid; `vector` is always one to name.
+    /// of the namespace but those it excludes. Only a namespace with a
+    /// vector column can return it.
     pub(super) fn returned_columns(&self, fields: Option<&ReturnFields>) -> Result<Vec<String>> {
         let declared = &self.manifest.settings.namespace.attributes;
         match fields {
@@ -179,6 +179,9 @@ impl PreparedReader {
             }) => {
                 let mut columns: Vec<String> = Vec::new();
                 for name in names {
+                    if name == "vector" && self.manifest.settings.embedding.is_none() {
+                        return Err(NamespaceHasNoVectors);
+                    }
                     if name != "vector" && !declared.contains_key(name) {
                         return Err(InvalidArgument);
                     }
@@ -361,7 +364,7 @@ impl PreparedReader {
             // Column data, the owned hit, and its JSON encoding. The vector
             // stays packed in the hit but is written as double precision.
             let value = if name == "vector" {
-                u64::from(settings.embedding.dimensions) * (4 + 4 + 25)
+                u64::from(settings.vector_dimensions()) * (4 + 4 + 25)
             } else {
                 match settings
                     .namespace

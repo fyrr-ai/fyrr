@@ -1041,10 +1041,10 @@ async fn tools_fetch_refuses_unreadable_locator_index_on_storage() {
     );
 }
 
-/// A write-API namespace, with token positions when `positions`, and an HTTP
-/// reader over it. `a` holds `alpha beta` adjacent, `b` reversed, `c` and `e`
-/// apart, and `d` adjacent where the read key may not read it.
-async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
+/// A write-API namespace with token positions when `positions`. `a` holds
+/// `alpha beta` adjacent, `b` reversed, `c` and `e` apart, and `d` adjacent
+/// where the read key may not read it.
+async fn phrase_rows(positions: bool) -> (PathBuf, FixtureRoot, Writer) {
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
     configure(&config, &address, "");
@@ -1054,7 +1054,7 @@ async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
             "[namespace]\nfts_positions = true\n",
             1,
         );
-        std::fs::write(&config, text).unwrap();
+        std::fs::write(&config, text.replace_exactly("grp:allow", "usr:x", 1)).unwrap();
     }
     embed(&root, &["alpha"]);
     let writer = Writer::start(&config, &root, address).await;
@@ -1078,8 +1078,195 @@ async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
             .await,
         (200, json!({"upserted": 5, "deleted": 0}))
     );
+    (config, root, writer)
+}
+
+async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
+    let (config, root, writer) = phrase_rows(positions).await;
     let reader = Reader::start_http(&config, &root).await;
     (root, writer, reader)
+}
+
+/// Build the reader fixture from the same five rows and grants as the phrase
+/// tests. Lance drops the column and its index in a new version.
+#[tokio::test]
+#[ignore = "real reader executables on local storage; scripts/ci"]
+async fn tools_vectorless_publication_on_storage() {
+    use fyrr_core::publication::PolicyArtifact;
+    use object_store::ObjectStoreExt;
+    let (config, root, writer) = phrase_rows(true).await;
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &json!({"deletes":["e"]}))
+            .await
+            .0,
+        200
+    );
+    drop(writer);
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.replace_range(
+        text.find("[embedding]").unwrap()..text.find("[identity]").unwrap(),
+        "",
+    );
+    std::fs::write(&config, text).unwrap();
+    let loaded = fyrr_core::config::load(&config).unwrap().config;
+    let (store, path) = fyrr_storage::namespace_store(&loaded).unwrap();
+    let (mut head, mut manifest) = super::hosts::publication(&config).await;
+    let mut dataset = lance::Dataset::open(&fyrr_storage::dataset_uri(&loaded))
+        .await
+        .unwrap();
+    dataset.drop_columns(&["vector"]).await.unwrap();
+    assert!(dataset.schema().field("vector").is_none());
+    let version = dataset.version().version;
+    let name = dataset.manifest_location().path.filename().unwrap();
+    let relative = format!("_versions/{name}");
+    let object = |key: &str| object_store::path::Path::from(format!("{path}/{key}"));
+    let bytes = store
+        .get(&object(&format!("dataset.lance/{relative}")))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    manifest.files.push(fyrr_core::envelope::FileRef {
+        path: relative,
+        size_bytes: bytes.len() as u64,
+        digest: fyrr_core::pages::digest(&bytes),
+    });
+    manifest.lineage.transactions.truncate(1);
+    manifest.lineage.transactions[0].version = version;
+    manifest.lineage.base_version = version - 1;
+    manifest.lance_version = version;
+    manifest.indexes.retain(|i| i.name != "vector_idx");
+    let policy_path = object(&head.policy.object);
+    let mut policy: PolicyArtifact = fyrr_storage::read_contract(store.as_ref(), &policy_path)
+        .await
+        .unwrap();
+    policy.schema_version = fyrr_core::SchemaVersion::new(6, 0);
+    policy.settings.embedding = None;
+    let policy_bytes = write_contract(&policy);
+    head.policy.digest = fyrr_core::limits::digest(&policy_bytes);
+    manifest.policy = head.policy.clone();
+    manifest.settings.embedding = None;
+    manifest.schema_version = fyrr_core::SchemaVersion::new(7, 0);
+    let content = head.content.as_mut().unwrap();
+    content.lance_version = version;
+    for (key, bytes) in [
+        (policy_path, policy_bytes),
+        (object(&content.manifest), write_contract(&manifest)),
+        (object("head.json"), write_contract(&head)),
+    ] {
+        store.put(&key, bytes.into()).await.unwrap();
+    }
+
+    let cli = super::hosts::command(&config, &["reader", "search", "alpha"]);
+    assert_eq!(cli["metadata"]["degraded"], json!([]));
+    assert_eq!(cli["hits"].as_array().unwrap().len(), 3);
+    let mut client = Mcp::open(&config);
+    client.send(json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}));
+    let tools = client.read();
+    let search = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "search")
+        .unwrap();
+    assert!(
+        search["description"]
+            .as_str()
+            .unwrap()
+            .contains("other words")
+    );
+    let empty = body(client.call(
+        "search",
+        json!({"query":"žluťoučký","filter":{"field":"root_id","op":"eq","value":"d"}}),
+    ));
+    assert_eq!(empty["hits"], json!([]));
+    assert_eq!(empty["metadata"]["degraded"], json!([]));
+    let refused = client.call("search", json!({"vector":[1.0]}));
+    assert!(
+        refused["structuredContent"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no vectors")
+    );
+    let reader = Reader::start_http(&config, &root).await;
+    let url = format!("{}/v1/namespaces/dense-fixture", reader.base);
+    let report = reader
+        .client
+        .get(url)
+        .bearer_auth(secret(super::write_service::ADMIN_KEY));
+    let report: Value = report.send().await.unwrap().json().await.unwrap();
+    assert_eq!(report.pointer("/settings/embedding"), Some(&Value::Null));
+    let key = secret(READ_KEY);
+    let args = json!({"query":"alpha","phrase":{"text":"alpha beta"},"filter":{"field":"root_id","op":"in","value":["a","d"]}});
+    assert_eq!(phrase_search(&reader, args).await.unwrap(), ["a"]);
+    for (tool, args, field) in [
+        (
+            "aggregate",
+            json!({"aggregations":[{"op":"count"}]}),
+            "groups",
+        ),
+        (
+            "fetch",
+            json!({"source_id":"_api","root_id":"a"}),
+            "documents",
+        ),
+    ] {
+        let result = body(client.call(tool, args.clone()));
+        let (status, json) = reader
+            .post(&key, &format!("dense-fixture/{tool}"), &args)
+            .await;
+        assert_eq!(status, 200, "{json}");
+        assert_eq!(result[field], json[field]);
+        if tool == "aggregate" {
+            assert_eq!(result[field][0]["values"][0], 3);
+        } else {
+            assert_eq!(result[field][0]["root_id"], "a");
+        }
+    }
+    for args in [
+        json!({"query":"alpha","retrieval":"vector"}),
+        json!({"query":"alpha","exact":true}),
+        json!({"sub_queries":[{"vector":[1.0],"limit":1}]}),
+        json!({"query":"alpha","fields":{"include":["vector"]}}),
+    ] {
+        assert_eq!(
+            reader.post(&key, "dense-fixture/query", &args).await,
+            (400, json!({"error":"namespace_has_no_vectors"})),
+            "{args}"
+        );
+    }
+    // A policy-only withdrawal takes effect on the next strong read.
+    policy.retired_sources.insert(
+        "_api".into(),
+        fyrr_core::publication::RetiredSource {
+            retired_at: fyrr_core::clock::now(),
+            purged_at: None,
+        },
+    );
+    policy.generation += 1;
+    let bytes = write_contract(&policy);
+    head.policy.generation = policy.generation;
+    head.policy.object = "policy/withdrawn.json".into();
+    head.policy.digest = fyrr_core::limits::digest(&bytes);
+    store
+        .put(&object(&head.policy.object), bytes.into())
+        .await
+        .unwrap();
+    store
+        .put(&object("head.json"), write_contract(&head).into())
+        .await
+        .unwrap();
+    let (status, result) = reader
+        .post(
+            &key,
+            "dense-fixture/query",
+            &json!({"query":"alpha","consistency":"strong"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["hits"], json!([]));
 }
 
 /// The `root_id`s of a `search` through `/mcp` as the read key, or its error

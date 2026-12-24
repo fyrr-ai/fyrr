@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone)]
 pub(crate) struct Readiness {
     pub(crate) ready: bool,
+    pub(crate) vectorless: bool,
     pub(crate) state: GenerationState,
     pub(crate) publication_id: String,
     pub(crate) io: IoSnapshot,

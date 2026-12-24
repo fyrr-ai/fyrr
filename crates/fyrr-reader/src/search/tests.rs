@@ -3948,7 +3948,7 @@ async fn synthetic_reader_in(
             PublicationResources::new(
                 Namespace::configured(config.clone()),
                 Providers {
-                    query_embeddings,
+                    query_embeddings: Some(query_embeddings),
                     reranker: None,
                 },
                 dataset.clone(),
@@ -4744,7 +4744,7 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
         "../../../../fixtures/contracts/content-manifest/manifest.json"
     ))
     .unwrap();
-    manifest.settings.embedding.dimensions = 0;
+    manifest.settings.embedding.as_mut().unwrap().dimensions = 0;
     manifest.indexes = vec![fyrr_core::publication::IndexIdentity {
         name: Layout::VECTOR_INDEX.into(),
         uuid: vector_uuid.clone(),

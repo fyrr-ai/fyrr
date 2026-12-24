@@ -105,8 +105,18 @@ pub(crate) type DocumentCheck = fn(&Members<'_>) -> Result<(), String>;
 pub trait Contract: Serialize + DeserializeOwned {
     /// Stable contract name, used in errors and golden-fixture paths.
     const NAME: &'static str;
-    /// The version this build writes. Its major is the only major it reads.
+    /// The version this build writes by default.
     const VERSION: SchemaVersion;
+
+    /// A separate format for namespaces created without a vector column.
+    const VECTORLESS_VERSION: Option<SchemaVersion> = None;
+
+    fn check_version(found: SchemaVersion) -> Result<(), ContractError> {
+        if Self::VECTORLESS_VERSION.is_some_and(|v| v.major == found.major) {
+            return Ok(());
+        }
+        check_compatible(Self::NAME, Self::VERSION, found)
+    }
 
     /// Error-path check on the top-level members of a document that failed the
     /// single-pass read, preserving refusal diagnostics and check order when
@@ -222,7 +232,7 @@ pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
             serde_json::from_str::<T>(text)
         }
     {
-        check_compatible(T::NAME, T::VERSION, document.schema_version())?;
+        T::check_version(document.schema_version())?;
         return validated(document);
     }
     parse_members_first(bytes)
@@ -252,7 +262,7 @@ fn parse_members_first<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
             .and_then(|text| text.parse::<SchemaVersion>().ok())
             .ok_or(ContractError::MalformedVersion { contract: T::NAME })?,
     };
-    check_compatible(T::NAME, T::VERSION, version)?;
+    T::check_version(version)?;
     if let Some(check) = T::CHECK_DOCUMENT {
         check(&members).map_err(|message| ContractError::Invalid {
             contract: T::NAME,
@@ -461,7 +471,10 @@ mod tests {
             std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| unreachable!("set by Cargo")),
         );
         let directory = root.join("../../fixtures/contracts").join(T::NAME);
-        let newer = format!("{}.0", T::VERSION.major + 1);
+        let newer = format!(
+            "{}.0",
+            T::VECTORLESS_VERSION.unwrap_or(T::VERSION).major + 1
+        );
         let unsupported = ContractError::UnsupportedMajor {
             contract: T::NAME,
             found: newer.parse().unwrap_or_else(|_| unreachable!()),
