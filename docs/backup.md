@@ -172,8 +172,9 @@ write to it meanwhile.
 2. Keep `namespace.name` and the value of `identity.hashing_key`. The stored reader hashes
    are made with both, so a copy cannot have another name. Another key fails with
    `hashing_key_mismatch` and writes nothing.
-3. Keep every `[[sources]]` table, also of sources with `permissions = "fixed"`. The copy
-   waits behind the recovery gate for each source that the file lacks. If the rights are
+3. Keep every `[[sources]]` table, also of sources with `permissions = "fixed"`. Without its
+   table, a `fixed` source keeps the `readers` that were published last, and nothing syncs it.
+   For any other source that the file lacks, the copy waits behind the recovery gate. If the rights are
    synchronized, also keep `identity` and the encryption key complete. [What you
    need](#what-you-need) has the list.
 4. Run the command. Run only one copy to a destination at a time.
@@ -196,7 +197,8 @@ it with `backup.toml`.
 
 | | In the copy |
 | --- | --- |
-| Documents of the copied version, and who may read them | Yes. Synchronized rights wait behind the [recovery gate](#recovering-synchronized-rights) |
+| Documents of the copied version | Yes |
+| Who may read them | `fixed` sources, stdio and API keys: as `backup.toml` says. A source that was `fixed` and for which it names no `readers` keeps the published ones. Synchronized rights wait behind the [recovery gate](#recovering-synchronized-rights) |
 | Earlier versions | No. `writer restore` reaches nothing older than the copied version |
 | Where each connector stopped reading | No. Its sources are read again from their start |
 | Credentials stored with `writer credential` | No. `credentials_not_copied` in the output counts them |
@@ -283,8 +285,9 @@ your copies take, make one and look at `bytes` and `seconds` in its output.
    and it brings deleted documents back.** The gate stops this only for synchronized rights.
    No check warns about it.
 
-   - **API keys, stdio and `fixed` sources:** check every `readers` in `restored.toml` and
-     publish them. Then read the sources again to find deleted documents:
+   - **API keys, stdio and `fixed` sources:** the copy has the `readers` of `restored.toml`.
+     Check every one and publish what you change. Then read the sources again to find deleted
+     documents:
 
      ```sh
      fyrr --config restored.toml writer commit
@@ -464,8 +467,9 @@ If a read cannot come at all, you can
 #### A source that is not synchronized
 
 - **It was `sync` in the original:** set `permissions = "sync"` in `restored.toml`.
-- **It was `fixed` in the original:** its `[[sources]]` table was missing when you copied.
-  Delete this copy, and make it again with the table in the file.
+- **It was `fixed` in the original:** its `[[sources]]` table was missing, in the original too,
+  and a writer of 0.2.0 dropped its published `readers`. Delete this copy, and make it again
+  with the table in the file.
 
 ### Snapshot files
 
@@ -499,9 +503,9 @@ open the gate with the rights that the copy carried.
 2. **Publish them with `fyrr --config restored.toml writer commit`.** While a finished read
    waits for its commit, step 4 fails with `recovery_commit_required`.
 3. Run `writer status`. `recovery.pending` must list only the reads that will never come. It
-   must not list a source that was `fixed` in the original:
-   [copy it again with its table](#a-source-that-is-not-synchronized). Without the table,
-   everybody it was indexed for could read it.
+   must not list a source that was only `fixed` in the original:
+   [copy it again with its table](#a-source-that-is-not-synchronized). Otherwise everybody it
+   was indexed for can read it.
 4. Accept the rights of the backup for those:
 
    ```sh

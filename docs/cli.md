@@ -525,19 +525,23 @@ can go on. [Backup and copy](backup.md#backup-and-copy) shows a nightly backup.
   inside it.
 - **The name and `identity.hashing_key` stay the same.** The stored hashes depend on both.
 - **Run one copy at a time** to a destination.
-- **The copy continues the source.** It has the same documents and access, and goes on from
-  the same publication and cursor sequences. You can write to it, also when the source is
+- **The copy continues the source.** It has the same documents, and goes on from the same
+  publication and cursor sequences. You can write to it, also when the source is
   frozen.
+- **`backup.toml` says who may read** the `fixed` sources, and what the stdio user and the
+  API keys may read. A source that was `fixed` and for which `backup.toml` names no `readers`
+  keeps the published ones. Set the variables of the API keys for this command: a key without its
+  variable reads nothing until a `writer commit` that has it.
 - **Some things are not copied:** the publication history, receipts, envelopes, stored
   credentials and the positions of the connectors, which read their sources from the start.
 - **Synchronized rights wait** behind a
   [recovery gate](backup.md#recovering-synchronized-rights). This applies when the source or
   `backup.toml` has `permissions = "sync"` sources or a directory. Until the rights are read
   again, the copy serves only the readers that `backup.toml` names literally for its stdio
-  user and API keys.
+  user and API keys, and of a synchronized source only one that keeps its published `readers`.
 - **Keep every source in `backup.toml`,** also the `fixed` ones. The gate also closes for a
-  source that has data in the copy and no `[[sources]]` block, and nothing can then read its
-  rights.
+  source that has data in the copy, but no published `readers` and no `[[sources]]` block, and
+  nothing can then read its rights.
 - **If the copy stops**, run the command again. It removes what is left and starts over.
   `namespace_exists` means the name is taken. Check which namespace is there.
 

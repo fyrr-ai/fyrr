@@ -62,6 +62,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `writer namespace recovery accept-backup-rights` refuses with
   `recovery_commit_required` while finished reads wait for a commit, reads of
   members included.
+- `writer namespace copy` publishes the readers that the destination's file names
+  for `fixed` sources, stdio and API keys, also without a recovery gate. A source
+  that was `fixed` and for which that file names no readers keeps the published ones.
 
 ### Added
 

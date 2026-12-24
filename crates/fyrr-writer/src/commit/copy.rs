@@ -1,3 +1,4 @@
+use super::namespace::configured_policy;
 use super::namespace::new_head;
 use super::publication::{PublishOptions, write_manifest};
 use super::{configured_identity, rewritable_policy};
@@ -10,15 +11,13 @@ use fyrr_core::config::{Config, StorageBackend, StorageConfig};
 use fyrr_core::connector::{CursorState, SyncKind};
 #[cfg(test)]
 use fyrr_core::identity::Recovery;
-use fyrr_core::identity::{
-    IDENTITY_CONTRACT_VERSION, IdentityArtifact, IdentityInput, IdentityInputKind,
-};
+use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind};
 use fyrr_core::publication::{CommitLineage, ContentManifest, Lease, PolicyArtifact, ServingHead};
 use fyrr_core::write_contract;
 use fyrr_storage::{dataset_uri, hash_principal, namespace_store};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 mod inputs;
@@ -699,8 +698,10 @@ fn is_pure_api_namespace(
 /// them.
 ///
 /// The copy is the version the source's head serves when the command starts,
-/// with the policy and identity the head names. Lance copies that version's
-/// files. The source is only read. The copy's head is written last, so a copy
+/// with the policy and identity the head names, except that the readers of
+/// `fixed` sources, stdio and API keys are those `to` names. A source that `to`
+/// does not hold as `fixed` keeps the reader list published for it, as in a
+/// commit. Lance copies that version's files. The source is only read. The copy's head is written last, so a copy
 /// that stops earlier leaves no namespace, and the next run clears what it left
 /// and starts over.
 ///
@@ -802,10 +803,10 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     let new_policy = PolicyArtifact {
         generation: 1,
         read_only: false,
-        ..policy
+        ..configured_policy(&destination, &policy, &BTreeMap::new())?.unwrap_or(policy)
     };
     // The copy's first holder writes above every epoch the source wrote under.
-    let (epoch, new_identity) = if let Some(recovery) = &recovery {
+    let epoch = if recovery.is_some() {
         let epoch = head
             .lease
             .as_ref()
@@ -818,29 +819,21 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         for (_, state) in &cursors {
             copied_cursor_epoch(epoch, state.lease.as_ref().map_or(0, |lease| lease.epoch))?;
         }
-        let configured = configured_identity(&destination, 1)?;
-        let rebuilt = crate::membership::build(
-            &destination,
-            &[],
-            Some(recovery),
-            &new_policy,
-            &[],
-            configured,
-            epoch,
-            None,
-        )
-        .await?;
-        (epoch, rebuilt)
+        epoch
     } else {
-        (
-            1,
-            IdentityArtifact {
-                schema_version: IDENTITY_CONTRACT_VERSION,
-                generation: 1,
-                ..identity
-            },
-        )
+        1
     };
+    let new_identity = crate::membership::build(
+        &destination,
+        &[],
+        recovery.as_ref().or(identity.recovery.as_ref()),
+        &new_policy,
+        &[],
+        configured_identity(&destination, 1)?,
+        epoch,
+        None,
+    )
+    .await?;
     // A gate that opens at once refers to nothing it carried.
     let carried =
         (new_identity.recovery.is_some() && !carried.inputs.is_empty()).then_some(carried);
