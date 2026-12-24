@@ -32,6 +32,7 @@ pub(super) enum LexicalTarget<'a> {
         source: &'a str,
         limit: usize,
         probe: bool,
+        warm_indexes: Option<&'a [lance_table::format::IndexMetadata]>,
         // Only a hybrid fallback normalizes and weights the BM25 score.
         weight: Option<f64>,
         // Warm single-query pages without cutoff ties defer `root_id` until hydration.
@@ -270,6 +271,10 @@ pub(crate) struct TextMatch {
 
 impl TextMatch {
     const TEXT: &'static str = "searchable_text";
+
+    pub(super) fn is_plain(&self) -> bool {
+        self.attributes.is_empty() && !self.all_terms && self.fuzzy.is_none()
+    }
 
     /// The attributes the query scores, each with its weight.
     fn scored(&self) -> Vec<(&str, f32)> {
@@ -790,17 +795,51 @@ impl PreparedReader {
         Ok(())
     }
 
-    /// Only the first window can use a speculative floor. A short page
-    /// needs a second search, so keep this off the cold path.
+    fn estimated_floor(
+        prepared: &lance_index::scalar::inverted::PreparedBm25Query,
+        requested: usize,
+    ) -> Option<f32> {
+        use lance_index::scalar::inverted::Scorer;
+        let scorer = prepared.scorer();
+        let avg = scorer.avg_doc_length();
+        if !avg.is_finite() || avg <= 0.0 {
+            return None;
+        }
+        // Estimate the cutoff using distinct terms with enough postings
+        // to fill the window. Cap rare terms and low-weight queries to
+        // limit retries. No result depends on the accuracy of this guess.
+        let terms = prepared.tokens();
+        let mut seen = HashSet::new();
+        let mut weight = 0.0;
+        for i in 0..terms.len() {
+            let term = terms.get_token(i);
+            let idf = scorer.query_weight(term);
+            if !idf.is_finite() || idf < 0.0 {
+                return None;
+            }
+            if scorer.num_docs_containing_token(term) >= requested && seen.insert(term) {
+                weight += idf.min(3.0);
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let floor = (weight * (scorer.num_docs() as f32 / requested as f32).ln())
+            .sqrt()
+            .min(1.5 * weight);
+        (floor.is_finite() && floor > 0.0).then_some(floor)
+    }
+
+    /// Search only the first window directly. A plain page can still use
+    /// prepared search when there is no useful starting score.
     pub(super) async fn warm_matches(
         dataset: &Dataset,
         indexes: &[lance_table::format::IndexMetadata],
         eligible: &RowAddrMask,
         query: &str,
         requested: usize,
+        require_floor: bool,
     ) -> Result<Option<Vec<(u64, f32)>>> {
         use lance_index::prefilter::PreFilter;
-        use lance_index::scalar::inverted::{Scorer, query::try_collect_query_tokens};
+        use lance_index::scalar::inverted::query::try_collect_query_tokens;
         let Some(field) = dataset.schema().field(TextMatch::TEXT) else {
             return Ok(None);
         };
@@ -856,32 +895,14 @@ impl PreparedReader {
         let prepared = prepare_bm25_query(&opened, tokens, &params, None, None)
             .await
             .map_err(|_| StorageUnavailable)?;
-        let scorer = prepared.scorer();
-        let avg = scorer.avg_doc_length();
-        if !avg.is_finite() || avg <= 0.0 {
-            return Ok(None);
-        }
-        // Estimate the cutoff using distinct terms with enough postings
-        // to fill the window. Cap rare terms and low-weight queries to
-        // limit retries. No result depends on the accuracy of this guess.
-        let terms = prepared.tokens();
-        let mut seen = HashSet::new();
-        let mut weight = 0.0;
-        for i in 0..terms.len() {
-            let term = terms.get_token(i);
-            let idf = scorer.query_weight(term);
-            if !idf.is_finite() || idf < 0.0 {
-                return Ok(None);
-            }
-            if scorer.num_docs_containing_token(term) >= requested && seen.insert(term) {
-                weight += idf.min(3.0);
-            }
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let floor = (weight * (scorer.num_docs() as f32 / requested as f32).ln())
-            .sqrt()
-            .min(1.5 * weight);
-        if !floor.is_finite() || floor <= 0.0 {
+        // A starting score skips more work on long OR queries. Short pages
+        // keep the single search, without the risk of a second traversal.
+        let floor = if require_floor || prepared.tokens().len() >= 9 {
+            Self::estimated_floor(&prepared, requested)
+        } else {
+            None
+        };
+        if require_floor && floor.is_none() {
             return Ok(None);
         }
         // The coverage bitmap can omit retired fragments still in the postings.
@@ -897,25 +918,33 @@ impl PreparedReader {
             .map_err(|_| StorageUnavailable)?;
         let prepared = Arc::new(prepared);
         let params = Arc::new(params);
-        let mut hits = index
-            .bm25_search_prepared_documents_with_score_floor(
-                prepared.clone(),
-                params.clone(),
-                Operator::Or,
-                filter.clone(),
-                Arc::new(NoOpMetricsCollector),
-                floor,
-            )
-            .await
-            .map_err(|_| StorageUnavailable)?;
-        // WAND can prune scores at or below the exclusive floor. Require
-        // the entire window, including the tie probe, strictly above it.
-        // Otherwise validate the partial result and retry without a floor.
-        if hits.len() != requested || !hits.iter().all(|hit| hit.score.0 > floor) {
-            for hit in &hits {
-                Self::check_lexical_hit(eligible, hit.row_id, hit.score.0)?;
+        let mut hits = None;
+        if let Some(floor) = floor {
+            let attempt = index
+                .bm25_search_prepared_documents_with_score_floor(
+                    prepared.clone(),
+                    params.clone(),
+                    Operator::Or,
+                    filter.clone(),
+                    Arc::new(NoOpMetricsCollector),
+                    floor,
+                )
+                .await
+                .map_err(|_| StorageUnavailable)?;
+            // WAND can prune scores at or below the exclusive floor. Require
+            // the entire window, including the tie probe, strictly above it.
+            // Otherwise validate the partial result and retry without a floor.
+            if attempt.len() == requested && attempt.iter().all(|hit| hit.score.0 > floor) {
+                hits = Some(attempt);
+            } else {
+                for hit in &attempt {
+                    Self::check_lexical_hit(eligible, hit.row_id, hit.score.0)?;
+                }
             }
-            hits = index
+        }
+        let hits = match hits {
+            Some(hits) => hits,
+            None => index
                 .bm25_search_prepared_documents(
                     prepared,
                     params,
@@ -924,8 +953,8 @@ impl PreparedReader {
                     Arc::new(NoOpMetricsCollector),
                 )
                 .await
-                .map_err(|_| StorageUnavailable)?;
-        }
+                .map_err(|_| StorageUnavailable)?,
+        };
         Ok(Some(
             hits.into_iter()
                 .map(|hit| (hit.row_id, hit.score.0))
@@ -977,17 +1006,18 @@ impl PreparedReader {
             let warm_indexes = match target {
                 LexicalTarget::Deferred(_, _, Some(indexes))
                 | LexicalTarget::WarmCandidates(_, indexes) => Some(indexes),
+                LexicalTarget::Page { warm_indexes, .. } => warm_indexes,
                 _ => None,
             };
             let initial = if let Some(indexes) = warm_indexes
                 && window == first
                 && unrestricted
                 && predicate.is_none()
-                && text.attributes.is_empty()
-                && !text.all_terms
-                && text.fuzzy.is_none()
+                && text.is_plain()
             {
-                Self::warm_matches(dataset, indexes, eligible, query, requested).await?
+                let require_floor = !matches!(target, LexicalTarget::Page { .. });
+                Self::warm_matches(dataset, indexes, eligible, query, requested, require_floor)
+                    .await?
             } else {
                 None
             };
