@@ -113,6 +113,34 @@ fn directory_claims(directory: &std::path::Path) -> Arc<Claims> {
 /// The blob names whose refused pin this process has logged.
 static PIN_CONFLICTS_LOGGED: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// The disk refused the latest pin, and the log says so.
+static PIN_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// What the mirror leaves free on its disk, for what no room check counts:
+/// leases, checksums and the page runs of several reads at once. A sixteenth
+/// of a smaller disk, but at least `MIN_DISK_RESERVE`, so that the checksums
+/// of the downloads in flight leave room for a lease.
+const DISK_RESERVE: u64 = 16 << 20;
+const MIN_DISK_RESERVE: u64 = 1 << 20;
+
+/// The free bytes the next questions to the disk find, for tests: each takes
+/// the first, the last one stays, and with none the disk itself is asked.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct TestDisk(std::sync::Mutex<std::collections::VecDeque<u64>>);
+#[cfg(test)]
+impl TestDisk {
+    fn set(&self, free: impl IntoIterator<Item = u64>) {
+        *crate::sync::lock(&self.0) = free.into_iter().collect();
+    }
+    fn free(&self) -> Option<u64> {
+        let mut free = crate::sync::lock(&self.0);
+        if free.len() > 1 {
+            return free.pop_front();
+        }
+        free.front().copied()
+    }
+}
 
 /// Test-only hooks and counters shared by every handle on one mirror.
 #[cfg(test)]
@@ -121,9 +149,14 @@ struct MirrorTestHooks {
     verified_read: Arc<crate::serve::TestGate>,
     sweep_runs: Arc<AtomicU64>,
     room_probes: Arc<RoomProbes>,
+    disk: TestDisk,
+    /// Makes storing a fetched run of pages and writing a lease fail, for tests.
+    write_fails: Arc<AtomicBool>,
     /// Holds the next write of a download until released, for tests.
     write_hold: Arc<WriteHold>,
     writeback: Arc<WriteHold>,
+    /// Holds the next reservation once its file has its blocks, for tests.
+    reserve_hold: Arc<WriteHold>,
     /// Holds the next sweep or eviction walk of the directory, for tests.
     walk_hold: Arc<WriteHold>,
     /// Makes reading a checksum proof fail, for tests.
@@ -149,6 +182,8 @@ struct Shared {
     test: MirrorTestHooks,
     directory: PathBuf,
     max_bytes: u64,
+    /// [`DISK_RESERVE`], or less on a small disk.
+    disk_reserve: u64,
     /// A data file up to this size is downloaded whole on its first read.
     whole_bytes: u64,
     oversized: RwLock<std::collections::BTreeSet<PathBuf>>,
@@ -1027,12 +1062,16 @@ impl MirrorStore {
         let reported = ReportedBytes::of(&directory);
         let usage = watch::Usage::of(&directory);
         let cache_epoch = OpenBlobs::shared().epoch_for(&directory);
+        let disk_reserve = rustix::fs::statvfs(&directory).map_or(DISK_RESERVE, |disk| {
+            (disk.f_blocks.saturating_mul(disk.f_frsize) / 16).clamp(MIN_DISK_RESERVE, DISK_RESERVE)
+        });
         Ok(Self {
             shared: Arc::new(Shared {
                 #[cfg(test)]
                 test: MirrorTestHooks::default(),
                 directory,
                 max_bytes,
+                disk_reserve,
                 whole_bytes: range::WHOLE_FILE_BYTES,
                 oversized: RwLock::default(),
                 lock,
@@ -1219,12 +1258,16 @@ impl MirrorStore {
                 let file = Self::private_file(&path, true)?;
                 match file.try_lock() {
                     Ok(()) => {
-                        return Ok(DownloadLock {
+                        let lock = DownloadLock {
                             mirror: self.clone(),
                             path,
                             file: Some(file),
                             in_process: Some(in_process),
-                        });
+                        };
+                        // A partial found here is dead, left by a crash. It
+                        // goes before a count takes it for this download's.
+                        Self::remove_partial(&lock.path.with_extension("partial"))?;
+                        return Ok(lock);
                     }
                     Err(std::fs::TryLockError::WouldBlock) => {
                         #[cfg(test)]
@@ -1479,10 +1522,20 @@ impl MirrorStore {
                 if !Self::owned_private_file(&holder.metadata()?) {
                     return Err(std::io::Error::other("storage_unavailable"));
                 }
-                holder.lock()?;
                 // Read only while this process holds its lock; after a crash the lock
                 // is gone and the lease with it, so it needs no sync.
-                holder.write_all(&encoded)?;
+                let written = holder.lock().and_then(|()| {
+                    #[cfg(test)]
+                    if mirror.shared.test.write_fails.load(Ordering::Relaxed) {
+                        return Err(rustix::io::Errno::NOSPC.into());
+                    }
+                    holder.write_all(&encoded)
+                });
+                if let Err(error) = written {
+                    // Every version check tries again under a new name.
+                    let _ = std::fs::remove_file(&lease_path);
+                    return Err(error);
+                }
                 claims.extend(files.by_name.iter().map(|(name, blob)| {
                     (name.clone(), blob.expected.clone().expect("manifest entry"))
                 }));
@@ -1503,7 +1556,8 @@ impl MirrorStore {
                 Ok(holder)
             })
             .await?;
-        let holder = holder?;
+        let holder = holder.inspect_err(Self::pin_failed)?;
+        PIN_REFUSED.store(false, Ordering::Relaxed);
         cancel_guard.armed = false;
         if let Some(files) = &self.files {
             files.active_pins.fetch_add(1, Ordering::AcqRel);
@@ -1522,6 +1576,18 @@ impl MirrorStore {
         if crate::sync::lock(&PIN_CONFLICTS_LOGGED).insert(name.to_owned()) {
             crate::telemetry::emit(format_args!(
                 "telemetry event=mirror_pin_conflict blob={name}"
+            ));
+        }
+    }
+    /// Logs a pin the disk refused: its publication does not open. Once until
+    /// a pin succeeds, as every version check tries again.
+    fn pin_failed(error: &std::io::Error) {
+        if let Some(code) = error.raw_os_error()
+            && !PIN_REFUSED.swap(true, Ordering::Relaxed)
+        {
+            crate::telemetry::emit(format_args!(
+                "telemetry event=mirror_pin_failed kind={:?} os_error={code}",
+                error.kind()
             ));
         }
     }
@@ -2144,8 +2210,8 @@ impl MirrorStore {
             .is_some_and(|digest| expected.is_none_or(|expected| digest.as_ref() == expected)))
     }
     /// Files filled at once by `prewarm`. A download streams its body to disk in
-    /// chunks, so one in-flight fill holds a few buffers and a sparse file of its
-    /// own size, not the object. Sixteen streams are within what one host's
+    /// chunks, so one in-flight fill holds a few buffers and a file of its own
+    /// size, not the object. Sixteen streams are within what one host's
     /// network sustains (about 27 MB/s each was measured for a single stream) and
     /// within the bounded S3 client pool. The byte budget does not depend on this
     /// number: every fill reserves its length under the global locks first.

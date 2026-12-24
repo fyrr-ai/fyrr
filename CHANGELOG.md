@@ -11,6 +11,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - A request could miss the end of a read it shared with another request when
   that one was cancelled or timed out, and then wait until its own deadline.
+- A reader whose mirror disk is nearly full answers from storage instead of
+  failing with `storage_unavailable`. It still writes a small file there to
+  open a new version.
 
 ### Added
 
