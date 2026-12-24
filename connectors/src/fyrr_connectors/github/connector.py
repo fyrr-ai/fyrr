@@ -348,6 +348,22 @@ class GitHub(Connector[Settings, Scope]):
                                 )
                         except (render.InvalidDocument, ResponseLimit):
                             change = self._bad(file.root, repo, "github-file", file.blob)
+                        except Exception:
+                            # Files wait in groups of eight for a repository check.
+                            # Keep the existing checkpoint separate: it may carry
+                            # confirmed deletes. Replay this group from its start.
+                            ready = [entry for entry in acquired if isinstance(entry, Upsert)]
+                            if ready:
+                                if pending:
+                                    yield flush()
+                                try:
+                                    repo.verify(self.client)
+                                    for entry in ready:
+                                        yield from hand(entry)
+                                except (ApiError, ValueError):
+                                    # A failed check must not replace the file error.
+                                    pass
+                            raise
                         acquired.append(change)
                         # Also when a hand-over is due: a slow run would else end in the
                         # middle of the same eight each time.
