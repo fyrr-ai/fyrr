@@ -79,8 +79,9 @@ the readers they were indexed for.
 - **Before you go back to 0.2.0,** run `fyrr writer status`. For each source in
   `kept_reader_sources`, put its block back with `permissions = "fixed"` and the `readers` you
   want, or retire the source.
-- **If you deleted a block while 0.2.0 was running,**
-  [put it back or retire the source](blocked-sources.md#why-deleting-the-block-is-not-enough).
+- **If you deleted a block or switched a source from `fixed` to `sync` while 0.2.0 was
+  running,** the upgrade does not close its documents. [Do it by
+  hand](blocked-sources.md#why-deleting-the-block-is-not-enough).
 
 ### Upgrade across a major
 

@@ -106,6 +106,19 @@ from the list later, and no warning names the source. Do one of these:
 - Put the block back with the `readers` you want, and run `fyrr writer commit`.
 - Retire or purge the source.
 
+**A source that you switched from `fixed` to `sync` while fyrr 0.2.0 was running** has the same
+problem. Documents that its permissions reads never named are open to the readers they were
+indexed for, and no warning names the source. An upgrade alone does not close them. Purge the
+source and add it under a new `id`, or repeat the switch with every writer upgraded:
+
+1. Set `permissions = "fixed"` with the `readers` you want for now, and run
+   `fyrr writer commit`.
+2. Set `permissions = "sync"` again, and run `fyrr writer commit`.
+3. Run `fyrr writer sync SOURCE_ID --kind permissions`, then `fyrr writer commit`. From then
+   on, nobody reads a document that this read does not name.
+
+Restart a running `fyrr writer serve` after each change of the file.
+
 ## Blocked sources
 
 fyrr keeps the sync state of each source in two kinds of objects:
