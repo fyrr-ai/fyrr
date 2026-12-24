@@ -121,6 +121,27 @@ def test_another_listing_cannot_replace_the_unfinished_drives_start_token(
         assert grants["A"].readers == [f"usr:{ALICE}"]
 
 
+def test_a_stuck_export_does_not_block_an_earlier_new_drive(drive: FakeDrive, index: Index) -> None:
+    drive.drive("Z", "Reports", [BOB])
+    drive.put("z1", b"First.", drive="Z")
+    drive.put("z2", b"Stuck.", drive="Z")
+    drive.fail(_exported("z2"), 503, times=4 * RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+
+    drive.drive("A", "New", [ALICE])
+    for number in range(250):
+        drive.put(f"a{number}", b"New.", drive="A")
+    for _ in range(3):
+        with pytest.raises(ApiError):
+            index.sync()
+    assert sum(root.startswith("a") for root in index.revisions) >= 200
+
+    drive.touch("z1", trashed=True)
+    index.sync()
+    assert set(index.revisions) == {"z2"} | {f"a{number}" for number in range(250)}
+
+
 def test_a_rate_limit_or_outage_fails_the_sync_instead_of_skipping(
     drive: FakeDrive, index: Index
 ) -> None:

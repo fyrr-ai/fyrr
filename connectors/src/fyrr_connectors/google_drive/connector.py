@@ -335,7 +335,7 @@ class GoogleDrive(Connector[Settings, Scope]):
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=sent)
             pending.clear()
             replay.feeds.clear()
-            replay.listing = None
+            replay.starts.clear()
             size = 0
             return batch
 
@@ -365,8 +365,6 @@ class GoogleDrive(Connector[Settings, Scope]):
                         candidate = {**pending, change.root_id: change}
                         if pending and (
                             len(pending) >= limits.max_rows
-                            # A cursor has room to replay only one listing.
-                            or (replay.listing and state.listing and replay.listing[0] != feed.key)
                             or batch_bytes(candidate.values(), size + weight, limits.max_bytes)
                             > limits.max_bytes
                         ):
@@ -381,8 +379,8 @@ class GoogleDrive(Connector[Settings, Scope]):
                         if isinstance(change, Delete) or change.root_id in oversized:
                             if feed.key in state.feeds:
                                 replay.feeds.setdefault(feed.key, state.feeds[feed.key])
-                            else:
-                                replay.listing = state.listing
+                            elif state.listing:
+                                replay.starts[feed.key] = state.listing[1]
             if pending or state.encode() != sent:
                 yield flush()
         except Exception:
