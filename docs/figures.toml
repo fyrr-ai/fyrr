@@ -734,6 +734,11 @@ values = [{ expr = "1_000 * get", format = ".4f" }, "1_000"]
 
 [[derived]]
 doc = "docs/storage-costs.md"
+text = "That is at most {} `GET` a day, about ${}."
+values = ["24 * 60 * 60", { expr = "24 * 60 * 60 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
 text = "| one a day | {} | ${} | ${} |"
 values = [
   "30",

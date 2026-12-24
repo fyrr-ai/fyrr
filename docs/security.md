@@ -171,7 +171,7 @@ So the intervals alone do not give you a guaranteed time.
 | Where | When |
 | --- | --- |
 | Reader | At the latest two version checks later. At once after `SIGHUP`, `POST /admin/refresh`, or a request with `consistency: "strong"` from any key that the reader knows |
-| Routes of the writer | From the next request on. The writer reads the published keys anew for requests that arrive |
+| Routes of the writer | From the next request on. The writer checks each request against a read that started after it arrived |
 
 **When the published keys cannot be read,** nobody gets in with a key:
 
@@ -182,11 +182,17 @@ So the intervals alone do not give you a guaranteed time.
 - **The writer** answers `503 unavailable`. Keys written in the format of an older major
   version give `409 namespace_layout_old`.
 
-**What a caller without a valid key can cause.** The writer answers a bearer that does not look
-like a key, or is too long, with `401` and no storage request. For every other bearer it reads
-the published keys with one `GET`. It makes one such `GET` at a time, and requests that arrive
-meanwhile share the next one. So a caller without a valid key can keep one `GET` running, never
-more, and no request waits for more than two.
+**Unknown keys on the writer (needs v0.3.0).** A bearer that does not look like a key
+or is too long gets `401` without a storage request. A key missing from the last successful
+read may be new. The writer waits for the next read of `api-keys.json` before deciding.
+All unknown keys together can start at most one read per second per writer process.
+
+A known key can start a read immediately, even while unknown keys wait. The writer runs
+one read at a time. Requests that arrive during a read share the next one. The first
+request with a newly published key can take up to one extra second.
+
+Up to 32 requests with unknown keys can wait across the write and administration routes.
+An extra request gets `503 busy` with `Retry-After: 1`. Wait a second and try again.
 
 The writer's [administration listener](reader-writer.md#the-administration-listener) needs TLS
 in front of it (`tls_terminated`) when it is not on loopback.

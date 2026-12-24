@@ -250,8 +250,26 @@ type KeysRead = (
 /// The published API keys of the deployment, read on demand by the writer's
 /// write API and administration routes, one read at a time.
 #[cfg(feature = "writer-support")]
-#[derive(Debug, Clone, Default)]
-pub struct PublishedKeys(Arc<Mutex<Option<KeysRead>>>);
+#[derive(Debug, Clone)]
+pub struct PublishedKeys {
+    last: Arc<Mutex<Option<KeysRead>>>,
+    /// The last successful set only schedules reads. It never grants access.
+    known: tokio::sync::watch::Sender<Option<Arc<ApiKeysArtifact>>>,
+    waiters: Arc<Semaphore>,
+}
+
+#[cfg(feature = "writer-support")]
+impl Default for PublishedKeys {
+    fn default() -> Self {
+        Self {
+            last: Arc::default(),
+            known: tokio::sync::watch::Sender::new(None),
+            // Leave half the listener's 64 connections for other requests.
+            waiters: Arc::new(Semaphore::new(32)),
+        }
+    }
+}
+
 #[cfg(feature = "writer-support")]
 impl PublishedKeys {
     /// Checks the API-key bearer in `headers` (within [`crate::MAX_BEARER_BYTES`])
@@ -267,27 +285,54 @@ impl PublishedKeys {
         let token = bearer(headers).ok_or(Unauthorized)?;
         let hash = api_key_hash(config, token)?;
         let arrived = tokio::time::Instant::now();
-        let keys = {
-            let mut last = self.0.clone().lock_owned().await;
-            if let Some((started, keys)) = &*last
-                && *started >= arrived
-            {
-                keys.clone()?
-            } else {
-                let (store, root) = fyrr_storage::namespace_store(config)?;
-                let path = fyrr_storage::deployment_root(&root).join(fyrr_storage::API_KEYS_FILE);
-                // Its own task: a caller that goes away does not start the read of the next one.
-                tokio::spawn(async move {
-                    let started = tokio::time::Instant::now();
-                    let keys = fyrr_storage::read_contract(store.as_ref(), &path)
-                        .await
-                        .map(Arc::new);
-                    *last = Some((started, keys.clone()));
-                    keys
-                })
-                .await
-                .map_err(|_| StorageUnavailable)??
+        let mut published = self.known.subscribe();
+        let unknown = |keys: &Option<Arc<ApiKeysArtifact>>| {
+            keys.as_ref().is_none_or(|keys| keys.grant(&hash).is_none())
+        };
+        // Count unknown keys even while a storage read holds the lock.
+        let waiting = if unknown(&published.borrow()) {
+            Some(self.waiters.try_acquire().map_err(|_| Busy)?)
+        } else {
+            None
+        };
+        let keys = loop {
+            let mut last = self.last.clone().lock_owned().await;
+            if let Some((started, keys)) = &*last {
+                if *started >= arrived {
+                    break keys.clone()?;
+                }
+                let next = *started + Duration::from_secs(1);
+                if waiting.is_some()
+                    && tokio::time::Instant::now() < next
+                    && unknown(&published.borrow_and_update())
+                {
+                    // A known key can start the next read sooner. Subscribe
+                    // under the lock, but never sleep with the lock held.
+                    drop(last);
+                    let _ = tokio::time::timeout_at(next, published.changed()).await;
+                    continue;
+                }
             }
+            let (store, root) = fyrr_storage::namespace_store(config)?;
+            let path = fyrr_storage::deployment_root(&root).join(fyrr_storage::API_KEYS_FILE);
+            let known = self.known.clone();
+            // The read outlives its caller. Wake waiters on failure too, so
+            // they share the error without authorizing from an older set.
+            break tokio::spawn(async move {
+                let started = tokio::time::Instant::now();
+                let keys = fyrr_storage::read_contract(store.as_ref(), &path)
+                    .await
+                    .map(Arc::new);
+                *last = Some((started, keys.clone()));
+                known.send_modify(|current| {
+                    if let Ok(keys) = &keys {
+                        *current = Some(keys.clone());
+                    }
+                });
+                keys
+            })
+            .await
+            .map_err(|_| StorageUnavailable)??;
         };
         check_api_key(&keys, &hash, roles, namespace).cloned()
     }
