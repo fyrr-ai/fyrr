@@ -14,7 +14,7 @@ docs/configuration.md, docs/identity.md, docs/tuning.md,
 docs/performance.md and docs/reader-writer.md: every key of
 schemas/config.schema.json is documented once, in one of them, with its
 default, `required` or `absent`, and its schema range;
-config/fyrr.example.toml, examples/local-cache/cache.toml and the Helm chart's
+config/fyrr.example.toml, examples/local-cache/compose.yaml and the Helm chart's
 `config` block pass `config check --no-env`; the block listens on `reader.port`.
 docs/mcp-tools.md: every tool argument of fixtures/mcp/tools-list.json is
 documented with its schema ranges; the error table equals
@@ -42,6 +42,7 @@ import sys
 import tempfile
 import tomllib
 from pathlib import Path
+from textwrap import dedent
 
 ROOT = Path(__file__).resolve().parent.parent
 DASH = "\u2013"  # en dash, as the docs write ranges
@@ -395,21 +396,27 @@ def check_configuration(full=None):
         if node is None:
             fail(pages[path], f"`{'.'.join(path)}` is documented but not in the schema")
 
+    compose = "examples/local-cache/compose.yaml"
+    settings = dedent((ROOT / compose).read_text().split("  settings:\n    content: |\n", 1)[1])
+    tomllib.loads(settings)
     if full is None:
         return
-    for example in ("config/fyrr.example.toml", "examples/local-cache/cache.toml"):
-        check = run(
-            full,
-            "--config",
-            str(ROOT / example),
-            "config",
-            "check",
-            "--no-env",
-            env={**os.environ, "VIRTUAL_ENV": str(ROOT / "connectors/.venv")},
-        )
-        if check.returncode != 0:
-            fail(example, f"config check --no-env exits {check.returncode}")
-            print(check.stdout + check.stderr, file=sys.stderr)
+    with tempfile.NamedTemporaryFile("w", suffix=".toml") as file:
+        file.write(settings)
+        file.flush()
+        for example in ("config/fyrr.example.toml", compose):
+            check = run(
+                full,
+                "--config",
+                file.name if example == compose else str(ROOT / example),
+                "config",
+                "check",
+                "--no-env",
+                env={**os.environ, "VIRTUAL_ENV": str(ROOT / "connectors/.venv")},
+            )
+            if check.returncode != 0:
+                fail(example, f"config check --no-env exits {check.returncode}")
+                print(check.stdout + check.stderr, file=sys.stderr)
 
 
 def chart_config():
