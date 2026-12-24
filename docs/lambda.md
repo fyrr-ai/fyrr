@@ -20,7 +20,7 @@
 - Clients that can sign requests for AWS ([step 7](#7-connect-a-client)).
 
 The example uses one region, `eu-central-1`, for everything. Set your AWS CLI to it. Use
-images for Linux x86-64 from one release; the example names `0.2.0`. Pin them by digest
+images for Linux x86-64 from one release; the example names `0.2.1`. Pin them by digest
 before you deploy.
 
 Replace `ACCOUNT_ID`, `KEY_ID`, the bucket, the prefix, the namespace and the service URLs
@@ -149,7 +149,7 @@ the running environments, for example by updating the function's configuration.
    events into HTTP requests. Python comes from the full image and only runs the script:
 
    ```dockerfile
-   FROM ghcr.io/fyrr-ai/fyrr:0.2.0 AS runtime
+   FROM ghcr.io/fyrr-ai/fyrr:0.2.1 AS runtime
    USER root
    RUN mkdir -p /runtime/bin /runtime/lib && \
        cp /usr/local/bin/python3.13 /runtime/bin/python3 && \
@@ -157,7 +157,7 @@ the running environments, for example by updating the function's configuration.
        cp -a /usr/local/lib/python3.13 /runtime/lib/ && \
        rm -rf /runtime/lib/python3.13/site-packages
    FROM public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1@sha256:46d6625e68cbbdd2efab4a20245977664513f13ffef47915b000d431adcea0b4 AS adapter
-   FROM ghcr.io/fyrr-ai/fyrr-reader:0.2.0
+   FROM ghcr.io/fyrr-ai/fyrr-reader:0.2.1
    COPY --from=runtime /runtime /usr/local
    COPY --from=runtime /usr/lib/x86_64-linux-gnu/libssl.so.3 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/lib/x86_64-linux-gnu/libz.so.1 /usr/lib/x86_64-linux-gnu/
    COPY --from=adapter /lambda-adapter /opt/extensions/lambda-adapter

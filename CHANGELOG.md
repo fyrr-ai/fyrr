@@ -7,6 +7,25 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+Upgrade soon if you use `permissions`: this release closes several cases in which
+a reader you removed could read a source again. **Upgrade every writer first**
+([why](docs/upgrades.md#a-writer-of-020-drops-kept-readers)).
+
+Check these when you upgrade:
+
+- **You deleted the block of a `fixed` source, or switched one to `sync`, with
+  0.2.0:** the upgrade alone does not close its documents. [Do it by
+  hand](docs/blocked-sources.md#why-deleting-the-block-is-not-enough).
+- **`writer serve` stops when its file names other rights** than it loaded. Let a
+  service manager start it again.
+- **`reader serve` does not start** without the variable of `identity.hashing_key`.
+- **A connector's `api_endpoint` on another machine must be HTTPS.** Until you
+  correct one, `writer sync` starts no source.
+
+The [documentation](https://fyrr.ai/docs/quickstart) is rewritten for a first reading.
+
 ### Fixed
 
 - `fyrr writer verify` also checks the policy and the identity that the serving
@@ -2258,7 +2277,8 @@ The main changes:
   fixtures, and `scripts/ci`, which checks the reference documentation
   against the binaries.
 
-[Unreleased]: https://github.com/fyrr-ai/fyrr/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/fyrr-ai/fyrr/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/fyrr-ai/fyrr/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/fyrr-ai/fyrr/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/fyrr-ai/fyrr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/fyrr-ai/fyrr/releases/tag/v0.1.0

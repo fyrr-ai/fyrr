@@ -21,7 +21,7 @@ mkdir -p fyrr-try/notes && cd fyrr-try
 echo 'To restore a backup, run the restore job and verify the checksum.' > notes/backup.md
 echo 'Deploys go out every Tuesday after the release review.' > notes/deploys.md
 
-curl -fsSLO https://raw.githubusercontent.com/fyrr-ai/fyrr/v0.2.0/examples/quickstart/toy-embeddings.py
+curl -fsSLO https://raw.githubusercontent.com/fyrr-ai/fyrr/v0.2.1/examples/quickstart/toy-embeddings.py
 python3 toy-embeddings.py &
 ```
 
@@ -80,7 +80,7 @@ export NOTES="$PWD/notes"
 fyrr() {
   docker run --rm -i --network host -e FYRR_IDENTITY_KEY \
     -v "$PWD/fyrr.toml:/etc/fyrr/fyrr.toml:ro" -v "$NOTES:/notes:ro" \
-    -v fyrr-quickstart:/home/fyrr ghcr.io/fyrr-ai/fyrr:0.2.0 --config /etc/fyrr/fyrr.toml "$@"
+    -v fyrr-quickstart:/home/fyrr ghcr.io/fyrr-ai/fyrr:0.2.1 --config /etc/fyrr/fyrr.toml "$@"
 }
 fyrr writer namespace create
 fyrr writer sync
@@ -124,7 +124,7 @@ Add fyrr to Claude Code, then start Claude Code from the same shell. It passes
 claude mcp add fyrr --scope user \
   -- docker run --rm -i --network host -e FYRR_IDENTITY_KEY \
   -v "$PWD/fyrr.toml:/etc/fyrr/fyrr.toml:ro" -v fyrr-quickstart:/home/fyrr \
-  ghcr.io/fyrr-ai/fyrr:0.2.0 --config /etc/fyrr/fyrr.toml reader serve
+  ghcr.io/fyrr-ai/fyrr:0.2.1 --config /etc/fyrr/fyrr.toml reader serve
 claude
 ```
 
