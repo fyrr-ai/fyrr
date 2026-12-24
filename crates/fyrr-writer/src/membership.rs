@@ -2,7 +2,7 @@
 
 mod api_keys;
 mod gate;
-mod grants;
+pub(crate) mod grants;
 mod input;
 mod published;
 

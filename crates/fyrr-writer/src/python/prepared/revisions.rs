@@ -187,11 +187,9 @@ fn root_scan(
     let predicate = match selection {
         RootSelection::PublishedFirst { access } => {
             let first = format!(
-                concat!(
-                    "source_id = {} AND (record_order = 0 OR ",
-                    "(record_order IS NULL AND record_id = concat(root_id, ':0')))"
-                ),
-                fyrr_storage::sql(source)
+                "source_id = {} AND {}",
+                fyrr_storage::sql(source),
+                crate::apply::FIRST_RECORD
             );
             if access {
                 // A permission scan can reauthorize a purged revision. Content

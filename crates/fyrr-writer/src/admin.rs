@@ -327,7 +327,7 @@ fn admin_router(state: Arc<AdminState>) -> Router<Arc<AdminState>> {
                             .insert(header::ALLOW, header::HeaderValue::from_static("GET"));
                         return res;
                     }
-                    match crate::envelopes::status(&s.config).await {
+                    match crate::envelopes::status(&s.config, false).await {
                         Ok(v) => Json(v).into_response(),
                         Err(e) => ApiError::from(e).read_response(),
                     }

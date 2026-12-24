@@ -1,6 +1,7 @@
 //! The `fyrr writer` subcommands, full build only.
 
 use crate::{Result, WriterError};
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -86,7 +87,14 @@ pub enum WriterCommand {
     /// Show publications, envelopes, quarantine, backpressure and the last permission and member read per source.
     /// Counts are relative to the printed, pinned content_sequence and exact in
     /// a quiescent namespace. Concurrent commits and arrivals can overcount pending work.
-    Status,
+    Status {
+        /// Include per-source content, quarantine and account counts. Reads additional storage.
+        #[arg(long)]
+        sources: bool,
+        /// Print JSON even on a terminal.
+        #[arg(long)]
+        json: bool,
+    },
     /// Publish a retained version of a write API namespace again.
     Restore {
         /// Retained publication ID to restore through a new fenced Lance commit.
@@ -433,10 +441,14 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                         .map(|report| with_keys_left_out(report, &left_out))
                 })
             }
-            WriterCommand::Status => runtime_command(runtime, async {
-                let mut report = crate::envelopes::status(config).await?;
+            WriterCommand::Status { sources, json } => runtime_command(runtime, async {
+                let mut report = crate::envelopes::status(config, *sources).await?;
                 warn_fixed_settings(loaded, &config.namespace_settings(), &mut report);
-                Ok(report)
+                Ok(if std::io::stdout().is_terminal() && !json {
+                    status_table(&report)
+                } else {
+                    report.to_string()
+                })
             }),
             WriterCommand::Restore {
                 publication: Some(publication),
@@ -537,10 +549,126 @@ fn report_error(error: &WriterError) {
     }
 }
 
+fn status_table(report: &serde_json::Value) -> String {
+    use std::fmt::Write;
+    let mut table = String::new();
+    let _ = writeln!(
+        table,
+        "{:<13} {:<9} {:<12} WARNINGS",
+        "PUBLICATION", "PENDING", "BLOCKED"
+    );
+    let _ = writeln!(
+        table,
+        "{:<13} {:<9} {:<12} {}",
+        report["content_sequence"].to_string(),
+        report["pending_envelopes"].to_string(),
+        report["blocked_sources"].to_string(),
+        report["warnings"]
+    );
+    if let Some(recovery) = report.get("recovery") {
+        let state = if recovery["accepted_at"].is_null() {
+            "closed"
+        } else {
+            "open"
+        };
+        let _ = writeln!(
+            table,
+            "recovery {state}  accepted_at {}  rights_as_of {}",
+            recovery["accepted_at"], recovery["rights_as_of"]
+        );
+        for entry in recovery["pending"].as_array().into_iter().flatten() {
+            let _ = writeln!(table, "  pending  {entry}");
+        }
+    }
+    for field in [
+        "kept_reader_sources",
+        "unsynced_sources",
+        "retired_sources_configured",
+    ] {
+        if report[field].as_array().is_some_and(|ids| !ids.is_empty()) {
+            let _ = writeln!(table, "{field}  {}", report[field]);
+        }
+    }
+    if report["quarantine"]
+        .as_object()
+        .is_some_and(|q| !q.is_empty())
+    {
+        let _ = writeln!(
+            table,
+            "Quarantine entries in all retained envelopes  {}",
+            report["quarantine"]
+        );
+    }
+    if let Some(sources) = report["sources"].as_object() {
+        let width = sources
+            .keys()
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or_default()
+            .max(6);
+        let _ = writeln!(
+            table,
+            "\n{:<width$}  {:<20}  {:>9}  {:>5}  {:>8}  SKIPPED BY REASON",
+            "SOURCE", "LAST READ (UTC)", "AGE (s)", "DOCS", "UNLINKED"
+        );
+        for (id, row) in sources {
+            let at = row["last_read_at"]
+                .as_str()
+                .and_then(|s| s.get(..19))
+                .unwrap_or_else(|| row["content_read"].as_str().unwrap_or("unknown"));
+            let age = row["age_ms"]
+                .as_u64()
+                .map_or_else(|| "-".into(), |ms| (ms / 1000).to_string());
+            let accounts = match row.get("unlinked_accounts") {
+                None => "-".into(),
+                Some(v) if v.is_null() => "?".into(),
+                Some(v) => v.to_string(),
+            };
+            let skipped = match row["quarantine_entries"].as_object() {
+                None => "unknown".into(),
+                Some(counts) if counts.is_empty() => "0".into(),
+                Some(counts) => counts
+                    .iter()
+                    .map(|(reason, n)| format!("{reason}={n}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            let gap = if row["quarantine_history"] == "incomplete" {
+                " (incomplete)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                table,
+                "{id:<width$}  {at:<20}  {age:>9}  {:>5}  {accounts:>8}  {skipped}{gap}",
+                row["documents"].to_string()
+            );
+        }
+        let _ = writeln!(
+            table,
+            "{}",
+            report["quarantine_period"].as_str().unwrap_or_default()
+        );
+    } else {
+        for read in report["source_reads"].as_array().into_iter().flatten() {
+            let _ = writeln!(
+                table,
+                "{:<20} {:<12} {}",
+                read["source_id"].as_str().unwrap_or_default(),
+                read["kind"].as_str().unwrap_or_default(),
+                read["last_read_at"].as_str().unwrap_or("unknown")
+            );
+        }
+        table.push_str("Use --sources for document and account counts (extra storage reads).\n");
+    }
+    table.push_str("Use --json for all fields.");
+    table.replace(|c: char| c != '\n' && c.is_control(), " ")
+}
+
 #[allow(clippy::print_stdout, clippy::print_stderr)]
-fn runtime_command(
+fn runtime_command<T: std::fmt::Display>(
     runtime: &tokio::runtime::Runtime,
-    future: impl std::future::Future<Output = Result<serde_json::Value>>,
+    future: impl std::future::Future<Output = Result<T>>,
 ) -> ExitCode {
     match runtime.block_on(future) {
         Ok(report) => {
@@ -780,6 +908,34 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::build_runtime;
+
+    #[test]
+    fn status_table_shows_recovery_and_the_sources_behind_warnings() {
+        let mut report = serde_json::json!({
+            "recovery":{"accepted_at":null,"pending":[{"entry":"team:members","reason":"awaiting_read"}]},
+            "kept_reader_sources":["notes"],
+            "unsynced_sources":["archive"],
+            "retired_sources_configured":["old"],
+        });
+        let table = super::status_table(&report);
+        assert!(table.contains("recovery closed"));
+        assert!(table.contains("team:members") && table.contains("awaiting_read"));
+        for field in [
+            "kept_reader_sources",
+            "unsynced_sources",
+            "retired_sources_configured",
+        ] {
+            assert!(
+                table.lines().any(
+                    |line| line.starts_with(field) && line.contains(&report[field].to_string())
+                ),
+                "{table}"
+            );
+        }
+        report["recovery"] = serde_json::json!({"accepted_at":"2026-12-24T12:00:00Z","pending":[]});
+        let accepted = super::status_table(&report);
+        assert!(accepted.contains("recovery open") && accepted.contains("2026-12-24T12:00:00Z"));
+    }
 
     #[test]
     fn build_runtime_applies_configured_worker_threads_without_env_mutation() {

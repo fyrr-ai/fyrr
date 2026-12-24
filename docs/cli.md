@@ -161,7 +161,7 @@ fyrr reader search "refund policy" --limit 5 --output metadata
 | `writer commit [--stage-timings]` | Publishes what the syncs prepared. [Details](#commit). |
 | `writer commit --receipt ENVELOPE_ID` | Prints which publication applied an envelope. Writes nothing. [Details](#look-up-a-receipt). |
 | `writer serve [--jobs N] [--timeout DURATION]` | Syncs, commits and maintains until you stop it. Runs `--jobs` (default `4`, 1–256) workers at once and stops each after `--timeout` (default `10m`). [Details](#serve). |
-| `writer status` | Prints what waits, what is quarantined or blocked, and how old the rights are. [Details](#status). |
+| `writer status [--sources] [--json]` | Shows pending work, quarantine and the age of rights. Both flags need v0.3.0. [Details](#status). |
 | `writer maintain` | Removes deleted data, compacts files and updates indexes. [Details](#maintain). |
 | `writer verify` | Scans the whole served version for errors. [Details](#verify). |
 | `writer repair-sidecars` | Writes missing or damaged [sidecars](operations.md#sidecars). [Details](#repair-sidecars). |
@@ -337,13 +337,35 @@ With the write API, it also looks once an hour at
 fyrr writer status
 ```
 
-The command prints JSON about the served version and what waits behind it:
+**To check whether a sync reached the index (needs v0.3.0),** run
+`fyrr writer status --sources`. A terminal shows a table. Pipe the output or add
+`--json` for JSON. For routine monitoring, leave out `--sources`. Only this flag
+scans the published documents and reads extra cursors and identity snapshots.
+
+Under `sources`, look up the source ID from your configuration.
+
+- `last_read_at` and `age_ms` give the last completed content read, including one
+  that found nothing. `content_read` is `completed`, `never` if no completion is
+  recorded, or `unknown` if the content chain is broken or the cursor is damaged or lost.
+- `documents` counts published documents once each, even with multiple sections.
+  A completed read with zero documents may be empty or still waiting for a commit.
+  A person's access can narrow what they find.
+- `quarantine_entries` counts skips by reason along the retained chain of content
+  envelopes confirmed by the cursor, including pending work. One document can count
+  more than once. The count stops at the first missing envelope. When maintenance
+  removes older history, `quarantine_history` is `incomplete`. Counts then give a
+  lower bound, with `null` for an unknown count and `{}` only for a known zero.
+- For `permissions = "sync"`, `unlinked_accounts` counts active accounts in the
+  published member snapshot that resolve to no person. Without a snapshot the count
+  is `null` (`?` in the table). Fixed sources show a dash.
+
+The standard JSON fields describe the served version and what waits behind it.
 
 | Field | What it shows |
 | --- | --- |
 | `content_sequence` | The publication that the counts below refer to. They are exact only while nothing is being written. |
 | `envelopes`, `pending_envelopes` | All envelopes, and those that wait for a commit. |
-| `quarantine` | The number of [quarantined](architecture.md#terms) entries for each reason. |
+| `quarantine` | The number of [quarantined](architecture.md#terms) entries for each reason in all envelopes still in storage. |
 | `fragments`, `index_segments` | The number of data files, and of segments of each index. |
 | `directory` | The directory provider and, in `identity_generation`, the generation of the published users and groups. |
 | `source_reads` | The age of the last permissions and members read of each source. [Alert on it](operations.md#alert-on-source-reads). |
