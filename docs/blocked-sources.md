@@ -97,6 +97,13 @@ If `fyrr writer status` warns
 `unsynced_source_inputs`, a `sync` source was removed or switched without being retired.
 Check the sources in `unsynced_sources` ([sources](configuration.md#sources)).
 
+**A block that you deleted while fyrr 0.2.0 was running** left no published `readers` to keep.
+The documents are then open to the readers they were indexed for, also to those you removed
+from the list later, and no warning names the source. Do one of these:
+
+- Put the block back with the `readers` you want, and run `fyrr writer commit`.
+- Retire or purge the source.
+
 ## Blocked sources
 
 fyrr keeps the sync state of each source in two kinds of objects:

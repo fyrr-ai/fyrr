@@ -35,7 +35,8 @@
    `<reader.mirror_path>.paths` exists, an earlier release left it. Delete it when no old
    reader runs.
 4. Replace the binary or image of **every** writer. Until an older writer is replaced, it
-   can fail with `newer_release_required`.
+   can fail with `newer_release_required`. A writer of 0.2.0 also
+   [drops kept readers](#a-writer-of-020-drops-kept-readers).
 5. Check the result:
 
    ```sh
@@ -51,6 +52,9 @@
   [metadata file](#refusal-codes) of a newer minor version. After that they fail with
   `newer_release_required`. To write again, put the newer release back.
 
+- **A writer of 0.2.0** also [drops kept readers](#a-writer-of-020-drops-kept-readers).
+  Check that before you go back.
+
 **While no writer can publish, the rights are frozen too.** A revoked right, a removed
 member and a user deactivated in the directory all keep their access.
 
@@ -63,6 +67,20 @@ readers and then all writers:
 | New write API namespaces [without some indexes](#indexes-that-a-namespace-can-leave-out) | A [content manifest](#what-is-promised) of version 6.1. | Refuses to publish to that namespace, if it supports only 6.0. |
 
 Nothing takes the head back to 4.2, not even a restore.
+
+### A writer of 0.2.0 drops kept readers
+
+After 0.2.0, a `fixed` source whose `[[sources]]` block was deleted, or that was switched to
+`sync`, [keeps its last published `readers`](blocked-sources.md#why-deleting-the-block-is-not-enough).
+A writer of 0.2.0 does not know this. Its next commit drops them, and the documents are open to
+the readers they were indexed for.
+
+- **Upgrade every writer** before you delete such a block or switch such a source.
+- **Before you go back to 0.2.0,** run `fyrr writer status`. For each source in
+  `kept_reader_sources`, put its block back with `permissions = "fixed"` and the `readers` you
+  want, or retire the source.
+- **If you deleted a block while 0.2.0 was running,**
+  [put it back or retire the source](blocked-sources.md#why-deleting-the-block-is-not-enough).
 
 ### Upgrade across a major
 
