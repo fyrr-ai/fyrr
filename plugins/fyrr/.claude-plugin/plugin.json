@@ -1,7 +1,7 @@
 {
   "name": "fyrr",
-  "version": "0.2.1",
-  "description": "Reminds Claude Code at the start of every session to search fyrr, the company context, before it searches files or asks you. Add the fyrr MCP server separately.",
+  "version": "0.3.0",
+  "description": "Look up earlier decisions with sources and dates. A session reminder asks Claude Code to search fyrr first. Add the fyrr MCP server separately.",
   "author": {
     "name": "fyrr",
     "url": "https://fyrr.dev"

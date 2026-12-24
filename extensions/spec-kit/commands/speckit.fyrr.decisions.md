@@ -1,0 +1,1 @@
+../../../plugins/fyrr/skills/fyrr-decisions/SKILL.md

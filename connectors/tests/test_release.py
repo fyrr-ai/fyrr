@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import textwrap
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -142,7 +143,9 @@ def test_release_retry_finishes_before_publication(tmp_path, failure):
 
 
 REPO = Path(__file__).parents[2]
+EXTENSION = "fyrr-spec-kit-1.2.3.zip"
 PACKAGES = {
+    EXTENSION,
     "fyrr_connectors-0.0.0-py3-none-any.whl",
     "fyrr_connectors-0.0.0.tar.gz",
     "fyrr_client-0.0.0-py3-none-any.whl",
@@ -212,6 +215,8 @@ def release_root(tmp_path):
     ):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(name)
+    for path in ("extensions/spec-kit", "plugins/fyrr/skills"):
+        shutil.copytree(REPO / path, root / path, symlinks=True)
     (root / "connectors").mkdir()
     (root / "clients/python").mkdir(parents=True)
     (root / "clients/typescript/src").mkdir(parents=True)
@@ -261,6 +266,12 @@ def verified(bundle):
     return {file.name: file.read_bytes() for file in bundle.iterdir()}
 
 
+def check_extension_checksum(files):
+    checksum = f"{hashlib.sha256(files[EXTENSION]).hexdigest()}  {EXTENSION}".encode()
+    assert files["SHA256SUMS"].splitlines().count(checksum) == 1
+    assert files["manifest.txt"].splitlines().count(b"sha256 " + checksum) == 1
+
+
 def test_release_rebuild_keeps_the_last_complete_bundle(release_root, tmp_path):
     root, tools, binaries = release_root
     out = tmp_path / "out"
@@ -278,6 +289,19 @@ def test_release_rebuild_keeps_the_last_complete_bundle(release_root, tmp_path):
         *PACKAGES,
         "SHA256SUMS",
     } <= set(before)
+
+    with zipfile.ZipFile(bundle / EXTENSION) as archive:
+        command = "commands/speckit.fyrr.decisions.md"
+        assert sorted(archive.namelist()) == ["LICENSE", "NOTICE", command, "extension.yml"]
+        assert (
+            archive.read("extension.yml")
+            == (root / "extensions/spec-kit/extension.yml").read_bytes()
+        )
+        assert (
+            archive.read(command)
+            == (root / "plugins/fyrr/skills/fyrr-decisions/SKILL.md").read_bytes()
+        )
+    check_extension_checksum(before)
 
     other = tmp_path / "other"
     skipped = release(root, tools, binaries, other, "--no-images", "--no-packages")
@@ -297,9 +321,11 @@ def test_release_rebuild_keeps_the_last_complete_bundle(release_root, tmp_path):
             path.name for path in (root / "target").iterdir() if path.name != "release-logs"
         ] == []
 
+    os.utime(root / "extensions/spec-kit/extension.yml", (1000000000, 1000000000))
     rebuilt = release(root, tools, binaries, out, "--no-images")
     assert rebuilt.returncode == 0, rebuilt.stderr
     after = verified(bundle)
+    assert after[EXTENSION] == before[EXTENSION]
     assert (
         after["fyrr_connectors-0.0.0-py3-none-any.whl"]
         != before["fyrr_connectors-0.0.0-py3-none-any.whl"]
@@ -401,7 +427,7 @@ def test_a_run_after_a_killed_swap_restores_the_previous_bundle(release_root, tm
     assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
 
 
-def platform_bundle(directory, platform, payload):
+def platform_bundle(directory, platform, payload, *, packages=None):
     """A platform directory as scripts/release writes it, reduced to what the combiner reads."""
     directory.mkdir(parents=True)
     (directory / "manifest.txt").write_text(
@@ -409,9 +435,10 @@ def platform_bundle(directory, platform, payload):
     )
     (directory / f"fyrr-1.2.3-{platform}").write_text(payload)
     (directory / "LICENSE").write_text("license")
-    if platform == "linux-x86_64":
-        for name in PACKAGES:
-            (directory / name).write_text(payload)
+    if packages is None:
+        packages = PACKAGES if platform == "linux-x86_64" else set()
+    for name in packages:
+        (directory / name).write_text(payload)
     subprocess.run(["bash", "-c", "sha256sum -- * >SHA256SUMS"], cwd=directory, check=True)
     return directory
 
@@ -442,8 +469,17 @@ def test_failed_combine_swap_keeps_the_previous_bundle(release_root, tmp_path):
     for name in PACKAGES:
         assert before[name] == b"linux-x86_64 first"
         assert name.encode() in before["SHA256SUMS"] and name.encode() in before["manifest.txt"]
-    missing = combine(root, tools, out, inputs["second"][1:])
-    assert missing.returncode != 0
+    check_extension_checksum(before)
+    primary, secondary = inputs["second"]
+    extra = platform_bundle(tmp_path / "extra", "linux-aarch64", "zip", packages={EXTENSION})
+    duplicate = combine(root, tools, out, [primary, extra])
+    assert duplicate.returncode != 0 and "duplicate package" in duplicate.stderr
+    partial = platform_bundle(
+        tmp_path / "partial", "linux-x86_64", "no zip", packages=PACKAGES - {EXTENSION}
+    )
+    missing = combine(root, tools, out, [partial, secondary])
+    assert missing.returncode != 0 and "fyrr-spec-kit" in missing.stderr
+    assert combine(root, tools, out, [secondary]).returncode != 0
     assert verified(bundle) == before
 
     # The final rename fails: the previous bundle stays, complete and verified.

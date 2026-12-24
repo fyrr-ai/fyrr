@@ -422,20 +422,63 @@ links and record the versions, dates and answers.
 1. Ask it to use fyrr by name. If that works, the connection is fine.
 2. Change the instructions with [`reader.instructions`](reader-writer.md#reader), for
    example to name your sources.
-3. With Claude Code, add the plugin.
+3. With Claude Code, add the [plugin](#claude-code-plugin-optional).
+
+## Look up earlier decisions
+
+Ask what your team agreed before changing a feature. The `fyrr-decisions`
+skill needs only a connected reader. It searches with a short question,
+opens relevant passages with `fetch` and reports the decision, sources,
+dates, contradictions and open questions. It writes no files.
+
+| Result | What to do |
+| --- | --- |
+| Nothing found | Try the words your team used. The search covers only what you can read. |
+| The answer is incomplete | Check the reported gaps before relying on the decision. |
+| The reader did not answer | Check the connection with `/mcp` and retry. |
+
+[Spec Kit](software-factory.md#look-up-decisions-with-spec-kit) can run the
+same lookup before writing a specification and a plan.
 
 ### Claude Code plugin (optional)
 
-An agent with many tools sometimes looks through files first. The plugin adds a reminder
-at the start of every Claude Code session:
+Install the plugin, then start a new session.
 
 ```sh
 claude plugin install fyrr --marketplace fyrr-ai/fyrr
 ```
 
-- It adds no server and holds no credentials. Connect the reader as above.
-- Its text is fixed
-  ([`session-start.txt`](https://github.com/fyrr-ai/fyrr/blob/main/plugins/fyrr/hooks/session-start.txt))
-  and does not follow `reader.instructions`.
-- Set `FYRR_PLUGIN_HOOK=off` in the environment to silence it.
-- It is made for Claude Code only.
+Try `/fyrr:fyrr-decisions What did we decide about invoice exports?`
+
+The plugin also adds a fixed
+[`session-start.txt`](https://github.com/fyrr-ai/fyrr/blob/main/plugins/fyrr/hooks/session-start.txt)
+reminder to search first. It adds no server and holds no credentials.
+Changing `reader.instructions` leaves the reminder unchanged. Set
+`FYRR_PLUGIN_HOOK=off` to silence the reminder and keep the skill.
+
+Run both commands to remove the plugin and its marketplace.
+
+```sh
+claude plugin uninstall fyrr@fyrr
+claude plugin marketplace remove fyrr
+```
+
+### Codex skill
+
+From the root of a [fyrr checkout](https://github.com/fyrr-ai/fyrr),
+copy the skill into your personal skills directory.
+
+```sh
+mkdir -p "$HOME/.agents/skills/fyrr-decisions"
+cp plugins/fyrr/skills/fyrr-decisions/SKILL.md "$HOME/.agents/skills/fyrr-decisions/"
+```
+
+Start a new session and try
+`$fyrr-decisions What did we decide about invoice exports?`
+
+Remove the file and its empty directory to uninstall the skill.
+
+```sh
+rm "$HOME/.agents/skills/fyrr-decisions/SKILL.md"
+rmdir "$HOME/.agents/skills/fyrr-decisions"
+```
