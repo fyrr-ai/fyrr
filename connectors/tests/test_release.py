@@ -293,6 +293,30 @@ def test_failed_first_release_leaves_no_output_directory(release_root, tmp_path)
     assert not (tmp_path / "missing").exists()
 
 
+@pytest.mark.parametrize("name", ["fyrr", "fyrr-reader"])
+def test_release_rejects_newer_glibc(release_root, tmp_path, name):
+    root, tools, binaries = release_root
+    out = tmp_path / "out"
+    filename = f"{name}-1.2.3-linux-{os.uname().machine}"
+    # Control only the symbol versions, independent of the test host's glibc.
+    readelf = tools / "readelf"
+    readelf.write_text(f"""#!/usr/bin/env bash
+if [[ "$1" == --version-info ]]; then
+  if [[ "${{2##*/}}" == "{filename}" ]]; then echo "Name: GLIBC_2.35"; fi
+  echo "Name: GLIBC_2.34"
+  echo "Name: GLIBC_2.9"
+else
+  PATH="${{PATH#*:}}" exec readelf "$@"
+fi
+""")
+    readelf.chmod(0o755)
+    failed = release(root, tools, binaries, out, "--no-images")
+    assert failed.returncode != 0
+    assert f"{filename} references GLIBC_2.35" in failed.stderr
+    assert "limit is GLIBC_2.34" in failed.stderr
+    assert not out.exists()
+
+
 def test_failed_swap_restores_the_previous_bundle(release_root, tmp_path):
     root, tools, binaries = release_root
     out = tmp_path / "out"

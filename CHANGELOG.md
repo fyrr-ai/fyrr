@@ -28,6 +28,8 @@ The [documentation](https://fyrr.ai/docs/quickstart) is rewritten for a first re
 
 ### Fixed
 
+- The Linux downloads of `fyrr` and `fyrr-reader` now target glibc 2.34 for
+  Ubuntu 22.04, Debian 12 and Rocky Linux 9.
 - `fyrr writer verify` also checks the policy and the identity that the serving
   head names. It passed a backup without its identity, which could not be
   copied back.
