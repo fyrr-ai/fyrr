@@ -42,7 +42,7 @@ services:
       retries: 12
 
   fyrr:
-    image: ${FYRR_IMAGE:-ghcr.io/fyrr-ai/fyrr:0.2.0}
+    image: ${FYRR_IMAGE:-ghcr.io/fyrr-ai/fyrr:0.2.1}
     depends_on:
       embeddings:
         condition: service_healthy

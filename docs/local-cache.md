@@ -223,7 +223,7 @@ EmbeddingGemma. A larger one can find better matches, but is slower and needs mo
 
 ## Use a local build
 
-The example uses the 0.2.0 image. To test a checkout instead, create `.env` as above and
+The example uses the 0.2.1 image. To test a checkout instead, create `.env` as above and
 then run this in `examples/local-cache`. It builds and
 [tests the images](deployment.md#images), needs the [build tools](../CONTRIBUTING.md) and
 takes a while the first time:
