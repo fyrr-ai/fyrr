@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Run after the sample handbook is searchable. Requires Claude Code and jq.
+set -euo pipefail
+
+project=${COMPOSE_PROJECT_NAME:-fyrr-local-cache}
+config=$(jq -nc --arg project "$project" '{
+  mcpServers: {fyrr: {
+    command: "docker",
+    args: ["compose", "-p", $project, "exec", "-T", "fyrr", "python3", "/cache", "reader", "serve"]
+  }}
+}')
+question='What broke on Friday? Why release on Tuesday? Who signs off?
+Search the handbook with fyrr. Give one short line per file. Cite filenames.'
+
+# Keep repository context and files out of the conversation.
+work=$(mktemp -d)
+trap 'rmdir "$work"' EXIT
+cd "$work"
+printf '%s\n\n' "$question"
+claude -p --no-session-persistence --strict-mcp-config --mcp-config "$config" --tools "" \
+  --allowedTools mcp__fyrr__search mcp__fyrr__fetch \
+  --verbose --output-format stream-json -- "$question" |
+  jq --unbuffered -r '
+    if .type == "assistant" then
+      .message.content[] | select(.type == "tool_use") |
+      .name + (if .input.root_id then "  " + .input.root_id else "" end)
+    elif .type == "result" then
+      "\n" + .result
+    else empty end'
