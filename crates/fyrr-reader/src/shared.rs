@@ -33,7 +33,7 @@ struct Call<T> {
 enum Step<T> {
     Idle(BoxFuture<'static, T>),
     Polling,
-    /// Without an output when the poll panicked.
+    /// Without an output when the poll panicked; a later poll panics then.
     Ended,
 }
 
@@ -142,7 +142,7 @@ impl<T: Clone> Future for Shared<T> {
             call,
             next: Step::Ended,
         };
-        // Declared after `turn`: a panic drops it before the others hear of it.
+        // Declared after `turn`: a panic drops the future before the step ends.
         let mut future = future;
         let waker = Waker::from(call.waiting.clone());
         match future.as_mut().poll(&mut Context::from_waker(&waker)) {
@@ -159,7 +159,8 @@ impl<T: Clone> Future for Shared<T> {
     }
 }
 
-/// One poll of the future, whose end hands a wake on to those who wait.
+/// One poll of the future, whose end hands a wake or the output on to those
+/// who wait.
 struct Turn<'a, T> {
     call: &'a Call<T>,
     next: Step<T>,
@@ -171,7 +172,13 @@ impl<T> Drop for Turn<'_, T> {
             let mut step = lock(&self.call.step);
             *step = std::mem::replace(&mut self.next, Step::Ended);
             let mut wakers = lock(&self.call.waiting.0);
-            if wakers.woken || matches!(*step, Step::Ended) {
+            // Not after a panic: it may be contained where it happened, and a
+            // request task that panics too stops the scheduler.
+            let wake = match *step {
+                Step::Idle(_) => wakers.woken,
+                _ => self.call.output.get().is_some(),
+            };
+            if wake {
                 std::mem::take(&mut wakers.registered)
             } else {
                 BTreeMap::new()
@@ -198,7 +205,8 @@ mod tests {
 
     /// A waiter that comes during another one's poll is woken when that poll
     /// ends after a wake, whether the poller then leaves or stays without
-    /// being polled again, and when it ends the future or panics.
+    /// being polled again, and when it ends the future. After a panic it is
+    /// not woken, and panics if it is polled.
     #[test]
     fn a_waiter_that_comes_during_a_poll_is_not_forgotten() {
         for poller in ["leaves", "stays", "ends", "panics"] {
@@ -232,14 +240,14 @@ mod tests {
                 let mut cx = Context::from_waker(Waker::noop());
                 std::panic::catch_unwind(AssertUnwindSafe(|| waiter.poll_unpin(&mut cx))).ok()
             };
-            let (polled, output) = match poller {
-                "ends" => (Some(Poll::Ready(7)), Some(Poll::Ready(7))),
-                "panics" => (None, None),
-                _ => (Some(Poll::Pending), Some(Poll::Ready(7))),
+            let (polled, wakes, output) = match poller {
+                "ends" => (Some(Poll::Ready(7)), 1, Some(Poll::Ready(7))),
+                "panics" => (None, 0, None),
+                _ => (Some(Poll::Pending), 1, Some(Poll::Ready(7))),
             };
             assert_eq!(poll(&mut first), polled);
             let _first = (poller == "stays").then_some(first);
-            assert_eq!(woken.0.load(Ordering::SeqCst), 1, "{poller}");
+            assert_eq!(woken.0.load(Ordering::SeqCst), wakes, "{poller}");
             let mut late = late.lock().unwrap().take().unwrap();
             assert_eq!(poll(&mut late), output);
         }
