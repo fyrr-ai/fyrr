@@ -114,12 +114,15 @@ pub(crate) fn host_error_from_result(result: &[u8]) -> Option<StartError> {
 }
 
 /// Enumerates entry points without importing or executing providers.
-pub(crate) async fn inventory(host: &mut Host) -> Result<String, String> {
+pub(crate) async fn inventory(host: &mut Host) -> Result<String, crate::ProviderReason> {
     host.document(&serde_json::json!({"t": "inventory"})).await
 }
 
 /// Loads metadata for exactly one entry point.
-pub(crate) async fn discover_provider(host: &mut Host, name: &str) -> Result<String, String> {
+pub(crate) async fn discover_provider(
+    host: &mut Host,
+    name: &str,
+) -> Result<String, crate::ProviderReason> {
     host.document(&serde_json::json!({"t": "discover", "name": name}))
         .await
 }
@@ -133,7 +136,10 @@ async fn checked_provider(
     source: &fyrr_core::config::SourceConfig,
 ) -> Result<crate::providers::Discovery, String> {
     let discovery = crate::providers::parse_discovery(
-        discover_provider(host, &source.provider).await?.as_bytes(),
+        discover_provider(host, &source.provider)
+            .await
+            .map_err(|reason| reason.hint().unwrap_or("Python failure"))?
+            .as_bytes(),
     )?;
     if crate::providers::check_source(index, source, &discovery)
         .iter()

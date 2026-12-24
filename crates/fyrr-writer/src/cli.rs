@@ -530,7 +530,9 @@ fn warn_fixed_settings(
 #[allow(clippy::print_stderr)]
 fn report_error(error: &WriterError) {
     eprintln!("error: {error}");
-    if let Some(hint) = fyrr_storage::code_hint(error.as_str(), None) {
+    if let Some(hint) = error.provider_reason().hint() {
+        eprintln!("{hint}");
+    } else if let Some(hint) = fyrr_storage::code_hint(error.as_str(), None) {
         eprintln!("{hint}");
     }
 }
@@ -722,7 +724,12 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
                 };
                 match result {
                     Ok(json) if crate::worker::send(json.as_bytes()).is_ok() => ExitCode::SUCCESS,
-                    _ => ExitCode::from(exit::FAILURE),
+                    Err(reason) => {
+                        let _ =
+                            crate::worker::send(serde_json::json!(reason).to_string().as_bytes());
+                        ExitCode::from(exit::FAILURE)
+                    }
+                    Ok(_) => ExitCode::from(exit::FAILURE),
                 }
             })
         }

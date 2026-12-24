@@ -502,7 +502,9 @@ fn first_run_hints_name_the_setting_without_printing_private_values_on_local_sto
         if dry {
             args.push("--dry-run");
         }
-        let stderr = check(run(&config, &args), 1, &["scope.paths", "read"]);
+        let output = run(&config, &args);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("not_found"));
+        let stderr = check(output, 1, &["scope.paths", "not found"]);
         assert_eq!(stderr.matches("scope.paths").count(), 1);
         assert!(!stderr.contains("matched no files"));
     }

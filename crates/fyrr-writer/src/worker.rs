@@ -33,8 +33,8 @@ static RESULT_CHANNEL: Mutex<Option<UnixStream>> = Mutex::new(None);
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Diagnostic {
     ProviderFailure,
-    /// The provider failed with an error of its own, whose code is listed.
-    ProviderCode(crate::python::FailureCode),
+    /// Only a listed code and a closed category can reach the supervisor.
+    ProviderDetail(Option<crate::python::FailureCode>, crate::ProviderReason),
     BatchRejected,
     InvalidSource,
     WorkerFailure,
@@ -46,7 +46,7 @@ impl Diagnostic {
     /// The closed code, as the report spells it.
     pub(crate) const fn code(self) -> &'static str {
         match self {
-            Self::ProviderFailure | Self::ProviderCode(_) => "provider_failure",
+            Self::ProviderFailure | Self::ProviderDetail(..) => "provider_failure",
             Self::BatchRejected => "batch_rejected",
             Self::InvalidSource => "invalid_source",
             Self::WorkerFailure => "worker_failure",
@@ -59,8 +59,8 @@ impl Diagnostic {
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::ProviderFailure => "the provider failed",
-            Self::ProviderCode(code) => {
+            Self::ProviderFailure | Self::ProviderDetail(None, _) => "the provider failed",
+            Self::ProviderDetail(Some(code), _) => {
                 return write!(f, "the provider failed: {}", code.as_str());
             }
             Self::BatchRejected => "the provider batch was rejected",

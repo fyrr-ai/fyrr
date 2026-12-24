@@ -50,3 +50,14 @@ why = "Explain how to publish the first documents."
 [[expect]]
 match = '^search before publication \| messages\[1\]: - -> "error: publication_unavailable"$'
 why = "The existing error code sorts after the hint."
+
+# Only the worker host has a sources directory.
+[[step]]
+name = "missing folder"
+host = "commit"
+run = ["writer", "sync", "notes", "--kind", "reconcile"]
+want = 1
+
+[[expect]]
+match = '^missing folder \| messages\[0\]: "For source notes, check that each folder in scope\.paths exists and the writer can read it and its files\." -> "Source notes: A folder was not found, so check that each entry in scope\.paths points to an existing folder\."$'
+why = "The host now distinguishes a missing folder from a read permission failure."

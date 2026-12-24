@@ -11,6 +11,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - `reader search` lists hits on a terminal and keeps JSON for pipes and `--json`. Set `RUST_LOG=debug` to see `authorization_cache` counts.
 - `writer sync` and `reader search` suggest fixes for first-run errors, and `writer sync` names a local source whose file patterns match nothing.
+- `writer sync` distinguishes missing folders from denied access and suggests fixes for authentication, permission and rate-limit failures. Install the matching `fyrr-connectors` wheel with the writer.
 
 ### Fixed
 

@@ -52,6 +52,12 @@ class ProviderFailure(Exception):
     """A provider failed; `args[0]` is a value-free JSON description."""
 
 
+def failure_code(error: BaseException) -> str | None:
+    args = error.args
+    code = args[0] if len(args) == 1 else None
+    return code if type(code) is str and code in FAILURE_CODES else None
+
+
 def describe(error: BaseException) -> dict[str, Any]:
     """Exception type and the last code locations, without the message (or,
     for the SDK's own violations, with its value-free message). An error whose
@@ -70,8 +76,8 @@ def describe(error: BaseException) -> dict[str, Any]:
     )
     if isinstance(error, ContractViolation | ConfigError) and raised_by_sdk:
         described["message"] = str(error)
-    if len(error.args) == 1 and isinstance(error.args[0], str) and error.args[0] in FAILURE_CODES:
-        described["code"] = error.args[0]
+    if code := failure_code(error):
+        described["code"] = code
     return described
 
 
@@ -115,7 +121,10 @@ def discover(name: str | None = None) -> str:
             continue
         try:
             record["info"] = json.loads(json.dumps(entry.load()()))
-        except Exception:
+        except Exception as error:
+            if name is not None:
+                # As in run(), the host reports a single provider's failure separately.
+                raise ProviderFailure(json.dumps(describe(error))) from None
             record["error"] = {"type": "provider_failure"}
         providers.append(record)
     return json.dumps({"sdk_version": sdk_version(), "providers": providers})
