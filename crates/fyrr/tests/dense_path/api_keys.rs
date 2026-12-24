@@ -532,6 +532,23 @@ async fn last_key_revocation_reaches_a_running_reader() {
     reader.stop().await;
 }
 
+/// The command warned of exactly the keys at these places of the file, by their
+/// variable, never by secret or name.
+fn keys_left_out(output: &Output, keys: &[(usize, &Key)]) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warned = stderr.matches("warning: identity.api_keys[").count();
+    assert_eq!(warned, keys.len(), "{stderr}");
+    for (index, key) in keys {
+        let path = format!("warning: identity.api_keys[{index}].key: ");
+        assert!(
+            stderr.contains(&path) && stderr.contains(key.variable),
+            "{stderr}"
+        );
+        let output = report(output);
+        assert!(!output.contains(&key.secret) && !output.contains(key.name));
+    }
+}
+
 #[tokio::test]
 #[ignore = "real writer, HTTP MCP executable and local storage; scripts/ci"]
 async fn bad_secret_does_not_block_revocation() {
@@ -548,6 +565,19 @@ async fn bad_secret_does_not_block_revocation() {
     let present = [&good, &other, &malformed];
     let published = deployment.publish(&all, &present, "");
     assert!(published.status.success(), "{}", report(&published));
+    let bad = [(2, &malformed), (3, &unset)];
+    let left_out = json!(["identity.api_keys[2].key", "identity.api_keys[3].key"]);
+    keys_left_out(&published, &bad);
+    let receipt: Value = serde_json::from_slice(&published.stdout).unwrap();
+    assert_eq!(receipt["api_keys_left_out"], left_out);
+    let pulled = writer(&deployment.commit, &present)
+        .args(["writer", "sync", "--directory"])
+        .output()
+        .unwrap();
+    assert!(pulled.status.success(), "{}", report(&pulled));
+    keys_left_out(&pulled, &bad);
+    let pulled: Value = serde_json::from_slice(&pulled.stdout).unwrap();
+    assert_eq!(pulled["api_keys_left_out"], left_out);
     let (_, before) = identity(&deployment.commit).await;
     let cfg = fyrr_core::config::load(&deployment.commit).unwrap().config;
     let bound = |key: &Key| {
@@ -575,8 +605,10 @@ async fn bad_secret_does_not_block_revocation() {
         .output()
         .unwrap();
     assert!(!refused.status.success(), "{}", report(&refused));
+    keys_left_out(&refused, &bad);
     let keyed = deployment.keys(&[&good, &other]);
     assert!(keyed.status.success(), "{}", report(&keyed));
+    keys_left_out(&keyed, &[]);
 
     let mut reader =
         Reader::start_appended(&deployment.shipped(), &deployment.root, key_http).await;

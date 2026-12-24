@@ -83,7 +83,7 @@ example of the format and leaves out keys that a running deployment may need, su
 - **A new or changed API key** also needs [`fyrr writer keys`](identity.md#publish-the-keys).
 - **Some settings are fixed when the namespace is created:** the embedding model and most of
   `[namespace]`. The namespace then keeps them, whatever a file says
-  ([what is fixed](tuning.md#what-is-fixed)).
+  ([what is fixed](tuning.md#what-is-fixed)). `writer status` names the ones that differ.
 - **For your editor**, `schemas/config.schema.json` is the JSON Schema of the file.
 
 ## Secrets

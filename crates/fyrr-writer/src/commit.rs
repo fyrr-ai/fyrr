@@ -144,6 +144,8 @@ pub(crate) struct Tick {
     pub published: bool,
     /// What maintenance the served version shows due.
     pub(crate) maintenance: Due,
+    /// The settings of the namespace, from the policy that `writer commit` read.
+    pub(crate) settings: Option<NamespaceSettings>,
 }
 
 /// What identifies a pinned dataset: the storage, the namespace, its
@@ -253,6 +255,7 @@ async fn tick(
         let tick = Tick {
             published: false,
             maintenance,
+            settings: Some(policy.settings),
         };
         return Ok((receipt, tick));
     }
@@ -271,6 +274,7 @@ async fn tick(
     let tick = Tick {
         published: true,
         maintenance,
+        settings: Some(policy.settings),
     };
     Ok((receipt, tick))
 }

@@ -6,9 +6,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Subcommand;
-use fyrr_core::config::{self, LoadedConfig};
+use fyrr_core::config::{self, Issue, LoadedConfig};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::exit;
+use fyrr_core::publication::NamespaceSettings;
 use fyrr_core::units::ConfigDuration;
 use fyrr_reader::artifact;
 use fyrr_storage::{StorageError, head_in, namespace_store};
@@ -154,8 +155,9 @@ pub enum NamespaceAction {
     /// `identity.hashing_key` must be the source's. A copy that stopped is
     /// completed by running the command again.
     Copy {
-        /// A configuration file of the destination deployment: its `[storage]`
-        /// and `identity.hashing_key` are used, nothing else.
+        /// A configuration file of the destination deployment. Its `[storage]`,
+        /// `[identity]` and `[[sources]]` are used; the namespace keeps the
+        /// settings it was created with.
         #[arg(long)]
         to_config: std::path::PathBuf,
     },
@@ -279,6 +281,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
     );
     with_config(path, existing, |loaded, runtime| {
         let config = &loaded.config;
+        let left_out = keys_left_out(command, config);
         match command {
             WriterCommand::Providers | WriterCommand::Worker(_) => {
                 unreachable!("handled before config")
@@ -294,10 +297,11 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 directory,
             } => {
                 if *directory {
-                    return runtime_command(
-                        runtime,
-                        crate::directory_pull::pull(config, timeout.as_duration()),
-                    );
+                    return runtime_command(runtime, async {
+                        crate::directory_pull::pull(config, timeout.as_duration())
+                            .await
+                            .map(|report| with_keys_left_out(report, &left_out))
+                    });
                 }
                 let options = SyncOptions {
                     config_path: path,
@@ -322,14 +326,17 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 stage_timings,
                 receipt,
             } => runtime_command(runtime, async {
-                let result = if let Some(id) = receipt {
-                    crate::commit::receipt(config, id).await
-                } else {
-                    crate::commit::commit_until_stopped(config, *stage_timings, None, None)
-                        .await
-                        .map(|(receipt, _)| receipt)
-                };
-                result.map(|receipt| serde_json::json!(receipt))
+                if let Some(id) = receipt {
+                    let receipt = crate::commit::receipt(config, id).await?;
+                    return Ok(serde_json::json!(receipt));
+                }
+                let (receipt, tick) =
+                    crate::commit::commit_until_stopped(config, *stage_timings, None, None).await?;
+                let mut report = with_keys_left_out(serde_json::json!(receipt), &left_out);
+                if let Some(settings) = &tick.settings {
+                    warn_fixed_settings(loaded, settings, &mut report);
+                }
+                Ok(report)
             }),
             WriterCommand::Namespace {
                 action: NamespaceAction::Create,
@@ -418,12 +425,17 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     eprintln!("error: {error}");
                     return ExitCode::from(exit::FAILURE);
                 }
-                runtime_command(
-                    runtime,
-                    crate::serve::run(loaded, path, usize::from(*jobs), timeout.as_duration()),
-                )
+                runtime_command(runtime, async {
+                    crate::serve::run(loaded, path, usize::from(*jobs), timeout.as_duration())
+                        .await
+                        .map(|report| with_keys_left_out(report, &left_out))
+                })
             }
-            WriterCommand::Status => runtime_command(runtime, crate::envelopes::status(config)),
+            WriterCommand::Status => runtime_command(runtime, async {
+                let mut report = crate::envelopes::status(config).await?;
+                warn_fixed_settings(loaded, &config.namespace_settings(), &mut report);
+                Ok(report)
+            }),
             WriterCommand::Restore {
                 publication: Some(publication),
                 ..
@@ -443,6 +455,73 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             }
         }
     })
+}
+
+/// The API keys that `command` cannot publish, because the secret is unset or
+/// malformed, by their path in the file: no output holds the name of a key. The
+/// others are published, so stderr says so of each one.
+#[allow(clippy::print_stderr)]
+fn keys_left_out(command: &WriterCommand, config: &config::Config) -> Vec<String> {
+    let here = |key: &config::ApiKeyConfig| crate::membership::reads_here(config, key);
+    let publishes = |key: &config::ApiKeyConfig| match command {
+        WriterCommand::Keys => true,
+        WriterCommand::Commit { receipt: None, .. }
+        | WriterCommand::Sync {
+            directory: true, ..
+        } => here(key),
+        // One without a committer or a directory publishes no identity; one with
+        // the write API also does so in namespaces of other names.
+        WriterCommand::Serve { .. } => {
+            (config.writer.serve.committer
+                || config.identity.directory.provider != config::DirectoryProvider::None)
+                && (here(key)
+                    || config.namespace.settings.write_api.is_some()
+                        && key.roles.contains(&config::ApiKeyRole::Read))
+        }
+        _ => false,
+    };
+    let mut paths = Vec::new();
+    for (index, key) in crate::membership::unusable_api_keys(config) {
+        if publishes(key) {
+            let path = format!("identity.api_keys[{index}].key");
+            let message = format!(
+                "not published: the variable {} is not set or holds no API key",
+                key.key.env
+            );
+            eprintln!("{}", Issue::warning(&path, message));
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn with_keys_left_out(mut report: serde_json::Value, paths: &[String]) -> serde_json::Value {
+    if !paths.is_empty() {
+        report["api_keys_left_out"] = serde_json::json!(paths);
+    }
+    report
+}
+
+/// Names in `report` and on stderr each fixed setting of the file that has no
+/// effect, because the namespace was created with another value.
+#[allow(clippy::print_stderr)]
+fn warn_fixed_settings(
+    loaded: &LoadedConfig,
+    recorded: &NamespaceSettings,
+    report: &mut serde_json::Value,
+) {
+    let paths = loaded.fixed_settings_that_differ(recorded);
+    if paths.is_empty() {
+        return;
+    }
+    for path in &paths {
+        let message = "has no effect: the namespace was created with another value, which is fixed";
+        eprintln!("{}", Issue::warning(path, message));
+    }
+    if let Some(serde_json::Value::Array(warnings)) = report.get_mut("warnings") {
+        warnings.push("fixed_settings_differ".into());
+    }
+    report["fixed_settings_differ"] = serde_json::json!(paths);
 }
 
 /// The closed error code, and what to do about it when it needs more than its name.
@@ -500,7 +579,8 @@ fn with_config(
 fn load_config(path: &Path) -> Result<LoadedConfig, ExitCode> {
     match config::load(path) {
         Ok(loaded) => {
-            let issues = loaded.validate();
+            let mut issues = loaded.validate();
+            issues.extend(fyrr_storage::local_root_not_private(&loaded.config));
             for issue in &issues {
                 eprintln!("{issue}");
             }

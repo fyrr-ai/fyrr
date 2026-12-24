@@ -2,7 +2,7 @@
 
 use crate::error::*;
 use clap::Subcommand;
-use fyrr_core::config::{LoadedConfig, Severity};
+use fyrr_core::config::{LoadedConfig, ProcessEnvironment, Severity};
 use fyrr_core::exit;
 use fyrr_core::mcp::OutputMode;
 use std::path::Path;
@@ -59,6 +59,22 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
     // for the writer without one (see `Config::http_authentication_missing`).
     if serving && loaded.config.http_authentication_missing() {
         eprintln!("error: configuration_invalid");
+        return ExitCode::from(exit::CONFIG);
+    }
+    // Nobody is admitted without the hashing key; only an anonymous search of a
+    // public reader needs none.
+    let identity = &loaded.config.identity;
+    let http = loaded.config.reader.http.as_ref();
+    let anonymous = http.is_some_and(|http| http.public_read)
+        && identity.oidc.is_none()
+        && identity.api_keys.is_empty();
+    if serving
+        && !anonymous
+        && let Some(key) = &identity.hashing_key
+        && let Err(issue) = key.resolve(&ProcessEnvironment)
+    {
+        eprintln!("error: configuration_invalid");
+        eprintln!("identity.hashing_key: {}", issue.message);
         return ExitCode::from(exit::CONFIG);
     }
     let runtime = if serving_http {
@@ -144,6 +160,9 @@ pub fn load(config: &Path) -> Result<LoadedConfig, ExitCode> {
             .unwrap_or("configuration_invalid");
         eprintln!("error: {code}");
         return Err(ExitCode::from(exit::CONFIG));
+    }
+    if let Some(issue) = fyrr_storage::local_root_not_private(&loaded.config) {
+        eprintln!("{issue}");
     }
     Ok(loaded)
 }

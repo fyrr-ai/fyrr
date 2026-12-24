@@ -162,7 +162,8 @@ Two commands publish two different things. A new key can read after both:
   does not start if it has no OIDC either.
 - **Set the variable of every key wherever you commit or run `fyrr writer sync --directory`.**
   Both leave out a key whose secret is missing or malformed, and publish the others. The key
-  then reads nothing.
+  then reads nothing. They warn about it on stderr and list it in `api_keys_left_out` of
+  their output, and so does `fyrr writer serve`.
 - **Two keys with the same secret** stop the commit.
 - **`config check` finds** unset variables, malformed secrets and duplicates. With `--no-env`
   it does not look at the variables.

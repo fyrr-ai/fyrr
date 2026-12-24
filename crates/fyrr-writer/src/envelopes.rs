@@ -6,7 +6,7 @@ use crate::maintenance::age;
 use crate::{Result, WriterError};
 use chrono::Utc;
 use futures::{StreamExt, TryStreamExt};
-use fyrr_core::config::Config;
+use fyrr_core::config::{Config, StorageBackend};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope, chain_position};
 use fyrr_core::layout::NamespaceLayout;
@@ -333,9 +333,16 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         *index_segments.entry(&index.name).or_default() += 1;
     }
     // The Lance dataset and the version the head serves, for an operator's
-    // direct read of it (docs/guides/direct-lance-queries.md).
-    let lance_dataset =
-        NamespaceLayout::new(&config.storage.uri, &config.namespace.name).dataset_uri();
+    // direct read of it (docs/duckdb.md). DuckDB does not decode a file URI, so a
+    // local path with percent-encoded characters is given as the path itself.
+    let local = match config.storage.backend() {
+        Some(StorageBackend::Local { root }) if config.storage.uri.contains('%') => {
+            root.to_str().map(str::to_owned)
+        }
+        _ => None,
+    };
+    let storage = local.as_deref().unwrap_or(&config.storage.uri);
+    let lance_dataset = NamespaceLayout::new(storage, &config.namespace.name).dataset_uri();
     let lance_version = head.content.as_ref().map(|p| p.lance_version);
     let mut report = serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"lance_dataset":lance_dataset,"lance_version":lance_version,"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?});
     if !unsynced.is_empty() {

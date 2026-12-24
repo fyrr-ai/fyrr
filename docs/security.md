@@ -333,7 +333,7 @@ as root: run it as the owner of the data, or change the owner first.
 
 | Directory | Code when it is refused |
 | --- | --- |
-| Local storage and its staging directory | `storage_unavailable` |
+| Local storage and its staging directory | `storage_unavailable`. For the directory in `storage.uri`, a warning on stderr names it |
 | The reader's mirror, and the directory above it when the reader starts | `storage_unavailable` |
 | The writer's working space `fyrr-writer-<uid>` in `TMPDIR`, else beside the mirror. Its owner needs read, write and search permission | `scratch_unavailable` |
 | `embedding.local_cache`, and the directory of each source in it | `embedding_local_cache_configuration_invalid` |

@@ -3,8 +3,10 @@
 
 use serde_json::Value;
 
+use super::defaults::derive_defaults;
 use super::secret::{as_secret_ref, collect_secret_refs, secret_like};
-use super::{Environment, Issue, LoadedConfig};
+use super::{Config, Environment, Issue, LoadedConfig, ProcessEnvironment};
+use crate::publication::NamespaceSettings;
 
 /// Where an effective value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +52,41 @@ impl LoadedConfig {
             }
         }
         issues
+    }
+
+    /// The settings the file sets that differ from `recorded`, those its namespace
+    /// was created with, which apply instead of the file's. An attribute index is
+    /// none of them: a write request changes it.
+    pub fn fixed_settings_that_differ(&self, recorded: &NamespaceSettings) -> Vec<String> {
+        // `config` may hold the recorded settings already, `raw` never does.
+        let Ok(mut config) = self.raw.clone().try_into::<Config>() else {
+            return Vec::new();
+        };
+        derive_defaults(&mut config, &self.raw);
+        let mut differ = Vec::new();
+        // Its endpoint and credential are not fixed, whether there is one is.
+        if recorded.rerank.is_none() && config.namespace.rerank.take().is_some() {
+            differ.push("namespace.rerank".to_owned());
+        }
+        let Some(applied) = config.with_settings(recorded) else {
+            return differ;
+        };
+        let values = |config| {
+            let raw = self.raw.clone();
+            LoadedConfig { config, raw }.effective_values(&ProcessEnvironment)
+        };
+        let applied = values(applied);
+        differ.extend(
+            values(config)
+                .into_iter()
+                .filter(|value| {
+                    value.origin == Origin::File
+                        && !value.path.starts_with("namespace.attribute_indexes")
+                        && !applied.contains(value)
+                })
+                .map(|value| value.path),
+        );
+        differ
     }
 
     fn effective_table(&self) -> toml::Table {

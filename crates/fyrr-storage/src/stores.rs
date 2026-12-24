@@ -6,7 +6,7 @@ use super::conditional;
 #[cfg(feature = "test-store")]
 use super::test_store;
 use super::{StorageError, diagnostics, local};
-use fyrr_core::config::{Config, ProcessEnvironment, StorageBackend};
+use fyrr_core::config::{Config, Issue, ProcessEnvironment, StorageBackend};
 use object_store::{
     ObjectStore,
     aws::{AmazonS3Builder, AmazonS3ConfigKey},
@@ -39,6 +39,24 @@ pub(super) fn open_local(root: &std::path::Path) -> Result<local::LocalStore, St
         } else {
             StorageError::StorageUnavailable
         }
+    })
+}
+
+/// A warning when the local root of `config` exists and [`open_local`] refuses it
+/// as not private: the code alone, `storage_unavailable`, does not say so.
+pub fn local_root_not_private(config: &Config) -> Option<Issue> {
+    let StorageBackend::Local { root } = config.storage.backend()? else {
+        return None;
+    };
+    let meta = std::fs::symlink_metadata(root.components().as_path()).ok()?;
+    (!local::is_private_directory(&meta)).then(|| {
+        Issue::warning(
+            "storage.uri",
+            format!(
+                "fyrr refuses {root:?}: it must be a directory, not a symlink, that belongs \
+                 to the user who runs fyrr and is closed to others (chmod 700)"
+            ),
+        )
     })
 }
 

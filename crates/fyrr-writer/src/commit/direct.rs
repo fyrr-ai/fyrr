@@ -574,6 +574,7 @@ pub(crate) async fn direct_with(
         return Ok(Tick {
             published: false,
             maintenance: Due::default(),
+            settings: None,
         });
     }
     let since = asked
@@ -814,6 +815,7 @@ async fn publish_groups(
     Ok(Tick {
         published: lease.publications().await != before,
         maintenance,
+        settings: None,
     })
 }
 
