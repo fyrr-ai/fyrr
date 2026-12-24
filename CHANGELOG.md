@@ -27,6 +27,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - On S3, a reader gives up a connection that delivers nothing for 5 s and asks
   again for what is missing, instead of waiting up to 30 s. `AWS_READ_TIMEOUT`
   [sets another limit](docs/operations.md#when-s3-goes-silent).
+- A plain `strong` search of a version whose files are all local runs while its
+  version check reads the head, if the requests in progress leave compute
+  threads idle, and is answered once the check confirms that version and the
+  caller's rights. It then takes about the longer of the two times, not their
+  sum. Other searches, such as listings, batches and those with `exact`,
+  `contains`, `phrase`, `fields` or reranking, and all in namespaces with
+  `embedding.reader_live`, run after the check as before.
 
 ## [0.2.0] - 2026-12-23
 

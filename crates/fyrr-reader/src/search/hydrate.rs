@@ -298,9 +298,9 @@ impl PreparedReader {
                         // work ends, including batch scratch and retired pins.
                         let claims = (
                             pin.clone(),
-                            self.current.execution_slot.clone(),
                             self.generation.reservation.clone(),
                             scratch.clone(),
+                            self.current.execution_slot.clone(),
                         );
                         lance_core::utils::tokio::spawn_cpu(move || {
                             let _claims = claims;

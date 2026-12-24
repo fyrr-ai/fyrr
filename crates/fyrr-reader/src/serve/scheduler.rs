@@ -4,6 +4,9 @@ use futures::future::OptionFuture;
 mod checks;
 use checks::{TICK, VersionChecks};
 
+mod early;
+pub(super) use early::EarlySearch;
+
 mod warming;
 use warming::Warming;
 
@@ -157,7 +160,7 @@ struct Scheduler {
     reported_at: Option<Instant>,
     /// Whether the reservation changed since the last accounting line.
     unreported: bool,
-    running: FuturesUnordered<tokio::task::JoinHandle<PreparedReader>>,
+    running: FuturesUnordered<tokio::task::JoinHandle<Finished>>,
     pending: VecDeque<Job>,
     hup: tokio::signal::unix::Signal,
     next_tick: Instant,
@@ -167,7 +170,8 @@ struct Scheduler {
     native_slots: Arc<tokio::sync::Semaphore>,
     admitted: Arc<tokio::sync::Semaphore>,
     sparse_helpers: Arc<std::sync::atomic::AtomicUsize>,
-    /// A request gave its native permit up (for a provider wait or on drop).
+    /// A request gave its native permit up (for a provider wait or on drop),
+    /// or waits to take one back. It holds a weak reference while it waits.
     released: Arc<tokio::sync::Notify>,
     /// The request copies of the template that the generation's memory
     /// reservation counts besides the template (`worker_count`). A copy holds
@@ -176,11 +180,15 @@ struct Scheduler {
     copies: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     copies_total: usize,
+    /// The copies of stopped early searches that have not ended.
+    stopped: early::Stopped,
     template: Option<PreparedReader>,
     input: mpsc::Receiver<Job>,
     control: mpsc::Receiver<oneshot::Sender<Result<Value>>>,
     served: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
     cap: usize,
+    /// The threads that all searches of this process score on.
+    compute_threads: usize,
 }
 
 impl Scheduler {
@@ -242,11 +250,13 @@ impl Scheduler {
             copies: Arc::new(tokio::sync::Semaphore::new(worker_count)),
             #[cfg(test)]
             copies_total: worker_count,
+            stopped: Arc::default(),
             template: Some(template),
             input,
             control,
             served,
             cap,
+            compute_threads: lance_core::utils::tokio::get_num_compute_intensive_cpus(),
         }
     }
     async fn run(mut self) {
@@ -469,7 +479,12 @@ impl Scheduler {
         let trigger = if self.handover {
             // Release the old generation only after its users, warming and any
             // in-flight collection have drained so the template pin stays held.
-            if !self.running.is_empty() || self.warm.active.is_some() || self.collection.is_some() {
+            // A scan of a stopped search can outlive its task.
+            if !self.running.is_empty()
+                || !crate::sync::lock(&self.stopped).is_empty()
+                || self.warm.active.is_some()
+                || self.collection.is_some()
+            {
                 return;
             }
             if self.template.take().is_some() {
@@ -507,6 +522,7 @@ impl Scheduler {
         ));
     }
     fn dispatch(&mut self, now: Instant) {
+        self.stop_unconfirmable();
         // The oldest request that no longer waits for a check: one with
         // little time must not expire behind one that can wait longer.
         while !self.handover
@@ -516,42 +532,35 @@ impl Scheduler {
                 .iter()
                 .position(|job| !self.checks.awaits_check(job, now))
         {
-            let reserved = self.copies.clone().try_acquire_owned().ok();
-            let Some((next, copy)) = reserved
-                .map(|copy| (oldest, copy))
-                .or_else(|| self.extra_copy(template, now))
-            else {
+            if early::hand_over(&mut self.pending, oldest) {
+                continue;
+            }
+            let reserved = match self.copies.clone().try_acquire_owned() {
+                Ok(copy) => Some((oldest, Arc::new(copy), None)),
+                Err(_) => early::lend(&self.stopped, &mut self.pending)
+                    .map(|lent| (oldest, lent.copy.clone(), Some(lent))),
+            };
+            let Some((next, copy, lent)) = reserved.or_else(|| {
+                let (next, copy) = self.extra_copy(template, now)?;
+                Some((next, Arc::new(copy), None))
+            }) else {
                 if let Some(active) = &self.warm.active {
                     active.yield_to_request.cancel();
                 }
                 #[cfg(test)]
                 self.context.test_hooks.copy_waited.notify_one();
-                break;
+                return;
             };
-            let Ok(permit) = self.native_slots.clone().try_acquire_owned() else {
-                break;
+            let Some(permit) = early::slot(&self.native_slots, &mut self.pending) else {
+                crate::sync::lock(&self.stopped).extend(lent);
+                return;
             };
             let Some(job) = self.pending.remove(next) else {
                 unreachable!("dispatch requires a pending job");
             };
-            let mut reader = template.request();
-            reader.current.copy_claim = Some(Arc::new(copy));
+            let reader = self.request_copy(template, copy, self.execution_slot(permit));
             #[cfg(test)]
-            let hooks = {
-                // Every reserved copy alive holds one of the permits.
-                let live = self.copies_total - self.copies.available_permits();
-                (self.context.test_hooks.copies_max)
-                    .fetch_max(live, std::sync::atomic::Ordering::SeqCst);
-                self.context.test_hooks.clone()
-            };
-            reader.current.execution_slot = Some(ExecutionSlot::new(
-                self.native_slots.clone(),
-                self.admitted.clone(),
-                self.cap,
-                self.sparse_helpers.clone(),
-                self.released.clone(),
-                permit,
-            ));
+            let hooks = reader.test_hooks.clone();
             let pin = reader.generation.publication.mirror_pin.request();
             // Keep each request in its own task for panic isolation. The
             // scheduler recovers the copy and learns from it on completion.
@@ -559,24 +568,42 @@ impl Scheduler {
                 #[cfg(test)]
                 let _ = hooks.request_thread.set(std::thread::current().id());
                 let _pin = pin;
-                let read_storage = matches!(&job.access, RequestAccess::Authenticated(subject) if subject.read_storage);
-                reader.mirror.start_request(read_storage);
-                if let Err(code) = job.bind(&mut reader).await {
-                    // Answer a timed-out binding before cleanup (#399 N126).
-                    job.reply.refuse(code);
-                    if code == DeadlineExceeded {
-                        tokio::task::yield_now().await;
-                        clean_up(&mut reader).await;
-                    }
-                    reader.current.execution_slot.take();
-                    return reader;
+                if let Some(lent) = lent {
+                    // The early search still uses the memory of the copy.
+                    lent.ended.cancelled().await;
                 }
-                let finished = execute(reader, job).await;
-                #[cfg(test)]
-                hooks.request_return.wait_once().await;
-                finished
+                Ok(answer(reader, job).await)
             }));
         }
+        self.start_early();
+    }
+    fn execution_slot(&self, permit: tokio::sync::OwnedSemaphorePermit) -> Arc<ExecutionSlot> {
+        ExecutionSlot::new(
+            self.native_slots.clone(),
+            self.admitted.clone(),
+            self.cap,
+            self.sparse_helpers.clone(),
+            self.released.clone(),
+            permit,
+        )
+    }
+    fn request_copy(
+        &self,
+        template: &PreparedReader,
+        copy: Arc<tokio::sync::OwnedSemaphorePermit>,
+        slot: Arc<ExecutionSlot>,
+    ) -> PreparedReader {
+        let mut reader = template.request();
+        reader.current.copy_claim = Some(copy);
+        reader.current.execution_slot = Some(slot);
+        #[cfg(test)]
+        {
+            // Every reserved copy alive holds one of the permits.
+            let live = self.copies_total - self.copies.available_permits();
+            (self.context.test_hooks.copies_max)
+                .fetch_max(live, std::sync::atomic::Ordering::SeqCst);
+        }
+        reader
     }
     /// The oldest search that may run beyond the reserved copies, and the
     /// memory for it. It starts only once they are all taken, so each of them
@@ -737,15 +764,23 @@ impl Scheduler {
         );
         drop(removed);
     }
-    fn on_finished(&mut self, reader: PreparedReader) {
-        self.checks.touch();
+    fn on_finished(&mut self, finished: Finished) {
+        // An early search that was stopped answered nobody.
+        if finished.is_ok() {
+            self.checks.touch();
+        }
         if let Some(template) = &mut self.template {
             if let Some(remaining) = &mut self.replaced_jobs
-                && reader.manifest.incarnation != template.manifest.incarnation
+                && *finished
+                    .as_ref()
+                    .map_or_else(|of| of, |reader| &reader.manifest.incarnation)
+                    != template.manifest.incarnation
             {
                 *remaining -= 1;
             }
-            template.learn(reader);
+            if let Ok(reader) = finished {
+                template.learn(reader);
+            }
         }
         #[cfg(test)]
         self.context.test_hooks.request_finished.notify_one();
@@ -763,6 +798,34 @@ impl Scheduler {
         self.checks.on_job(&job, self.preparation.is_some());
         self.pending.push_back(job);
     }
+}
+
+/// What a task of `running` gives back: the reader of a request, or the
+/// incarnation that an early search ran under which was stopped. That one keeps
+/// no memory until the scheduler looks at it.
+type Finished = std::result::Result<PreparedReader, String>;
+
+/// Binds and runs one dispatched job.
+async fn answer(mut reader: PreparedReader, job: Job) -> PreparedReader {
+    #[cfg(test)]
+    let hooks = reader.test_hooks.clone();
+    let read_storage =
+        matches!(&job.access, RequestAccess::Authenticated(subject) if subject.read_storage);
+    reader.mirror.start_request(read_storage);
+    if let Err(code) = job.bind(&mut reader).await {
+        // Answer a timed-out binding before cleanup (#399 N126).
+        job.reply.refuse(code);
+        if code == DeadlineExceeded {
+            tokio::task::yield_now().await;
+            clean_up(&mut reader).await;
+        }
+        reader.current.execution_slot.take();
+        return reader;
+    }
+    let finished = execute(reader, job, None).await;
+    #[cfg(test)]
+    hooks.request_return.wait_once().await;
+    finished
 }
 
 #[cfg(test)]
@@ -1072,9 +1135,9 @@ mod accounting_tests {
         Arc::make_mut(&mut replacement.manifest).incarnation = "replacement".into();
         scheduler
             .running
-            .push(tokio::spawn(std::future::ready(worker)));
+            .push(tokio::spawn(std::future::ready(Ok(worker))));
         scheduler.on_prepared(Ok(Ok(Some(replacement)))).await;
-        let mut done = scheduler.running.next().await.unwrap().unwrap();
+        let mut done = scheduler.running.next().await.unwrap().unwrap().unwrap();
         done.bind_subject(&subject, true).await.unwrap();
         assert_eq!(
             (retained_for_retry, Arc::ptr_eq(done.admission(), &cached)),
@@ -1087,9 +1150,9 @@ mod accounting_tests {
         let (release, wait) = oneshot::channel();
         scheduler.running.push(tokio::spawn(async move {
             wait.await.unwrap();
-            current
+            Ok(current)
         }));
-        scheduler.on_finished(done);
+        scheduler.on_finished(Ok(done));
         scheduler.on_prepared(Ok(Ok(None))).await;
         worker.bind_subject(&subject, true).await.unwrap();
         assert!(
@@ -1167,6 +1230,7 @@ mod accounting_tests {
             response_claims: Arc::default(),
             strong: true,
             queued: Arc::new(std::sync::atomic::AtomicBool::new(queued)),
+            early: None,
         }
     }
 
@@ -1367,6 +1431,213 @@ mod accounting_tests {
             while scheduler.running.next().await.is_some() {}
             assert_eq!(budget.aggregate.available_permits(), pages, "{case}");
             assert_eq!(scheduler.copies.available_permits(), 8, "{case}");
+        }
+    }
+
+    /// One of the running tasks ends.
+    async fn end_one(scheduler: &mut Scheduler) {
+        let finished = scheduler.running.next().await.unwrap().unwrap();
+        scheduler.on_finished(finished);
+    }
+
+    async fn end_all(scheduler: &mut Scheduler) {
+        while !scheduler.running.is_empty() {
+            end_one(scheduler).await;
+        }
+    }
+
+    /// A strong read that waits for its check is searched in a free place, and
+    /// stays queued. A request that may run gets that place in the same pass,
+    /// and begins once the search has ended. On every version that is not the
+    /// warm one no search starts, nor where the compute threads are busy.
+    #[tokio::test]
+    async fn an_early_search_gives_its_place_to_a_request_that_may_run() {
+        let mut fixture = LocalPublication::create("early-search").await;
+        fixture.config.reader.concurrency = Some(1);
+        fixture.config.embedding.reader_live = false;
+        let subject = RequestAccess::Authenticated(fixture.subject());
+        let job = |request, strong| {
+            let mut job = strong_job(true);
+            (job.request, job.strong, job.access) = (request, strong, subject.clone());
+            job
+        };
+        let search = |arguments: serde_json::Value| {
+            let arguments = serde_json::from_value(arguments).unwrap();
+            job(ToolCall::Search(Box::new(arguments)), true)
+        };
+        let cached = || job(ToolCall::Report, false);
+        let open = |job: &Job| (job.early.as_ref()).is_some_and(|early| early.place.is_some());
+        for version in ["cold", "superseded", "warm"] {
+            let mut reader = fixture.open_reader().await;
+            if version != "cold" {
+                reader.generation_state = crate::generation::GenerationState::WarmReady;
+            }
+            if version == "superseded" {
+                reader.generation.publication.mirror_pin.retire();
+            }
+            let (mut scheduler, _tx) = scheduler_for(reader);
+            scheduler.pending.push_back(search(json!({"query": "a"})));
+            scheduler.dispatch(Instant::now());
+            assert_eq!(scheduler.pending.len(), 1, "{version}");
+            let early = scheduler.pending[0].early.is_some();
+            assert_eq!(early, version == "warm", "{version}");
+            assert_eq!(scheduler.running.len(), usize::from(early), "{version}");
+            if !early {
+                continue;
+            }
+            // The check hands the read over to its search. A search of another
+            // version, under other rights or of an earlier namespace of the
+            // same name answers nothing: its read runs from the start.
+            let changes: [fn(&mut ServingHead); 5] = [
+                |_| (),
+                |head| head.content = None,
+                |head| head.policy.generation += 1,
+                |head| head.identity.generation += 1,
+                |head| head.incarnation.push('2'),
+            ];
+            for (at, change) in changes.into_iter().enumerate() {
+                let early = scheduler.pending[0].early.as_mut().unwrap();
+                change(Arc::make_mut(&mut early.head));
+                let head = early.head.clone();
+                scheduler.checks.start();
+                scheduler.checks.finish(true);
+                scheduler.dispatch(Instant::now());
+                assert!(scheduler.pending.is_empty());
+                let tasks = 1 + usize::from(at > 0);
+                assert_eq!(scheduler.running.len(), tasks, "{head:?}");
+                end_all(&mut scheduler).await;
+                scheduler.pending.push_back(search(json!({"query": "a"})));
+                scheduler.dispatch(Instant::now());
+            }
+            // A request keeps the place when the check confirms the older read
+            // before the search has ended, and that read runs after it.
+            scheduler.pending.push_back(cached());
+            for running in [2, 1] {
+                scheduler.dispatch(Instant::now());
+                assert_eq!(scheduler.running.len(), running);
+                assert_eq!(scheduler.pending.len(), 1);
+                assert!(scheduler.pending[0].strong && !open(&scheduler.pending[0]));
+                scheduler.checks.start();
+                scheduler.checks.finish(true);
+                end_one(&mut scheduler).await;
+            }
+            scheduler.dispatch(Instant::now());
+            assert!(scheduler.pending.is_empty());
+            end_one(&mut scheduler).await;
+            // An older read that is not searched early gets the place of a
+            // later one. One whose search has failed runs in its own.
+            let count = json!({"aggregations": [{"op": "count"}]});
+            let count = ToolCall::Aggregate(serde_json::from_value(count).unwrap());
+            let unknown = json!({"field": "unknown", "op": "eq", "value": 1});
+            let failing = search(json!({"query": "a", "filter": unknown})).request;
+            for (older, holder) in [(count, 1), (failing, 0)] {
+                let older = job(older, true);
+                let arrived = older.timing.arrived;
+                scheduler.pending.push_back(older);
+                scheduler.pending.push_back(search(json!({"query": "a"})));
+                scheduler.dispatch(Instant::now());
+                assert!(open(&scheduler.pending[holder]) && !open(&scheduler.pending[1 - holder]));
+                if holder == 0 {
+                    end_one(&mut scheduler).await;
+                }
+                scheduler.checks.start();
+                scheduler.checks.finish(true);
+                scheduler.dispatch(Instant::now());
+                assert_eq!(scheduler.pending.len(), 1);
+                assert!(scheduler.pending[0].timing.arrived > arrived);
+                scheduler.pending.clear();
+                end_all(&mut scheduler).await;
+            }
+            // The next request also gets the place of a read whose caller has
+            // left. It begins when nothing of that search runs any more: a scan
+            // inside a synchronous poll goes on for a while, with the slot.
+            scheduler.pending.push_back(search(json!({"query": "a"})));
+            scheduler.dispatch(Instant::now());
+            let early = scheduler.pending[0].early.as_ref().unwrap();
+            let scan = early.place.as_ref().unwrap().slot.clone();
+            scheduler.pending.clear();
+            // The stopped search itself keeps no reader, thus no memory.
+            assert!(scheduler.running.next().await.unwrap().unwrap().is_err());
+            // That of the scan keeps a sequential handover waiting.
+            scheduler.handover = true;
+            scheduler.prepare_if_due(Instant::now());
+            assert!(scheduler.template.is_some());
+            scheduler.handover = false;
+            scheduler.pending.push_back(cached());
+            scheduler.dispatch(Instant::now());
+            assert!(scheduler.pending.is_empty());
+            let begun = tokio::time::timeout(Duration::from_millis(50), scheduler.running.next());
+            assert!(begun.await.is_err());
+            drop(scan);
+            end_one(&mut scheduler).await;
+            // So does a running request that takes its slot back after a
+            // provider call.
+            let permit = scheduler.native_slots.clone().try_acquire_owned().unwrap();
+            let slot = scheduler.execution_slot(permit);
+            slot.release();
+            scheduler.pending.push_back(search(json!({"query": "a"})));
+            scheduler.dispatch(Instant::now());
+            assert!(open(&scheduler.pending[0]));
+            {
+                let mut back = std::pin::pin!(slot.reacquire());
+                assert!(futures::FutureExt::now_or_never(&mut back).is_none());
+                scheduler.dispatch(Instant::now());
+                assert!(futures::FutureExt::now_or_never(&mut back).is_some());
+            }
+            drop(slot);
+            end_all(&mut scheduler).await;
+            // No read is searched early twice.
+            scheduler.dispatch(Instant::now());
+            assert!(scheduler.running.is_empty());
+            scheduler.pending.clear();
+            // Where a copy is free a request takes no more than the slot, and
+            // one that finds no slot leaves the copy to the next.
+            scheduler.copies.add_permits(1);
+            scheduler.copies_total = 2;
+            scheduler.pending.push_back(search(json!({"query": "a"})));
+            scheduler.dispatch(Instant::now());
+            assert!(open(&scheduler.pending[0]));
+            scheduler.pending.extend([cached(), cached()]);
+            scheduler.dispatch(Instant::now());
+            assert_eq!(scheduler.pending.len(), 2);
+            assert_eq!(crate::sync::lock(&scheduler.stopped).len(), 1);
+            scheduler.pending.clear();
+            end_all(&mut scheduler).await;
+            // Of two searches that of the last read stops, also for a request
+            // that may run beyond the reserved copies.
+            scheduler.native_slots.add_permits(2);
+            scheduler.cap = 3;
+            scheduler.compute_threads = 12;
+            scheduler.pending.push_back(search(json!({"query": "a"})));
+            scheduler.pending.push_back(search(json!({"query": "a"})));
+            scheduler.dispatch(Instant::now());
+            assert!(scheduler.pending.iter().all(open));
+            let budget = scheduler.context.namespace.budget.clone();
+            let free = budget.aggregate.available_permits();
+            let plain = search(json!({"query": "a"})).request;
+            scheduler.pending.push_back(job(plain, false));
+            scheduler.dispatch(Instant::now());
+            assert_eq!(scheduler.pending.len(), 2);
+            assert!(open(&scheduler.pending[0]) && !open(&scheduler.pending[1]));
+            assert_eq!(budget.aggregate.available_permits(), free);
+            scheduler.pending.clear();
+            end_all(&mut scheduler).await;
+            scheduler.dispatch(Instant::now());
+            assert_eq!(scheduler.copies.available_permits(), 2);
+            assert_eq!(scheduler.native_slots.available_permits(), 3);
+            // Each search scores on four threads. The first starts on any host.
+            scheduler.cap = 4;
+            for (threads, used, starts) in
+                [(14, 2, true), (14, 3, false), (3, 0, true), (3, 1, false)]
+            {
+                scheduler.compute_threads = threads;
+                scheduler.native_slots = Arc::new(tokio::sync::Semaphore::new(4 - used));
+                scheduler.pending.push_back(search(json!({"query": "a"})));
+                scheduler.dispatch(Instant::now());
+                assert_eq!(open(&scheduler.pending[0]), starts, "{used} of {threads}");
+                scheduler.pending.clear();
+                end_all(&mut scheduler).await;
+            }
         }
     }
 

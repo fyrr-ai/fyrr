@@ -201,7 +201,8 @@ must do.
   also with an invalid cursor, `list_filters`, `aggregate` and an ordered `search`.
 - The reader compares the head at the start of the request with the head before the answer.
   A change that was already there at the start is no reason to refuse. The answer, also a
-  count, then follows the new rights.
+  count, then follows the new rights. A `strong` search that began before its
+  version check had ended can also run again under the new rights, and is then not refused.
 - **A request that runs out of time** answers `deadline_exceeded`, even if the rights
   changed meanwhile.
 - **A cancelled request** answers `cancelled` if the rights did not change, even if it never

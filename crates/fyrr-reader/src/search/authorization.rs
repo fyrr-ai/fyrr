@@ -1434,6 +1434,12 @@ impl PreparedReader {
                 .head_cache
                 .read_fresh(store.as_ref(), root)
                 .await
+        } else if self.current.early {
+            // The read of a later head, or of the rights it names, belongs to
+            // the check that runs and to the search that follows it.
+            (self.namespace.head_cache.held_in_memory())
+                .filter(|h| h.policy == self.head.policy && h.identity == self.head.identity)
+                .ok_or(fyrr_storage::StorageError::AuthorizationUnavailable)
         } else {
             self.namespace.head_cache.read(&store, root).await
         }
