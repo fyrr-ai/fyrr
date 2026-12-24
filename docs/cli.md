@@ -344,6 +344,7 @@ The command prints JSON about the served version and what waits behind it:
 | `source_reads` | The age of the last permissions and members read of each source. [Alert on it](operations.md#alert-on-source-reads). |
 | `blocked_sources` | Sources that cannot go on because an internal cursor or envelope is lost or damaged. See [blocked sources](blocked-sources.md#blocked-sources). |
 | `unsynced_sources` | Sources with stored rights that the configuration has since made `fixed` or left out. Present only when there are any. See [sources](configuration.md#sources). |
+| `kept_reader_sources` | Sources that their last published `fixed` readers go on reading, although the configuration does not name those readers any more. Present only when there are any. See [why](blocked-sources.md#why-deleting-the-block-is-not-enough). |
 | `retired_sources_configured` | Retired sources whose `[[sources]]` block you can [delete](blocked-sources.md#retiring-and-purging-sources). |
 | `fixed_settings_differ` | The settings of the file that have no effect, because the namespace was created with [other values](tuning.md#what-is-fixed). Present only when there are any. |
 | `warnings` | Warning codes. They never contain values from your configuration or data. |

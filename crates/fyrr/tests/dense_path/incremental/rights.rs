@@ -696,6 +696,15 @@ async fn incremental_a_published_fixed_reader_list_holds_until_it_is_replaced_on
         answer["structuredContent"]["documents"][0]["root_id"] == "a"
     };
     let sync = |kind: &str| worker_sync(&worker, &["incremental", "--kind", kind]);
+    // Whether `writer status` names the source as served by a list that its file does not name.
+    let kept = || {
+        let status = command(&commit, &["writer", "status"]);
+        let warned =
+            (status["warnings"].as_array().unwrap()).contains(&json!("fixed_readers_kept"));
+        let named = status["kept_reader_sources"] == json!(["incremental"]);
+        assert_eq!(warned, named, "{status}");
+        named
+    };
     initial(&root);
 
     // The person over stdio holds `grp:allow`.
@@ -712,9 +721,11 @@ async fn incremental_a_published_fixed_reader_list_holds_until_it_is_replaced_on
         configure(Some(&fixed(published)));
         publish(&commit);
         assert_eq!(reads(), published == "grp:allow");
+        assert!(!kept());
         configure(None);
         publish(&commit);
         assert_eq!(reads(), published == "grp:allow", "the block is deleted");
+        assert!(kept());
         let (before, _) = publication(&commit).await;
         publish(&commit);
         let (after, _) = publication(&commit).await;
@@ -753,9 +764,11 @@ async fn incremental_a_published_fixed_reader_list_holds_until_it_is_replaced_on
     configure(Some(synced));
     publish(&commit);
     assert!(!reads(), "the published list holds");
+    assert!(kept());
     sync("permissions");
     publish(&commit);
     assert!(reads(), "the source still grants it");
+    assert!(!kept());
 }
 
 /// The whole permissions read that ends the published reader list of a source that

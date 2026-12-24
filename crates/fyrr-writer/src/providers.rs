@@ -343,13 +343,19 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                 ));
             }
         }
+        let info = discovery
+            .find(&source.provider)
+            .and_then(|provider| provider.info.as_ref());
+        if sync && info.is_some_and(|info| !info.sync_kinds.contains(&SyncKind::Permissions)) {
+            issues.push(Issue::warning(
+                at("permissions"),
+                "its connector reads no permissions: if the source was \"fixed\" before, its last published readers keep reading it until it is purged",
+            ));
+        }
         if sync
             && source.intervals.members.is_none()
             && config.identity.directory.provider != DirectoryProvider::None
-            && discovery
-                .find(&source.provider)
-                .and_then(|provider| provider.info.as_ref())
-                .is_some_and(|info| info.sync_kinds.contains(&SyncKind::Members))
+            && info.is_some_and(|info| info.sync_kinds.contains(&SyncKind::Members))
         {
             issues.push(Issue::warning(
                 at("intervals.members"),

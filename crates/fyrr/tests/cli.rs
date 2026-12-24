@@ -687,16 +687,20 @@ mod providers {
             assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stderr}");
             assert!(stderr.contains(&format!("error: {path}: {message}")), "{path}: {stderr}");
         }
-        // A directory finds nobody in a source whose people fyrr never reads.
+        // A directory finds nobody in a source whose people fyrr never reads, and a source
+        // whose rights fyrr never reads keeps the readers of the time when it was `fixed`.
         let directory = "[identity.directory]\nprovider = \"snapshot\"\nsnapshot_file = \"/etc/fyrr/directory.json\"\n";
         let members = "members = \"30m\"\n";
-        for (directory, members, warned) in [
-            (directory, "", true),
-            (directory, members, false),
-            ("", "", false),
+        let unset = Some("intervals.members: not set");
+        let kept = Some("permissions: its connector reads no permissions");
+        for (provider, directory, members, expected) in [
+            ("sentinel-docs", directory, "", unset),
+            ("sentinel-docs", directory, members, None),
+            ("sentinel-docs", "", "", None),
+            ("incremental-content-only", "", "", kept),
         ] {
             let path = sandbox.input("fyrr.toml", &config_with(&format!(
-                "{directory}\n[[sources]]\nid = \"x\"\ntype = \"sentinel-docs\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n{members}[sources.scope]\nfixture = \"{}\"\n",
+                "{directory}\n[[sources]]\nid = \"x\"\ntype = \"{provider}\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n{members}[sources.scope]\nfixture = \"{}\"\n",
                 fixture.display()
             )));
             let output = fyrr(
@@ -711,12 +715,13 @@ mod providers {
             );
             let (_, stderr) = text(&output);
             assert!(output.status.success(), "{stderr}");
-            let warning = "warning: sources[0].intervals.members: not set";
-            assert_eq!(
-                stderr.contains(warning),
-                warned,
-                "{directory}{members}: {stderr}"
-            );
+            for warning in [unset, kept].into_iter().flatten() {
+                assert_eq!(
+                    stderr.contains(&format!("warning: sources[0].{warning}")),
+                    expected == Some(warning),
+                    "{provider} {directory}{members}: {stderr}"
+                );
+            }
         }
     }
 

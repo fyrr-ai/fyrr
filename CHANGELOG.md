@@ -57,7 +57,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - A `fixed` source whose `[[sources]]` block is deleted keeps the `readers` that
   were published last. A source switched from `fixed` to `sync` keeps them until
   a complete permissions read is committed. From then on a document that the
-  read does not name is readable by nobody.
+  read does not name is readable by nobody. `writer status` lists the sources that
+  keep such readers in `kept_reader_sources` and warns `fixed_readers_kept`, and
+  `config check` warns about a `sync` source whose connector reads no permissions.
 - A SCIM `PUT` without `active` keeps the `active` of the person.
 - `writer namespace recovery accept-backup-rights` refuses with
   `recovery_commit_required` while finished reads wait for a commit, reads of

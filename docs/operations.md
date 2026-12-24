@@ -48,7 +48,7 @@ date.
 | Prepared changes pile up | `fyrr_writer_pending_envelopes`, or `pending_envelopes` in `writer status`, keeps growing | Check that a [committer](architecture.md#terms) runs and that no source is blocked |
 | Changes are refused | `fyrr_writer_rejected_envelopes_total` grows | The worker reads them again. If it repeats, run `fyrr writer sync SOURCE` and read its report |
 | Deleted text stays too long | `physical_purge_deadline_at_risk` in the `warnings` of `writer status` | Check for `event=maintenance_failed`, then run `fyrr writer maintain` |
-| Configuration drift | `unsynced_source_inputs` or `retired_source_configured` in `warnings` | See [Retiring and purging sources](blocked-sources.md#retiring-and-purging-sources) |
+| Configuration drift | `unsynced_source_inputs`, `fixed_readers_kept` or `retired_source_configured` in `warnings` | See [Retiring and purging sources](blocked-sources.md#retiring-and-purging-sources) |
 | A setting without effect | `fixed_settings_differ` in `warnings` | See [What is fixed](tuning.md#what-is-fixed) |
 
 ## Monitoring

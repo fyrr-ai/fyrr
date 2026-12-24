@@ -77,7 +77,8 @@ Without its block, a source is no longer synced, but it is not retired either:
 
 - **With `permissions = "fixed"`**, the documents stay in the index, and the last published
   `readers` go on reading them. Nobody else can. Retire or purge the source before you
-  delete its block.
+  delete its block. `fyrr writer status` warns `fixed_readers_kept` and lists the source in
+  `kept_reader_sources`.
 - **With `permissions = "sync"`**, the stored rights stop granting access at the next
   commit that applies the configuration, or when a changed directory is published. A
   directory sync that finds no change leaves the published rights in effect. If you put the
@@ -87,7 +88,12 @@ Without its block, a source is no longer synced, but it is not retired either:
 Do not change the mode of a source: purge it and add it under a new `id`. From `sync` to
 `fixed`, the stored rights stop granting access in the same way, and `readers` applies. From
 `fixed` to `sync`, the last published `readers` apply until a complete permissions read is
-committed. After that, nobody reads a document that the read does not name. If `fyrr writer status` warns
+committed. After that, nobody reads a document that the read does not name. Until then the
+source stays in `kept_reader_sources`. **If its connector reads no permissions, that read
+never comes** and the old `readers` stay: purge the source. `fyrr config check` warns about
+such a connector.
+
+If `fyrr writer status` warns
 `unsynced_source_inputs`, a `sync` source was removed or switched without being retired.
 Check the sources in `unsynced_sources` ([sources](configuration.md#sources)).
 
