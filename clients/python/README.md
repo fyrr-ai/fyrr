@@ -52,10 +52,18 @@ counts = client.write(
     {
         "settings": {"write_api": {"open": False}, "attributes": {"version": "int"}},
         "upserts": [
-            {"id": "a", "text": "The backup job runs at night.", "version": 1,
-             "readers": ["usr:admin"]},
-            {"id": "b", "text": "The deploy needs two approvals.", "version": 1,
-             "readers": ["usr:admin"]},
+            {
+                "id": "a",
+                "text": "The backup job runs at night.",
+                "version": 1,
+                "readers": ["usr:admin"],
+            },
+            {
+                "id": "b",
+                "text": "The deploy needs two approvals.",
+                "version": 1,
+                "readers": ["usr:admin"],
+            },
         ],
     },
 )
