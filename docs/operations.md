@@ -240,7 +240,14 @@ with `authorization_unavailable` until it has prepared the new namespace's
 first publication, then switches to it without a restart; it never serves the old namespace's rows.
 Memory and disk are bounded by
 `reader.memory_max_bytes` and `reader.mirror_max_bytes`, for all open
-namespaces together. A reader of an earlier release kept the mirrors of namespaces opened by
+namespaces together. When the disk of the mirror is nearly full, the reader
+keeps answering and reads from storage what it cannot keep. To open a new
+version it still has to write a small file there. If something else has filled
+the disk to the last byte, it logs `event=mirror_pin_failed` and stays on the
+version it has, and requests with `consistency: "strong"` fail until there is
+space.
+
+A reader of an earlier release kept the mirrors of namespaces opened by
 request path in `<reader.mirror_path>.paths`; after stopping those readers,
 remove that directory (`rm -rf <reader.mirror_path>.paths`), because this
 release neither reads nor sweeps it.

@@ -1019,6 +1019,8 @@ doc = "docs/reader-writer.md"
 texts = [
   "wait up to 800 ms (capped by `deadline_ms`)",
   "Disk limit of the mirror in bytes (8 GiB).",
+  # MIN_DISK_RESERVE and DISK_RESERVE in crates/fyrr-reader/src/mirror.rs.
+  "a sixteenth of its disk free, at least 1 MiB and at most 16 MiB",
   "| `version_check_interval` | `30s` |",
   "caps the effective interval at 30 s",
   "requests wait up to 2 s for that check",

@@ -65,7 +65,7 @@ impl MirrorStore {
             }
         };
         let bytes = parts.iter().map(|p| p.len() as u64).sum::<u64>();
-        if self.used_bytes().ok()?.checked_add(bytes)? > self.shared.max_bytes {
+        if !self.fits(self.used_bytes().ok()?, bytes, self.disk_free(), bytes) {
             return None;
         }
         let mut output = std::fs::OpenOptions::new()

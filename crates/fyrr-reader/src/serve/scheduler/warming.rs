@@ -66,8 +66,9 @@ impl Warming {
         self.next = Instant::now();
         self.room_made = true;
     }
-    /// Record the loss and report whether an idle namespace was asked for room.
-    fn failed(&mut self, error: ReaderError, reader: Option<&PreparedReader>) -> bool {
+    /// Record the loss and report whether an idle namespace was asked for room,
+    /// which helps only if the files fit the mirror alone (`fits`).
+    fn failed(&mut self, error: ReaderError, fits: impl FnOnce() -> bool) -> bool {
         let reason = match error {
             MirrorCapacityExhausted => "mirror_capacity",
             PreparationBudgetExhausted => "memory_budget",
@@ -89,14 +90,16 @@ impl Warming {
         if error != MirrorCapacityExhausted || self.room_made || !(first || denied) {
             return false;
         }
-        let Some(reader) = reader else { return false };
-        // Closing another namespace cannot help if the files do not fit alone.
-        let files: u64 = reader.manifest.files.iter().map(|f| f.size_bytes).sum();
-        files <= reader.namespace.config.reader.mirror_max_bytes
-            && room
-                .asks
-                .send((room.name.clone(), room.reply.clone()))
-                .is_ok()
+        if !fits() {
+            // Its disk may have room later: the next failure looks again.
+            room.reply
+                .denied
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        room.asks
+            .send((room.name.clone(), room.reply.clone()))
+            .is_ok()
     }
 }
 
@@ -230,7 +233,12 @@ impl Scheduler {
                     return;
                 }
                 Ok(Err(reason)) if !superseded => {
-                    asked = self.warm.failed(reason, self.template.as_ref());
+                    asked = self.warm.failed(reason, || {
+                        self.template.as_ref().is_some_and(|reader| {
+                            let files = reader.manifest.files.iter().map(|f| f.size_bytes);
+                            files.sum::<u64>() <= reader.mirror.capacity()
+                        })
+                    });
                 }
                 _ => {}
             }
@@ -254,5 +262,34 @@ impl Scheduler {
         }
         self.warm.next = Instant::now() + self.warm.delay;
         self.warm.delay = (self.warm.delay * 2).min(Duration::from_secs(300));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Files that do not fit the mirror alone ask no namespace for room, until
+    /// a later failure finds that they do. That asks once.
+    #[test]
+    fn a_namespace_that_did_not_fit_asks_for_room_once_it_does() {
+        let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let mut warm = Warming {
+            active: None,
+            requested_until: None,
+            next: Instant::now(),
+            delay: WARM_DELAY,
+            loss: None,
+            room: Some(Room {
+                name: "a".into(),
+                asks,
+                reply: Arc::default(),
+            }),
+            room_made: false,
+        };
+        for (fits, asks) in [(false, false), (false, false), (true, true), (true, false)] {
+            assert_eq!(warm.failed(MirrorCapacityExhausted, || fits), asks);
+            assert_eq!(asked.try_recv().is_ok(), asks);
+        }
     }
 }
