@@ -493,7 +493,14 @@ async fn a_refused_body_asks_for_main_s_deadline() {
         let arrived = tokio::time::Instant::now();
         let mut request = axum::http::Request::new(axum::body::Body::from(body.clone()));
         request.extensions_mut().insert(arrived);
-        let got = match read_call(request, None, McpFormat::Structured).await {
+        let got = match read_call(
+            request,
+            None,
+            McpFormat::Structured,
+            &mut ToolMetric::new("mcp"),
+        )
+        .await
+        {
             Ok(call) => (call.deadline - arrived).as_millis(),
             Err(response) => panic!("{body}: {}", response.status()),
         };

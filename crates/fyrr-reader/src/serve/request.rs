@@ -1,6 +1,7 @@
 //! Request validation, subject binding and execution shared by HTTP and MCP.
 
 use super::*;
+use crate::metrics::ToolOutcome;
 
 #[derive(Clone, Debug)]
 pub(crate) enum ToolCall {
@@ -248,13 +249,29 @@ pub(super) async fn execute(
                     .await
                     .map(|output| Answer::Search(Box::new(output))),
                 ToolCall::Fetch(args) => {
-                    reader.fetch(args).await.and_then(value).map(Answer::Other)
+                    let output = reader.fetch(args).await?;
+                    *crate::sync::lock(&job.response_claims.outcome) = if output.document_changed {
+                        ToolOutcome::Incomplete
+                    } else {
+                        ToolOutcome::Complete(u32::from(!output.documents.is_empty()))
+                    };
+                    value(output).map(Answer::Other)
                 }
-                ToolCall::ListFilters(args) => reader
-                    .list_filters(args)
-                    .await
-                    .and_then(value)
-                    .map(Answer::Other),
+                ToolCall::ListFilters(args) => {
+                    let output = reader.list_filters(args).await?;
+                    let filters = [&output.projects, &output.source_types, &output.authors];
+                    *crate::sync::lock(&job.response_claims.outcome) = if filters
+                        .iter()
+                        .any(|f| f.status == fyrr_core::mcp::FilterStatus::TooMany)
+                    {
+                        ToolOutcome::Incomplete
+                    } else {
+                        ToolOutcome::Complete(u32::from(
+                            filters.iter().any(|f| !f.values.is_empty()),
+                        ))
+                    };
+                    value(output).map(Answer::Other)
+                }
                 ToolCall::Aggregate(args) => {
                     let (output, bytes) = reader.aggregate_reserved(args).await?;
                     Ok(Answer::Aggregate(Box::new(output), bytes))
@@ -287,8 +304,13 @@ pub(super) async fn execute(
                     Reply::McpCompact(_, _) => (max, crate::response_budget::Sent::McpCompact),
                 };
                 fit_search(output, max, sent)?;
+                if !matches!(job.reply, Reply::Json(_)) {
+                    *crate::sync::lock(&job.response_claims.outcome) = ToolOutcome::search(output);
+                }
             }
             Answer::Aggregate(output, _) => {
+                *crate::sync::lock(&job.response_claims.outcome) =
+                    ToolOutcome::Complete(u32::from(!output.groups.is_empty()));
                 let telemetry = &mut output.metadata.telemetry;
                 if reader.current.grant.is_some() {
                     telemetry
@@ -325,10 +347,14 @@ pub(super) async fn execute(
                     aggregate = Some(bytes);
                     Ok(json)
                 }
-                Answer::Search(mut output) => crate::response_budget::encode_json_response(
-                    &mut output,
-                    reader.namespace.config.reader.max_response_bytes,
-                ),
+                Answer::Search(mut output) => {
+                    let bytes = crate::response_budget::encode_json_response(
+                        &mut output,
+                        reader.namespace.config.reader.max_response_bytes,
+                    )?;
+                    *crate::sync::lock(&claims.outcome) = ToolOutcome::search(&output);
+                    Ok(bytes)
+                }
                 Answer::Other(value) => serde_json::to_vec(&value).map_err(|_| StorageUnavailable),
             });
             deliver(&reader, timing, request, tx, bytes, claims, aggregate).await;

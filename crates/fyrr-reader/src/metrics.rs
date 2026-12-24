@@ -295,6 +295,77 @@ fn router() -> Router {
     )
 }
 
+static TOOL_CALLS: Metric = Metric::counter(
+    "fyrr_reader_tool_calls_total",
+    "Reader tool calls by outcome, counting each query of a batch.",
+);
+
+/// Only a complete answer can say that a query returned no hits.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ToolOutcome {
+    /// Number of queries represented in the answer, not the number of hits.
+    Complete(u32),
+    Incomplete,
+    #[default]
+    Refused,
+    Failed,
+}
+
+impl ToolOutcome {
+    pub(crate) fn error(code: fyrr_core::mcp::ErrorCode) -> Self {
+        use fyrr_core::mcp::ErrorCode::*;
+        match code {
+            InvalidArgument
+            | AuthorizationUnavailable
+            | RateLimited
+            | StaleCursor
+            | ScanLimitExceeded
+            | Busy => Self::Refused,
+            StorageUnavailable
+            | IncompatibleIndex
+            | DeadlineExceeded
+            | Cancelled
+            | EmbeddingProviderRefused => Self::Failed,
+        }
+    }
+
+    pub(crate) fn search(output: &fyrr_core::mcp::SearchOutput) -> Self {
+        if !output.metadata.degraded.is_empty() || output.truncated.is_some() {
+            return Self::Incomplete;
+        }
+        // One bit for each query in a validated batch (at most 16).
+        let mut represented = 0u32;
+        for hit in &output.hits {
+            let Some(index) = hit.query_index else {
+                return Self::Complete(1);
+            };
+            let Some(bit) = 1u32.checked_shl(index) else {
+                return Self::Incomplete;
+            };
+            represented |= bit;
+        }
+        Self::Complete(represented.count_ones())
+    }
+
+    pub(crate) fn record(self, tool: &'static str, queries: usize) {
+        let count = |outcome, n| {
+            if n > 0 {
+                add(&TOOL_CALLS, &[("tool", tool), ("outcome", outcome)], n);
+            }
+        };
+        let total = queries as i64;
+        match self {
+            Self::Complete(hits) => {
+                count("with_hits", i64::from(hits));
+                count("without_hit", total - i64::from(hits));
+            }
+            Self::Incomplete => count("incomplete", total),
+            Self::Refused => count("refused", total),
+            Self::Failed => count("failed", total),
+        }
+    }
+}
+
 pub(crate) static HTTP_REQUESTS: Metric = Metric::histogram(
     "fyrr_reader_http_request_duration_seconds",
     "HTTP requests by route and status code, with their latency.",

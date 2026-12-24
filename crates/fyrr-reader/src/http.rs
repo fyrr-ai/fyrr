@@ -2,6 +2,7 @@
 use crate::auth::bearer;
 use crate::error::*;
 use crate::listener::{IO_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS};
+use crate::metrics::ToolOutcome;
 use crate::serve::RequestAccess;
 use axum::{
     Router,
@@ -85,7 +86,11 @@ fn refused(refused: &Refused) -> Response {
     (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
 }
 fn error(status: StatusCode, code: ReaderError) -> Response {
-    retry_after((status, error_body(code.as_str())).into_response())
+    let outcome = match code {
+        Unauthorized | Forbidden | HostMismatch => ToolOutcome::Refused,
+        _ => ToolOutcome::error(code.mcp_code()),
+    };
+    retry_after((status, axum::Extension(outcome), error_body(code.as_str())).into_response())
 }
 /// Names a delay on every 429 (the rate window; a refresh names its own) and 503 (a short pause).
 fn retry_after(mut response: Response) -> Response {
@@ -275,6 +280,41 @@ fn route_label(request: &Request) -> &'static str {
         _ => JsonRoute::of(request).map_or("other", |(route, _)| route.label()),
     }
 }
+
+/// A JSON route identifies the tool even before authentication. MCP identifies
+/// it only once we have read a tools/call, never from the route alone.
+struct ToolMetric {
+    tool: Option<&'static str>,
+    queries: usize,
+    outcome: ToolOutcome,
+}
+
+impl ToolMetric {
+    fn new(name: &str) -> Self {
+        Self {
+            tool: match name {
+                "search" => Some("search"),
+                "fetch" => Some("fetch"),
+                "aggregate" => Some("aggregate"),
+                "list_filters" => Some("list_filters"),
+                _ => None,
+            },
+            queries: 1,
+            outcome: ToolOutcome::Refused,
+        }
+    }
+
+    fn record(self, response: &Response) {
+        let Some(tool) = self.tool else { return };
+        let outcome = response
+            .extensions()
+            .get::<ToolOutcome>()
+            .copied()
+            .unwrap_or(self.outcome);
+        outcome.record(tool, self.queries);
+    }
+}
+
 async fn boundary(
     State(state): State<Arc<HttpState>>,
     mut request: Request,
@@ -283,9 +323,14 @@ async fn boundary(
     let route = route_label(&request);
     let arrived = tokio::time::Instant::now();
     request.extensions_mut().insert(arrived);
-    let response = tokio::time::timeout(REQUEST_TIMEOUT, boundary_inner(state, request, next))
-        .await
-        .unwrap_or_else(|_| error(StatusCode::GATEWAY_TIMEOUT, DeadlineExceeded));
+    let mut metric = ToolMetric::new(route);
+    let response = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        boundary_inner(state, request, next, &mut metric),
+    )
+    .await
+    .unwrap_or_else(|_| error(StatusCode::GATEWAY_TIMEOUT, DeadlineExceeded));
+    metric.record(&response);
     crate::metrics::observe(
         &crate::metrics::HTTP_REQUESTS,
         &[("route", route), ("code", response.status().as_str())],
@@ -293,7 +338,12 @@ async fn boundary(
     );
     response
 }
-async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next) -> Response {
+async fn boundary_inner(
+    state: Arc<HttpState>,
+    mut request: Request,
+    next: Next,
+    metric: &mut ToolMetric,
+) -> Response {
     let foreign_host = match screen(&request, state.public.authority()) {
         Ok(foreign_host) => foreign_host,
         Err((status, code)) => return error(status, code),
@@ -337,7 +387,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
         return error(StatusCode::PAYLOAD_TOO_LARGE, InvalidArgument);
     }
     if body {
-        let call = match read_call(request, tool, state.config.reader.mcp_format).await {
+        let call = match read_call(request, tool, state.config.reader.mcp_format, metric).await {
             Ok(call) => call,
             Err(response) => return response,
         };
@@ -362,7 +412,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
     if foreign_host {
         return next.run(request).await.status().into_response();
     }
-    accounted(request, next).await
+    accounted(request, next, metric).await
 }
 /// Refuses a request on its headers alone: too many or too large, an `Origin`,
 /// or a `Host` other than `expected` on any route but `/readyz`. Whether the
@@ -416,6 +466,7 @@ async fn read_call(
     request: Request,
     tool: Option<JsonRoute>,
     format: fyrr_core::config::McpFormat,
+    metric: &mut ToolMetric,
 ) -> Result<Call, Response> {
     let (mut parts, body) = request.into_parts();
     let bytes =
@@ -444,7 +495,21 @@ async fn read_call(
             read.deadline_ms,
         )
     };
+    if let Some(rmcp::model::ClientJsonRpcMessage::Request(rpc)) = &message
+        && let rmcp::model::ClientRequest::CallToolRequest(call) = &rpc.request
+    {
+        *metric = ToolMetric::new(&call.params.name);
+    }
     if let Some(parsed) = parsed {
+        if let Ok(crate::serve::ToolCall::Search(args)) = &parsed {
+            metric.queries = args
+                .search
+                .queries
+                .as_ref()
+                .map(Vec::len)
+                .or_else(|| args.members.sub_queries.as_ref().map(Vec::len))
+                .unwrap_or(1);
+        }
         parts.extensions.insert(parsed);
     }
     let Some(&arrived) = parts.extensions.get::<tokio::time::Instant>() else {
@@ -707,10 +772,11 @@ fn cancellation_of(
     }
 }
 /// Runs `request` and holds the claims of its answer until its body is gone.
-async fn accounted(mut request: Request, next: Next) -> Response {
+async fn accounted(mut request: Request, next: Next, metric: &mut ToolMetric) -> Response {
     let claims = Arc::new(crate::serve::ResponseClaims::default());
     request.extensions_mut().insert(claims.clone());
     let (parts, body) = next.run(request).await.into_parts();
+    metric.outcome = *crate::sync::lock(&claims.outcome);
     Response::from_parts(
         parts,
         axum::body::Body::new(AccountedBody {
@@ -1177,7 +1243,14 @@ async fn tool_json(State(state): State<Arc<HttpState>>, request: Request) -> Res
         | ErrorCode::IncompatibleIndex
         | ErrorCode::Busy => StatusCode::SERVICE_UNAVAILABLE,
     };
-    retry_after((status, error_body(code.as_str())).into_response())
+    retry_after(
+        (
+            status,
+            axum::Extension(ToolOutcome::error(code)),
+            error_body(code.as_str()),
+        )
+            .into_response(),
+    )
 }
 /// `POST /v1/namespaces/{namespace}/prewarm`: opens and warms the namespace in
 /// the background, for the caller the boundary has admitted. It takes no

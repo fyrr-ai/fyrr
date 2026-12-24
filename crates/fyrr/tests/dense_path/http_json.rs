@@ -473,7 +473,106 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
     let token = issuer.token("subject-0", json!({}), json!({}));
     let query = format!("/v1/namespaces/{namespace}/query");
     let search = json!({"query":"fixture query","sources":["incremental"],"limit":5});
-    assert_eq!(post(&reader, &token, &query, &search).await.status(), 200);
+    root.embedding.refuse("žluťoučký");
+    let own = json!({"source_id":"incremental","root_id":format!("{namespace}-http-0")});
+    let hidden = json!({"source_id":"incremental","root_id":format!("{namespace}-http-1")});
+    let cases = [
+        ("query", "search", search.clone(), 200),
+        // Both queries find the same document. Only one keeps it.
+        (
+            "query",
+            "search",
+            json!({"queries":["fixture query","dense-only query"],"sources":["incremental"]}),
+            200,
+        ),
+        ("query", "search", json!({"query":"žluťoučký"}), 200),
+        (
+            "query",
+            "search",
+            json!({"query":"žluťoučký","exact":true}),
+            424,
+        ),
+        ("query", "search", json!({"query":""}), 400),
+        ("fetch", "fetch", own, 200),
+        ("fetch", "fetch", hidden, 200),
+        (
+            "aggregate",
+            "aggregate",
+            json!({"aggregations":[{"op":"count"}]}),
+            200,
+        ),
+    ];
+    let scrape_tools = async || {
+        let body = reader
+            .client
+            .get(format!("http://{metrics}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        body.lines()
+            .filter_map(|line| line.strip_prefix("fyrr_reader_tool_calls_total"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for pass in 1..=2 {
+        for (id, (route, tool, args, status)) in (10..).zip(&cases) {
+            if pass == 1 {
+                let path = format!("/v1/namespaces/{namespace}/{route}");
+                let response = post(&reader, &token, &path, args).await;
+                assert_eq!(response.status(), *status, "{args}");
+            } else {
+                let result = reader.call(&token, id, tool, args.clone()).await;
+                assert_eq!(result["isError"], *status != 200, "{result}");
+            }
+        }
+        let expected = [
+            ("aggregate", "with_hits", 1),
+            ("fetch", "with_hits", 1),
+            ("fetch", "without_hit", 1),
+            ("search", "failed", 1),
+            ("search", "incomplete", 1),
+            ("search", "refused", 1),
+            ("search", "with_hits", 2),
+            ("search", "without_hit", 1),
+        ]
+        .map(|(tool, outcome, count)| {
+            format!(r#"{{tool="{tool}",outcome="{outcome}"}} {}"#, pass * count)
+        });
+        assert_eq!(scrape_tools().await, expected);
+    }
+    // Admission can refuse a whole batch after parsing it, before dispatch.
+    let unmapped = issuer.token("unmapped", json!({}), json!({}));
+    let batch = json!({"queries":["fixture query","dense-only query"]});
+    assert_eq!(post(&reader, &unmapped, &query, &batch).await.status(), 503);
+    let params = json!({"name":"search","arguments":batch});
+    assert_eq!(
+        reader
+            .rpc(&unmapped, 29, "tools/call", params)
+            .await
+            .status(),
+        503
+    );
+    let filters = reader.call(&token, 30, "list_filters", json!({})).await;
+    assert_eq!(filters["isError"], false);
+    let unknown = reader
+        .call(&token, 31, "private-tool-name", json!({}))
+        .await;
+    assert_eq!(unknown["isError"], true);
+    assert_eq!(
+        reader
+            .rpc(&token, 32, "tools/list", json!({}))
+            .await
+            .status(),
+        200
+    );
+    let subs = json!({"sub_queries":[
+        {"retrieval":"lexical","query":"fixture","limit":1},
+        {"retrieval":"lexical","query":"absentword","limit":1}
+    ]});
+    assert_eq!(post(&reader, &token, &query, &subs).await.status(), 200);
     let anonymous = reader
         .client
         .post(format!("{}{query}", reader.base))
@@ -506,10 +605,15 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
     );
     let body = scrape.text().await.unwrap();
     for line in [
-        "fyrr_reader_http_request_duration_seconds_count{route=\"search\",code=\"200\"} 1",
+        "fyrr_reader_http_request_duration_seconds_count{route=\"search\",code=\"200\"} 4",
+        r#"fyrr_reader_tool_calls_total{tool="list_filters",outcome="with_hits"} 1"#,
+        r#"fyrr_reader_tool_calls_total{tool="search",outcome="with_hits"} 5"#,
+        r#"fyrr_reader_tool_calls_total{tool="search",outcome="without_hit"} 3"#,
+        r#"fyrr_reader_tool_calls_total{tool="search",outcome="refused"} 7"#,
         "fyrr_reader_http_request_duration_seconds_count{route=\"search\",code=\"401\"} 1",
         "fyrr_reader_open_namespaces 1",
         "# TYPE fyrr_reader_queue_wait_seconds histogram",
+        "# TYPE fyrr_reader_tool_calls_total counter",
         "# TYPE fyrr_reader_object_store_requests_total counter",
         "# TYPE fyrr_reader_object_store_bytes_total counter",
         "# TYPE fyrr_reader_mirror_bytes gauge",
@@ -523,6 +627,9 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
         "fixture query",
         "fixture document",
         "http-0",
+        "private-tool-name",
+        "žluťoučký",
+        "incremental",
     ] {
         assert!(!body.contains(private), "{private}\n{body}");
     }
