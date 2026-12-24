@@ -68,6 +68,11 @@ export const navigation = [
         "From a laptop to a bucket, a schedule and Kubernetes."
       ],
       [
+        "team-server.md",
+        "A team server with Docker Compose",
+        "Share one HTTPS address and give each person an API key that controls which documents they can search."
+      ],
+      [
         "http-users.md",
         "HTTP login and users",
         "Serve many people over HTTP, with a company login or API keys."
