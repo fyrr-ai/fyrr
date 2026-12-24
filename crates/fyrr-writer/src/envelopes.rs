@@ -742,7 +742,10 @@ pub(crate) async fn purge_warnings(
                         overflow = true;
                         break;
                     }
-                    to_probe.push(Path::from(format!("{root}/dataset.lance/{}", file.path)));
+                    to_probe.push(fyrr_storage::object_path(
+                        &root,
+                        &format!("dataset.lance/{}", file.path),
+                    ));
                 }
                 let (checked, at_risk) =
                     probe_old_files(store.as_ref(), &to_probe, overflow).await?;
@@ -881,7 +884,12 @@ async fn discard_purged_within(
                             crate::apply::staged_name(&file.path).is_some()
                                 && !named.contains(&file.path)
                         })
-                        .map(|file| Path::from(format!("{root}/dataset.lance/{}", file.path)))
+                        .map(|file| {
+                            fyrr_storage::object_path(
+                                &root,
+                                &format!("dataset.lance/{}", file.path),
+                            )
+                        })
                         .collect();
                     if files.is_empty() {
                         batch_envelopes.push(path);
@@ -961,7 +969,9 @@ pub(crate) async fn discard(
                 .filter(|file| {
                     crate::apply::staged_name(&file.path).is_some() && !named.contains(&file.path)
                 })
-                .map(|file| Path::from(format!("{root}/dataset.lance/{}", file.path)))
+                .map(|file| {
+                    fyrr_storage::object_path(&root, &format!("dataset.lance/{}", file.path))
+                })
                 .collect();
             crate::io::delete_held(lease, store.as_ref(), files).await?;
             // The envelope is the retry index for these retired fragments.

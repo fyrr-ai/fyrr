@@ -12,7 +12,6 @@ use fyrr_core::config::ProcessEnvironment;
 use fyrr_core::config::StorageOptions;
 use lance::Dataset;
 use lance::dataset::builder::DatasetBuilder;
-#[cfg(feature = "writer-support")]
 use object_store::path::Path;
 use std::sync::Arc;
 
@@ -271,6 +270,13 @@ pub fn fragment_extent(
         })
         .sum();
     (rows, bytes)
+}
+
+/// The object `relative`, a path with `/`, below `root`. Never build it from the
+/// text of `root`: a local root holds the characters of its directory as they are,
+/// and `Path::from` encodes some of them, such as `é`, `%` and `~`, once more.
+pub fn object_path(root: &Path, relative: &str) -> Path {
+    relative.split('/').fold(root.clone(), Path::join)
 }
 
 #[cfg(feature = "writer-support")]

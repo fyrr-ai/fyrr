@@ -8,7 +8,6 @@ use fyrr_core::publication::ServingHead;
 use fyrr_core::{Contract, write_contract};
 use fyrr_reader::embedding::digest;
 use fyrr_storage::{Hasher, namespace_store};
-use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The issuer is part of the identity; equal subjects from different issuers differ.
@@ -359,7 +358,7 @@ pub(crate) async fn prepare(
     crate::secrets::put(
         config,
         store.as_ref(),
-        &Path::from(format!("{root}/{object}")),
+        &fyrr_storage::object_path(&root, &object),
         snapshot,
         config.identity.max_snapshot_bytes.as_u64(),
     )
@@ -383,6 +382,7 @@ pub(crate) async fn prepare(
 mod tests {
     use super::*;
     use fyrr_core::directory::{DirectoryGroup, DirectoryUser};
+    use object_store::path::Path;
 
     #[test]
     fn nested_cycles_and_inactive_or_dangling_members_do_not_widen_grants() {

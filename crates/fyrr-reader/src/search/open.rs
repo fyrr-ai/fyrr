@@ -297,7 +297,7 @@ impl PreparedReader {
             &ArtifactCache<IndexedIdentity>,
         ),
     ) -> Result<(ContentManifest, Arc<PolicyArtifact>, Arc<IndexedIdentity>)> {
-        let manifest_path = object_store::path::Path::from(format!("{root}/{}", pointer.manifest));
+        let manifest_path = fyrr_storage::object_path(root, &pointer.manifest);
         let map_artifact_error = |error| match error {
             fyrr_storage::StorageError::NamespaceLayoutOld => NamespaceLayoutOld,
             _ => AuthorizationUnavailable,

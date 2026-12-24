@@ -187,10 +187,7 @@ pub(super) async fn publication(config: &Path) -> (ServingHead, ContentManifest)
             .unwrap();
     let manifest = fyrr_storage::read_contract(
         store.as_ref(),
-        &object_store::path::Path::from(format!(
-            "{root}/{}",
-            head.content.as_ref().unwrap().manifest
-        )),
+        &fyrr_storage::object_path(&root, &head.content.as_ref().unwrap().manifest),
     )
     .await
     .unwrap();

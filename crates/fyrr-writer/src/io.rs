@@ -68,7 +68,7 @@ pub(crate) async fn member_batch(
     object: &str,
     digest: &str,
 ) -> Result<ConnectorBatch> {
-    let path = Path::from(format!("{root}/{object}"));
+    let path = fyrr_storage::object_path(root, object);
     let batch = crate::secrets::read(config, store, &path, crate::secrets::SEAL_MAX).await?;
     checked_digest(batch, digest, WriterError::MembershipSnapshotInvalid)
 }
@@ -79,7 +79,7 @@ pub(crate) async fn permission_input(
     root: &Path,
     input: &IdentityInput,
 ) -> Result<PreparedEnvelope> {
-    let path = Path::from(format!("{root}/{}", input.object));
+    let path = fyrr_storage::object_path(root, &input.object);
     let envelope: PreparedEnvelope = fyrr_storage::read_contract(store, &path).await?;
     crate::lease::rewritten::<PreparedEnvelope>(envelope.schema_version)?;
     checked_digest(
@@ -95,7 +95,7 @@ pub(crate) async fn directory_snapshot(
     root: &Path,
     input: &IdentityInput,
 ) -> Result<DirectorySnapshot> {
-    let path = Path::from(format!("{root}/{}", input.object));
+    let path = fyrr_storage::object_path(root, &input.object);
     let snapshot: DirectorySnapshot =
         crate::secrets::read(config, store, &path, crate::secrets::DIRECTORY_READ_MAX).await?;
     crate::lease::rewritten::<DirectorySnapshot>(snapshot.schema_version)?;
@@ -114,7 +114,7 @@ pub(crate) async fn named_bytes(
     root: &Path,
     pointer: &GenerationPointer,
 ) -> Result<impl AsRef<[u8]> + use<>> {
-    let path = Path::from(format!("{root}/{}", pointer.object));
+    let path = fyrr_storage::object_path(root, &pointer.object);
     let object = match store.get(&path).await {
         Err(object_store::Error::NotFound { .. }) => {
             return Err(WriterError::AuthorizationUnavailable);

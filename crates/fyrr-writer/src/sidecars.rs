@@ -473,7 +473,7 @@ impl Target {
     }
 
     fn file(&self, path: &str) -> Path {
-        Path::from(format!("{}/dataset.lance/{path}", self.root))
+        fyrr_storage::object_path(&self.root, &format!("dataset.lance/{path}"))
     }
 }
 
@@ -760,7 +760,7 @@ pub(crate) fn enqueue(target: &Target, path: &str, size: u64, digest: &str, how:
         path: path.to_owned(),
         size,
         digest: digest.to_owned(),
-        sidecar: Path::from(format!("{}/{key}", target.root)),
+        sidecar: fyrr_storage::object_path(&target.root, &key),
         queued: Instant::now(),
     };
     {
@@ -1123,7 +1123,7 @@ async fn broken<'a>(
             return Ok(Some(file));
         };
         let _budget = room(need).await.ok_or(WriterError::RuntimeUnavailable)?;
-        let location = Path::from(format!("{}/{key}", target.root));
+        let location = fyrr_storage::object_path(&target.root, &key);
         let store = target.store.as_ref();
         match from_sidecar(store, &location, file.size_bytes, &file.digest, None).await {
             Ok(Streamed::Holds) => Ok(None),
@@ -1218,9 +1218,9 @@ pub(crate) async fn copy_into(
             return Err(WriterError::CopyIncomplete);
         };
         let (size, digest) = (file.size_bytes, file.digest.as_str());
-        let source = Path::from(format!("{}/{key}", from.1));
-        let location = Path::from(format!("{}/{key}", to.1));
-        let copied = Path::from(format!("{}/dataset.lance/{}", to.1, file.path));
+        let source = fyrr_storage::object_path(from.1, &key);
+        let location = fyrr_storage::object_path(to.1, &key);
+        let copied = fyrr_storage::object_path(to.1, &format!("dataset.lance/{}", file.path));
         let len = sidecar_len(size);
         let mut whole = false;
         let mut try_source = true;

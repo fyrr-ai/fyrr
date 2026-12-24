@@ -147,7 +147,7 @@ async fn create_new(
         "head.json".into(),
     ]
     .into_iter()
-    .map(|object| Path::from(format!("{root}/{object}")))
+    .map(|object| fyrr_storage::object_path(root, &object))
     .collect();
     let mut passes = 0;
     let started = loop {

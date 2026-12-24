@@ -30,7 +30,7 @@ pub(crate) async fn non_content(
             crate::secrets::put(
                 config,
                 store.as_ref(),
-                &object_store::path::Path::from(format!("{root}/{object}")),
+                &fyrr_storage::object_path(&root, &object),
                 batch,
                 crate::secrets::SEAL_MAX,
             )

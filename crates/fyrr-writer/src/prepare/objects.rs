@@ -83,7 +83,7 @@ pub(crate) async fn put_generation<T: Contract>(
     // Encoded once: the digest names the bytes that are put.
     let bytes = write_contract(value);
     let (object, digest) = named(kind, generation, &bytes);
-    put_encoded(store, &Path::from(format!("{root}/{object}")), bytes).await?;
+    put_encoded(store, &fyrr_storage::object_path(root, &object), bytes).await?;
     Ok(fyrr_core::publication::GenerationPointer {
         generation,
         object,
@@ -108,7 +108,7 @@ pub(crate) async fn bind_files(
         let (file_digest, size_bytes) = match recorded {
             Some(written) => (written.digest, written.size),
             None => {
-                let location = Path::from(format!("{root}/dataset.lance/{path}"));
+                let location = fyrr_storage::object_path(root, &format!("dataset.lance/{path}"));
                 streamed_digest(store, &location).await?
             }
         };

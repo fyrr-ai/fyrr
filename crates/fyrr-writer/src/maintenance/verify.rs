@@ -9,7 +9,6 @@ use fyrr_core::config::Config;
 use fyrr_core::identity::IdentityArtifact;
 use fyrr_core::publication::{ContentManifest, PolicyArtifact};
 use fyrr_storage::{StorageError, namespace_store, parse_stored, pinned, read_contract};
-use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Explicit check of the policy and identity the head names, and full-content
@@ -21,13 +20,14 @@ pub(crate) async fn verify(config: &Config) -> Result<serde_json::Value> {
     let (store, root) = namespace_store(config)?;
     let manifest: ContentManifest = read_contract(
         store.as_ref(),
-        &Path::from(format!(
-            "{root}/{}",
-            head.content
+        &fyrr_storage::object_path(
+            &root,
+            &head
+                .content
                 .as_ref()
                 .ok_or(WriterError::PublicationUnavailable)?
-                .manifest
-        )),
+                .manifest,
+        ),
     )
     .await?;
     // The same check as the reader's: the publication matches the namespace's settings.

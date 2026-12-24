@@ -287,7 +287,7 @@ async fn write_one(
             reloaded
         }
     };
-    let path = Path::from(format!("{to_root}/{}", item.object));
+    let path = fyrr_storage::object_path(to_root, &item.object);
     if item.form == Form::Grants {
         super::put_immutable_bytes(to_store, &path, bytes.0.clone()).await
     } else {
@@ -308,7 +308,7 @@ async fn read(
     object: &str,
     digest: &str,
 ) -> Result<(SecretBytes<Vec<u8>>, Option<DirectoryStatePointer>)> {
-    let path = Path::from(format!("{root}/{object}"));
+    let path = fyrr_storage::object_path(root, object);
     let map_store = |error: object_store::Error| match error {
         object_store::Error::NotFound { .. } => WriterError::CopySourceChanged,
         other => other.into(),

@@ -64,7 +64,7 @@ use lance::io::{ObjectStoreParams, StorageOptionsAccessor};
 use lance_table::format::Fragment;
 #[cfg(test)]
 use object_store::ObjectStore;
-use object_store::{ObjectStoreExt, path::Path};
+use object_store::ObjectStoreExt;
 use std::sync::Arc;
 
 pub(crate) fn store_params(config: &Config) -> Result<ObjectStoreParams> {
@@ -128,7 +128,7 @@ impl Staged {
         };
         let files = self.lock().split_off(0);
         for file in files {
-            let path = Path::from(format!("{root}/dataset.lance/{file}"));
+            let path = fyrr_storage::object_path(&root, &format!("dataset.lance/{file}"));
             let _ = store.delete(&path).await;
         }
     }
@@ -246,6 +246,7 @@ pub(crate) async fn content(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object_store::path::Path;
 
     /// A store whose reads of `data/cut.lance` end early or fail part way.
     fn cut_store(inner: Arc<dyn ObjectStore>, fail: bool) -> fyrr_storage::hooked::Hooked {

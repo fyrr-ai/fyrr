@@ -335,7 +335,7 @@ pub(super) async fn member_input(
         crate::secrets::put(
             config,
             store,
-            &Path::from(format!("{root}/{object}")),
+            &fyrr_storage::object_path(root, &object),
             &batch,
             crate::secrets::SEAL_MAX,
         )

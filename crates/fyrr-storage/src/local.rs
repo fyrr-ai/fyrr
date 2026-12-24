@@ -350,7 +350,7 @@ impl LocalStore {
     ) -> std::io::Result<()> {
         let mut directories = std::collections::BTreeMap::new();
         for file in files {
-            let location = Path::from(format!("{dataset}/{}", file.path));
+            let location = crate::object_path(dataset, &file.path);
             if location.prefix_match(dataset).is_none() || !self.is_native_file(&location) {
                 return Err(std::io::Error::other("native file outside dataset"));
             }

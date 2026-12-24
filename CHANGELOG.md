@@ -23,6 +23,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - The `search` tool description and the API schema say that `order: "updated_at"`
   with a query sorts only the `limit` most relevant hits.
+- Local storage works in a directory whose path holds an accent or one of
+  `%#~*?[]{}`. `writer namespace create` failed there with
+  `conditional_put_unsupported`.
 - If a scan fails, `writer sync` keeps the documents already read and
   checked, even when they fill only part of a batch. This applies to
   snapshot connectors such as web, S3 and SMB, to local files, Google Drive

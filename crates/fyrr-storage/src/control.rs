@@ -410,7 +410,7 @@ pub async fn read_manifest(
     root: &Path,
     relative: &str,
 ) -> Result<fyrr_core::publication::ContentManifest, StorageError> {
-    read_contract(store, &Path::from(format!("{root}/{relative}"))).await
+    read_contract(store, &crate::object_path(root, relative)).await
 }
 /// An older publication of a walk that read `cut`. A manifest that is gone is
 /// `PublicationInvalid`, unless the cut has moved since: a concurrent
@@ -422,7 +422,7 @@ pub async fn read_older_manifest(
     relative: &str,
     cut: Option<&String>,
 ) -> Result<Option<fyrr_core::publication::ContentManifest>, StorageError> {
-    let bytes = match store.get(&Path::from(format!("{root}/{relative}"))).await {
+    let bytes = match store.get(&crate::object_path(root, relative)).await {
         Ok(object) => object
             .bytes()
             .await
