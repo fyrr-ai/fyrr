@@ -355,7 +355,7 @@ pub(super) async fn execute(
             Some(serde_json::from_str::<Value>(raw.get()).map_err(|_| ApiError::SETTINGS_INVALID)?)
         }
     };
-    // In the order of arrival in its namespace (`accept` waited for the
+    // In the order of complete requests in its namespace (`accept` waited for the
     // requests before it), the request reads it and decides whether it
     // changes its schema: by its settings, by creating it, or by the
     // attributes its rows add. Such a request prepares alone, after every
@@ -419,6 +419,7 @@ pub(super) async fn execute(
         }
         // The change is made again under the lease, to the settings it finds
         // there.
+        turn.touches(super::order::Touches::All)?;
         change_schema_waiting(&schema, config, &head.incarnation, |current| {
             changed_schema(current, requested.as_ref())
         })
@@ -441,7 +442,7 @@ pub(super) async fn execute(
     let envelope_id = new_id()?;
     let revision = format!("rev-{}", &envelope_id[4..20]);
     let mut request = check(config, existing.as_ref(), settings, added, body, &revision).await?;
-    turn.touches(touches(anything, &request.changes));
+    turn.touches(touches(anything, &request.changes))?;
     // Other requests prepare meanwhile: the cache is this request's only
     // while it embeds.
     let mut embedding = WriterEmbedding::open_shared(&request.config, API_SOURCE_ID, cache, spent)?;

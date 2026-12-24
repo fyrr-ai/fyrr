@@ -1,4 +1,4 @@
-//! Shared space for request bodies, held through preparation.
+//! Separate space for receiving bodies and preparing complete ones.
 use super::{ApiError, BODY_IDLE, BODY_TIMEOUT, Body, StreamExt};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -9,9 +9,6 @@ const UNIT: usize = 1024;
 pub(super) struct Budget {
     max: usize,
     free: Mutex<usize>,
-    // Only the first new request waits for space. A queued request must
-    // not reserve part of its length and strand a stream already in progress.
-    next: tokio::sync::Mutex<()>,
     released: Notify,
 }
 
@@ -27,7 +24,6 @@ impl Budget {
         Arc::new(Self {
             max,
             free: Mutex::new(max),
-            next: tokio::sync::Mutex::new(()),
             released: Notify::new(),
         })
     }
@@ -42,12 +38,15 @@ impl Budget {
         len.max(1).next_multiple_of(UNIT).min(self.max)
     }
 
-    pub(super) async fn reserve(self: &Arc<Self>, length: Option<u64>) -> Room {
-        let _next = self.next.lock().await;
-        let mut room = Room {
+    pub(super) fn empty(self: &Arc<Self>) -> Room {
+        Room {
             budget: self.clone(),
             held: 0,
-        };
+        }
+    }
+
+    pub(super) async fn reserve(self: &Arc<Self>, length: Option<u64>) -> Room {
+        let mut room = self.empty();
         while !room.grow(crate::narrow_usize(length.unwrap_or(0))) {
             self.released.notified().await;
         }
@@ -87,8 +86,7 @@ impl Room {
                 if chunk.len() > self.budget.max - bytes.len() {
                     return Err(ApiError::BODY_TOO_LARGE);
                 }
-                // Streams must never wait for each other's space. Even a
-                // complete body can be waiting for our turn in this namespace.
+                // Charge only the bytes received, even with Content-Length.
                 if !self.grow(bytes.len() + chunk.len()) {
                     return Err(ApiError::BUSY);
                 }

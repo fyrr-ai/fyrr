@@ -558,6 +558,16 @@ that the reader finds. Two details:
 - A cursor of [`fetch`](mcp-tools.md#fetch) expired, is malformed, belongs to another caller
   or namespace, or refers to content that has changed.
 
+## Request limits
+
+**Writer uploads (needs v0.3.0).** One writer takes up to 16 uploads across all namespaces.
+They share 256 MiB or `writer.commit.group_max_bytes`, whichever is smaller. Preparation
+has the same amount of space separately. A complete write can wait for preparation space,
+schema checks, embeddings, earlier complete writes and the namespace lease. It can pass
+an unfinished upload. If both touch the same document, the late upload gets `503 busy`
+with `Retry-After: 1`. See [write limits](http-write.md#request-limits) and
+[order and waiting](http-write.md#order-and-waiting).
+
 ## Limits
 
 These limits hold for every route of the **reader**, `/mcp` included. The writer has
