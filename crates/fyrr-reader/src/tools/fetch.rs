@@ -239,6 +239,7 @@ impl PreparedReader {
                 records += fetched.records.len();
                 bytes += fetched.records.iter().map(|r| r.text.len()).sum::<usize>();
                 fetched.document_changed = Some(page.document_changed);
+                result.document_changed |= page.document_changed;
                 fetched.window.clone_from(&page.window);
                 result.documents.push(fetched);
             }

@@ -233,7 +233,19 @@ api_errors! {
 }
 
 impl ApiError {
+    /// The answer to a request that may change something. An HTTP library
+    /// repeats one with `Retry-After` on its own, so only `busy` carries it:
+    /// after any other `503` the change may have been applied.
     pub(crate) fn response(self) -> Response {
+        self.reply(self == Self::BUSY)
+    }
+
+    /// The answer to a request that only reads, which is safe to repeat.
+    pub(crate) fn read_response(self) -> Response {
+        self.reply(self.retryable())
+    }
+
+    fn reply(self, retry_after: bool) -> Response {
         let mut reply = (
             StatusCode::from_u16(self.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(fyrr_core::http_api::ErrorBody {
@@ -242,7 +254,7 @@ impl ApiError {
             }),
         )
             .into_response();
-        if self.retryable() {
+        if retry_after {
             reply
                 .headers_mut()
                 .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
@@ -256,8 +268,8 @@ impl ApiError {
         reply
     }
 
-    /// Whether a later try may pass: what `Retry-After` asks for. A retry of
-    /// `newer_release_required` meets the same writer.
+    /// Whether a later try may pass. A retry of `newer_release_required` meets
+    /// the same writer.
     pub(crate) fn retryable(self) -> bool {
         self.0 == 503
             && !matches!(
@@ -346,7 +358,7 @@ pub(crate) mod fuzz {
 
 #[cfg(test)]
 mod api_error_tests {
-    use super::{ApiError, WriterError};
+    use super::{ApiError, Response, WriterError, header};
 
     /// Each writer code answers with main's status and code: the table main
     /// spelled out, and `503 unavailable` for any other.
@@ -402,17 +414,22 @@ mod api_error_tests {
         }
     }
 
-    /// `Retry-After` on every 503 but `newer_release_required` and
-    /// `embedding_spend_limit_exceeded`.
+    /// A later try may pass after every 503 but `newer_release_required` and
+    /// `embedding_spend_limit_exceeded`. Only `busy` asks for one of a change.
     #[test]
     fn retryable_is_a_503_but_a_newer_release() {
+        let asks = |reply: Response| reply.headers().contains_key(header::RETRY_AFTER);
+        for error in [ApiError::UNAVAILABLE, ApiError::OUTCOME_UNKNOWN] {
+            assert!(!asks(error.response()) && asks(error.read_response()));
+        }
+        assert!(asks(ApiError::BUSY.response()));
         assert!(ApiError::UNAVAILABLE.retryable());
         assert!(ApiError::BUSY.retryable());
         assert!(ApiError::OUTCOME_UNKNOWN.retryable());
         assert!(!ApiError::NEWER_RELEASE_REQUIRED.retryable());
         assert!(!ApiError::EMBEDDING_SPEND_LIMIT_EXCEEDED.retryable());
         assert!(!ApiError::from(WriterError::NamespaceChanged).retryable());
-        // SCIM answers each with `503` and `Retry-After` by the same rule.
+        // SCIM answers each with `503`, and `Retry-After` when a later try may pass.
         let scim = |code| crate::scim::ScimError::from(code);
         assert!(scim(WriterError::CommitterBusy).retryable);
         assert!(scim(WriterError::HeadCasFailed).retryable);

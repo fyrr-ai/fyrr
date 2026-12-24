@@ -358,7 +358,7 @@ know.
 | `transport` | `None` | Your own `httpx` transport, for example in a test. |
 
 All options after `writer_url` are keyword arguments. A wrong value raises `ValueError`,
-which never shows the key.
+which never shows the key. The URLs may hold no user, password, query or fragment.
 
 ## Retries
 

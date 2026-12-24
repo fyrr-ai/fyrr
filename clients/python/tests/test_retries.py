@@ -513,6 +513,19 @@ def test_a_number_that_is_wrong_is_refused_at_construction(options: dict[str, An
             flavour(READER, WRITER, api_key="k", **options)
 
 
+def test_a_url_that_is_wrong_is_refused_at_construction() -> None:
+    wrong = ["", "reader.test", "ftp://reader.test", "/v1", "http://", "http://reader.test:port"]
+    parts = ["http://user:pass@reader.test", "http://reader.test?a=1", "http://reader.test/#top"]
+    for flavour in (Client, AsyncClient):
+        for url in [*wrong, *parts, "http://reader.test?"]:
+            with pytest.raises(ValueError, match="reader_url") as raised:
+                flavour(url, api_key="k")
+            assert "pass" not in str(raised.value)
+            with pytest.raises(ValueError, match="writer_url"):
+                flavour(READER, url, api_key="k")
+        flavour("http://reader.test:8090/base/", api_key="k")
+
+
 def test_a_namespace_deletion_waits_long_only_for_its_answer() -> None:
     """The deletion's connection takes the client's connect timeout; with no timeout, or an
     `httpx.Timeout` of the caller's, the deletion keeps what they set apart from the wait."""

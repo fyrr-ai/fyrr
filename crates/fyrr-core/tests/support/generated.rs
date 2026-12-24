@@ -267,7 +267,7 @@ fn openapi() -> Value {
         "/v1/namespaces/{namespace}/documents": {"post": operation(
             "writer",
             "Upsert, patch and delete documents, all or none; or change the schema",
-            "an API key with the `write` role",
+            "an API key with the `write` role. `conditions`, `delete_where` and `patch_where` require an API key with both `admin` and `write`",
             "Error",
             Some(requests.subschema_for::<WriteRequest>()),
             answers.subschema_for::<WriteResponse>(),

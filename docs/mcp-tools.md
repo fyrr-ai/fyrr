@@ -511,8 +511,9 @@ This one reads up to 2000 codepoints before and after `start`:
 - **Offsets** count codepoints. Send `start` and exactly one of `end` and `context`.
   `context` is 0–65536.
 - **The text changed.** You get `document_changed: true` and no text. Search again, or fetch
-  the document without the window. **With `documents`, check `document_changed` of each
-  document:** its `records` are empty, and the flag of the whole response stays `false`.
+  the document without the window. **With `documents`, each document has its own
+  `document_changed`.** A changed one has empty `records`. The flag of the whole response is
+  `true` when at least one document of the page changed.
 - **An offset past the end of the record** is `invalid_argument`. A `context` that reaches
   past the end stops at the end.
 - **Unknown or denied record.** The result is empty, even for an offset past the end.
@@ -723,7 +724,7 @@ A failed tool call returns `isError: true` with one of these codes:
 | `incompatible_index` | no | The published index does not match this reader. | Compare the releases of reader and writer ([compatibility](upgrades.md#compatibility)). |
 | `deadline_exceeded` | no | The request deadline passed. | Raise `deadline_ms`, or narrow the request. |
 | `cancelled` | no | The request was cancelled. | Nothing. The client asked for it. |
-| `stale_cursor` | no | The cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader. | Call `fetch` again without `cursor`. |
+| `stale_cursor` | no | The cursor is expired, malformed, belongs to another subject or namespace, or its content version changed. | Call `fetch` again without `cursor`. |
 | `busy` | yes | The namespace concurrency cap, queue or per-call work budget is exhausted. | Retry after a pause. If it stays, [make the request smaller](#when-busy-does-not-go-away). |
 | `rate_limited` | yes | A per-user or per-group request limit was reached. | Wait for the time in `Retry-After`. Only HTTP has this code. |
 | `scan_limit_exceeded` | no | The scan of the request reads more rows than the reader's bound. | Narrow the filter, or raise `reader.filter_count_max_rows`. |

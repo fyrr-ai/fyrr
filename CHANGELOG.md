@@ -14,6 +14,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - A reader whose mirror disk is nearly full answers from storage instead of
   failing with `storage_unavailable`. It still writes a small file there to
   open a new version.
+- `503 outcome_unknown` and `503 unavailable` of a write, a freeze or a namespace
+  deletion no longer carry `Retry-After`, which made HTTP libraries repeat a change
+  that may have been applied. `503 busy` keeps it.
+- A `fetch` of several `documents` sets the `document_changed` of the whole response
+  when the text of one of them changed.
+- The Python client refuses a malformed `reader_url` or `writer_url` when it is
+  created, not at the first request.
+- The API description names the `admin` role that `conditions`, `delete_where` and
+  `patch_where` need, and `stale_cursor` no longer claims a check of the reader's
+  release.
 
 ### Added
 

@@ -148,7 +148,7 @@ Upsert, patch and delete documents, all or none; or change the schema.
 
 Served by: writer.
 
-Needs an API key with the `write` role.
+Needs an API key with the `write` role. `conditions`, `delete_where` and `patch_where` require an API key with both `admin` and `write`.
 
 Body: `WriteRequest`. Answer: `WriteResponse`.
 

@@ -994,7 +994,7 @@ export type CacheState = "hot" | "warm" | "cold";
 export interface FetchOutput {
   documents: FetchedDocument[];
   next_cursor: string | null;
-  /** Single-lookup window status; list requests report status on each document. */
+  /** Whether the text of a window changed; for a list, of any document of this page. */
   document_changed: boolean;
   /** Codepoint range served for a window, after the content limit. */
   window: ServedWindow | null;
