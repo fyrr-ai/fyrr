@@ -2,40 +2,29 @@
 
 > **In short**
 >
-> - Indexes cloud recording audio transcripts for one Zoom host over a
->   fixed range of UTC dates in one calendar month.
-> - Every fixed reader can search every transcript, including transcripts
->   from passcode-protected recordings.
-> - With synchronized access, each reader must independently retrieve the
->   matching transcript through the API.
+> - **Reads** the audio transcripts of the cloud recordings of one Zoom host, within one month.
+> - **Leaves out** video, audio, chat, captions, summaries, AI Companion transcripts and files
+>   uploaded in the web portal.
+> - **Needs** the token of an account-level OAuth app.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
+> - **Tested** only against an imitation of the service, so start with test data
+>   ([what this means](README.md#all-connectors)).
+
+**Check that you may do this.** Read the [Zoom API
+terms](https://www.zoom.com/en/trust/legal/zoom-api-license-and-tou/) and your own rules
+for recordings. Use the connector only if you may keep searchable copies of transcripts.
 
 ## Setup
 
-**Check permission to index transcripts before connecting an account.**
-Review the [Zoom API terms](https://www.zoom.com/en/trust/legal/zoom-api-license-and-tou/)
-and your recording and retention policies. Only enable this connector if
-you have permission to store searchable copies of transcript text in fyrr.
-
-1. Enable cloud recording and [audio transcription](https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0064927)
-   on a supported plan.
-   Use an account-level OAuth app with
+1. Turn on cloud recording and [audio
+   transcription](https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0064927).
+   They need a paid plan that has both.
+2. Create an account-level OAuth app with the scope
    [`cloud_recording:read:list_user_recordings:admin`](https://developers.zoom.us/docs/api/meetings/#tag/cloud-recording/GET/users/{userId}/recordings).
-   Put its OAuth access token in the writer environment. Replace it before
-   expiry. The connector does not refresh tokens.
-2. Use the host's Zoom user ID, such as the `host_id` in a recording.
-   Email addresses and `me` are rejected. Set `from_date` and `to_date` to
-   the first and last UTC dates to include. Use separate sources for
-   different hosts, months or audiences. Prefer a completed month so
-   unfinished transcripts do not block access updates.
-3. Choose [synchronized access](#synchronized-access) or grant fixed
-   access to readers allowed to see the entire range. Revoking a reader's
-   Zoom access does not revoke fixed access in fyrr.
-
-## Configuration
-
-Install the `zoom` extra as described in [shared configuration](README.md#shared-configuration).
-`settings.api_endpoint` defaults to `https://api.zoom.us`. An override
-receives the bearer token and must serve downloads at the same origin.
+   Put its access token into `FYRR_ZOOM_TOKEN` in the writer's environment.
+3. Find the host's Zoom user ID, such as the `host_id` of a recording. An e-mail address
+   or `me` does not work.
+4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -53,41 +42,39 @@ from_date = "2026-03-01"
 to_date = "2026-03-31"
 ```
 
-## Documents and limits
+- **`from_date`** and **`to_date`** are days in UTC, both included, in the same month. Use one
+  source for each host and month.
+- **Choose a month that is over.** A transcript that Zoom has not finished stops the whole
+  scan.
+- With `fixed`, everybody in `readers` finds every transcript, also of recordings that have a
+  passcode.
+- The connector does not renew the token: replace it before it expires.
 
-Each completed `TRANSCRIPT` file produces a `zoom-transcript` with root ID
-`zoom:<host-id>:<meeting-uuid>:<file-id>`. Separate occurrences of a recurring
-meeting have distinct UUIDs. The meeting topic precedes the WebVTT cue text,
-including speaker names. Cue numbers and timestamps are omitted. The host ID
-becomes `project` and the meeting start becomes `updated_at`. The source link
-opens Zoom's recordings page. The connector omits recording passcodes,
-sharing links and download URLs.
+The writer needs to reach `api.zoom.us`, `zoom.us` and `*.zoom.us`.
 
-The connector requests only cloud recordings of meetings and webinars.
-It skips files uploaded in the web portal, media, chat, closed captions and
-summaries. It does not retrieve standalone AI Companion transcripts or My
-Notes. Each scan verifies dates, hosts, file counts, meeting UUIDs, pagination
-tokens and totals. An incomplete listing, unfinished transcript, invalid UTF-8
-or malformed Zoom WebVTT stops the scan. A missing transcript can remain
-searchable until two complete scans miss it and the writer
-publishes the deletion.
+## Documents
 
-[Downloads](https://developers.zoom.us/docs/api/using-zoom-apis/#download-url)
-require a single opaque path segment under `/rec/download/` without a query
-or fragment. With the default API, the connector also accepts HTTPS downloads
-from `zoom.us` and regional hosts like `us02web.zoom.us`. It follows one
-HTTP 302 redirect to an HTTPS subdomain of `zoom.us` without credentials.
-Other download locations, files over 16 MiB and byte count mismatches stop
-the scan.
+Each transcript is one document with the ID `zoom:<host-id>:<meeting-uuid>:<file-id>`. A
+repeating meeting gives one for every date. The document holds the meeting's topic and
+what was said, with the names of the speakers but without times.
+
+| Field | Value |
+| --- | --- |
+| `source_type` | `zoom-transcript` |
+| `project` | The host ID |
+| `updated_at` | When the meeting started |
+
+Every document links to Zoom's page with recordings, not to the one recording. Passcodes
+and sharing links are not indexed.
+
+**One bad transcript stops the whole scan:** one over 16 MiB, or one that is not valid
+UTF-8 or WebVTT. It does not go into quarantine. To go on without it, leave its day out of
+the dates.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Keep the primary
-token and host scope. Add up to 64 profiles with unique, stable user IDs
-and separate OAuth tokens in distinct environment variables. Each token
-must allow the reader to list recordings for the configured host and
-download their transcripts. Verify those permissions for each reader.
+First [set up `sync`](access.md#set-it-up). Each person needs an OAuth token of their own
+that can list the host's recordings and download their transcripts:
 
 ```toml
 [[sources.settings.profiles]]
@@ -95,20 +82,9 @@ user_id = "alice"
 access_token = { env = "FYRR_ZOOM_ALICE" }
 ```
 
-Verify who owns each token and explicitly link
-`usr:profile:zoom-engineering-march:alice` to Alice in the directory.
-An account-wide token can expose recordings beyond a participant's own
-access. Attending a meeting or having a sharing link grants nothing by
-itself. Sync members and permissions and commit after changing a binding.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:zoom-engineering-march:alice`
+to Alice.
 
-With profiles configured, permission and member runs scan the host and
-download transcripts twice as the primary account and each reader.
-The rendered text and metadata must match the published revision and
-grants must agree across passes. A missing personal token or failed
-personal read excludes that reader from the whole source for that pass.
-Only readers with a matching transcript appear in the member snapshot.
-A successful permission run can revoke access before content deletion.
-An empty profile list grants nobody access.
-
-A primary read failure, inconsistent grants or duplicate token values stop
-the run. Previously published grants can remain in effect.
+- Having attended a meeting, or having its sharing link, gives no access in fyrr.
+- Do not put a token for the whole account into a profile. It opens recordings that the
+  person may not see.

@@ -1,6 +1,6 @@
 //! Generated bodies of `POST /v1/namespaces/{namespace}/documents`, read and
 //! checked as the route reads and checks them, against an oracle written from
-//! the documentation: `docs/http-api.md` (write documents, request limits,
+//! the documentation: `docs/http-write.md` (rows, patches, request limits,
 //! errors) and `docs/tuning.md` (attributes, vector attributes, `dense_element`,
 //! `write_api`). The namespace is one the request creates, so no attribute is
 //! inferred, and the request carries no settings, conditions or filter writes.
@@ -829,11 +829,11 @@ fn answer(body: &[u8], env: &Env) -> Result<(u64, u64, u64), ApiError> {
 
 /// Whether the errors table of the write API names `code` with `status`.
 fn documented(status: u16, code: &str) -> bool {
-    let doc = include_str!("../../../../docs/http-api.md");
+    let doc = include_str!("../../../../docs/http-write.md");
     let section = doc
-        .split("## Write documents")
+        .split("## Writer errors")
         .nth(1)
-        .expect("the write documents section");
+        .expect("the writer errors section");
     section.lines().any(|line| {
         line.starts_with("| ")
             && line.contains(&format!("`{code}`"))

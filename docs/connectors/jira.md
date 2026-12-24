@@ -2,44 +2,46 @@
 
 > **In short**
 >
-> - Reads issues and comments from Jira Cloud with a scoped service-account
->   API token.
-> - Modes: `sync` for company-managed software and business projects, `fixed`
->   for any project.
+> - **Reads** issues and their comments in the Jira Cloud projects you select.
+> - **Leaves out** attachments, work logs, and the content of linked issues.
+> - **Needs** the scoped API token of a service account.
+> - **Rights with `sync`** come from Jira: who may browse the project, the security level of
+>   the issue, and the restriction of each comment. This works for company-managed
+>   software and business projects. Others need `fixed`.
+
+For a server that you run yourself, use [Jira Data Center](jira-dc.md).
 
 ## Setup
 
-1. Create a dedicated service account and a scoped API token for it. Put
-   the token in an environment variable; the client sends it as Bearer
-   authentication. Use the numeric `id` from project API responses for
-   `scope.projects`. Requests go through the Cloud
-   gateway `https://api.atlassian.com/ex/jira/<cloud-id>`.
-2. Find the site's cloud ID (`https://<site>.atlassian.net/_edge/tenant_info`).
-   The connector verifies the site URL and cloud ID every run and sends
-   credentials only to that gateway.
-3. Rights for `sync`: the account needs **Administer Jira** (security-level
-   members and application roles), **Browse users and groups**, the
-   project rights to read permission schemes and roles, and the API scopes
-   for issues, comments, users, groups, projects, roles, permission schemes
-   and security schemes. Administrator rights do not make content visible:
-   the account must also hold every Browse permission, security level and
-   comment-visibility group of the content to sync.
-4. Rights for `fixed`: Browse Projects plus the security levels and comment
-   visibilities of the content to read.
+1. Create a service account and a [scoped API
+   token](https://support.atlassian.com/user-management/docs/manage-api-tokens-for-service-accounts/).
+   Put the token into `FYRR_JIRA_API_TOKEN` in the writer's environment. You choose the
+   scopes when you create the token, and cannot change them later:
 
-## Configuration
+   | Mode | Scopes |
+   | --- | --- |
+   | `fixed` | `read:jira-work` |
+   | `sync` | `read:jira-work`, `read:jira-user` and `manage:jira-configuration`. Jira asks for the last one to list the members of groups and security levels. It also allows changes, so protect the token |
 
-See [shared configuration](README.md#shared-configuration) for installation,
-permission intervals, encryption keys and identity links.
+2. Give the account access to what you want to index. It needs **Browse Projects** in each
+   project, and it must be in the security levels, groups and roles that restrict issues
+   and comments. Being an administrator does not make content visible.
+3. For `sync`, the account also has to read the rights of others. Give it **Administer
+   Jira**, **Browse users and groups**, and the right to read permission schemes and roles
+   in each project.
+4. Open `https://<site>.atlassian.net/_edge/tenant_info` and copy the `cloudId`.
+5. Find the numeric ID of each project: `GET /rest/api/3/project/ENG` returns it as `id`.
+6. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
 id = "jira-eng"
 type = "jira"
-permissions = "sync"                   # or "fixed" with readers = [...]
+permissions = "sync"            # or "fixed" with readers
 
-[sources.intervals]                    # for sync only; leave out with fixed
+[sources.intervals]             # leave out with "fixed"
 permissions = "15m"
+members = "15m"
 
 [sources.settings]
 site_url = "https://acme.atlassian.net"
@@ -47,183 +49,168 @@ cloud_id = "11111111-1111-4111-8111-111111111111"
 api_token = { env = "FYRR_JIRA_API_TOKEN" }
 
 [sources.scope]
-projects = [10001, 10002]              # stable numeric project IDs ...
-# jql = "project = 10001 AND status != Closed"   # ... or one bounded static JQL expression
-issue_types = []                       # issue type IDs; empty = all
-labels = []                            # any-of exact labels
-skip_comment_authors = []              # account IDs whose comments are omitted
-fields = ["customfield_10042"]         # custom field IDs to index as text; default []
+projects = [10001, 10002]
+fields = ["customfield_10042"]
 ```
 
 | Key | Meaning |
 | --- | --- |
-| `settings.site_url`, `cloud_id` | Pinned HTTPS site and its Cloud UUID; both verified. |
-| `settings.api_token` | Environment reference to the scoped token. |
-| `settings.api_endpoint` | Optional HTTPS or loopback origin instead of the cloud gateway. |
-| `scope.projects` or `scope.jql` | Exactly one. JQL is a bounded static expression: no `ORDER BY`, saved filters, `currentUser()`, `membersOf()` or relative-time functions. Jira reads the calendar dates in it in the time zone of the account. |
-| `scope.issue_types`, `labels`, `skip_comment_authors` | Optional narrowing (at most 256, 64 and 256 entries). |
-| `scope.fields` | Optional custom field IDs (`customfield_<number>`, at most 16, unique) rendered as text, for example acceptance criteria. |
+| `scope.projects` | Numeric IDs of up to 256 projects |
+| `scope.jql` | A [JQL expression](#select-issues-with-jql) instead of `projects` |
+| `scope.issue_types` | IDs of issue types. Empty means all |
+| `scope.labels` | Read only issues with at least one of these labels, at most 64 |
+| `scope.skip_comment_authors` | IDs of accounts whose comments are left out |
+| `scope.fields` | Up to 16 [custom fields](#custom-fields) to index |
+| `settings.corporate_domains` | The e-mail domains whose accounts [connect by themselves](#connect-people). By default `identity.directory.verified_domains` |
 
-Issues are identified by numeric ID (`jira:<cloud-id>:issue:<id>`), so
-key changes, project renames and moves keep their identity.
+The writer needs to reach your site and `api.atlassian.com`.
+
+### Select issues with JQL
+
+Set `jql` and leave `projects` out, for example
+`jql = "project = 10001 AND status != Closed"`. The expression must mean the same on every
+run, so the connector refuses:
+
+- `ORDER BY`, saved filters and every function, such as `now()` or `currentUser()`
+- an opening parenthesis after any word but `IN`. `status IN (Open, Done)` works,
+  `project = 10001 AND (…)` does not
+- the words `filter`, `now`, `currentUser` and `membersOf`, even inside quotes
+
+`fyrr config check` does not notice such an expression. The sync fails with
+`provider_failure`. Jira reads dates in the time zone of the service account.
 
 ## Documents
 
-- One document per issue: summary, description and the selected standard
-  fields (status, type, priority, labels, reporter, assignee) as
-  located sections (the summary section starts with the issue key, as
-  `PROJ-123 Summary text`, so excerpts show it and a plain query for the key
-  can match its tokens), then **one section per comment** with that comment's
-  own audience. Long text is split into units of at most 16 KiB. A comment's
-  text starts with a line naming its author (`Ada Lovelace:`, `Ada Lovelace
-  (customer):` for a service-desk customer, `unknown:` when Jira names
-  none); the line has the comment's audience and counts toward
-  `document_max_bytes`. The name is the one Jira shows the connector's
-  account, chosen by its owner: a person who shows their full name only to
-  their organization is named in full to every reader of the comment, as the
-  issue's `author` already is.
-- Each custom field listed in `scope.fields` that holds text becomes one
-  `field` section labelled with its ID (for example `customfield_10042`), after the
-  standard fields and before the comments, in the configured order. Rich
-  text, plain strings (dates and URLs among them) and numbers are rendered;
-  other values (options, lists, users) and empty fields are skipped. A field's text has the
-  issue's audience, like the description, so list only fields every reader
-  of the issue may see (not, for example, the Development field, which Jira
-  shows only with the development-tools permission). Find a field's ID in its URL in
-  Jira administration (**Issue fields**) or with `GET /rest/api/3/field`.
-  Changing `scope.fields` makes the next content sync reread every issue; to
-  apply it at once run `fyrr writer sync <source> --kind content --full`,
-  then `fyrr writer commit`.
-- The issue key is the document attribute `jira.key`, exactly as Jira
-  returns it. `search` with `attributes: [{"key": "jira.key", "values":
-  ["PROJ-123"]}]` returns that issue if the caller may read it, also without
-  a `query` (then `order` must be `updated_at`). Add `sources` when two Jira
-  sites are indexed: keys are unique per site only. A moved
-  issue keeps its document and gets its new key when it is next read.
-- Rich text (Atlassian Document Format) is rendered to plain text; mentions
-  keep readable labels. A link renders as `text (url)` and a smart-link card
-  as its URL, for `http` and `https` only. Media is dropped; attachments and linked issues are not
-  followed.
-- Under `permissions = "fixed"`, a `links` section lists the issue's parent
-  and issue links, one line each, keys only (`parent: PROJ-100`,
-  `blocks: PROJ-140`); look a key up with `jira.key`. Under `sync` there is
-  no such section: Jira hides a link from a reader who may not see the
-  linked issue, and an issue's synced audience covers that issue alone.
-- Title, author, project, status and timestamps come from issue fields,
-  never from hidden comments. Unknown dates stay null.
-- Issues are discovered through the enhanced search API ordered by ID
-  with a two-minute `updated` overlap and a full rescan every 12 hours; comment edits and deletions that do not touch
-  the parent are caught by a rotation over published issues targeting 12
-  hours. Changed issues are read before the rotation's share.
-- A content sync that is stopped, by `--timeout` for example, goes on where it
-  was: each batch carries the ID of the last issue handed over, or the place
-  of the rotation. While nothing changed, that place is saved once a minute. An
-  issue that returned behind it is read first. One that changed behind it is
-  read again at the end, and so is one with restricted comments. Another change
-  that does not touch `updated` is left to the rotation. During a full rescan of
-  a large source new issues, which have the highest IDs, arrive last.
-  While a sync is unfinished, a fyrr older than this behavior refuses its
-  cursor (`jira_cursor_invalid`): after such a downgrade run
-  `fyrr writer sync <source> --kind content --full`.
-- A project that leaves the scope, is archived or deleted loses its
-  grants and its documents at the next complete listing. The same holds for
-  one the account may no longer browse. The other projects go on. Take a
-  deleted project out of `scope.projects`: Jira answers for it as for a wrong
-  ID. Once its issues have left the index, each content sync with `--full`
-  fails, and after a change of the scope, `permissions` or `readers` all of
-  them do until the project is out. A project that comes back returns with
-  the next full rescan.
-- A listing reads every issue its search finds, then searches again. An
-  issue whose `updated` time, project and security level did not move is
-  checked with a search reconciled for its ID (`reconcileIssues`, 50 IDs per
-  search) instead of being read again; every other issue is read again. The
-  listing completes when two passes agree and no project moved.
-- An archived issue is deleted by the first complete listing whose searches no
-  longer return it, also not one reconciled for its ID (`reconcileIssues`);
-  Jira still answers a direct read of it. An issue that changes while it is
-  checked fails the listing (`jira_listing_membership_unproven`), which then
-  deletes nothing. A restored issue, or one that such a search left out by
-  mistake, returns with the first content sync whose search finds it when its
-  `updated` time moved, and otherwise with the first full rescan (every 12
-  hours) that does; `--full` is not needed. Under `sync` it is hidden until a
-  permissions read that follows the delete names its readers: see [Deletes and returns](authoring.md#deletes-and-returns).
-- Not synced: attachments, worklogs, team-managed project permissions and
-  Jira Service Management portal rules under `sync` (those projects are
-  refused there; `fixed` reads their visible fields and omits service-desk
-  comments).
+Each issue is one document with the ID `jira:<cloud-id>:issue:<id>`. The ID stays when the
+issue gets a new key or moves to another project.
+
+| Field | Value |
+| --- | --- |
+| `source_type` | `jira-issue` |
+| `title` | The summary |
+| `project` | The project's name |
+| `author` | The reporter |
+| `status`, `labels` | From the issue |
+| `created_at`, `updated_at` | From the issue |
+
+A document has a section for each of these:
+
+- **The issue's fields:** the key with the summary, the description, status, type, priority,
+  labels, reporter and assignee, and the [custom fields](#custom-fields) you select.
+- **Each comment,** with its own readers. It starts with its author, such as
+  `Ada Lovelace:` or `Ada Lovelace (customer):`. The name is the one that Jira shows the
+  service account, so a person who shows their full name only inside the organization is
+  named in full to every reader.
+- **Links,** only with `fixed`: the keys of the parent and of linked issues, such as
+  `blocks: PROJ-140`. With `sync` they are left out, because Jira hides a link from people
+  who may not see the other issue.
+
+Text loses its formatting, and media are dropped. A link gives its text and its address.
+
+### Find an issue by its key
+
+The key is the attribute `jira.key`. This [search](../mcp-tools.md) returns the issue if
+the caller may read it, even without a query:
+
+```json
+{
+  "attributes": [{ "key": "jira.key", "values": ["PROJ-123"] }],
+  "order": "updated_at"
+}
+```
+
+Add `sources` when you index two Jira sites, because keys are unique only within one.
+
+### Custom fields
+
+List the IDs in `fields`, such as `customfield_10042`. Find an ID in Jira's
+administration, in the address of the field, or with `GET /rest/api/3/field`. Text, dates,
+addresses and numbers are indexed. Choices, lists and people are not.
+
+Everybody who can read the issue can read these fields. So leave out fields that Jira
+shows only to some, such as Development.
+
+A change of `fields` applies when the next content syncs have read every issue again. To
+do it at once, run `fyrr writer sync jira-eng --kind content --full`, then
+`fyrr writer commit`.
+
+### When changes arrive
+
+| What changed | When fyrr follows |
+| --- | --- |
+| A new or changed issue | The next content sync |
+| An edited or deleted comment, when the issue itself did not change | Within about 12 hours. Jira does not report it, so the connector reads all issues again in turn |
+| An archived or deleted issue | The next complete listing, once a day by default |
+| A restored issue | The next content sync that finds it, within about 12 hours. With `sync`, readers wait for [the permissions run after it](access.md#what-readers-see-when-something-changes) |
+| A project that was archived or deleted, or that the account may no longer browse | It loses its readers with the next permissions run, and its documents with the next complete listing. The other projects go on |
+
+**Take a deleted project out of `projects`.** Jira gives the same answer for it as for a
+wrong ID, so later syncs can fail.
 
 ## Permissions
 
-Permission snapshots are reused within a run; see [source revocation timing](../security.md#source-polling).
-A run reads each project, the application-role list, each group a holder or
-comment names and each project's role catalog once. Before it hands anything
-over it reads each of them again: one that moved fails the run
-(`jira_project_changed_during_read`, `jira_policy_catalog_changed`), and the
-next run reads them afresh.
+With `sync`, somebody reads an issue only when Jira lets them through every layer:
 
-Under `sync` the audience of an issue is the intersection of three layers:
-the project's static Browse holders, the issue's security level and each
-comment's visibility restriction. Jira users, groups, project roles,
-project leads, application access and "any logged-in user" holders are
-resolved to concrete active human accounts; reporter, assignee and
-user-picker holders add per-issue users.
+1. **The project:** they have the permission Browse Projects.
+2. **The issue:** they are in its security level, if it has one.
+3. **The comment:** they are in the group or role it is limited to. Otherwise they read
+   the issue without that comment.
 
-| Jira case | Result |
+Groups, roles, project leads and "any logged-in user" become the active people behind
+them. So do the reporter, the assignee and people in a field of the issue, when the
+permission scheme names them.
+
+| Case | What fyrr does |
 | --- | --- |
-| Unsecured issue in a static project | project container `jira:<cloud-id>:project:<id>` plus policy groups |
-| Secured or user-dependent issue | the issue's own readers; no container |
-| Comment with group or role visibility | a separate record readable by the matching policy group only |
-| Comment readable only through a reporter, assignee or picker field | deliberately omitted (under-shared) |
-| Public or anonymous Browse | refused under `sync`; use `fixed` |
-| Unknown holder type or unknown comment visibility | grants nobody (under-shared) |
-| Malformed scheme, incomplete member page | the permission pass fails ([failure handling](README.md#shared-configuration)) |
+| Anybody on the internet may browse the project | Refuses it. Use `fixed` |
+| A team-managed project, or one of Jira Service Management | Refuses it. Use `fixed` |
+| A comment that somebody may read only as reporter, assignee or through a field of the issue | Leaves it out for everybody |
+| A kind of permission or restriction that fyrr does not know | Gives access to nobody |
+| An administrator, or the author of an issue or a comment | No special access |
+| A scheme that Jira returns incomplete | The run fails, and the last published rights stay in force |
 
-The indexed text of an issue belongs to the comment restrictions it was read
-with. A permissions or members read that finds an issue with other ones fails
-(`jira_published_visibility_stale`) and runs again, until the new content is
-committed. An issue whose new version is
-[quarantined](../architecture.md#terms) would never get there, so it is
-deleted from the index instead of keeping its old text. It returns with the
-first version that can be indexed.
+**When the restrictions of comments change,** the text in the index no longer fits them.
+Permissions runs then fail until the new text is committed. If the new text cannot be
+indexed because it is in [quarantine](../architecture.md#terms), the issue is deleted from
+the index. It comes back with the first version that can be.
 
-User tokens are `usr:atlassian.net:<cloud-id>:<accountId>`; groups are
-synthetic policy groups per project, level and visibility target. There is
-no administrator, creator or author bypass. See [corporate identity links](README.md#shared-configuration) for member
-e-mail handling.
+With `fixed`, everybody in `readers` reads every issue. Restricted comments and all
+comments of service desks are left out, and Jira is asked about no person.
 
-Under `fixed` the configured readers apply; restricted and
-unknown-visibility comments are omitted, and no scheme, role, group or
-directory call is made.
+### Connect people
+
+A person connects by themselves when Jira shows their e-mail address and it is in one of the
+`corporate_domains`. Set `corporate_domains = []` to
+[connect](access.md#connect-accounts-to-people) everybody yourself. The account is
+`usr:atlassian.net:<cloud-id>:<account-id>`.
 
 ## Limits
 
-- Each search is limited to 100,000 issues. Keep each source's configured
-  project or JQL scope within that bound; split larger scopes into separate
-  sources. A source above the limit cannot complete reconciliation, so its
-  listing never authorizes deletions.
-- Up to eight issues are read at once. A 429 `Retry-After` or a used-up
-  rate-limit header holds all requests of the run, which are then sent one at a
-  time for a minute, or until the run ends if the limit is back within the next
-  minute; six attempts with bounded backoff per request. No writes, webhooks or
-  audit-log dependency.
-- An issue takes four requests, six with `scope.jql`. At 200 ms a request,
-  1,000 issues take about two minutes, three with `scope.jql`. A content sync
-  may take several runs. A permissions read may not: it is published as a whole
-  or not at all, and reads every issue the first time and every 12 hours. The
-  default `--timeout` of 10 minutes is enough for about 5,000 issues. For a
-  larger source give `fyrr writer sync` or `fyrr writer serve` a `--timeout` of
-  two minutes for each 1,000 issues, or three. The first members read takes as
-  long as a permissions read; later ones read only issues that are not in the
-  index, changed ones and the rotation's share.
-- Bounded JQL (8 KiB), IDs, lists, document depth and response sizes.
-  Offset-paged catalogs (comments, users, members) are read as one checked
-  snapshot and reread once on movement; instability fails the pass.
-- Under `sync`, the comments of one issue can be restricted to one group,
-  usually to two, or to about ten project roles. A group in a group picker
-  field that grants Browse counts, too. With more, nobody reads the restricted
-  comments of that issue. An issue with three or more such picker groups is
-  quarantined.
-- Policy groups per project are bounded by levels and visibility targets in
-  use; a subject exceeding `identity.max_tokens_per_user` is refused by the
-  reader, not truncated.
-- Cursors hold timestamps, numeric IDs and digests only.
+- **Issues:** up to 100,000 for each source. Above that, deleted issues are never removed.
+  Split the source.
+- **Time:** an issue takes four requests, or six with `jql`. So 1,000 issues take about
+  two minutes, or three with `jql`.
+- **A permissions run must finish in one go.** The first one reads every issue, and so
+  does one every 12 hours. The default `--timeout` of 10 minutes is enough for about 5,000
+  issues. For more, give `fyrr writer sync` or `fyrr writer serve` two minutes for every
+  1,000 issues, or three with `jql`, and keep it that way. A content sync may take several
+  runs: each continues where the last one stopped.
+- **Restricted comments:** in one issue they can be limited to one or two groups, or to
+  about ten roles. With more, nobody reads those comments. An issue that names three or
+  more groups in fields that grant Browse goes into quarantine.
+- **Rate limits:** up to eight issues are read at once. After Jira refuses a request, the
+  connector sends one at a time for a minute.
+
+`fyrr` reports all of these errors as `provider_failure`.
+[A short script](README.md#when-a-connector-fails) shows which one it is. Only the last two
+in the table do not show there.
+
+| Error | What it means and what to do |
+| --- | --- |
+| `jira_tenant_identity_mismatch` | `site_url` and `cloud_id` do not belong together |
+| `jira_sync_company_managed_only` | A project is team-managed or a service project. Move it to a source with `fixed` |
+| `jira_public_browse_refused` | Anybody may browse a project. Move it to a source with `fixed` |
+| `jira_project_changed_during_read`, `jira_policy_catalog_changed` | Somebody changed the project or its rights during the run. The next run reads them again |
+| `jira_listing_membership_unproven` | An issue changed while the listing checked it. Nothing was deleted, and the next listing tries again |
+| `jira_published_visibility_stale` | The restrictions of comments changed. Sync the content and commit, then the permissions run works again |
+| `jira_cursor_invalid` | You went back to an older fyrr during an unfinished sync. Run `fyrr writer sync jira-eng --kind content --full` |

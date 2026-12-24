@@ -1,29 +1,30 @@
 # Outline connector
 
-Each source reads published documents in one Outline collection, including
-nested documents. Each document becomes one searchable item.
+> **In short**
+>
+> - **Reads** the published documents of one Outline collection, nested ones too.
+> - **Leaves out** drafts, templates, comments, attachments, and archived or deleted
+>   documents.
+> - **Needs** an API key that can read the collection.
+> - **Rights with `sync`** come from Outline itself, for each document.
 
 ## Setup
 
-Use an account that can read the intended workspace collection. Find the collection's
-full UUID with `collections.list`. In **Settings → API Keys**, create an
-[API key](https://docs.getoutline.com/s/guide/doc/api-1rEIXDfLF6) scoped to
-`documents.list` and `documents.users` for permission sync. The account must
-also be allowed to list workspace users. Set the key in the writer's
-environment as `FYRR_OUTLINE_API_KEY`.
-
-Install the `outline` extra and set the
-[identity encryption key](README.md#shared-configuration) for this example.
+1. In Outline, open **Settings → API Keys** and create an
+   [API key](https://docs.getoutline.com/s/guide/doc/api-1rEIXDfLF6). Limit it to
+   `documents.list`, and add `documents.users` for `sync`. Put it into
+   `FYRR_OUTLINE_API_KEY` in the writer's environment.
+2. Find the collection's full ID with
+   [`collections.list`](https://www.getoutline.com/developers). Use another key for this one
+   call: the connector never makes it.
+3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
 id = "outline-handbook"
 type = "outline"
-permissions = "sync"
-
-[sources.intervals]
-permissions = "15m"
-members = "15m"
+permissions = "fixed"
+readers = ["grp:handbook"]
 
 [sources.settings]
 api_endpoint = "https://app.getoutline.com"
@@ -33,60 +34,47 @@ api_key = { env = "FYRR_OUTLINE_API_KEY" }
 collection_id = "11111111-1111-4111-8111-111111111111"
 ```
 
-For self-hosted Outline, use the HTTPS origin without a path or trailing
-slash. Supply the collection UUID in lowercase with hyphens.
+- **`api_endpoint`** is the address of your Outline, without a path or a trailing slash.
+- **`collection_id`** is in lowercase, with dashes.
 
-Before enabling sync, check the collection and a restricted document with
-the same API key. Confirm that `documents.list` includes the intended pages
-and that `documents.users` lists only users who can read each page. The
-connector relies on Outline to resolve inherited and group access.
+## Documents
 
-## Readers and visibility
+Each Outline document is one document with the ID `outline:document:<uuid>`. It holds the
+title, or `Untitled`, and the Markdown text. The ID stays when the document is renamed.
 
-With `permissions = "sync"`, the connector asks
-[`documents.users`](https://github.com/outline/outline/blob/v1.13.0/server/routes/api/documents/documents.ts)
-for each eligible document. In Outline v1.13.0, workspace-wide access
-excludes guests. A guest can still appear through direct or group
-membership on the document or collection. Only users with a valid activity
-timestamp, an explicit unsuspended state and no deletion timestamp receive
-grants. Map trusted Outline identities to `usr:outline:<host>:<user-uuid>`
-using the lowercase configured host including any explicit port.
-The connector grants no groups or anonymous links directly.
+| Field | Value |
+| --- | --- |
+| `source_type` | `outline-document` |
+| `project` | The collection ID |
+| `updated_at` | When the document last changed |
 
-New and changed documents start without readers. Each permissions or
-members run scans twice. A document qualifies only when its current content
-and metadata match the writer's revision. Two matching reads grant access
-to that revision alone. A successful permissions sync and commit revoke
-grants for absent documents, changed revisions and users missing from the
-document's reader list. An incomplete read or inconsistent grants abort the
-run. **Previous grants remain in effect on failure.** Monitor
-[permission reads](../operations.md#alert-on-source-reads) and
-[retire the source](../security.md#revocation) if access must stop sooner.
+## Synchronized access
 
-For a fixed audience set `permissions = "fixed"` and
-`readers = ["grp:handbook"]` under `[[sources]]`. This requires only
-`documents.list` access. **Every fixed reader can search every indexed
-document**, including private documents. Removing a user's Outline access
-does not revoke fixed grants in fyrr.
+Outline itself says who can read each document, directly, through the collection or
+through a group:
 
-## Documents and limits
+1. Use an account that may list the workspace's users, and allow its API key to call
+   `documents.users`.
+2. Check a restricted document first: `documents.users` must list only people who can
+   really open it. fyrr relies on this answer.
+3. Set the [encryption key](access.md#set-it-up), and the mode and the intervals instead
+   of `readers`:
 
-The connector calls [Outline's API](https://www.getoutline.com/developers)
-with `POST /api/documents.list` in creation order, 25 documents per request.
-It indexes the title and Markdown text directly from the listing. Empty
-titles appear as `Untitled`. Metadata includes the document URL, update time
-and collection UUID as `project`. The key `outline:document:{uuid}` survives
-renames. Drafts, archived and deleted documents, templates, comments and
-attachment contents are excluded.
+   ```toml
+   permissions = "sync"
 
-The API must return Markdown in `text`, publication and deletion fields,
-and an exact `pagination.total`. Documents created during the scan join
-at the end and do not abort it. A short page before the end, a total that
-shrinks or a document outside the requested collection or publication state
-does. Two complete listings must both miss a document
-before the connector deletes it. Each permission pass
-can make up to 10,000 user-list requests including retries. More than 10,000
-matching documents abort the pass before any user lists are requested.
-Each document costs `max(1, ceil(users / 25))` requests before retries.
-For example, 400 documents with 600 users each need 9,600 requests per
-pass. An exhausted budget leaves previous grants in effect.
+   [sources.intervals]
+   permissions = "15m"
+   members = "15m"
+   ```
+
+4. [Connect](access.md#connect-accounts-to-people) `usr:outline:<host>:<user-uuid>` to
+   each person. The host is the one in `api_endpoint`, in lowercase, with its port if it
+   has one.
+
+- **Who is left out:** suspended and deleted users, and people who have never been active.
+  Outline counts guests only when they were added to the document, the collection or one
+  of its groups. Public share links give no access in fyrr.
+- **How large a source can be:** each document takes one request for every 25 users, and
+  one pass may make 10,000. So 400 documents with 600 users each need 9,600. Above the
+  limit the run fails and the last published rights stay in force.

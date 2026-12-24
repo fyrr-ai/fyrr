@@ -2,31 +2,26 @@
 
 > **In short**
 >
-> - Reads current pages, including nested pages, in selected spaces.
-> - Choose per-page permission checks or a single fixed audience.
+> - **Reads** the current pages of the spaces you select, nested pages too.
+> - **Leaves out** comments, attachments, media, blog posts and old versions.
+> - **Needs** the API token of a service account.
+> - **Rights with `sync`** come from Confluence, for
+>   [the accounts you list](#synchronized-access).
+
+For a server that you run yourself, use
+[Confluence Data Center](confluence-dc.md).
 
 ## Setup
 
-Use a dedicated service account. In `fixed` mode, grant it access only to
-pages the whole reader group may see. In this mode, fyrr does not copy
-Confluence space or page restrictions. Removing a reader's Confluence access
-does not revoke their access in fyrr. Use separate sources and credentials
-for different audiences.
-
-1. Create a [scoped service-account API token](https://support.atlassian.com/user-management/docs/manage-api-tokens-for-service-accounts/)
-   with `read:page:confluence`. Store it in the writer's environment.
-2. Get the site's `cloudId` from `https://<site>.atlassian.net/_edge/tenant_info`.
-   Use the canonical site origin without `/wiki` or a trailing slash.
-3. Choose 1–256 distinct positive numeric space IDs. Use the `spaceId` from
-   a [Confluence v2 page](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-page/)
-   in each space. Space keys and page IDs are different identifiers.
-
-## Configuration
-
-See [shared configuration](README.md#shared-configuration) for installing
-the `confluence` extra and for `settings.api_endpoint`. The default gateway
-is `https://api.atlassian.com`. An override receives the bearer token.
-Use HTTPS. Plain HTTP is allowed only on loopback for tests.
+1. Create a service account and a [scoped API
+   token](https://support.atlassian.com/user-management/docs/manage-api-tokens-for-service-accounts/)
+   with `read:page:confluence`. Put it into `FYRR_CONFLUENCE_TOKEN` in the writer's
+   environment.
+2. Open `https://<site>.atlassian.net/_edge/tenant_info` and copy the `cloudId`.
+3. Find the numeric ID of each space: it is the `spaceId` of any
+   [page](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-page/) in it.
+   The space's key and a page's ID are something else.
+4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -44,57 +39,64 @@ api_token = { env = "FYRR_CONFLUENCE_TOKEN" }
 spaces = [12345, 67890]
 ```
 
-## Documents and limits
+- **`site_url`** has no `/wiki` and no trailing slash.
+- **`spaces`** holds 1 to 256 IDs.
 
-Each page becomes one `confluence-page` document. Its root ID is
-`confluence:<cloud-id>:page:<page-id>`, stable across renames and moves
-between selected spaces. The space ID becomes `project` and the current
-version's creation time becomes `updated_at`. The title precedes the plain
-text rendered from Atlassian Document Format. Media, attachments, comments,
-blog posts and page history are excluded. The connector does not expand
-macros or fetch linked content.
+With `fixed`, the restrictions of spaces and pages are not copied. Let the service account
+open only pages that all your readers may see.
 
-Each scan reads up to 25 pages per request and checks the site, space and
-page status. A `Link` header with `rel="base"` identifies the site even on
-the final page. It must match the configured site with its `/wiki` path.
-Only the [pagination cursor](https://developer.atlassian.com/cloud/confluence/rest/v2/intro/)
-is reused from a next link. Conflicting cursors or an unreadable space
-abort the scan. A missing or malformed document body also aborts the
-scan. Two complete scans must both miss a page that
-disappeared, was archived or became invisible to the service account
-before fyrr deletes it.
+## Documents
 
-## Page permissions
+Each page is one document with the ID `confluence:<cloud-id>:page:<page-id>`. It holds the
+title and the page's text. The ID stays when the page is renamed or moves to another
+selected space.
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). List up to 64
-distinct Atlassian account IDs under `[sources.scope]`, for example
-`account_ids = ["account-id"]`. An empty list revokes all grants on the
-next successful permissions sync and commit.
+| Field | Value |
+| --- | --- |
+| `source_type` | `confluence-page` |
+| `project` | The space ID |
+| `status` | `current` |
+| `updated_at` | When the current version was created |
 
-The service account needs `read:content.permission:confluence` and
-Confluence Administrator permission to check other users. Each permissions
-or members run scans twice and requests an effective
-[read permission check](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content-permissions/)
-per eligible page and account on each pass. Only pages matching the
-writer's revision count. With at least one account, the maximum number
-of eligible pages is 10,000 divided by the number of accounts, rounded
-down. For example, 64 accounts allow 156 pages per pass. Leave room for
-retries, which also count against the 10,000 requests.
+Macros are not expanded, and linked content is not read. A page that is archived, or that
+the service account can no longer open, is removed.
 
-If the minimum number of checks exceeds the limit, the connector fails
-before sending any permission checks. The SDK raises `PermissionCheckLimit`.
-The CLI reports `provider_failure`, which can also indicate other errors.
-Check the page and account counts, then reduce the account list or split
-the spaces into disjoint sources if necessary.
-A failed request, malformed decision or inconsistent grants also abort
-the run. **Published grants do not expire on failure.**
-[Monitor the age of permission reads](../operations.md#alert-on-source-reads)
-and [retire the source](../security.md#revocation) if access must stop
-before a successful permissions sync and commit.
+## Synchronized access
 
-Both passes must allow access to the indexed revision. A new or changed
-page starts with no readers. A successful scan removes access to stale
-revisions. Only accounts with at least one matching page appear in the
-member snapshot. Link each `usr:atlassian.net:<cloud-id>:<account-id>`
-to a canonical user in a [directory snapshot](../identity.md).
+Confluence itself answers whether a person may open a page. You list the people, and the
+service account asks for each of them:
+
+1. Add the scope `read:content.permission:confluence` to the token, and make the service
+   account a Confluence administrator. Otherwise it cannot ask about other people.
+2. Set the [encryption key](access.md#set-it-up) and use this source, with up to 64
+   Atlassian account IDs:
+
+   ```toml
+   [[sources]]
+   id = "engineering-wiki"
+   type = "confluence"
+   permissions = "sync"
+
+   [sources.intervals]
+   permissions = "15m"
+   members = "15m"
+
+   [sources.settings]
+   site_url = "https://acme.atlassian.net"
+   cloud_id = "11111111-1111-4111-8111-111111111111"
+   api_token = { env = "FYRR_CONFLUENCE_TOKEN" }
+
+   [sources.scope]
+   spaces = [12345, 67890]
+   account_ids = ["account-id"]
+   ```
+
+3. [Connect](access.md#connect-accounts-to-people)
+   `usr:atlassian.net:<cloud-id>:<account-id>` to each person.
+
+Each page takes one [permission
+check](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content-permissions/)
+for every account, and one pass may make 10,000 requests. So divide 10,000 by the number
+of accounts to get the most pages a source can have: with 64 accounts, 156 pages. Above
+that, the run fails before the first check with `provider_failure`. List fewer accounts,
+or split the spaces into several sources.

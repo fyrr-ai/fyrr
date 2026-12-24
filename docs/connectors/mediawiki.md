@@ -1,16 +1,17 @@
 # MediaWiki and Wikipedia connector
 
-Use `type = "mediawiki"` for a public MediaWiki site or a single language
-edition of Wikipedia. Each source reads 1 to 256 pages by numeric page ID.
-It never follows links, expands categories or crawls the site.
+> **In short**
+>
+> - **Reads** the pages you list on one public MediaWiki site, such as one language of Wikipedia.
+> - **Never follows** links or categories, and leaves out old versions and files.
+> - **Needs** no credential, only a contact e-mail address.
+> - **Rights with `sync`** come from [public pages](#synchronized-access).
 
 ## Setup
 
-Use MediaWiki 1.35 or later with anonymous access to the
-[Action API](https://www.mediawiki.org/wiki/API:Revisions). Open **Page
-information** on each page and copy its **Page ID**. Use each ID once.
-See [shared configuration](README.md#shared-configuration) for installation
-and sync intervals.
+1. Check that the wiki runs MediaWiki 1.35 or newer and lets anonymous visitors use its API.
+2. On each page, open **Page information** and copy the **Page ID**.
+3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -28,47 +29,45 @@ script_path = "/w"
 page_ids = [15580374]
 ```
 
-Replace the example address with a monitored public email. Each request
-sends it in `FyrrBot/<SDK version> (<contact_email>)` under the
-[Wikimedia User-Agent policy](https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy).
+- **`contact_email`** is sent with every request, because [Wikimedia's
+  rules](https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy)
+  ask for a contact. Use a public address that somebody reads.
+- **`api_endpoint`** is the HTTPS address of the site, without a trailing slash.
+- **`script_path`** is the path of `api.php`, by default `/w`. For
+  `https://wiki.example.org/api.php` set it to `""`.
+- **`page_ids`** holds 1 to 256 pages.
 
-Set `api_endpoint` to the HTTPS origin without a trailing slash. For a wiki
-at `https://wiki.example.org/api.php`, use `api_endpoint = "https://wiki.example.org"`
-and `script_path = ""`. The default `/w` locates both `api.php` and `index.php`
-on Wikipedia.
+## Documents
 
-## Readers and documents
+Each page is one document with the ID `mediawiki:page:<id>`. It holds the title and the
+page's text as it is written, with its wiki markup. Templates are not expanded. The ID
+stays when the page is renamed.
 
-**Every fixed reader can search every selected page.** The connector asks
-MediaWiki to [verify anonymous access](https://www.mediawiki.org/wiki/API:Assert).
-Requests carry no credentials or session cookies. Choose a wiki that
-serves public content to the writer's network.
+| Field | Value |
+| --- | --- |
+| `source_type` | `mediawiki-page` |
+| `updated_at` | When the current version was saved |
 
-The page ID stays stable across renames. Each document includes the title,
-the current main revision's raw wikitext or plain text, the revision timestamp
-and a link by page ID. Markup and redirect instructions remain in the text.
-The connector skips revision history, file downloads and template expansion.
+A page that the wiki reports as missing is removed.
 
-## Scan limits
+## Limits
 
-Requests run serially in groups of up to three pages with
-[`maxlag=5`](https://www.mediawiki.org/wiki/Manual:Maxlag_parameter).
-Every requested ID must appear exactly once, including IDs explicitly marked
-missing. An API error, warning, continuation, hidden or suppressed revision,
-or unsupported content model fails the scan. Earlier copies can remain
-searchable on failure. Deletion requires two complete
-scans that both miss the page.
+- **One hidden or unsupported page stops the whole scan.** The connector reads three pages
+  in one request.
+- **A busy wiki stops it too.** When the wiki answers that its database is [too far
+  behind](https://www.mediawiki.org/wiki/Manual:Maxlag_parameter), the scan fails, and the
+  next run starts again.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). For the example
-source, explicitly link `usr:public:wikipedia-en` in the directory. Everyone
-linked to this principal can search all confirmed public pages in the source.
-It appears in the member snapshot only when at least one page matches.
+With `sync`, fyrr checks that anybody can read the pages, and you decide who finds them:
 
-Two anonymous scans must agree on grants for the indexed revisions. A
-changed page needs fresh proof. A failed scan proves no access, so two
-failures can revoke all public grants, including those for other pages.
-If only one of the scans finds any page, the run stops and can leave
-previous grants in force.
+1. [Set up `sync`](access.md#set-it-up) in a new source: the encryption key, the mode and both
+   intervals, without `readers`.
+2. Add `usr:public:wikipedia-en` to the `readers` of each API key, or to
+   `identity.stdio_readers`, that may find them. The last part is the source's `id`. **For
+   people who sign in, use `fixed` instead.** A directory snapshot can link this account
+   to one person only: linked to several, it gives access to none of them.
+
+All of them see the same pages. If one page fails in both passes, nobody can read the source
+until a later run succeeds.

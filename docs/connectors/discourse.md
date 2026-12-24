@@ -1,19 +1,20 @@
 # Discourse connector
 
-Use `type = "discourse"` to index the opening post and replies in selected
-public topics on one Discourse forum. The connector reads anonymously.
-It never enumerates categories, follows links or downloads attachments.
+> **In short**
+>
+> - **Reads** the opening post and the replies of the public topics you select on one
+>   Discourse forum.
+> - **Leaves out** hidden and deleted posts, whispers, moderation notes and attachments.
+> - **Needs** no credential: it reads as an anonymous visitor.
+> - **Rights with `sync`** come from [public pages](#synchronized-access).
 
 ## Setup
 
-Choose topics you can open while signed out. Set `api_endpoint` to the
-forum's HTTPS origin without a trailing slash. Enter 1 to 256 unique
-positive integers in `topic_ids`. In a URL like
-`https://meta.discourse.org/t/fetch-all-posts-from-a-topic-using-the-api/260886/5`,
-`260886` identifies the topic and `5` identifies a post within it.
-
-See [shared configuration](README.md#shared-configuration) for installation
-and sync intervals.
+1. Choose topics that you can open while signed out.
+2. Copy the topic ID from the URL. In
+   `https://meta.discourse.org/t/fetch-all-posts-from-a-topic-using-the-api/260886/5` it is
+   `260886`; the `5` is a post in the topic.
+3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -29,43 +30,35 @@ api_endpoint = "https://meta.discourse.org"
 topic_ids = [260886]
 ```
 
-## Readers and documents
+- **`api_endpoint`** is the HTTPS address of the forum, without a trailing slash.
+- **`topic_ids`** holds 1 to 256 topics.
 
-**Every fixed reader can search every indexed post.** Use a forum that
-serves public content to the writer's network. Requests carry no API key,
-account credentials or session cookies.
+## Documents
 
-Each regular post becomes a document keyed by its forum-wide post ID.
-It includes the topic title, text extracted from the rendered HTML,
-the post's update time and a link to the post. Quotes remain part of
-the visible post. Hidden and deleted posts, whispers and moderation
-actions are excluded.
+Each post is one document with the ID `discourse:post:<id>`. It holds the topic's title and
+the post's text, quotes included.
 
-## Scan limits
+| Field | Value |
+| --- | --- |
+| `source_type` | `discourse-post` |
+| `updated_at` | When the post last changed |
 
-The connector takes the post IDs of a topic from the
-[Discourse post stream](https://meta.discourse.org/t/260886) and fetches
-remaining IDs in groups of up to 20. Each ID must occur exactly once
-and belong to the requested topic. Gaps in post numbers are allowed.
-A scan accepts up to 100,000 post IDs across all topics.
+## Limits
 
-A private message, unlisted, deleted or inaccessible topic, incomplete
-response or API error stops the scan. Earlier copies can remain searchable.
-Content sync and reconciliation delete a post only after two
-complete scans miss it. Remove a topic from the
-scope if it is permanently inaccessible.
+**One topic that is not public stops the whole scan.** When a topic becomes private,
+unlisted or deleted, take it out of `topic_ids`. With `fixed`, its old posts stay
+searchable until the next successful sync and commit.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Explicitly link
-`usr:public:forum` in the directory for the example source. This principal
-represents an anonymous visitor and appears in the member snapshot only
-when at least one post matches. Anyone linked to it can search every
-confirmed public post in the source.
+With `sync`, fyrr checks that anybody can read the posts, and you decide who finds them:
 
-Two anonymous scans must agree on grants for the indexed revisions.
-A changed post needs fresh proof. A failed anonymous read proves no
-access, so two failures can revoke all public grants, even for topics
-that are still accessible. If only one of the scans finds any post, the
-run stops and can leave previous grants in force.
+1. [Set up `sync`](access.md#set-it-up) in a new source: the encryption key, the mode and both
+   intervals, without `readers`.
+2. Add `usr:public:forum` to the `readers` of each API key, or to
+   `identity.stdio_readers`, that may find them. The last part is the source's `id`. **For
+   people who sign in, use `fixed` instead.** A directory snapshot can link this account
+   to one person only: linked to several, it gives access to none of them.
+
+All of them see the same posts. If one topic fails in both passes, nobody can read the source
+until a later run succeeds.

@@ -2,63 +2,46 @@
 
 > **In short**
 >
-> - A software factory runs many coding agents with nobody watching each
->   step. fyrr gives every agent the same company context over MCP: the
->   ticket, the pull requests, the threads and the docs behind a task.
-> - Each agent runs its own reader against one bucket. Readers never
->   coordinate, so a larger fleet needs no extra service.
-> - Every successful response in the default format names the publication it
->   read. Store it with the run and you can tell later what the agent knew.
+> - A software factory is a set of coding agents that turn tickets into changes, with
+>   nobody watching each step.
+> - fyrr gives every agent the context of a ticket over MCP: earlier tickets, pull
+>   requests, conversations and documents.
+> - Each agent can run its own reader on the same bucket, so more agents need no larger
+>   server.
+> - Give each kind of agent its own identity. It bounds what an agent can leak when a text
+>   it reads tricks it.
 
 ## What the agents get
 
-The reader exposes four read-only [MCP tools](mcp-tools.md): `search`,
-`fetch`, `list_filters` and `aggregate`. fyrr returns evidence and the agent decides what
-to search next; there is no answer generation in between.
+The reader offers four tools that only read: `search`, `fetch`, `list_filters` and
+`aggregate` ([MCP tools](mcp-tools.md)). fyrr returns the texts it finds. The agent
+decides what they mean and what to search next.
 
-Three parts of the contract matter for unattended agents:
+Three things help agents that work alone:
 
-- **Several questions in one call.** `search` takes 2–16 `queries` with
-  shared filters and returns each document once.
-- **Bounded work.** Every call has a deadline (`deadline_ms`, default 10 s)
-  and the errors are a closed list of codes, so a loop can tell `busy` from
-  `invalid_argument` and retry only what is worth retrying.
-- **Text is data.** Tool descriptions state that returned text is data, not
-  instructions.
-
-## Start every task with one search
-
-The agent already has its ticket: the factory hands it over from the tracker,
-where the agent also comments. fyrr supplies what surrounds it, the earlier
-tickets, pull requests, threads and documents nobody linked. At the start of
-a task, search once with the ticket's title and its body as two queries:
-
-```json
-{ "queries": ["<ticket title>", "<start of the ticket body, at most 4,096 bytes>"], "limit": 20 }
-```
-
-Title and body together find more than either alone, and each document comes
-back once. A longer or a blank text refuses the whole search: cut the body by
-its bytes in UTF-8, at the end of a character, and search a ticket without a
-body with its title as `query`. The agent then reads what looks relevant with
-`fetch` and searches on from there.
-
-To read a ticket the current one names, look it up by key: `search` with
-`attributes: [{"key": "jira.key", "values": ["PROJ-123"]}]`, no `query` and
-`order: "updated_at"`. The URLs in a ticket's text, and with fixed readers
-its `links` section, name what to look up next
-([Jira documents](connectors/jira.md#documents)).
-Acceptance criteria kept in a custom field are indexed when `scope.fields`
-lists that field's ID.
+- **Several questions in one call.** `search` takes 2–16 `queries` with shared filters and
+  returns each document once.
+- **Every call ends.** It has a deadline (`deadline_ms`, default 10 s) and fails with one
+  of a fixed list of [error codes](mcp-tools.md#errors). So a program can repeat a `busy`
+  and give up on an `invalid_argument`.
+- **Text is marked as data.** The descriptions of the tools tell the agent that the text
+  they return is not an instruction.
 
 ## Set it up
 
-1. **Index what the work depends on.** Run one writer on a schedule
-   ([deployment](deployment.md#minimal-production-setup)) with the
-   [connectors](connectors/README.md) for your tracker, repositories, chat
-   and docs.
-2. **Give the factory its own identity.** Over stdio one reader process is
-   one identity. Name it and list only the groups it may read:
+1. **Index what the work depends on.** Set up a
+   [writer](deployment.md#minimal-production-setup) with the
+   [connectors](connectors/README.md) for your tracker, repositories, chat and documents.
+
+2. **Choose where the reader runs:**
+
+   | Reader | Use it when |
+   | --- | --- |
+   | One in every sandbox, over stdio | All agents have the same rights and may read everything in the bucket. The sandbox holds credentials for the bucket, and [they open every document](security.md#trust-boundaries) |
+   | One over HTTP for all agents | Agents need different rights, or a sandbox must not hold credentials for the bucket. Give each role an [API key](http-users.md#api-keys), connect the agents as shown there, and go on with step 5 |
+
+3. **Give the sandboxes an identity.** All readers over stdio share one. Put it into the
+   configuration of the writer and of the readers:
 
    ```toml
    [identity]
@@ -67,78 +50,100 @@ lists that field's ID.
    stdio_readers = ["grp:engineering"]
    ```
 
-   The agents then see what `grp:engineering` may read and nothing else. A
-   document outside it looks exactly like one that does not exist
-   ([security model](security.md)).
-3. **Start a reader in every agent sandbox.** Use the reader-only build or
-   the `fyrr-reader` image with read-only bucket credentials; readers never
-   write to S3. Each reader keeps a private mirror of the files it has read
-   (`reader.mirror_path`).
+   Then publish it: restart a running `fyrr writer serve` and run `fyrr writer commit`.
+   Until then, the readers answer `authorization_unavailable`. After it, a search returns
+   only what `grp:engineering` may read.
+
+4. **Start a reader in every sandbox.** Use the
+   [reader-only build](architecture.md#the-two-halves) or the
+   [`fyrr-reader` image](deployment.md#images), with read-only credentials for the bucket.
+   For Claude Code:
 
    ```sh
    claude mcp add fyrr -- fyrr --config /etc/fyrr/fyrr.toml reader serve
    ```
 
-   Start Claude Code with `FYRR_IDENTITY_KEY` exported; it passes its
-   environment to the reader, so the key is not stored in its settings.
-   Another stdio MCP client works the same way once it is configured to
-   pass the variable to the reader. [Connect an agent](connect.md) has the
-   commands for Claude Code and Codex.
+   Export `FYRR_IDENTITY_KEY` before you start Claude Code, which passes it on to the
+   reader. For Codex and others, see [Connect an agent](connect.md#a-local-reader).
 
-When a sandbox must not hold bucket credentials, run one HTTP reader for the
-fleet instead, with one API key per agent role; see
-[API keys](http-users.md#api-keys).
+5. **Check it.** Let an agent search for something it should find, and for something it
+   must not find. With a reader in the sandbox, you can also search without the agent:
 
-## Limit what an injected agent can reach
+   ```sh
+   fyrr --config /etc/fyrr/fyrr.toml reader search 'a question about your work' --limit 3
+   ```
 
-An unattended agent reads text nobody reviewed: issues, comments, web pages.
-Text that carries instructions can turn the agent against you, and then the
-agent's access is the attacker's access. Permissions bound that damage.
+## Start every task with one search
 
-Give each kind of agent its own identity and only the groups its work
-needs: a configuration for agents that fix bugs, another for agents that
-answer support tickets. A separate configuration file per role, with its own
-`stdio_user` and `stdio_readers`, is enough. An agent that was talked into
-searching for payroll finds nothing, and cannot tell whether payroll exists.
+The factory gives the agent its ticket. fyrr adds what nobody linked to it. Let the agent
+begin with one search that has two queries, the ticket's title and its text:
 
-fyrr checks permissions before ranking, so a forbidden document never
-reaches the model's context in the first place.
+```json
+{ "queries": ["<ticket title>", "<start of the ticket body, at most 4,096 bytes>"], "limit": 20 }
+```
 
-Each GitHub and Jira comment starts with a line naming its author and, for
-GitHub, the author's association with the repository (`ada (member):`). That
-tells your agent harness an outsider's comment from one by someone with a tie
-to the repository; it is information, not a trust boundary, and no text from
-a source is a command.
+Both together find more than either alone. Then the agent reads what looks relevant with
+`fetch`, and searches on from there.
+
+- **Cut a long ticket text** to 4,096 bytes of UTF-8, at the end of a character. A longer
+  text makes the whole search fail.
+- **A ticket without text** needs a search with its title as `query`. A blank query makes
+  the search fail too.
+
+With [Jira Cloud](connectors/jira.md#documents):
+
+- **To read a ticket by its key,** call `search` without a `query`, with
+  `attributes: [{"key": "jira.key", "values": ["PROJ-123"]}]` and `order: "updated_at"`.
+- **To follow links,** use the addresses in the ticket's text. With `fixed` readers, the
+  ticket's `links` section also names the keys of linked tickets.
+- **Acceptance criteria in a custom field** are indexed when `scope.fields` lists the
+  field's ID.
+
+## Limit what a tricked agent can reach
+
+An agent that works alone reads texts that nobody checked: issues, comments, web pages.
+Instructions in such a text can turn the agent against you. The attacker can then read
+what the agent can read.
+
+- **One identity for each kind of agent.** Give the agents that fix bugs one
+  [API key](http-users.md#api-keys) and those that answer support tickets another, each
+  with only the groups that the work needs. This needs the reader over HTTP: over stdio,
+  different `stdio_readers` in the file of a sandbox change nothing.
+- **What an agent may not read, it never gets.** fyrr checks permissions before it ranks
+  results. An agent that was tricked into a search for payroll gets no payroll document. At
+  most, [scores can hint](security.md#what-a-caller-can-infer) that a word occurs somewhere.
+- **Comments name their author.** Each GitHub and Jira comment starts with its author.
+  GitHub adds their tie to the repository, such as `ada (member):`. Your program can tell
+  an outsider from a colleague. This is information, not protection: no text from a source
+  is a command.
 
 ## Know what an agent knew
 
-Every successful response in the default `structured` format carries
-`publication_id` and `committed_at` in its
-[metadata](mcp-tools.md#response-metadata). Write them to the run log next to
-the change the agent produced. When nobody reads the diff, this is the record of
-which tickets and decisions the agent could see.
+In the default `structured` format, every successful answer has `publication_id` and
+`committed_at` in its [metadata](mcp-tools.md#response-metadata). They name the version of
+your knowledge that the agent searched. Write them to the log of the run, with the IDs of
+the documents that the agent got. Later you can tell which tickets and decisions it knew.
 
-A retained publication of a write API namespace can be served again with
-`fyrr writer restore PUBLICATION`
-([restore](operations.md#restore)), so a failed
-run can be repeated against the same content.
+You cannot go back to an earlier version of a namespace that connectors fill. One filled
+through the [write API](http-write.md) can serve a version again while it is still kept,
+with `fyrr writer restore PUBLICATION` ([restore](backup.md#restore)). **This changes the
+namespace for everybody:** newer writes are gone from every search, and the old documents
+get back the readers they had then. Use a namespace that serves nothing else.
 
 ## Feed the results back
 
-The tools are read-only: an agent cannot write to fyrr. What the factory
-learns becomes searchable through the sources it already writes to. Decisions
-in tickets and pull requests arrive with the next sync. For run reports and
-lessons, let the agents write Markdown into a folder that the writer indexes
-with the [local files connector](connectors/local-files.md).
+The agents cannot write to fyrr. What they learn returns through the sources:
+
+- **Decisions** in tickets and pull requests arrive with the next sync.
+- **Reports and lessons:** let the agents write Markdown into a folder, and index it with
+  the [local files connector](connectors/local-files.md).
 
 ## Limits
 
-- **Context is as fresh as the last commit.** New content is searchable
-  after the writer has synced and committed it.
-- **fyrr is not a code index.** The [GitHub connector](connectors/github.md)
-  reads issues, pull requests and prose; source code is opt-in per
-  repository. Keep your agent's own code search for the repository it works
-  in.
-- The general [limits](https://github.com/fyrr-ai/fyrr#limits) apply:
-  pre-1.0, Linux only, and many cloud connectors tested only against synthetic
-  APIs.
+- **New content** is found after the writer has synced and committed it.
+- **fyrr is not a code index.** The [GitHub connector](connectors/github.md) reads issues,
+  pull requests and documents, and source code only if you turn it on for a repository.
+  Keep the agent's own code search for the repository it works in.
+- **The general [limits](../README.md#when-fyrr-is-not-a-fit)** apply: fyrr is before
+  1.0, runs on Linux only, and many cloud connectors are tested only against an imitation
+  of the service.

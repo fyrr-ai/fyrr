@@ -149,7 +149,7 @@ The reader's own `POST /recall` (10 samples taken from the stored rows, 100%
 subject) reports `recall_at_10` and `approximate`. When it answers
 `approximate: false`, at least one sample was answered by an exact scan, and
 its figure measures no index (see the route's
-[documentation](../http-api.md#recall)); the numpy scan is then the recall
+[documentation](../http-search.md#recall)); the numpy scan is then the recall
 figure.
 
 Results: not yet measured.
@@ -179,8 +179,8 @@ times the partitions, and one of 1% needs all of them, so the index search of
 a restricted subject probes more partitions. An exact scan is not
 the remedy for a subject of tens of thousands of rows.
 
-So this is a limit of the probe rule ("Callers who read few rows" in
-`docs/tuning.md`), not a fault. `reader.nprobes` is one value for all callers.
+So this is a limit of the probe rule
+([Callers who read few rows](../performance.md#callers-who-read-few-rows)), not a fault. `reader.nprobes` is one value for all callers.
 The rule stays: these restricted rows are an even sample of every cluster, and
 rights that select whole clusters need the rows the rule asks for
 ([#313](https://github.com/fyrr-ai/fyrr/issues/313)). Since 2026-12-15
@@ -190,7 +190,7 @@ default; `probe_widening = 1` restores the rule described here.
 The latency and recall of each subject at `nprobes` 16, 64, 256 and 1024 are
 not yet measured; rerun the queries with `reader.nprobes` set per run.
 
-### Scoring one segment across tasks ([#1055](https://github.com/fyrr-ai/fyrr/issues/1055))
+### Scoring one segment across tasks
 
 fyrr installs no `RabitScanFactory` on its Lance session, so `native_rabit_scan`
 is `None` and Lance 15.0.0's `IVFIndex::search_partitions` takes the global-heap

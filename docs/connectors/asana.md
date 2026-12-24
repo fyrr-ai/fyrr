@@ -1,17 +1,20 @@
 # Asana connector
 
-One source reads [tasks in one Asana project](https://developers.asana.com/reference/gettasksforproject),
-including completed tasks and tasks shared with other projects. It checks
-each task's direct project memberships. Subtasks appear only if they also
-belong to this project. Comments and attachments are outside the scan.
+> **In short**
+>
+> - **Reads** the tasks of one Asana project, completed ones too.
+> - **Leaves out** comments, attachments, and subtasks that are not in the project
+>   themselves.
+> - **Needs** a personal access token that can read the project.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
 ## Setup
 
-Create a [personal access token](https://developers.asana.com/docs/personal-access-token)
-for an account that can read the project's tasks. Set `FYRR_ASANA_TOKEN`
-in the writer's environment. Copy the project's numeric GID into
-`project_gid` as a quoted string. See [shared configuration](README.md#shared-configuration)
-for installation and sync intervals.
+1. Create a [personal access token](https://developers.asana.com/docs/personal-access-token)
+   for an account that can read the project. Put it into `FYRR_ASANA_TOKEN` in the
+   writer's environment.
+2. Copy the project's numeric GID into `project_gid`. Keep the quotes.
+3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -27,36 +30,24 @@ token = { env = "FYRR_ASANA_TOKEN" }
 project_gid = "1200123456789012"
 ```
 
-The default `settings.api_endpoint` is `https://app.asana.com`. Any
-replacement origin receives the bearer tokens. Use HTTPS. Plain HTTP is
-allowed only on loopback for tests.
+## Documents
 
-**Every fixed reader can read every indexed task.** Asana membership
-changes do not update these grants. Update the readers when access changes,
-then run a content sync and commit. Check for quarantined tasks that may
-retain their previous grants.
+Each task is one document with the ID `asana:task:<gid>`. It holds the task's name and
+its notes as plain text. A task without a name is called `Task <gid>`.
 
-## Documents and deletions
+| Field | Value |
+| --- | --- |
+| `source_type` | `asana-task` |
+| `project` | The project's GID |
+| `status` | `completed` or `incomplete` |
+| `updated_at` | When the task last changed |
 
-Each `asana-task` document has a stable root ID `asana:task:<gid>`. Its text
-contains the task name (or `Task <gid>` for an unnamed task) and plain-text
-notes. Metadata includes the permalink, selected project GID, completion
-status and modification time.
-
-Each sync scans up to 100 tasks per [page](https://developers.asana.com/docs/pagination).
-A missing page marker, repeated offset or task outside the project fails
-the scan. Two complete scans must both miss a task before it
-can be removed. Previously indexed tasks can remain readable until
-a successful sync confirms their absence.
+A task that this project shares with other projects is included.
 
 ## Synchronized access
 
-Keep the primary token and project. Set `permissions = "sync"`, remove
-`readers` and configure [identity and intervals](README.md#shared-configuration).
-Add up to 64 profiles, each with a unique, stable ID and that reader's own
-personal access token. Use a separate environment variable for every
-account. If two variables hold the same token, permissions and members
-runs fail and previously published rights can remain in effect.
+First [set up `sync`](access.md#set-it-up). Each person needs a personal access token of
+their own:
 
 ```toml
 [[sources.settings.profiles]]
@@ -64,16 +55,4 @@ user_id = "alice"
 token = { env = "FYRR_ASANA_ALICE" }
 ```
 
-For the example above, map `usr:profile:asana-ops:alice` to Alice. The
-operator owns this binding. The connector checks what the token can read.
-It does not verify who owns the token. Never assign a service account's
-token to someone who may see only part of its project.
-
-Each permissions or members run scans the project twice with the primary
-token and twice per profile. A reader gets a task only when its text and
-metadata match the primary and indexed revision. A denied or partial
-profile scan excludes the reader from the entire project for that pass.
-Only readers with a matching task appear in the member snapshot. An empty
-profile list grants nobody access. If the primary read fails or the
-grants are inconsistent, the run fails and previous grants can remain published.
-After changing a binding, sync members and permissions and commit.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:asana-ops:alice` to Alice.

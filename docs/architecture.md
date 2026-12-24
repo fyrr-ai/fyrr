@@ -2,215 +2,231 @@
 
 > **In short**
 >
-> - fyrr has two halves, a writer and a reader, that share nothing but an S3
->   prefix or a local directory.
-> - This page defines the terms the other pages use and explains publication,
->   authorization and retrieval.
-> - Read it when you want to know what happens between a sync and a search
->   result.
+> - fyrr copies documents from your services into one index. A **writer** fills the
+>   index, and **readers** answer searches from it. Between them there is only a bucket
+>   or a directory.
+> - A search looks only at documents that the caller may read. A document they may not
+>   read is never returned.
+> - This page explains what happens between a sync and a search result. All other pages
+>   use its [terms](#terms).
+
+## The two halves
 
 ![fyrr architecture](assets/architecture.svg)
 
-fyrr has two halves that share nothing but an S3 prefix (`storage.uri`), or
-on a single host a [local directory](configuration.md#local-storage):
+- The **writer** reads your sources, prepares their documents and publishes them. It
+  needs the credentials of the sources.
+- The **reader** answers agents over MCP or HTTP. It only reads from storage, and never
+  sees a credential of a source.
+- **Storage** is an S3 bucket, or a [local directory](configuration.md#local-storage)
+  when everything runs on one machine.
 
-- The **writer** (full build) runs connector providers, prepares their
-  output and publishes it.
-- The **reader** (reader-only build, or the full build) serves the published
-  data over MCP. The reader-only build links no Python and no writer code;
-  `scripts/check-reader-only` proves it in CI.
+The two halves never talk to each other. When you stop the writer, readers go on
+answering from the last published version. Readers do not know about each other, so you
+can add as many as you need.
+
+There are two builds of `fyrr`. The full build does both jobs. The reader-only build
+contains no writer and no Python.
+
+## From a change to a search result
+
+1. **Sync.** `fyrr writer sync` asks each source what changed. It checks the documents,
+   turns their text into vectors and stores them as waiting batches. Readers do not see
+   them yet.
+2. **Commit.** `fyrr writer commit` publishes the waiting batches as a new version. A very
+   large load becomes [several versions](limits.md#publication-groups), one after the
+   other. Readers get a version whole or not at all, never half of a change.
+3. **Serve.** Each reader looks for a new version every 30 seconds
+   (`reader.version_check_interval`). It prepares the version in the background and
+   switches to it between two requests. A request that is running finishes on the
+   version it started with.
+
+`fyrr writer serve` repeats the first two steps for you.
+
+| What changes | When readers see it |
+| --- | --- |
+| A document is new or changed | After the next content sync and commit, when the reader has prepared the new version. With `permissions = "sync"`, fyrr may first have to [confirm who may read it](connectors/access.md#what-readers-see-when-something-changes) |
+| A document is deleted at its source | After a sync that is sure it is gone, and a commit |
+| Somebody loses access at the source | With `permissions = "sync"`: after the next sync of permissions and members and a commit, within two checks of the reader. With `"fixed"`: only when you edit `readers` |
+| You edit `readers` in `fyrr.toml` | After you restart a running `fyrr writer serve` and commit, within two checks of the reader |
+
+[The security model](security.md#revocation) explains the last two rows.
 
 ## Terms
 
+The words you meet most often:
+
 | Term | Meaning |
 | --- | --- |
-| namespace | One deployment's data under `storage.uri`, named by `namespace.name`. Every writer and reader of a deployment uses the same namespace. |
-| source | One `[[sources]]` entry: a connector type, what it syncs (`scope`) and how its readers are decided (`permissions`). |
-| reader token | A user or group grant on a row: `usr:<id>` or `grp:<id>`. Stored only as an HMAC digest. Not to be confused with OIDC access tokens, which authenticate HTTP callers. |
-| publication | One immutable, published version of the namespace: the Lance content plus the policy and identity it is served with. |
-| serving head | The single control object that names the current publication, policy and identity. Each commit replaces it in one conditional write. |
-| pin | The publication one request reads from start to finish. |
-| envelope | A durable batch a sync has validated and embedded, waiting for the committer to publish it. |
-| mirror | The reader's local cache of immutable published files (`reader.mirror_path`). |
-| admission | The reader's check, at the start of every request, that the caller is known and the pinned publication may be served. |
-| Lance | The table storage and retrieval engine used for published text, vectors and indexes. |
-| `root_id` / `record_id` | A source's stable document ID / the ID of one text record within that document. |
-| principal / canonical user | The deployment's user identity to which source accounts and authenticated subjects are linked. |
-| committer | The writer holding the namespace lease while publishing prepared work. |
-| incarnation | A new identity assigned when a namespace is created, distinguishing it from earlier namespaces at the same URI. |
-| quarantine | Withholding an invalid document revision while retaining its last good published revision, if any. |
-| provider | A connector provider reads source content and access rights; a directory provider supplies canonical users and groups; an embeddings or reranker provider processes text for retrieval. |
+| namespace | One index: everything stored under one `namespace.name`. A configuration names one. Over HTTP, one deployment can [serve many](deployment.md#many-namespaces-behind-a-load-balancer). |
+| source | One `[[sources]]` entry: a connector, what it reads (`scope`) and who may see it (`permissions`). |
+| connector, provider | The program that reads one service, such as Slack. *Provider* is the general word: a directory provider supplies people and groups, an embeddings provider turns text into vectors. |
+| reader token | The right to read as somebody: `usr:<id>` for a person, `grp:<id>` for a group. A document lists the tokens that may read it, and a person holds some. It is not a login token. |
+| publication, version | What one commit published: the documents, the rights and the settings that belong together. It never changes afterwards. |
+| quarantine | Where a document goes that fyrr cannot accept, for example because it is damaged or too large. With `permissions = "fixed"`, readers keep its last good version. With `sync`, that [depends on the connector](connectors/access.md#what-readers-see-when-something-changes). |
+| `root_id`, `record_id` | The stable ID of a document within its source, and the ID of one piece of text in it. |
+| directory | The list of people and their groups that fyrr uses, for example from Keycloak. |
+| principal, canonical user | One person as fyrr knows them. Their login and their accounts at the sources are linked to it. |
+
+Words about the inside of fyrr, which appear in messages, metrics and settings:
+
+| Term | Meaning |
+| --- | --- |
+| serving head | The one small object in storage that names the current version. A commit replaces it in a single step. |
+| envelope | A batch that a sync has prepared and that waits for the next commit. |
+| cursor | The writer's bookmark in a source: where the next sync continues. |
+| lease | The right to do one job, such as committing. One process at a time holds it, and it expires if the process dies. |
+| committer | The writer process that holds the lease of the namespace and publishes. |
+| pin | The version that one request reads from start to finish. |
+| admission | The reader's check, at the start of a request, that it knows the caller and may serve its version. |
+| mirror | The reader's local copy of the files it has read (`reader.mirror_path`). |
+| manifest | The list of files that make up one version, with their sizes and digests. |
+| incarnation | A random mark that a namespace gets when it is created. It tells a namespace from an earlier one with the same name. |
+| lexical, dense | The two ways to search: by words, and by meaning. |
+| Lance | The file format and search library that hold the text, the vectors and the indexes. |
 
 ## Publication
 
-1. **Sync.** `fyrr writer sync` runs each source in its own worker process
-   under an expiring S3 lease per source and sync kind. Every batch is
-   validated against the connector contract (Arrow schema, row rules, cursor
-   chain, size bounds), embedded, and written as a durable envelope. The
-   source's cursor advances only after its envelope is durable. An invalid
-   or oversized document is quarantined and its last good revision stays
-   visible.
-2. **Commit.** `fyrr writer commit` takes the namespace lease, which lives
-   in the serving head; a second committer exits instead of waiting. The
-   committer publishes permission and membership changes before content,
-   appends rows and index deltas to the Lance dataset, writes an immutable
-   content manifest and replaces the serving head with one conditional
-   write (compare-and-swap on the object version). A failed conditional
-   write leaves the writer refusing to continue (`head_cas_failed`). The
-   manifest lists every file of the version with its size and digest
-   (`files[].digest`): the SHA-256 root of a tree over the file's 4 KiB
-   pages, so that a single page can be checked as well as the whole file.
-   The writer takes it from the bytes on their way to storage, from the
-   worker that prepared the file, or from the manifest a restore takes the
-   file from, and reads a file back only when none of them has it
-   (`fyrr_writer_file_read_backs_total`). A copy takes a file's digest only
-   from the bytes it wrote, and reads back one it did not write, as Lance's
-   server-side copy writes it; bytes other than the source's are
-   `copy_incomplete`.
-   A file larger than 1 MiB also gets a **sidecar**, the object
-   `pages/<path>.<digest>` beside `dataset.lance/`: every level of that tree,
-   from which a single page of the file can be checked. It is derived, written
-   in the background once the head publishes the file, and only checked
-   against the manifest, never served; no reader reads it yet
-   ([Sidecars](operations.md#sidecars)).
-3. **Serve.** Each reader request pins one publication. Readers notice new
-   publications in the background (`reader.version_check_interval`, 30 s,
-   or `SIGHUP`) and switch between requests; in-flight requests keep their
-   pin. Each request checks its grants against the serving head before it
-   starts and before it answers, as the latest version check read it, so a
-   published change of grants reaches a reader with its next version
-   check, at the latest two intervals after it was published. A
-   reader whose pin predates a published revocation it has seen stops
-   serving until it has prepared the newer publication. Each namespace creation
-   writes a new random incarnation into the serving head and every
-   publication; a reader whose pin belongs to a namespace that was deleted
-   and created again at the same storage URI stops serving when it next
-   reads the head and prepares the new namespace's publication.
+What the writer guarantees while it syncs and commits:
 
-Published versions are retained for `writer.purge_window`; those of a
-namespace written through the write API can be restored, see
-[operations](operations.md#restore).
+- **Sources do not disturb each other.** Every source runs in a worker process of its own.
+  A lease for each source and kind of sync stops two workers from doing the same job.
+- **An interrupted sync continues.** A batch is checked and embedded, then stored. Only
+  after that does the source's cursor move. What was stored before an interruption is
+  not lost.
+- **One bad document does not stop a source.** It goes into quarantine, and the rest is
+  published.
+- **Only one writer commits at a time.** A second `fyrr writer commit` exits instead of
+  waiting.
+- **Rights come before content.** A commit publishes changes of permissions and group
+  members first.
+- **A commit takes effect in one step.** The writer uploads all files of a new version,
+  then replaces the serving head with one conditional write. If somebody else changed the
+  head in the meantime, the write fails with `head_cas_failed` and the writer stops.
 
-Every artifact carries a `major.minor` contract version, and a build refuses
-another major than its own; [compatibility](operations.md#compatibility) says
-which formats are promised and how a refusal is named. A publication whose indexes or
-settings do not match the settings recorded in the namespace's policy artifact
-is refused with `incompatible_index`. The exact formats are generated into
-`schemas/` and `fixtures/`.
+Old versions stay in storage for `writer.purge_window`. You can
+[restore](backup.md#restore) one if the namespace is written through the
+[write API](http-write.md).
 
-## Local storage
-
-A `file://` root stores the same namespace objects and Lance dataset as S3.
-Each write stages its object in `.fyrr-storage.stage.d/`, flushes it, gives
-it its name with an atomic rename and flushes the directory before it
-reports success. An object's version is a random 128-bit tag in an extended
-attribute; an object without one is refused.
-
-Writes to different objects never wait for each other. Creating an object
-takes no lock. Replacing or removing one (the serving head, a lease, a
-cursor) locks that object only for the comparison and the rename, never
-while flushing. A process stopped inside that step blocks later changes to
-that one object: they wait up to five seconds and then fail with
-`storage_unavailable`, `head_cas_failed` or `sync_lease_lost`, depending on
-the operation.
-
-A reader can see an object before its writer has flushed the directory, so a
-writer that publishes a reference to something it only observed flushes it
-first. Lance uses an atomic create-exclusive link. Staging files of a killed
-writer are removed by later writes and by every delete; a stopped writer
-keeps its file. A root that an earlier build wrote holds
-`.fyrr-storage.lock` or `.fyrr-storage.stage`; this build refuses it with
-`storage_root_old`, since that build can still write there
-([compatibility](operations.md#compatibility)). Maintenance and confirmed
-source purge reap abandoned multipart uploads (`name#digits`), protecting
-files younger than ten minutes and namespaces with live source leases, and
-reaping nothing while a cursor does not parse, since it may hold a live lease;
-purge plans count them as `namespace_staging_files`. Reader mirrors copy immutable files and preserve
-in-flight pins across purge, bounded by `reader.mirror_max_bytes`. A data
-or index file of up to 2 MiB is copied whole on its first read when the
-mirror has room for it. A read of part of a
-larger data or index file fetches only the 4 KiB pages it lacks and keeps
-them with a digest of each page, checked once per process before the page is
-served. A response whose size differs from the content manifest, or whose
-ETag differs from the first, fails that read and drops the kept pages.
-Version and transaction files are copied whole, and warming replaces pages
-with the complete file. The first request of a publication that reads rows
-opens the vector index, and the first search of an HTTP subject that probes it
-builds the subject's partition map (that of the stdio user is built when the
-reader opens a publication), which walks every partition of the index. The
-opening first copies the files of the vector index whole, one request each instead of several per partition, when the
-mirror has free room for them; it asks nothing for a file it has no room for,
-and reads pages as before; the room is reserved before the request, so two
-files that do not fit together are not both fetched. A copy whose size is not
-the manifest's is not kept, and a complete copy of another length than the
-manifest states is removed when it is read. The size of a pinned data file comes from the
-content manifest, so asking for it reads nothing.
+Every stored file states the version of its format. A build refuses a format it does not
+know instead of guessing. [Compatibility](upgrades.md#compatibility) lists the promises
+and the refusals.
 
 ## Authorization
 
-The writer replaces every reader token with an HMAC-SHA256 digest keyed by
-`identity.hashing_key` before it is stored. A published *identity artifact*
-maps each subject (the stdio user, or an OIDC subject over HTTP) to the
-hashed reader tokens it holds.
+First the reader learns who is asking: the configured user over stdio, or the owner of
+the [API key or login token](http-users.md) over HTTP. The published identity data says
+which reader tokens this person holds. Storage never holds a token in plain text, only a
+keyed hash of it (HMAC-SHA256 with `identity.hashing_key`).
 
-Every `search`, `fetch`, `list_filters` and `aggregate` call passes three gates:
+Then every `search`, `fetch`, `list_filters` and `aggregate` passes three checks:
 
-1. **Admission.** The reader checks the serving head, policy and
-   identity. It checks the head its last version check read
-   (`reader.version_check_interval`, 30 s), not a read of its own, so a
-   warm request makes no storage request; a request reads the head itself
-   only if that read is older than two intervals, which bounds how late
-   a published change of grants takes effect. A malformed head, a head from another namespace, or missing or
-   malformed policy or identity refuses with `authorization_unavailable`.
-   An unreadable head or expired pin gives `storage_unavailable` on stdio.
-   Admission also refuses a subject
-   that is not in the identity artifact or holds more than
-   `identity.max_tokens_per_user` reader tokens. A retired source is
-   excluded silently. The reader has no clock: nothing it serves expires
-   between publications.
-2. **Permission predicate.** Lexical and dense candidates are generated under
-   a filter on the row's hashed readers, so a row the caller may not read is
-   never scored, counted or returned. For `permissions = "fixed"` sources
-   the filter checks the readers in the current policy, not the stored rows.
-   `aggregate`, `list_filters` and a listing (a `search` without a query)
-   scan under this filter alone: they build neither the subject's set of rows
-   nor its partition map. Over HTTP, a `fetch`, a search without a dense lane,
-   a named vector search and an `exact` search need only the set of rows.
-   A filtered search of the built-in vector also skips the partition map
-   when the selected rows fit in the initial rescore pool.
-3. **Final check.** Before a result or error is returned, the reader checks
-   the serving head again, as its latest version check read it. If the policy
-   or identity it shows changed during the request, the
-   request is refused rather than answered under the old grant.
+1. **Before the work: admission.** The reader refuses the request when it does not know
+   the caller, or cannot be sure that its version and its rights are the current ones.
+2. **During the work: the permission filter.** Both searches run only over rows that the
+   caller may read. Other rows are never returned or counted. They only take part in the
+   [word statistics](security.md#score-statistics) behind the scores. For a source with
+   `permissions = "fixed"`, the filter uses the published `readers` list, so one commit
+   applies an edit to every document.
+3. **Before the answer: the final check.** If the reader learned about new rights while
+   the request ran, it refuses the request. It does not answer under the old rights.
 
-Unknown and denied documents look the same to `fetch`: an empty result.
-Source revocations require a successful sync that reads the changed rights
-and a commit that publishes them; [in-run changes can be missed](security.md#source-polling).
+| The reader finds | The caller gets |
+| --- | --- |
+| Somebody who is not in the identity data, or who holds more than `identity.max_tokens_per_user` tokens | `authorization_unavailable` |
+| Rights or identity data that are missing, damaged or from another namespace | `authorization_unavailable` |
+| New rights, which it noticed while the request ran | `authorization_unavailable`. Ask again |
+| Storage that it cannot read, or a version that has expired | `storage_unavailable`. Somebody who signed in over HTTP gets `authorization_unavailable` |
+| A document that the caller may not read | The same empty result as for a document that does not exist |
+| A [retired source](blocked-sources.md#retiring-and-purging-sources) | Results without it, and no message |
+
+**How fresh are the rights?** A request uses what the last version check found, so it
+costs no extra storage request. If that check is older than two intervals, the request
+reads the serving head itself. A change of rights therefore takes effect at most two
+intervals after it was published. When a document lost readers and a reader still
+holds the version before that, it stops answering until the newer version is ready.
+
+**Rights do not expire on their own.** The reader has no clock for them. It serves what
+was published until something newer is published. So a loss of access at a source needs a
+sync that reads it and a commit that publishes it. A change that happens while a sync is
+running [can be missed until the next one](security.md#source-polling).
+
+A namespace that is deleted and created again under the same name is a new namespace. A
+reader that still holds the old one stops serving it at its next check and prepares the
+new one.
 
 ## Retrieval
 
-A `search` runs two candidate lanes over the permission-filtered rows:
+A `search` with a text query runs two searches over the rows that the caller may read:
 
-- **lexical**: native full-text search (BM25) on the Lance `fts_idx` index;
-- **dense**: IVF vector search on the query embedding. The query is embedded
-  only after admission and only when `embedding.reader_live = true`;
-  otherwise, or when the embedding call fails, the lexical lane answers
-  alone and the response reports `degraded: ["dense"]`. Under a request
-  filter, a small selection is scanned exactly and a large one is searched
-  through the index ([tuning](tuning.md#dense-search-under-a-request-filter)).
+- **By words** (lexical): a full-text search with BM25 scores.
+- **By meaning** (dense): the query becomes a vector, and fyrr looks for the nearest
+  vectors.
 
-The two score lists are normalized, fused (weight 0.5 lexical, 0.5 dense
-by default) and grouped to one hit per document. A soft per-source cap
-spreads the top of the list across sources; remaining slots may still come
-from the same source. An optional reranker (`[namespace.rerank]`) reorders
-the authorized documents. Excerpts are passages of up to 1200 codepoints
-around the query terms (the tokens of the text index when the namespace has
-an analyzer, stemming or folding); `fetch` returns whole documents or a window of one
-record.
+Then it makes one list:
 
-Fusion weights, analyzer settings, the embedding profile and the vector index
-settings are recorded in the namespace's policy artifact when it is created and fixed for its life. Each version's manifest
-records the settings it was built with, and a reader refuses a version that
-differs from the policy, so readers and writers cannot disagree about ranking. The tuning keys are in
-[tuning](tuning.md); the tool arguments and outputs are in
-[MCP tools](mcp-tools.md).
+1. It brings both scores to one scale and adds them, by default with equal weight.
+2. It keeps one hit for each document, with an excerpt of up to 1200 characters around
+   the words of the query.
+3. It spreads the first places over the sources, so that one large source does not fill
+   the top of the list.
+4. If you configured a [reranker](tuning.md#namespacererank), a second model puts the
+   documents in their final order. It sees only documents that the caller may read.
+
+`fetch` then returns a whole document, or a part of it.
+
+**Without vectors, search still works.** If `embedding.reader_live` is `false`, or the
+embedding call fails, the reader answers from the words alone. The answer then says
+`degraded: ["dense"]`.
+
+**Some settings are fixed.** The weights, the text analyzer, the embedding model and the
+settings of the vector index are recorded when a namespace is created. Every reader and
+writer uses the recorded ones, [whatever its own file says](tuning.md#what-is-fixed), so
+they always rank the same way. A reader refuses an index that does not match them, with
+`incompatible_index`. [Namespace settings](tuning.md) explains them, and
+[Search over HTTP](http-search.md) and [MCP tools](mcp-tools.md) list what a request can
+ask for.
+
+## Storage details
+
+You need this section only when you look into the storage itself or wonder why the first
+search of a reader is slower.
+
+### Checksums
+
+The manifest of a version names every file with its size and a SHA-256 digest. The digest
+is the root of a tree over pages of 4 KiB, so one page can be checked as well as the whole
+file. For a file over 1 MiB the writer also stores that tree beside the data, as a
+[sidecar](operations.md#sidecars). Readers do not use sidecars yet.
+
+### The mirror of a reader
+
+A reader keeps what it has read in its mirror, up to `reader.mirror_max_bytes`:
+
+- It copies a file of up to 2 MiB whole. From a larger file it takes only the pages of
+  4 KiB that it needs, and checks each page before it uses it.
+- When a request first needs the vector index of a new version, the reader copies the
+  files of that index whole, if they fit into the free room. So the first search after a
+  start or a large commit takes longer than the next ones.
+- The first vector search of a person over HTTP also works out where in the index their
+  documents are. For the stdio user this happens when the reader opens a version.
+- A file whose size differs from the manifest is not used. The read fails, and the pages
+  that were kept are dropped.
+
+### Local storage
+
+A `file://` directory holds the same objects as a bucket.
+[Configuration](configuration.md#local-storage) says what the directory must fulfil.
+
+- **Writes are atomic.** fyrr writes an object under `.fyrr-storage.stage.d/`, flushes it
+  and then renames it. It reports success only after the directory is flushed too.
+- **Every object carries its version** in an extended attribute. fyrr refuses an object
+  without one, so copy the directory with its extended attributes.
+- **Writers wait only for the same object.** If a process was stopped in the middle of
+  replacing one, others wait up to five seconds for it. Then they fail with
+  `storage_unavailable`, `head_cas_failed` or `sync_lease_lost`, depending on the job.
+- **Leftovers clean themselves up.** Later writes and deletes remove the staged files of a
+  killed writer. Maintenance and a purge of a source remove abandoned uploads that are
+  older than ten minutes, except while a source is being synced.
+- **A directory of an older build is refused** with `storage_root_old`, because that build
+  could still write to it ([compatibility](upgrades.md#compatibility)).

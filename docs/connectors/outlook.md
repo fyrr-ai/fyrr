@@ -1,41 +1,34 @@
 # Outlook connector
 
-One source reads [messages in one Microsoft Graph mail folder](https://learn.microsoft.com/en-us/graph/api/user-list-messages?view=graph-rest-1.0).
-It checks the folder ID and each message's `parentFolderId` under the same
-explicit mailbox for every account. It does not traverse subfolders or fetch attachments,
-calendar events or other messages in a conversation.
-
-**Every fixed reader can read every indexed message**, including quoted
-replies and forwarded content in its body. Use a folder intended for this
-audience. Outlook permissions and changes to mailbox membership do not
-control fixed access. Use [synchronized access](#synchronized-access)
-to check each reader's mailbox access.
+> **In short**
+>
+> - **Reads** the messages of one mail folder: subject and body.
+> - **Leaves out** drafts, hidden messages, messages marked private, personal or
+>   confidential, attachments, senders and recipients, and subfolders.
+> - **Needs** a Microsoft Graph token for the mailbox.
+> - **Rights with `sync`** come from
+>   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
+> - **Tested** only against an imitation of the service, so start with test data
+>   ([what this means](README.md#all-connectors)).
 
 ## Setup
 
-1. Obtain a Graph access token with [Mail.Read](https://learn.microsoft.com/en-us/graph/permissions-reference#mailread)
-   for the mailbox. For delegated access to shared mail use `Mail.Read.Shared`
-   and grant the signed-in user access. Application `Mail.Read` can read all
-   mailboxes by default. Restrict its access in Exchange. `Mail.ReadBasic`
-   excludes message bodies.
-2. Set `FYRR_OUTLOOK_TOKEN` in the writer's environment. Supply a fresh token
-   before expiry and restart the writer to pick it up. The connector does
-   not refresh tokens. The default `settings.api_endpoint` is
-   `https://graph.microsoft.com`. Any replacement origin receives all tokens.
-   Use HTTPS. Plain HTTP is restricted to loopback tests.
-3. Set `mailbox_id` to the mailbox user's Microsoft Entra object UUID or
-   the 16-digit hexadecimal ID of a personal Microsoft account. For your
-   own mailbox, use the `id` returned by `GET /v1.0/me?$select=id` with
-   delegated `User.Read` during setup. The connector always uses an explicit
-   account ID.
-   Copy the case-sensitive `id` from the [folder response](https://learn.microsoft.com/en-us/graph/api/mailfolder-get?view=graph-rest-1.0)
-   into `folder_id`. For the inbox, request
-   `GET /v1.0/users/{mailbox_id}/mailFolders/inbox?$select=id` and use the
-   returned ID. Display names and aliases such as `inbox` cannot be compared
-   to message parent IDs.
+1. Get a Microsoft Graph token. Put it into `FYRR_OUTLOOK_TOKEN` in the writer's
+   environment. It needs one of these permissions:
+   - [`Mail.Read`](https://learn.microsoft.com/en-us/graph/permissions-reference#mailread)
+     for the account's own mailbox;
+   - `Mail.Read.Shared` for a mailbox that is shared with it.
 
-See [shared configuration](README.md#shared-configuration) for installation
-and sync intervals.
+   `Mail.ReadBasic` is not enough: it hides the text of messages.
+2. Find the owner of the mailbox: `mailbox_id` is their Microsoft Entra object ID, or the
+   16-digit hexadecimal ID of a personal account. For your own mailbox, it is the `id` from
+   `GET /v1.0/me?$select=id`.
+3. [Look up the
+   folder](https://learn.microsoft.com/en-us/graph/api/mailfolder-get?view=graph-rest-1.0)
+   and copy its `id` into `folder_id`. For the inbox, call
+   `GET /v1.0/users/{mailbox_id}/mailFolders/inbox?$select=id`. A name such as `inbox`
+   does not work in the configuration.
+4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -52,53 +45,43 @@ mailbox_id = "12345678-1234-1234-1234-123456789abc"
 folder_id = "AAMkAA=="
 ```
 
-## Documents and IDs
+- An *application* token with `Mail.Read` can open every mailbox of the organization.
+  Restrict it in Exchange.
+- With `fixed`, everybody in `readers` finds every message, with the replies and forwarded
+  mail quoted in it. Use a folder made for them.
+- The connector does not renew the token. Replace it before it expires, then restart the
+  writer.
 
-Each `outlook-message` contains the subject (or `(No subject)`) and body.
-The connector requests plain text and extracts text if Graph returns HTML.
-Metadata includes the Outlook web link and last modification time.
-Sender and recipient fields are outside the projection.
+## Documents
 
-The root ID is `outlook:<lowercase mailbox ID>:<immutable message ID>`.
-Every page requests [immutable IDs](https://learn.microsoft.com/en-us/graph/outlook-immutable-id).
-These preserve case and survive moves within the mailbox. Moving to an
-archive mailbox or exporting and reimporting a message can change its ID.
+Each message is one document with the ID `outlook:<mailbox-id>:<message-id>`. It holds the
+subject, or `(No subject)`, and the body as plain text.
 
-## Visibility and deletion
+| Field | Value |
+| --- | --- |
+| `source_type` | `outlook-message` |
+| `updated_at` | When the message last changed |
 
-The connector checks `isHidden` before listing a folder. A hidden folder
-yields no messages. Each page requests up to 25 messages and expands
-[legacy extended properties](https://learn.microsoft.com/en-us/graph/api/singlevaluelegacyextendedproperty-get?view=graph-rest-1.0).
-The connector skips drafts, hidden items (`PidTagAttributeHidden`), private
-items (`PidLidPrivate`) and messages with personal, private or confidential
-sensitivity (`PidTagSensitivity`). Graph may leave out the collection if
-a message has none of the requested properties. The connector therefore
-also requests the message class
-([`PidTagMessageClass`](https://learn.microsoft.com/en-us/office/client-developer/outlook/mapi/pidtagmessageclass-canonical-property)),
-which every message must have. Its value does not affect visibility.
-A collection without any of the three flags means none is set. A missing
-or incomplete collection on a non-draft, a malformed flag or a folder
-mismatch stops the scan. These checks do not enforce Microsoft Purview
-sensitivity labels.
+The ID stays when the message
+[moves within the mailbox](https://learn.microsoft.com/en-us/graph/outlook-immutable-id).
+A message is removed when it leaves the folder, is deleted or becomes hidden or private. A
+hidden folder gives no messages.
 
-If mail arrives during a scan, Graph repeats a message on the next page. The
-connector reads it once.
-
-Messages that move out of scope, become hidden or are deleted leave the
-index after two complete scans miss them and the writer
-commits. A failed primary scan leaves prior grants in place.
+Sensitivity labels of Microsoft Purview are **not** checked, only Outlook's own
+sensitivity setting.
 
 ## Synchronized access
 
-Use the [delegated profile configuration](onedrive.md#delegated-access-checks)
-with `type = "outlook"`, the mailbox and folder above, and the mail read
-privileges in [Setup](#setup). Each delegated token must prove its enabled
-Entra user ID via `GET /v1.0/me?$select=id,accountEnabled`. Map that user
-to `usr:graph:<host>:<user-id>`. Use fixed readers for personal accounts.
+First [set up `sync`](access.md#set-it-up). Each person needs a delegated token of their
+own with a permission from [Setup](#setup), and access to the same folder of the same
+mailbox. [Microsoft accounts](access.md#microsoft-accounts) shows how to find their ID and
+connect them:
 
-Two permission scans must agree. Each reader needs a complete scan of the
-same folder with the same message ID, `changeKey`, metadata and indexed text
-as the primary account and the index. A new `changeKey` requires fresh proof
-even if the text is unchanged. An incomplete or denied delegated read
-excludes that reader. A successful permissions sync and commit can revoke
-access before the next content sync.
+```toml
+[[sources.settings.profiles]]
+user_id = "44444444-4444-4444-8444-444444444444"
+access_token = { env = "FYRR_GRAPH_ALICE" }
+```
+
+A new version of a message must be confirmed again for each person, even when its text is the
+same.

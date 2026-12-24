@@ -1,16 +1,21 @@
 # BookStack connector
 
-A source reads published pages in selected books, including pages inside
-chapters. Each page becomes one document.
+> **In short**
+>
+> - **Reads** the published pages of the books you select, in chapters too.
+> - **Leaves out** drafts, comments and attachments.
+> - **Needs** an API token of a BookStack account that can read the books.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
 ## Setup
 
-Give a dedicated BookStack account the **Access System API** permission
-and read access to the intended content. Create a token under **API Tokens**
-in the account profile and store the token ID and secret in separate
-environment variables. Use `GET /api/books` to find the numeric book IDs.
-See the [BookStack API](https://demo.bookstackapp.com/api/docs). Install
-the `bookstack` extra as described in [shared configuration](README.md#shared-configuration).
+1. Create a BookStack account for the connector. Give it the **Access System API**
+   permission and read access to the books.
+2. Create a token under **API Tokens** in the account's profile. Put the token ID and
+   the secret into two environment variables of the writer.
+3. Find the numeric IDs of the books with `GET /api/books`
+   ([BookStack API](https://demo.bookstackapp.com/api/docs)).
+4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -28,56 +33,41 @@ token_secret = { env = "FYRR_BOOKSTACK_TOKEN_SECRET" }
 book_ids = [42, 51]
 ```
 
-Set `api_endpoint` to a trusted HTTPS origin without a path or trailing slash.
-It receives the service account and personal tokens. The connector accepts
-ASCII letters, digits, underscores and hyphens in each token component.
-Choose 1 to 256 unique positive book IDs.
+- `api_endpoint` is the address of your BookStack, without a path or a trailing slash.
+- `book_ids` holds 1 to 256 books.
 
-## Readers and visibility
+With `fixed`, readers also get pages with custom permissions if the connector's
+account can open them.
 
-**Every fixed reader can read every indexed page**, including pages with
-custom permissions visible to the API account. Choose separate sources
-for different audiences. Changes to BookStack user permissions do not
-update fixed readers.
+## Documents
 
-## Documents and limits
+Each page is one document with the ID `bookstack:page:<id>`. It holds the title and the
+page's text. A tag that includes another page stays as it is written, so no text comes
+in from other books.
 
-The connector converts the page's stored `raw_html` to plain text.
-BookStack include tags stay literal so they cannot bring in text from
-other books. Missing `raw_html` fails the scan. The connector skips scripts,
-styles, templates, iframes and noscript content. An unclosed skipped
-element puts the page into quarantine. It excludes drafts, comments and attachments. Metadata
-includes the title, book ID as `project`, update time and a stable
-`/link/{id}` URL. The document key is `bookstack:page:{id}`.
+| Field | Value |
+| --- | --- |
+| `source_type` | `bookstack-page` |
+| `project` | The book ID |
+| `updated_at` | When the page last changed |
 
-When a page enters quarantine, a content sync leaves its last good version
-visible to existing readers. In sync mode a successful permission sync and
-commit revoke access, even if they precede the content sync. Repairing the
-page requires a fresh permission check to restore access. Fixed readers
-retain the old text until a replacement or deletion is published.
+Scripts, styles and embedded frames are skipped. A page where one of them is never
+closed goes into quarantine.
 
-Each scan lists pages by book in ascending ID order, requesting 100 at
-a time, then fetches each published page individually. The response limit is
-16 MiB per request. A scan allows up to 10,000 requests including retries.
-For example, 9,900 published pages in one book need at least 99 listing
-requests and 9,900 detail requests per account per pass. Leave room for
-drafts, additional books and retries. The [BookStack API](https://demo.bookstackapp.com/api/docs#rate-limits)
-defaults to 180 requests per minute per user. Check the configured rate
-and allow for two passes per account in each permission and member run.
+## Limits
 
-Pages created during the scan join at the end of a book and do not fail it.
-A total that shrinks, an empty batch before the end, unexpected list fields,
-an HTTP `Link` header or a mismatch between the listed and returned page or book IDs aborts the scan.
-A failed scan can leave older content searchable. Deletion requires two
-complete scans that both miss the page and a writer commit.
+The connector lists 100 pages in one request and then reads each page in a request of
+its own. A scan of 9,900 pages in one book takes at least 9,999 requests, close to the
+[limit for one scan](README.md#what-every-connector-does). BookStack
+[allows 180 requests a minute](https://demo.bookstackapp.com/api/docs#rate-limits) for
+each user by default, and `sync` makes [several scans](access.md#what-a-run-costs).
+
+BookStack must return the field `raw_html` for each page. Without it the scan fails.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Keep the service
-account token. Add up to 64 profiles with unique, stable user IDs. Give each
-reader API access and use their own token. Use distinct environment variables
-and values for every token ID and secret across all accounts.
+First [set up `sync`](access.md#set-it-up). Each person needs API access in BookStack and
+a token of their own:
 
 ```toml
 [[sources.settings.profiles]]
@@ -86,18 +76,6 @@ token_id = { env = "FYRR_BOOKSTACK_ALICE_ID" }
 token_secret = { env = "FYRR_BOOKSTACK_ALICE_SECRET" }
 ```
 
-Verify token ownership before linking `usr:profile:handbooks:alice` to Alice
-in the directory. A wrong binding can expose restricted pages.
-
-With profiles configured, permission and member runs scan all selected books
-twice as the service account and each available reader. Both passes must agree
-on grants. A reader gets only pages whose extracted text and metadata match
-both the service account's view and the published revision. Only readers with
-at least one match appear as members.
-
-A missing personal credential or a failed personal read in any book excludes
-that reader from the whole pass. Neither token component falls back to the
-service account. An empty profile list grants nobody access. A successful
-permission sync and commit can revoke access before content deletion. A
-failed service account read, shared credentials or inconsistent grants can
-stop the run and leave previous grants in effect.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:handbooks:alice` to Alice.
+She gets the pages that BookStack shows her. If one of her requests fails, she gets no
+page from any book until a later run succeeds.

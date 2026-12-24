@@ -2,140 +2,249 @@
 
 > **In short**
 >
-> - A [provider](../architecture.md#terms) is an ordinary Python distribution that depends on
->   `fyrr-connectors` and registers an entry point in the group
->   `fyrr.connectors`.
-> - This page covers the package layout, the connector class, sync kinds,
->   documents, permissions, cursors, limits, testing and compatibility.
+> - A [provider](../architecture.md#terms) teaches fyrr to read one more service. It is
+>   an ordinary Python package with one class that yields documents.
+> - Start with the [complete small provider](#a-complete-small-provider) below, and
+>   [try it](#try-it) with a dry run that writes nothing.
+> - Decide early [who may read the documents](#permissions-and-identity) and how fyrr
+>   learns that one is [gone](#deletes-and-returns). Mistakes there show text to the
+>   wrong people.
 
-## Package layout
+| You want to | Read |
+| --- | --- |
+| See a whole provider | [A complete small provider](#a-complete-small-provider), [Try it](#try-it) |
+| Take options and secrets from `fyrr.toml` | [Settings, scope and secrets](#settings-scope-and-secrets) |
+| Turn an item of the service into a document | [Documents](#documents) |
+| Know which methods to write | [Sync kinds](#sync-kinds), [Cursors](#cursors) |
+| Remove documents, and handle ones that return | [Deletes and returns](#deletes-and-returns) |
+| Carry over who may read what | [Permissions and identity](#permissions-and-identity), [Consistent reads](#consistent-reads) |
+| Handle errors and limits | [Errors, limits and retries](#errors-limits-and-retries) |
+| Test and ship it | [Tests with golden files](#tests-with-golden-files), [Packaging](#packaging), [Compatibility](#compatibility) |
+| Find out why it behaves differently inside fyrr | [How a provider runs](#how-a-provider-runs) |
+
+## A complete small provider
+
+This provider indexes the Markdown notes in a directory. It has two files:
 
 ```toml
 # pyproject.toml
 [project]
-name = "fyrr-provider-markdown"
+name = "fyrr-provider-notes"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["fyrr-connectors>=0.1.3,<0.2"]   # the SDK series is the compatibility promise
+dependencies = ["fyrr-connectors>=0.1.4,<0.2"]
 
 [project.entry-points."fyrr.connectors"]
-markdown-dir = "fyrr_provider_markdown:provider_info"   # the source `type`
+notes = "fyrr_provider_notes:provider"      # the source `type` = the function to call
 
 [dependency-groups]
 dev = ["fyrr-connectors[testkit]", "pytest"]
+
+[build-system]
+requires = ["uv_build>=0.12.21,<0.15"]
+build-backend = "uv_build"
 ```
 
-The entry point returns `provider_info(...)`:
-
 ```python
-from fyrr_connectors import provider_info as _provider_info
-from .connector import MarkdownConnector
+# src/fyrr_provider_notes/__init__.py
+import hashlib
+from pathlib import Path
 
-def provider_info():
-    return _provider_info(
-        name="markdown-dir",                 # must equal the entry point name
-        connector=MarkdownConnector,
-        min_sdk_version="0.1.3",             # oldest SDK the provider works with
-        connection_types=("fixed",),         # "sync" and/or "fixed"
-        description="Markdown files in a local directory",
-    )
-```
-
-The provider's version is the distribution's version. Its sync kinds and
-config schema are derived from the connector class. `revision_orders=False`
-(SDK 0.1.4; default `True`) declares that the connector never sets
-`revision_order` on a change; see [Deletes and returns](#deletes-and-returns).
-
-## The connector class
-
-```python
 from fyrr_connectors import (
-    ConfigModel, Connector, ContentBatch, ListingBatch, Location, Metadata,
-    Secret, Section, Upsert, document_changes, secret, setting,
+    ConfigModel,
+    Connector,
+    ContentBatch,
+    ContentBatcher,
+    Metadata,
+    Section,
+    Upsert,
+    provider_info,
+    setting,
 )
 
-class Settings(ConfigModel):
-    token: Secret = secret(description="API token")           # { env = "VAR" } only
-    batch_size: int = setting(description="Documents per batch.", default=100, minimum=1)
 
 class Scope(ConfigModel):
     root: str = setting(description="Directory to read.")
 
-class MarkdownConnector(Connector):
-    Settings = Settings
+
+class NotesConnector(Connector):
     Scope = Scope
 
-    def content(self, cursor): ...
-    def listing(self, cursor): ...
+    def _notes(self):
+        """Every note in scope as a document. A note without text is none."""
+        root = Path(self.context.scope.root)
+        if not root.is_dir():
+            raise ValueError("source_unavailable")  # only the test kit shows this text
+        for path in sorted(root.rglob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            if text.strip():
+                yield Upsert(
+                    root_id=path.relative_to(root).as_posix(),
+                    source_revision="sha256:" + hashlib.sha256(text.encode()).hexdigest(),
+                    metadata=Metadata(
+                        source_uri=path.resolve().as_uri(),
+                        source_type="notes.file",
+                        title=path.stem,
+                    ),
+                    sections=[Section(text=text)],
+                )
+
+    def content(self, cursor):
+        """Sends each note that fyrr does not have in this revision."""
+        lookup = self.context.lookup_revisions
+        batcher = ContentBatcher(self.context.limits)  # take() returns (changes, batch)
+        for note in self._notes():
+            if lookup and lookup([note.root_id]).get(note.root_id) == note.source_revision:
+                continue
+            change = batcher.encode(note)
+            if not batcher.fits(change):
+                yield ContentBatch(changes=batcher.take()[1], cursor="scanned")
+            batcher.add(change)
+            if batcher.full:
+                yield ContentBatch(changes=batcher.take()[1], cursor="scanned")
+        if batcher:
+            yield ContentBatch(changes=batcher.take()[1], cursor="scanned")
+
+    def listing(self, cursor):
+        """Names every note, so that fyrr can delete the ones that are gone."""
+        root_ids = (note.root_id for note in self._notes())
+        yield from self.listing_batches(cursor, root_ids, lambda: True)  # True: complete
+
+
+def provider():
+    return provider_info(
+        name="notes",  # the source's `type`
+        connector=NotesConnector,
+        min_sdk_version="0.1.4",
+        connection_types=("fixed",),
+        description="Markdown notes in a directory",
+    )
 ```
 
-`Settings` and `Scope` are frozen dataclasses built from `setting(...)` and
-`secret(...)` fields (`str`, `int`, `float`, `bool`, `Secret`,
-`Literal[...]`, nested models, lists, optionals). Their JSON Schema is
-published in the provider metadata, so `fyrr config check` validates a
-source before any worker starts, and `Secret` fields are marked
-`x-fyrr-secret` and accept only environment references;
-`Secret.reveal()` reads the value. Unknown keys are refused. Use `NoConfig`
-for an empty table. A `__post_init__` may raise `ConfigError(path, message)`
-for cross-field rules; messages must never contain values.
+- **`content`** yields new and changed documents. This one reads all notes in every run
+  and sends the ones that changed.
+- **`listing`** yields the ID of every document that exists. fyrr deletes the others.
+- **`provider`** describes the package to fyrr.
 
-The connector receives a `SourceContext`: `source_id`, `permissions`
-(`"sync"` or `"fixed"`), `readers` (the fixed tokens), parsed `settings` and
-`scope`, `limits` (`max_rows`, `max_bytes`, `document_max_bytes`, optional
-row limit and retention) and two optional callbacks:
-`lookup_revisions(root_ids)` returns the published or pending revision of
-each root (the SDK asks the worker 256 roots at a time) and `next_revisions()` pages every published and pending `(root_id, revision)`, so a resumed sync can
-skip what fyrr already has. During `permissions` and `members`, the paged
-view includes retained revisions of documents whose text maintenance
-purged. A lookup or content scan still treats that text as absent so the
-provider can fetch it again. `context.all_revisions(limit, error)` reads every
-page into one dict and raises `error` once it holds more than `limit` roots. They answer from the process that runs your
-connector, so call them while your sync iterator is producing a batch
-(from any thread), not between batches; a failed call raises
-`RuntimeError`.
+To stay short, it leaves out two checks. One file that is not UTF-8 fails the whole run,
+and a symlink named `*.md` publishes a file from outside the directory. The [example
+provider](../../examples/markdown-provider) reads the same kind of files and shows what a
+real one needs. It resumes from a cursor, splits a file at its headings, cuts long titles
+and puts a file that is too large into quarantine.
 
-## Sync kinds
+## Try it
 
-fyrr calls one method per kind with the last durable cursor (`None` for a
-first or reset sync). Each yielded batch carries the opaque cursor *after*
-it. For `content` and `listing`, fyrr stores that cursor once the
-batch's envelope is durable. For `permissions` and `members`, fyrr holds the
-batches of a read and stores the cursor after each completed read. The roots of a
-permission read are written
-in parts of at most as many roots as a batch may hold
-(256) and 256 MiB (`writer.commit.group_max_bytes` where that is less),
-then an envelope that ends the read, with its cursors and no root; the
-committer publishes all of a read in one publication, or none of it, writing
-the rows it rewrites in steps within 1,000,000 rows and
-`writer.commit.group_max_bytes`. A permission read that fails confirms nothing: the parts it
-wrote stay unconfirmed, are never published, and are removed by cleanup after
-3 days; the next read starts from the cursor before it. A
-root that does not fit a part alone fails
-the read the same way, as it is seen, with `permission_root_oversized`: narrow
-the root's readers, and the next read publishes. Each part of a read carries the time it was
-written, so a read that takes longer than 3 days is
-rejected (`envelope_expired`) and read again, every time: keep a read shorter.
-A permission read stores its cursor only when it completes, so a worker that
-`fyrr writer sync --timeout` (default `10m`) stops in the middle of one starts
-it again from the stored cursor every time: give a source whose permission
-read takes longer a larger `--timeout`. A connector keeps no other
-state. The provider metadata lists the kinds the class overrides.
+1. **Install the package** into the Python environment that fyrr uses. That environment
+   needs the SDK wheel of your fyrr release, as
+   [the deployment guide](../deployment.md#downloadable-binaries) describes.
 
-| Method | Yields | Required |
-| --- | --- | --- |
-| `content(cursor)` | `ContentBatch(changes, cursor)` with an Arrow batch from `document_changes([...])` | yes |
-| `listing(cursor)` | `ListingBatch(listing_id, part, last, complete, root_ids, cursor)`: a full-ID listing in parts; `complete=True` only on the last part and only if every document in scope was seen. fyrr derives deletes from a complete listing and never from an incomplete one. Of those that wait for a commit only the newest deletes. `self.listing_batches(cursor, root_ids, lambda: complete)` cuts the IDs into parts within `limits.max_rows` IDs and `limits.max_bytes` under one listing ID. The parts of a listing are consecutive from 0 and all read against one publication: a listing that fyrr refuses is read again whole, with `cursor` `None`. The whole listing of a connector that resumes from its cursor should fit into one `--timeout` too. | yes for reconcile |
-| `permissions(cursor)` | `PermissionBatch(documents, container_grants, cursor)`: `DocumentPermission(root_id, permission_revision, readers, containers)` and `ContainerGrant(container_id, container_kind, permission_revision, readers)` | for `sync` connections |
-| `members(cursor)` | `PrincipalBatch(snapshot_id, part, last, users, groups, cursor)`: a full snapshot of `SourceUser(id, active, email, email_verification)` and `SourceGroup(id, members)` | for `sync` connections |
+   ```console
+   $ export VIRTUAL_ENV=/opt/fyrr-connectors
+   $ uv build --wheel
+   $ uv pip install --no-deps dist/*.whl
+   $ fyrr writer providers
+   …
+   notes             fyrr-provider-notes  0.1.0    >=0.1.4       fixed        content,reconcile                      ok
+   ```
 
-A document never spans batches; keep every batch within `context.limits`.
-A failed read must raise, not yield partial results: a partial permission
-or membership read leaves the last applied rights in place, which is the
-safe outcome; the operator retires a source that stays broken.
+   `--no-deps` keeps the SDK that is there. It also leaves out every other package that
+   your provider needs, so install those too, for example with `uv pip install httpx`.
+
+2. **Add a source** to `fyrr.toml`:
+
+   ```toml
+   [[sources]]
+   id = "notes"
+   type = "notes"
+   permissions = "fixed"
+   readers = ["grp:engineering"]
+
+   [sources.scope]
+   root = "/srv/notes"
+   ```
+
+3. **Run it without writing.** A dry run calls your provider as a real sync does, and
+   checks every batch:
+
+   ```console
+   $ fyrr config check
+   $ fyrr writer sync notes --dry-run
+   source notes (provider notes 0.1.0): ok
+     content      batches=1 upserts=2 deletes=0 sections=2 text_bytes=53 oversized=0 cursor_advanced=true
+     reconcile    batches=1 root_ids=2 complete=true cursor_advanced=true
+   dry run: 1 source(s) passed, 0 failed
+   ```
+
+4. **Publish** with `fyrr writer sync notes && fyrr writer commit`.
+
+fyrr never shows what your provider prints or the text of its exceptions. To see a
+traceback, run the provider with the [test kit](#tests-with-golden-files).
+
+## Settings, scope and secrets
+
+`Settings` says how to connect, and `Scope` says what to read. They are the source's
+tables `[sources.settings]` and `[sources.scope]`:
+
+```python
+from fyrr_connectors import ConfigModel, Secret, secret, setting
+
+class Settings(ConfigModel):
+    token: Secret = secret(description="API token")           # only { env = "VAR" }
+    batch_size: int = setting(description="Documents per batch.", default=100, minimum=1)
+
+
+class TicketsConnector(Connector):
+    Settings = Settings
+
+    def content(self, cursor):
+        headers = {"Authorization": f"Bearer {self.context.settings.token.reveal()}"}
+        ...
+```
+
+- **Types:** `str`, `int`, `float`, `bool`, `Secret`, `Literal[...]` of strings, other
+  models, lists and optional fields. The models are frozen dataclasses.
+- **Checks:** `fyrr config check` validates a source against the types and bounds of your
+  fields. Unknown keys are refused.
+- **Rules across fields:** raise `ConfigError("settings.batch_size", message)` in
+  `__post_init__`. Never put a value into the message. `fyrr config check` does not run
+  these rules. A sync does, and says only that the provider failed.
+- **Secrets:** a `Secret` field accepts only a reference to an environment variable. Its
+  value appears only when you call `reveal()`. `fyrr config schema` marks the field
+  `x-fyrr-secret`.
+- **No options:** leave the class out, or use `NoConfig`.
+
+### What the connector knows about its source
+
+`self.context` is a `SourceContext`:
+
+| Field | Content |
+| --- | --- |
+| `source_id` | The `id` of the source |
+| `permissions` | `"sync"` or `"fixed"` |
+| `readers` | The configured reader tokens of a `fixed` source |
+| `settings`, `scope` | Your parsed models |
+| `limits` | `max_rows`, `max_bytes`, `document_max_bytes`, and the source's [`row_error` and `retention_days`](../configuration.md#sources) if set |
+| `lookup_revisions(root_ids)` | A dict with the revision of each of these documents that fyrr has, published or waiting for a commit |
+| `next_revisions()` | The next page of all `(root_id, revision)` pairs that fyrr has, `[]` at the end |
+| `all_revisions(limit, error)` | All pages in one dict. Above `limit` documents it raises `error`, an exception such as `ValueError("too_many")` |
+
+Use the revisions to skip what fyrr already has: fyrr prepares and embeds every document
+that you send.
+
+- **Ask while you produce a batch**, from any thread. While your generator waits at a
+  `yield`, and after it has finished, a call from another thread raises
+  `RuntimeError("host_callback_failed")`.
+- **Be ready for `None`.** The test kit passes no lookup functions.
+- **Ask for as many IDs as you like.** The SDK sends them in groups of 256.
+- **A document whose text [maintenance
+  removed](../operations.md#documents-without-readers) counts as missing** in a lookup and
+  in a content sync, so that you send it again. The pages of a `permissions` or `members`
+  sync still name those documents.
 
 ## Documents
 
-`Upsert` replaces every record of a [`root_id`](../architecture.md#terms); `Delete` removes them.
+An `Upsert` holds a complete document. It replaces everything that fyrr has under the
+same [`root_id`](../architecture.md#terms). A `Delete` removes the document.
 
 ```python
 Upsert(
@@ -145,7 +254,7 @@ Upsert(
         source_uri="file:///docs/guides/restore.md",
         source_type="markdown.file",
         title="Restore", author=None, team=None, project=None, status=None,
-        labels=["ops"], created_at=None, updated_at=modified,   # UTC datetimes, or None
+        labels=["ops"], created_at=None, updated_at=modified,   # datetimes with a zone, or None
         connector_map={"path": "guides/restore.md"},             # free-form, returned by fetch
     ),
     sections=[Section(text="…", location=Location(kind="heading", label="Backups", index=0))],
@@ -156,107 +265,64 @@ Upsert(
 )
 ```
 
-- Sections are the document's text in order. Give every section a stable
-  `Location` (`heading`, `sheet`, `slide`, `page`, `message`, …) with a
-  label or index that survives edits elsewhere in the document; fyrr
-  derives record IDs from it, so a hidden section cannot renumber a
-  readable one. Several sections with the same location are refused.
-- `Section.readers` narrows a restricted part (a comment with its own
-  audience). A part is never wider than its document. With synchronized
-  permissions, a section keeps the user and group references named both by
-  the section and by the document's applied permission state (the readers of
-  its latest `DocumentPermission`, or those its content states without a
-  permission stream). A reader the document grants only through a container
-  is not kept, even if it is a member, and a section left with none is read
-  by nobody. With fixed permissions, every section uses the source's
-  configured readers.
-- `Section.vector` is the section's own embedding. It is stored in place of
-  one computed from the text, so the section's text must be one chunk (at
-  most 16 KiB) and the vector must have the namespace's dimension, finite
-  elements and a nonzero length; a document with another vector is
-  quarantined as invalid. Sections without one are embedded by the
-  `[embedding]` provider; a deployment whose sections all carry vectors needs
-  none.
-- Unknown metadata stays `None`; never substitute the ingest time.
-- `source_revision` must change whenever text, sections or metadata
-  change: an upsert of the revision that is served is not applied, whatever
-  its sections. `revision_order` is optional and lets fyrr order edits that
-  arrive out of sequence; omit it when timestamps cannot order them. When
-  you set it, a change whose order is not above the published revision's is
-  not applied, so a document rendered again without an upstream change
-  needs a higher order. An equal order is not applied after a delete
-  either: a document that returns needs a higher one or no order.
-- Under `permissions = "fixed"` the writer applies the configured readers;
-  setting `context.readers` on an upsert is optional.
-  Under `permissions = "sync"`, leave readers, containers and
-  `permission_revision` empty to inherit the last applied grants.
-  The bundled scan providers instead set `permission_revision` to
-  `fyrr:require-proof:v1` with no readers. A replacement then requires
-  a grant tagged `fyrr:proof:v1:<source_revision>:<readers_digest>`
-  for that version. The writer splits at the last colon. A proof for a
-  different revision never opens the current rows, even if it arrives
-  first. A replacement discards a mismatched proof even after maintenance
-  has purged the text. Returning to the earlier revision requires a fresh
-  grant. Reserve those two markers for this protocol. Deploy the matching
-  writer before enabling synchronized access on scan providers.
-- Text over `document_max_bytes` or invalid UTF-8 should be emitted as an
-  invalid-document upsert (a single `"\0"` section, as the bundled
-  providers do) so fyrr quarantines it, keeps the last good revision and
-  continues.
+- **`root_id`** must stay the same for the life of the document. Prefer the service's own
+  stable ID.
+- **Metadata you do not know stays `None`.** Never fill in the time of the sync.
+- **Attribute keys** use only `a-z`, `0-9`, `.`, `_` and `-`.
+- **IDs, titles and labels** must have no control character and no space at either end,
+  and must fit the [limits](../limits.md). One bad value fails the whole run, so cut and
+  clean what the service returns.
 
-### Deletes and returns
+### Sections
 
-A read yields the state of the source as it is now: at most one change of a
-document, and no change that a later one already took back. fyrr cannot tell an
-old change from news, and it calls `content(None)` again after `--full`, a lost
-cursor or a namespace copy, and goes back to an earlier cursor after a refused
-envelope. A connector that reads a log either compacts it or sets
-`revision_order`.
+Sections are the text of the document, in order.
 
-A connector that declares `revision_orders=False` may send a document that was
-published or pending when the read began more than once in a read: the change it
-sends last wins, a delete included. A document the read writes first (new, or
-deleted before the read) is judged, for the rest of the read, against its revision
-as it was before the read began: send it once. Its changes must carry no
-`revision_order`; one that does fails its batch (`batch_invalid`). Across reads, and
-for a connector that may set orders, a change is judged against the document's
-revision as it was before the read began.
+- **Location:** give every section a stable `Location`, with a kind such as `heading`,
+  `sheet`, `slide`, `page` or `message`, and a label or an index. Choose one that
+  survives edits elsewhere in the document, because fyrr builds the record's ID from it.
+  Two sections with the same location are refused.
+- **`readers`** restricts one section, such as an internal comment. A section is never open
+  to more people than its document.
+  - With `sync`, the readers of the section are those that you name both here and in the
+    `readers` of the document's [`DocumentPermission`](#permissions-and-members). A
+    provider without `permissions()` names the document's readers in `Upsert.readers`.
+  - Name them directly. Somebody who reads the document only through a
+    [container](#permissions-and-identity) does not read the section.
+  - With `sync`, a section without `readers` (or with `None`) has the readers of its document.
+    An empty list hides the section from everybody.
+  - With `fixed`, every section has the source's configured readers.
+- **`vector`** is an embedding of your own, stored in place of a computed one.
+  - The section's text must be one chunk (at most 16 KiB).
+  - The vector needs as many numbers as the namespace's `dimensions`, not all of them zero.
+    Otherwise the document goes into quarantine. `NaN` or infinity fails the run.
+  - The `[embedding]` provider embeds the other sections. You need none when every
+    section brings a vector.
 
-When it is committed, a listing spares the documents delivered after it was read that
-a publication took or that wait for one, but no delivery that is unconfirmed or behind
-a broken content chain. What the connector skips as unchanged is not delivered: a
-document that left and came back may be deleted until it is sent again. A listing that
-is committed more than an hour after the next publication, when `writer maintain` has
-deleted the one it was read against (over `writer.purge_window` old), may delete a
-document that was delivered since in the served revision, or quarantined: a delivery read
-after that brings it back, with a higher `revision_order` or none.
+### Revisions
 
-A delete, by a `Delete` or by a complete listing, ends the rights of its
-document. An upsert of a deleted `root_id` is a new document to its readers:
+- **`source_revision`** must change whenever text, sections or metadata change. fyrr does
+  not apply an upsert with the revision that it already serves, whatever else differs.
+- **`revision_order`** is an optional 64-bit integer that puts edits in order when they
+  can arrive out of order. Leave it out when the service's timestamps cannot order them.
+  When you set it:
+  - fyrr applies a change only if its order is higher than the published one.
+  - A document that you render differently, without a change at the source, needs a higher
+    order too.
+  - So does a document that returns after a delete. No order at all also works there.
+- **`expected_prior_revision`** normally stays `None`, and fyrr fills in the revision that it
+  has. If you set it, fyrr refuses the change when the document has another revision.
 
-- Under `permissions = "sync"` it is hidden from everybody until a permissions
-  read newer than its return names its readers. One that comes first counts too,
-  when its publication follows the one of the delete. What a permissions read
-  said before the delete, or in the same publication, does not count, so
-  `permissions()` must name a document that returns again, also at an unchanged
-  `permission_revision`.
-- A permissions read that names a document while it is deleted says who reads
-  it when it returns. Do not name documents that are gone: an old change that is
-  then read again would be readable.
-- A `sync` provider that overrides no `permissions` cannot make a document that
-  returns readable.
-- Under `permissions = "fixed"` it is readable by the configured readers at
-  once, whatever it was read from. That an old change of a deleted document is
-  not delivered again is the connector's duty alone.
+### Documents that cannot be read
 
-`document_changes([...])` builds the exact Arrow schema of
-`schemas/connector-document-changes.arrow.json` and checks it; fyrr checks
-it again on the Rust side (types, nullability at every depth, row rules,
-cursor chain, row and byte bounds).
+Text over `limits.document_max_bytes` and invalid UTF-8 should not stop the sync. Send
+the document with the single section `Section(text="\0")`. fyrr puts it into
+[quarantine](../architecture.md#terms), keeps its last good revision and goes on.
 
-`ContentBatcher(context.limits, max_rows=...)` packs changes into batches
-within `limits.max_rows` rows and `limits.max_bytes` bytes, building and
-checking each change once:
+### Packing documents into batches
+
+`ContentBatcher(context.limits, max_rows=...)` keeps each batch within `limits.max_rows`
+documents and `limits.max_bytes` bytes. This is the full pattern, with a document that is
+too large even alone:
 
 ```python
 batcher = ContentBatcher(self.context.limits)
@@ -273,39 +339,198 @@ if batcher:
     yield ContentBatch(changes=batcher.take()[1], cursor=cursor_now)
 ```
 
-A root appears once per batch: a change of a root that is already pending
-does not `fit`, so the pending batch goes first. `take()` returns the pending
-changes and their batch.
+A document never spans two batches, and appears once in a batch. A second change of a
+waiting document does not `fit`, so the waiting batch goes first. `take()` returns the
+waiting changes and their batch.
+
+`document_changes([...])` builds one batch without the batcher. Both check the rows
+against `schemas/connector-document-changes.arrow.json`, and fyrr checks them again.
+
+## Sync kinds
+
+Each kind of sync is one method. fyrr calls it with the last stored cursor, or with
+`None` for a first sync and after a reset. Write the methods that your service needs:
+
+| Kind | Method | What it yields | Needed for |
+| --- | --- | --- | --- |
+| `content` | `content(cursor)` | `ContentBatch`: new, changed and deleted documents | Every provider |
+| `reconcile` | `listing(cursor)` | `ListingBatch`: the ID of every document in scope | Finding deletes that `content` cannot see |
+| `permissions` | `permissions(cursor)` | `PermissionBatch`: who may read each document | `sync` |
+| `members` | `members(cursor)` | `PrincipalBatch`: all users and groups of the service | `sync` |
+
+**Raise when a read fails.** Never yield half a result as if it were all. After a failed
+permissions or members read, the last published rights stay in force. The operator
+[retires](../blocked-sources.md#retiring-and-purging-sources) a source that stays broken.
+
+### Content
+
+fyrr stores the cursor of a batch as soon as the batch is durable. A run that stops
+halfway continues after its last stored batch.
+
+### Listings
+
+- **Only a complete listing deletes.** Set `complete=True` on the last part, and only when
+  you saw every document in scope. fyrr then deletes the documents that it does not name.
+- **Use `self.listing_batches(cursor, root_ids, lambda: complete)`.** It cuts the IDs into
+  numbered parts from 0, under one listing ID and within the limits.
+- **A refused listing starts again** as a whole, with `cursor` `None`. All its parts must
+  be read against one publication. Even if your listing can resume, it should fit into one
+  `--timeout`.
+- **The newest one wins.** Of several listings that wait for a commit, only the newest
+  deletes.
+
+### Permissions and members
+
+A `PermissionBatch` holds two lists:
+
+- `DocumentPermission(root_id, permission_revision, readers, containers)`
+- `ContainerGrant(container_id, container_kind, permission_revision, readers)`
+
+A `PrincipalBatch(snapshot_id, part, last, users, groups, cursor)` is one part of a full
+snapshot, with `SourceUser(id, active, email, email_verification)` and
+`SourceGroup(id, members)`.
+
+fyrr stores the cursor of these two kinds only when the read has completed:
+
+- **All or nothing.** fyrr publishes a permissions read in one publication, or none of it.
+  A read that fails confirms nothing, and the next one starts from the cursor before it.
+- **Give it enough time.** `fyrr writer sync --timeout` (default `10m`) stops a longer
+  read, which then starts again from the beginning every time. Give such a source a larger
+  `--timeout`.
+- **Stay below 3 days.** A longer read is rejected with `envelope_expired`, every time.
+- **`permission_root_oversized`** means that the rights of one document do not fit into a
+  batch. The read fails. Narrow the document's readers.
+
+Cleanup removes what a failed read has stored after 3 days.
+
+## Cursors
+
+A cursor is your bookmark: a string that says where the next run continues. fyrr stores
+it and never looks inside. It is the only state that a connector keeps.
+
+- **Size:** 1 byte to 16 KiB.
+- **Content:** only positions, such as timestamps, IDs, page tokens and digests. Never put
+  text, secrets or [people and groups](../architecture.md#terms) into it.
+- **Advance late.** Yield the earlier batches of a pass with the previous safe cursor, and
+  move on when the pass is complete.
+- **You may store progress** inside an unfinished pass, if the next run continues there
+  and the documents sent so far are right without the rest.
+- **Start again when the scope changes.** Detect it, for example with a digest of the
+  scope, and read as if the cursor were `None`.
+
+## Deletes and returns
+
+A document leaves fyrr in two ways: you send a `Delete`, or a complete
+[listing](#listings) does not name it. Both also end its rights. A document that comes
+back under the same `root_id` is a new document to its readers.
+
+### Send the current state, not the history
+
+fyrr cannot tell an old change from a new one. It also reads again from the start after
+`--full`, a lost cursor or a namespace copy, and goes back to an earlier cursor after it
+refused a batch.
+
+- Send at most one change of a document in a read, and none that a later change took back.
+  fyrr compares each change with the revision from before the read, so it can refuse a
+  second one.
+- If you read a log, reduce it to the last state of each document, or set
+  `revision_order`.
+
+**If your source repeats documents in one read**, pass `revision_orders=False` to
+`provider_info` (SDK 0.1.4; the default is `True`). Then:
+
+- The change that you send last wins, also when it is a delete.
+- This holds only for documents that were published or waiting when the read began. Send a
+  document that was new or deleted then only once.
+- No change may carry a `revision_order`. One that does fails its batch with
+  `batch_invalid`.
+
+### When a deleted document returns
+
+| Mode | Who reads it |
+| --- | --- |
+| `fixed` | The configured readers, at once |
+| `sync` | Nobody, until a permissions read published after the delete names its readers |
+
+With `fixed`, only your connector can prevent that an old change brings a deleted document
+back. With `sync`:
+
+- **Name a returned document again** in `permissions()`, even if its
+  `permission_revision` is the same. What a read said before the delete, or in the same
+  publication as the delete, does not count.
+- **Do not name documents that are gone.** A permissions read published after the delete
+  counts for a later return. If an old change is then read again, people could read it.
+- **A provider without `permissions()`** cannot make a returned document readable.
+
+### When a listing meets newer documents
+
+A listing can be older than some content by the time it is committed. It then spares the
+documents that arrived after it was read, if they are published or wait for a commit. A
+document can still be deleted by mistake in these cases:
+
+- **You skipped it as unchanged.** It left the source and came back, but you did not send
+  it again. It returns when you send it.
+- **Its batch does not count**, because the read was not confirmed or the content of the
+  source is [blocked](../blocked-sources.md#blocked-sources).
+- **The listing was committed very late:** more than an hour after the next publication,
+  when `fyrr writer maintain` had already removed the version that the listing was read
+  against (older than `writer.purge_window`). This hits documents that were sent since in
+  the revision already served, or that went into quarantine. Send them again, with a
+  higher `revision_order` or none.
 
 ## Permissions and identity
 
-Reader tokens are `usr:<source-scoped id>` and `grp:<source-scoped id>`;
-fyrr hashes them. Prefer stable numeric or opaque IDs, never display names
-or e-mail addresses, and scope them to the tenant
-(`usr:github.com:12345`, `grp:slack.com:T123:workspace`).
+First decide which modes you support, in `connection_types`:
 
-- A `ContainerGrant` names a shared container (drive, repository, channel,
-  project) with its readers; documents reference it in `containers`, so a
-  membership change rewrites one grant instead of every document.
-- `members()` must be a complete snapshot: every user the grants mention,
-  with `active=False` for deactivated accounts, and groups with direct
-  members. Nested groups are expanded by fyrr.
-- Set `email_verification=EmailVerification.VERIFIED_CORPORATE` only when
-  the source itself verified an organization-managed address; that is the
-  only evidence that links a source user to a canonical directory user
-  automatically. Everything else needs an explicit account link in the
-  directory snapshot.
-- Public, link-only, anonymous or unknown holders grant nobody.
+- **`fixed`**: the operator lists the readers, and you do nothing. You may set
+  `context.readers` on an upsert, but the writer applies them anyway.
+- **`sync`**: you tell fyrr who may open each document. Implement `permissions` and
+  `members`. [Who can read synced documents](access.md) describes what users expect.
+
+With `sync`:
+
+- **Name people and groups by stable IDs**, never by display names or e-mail addresses.
+  Include the service and the tenant: `github.com:12345`, `slack.com:T123:workspace`.
+- **Put `usr:` or `grp:` before the ID** in `readers` and in the `members` of a group, as in
+  `usr:github.com:12345`. Leave it out in `SourceUser.id` and `SourceGroup.id`, where fyrr
+  adds it.
+- **Use a container for shared rights.** A `ContainerGrant` names the readers of a drive,
+  repository, channel or project. Documents refer to it in `containers`. A change of
+  members then rewrites one grant instead of every document.
+- **Yield every user** that the grants mention in `members()`, deactivated ones with
+  `active=False`. Name the direct members of each group. fyrr expands nested groups.
+- **Grant nobody when in doubt.** Public links, anonymous access and holders that you
+  cannot identify give rights to nobody.
+- **Verify e-mail strictly.** `EmailVerification.VERIFIED_CORPORATE` lets fyrr connect the
+  account to a person on its own. Set it only when the service itself verified an address
+  that the organization manages. Every other account needs a
+  [link](access.md#connect-accounts-to-people).
+
+### Rights and new versions
+
+Leave `readers`, `containers` and `permission_revision` of an `Upsert` empty. The new
+version then keeps the rights that the document had.
+
+If a new version may need other readers, bind the rights to the version, as the bundled
+providers that scan a source do:
+
+1. Set the upsert's `permission_revision` to `fyrr:require-proof:v1`, without readers.
+   Nobody reads this version yet.
+2. In `permissions()`, set the `permission_revision` of its `DocumentPermission` to
+   `fyrr:proof:v1:<source_revision>:<readers_digest>`. The digest is your own hash of the
+   readers, without a colon, so that the value changes when they do.
+
+- Proof for another revision never opens the current one, even if it arrives first.
+- A new version discards the proof of the version before. Going back to an earlier
+  revision needs a new grant, also after maintenance removed its text.
+- Do not use these two markers for anything else.
 
 ## Consistent reads
 
-A source can change while a run reads it. A listing paged by offset shifts
-when an entry is added or removed between two pages, so one read can keep an
-entry that is gone and miss one that is there; a fact read once and reused
-(an ancestor, a role catalog, a group's ID for a name) can change before the
-batch built from it is handed over. The SDK has one helper for each. A
-provider that uses them depends on `fyrr-connectors>=0.1.4,<0.2` and passes
-`min_sdk_version="0.1.4"` to `provider_info`.
+A service can change while you read it. An entry that is added between two pages shifts
+the next page, so you can miss a person who is there and keep one who left. A role that
+you read once and reuse can change before you hand over the batch. The SDK (from 0.1.4)
+has a helper for each case:
 
 ```python
 from functools import partial
@@ -325,174 +550,203 @@ facts.confirm()          # reads each stored fact again; any difference raises
 yield batch
 ```
 
-A provider must use them:
+You must use them when the answer decides who reads a document:
 
-- `consistent_read` for every listing of access read over more than one page
-  (collaborators, members, ACL entries), unless the source offers one
-  consistent snapshot. Compare what decides readers, with `compare=`, so a
-  counter or an order that does not affect them is not a change.
-- `ConfirmedFacts` for every fact it reads once and reuses when the fact
-  decides who reads a document: ancestors, catalogs, group or role
-  resolutions. Call `confirm()` right before each batch built from the facts
-  is handed over, and before a final cursor that moves past documents skipped
-  on them.
+- **`consistent_read`** for every list of collaborators, members or access entries that
+  has more than one page, unless the service offers a consistent snapshot.
+- **`ConfirmedFacts`** for every fact that you read once and reuse, such as parent
+  folders, role catalogs and group lookups. Call `confirm()` right before each batch that
+  depends on the facts. Call it also before a final cursor that moves past documents you
+  skipped because of them.
 
-Each read is a function the helper calls again, so bind its arguments with
-`functools.partial` (a `lambda` in a loop sees the loop's last value). What
-is compared is deep-copied when it is read: a source that refills one buffer,
-or a caller that changes a returned value, makes no false agreement or
-change. It must equal its copy: pass `compare=frozenset` for a dict's key
-view, which cannot be copied, and `compare=id` for a sentinel object that
-persists, which never equals a copy.
+How they behave:
 
-Either helper raises `ValueError` with the code the provider names. That
-fails the batch about to be handed over, and a retry starts from the last
-durable cursor; earlier batches may already be durable, so confirm before
-every batch, not once at the end. `held()` answers the same
-question as `confirm()` without raising, and is False only when a fact reads
-differently; an error from a read propagates from both, unchanged. Each
-fact's baseline is its first read and remains until `forget()` (reads A, B,
-A answer False and then True): call `forget()` before running a pass again. The GitHub
-provider reads its collaborator lists with `consistent_read`; the Jira
-provider keeps its projects and its group, role and application-role
-catalogs in `ConfirmedFacts`.
+- **On a difference** `confirm()` raises `ValueError` with your code. `consistent_read`
+  reads again, and raises only when no two consecutive reads of `attempts` (default 4)
+  agree.
+- **After such an error** the next run starts from the last stored cursor. Earlier batches
+  may already be stored, so confirm before every batch.
+- **`compare=`** picks what must stay the same, so that a counter or another order is no
+  change. The helper compares with a deep copy of what it read before. Use
+  `compare=frozenset` for the key view of a dict, and `compare=id` for a sentinel object.
+- **Bind arguments with `functools.partial`.** The helper calls your function again, and a
+  `lambda` in a loop sees the last value of the loop.
+- **`held()`** is `confirm()` without the exception: it returns `False` on a difference.
+  Errors of the read itself pass through both.
+- **Call `forget()` before you repeat a pass.** Until then, every fact is compared with
+  its first read.
 
-## Cursors
+## Errors, limits and retries
 
-Cursors are opaque strings of at most 16 KiB. Put only positions in them
-(timestamps, IDs, page tokens, digests); never [principals](../architecture.md#terms), text or secrets.
-Yield intermediate batches with the previous safe cursor and advance only
-when a pass completed; a changed scope must restart from `None`. A cursor may
-also say how far an unfinished pass came, if the next run goes on from there and
-the documents handed over so far stand without the rest.
+- **Raise an exception for every failure.** fyrr reports a fixed code and never the text
+  of the exception.
+- **Bound what you read from the network:** the size of a response, the number of pages
+  and the depth of a tree.
+- **Respect the rate limits of the service.** Wait as its headers say, and retry only a
+  fixed number of times.
+- **Keep no files.** The cursor is the only place for state.
 
-## Limits and failures
+Every batch must fit `context.limits`:
 
-`context.limits.max_rows` is 256. Use the supplied limits for every
-batch: a content batch holds at most `max_rows` rows, any other batch at most
-`max_rows` entries (documents and container grants, users and groups, or root
-IDs), and fyrr refuses a batch whose JSON header, as the host sends it, is over
-`max_bytes`. `self.split_batches(kind, cursor, entries, make)` cuts a
-permission read, a member snapshot or a listing into such batches; the test
-kit checks both bounds.
+| Limit | Value | It counts |
+| --- | --- | --- |
+| `max_rows` | 256 | Documents in a content batch. Otherwise all entries together: documents and container grants, users and groups, or root IDs |
+| `max_bytes` | 256 MiB, or `writer.commit.group_max_bytes` where that is less | The rows of a content batch, and the JSON header of any batch |
+| `document_max_bytes` | `writer.document_max_bytes` | The text of one document. A larger one goes into quarantine |
 
-Providers run in a Python host process with a time limit, a memory limit
-and no stdin, stdout or stderr. Raise
-an exception for any failure; fyrr reports a fixed diagnostic code and
-never the exception text. Bound everything you read from the network
-(response sizes, page counts, traversal depth) and honor the service's
-rate-limit headers with bounded retries. Do not persist anything outside
-the cursor.
+`self.split_batches(kind, cursor, entries, make)` cuts permissions, members and listings
+to size. For each batch it calls your `make(entries, part, last)`, which returns the
+`PermissionBatch`, `PrincipalBatch` or `ListingBatch`. [Limits](../limits.md) has the
+bounds of single fields.
 
-## Testing
+## Tests with golden files
 
-`fyrr-connectors[testkit]` checks a provider in its own tests:
+`fyrr-connectors[testkit]` runs a provider in your own tests, without fyrr:
 
 ```python
+# tests/test_notes.py
+from pathlib import Path
+
 from fyrr_connectors import testkit
 
-info = testkit.check_provider("markdown-dir")               # installed metadata vs. the published schema
-result = testkit.run_sync("markdown-dir", "content", scope={"root": "/srv/docs"})
-testkit.assert_golden(result, GOLDEN / "content.json")      # FYRR_UPDATE_GOLDEN=1 rewrites it
+GOLDEN = Path(__file__).parent / "golden"
+
+
+def test_content(tmp_path):
+    (tmp_path / "restore.md").write_text("Stop the writer first.")
+    testkit.check_provider("notes")
+    result = testkit.run_sync("notes", "content", scope={"root": str(tmp_path)})
+    for document in result.documents:  # the temporary path differs in every run
+        for change in document["body"]["changes"]:
+            change["metadata"]["source_uri"] = "file:///notes/" + change["root_id"]
+    testkit.assert_golden(result, GOLDEN / "content.json")
 ```
 
-`run_sync` runs one kind the way fyrr does and checks every batch (schema,
-nullability, row rules, cursor chain, row bounds); it accepts an installed
-name or the metadata dict before installation. Build the wheel with
-`uv build --wheel` and install it into a derived image or a mounted wheel
-directory as described in [deployment](../deployment.md#providers-in-the-image).
+1. Point `[tool.uv.sources]` in `pyproject.toml` at your release's SDK wheel
+   ([Compatibility](#compatibility)), so `uv` does not fetch `fyrr-connectors` from PyPI.
+2. Create the golden file with `FYRR_UPDATE_GOLDEN=1 uv run pytest`, read it, and commit
+   it.
+3. Run `uv run pytest`. The test fails when the output changes.
+
+| Function | What it does |
+| --- | --- |
+| `check_provider(name)` | Checks the metadata of an installed provider against the published schema |
+| `run_sync(provider, kind, ...)` | Runs one kind and checks every batch as fyrr does: schema, required values, row rules and size. Your exceptions pass through |
+| `assert_golden(result, path)` | Compares the batches with a committed file |
+
+`run_sync` also takes `settings`, `permissions`, `readers`, `cursor` and `limits`. Pass the
+metadata dict instead of a name to test a provider that is not installed.
+
+## Packaging
+
+The entry point in the group `fyrr.connectors` names a function that returns
+`provider_info(...)`:
+
+| Argument | Meaning |
+| --- | --- |
+| `name` | The source `type`. It must equal the name of the entry point |
+| `connector` | Your class |
+| `min_sdk_version` | The oldest SDK that the provider works with |
+| `connection_types` | `"sync"`, `"fixed"` or both, which is the default |
+| `description` | One line of text, optional |
+| `revision_orders` | `False` if you never set `revision_order`. See [Deletes and returns](#deletes-and-returns) |
+
+fyrr takes the version from your package, and the sync kinds and options from your class.
+
+Build with `uv build --wheel`. Then install the wheel into an image of your own, or mount
+a directory of wheels: [Providers in the image](../deployment.md#providers-in-the-image).
 
 ## Compatibility
 
-The SDK follows Semantic Versioning, and its series is the compatibility
-promise: the major version decides the series, or the minor for `0.y.z`, so
-`0.y.z` is series `0.y` and `x.y.z` with `x > 0` is series `x`. Declare the
-oldest SDK version you need in `min_sdk_version`; fyrr refuses a provider
-whose minimum is in another series than the installed SDK, or newer than
-it, and refuses every provider when the installed `fyrr-connectors` is in
-another series than the one this build loads. `fyrr writer providers` names
-that series. Pin the dependency to one series
-(`fyrr-connectors>=0.1.3,<0.2`). The writer compares the numeric release of
-the installed SDK. A missing patch counts as zero, so `0.1+build.9` counts
-as `0.1.0`.
+fyrr promises that a provider keeps working within one *series* of the SDK. The series is
+the minor version for `0.y.z` and the major version from `1.0.0` on: `0.1.4` is in series
+`0.1`.
 
-Contract documents use `major.minor`. Both numbers use ASCII decimal digits
-without leading zeros and range from 0 to 65535. A newer minor only adds
-optional fields.
+- **Pin the dependency to one series:** `fyrr-connectors>=0.1.4,<0.2`.
+- **Declare the oldest version you need** in `min_sdk_version`. `ContentBatcher` needs
+  `0.1.3`; `revision_orders`, `consistent_read` and `ConfirmedFacts` need `0.1.4`.
+- **Install the SDK wheel of the fyrr release that you run**, also for your tests. Put the
+  wheel into your project and name it in `pyproject.toml`. In a checkout of fyrr, point to
+  `connectors/` instead, as
+  [the example provider](../../examples/markdown-provider/pyproject.toml) does:
 
-This fyrr needs the SDK wheel of its own release, installed from the release,
-or `[tool.uv.sources]` pointing at `connectors/` in a checkout, as
-[the example provider](../../examples/markdown-provider/pyproject.toml) does.
+  ```toml
+  [tool.uv.sources]
+  fyrr-connectors = { path = "wheels/fyrr_connectors-0.1.4-py3-none-any.whl" }
+  ```
+
+| fyrr refuses | When |
+| --- | --- |
+| Your provider | Its `min_sdk_version` is newer than the installed SDK, or in another series |
+| Every provider | The installed SDK is in another series than this fyrr needs. `fyrr writer providers` names it |
+
+fyrr compares only the numbers of the installed SDK's version. A missing patch counts as
+zero, so `0.1+build.9` counts as `0.1.0`.
+
+The formats of batches and metadata have a version `major.minor` of their own. Both are
+decimal numbers from 0 to 65535 without leading zeros. A newer minor only adds optional
+fields.
 
 ## How a provider runs
 
-Providers run in a Python host process that fyrr's worker starts. This is
-what a provider author can observe:
+fyrr starts a Python process for your provider and talks to it over a private socket.
+These are the differences from running it yourself:
 
-- **A process of its own per sync kind.** No two kinds of a sync (content,
-  permissions, members, reconcile) run in the same Python process. A worker
-  first discovers the source's provider, and the first kind it reads runs in
-  that process: the entry point is loaded and its `info` function called
-  there once more before the connector is opened. Module-level state, caches
-  and open connections do not carry from one kind to the next; keep what must
-  last in the cursor.
-  The memory limit `writer.worker_memory_max_bytes` applies to that process
-  separately from the worker.
-- **A provider that aborts reports "the provider failed".** `os.abort()`,
-  `os._exit()`, a crash and running out of memory end the host process, not
-  fyrr's worker, and nothing the provider printed or raised is reported.
-- **Revision callbacks work only while a batch is being produced.**
-  `lookup_revisions` and `next_revisions` answer while the generator runs
-  towards its next `yield`; called from another thread that outlives that
-  step, or after the generator has finished, they raise
-  `RuntimeError("host_callback_failed")`. When the worker refuses a request
-  (a storage failure), catching the error and carrying
-  on never lets the run count as a complete read.
-- **The environment holds an allow-list and the source's references.**
-  A variable of the writer reaches `os.environ` when its name is on the list
-  or when the source's `settings` and `scope` reference it
-  (`{ env = "NAME" }`). The list: `PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`,
-  `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`
-  and `ALL_PROXY` in both cases, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
-  `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and every name starting with `LC_`
-  or `PYTHON` (by name alone, whatever it holds). The writer's own
-  variables never pass, whatever a source references (the list is in
-  [worker isolation](../security.md#worker-isolation)). The standalone
-  workers that list providers or read their metadata have no source, so their
-  hosts get the list alone: Python and your module's imports must work with
-  it. A sync host calls your metadata function too, after its source's
-  references are in place. Nothing else of the writer's environment is in a
-  provider's `os.environ`; the host still runs as the writer's user and can
-  read what that user can read. The supported way to receive a variable
-  during a sync is a `Secret` field in your `Settings` or `Scope`, which the
-  operator sets to `{ env = "NAME" }`; a source refuses keys your schema
-  lacks. A referenced variable is inherited even if your provider never calls
-  `reveal()`. Libraries that read variables on their own
-  (`GOOGLE_APPLICATION_CREDENTIALS`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
-  `AWS_ROLE_ARN`, `AWS_REGION`, `KRB5*`, `OPENSSL_CONF`, `NETRC`,
-  `XDG_CACHE_HOME`) see them only that way.
-- **Credentials are in `os.environ` before the SDK imports your provider**,
-  set by the host from the stored credentials the source references, and
-  never in its initial environment (`/proc/<pid>/environ`). Start-up code
-  (`.pth` files, `sitecustomize`) runs earlier and sees neither the
-  credentials nor a conversation with fyrr, though it can see the protocol
-  socket as an open descriptor, which no process it starts inherits.
-- **Cleanup has five seconds.** When fyrr stops a run before your generator is
-  exhausted (a refused batch, or any failure), it ends the host's conversation
-  and the host closes the generator, so `finally` blocks run. Five seconds
-  after that fyrr kills the host; when the conversation is out of step it
-  kills it at once.
-- **The host needs `/proc`.** It reads `/proc/self/fd` to close the
-  descriptors it inherited, and without it the host fails to start.
-- **`multiprocessing` children started with `spawn` or `forkserver` inherit
-  `-S`.** They get the parent's `sys.path`, but they do not run `.pth` hooks
-  or `sitecustomize`. Before Python 3.14 they also report the base prefix,
-  not the virtual environment's.
-- **Rows carry only what the contract allows.** The batch's schema carries
-  the contract's two metadata entries and nothing else, and fyrr refuses a
-  batch whose schema has metadata on any field. A nullable column you add must
-  not use a dictionary type, `string_view` or `binary_view` (the list-view
-  types are accepted); fyrr also refuses compression. A field name appears
-  once at each level, also inside `sections`: fyrr refuses a batch that
-  repeats one (`field … appears twice`), and so do `check_document_changes`
-  and `testkit.run_sync`.
+- **Each sync kind has its own process.** Module variables, caches and open connections do
+  not carry over from one kind to the next. Keep in the cursor what must last. fyrr calls
+  your metadata function in that process before it opens the connector.
+- **There is no stdin, stdout or stderr.** Nothing that you print is shown.
+- **Time and memory are limited**, by `--timeout` and by
+  `writer.worker_memory_max_bytes`, which counts for your process alone.
+- **"The provider failed"** is the message for an exception, and also when the process
+  ends: a crash, `os._exit()` or no memory left. fyrr itself goes on.
+- **A failed lookup fails the run.** If fyrr cannot answer `lookup_revisions` or
+  `next_revisions`, for example because storage failed, the read does not count as
+  complete, even if you catch the error.
+- **Cleanup has five seconds.** When fyrr stops a run early, it closes your generator, so
+  `finally` blocks run. It kills the process five seconds later, or at once when the
+  process does not follow the protocol of the socket.
+- **`/proc` must exist.** Without `/proc/self/fd` the process does not start.
+
+### Environment variables
+
+`os.environ` holds only two groups of the writer's variables:
+
+- those that the source references with `{ env = "NAME" }`
+- a short list of general ones, such as `PATH`, `HOME`, the proxy variables and every name
+  that starts with `LC_` or `PYTHON` ([full list](../security.md#worker-isolation))
+
+What this means for your connector:
+
+- **To receive a variable**, declare a `Secret` field and let the operator reference it.
+  This is the only supported way.
+- **Libraries that read variables on their own** see only what the source references. This
+  concerns `GOOGLE_APPLICATION_CREDENTIALS`, `AWS_REGION` and `NETRC`, for example. A
+  referenced variable is set even if you never call `reveal()`.
+- **Imports must work without the source's variables.** fyrr also loads your module to
+  list providers and read their metadata, when there is no source.
+- **[Stored credentials](../security.md#secrets-and-stored-credentials)** are set before
+  fyrr imports your provider. They are not in the initial environment of the process, and
+  start-up code such as `.pth` files and `sitecustomize` does not see them.
+- **This is no sandbox.** The process runs as the writer's user and can read every file
+  that this user can read.
+
+### Child processes
+
+Children of `multiprocessing` with `spawn` or `forkserver` get the parent's `sys.path`.
+They do not run `.pth` files or `sitecustomize`. Before Python 3.14 they also report the
+base prefix, not the one of the virtual environment.
+
+### If you build Arrow batches yourself
+
+`ContentBatcher` and `document_changes` follow these rules for you. fyrr refuses a batch
+that breaks one:
+
+- The schema carries the metadata entries `fyrr.contract` and `fyrr.schema_version` with
+  the values from `schemas/connector-document-changes.arrow.json`, and no others. No field
+  has metadata.
+- An extra column must be nullable, and must not use a dictionary type, `string_view` or
+  `binary_view`. List views are accepted.
+- The data is not compressed.
+- A field name appears once at each level, also inside `sections`. Otherwise fyrr,
+  `check_document_changes` and `testkit.run_sync` report `field … appears twice`.

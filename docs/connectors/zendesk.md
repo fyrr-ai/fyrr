@@ -1,17 +1,26 @@
 # Zendesk connector
 
-Use a separate source for public Help Center articles or selected Support
-tickets. These sources have different audiences and credentials. Neither
-downloads attachments or follows links.
+> **In short**
+>
+> - **Reads** either the public articles of the Help Center sections you select, or the public
+>   replies of the support tickets you select.
+> - **Leaves out** drafts, articles limited to certain users, internal notes, private tickets
+>   and attachments.
+> - **Needs** nothing for articles, and an agent's OAuth token for tickets.
+> - **Rights with `sync`** come from public pages for articles, and from
+>   [reader profiles](access.md#reader-profiles) for tickets.
 
-## Help Center setup
+Articles and tickets have different readers, so each needs a source of its own.
 
-Use the brand's Zendesk HTTPS origin without a trailing slash. Open a
-section in the Help Center. For a URL ending in
-`/hc/en-us/sections/123456-Getting-started`, use `en-us` and `123456`.
-Choose 1–64 distinct positive section IDs. List subsections separately.
-See [shared configuration](README.md#shared-configuration) for installation
-and sync intervals.
+## Setup
+
+### Help Center articles
+
+1. Check that anonymous visitors can open the Help Center.
+2. Open a section and look at its address. In `/hc/en-us/sections/123456-Getting-started`, the
+   language is `en-us` and the section's ID is `123456`. List subsections too: they are not
+   read by themselves.
+3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -28,38 +37,16 @@ locale = "en-us"
 section_ids = [123456, 789012]
 ```
 
-## Visibility and updates
+`section_ids` holds 1 to 64 sections. **A wrong section ID gives no error**, because Zendesk
+answers in the same way for a section that was deleted. Check that the articles arrive.
 
-The connector calls [List Articles in Section by Locale](https://developer.zendesk.com/api-reference/help_center/help-center-api/articles/#list-articles-in-section-by-locale)
-anonymously. The Help Center must allow anonymous access. No API token
-is required. Drafts and articles restricted by either `user_segment_id`
-or `user_segment_ids` are skipped. **Every fixed reader can read every
-indexed article.** Zendesk account and group changes do not update these
-grants.
+### Support tickets
 
-Each scan reads up to 100 articles per request using [cursor pagination](https://developer.zendesk.com/documentation/api-basics/pagination/paginating-through-lists-using-cursor-pagination/).
-The document key contains the locale and article ID, so a move between
-selected sections keeps the same key. Metadata includes the article URL,
-section ID as `project`, and update time.
-
-Missing visibility information, a section or locale mismatch, or invalid
-pagination fails the content scan. A previously indexed article can remain visible
-after it becomes restricted or is removed. Deletion requires two complete
-scans that both leave it out.
-
-A section that Zendesk does not find (HTTP 404 with `RecordNotFound`) has no
-articles, and the other sections go on. Its articles leave the index like
-removed ones. A mistyped section ID gets the same answer, so check that a new
-section's articles arrive. Any other failure stops the scan.
-
-## Support tickets
-
-Use the account's Zendesk HTTPS origin and an
-[agent OAuth token](https://developer.zendesk.com/api-reference/introduction/security-and-auth/)
-with `tickets:read`. Set `FYRR_ZENDESK_ACCESS_TOKEN` on the writer and
-rotate it externally. Select 1–64 unique positive IDs with
-[Show Multiple Tickets](https://developer.zendesk.com/api-reference/ticketing/tickets/tickets/#show-multiple-tickets).
-Do not combine `ticket_ids` with `locale` or `section_ids`.
+1. Create an [OAuth token of an
+   agent](https://developer.zendesk.com/api-reference/introduction/security-and-auth/)
+   with the scope `tickets:read`. Put it into `FYRR_ZENDESK_ACCESS_TOKEN` in the writer's
+   environment. The connector does not renew it.
+2. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -76,43 +63,50 @@ access_token = { env = "FYRR_ZENDESK_ACCESS_TOKEN" }
 ticket_ids = [42, 43]
 ```
 
-**Public replies can contain customer data.** In Zendesk, public refers
-to the requester’s conversation. Grant every fixed reader permission to
-see all selected ticket subjects, statuses and public replies. Rights
-and redactions do not propagate until the corresponding changes are
-successfully indexed and published.
+`ticket_ids` holds 1 to 64 tickets.
 
-Only tickets with `is_public=true` and a matching public comment produce
-a `zendesk:ticket:<id>` document with the subject and status. A null
-or blank subject uses `Ticket #<id>`. The connector ignores the description
-because it can contain an internal note. The connector
-pages through [List Comments](https://developer.zendesk.com/api-reference/ticketing/tickets/ticket_comments/#list-comments)
-and indexes each nonempty public `plain_body` under
-`zendesk:ticket:<id>:comment:<comment_id>`. Both documents link to the
-ticket and use its ID as the project. Deleted and entirely private tickets
-are skipped. A missing visibility flag, conflicting comment ID or a ticket
-marked public without any public comment fails the scan. In fixed mode,
-removed replies and tickets can remain searchable
-until two complete scans miss them and the writer publishes
-the deletion.
+**A public reply can contain a customer's data.** In Zendesk, *public* means that the
+customer sees it, not that everybody may. With `fixed`, everybody in `readers` finds the
+subjects, states and public replies of all the tickets.
+
+## Documents
+
+| | Article | Ticket | Public reply |
+| --- | --- | --- | --- |
+| ID | `zendesk:article:<locale>:<id>` | `zendesk:ticket:<id>` | `zendesk:ticket:<id>:comment:<id>` |
+| Title | The article's title | Subject, or `Ticket #<id>` | The same as the ticket |
+| Text | The article as plain text | Only the title | The reply |
+| `source_type` | `zendesk-article` | `zendesk-ticket` | `zendesk-comment` |
+| `project` | The section ID | The ticket ID | The ticket ID |
+| `status` | Not set | The ticket's state | Not set |
+| `updated_at` | When the article last changed | Not set | Not set |
+
+An article keeps its ID when it moves to another selected section. A ticket's description
+is not read, because it can hold an internal note. Its public replies are.
+
+With `fixed`, readers find an article that became restricted, or a reply that was removed,
+until two complete scans miss it.
 
 ## Synchronized access
 
-For either source, set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Sync members and
-permissions and commit after changing a binding. Only principals with
-matching documents appear in the member snapshot.
+### Articles with `sync`
 
-**Help Center.** Explicitly link `usr:public:help-center` in the directory
-for the example source. This principal represents an anonymous visitor.
-The connector ignores profiles and sends no token. Two anonymous scans
-must agree on grants for the indexed revisions. A failed anonymous read
-proves no access, so two failures can revoke all article grants.
+With `sync`, fyrr checks that anybody can read the articles, and you decide who finds them:
 
-**Support tickets.** Keep the primary token for content. Add up to 64
-profiles with distinct, stable IDs and separate agent OAuth tokens with
-`tickets:read`. Verify who owns each token. Use distinct environment
-variables and token values for all accounts.
+1. [Set up `sync`](access.md#set-it-up) in a new source: the encryption key, the mode and both
+   intervals, without `readers`.
+2. Add `usr:public:help-center` to the `readers` of each API key, or to
+   `identity.stdio_readers`, that may find them. The last part is the source's `id`. **For
+   people who sign in, use `fixed` instead.** A directory snapshot can link this account
+   to one person only: linked to several, it gives access to none of them.
+
+All of them see the same articles. If the Help Center fails in both passes, nobody can read the
+source until a later run succeeds.
+
+### Tickets with `sync`
+
+First [set up `sync`](access.md#set-it-up). Each person needs an agent's OAuth token of
+their own, with `tickets:read`:
 
 ```toml
 [[sources.settings.profiles]]
@@ -120,14 +114,5 @@ user_id = "alice"
 access_token = { env = "FYRR_ZENDESK_ALICE" }
 ```
 
-Explicitly link `usr:profile:support-tickets:alice` to Alice in the directory.
-With profiles configured, permission and member runs read the selected
-tickets and comments twice as the primary account and each reader. Each
-ticket and reply is checked separately. The rendered text and metadata
-must match the indexed revision. A new revision needs fresh proof. A
-missing personal token or failed or partial personal read excludes that
-reader from the whole source for that pass. No profiles means no grants.
-
-A successful permission run can revoke access before content deletion.
-A primary ticket read failure, duplicate token values or inconsistent
-grants between passes stop the run and can leave previous grants in force.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:support-tickets:alice` to Alice.
+Each ticket and each reply is checked separately.

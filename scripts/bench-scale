@@ -50,7 +50,7 @@ tokens name: `all` every row, `p10` 10% of them, `p1` 1%. It then times:
 (default 1,000 rows) at the largest `--memory`. Each pair starts on an empty
 mirror, restarts on the populated mirror and compares unseen, repeated and
 vector-supplied text on the warmed reader. The local embedding provider times
-its own calls. See docs/tuning.md for the clocks and counters.
+its own calls. See docs/performance.md for the clocks and counters.
 
   scripts/bench-scale --reader-caches 3 --queries 24 --provider-delay 50
 

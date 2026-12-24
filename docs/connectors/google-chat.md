@@ -2,28 +2,25 @@
 
 > **In short**
 >
-> - Reads text messages and replies in one named space with history enabled.
-> - Every fixed reader can search every indexed message in the space.
+> - **Reads** the text messages and replies in one named space that keeps its history.
+> - **Leaves out** direct messages, group chats, private messages, cards, attachments and reactions.
+> - **Needs** the OAuth access token of a user who is in the space.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
+> - **Tested** only against an imitation of the service, so start with test data
+>   ([what this means](README.md#all-connectors)).
 
 ## Setup
 
-1. Enable the Google Chat API and obtain a user OAuth token with
+1. Turn on the Google Chat API, and get a user OAuth token with
    [`chat.spaces.readonly`](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces/get)
-   and [`chat.messages.readonly`](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages/list).
-   The user must belong to the space. Replace the token in the writer's
-   environment before expiry.
-2. Copy the ID after `spaces/` from the space resource name. Only a
-   [named space](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces)
-   with `spaceType = SPACE` and `spaceHistoryState = HISTORY_ON` is accepted.
-3. Restrict fixed readers to people authorized to read the entire history.
-   Leaving the space does not revoke a fixed reader's access in fyrr. Switching
-   history off stops new scans and does not erase previously indexed messages.
-
-## Configuration
-
-Install the `google-chat` extra as described in [shared configuration](README.md#shared-configuration).
-`settings.api_endpoint` defaults to `https://chat.googleapis.com`. Any override
-receives every account’s token. Use only a trusted HTTPS origin without a path.
+   and
+   [`chat.messages.readonly`](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages/list).
+   The user must be in the space. Put the token into `FYRR_GOOGLE_CHAT_TOKEN` in the
+   writer's environment. The connector does not renew it: replace it before it expires.
+2. Copy the ID that follows `spaces/` in the space's resource name. It must be a [named
+   space](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces) with
+   history turned on.
+3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -39,35 +36,34 @@ access_token = { env = "FYRR_GOOGLE_CHAT_TOKEN" }
 space_id = "AAAAAAAAAAA"
 ```
 
-## Documents and limits
+## Documents
 
-Each `google-chat-message` has the root ID `google-chat:<space-id>:<message-id>`,
-the space ID as `project` and the message API endpoint as `source_uri`. The
-space name precedes the message text. The last edit time, or creation time
-for unedited messages, becomes `updated_at`.
+Each message with text is one document with the ID `google-chat:<space-id>:<message-id>`.
+It holds the space's name and the message.
 
-The connector skips [messages](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages)
-marked private or deleted and those without plain text. It does not import
-cards, attachments, reaction summaries, direct messages or group chats.
-The API can include messages from blocked members.
+| Field | Value |
+| --- | --- |
+| `source_type` | `google-chat-message` |
+| `project` | The space ID |
+| `updated_at` | When the message was last edited, or else sent |
 
-Each pass checks the space, then follows message page tokens to the end.
-Repeated tokens or message IDs, unexpected pagination fields and mismatched
-space IDs fail the scan. The connector accepts up to 100,000 messages per
-pass, including skipped messages. The response limit is
-16 MiB per request. A scan allows up to 10,000 requests including retries.
+- A message that is deleted or becomes private is removed with the next successful sync
+  and commit.
+- Messages from people whom the token's user has blocked can be included.
+- The link of a search result leads to Google's API, not to the chat.
 
-A message that disappears, becomes private or loses all text is removed
-after two complete scans leave it out and the writer commits.
-Failed scans can leave older messages searchable.
+## Limits
+
+- **Turning the space's history off stops every run.** Messages that fyrr already has stay
+  searchable, and with `sync` nobody loses their rights any more until history is on
+  again.
+- A space can have up to 100,000 messages, counting the ones that are left out. Google
+  Chat has a [quota for each minute](README.md#what-every-connector-does).
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Keep the primary
-token. Add up to 64 profiles with unique, stable user IDs. Give each
-account a separate environment variable and a distinct user OAuth token
-with the same scopes as the primary token.
+First [set up `sync`](access.md#set-it-up). Each person needs a user OAuth token of their
+own, with the same two scopes:
 
 ```toml
 [[sources.settings.profiles]]
@@ -75,17 +71,4 @@ user_id = "alice"
 access_token = { env = "FYRR_GOOGLE_CHAT_ALICE" }
 ```
 
-Verify who owns the token before linking `usr:profile:team-chat:alice`
-to Alice in the directory. A wrong binding can expose private content.
-
-With profiles configured, permission and member runs check the space and
-messages twice as the primary account and each available reader. A reader
-gets only messages whose text and metadata match both the primary view
-and the indexed revision. New or edited messages require fresh proof.
-Only readers with a matching message appear as members.
-
-A missing personal token or failed personal page excludes that reader
-from the entire pass. An empty profile list grants nobody access.
-A successful permission sync and commit can revoke access before content
-deletion. Failed primary reads, conflicting credentials or inconsistent
-grants can leave the previous permissions in effect. Turning off history also stops primary reads, so later membership changes cannot revoke existing grants until a successful sync.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:team-chat:alice` to Alice.

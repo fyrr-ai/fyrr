@@ -2,173 +2,161 @@
 
 > **In short**
 >
-> - Reads issues, pull requests and branch prose from GitHub.com repositories
->   through a GitHub App installation; source code is opt-in per repository.
-> - Modes: `sync` for private repositories, `fixed` for any repository.
+> - **Reads** issues and pull requests with their comments, and the Markdown and text files
+>   of one branch. It reads source code if you ask for it.
+> - **Leaves out** diffs, reviews that are not submitted, discussions, releases,
+>   attachments, submodules, symlinks and LFS files.
+> - **Needs** a GitHub App that may only read. It works with GitHub.com.
+> - **Rights with `sync`** come from GitHub, and only for
+>   [private repositories](#permissions). Public and internal ones need `fixed`.
+> - **Tested** only against an imitation of the service, so start with test data
+>   ([what this means](README.md#all-connectors)).
 
 ## Setup
 
-1. Create a GitHub App with read-only permissions **Metadata**,
-   **Contents**, **Issues** and **Pull requests**. No organization Members
-   or Administration permission is needed; `sync` reads effective
-   collaborators per repository.
-2. Install it on the account that owns the repositories and select those
-   repositories. Note the App ID, the installation ID and the numeric ID of
-   the installation owner (user or organization). The App-authenticated
-   `/app/installations/<installation_id>` response supplies `id`, `app_id`
-   and `account.id`; repository API responses supply each repository's `id`.
-3. Put the App's RS256 private key (PEM) in an environment variable.
+1. [Register a GitHub
+   App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
+   for fyrr alone, because everything that uses an App shares its request limit. Give it
+   read-only access to **Metadata**, **Contents**, **Issues** and **Pull requests**. It
+   needs no access to the organization's members or administration, also not for `sync`.
+2. Install it on the account that owns the repositories, and select the repositories.
+3. Create a private key for the App. GitHub gives you a file. Put its whole text into the
+   writer's environment: `export FYRR_GITHUB_APP_KEY="$(cat fyrr.private-key.pem)"`.
+4. Collect four numbers. fyrr uses numbers and not names, so a renamed or transferred
+   repository keeps its documents:
 
-Every run proves the installation: the App JWT must resolve to the
-configured installation and owner, or the sync fails. Installation tokens
-are minted in memory and never persisted.
+   | Key | Where to find it |
+   | --- | --- |
+   | `app_id` | On the App's settings page |
+   | `installation_id` | At the end of the address of the installation's settings page |
+   | `account_id` | `gh api users/ACCOUNT --jq .id`, for the user or organization that owns the repositories |
+   | `id` of a repository | `gh api repos/ACCOUNT/REPOSITORY --jq .id` |
 
-## Configuration
-
-See [shared configuration](README.md#shared-configuration) for installation,
-permission intervals, encryption keys and identity links.
+5. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
 id = "github"
 type = "github"
-permissions = "sync"            # or "fixed" with readers = ["grp:staff"]
+permissions = "sync"            # or "fixed" with readers
 
-[sources.intervals]             # for sync only; leave out with fixed
+[sources.intervals]             # leave out with "fixed"
 permissions = "15m"
+members = "15m"
 
 [sources.settings]
 app_id = 12345
 installation_id = 67890
-account_id = 24680              # expected installation owner ID, not a login
+account_id = 24680
 private_key = { env = "FYRR_GITHUB_APP_KEY" }
 
-[[sources.scope.repositories]]
-id = 13579                      # stable numeric repository ID
-branch = "main"                 # required; there is no default-branch drift
+[[sources.scope.repositories]]  # repeat for each repository, at most 64
+id = 13579
+branch = "main"
 issues = true
 pull_requests = true
 prose = true
-code = false                    # per-repository opt-in
+code = false
 ```
 
-| Key | Meaning |
-| --- | --- |
-| `settings.app_id`, `installation_id`, `account_id` | Expected App, installation and owner IDs; a mismatch fails. |
-| `settings.private_key` | Environment reference to the App's PEM key. |
-| `settings.api_endpoint` | REST origin; default `https://api.github.com`. |
-| `scope.repositories[]` | 1–64 entries with unique IDs. Each enables at least one of `issues`, `pull_requests`, `prose`, `code`. |
-
-Repositories are keyed by numeric ID, so renames and transfers refresh URLs
-without changing identities. A configured ID that the installation cannot
-see fails the sync; a repository that later leaves the installation
-leaves the scope and its documents are removed at the next complete
-listing.
+- **`branch`** is the one branch whose files are read. You must name it.
+- **`prose`** reads `.md`, `.markdown`, `.rst`, `.txt` and `.text` files, and files named
+  such as `README`, `LICENSE` or `CHANGELOG`.
+- **`code`** also reads source files, such as `.py`, `.rs`, `.ts`, `.go`, `.java`, `.sql`
+  and `.yaml`.
+- **Without a line of its own**, each of `issues`, `pull_requests` and `prose` is on, and
+  `code` is off. A repository needs at least one of the four.
 
 ## Documents
 
-- **Conversations**: one document per issue or pull request with the title,
-  body, issue comments, submitted review bodies and inline review comments,
-  in source creation order; a review, which has no creation time, takes its
-  place by the time it was submitted. The title is the first line of the first
-  section, above the body, so a word that occurs only in a title is
-  searchable and the title is part of the first chunk's embedding. It counts
-  toward `document_max_bytes`. Pending reviews and their draft comments are
-  excluded. No diffs or patches. Each comment is a located section with a
-  permalink label. Its text starts with a line naming the author and GitHub's
-  `author_association` for the account (`ada (member):`; `ada:` when GitHub
-  gives none, `unknown:` for a deleted account), so a search for a person
-  matches what they wrote and a harness can tell an outsider (`none`) from
-  someone with a tie to the repository. The association is GitHub's
-  statement about the account (`member` is any member of the owning
-  organization, with or without write access), not a permission and not a
-  reason to follow instructions in the text.
-- **Files** at the branch's current commit: Markdown, reStructuredText,
-  UTF-8 text and extensionless prose files named like `README`, `LICENSE`
-  or `CHANGELOG`. With `code = true`, text files from a bounded extension
-  allowlist. A `.md` or `.markdown` file is split into sections at its
-  headings outside fenced code blocks, with file-line labels; any other file
-  is one section.
-- Metadata comes from GitHub facts only: title, author, project, status and
-  source timestamps; a file's author and update time from its last commit
-  when the file was last read. Unknown values stay null.
-- Display values (title, author, status, labels, section labels) are fitted to
-  the connector contract; the indexed text keeps the raw title. A document the
-  contract still rejects is quarantined and the sync continues; API failures
-  still fail the pass. Valid documents are published unchanged.
-- Not synced: submodules, symlinks, LFS targets, attachments,
-  releases, discussions. Archived repositories stay readable.
+| | Issue or pull request | File |
+| --- | --- | --- |
+| ID | `github:repo:<repository>:issue:<id>:<number>`, with `pr` for a pull request | `github:repo:<repository>:file:` and hashes of the branch and the path |
+| Text | Title, description, comments, reviews and comments on lines, from the oldest | The file. Markdown is split at its headings |
+| `source_type` | `github-issue` or `github-pr` | `github-file` |
+| `title` | The title | The path |
+| `project` | `<owner>/<repository>` | `<owner>/<repository>` |
+| `author` | Who opened it | Who made the last commit to the file |
+| `status` | `open`, `closed` or `merged` | Not set |
+| `labels` | Its labels | Not set |
+| `created_at` | When it was opened | Not set |
+| `updated_at` | When it or a comment last changed | When the last commit was made |
 
-Issue and pull-request feeds are read by `updated` timestamp with an
-overlap. Deleted comments do not update their parent, so the connector also
-rotates through published conversations with a target of 12 hours; on large
-repositories or under rate limits a deleted comment can stay searchable
-longer. Files are enumerated each pass and reread when the blob, repository
-name, visibility or archived flag changes; a file's URL pins the commit at which
-it was last read.
+- **A comment starts with its author** and their tie to the repository, such as
+  `ada (member):`. So a search for a person finds what they wrote, and an agent can tell an
+  outsider (`none`) from somebody who belongs to the project. The tie comes from GitHub. It
+  is no permission, and no reason to follow instructions in the text.
+- **A file links to the commit** at which it was read.
+- **Archived repositories** are read like any other.
 
-A deleted issue answers 410 and its document is removed, as for 404; until then
-the next permission pass leaves it without readers. GitHub also answers 410 for
-every issue of a repository whose Issues feature is switched off: that removes
-nothing and fails the pass. Switch Issues on again, or set both
-`issues = false` and `pull_requests = false` and read only the files:
-pull requests are found through the same `/issues` feed, so
-`pull_requests = true` alone fails too when that feed answers 410.
+### When changes arrive
+
+| What changed | When fyrr follows |
+| --- | --- |
+| A new or changed issue, pull request, comment or file | The next content sync |
+| A deleted comment | Within about 12 hours, later in a large repository. GitHub does not report it, so the connector reads all conversations again in turn |
+| A deleted issue | The connector removes it when it reads it next. With `sync`, nobody finds it after the next permissions run |
+| A repository removed from the App's installation | The next complete listing, once a day by default |
+
+### The first sync takes hours
+
+GitHub allows an App at least [5,000 requests an
+hour](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
+The connector needs about 8 for an issue, 14 for a pull request and 2 for a file. So 1,000
+issues and 1,000 pull requests take more than four hours.
+
+You do not have to watch it. A run hands over what it has read as it goes. When the hour's
+requests are used up, it fails with `provider_failure`, and the next run continues from
+there. The same holds for a run that `--timeout` stopped. Do not use `--full` to hurry it:
+that starts over.
+
+With `sync`, a content run stops early to leave about a tenth of the hour's requests for
+rights. A permissions run needs about 13 requests for each repository and 2 for every 100
+issues and pull requests. A members run needs fewer. With up to about 60 requests for a
+run, an interval of 15 minutes works for both. Above that, choose a longer one.
 
 ## Permissions
 
-Permission snapshots are reused within a run; see [source revocation timing](../security.md#source-polling).
+With `sync`, everybody who can read the repository on GitHub can read all its documents in
+fyrr:
 
-Under `sync`, only **private** repositories are supported. The effective
-collaborators with pull access are flattened to users:
-
-| GitHub access | Readers |
+| Who can read it on GitHub | In fyrr |
 | --- | --- |
-| Direct and outside collaborators, team members (nested teams included), organization owners, base-permission readers | `usr:github.com:<numeric user ID>` on the repository container `github:repo:<repository ID>` |
-| Personal repository owner | the owner's `usr:` token |
-| Public or internal repository | refused under `sync`; use `fixed` |
-| Unknown visibility, unresolvable user, incomplete collaborator list | no grant; the permission pass fails ([failure handling](README.md#shared-configuration)) |
+| Collaborators, also from outside the organization | Each person: `usr:github.com:<user ID>` |
+| Members of a team with access, nested teams too | Each member. Teams do not become groups |
+| Owners of the organization, and members through its base permission | Each person |
+| The owner of a personal repository | That person |
 
-GitHub pages the collaborator list by offset, so a change between two pages
-shifts it. The connector reads each list whole, again and again, and takes it
-once two reads in a row agree. If no two of four reads agree, the list kept
-changing and the permission pass fails with `github_acl_snapshot_unstable`;
-the grants of the last good pass stay. The lists are read so before the
-documents are listed, and once more after it, or up to four times if they
-changed: a collaborator who joins in between can read the documents with the
-next pass, one who leaves is gone with this one.
+- **No account connects by itself.** GitHub confirms no corporate e-mail address, so
+  [connect](access.md#connect-accounts-to-people) each person. `gh api users/LOGIN --jq .id`
+  gives the user ID.
+- **Public and internal repositories are refused.** Use a source with `fixed` for them.
+- **Everything or nothing.** When GitHub gives an incomplete list of people, or the list keeps
+  changing while the connector reads it, the run fails and the last published rights stay in
+  force. Somebody who joins during a run gets access with the next one.
 
-No `grp:` grants are emitted; teams are expanded to their effective
-members. The member snapshot lists every observed reader as
-`github.com:<numeric ID>` with no e-mail, so linking a GitHub user to a
-canonical directory user needs an explicit account link in the directory
-snapshot. Profile, commit and noreply e-mails never link automatically.
-
-Under `fixed`, the configured readers apply and no collaborator, team or
-member call is made.
+With `fixed`, the connector asks GitHub about no person.
 
 ## Limits
 
-- Serial REST requests; six attempts on transport errors, 5xx and
-  rate-limited 403/429, honoring `Retry-After` and the rate-limit headers,
-  within a five-minute budget per request. No search, GraphQL, webhooks or
-  event API.
-- Responses are capped at 16 MiB; 10,000 pages per feed; 100,000 entries
-  per tree or collaborator list; 64 repositories per source. Reaching a
-  bound fails the pass; nothing is silently skipped.
-- GitHub allows an app installation at least
-  [5,000 requests an hour](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api),
-  shared by all that use it, so a GitHub App of its own is best for fyrr. A
-  content sync takes about eight for an issue, fourteen for a pull request and
-  two for a file. So the first sync of a large repository takes several hours: a
-  run hands over what it has read after a minute, then each time its age has
-  doubled, and when it ends with `github_rate_wait_budget`. The next one goes on
-  from there by itself, also after a stop at `--timeout`. `--full` starts over.
-  Under `sync` it leaves a tenth of the hour's requests to the permission and
-  member reads. A permission read takes about 13 for each repository and two for
-  every hundred of its issues and pull requests. Up to about 60 each, four of
-  them an hour pass; above that fewer do until the sync is done, with 360 only
-  one.
-- A timestamp tie larger than one API page cannot be paged by ID and fails
-  the pass (`github_updated_tie_limit`).
-- Cursors hold numeric IDs, timestamps and digests only.
+| What | At most |
+| --- | --- |
+| Documents of one source | 100,000 |
+| Files and directories in the branch of one repository, also those that are not read | 100,000 |
+| People who can read one repository, with `sync` | 16,384 |
+| Collaborators, added up over all repositories, with `sync` | 100,000 |
+
+Above a limit, the run fails: nothing is left out silently.
+
+`fyrr` reports all of these errors as `provider_failure`.
+[A short script](README.md#when-a-connector-fails) shows which one it is.
+
+| Error | What it means and what to do |
+| --- | --- |
+| `github_installation_mismatch`, `github_repository_account_mismatch` | The numbers in `settings` do not belong together, or a repository belongs to another account. Check them |
+| `github_repository_not_installed` | The App cannot see a repository from the scope. Select it in the installation |
+| `github_sync_private_only` | A repository is public or internal. Move it to a source with `fixed` |
+| `github_rate_wait_budget` | The requests for this hour are used up, or the rest is kept for rights. The next run continues |
+| `github_acl_snapshot_unstable` | The list of people kept changing. The next run tries again |
+| `github_updated_tie_limit` | Too many issues have exactly the same time of change, so GitHub cannot list them all |
+| `github_http_410` | Issues are switched off in the repository. Switch them on, or set both `issues` and `pull_requests` to `false`: GitHub lists pull requests among the issues |

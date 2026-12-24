@@ -2,479 +2,344 @@
 
 > **In short**
 >
-> - What fyrr trusts and what a deployment must protect itself: [provider](architecture.md#terms) code,
->   the embeddings and reranker services, the bucket and the reader mirror.
-> - How reader tokens, subjects and permission modes decide who may read
->   what, and when a revocation reaches readers.
-> - How secrets, stored credentials and provider workers are handled.
+> - fyrr checks every search against the rights it published last. What lies beneath it, you
+>   protect yourself: the bucket, the reader's disk, the connectors and the services that
+>   get your text. See [trust boundaries](#trust-boundaries).
+> - Access that ends at a source ends in fyrr after the next read of that source, the next
+>   commit and the next check of the reader. [Revocation](#revocation) says how long that
+>   takes, and how to end access at once.
+> - To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 
-To report a vulnerability, see [SECURITY.md](../SECURITY.md).
-Serving many users over HTTP is in [HTTP login and users](http-users.md).
+| You want to know | Read |
+| --- | --- |
+| What you must protect yourself | [Trust boundaries](#trust-boundaries) |
+| Who may read a document | [Who may read what](#who-may-read-what) |
+| How fast a removed right stops working | [Revocation](#revocation) |
+| What an API key can do, and when a removed one stops | [API keys](#api-keys) |
+| What a caller can find out about documents they may not read | [What a caller can infer](#what-a-caller-can-infer) |
+| How storage is encrypted | [Encryption at rest](#encryption-at-rest) |
+| Where secrets are kept | [Secrets and stored credentials](#secrets-and-stored-credentials) |
+| What a connector can reach | [Worker isolation](#worker-isolation) |
 
 ## Trust boundaries
 
-- **Provider code is trusted.** Connector providers are Python packages that
-  run with the writer's user. fyrr isolates them in worker processes for
-  robustness (below), not as a sandbox, and gives each only the environment
-  variables its source references and an allow-list
-  ([worker isolation](#worker-isolation)), but a provider can still read what
-  that user can read. Install only providers you would run as that user.
-- **Text leaves the deployment for embedding and reranking.** The writer
-  sends document text to the configured embeddings endpoint; readers with
-  `embedding.reader_live = true` send query text after authorization; an
-  optional reranker (`[namespace.rerank]`) receives the authorized
-  candidate documents and the query. Choose these services as you would any
-  processor of the documents.
-- **S3 and the reader mirror hold readable content.** Document text,
-  metadata and vectors are stored in [Lance](architecture.md#terms) files under `storage.uri`, and
-  readers cache them in `reader.mirror_path`. fyrr does not encrypt them
-  itself; protect the bucket and the mirror host with your own access control
-  and storage encryption (see [Encryption at rest](#encryption-at-rest)).
-  Anyone who can read the bucket can read every document, also by querying
-  the Lance dataset directly, which checks no reader
-  ([querying the served version](operations.md#querying-the-served-version-with-duckdb)).
-- **Identity values are hashed, not encrypted.** Reader tokens and subject
-  keys are stored as HMAC-SHA256 digests keyed by `identity.hashing_key`, so
-  the artifacts do not list user or group names. This hides identities; it
-  does not protect document content.
+| What | The risk | What you do |
+| --- | --- | --- |
+| The bucket | It holds the text, metadata and vectors in readable form. **Whoever can read the bucket can read every document**, also [with DuckDB](duckdb.md), which checks no rights | Give access to writers and readers only, and [encrypt the storage](#encryption-at-rest) |
+| The reader's disk | The [mirror](reader-writer.md#the-local-mirror) holds copies of the same files | Protect the host like the bucket |
+| A reader over stdio | It runs with the user's own bucket credentials | Use [HTTP](http-users.md) for people who may not see everything |
+| Connectors | They are Python packages that run as the writer's user. [Isolation](#worker-isolation) guards against faults, not against malice | Install only code that you would run as that user |
+| The embeddings service | The writer sends it the text of documents. With `embedding.reader_live = true`, readers send it queries | Choose it like any company that processes your documents |
+| The reranker (`[namespace.rerank]`) | It gets the query, and the text of candidates that the caller may read | The same |
+| Names of people and groups | The published files hold them only as keyed hashes (HMAC-SHA256 with `identity.hashing_key`). This hides who they are. It does not protect the text of documents | Keep the key secret |
 
-## Encryption at rest
+## Who may read what
 
-Without `storage.kms_key_id`, fyrr sends no encryption header and the bucket's
-default encryption applies. With a KMS key ID, ARN or alias, every object fyrr
-writes to S3 asks for server-side encryption under that key (`aws:kms`): the
-dataset files and manifests that [Lance](architecture.md#terms) writes, and
-fyrr's own control objects such as the serving head. A `file://` URI takes no
-key. One key serves every namespace under `storage.uri`; there is no key per
-namespace.
+**Who is asking:**
 
-- Writers need `kms:GenerateDataKey` and `kms:Decrypt` on the key; readers need
-  `kms:Decrypt`. A principal without them cannot write or read the objects.
-- **A disabled key, a key scheduled for deletion or a deleted key makes every
-  object under it unreadable.** Readers and writers fail with
-  `storage_unavailable` as soon as they need such an object, and nothing is
-  served from storage until the key is enabled again. A deleted key cannot be
-  restored and the objects are lost: restore from a
-  [backup](operations.md#backup-and-copy) under another key.
-- **Setting or changing `kms_key_id` re-encrypts nothing.** Objects written
-  earlier keep the key (or the bucket default) they were written with, and
-  fyrr does not rewrite them. Rotating the key material of one key (AWS
-  automatic rotation) keeps the earlier key material in that key, so the key
-  stays usable. Replacing `kms_key_id` with another key ID, ARN or alias is a
-  different case: every earlier key must stay enabled for as long as any object
-  written under it exists, and disabling or deleting it makes those objects
-  unreadable like a disabled key.
-- A key in another account needs its full key ARN; an ID or alias is resolved
-  in the caller's account.
-- The environment can add encryption settings too: `AWS_*` variables such as
-  `AWS_SERVER_SIDE_ENCRYPTION` and `AWS_SSE_KMS_KEY_ID` are read by the S3
-  client. Set `storage.kms_key_id` rather than relying on them, and do not set
-  both for different keys.
+| The request comes | The caller is |
+| --- | --- |
+| Over stdio | The person in `identity.stdio_user`. One process serves one person |
+| Over HTTP, signed in | The person whom the published identity binds to the issuer and `sub` of the [verified token](http-users.md#tokens) |
+| Over HTTP, with an API key | The key itself, with the readers that you declared for it |
+| Over HTTP, without either | Refused with `401`. Only with [`public_read`](reader-writer.md#public-queries) can everybody who reaches the reader search its configured namespace, which must be open |
 
-## Principals and reader tokens
+**What they may read.** Each caller holds [reader tokens](identity.md#reader-tokens), and each
+document lists the tokens that may read it. The reader filters by them
+[before it scores anything](architecture.md#authorization).
 
-[Reader tokens and principals](architecture.md#terms) are checked at the
-[authorization gates](architecture.md#authorization).
+- **Unknown means no.** An unknown person, a kind of holder that fyrr does not support, and
+  sharing at the source in public or by link grant nobody anything.
+- **Parts with their own audience**, such as an internal comment, are stored as separate
+  records with their own readers.
+- **More than `identity.max_tokens_per_user` tokens** (5000 by default): this caller is
+  refused with `authorization_unavailable`. Others are unaffected.
 
-A **subject** is the caller of a request:
+**Where the rights come from.** Every source has one of two modes.
+[Who can read synced documents](connectors/access.md) explains both.
 
-- over stdio, `identity.stdio_user` with `identity.stdio_readers` (one
-  process, one identity);
-- over HTTP, the `sub` claim of a verified OIDC access token, which must be
-  bound in the published identity artifact under its issuer (see
-  [HTTP login and users](http-users.md));
-- over HTTP, an API key: a bearer secret that the published identity binds to
-  a principal of its own (see below).
+- **`permissions = "fixed"`**: everybody in `readers` reads every document. fyrr never asks
+  the source, so the risk of sharing too much is yours.
+- **`permissions = "sync"`**: fyrr copies the rights of the source, with its people and
+  groups. It resolves groups inside groups.
 
-A subject with more than `identity.max_tokens_per_user` reader tokens (5000
-by default) is refused with `authorization_unavailable`; other subjects are
-unaffected.
+**Whose account is whose.** A [directory](identity.md#identitydirectory) names the people. An
+account at a source belongs to a person when
 
-## Permission modes
+- a directory snapshot links the two, or
+- Google Drive, Slack or Jira Cloud confirms the person's e-mail address as one that your
+  organization manages. Slack and Jira Cloud check it against the source's
+  `corporate_domains`, which default to `verified_domains`.
 
-Each source is either:
-
-- `permissions = "sync"`: the connector delivers the source's own access
-  rights as per-document readers and container grants (a shared drive, a
-  repository, a channel, a project) plus a full snapshot of the source's
-  users and groups. Nested groups are expanded by the writer. Unknown state
-  is denied. [Notion](connectors/notion.md#checking-each-readers-access),
-  [Jira Data Center](connectors/jira-dc.md#synchronized-access),
-  [Confluence Data Center](connectors/confluence-dc.md#synchronized-access),
-  [Asana](connectors/asana.md#synchronized-access),
-  [Airtable](connectors/airtable.md#synchronized-access),
-  [BookStack](connectors/bookstack.md#synchronized-access),
-  [PostgreSQL](connectors/postgresql.md#synchronized-access),
-  [Box](connectors/box.md#synchronized-access),
-  [OneDrive](connectors/onedrive.md#delegated-access-checks),
-  [Microsoft Teams](connectors/teams.md#delegated-access-checks),
-  [SharePoint](connectors/sharepoint.md#delegated-access-checks),
-  [Outlook](connectors/outlook.md#synchronized-access),
-  [Outlook Calendar](connectors/outlook-calendar.md#synchronized-access),
-  [OneNote](connectors/onenote.md#synchronized-access),
-  [ClickUp](connectors/clickup.md#synchronized-access),
-  [Trello](connectors/trello.md#synchronized-access),
-  [Coda](connectors/coda.md#synchronized-access),
-  [Dropbox](connectors/dropbox.md#synchronized-access),
-  [Nextcloud](connectors/nextcloud.md#synchronized-access),
-  [Google Cloud Storage](connectors/gcs.md#synchronized-access),
-  [Azure Blob Storage](connectors/azure-blob.md#synchronized-access),
-  [GitBook](connectors/gitbook.md#synchronized-access),
-  [Google Calendar](connectors/google-calendar.md#synchronized-access),
-  [Google Chat](connectors/google-chat.md#synchronized-access),
-  [Azure DevOps](connectors/azure-devops.md#synchronized-access),
-  [Bitbucket Cloud](connectors/bitbucket.md#synchronized-access),
-  [Guru](connectors/guru.md#synchronized-access),
-  [Miro](connectors/miro.md#synchronized-access),
-  [Zoom](connectors/zoom.md#synchronized-access),
-  [ServiceNow](connectors/servicenow.md#synchronized-access),
-  [Snowflake](connectors/snowflake.md#synchronized-access),
-  [Zendesk tickets](connectors/zendesk.md#synchronized-access),
-  [S3](connectors/s3.md#synchronized-access),
-  [SMB](connectors/smb.md#synchronized-access),
-  [Salesforce](connectors/salesforce.md#synchronized-access),
-  [Gmail](connectors/gmail.md#synchronized-access),
-  [Dynamics 365](connectors/dynamics-365.md#synchronized-access),
-  [Linear](connectors/linear.md#synchronized-access),
-  [monday.com](connectors/monday.md#synchronized-access)
-  and [YouTrack](connectors/youtrack.md#synchronized-access) report configured
-  readers who prove access to at least one matching document. The operator
-  binds each reader to their own credentials. A failed personal check excludes
-  that reader from a successful scan. [Confluence Cloud](connectors/confluence.md#page-permissions)
-  checks effective page access for configured accounts. Only users with
-  access to at least one matching page appear in its member snapshot.
-  [IMAP](connectors/imap.md#synchronized-access) requires a separate password
-  per reader for the same login and a complete read of matching revisions.
-  [HubSpot](connectors/hubspot.md#synchronized-access) requires both user-level
-  reads and record-level `VIEW`. An unavailable permission listing can revoke
-  all grants after two agreeing passes.
-  [Discourse](connectors/discourse.md#synchronized-access),
-  [MediaWiki](connectors/mediawiki.md#synchronized-access),
-  [RSS and Atom](connectors/rss.md#synchronized-access), [Web](connectors/web.md#synchronized-access) and
-  [Zendesk Help Center](connectors/zendesk.md#synchronized-access) grant only
-  the explicitly linked public principal for anonymously verified revisions.
-  [GitLab](connectors/gitlab.md#readers-and-visibility) grants matching revisions
-  to eligible members of a private project and excludes confidential and internal records.
-  [Discord](connectors/discord.md#synchronized-readers) checks guild membership,
-  channel visibility and history access for each configured user.
-  [Zulip](connectors/zulip.md#channel-membership) grants matching messages
-  to active human subscribers of unarchived channels with full history.
-  [Intercom](connectors/intercom.md#synchronized-access) grants only configured
-  profiles access to matching public article revisions. The application token
-  cannot establish a visitor's access to restricted content.
-  [Outline](connectors/outline.md#readers-and-visibility) uses the document's
-  user list. Only active readers of matching revisions appear as members.
-- `permissions = "fixed"`: every document gets the configured `readers`; the
-  connector makes no permission or member reads. `config check` warns that
-  the operator owns the over-sharing risk.
-
-Restricted parts of a document, such as a comment with its own audience, are
-separate records with their own readers. Public and link-only sharing,
-unknown identities and unsupported holder types grant nobody.
-
-## Score statistics
-
-The permission mask applies after Lance computes BM25 statistics over an
-index. For the indexed part of a namespace, the `lexical_score` of a hit
-(see [`scores`](http-api.md#returned-fields)) depends on the number of indexed
-records, their average length and the number of indexed records containing each
-query term, counted over every indexed record, including those the subject
-cannot read. A caller can therefore see a visible hit's score move when
-readable or unreadable records change. This reveals aggregate term statistics
-only, such as whether some indexed record holds a term: a result never carries
-the content or id of a record the subject cannot read, and the mask still decides
-which hits appear.
-
-Documents written after the last index build also enter these statistics. For
-an exact match or a phrase over one string attribute (the text of the documents,
-or the one `query_attributes` names) they all do, including those the subject
-cannot read. For a query over several attributes or over an array of strings
-only the documents that the subject may read and that meet its `filter` do, also
-those that a `contains` or `phrase` condition then leaves out. The indexed counts
-still apply to their scores.
-
-A query with [`query_fuzziness`](http-api.md#matching-tokens) scores each nearby word by
-the same statistics, and its nearby words are those of the whole index. Where more than
-50 words that the query can ask for are near a term, a word that only unreadable
-records hold can take one of the 50 places, and so decide whether another nearby word
-is found; a word the analyzer would change again takes none. Which readable hits such
-a query returns can therefore show whether a word occurs somewhere in the namespace,
-also in a record the subject cannot read, as the statistics above can. The mask still
-applies to every nearby word: a record the subject cannot read is no candidate, and no
-result carries its content or id.
-
-The time of a request depends on unreadable records too. The permissions and a `filter`
-are each answered by their own index, over every record, and then intersected, so a test
-of text (a prefix, a substring or a regular expression) can take longer the more
-unreadable records its index matches. The answer holds none of them.
+A personal or unverified address links nobody. A person who is inactive in the directory is
+refused over stdio and after signing in. An API key that they hold works until you
+[revoke it](http-users.md#revoke-a-key).
 
 ## Revocation
 
-The authorization gates themselves are described in
-[How fyrr works](architecture.md#authorization). What a deployment has to
-plan for:
+A right that ends at the source passes three steps before readers know:
 
-- The latest published content, permissions and identity have no age limit.
-  A reader that sees a newer content version can serve the previous one
-  only while current permissions allow it and it remains within the
-  [`writer.purge_window`](operations.md#reader-refresh).
-- While a connector, the directory provider or the writer is down, a revoked
-  grant keeps serving until a publication carries the revocation. A failed or
-  partial permission or member read publishes nothing: a permission read is
-  published whole, in one publication, however many envelopes it takes. A
-  broken connector is the operator's problem: retire its source (below) to
-  stop serving it.
-- The writer reports the age of the last successful permission and member read
-  per source in `fyrr writer status` (`source_reads`, null when no read ever
-  completed). [Alert on missing or stale reads](operations.md#alert-on-source-reads)
-  and an unavailable writer. A successful read can still await publication.
-  The reader never uses these timestamps.
-- A retired source (`fyrr writer source retire`) is denied by every reader
-  once it has read the serving head again. A namespace of connector sources
-  is never restored, so no restore brings back a revoked grant; a restore of
-  a write API namespace brings back the readers its documents had then.
-- A reader reads the serving head at every version check
-  (`reader.version_check_interval`, default and at most 30 s), `SIGHUP` and
-  `POST /admin/refresh`, and its requests check their grants against that
-  read. A published revocation, membership change, retired source or
-  deleted namespace therefore reaches a running reader with its next
-  version check, not with its next request, and at the latest two
-  intervals after it was published (60 s by default): while the reader
-  prepares a new version its checks pause, and a request then reads the
-  head itself once the held one is that old. `SIGHUP` and
-  `POST /admin/refresh` start a check at once. An HTTP JSON request with
-  `consistency: "strong"` starts one too and is answered only after it, so it
-  sees a revocation published before it arrived; if the check fails it
-  answers `503 storage_unavailable`. A reader that declares API keys refreshes
-  `api-keys.json` on the same schedule, on `SIGHUP` and `POST /admin/refresh`,
-  on a coalesced wakeup when the held copy goes stale, and on a
-  `consistency: "strong"` request from an admitted API key; a failed `strong`
-  read answers `503 storage_unavailable` without clearing an otherwise-young
-  held copy. The key set has no version number. If concurrent reads disagree,
-  the reader discards both sets and retries once. Until a fresh read succeeds,
-  all API keys are refused, including keys whose grants did not change.
-- A namespace opened by its request path that has served no request for one
-  check interval stops its version checks and any cache fill and makes no
-  storage request. Its next request reads the head first and is answered from
-  that read, or refused, never from the version the namespace held: a
-  revocation published while it slept reaches that answer, and one published
-  later reaches every answer by the same bound of two intervals.
+| Step | What happens | How long it takes |
+| --- | --- | --- |
+| 1. Read | The next permissions or members read of the source, or the next read of the directory, finds the change | Up to its interval. **There is no upper limit** while the source, the connector or the writer is down |
+| 2. Publish | The next commit publishes it | Up to `writer.commit.coalescing_timer` with `fyrr writer serve`, and the time of the commit |
+| 3. Notice | Each running reader sees it at its next version check | Up to `reader.version_check_interval`, at most 30 s. At the latest two intervals after the publication, 60 s by default |
+
+A change that you make in fyrr yourself, such as a retired source or a removed key, starts at
+step 2.
+
+**fyrr never ends a right because it is old.** The rights published last stay in force until
+newer ones replace them. A failed or partial read publishes nothing. So watch the reads:
+`fyrr writer status` shows the age of the last permissions and members read of each source
+(`source_reads`, null when none ever completed). Set up the
+[alerts on source reads](operations.md#alert-on-source-reads), and one for a writer that is
+down.
+
+### End access at once
+
+| Whose access must end | What to do |
+| --- | --- |
+| Everybody's, to one source | `fyrr writer source retire SOURCE_ID`. This is [final](blocked-sources.md#retiring-and-purging-sources). Deleting the source from the file does not end access |
+| One reader of a `fixed` source | Remove them from `readers` on every host that commits. Restart every running `fyrr writer serve`, then run `fyrr writer commit` |
+| One person, to a `sync` source | Take away their access at the source, then run `fyrr writer sync SOURCE_ID && fyrr writer commit`. If the sync fails, they keep the access |
+| One reader of a document from the write API | [Patch its `readers`](guides/permissions.md#3-grant-and-revoke) |
+| One person in a directory | Disable them there, then `fyrr writer sync --directory`. SCIM publishes the change when your provider pushes it. **Also revoke every API key they hold** |
+| An API key | Follow the steps under [Revoke a key](http-users.md#revoke-a-key) |
+| A person who runs their own reader over stdio | Take away their access to the bucket. fyrr cannot stop them, because they can read the bucket directly |
+
+**Always restart the writer after you edit the file,** before you run `fyrr writer commit`. A
+running `fyrr writer serve` reads the file only when it starts.
+
+Then let every reader check at once: send it `SIGHUP`, or call
+[`POST /admin/refresh`](http-users.md#http-boundary).
+
+**Example.** You disable somebody in Keycloak and do nothing else. With the defaults, fyrr
+reads Keycloak again within 15 minutes and publishes the change. All running readers know it
+at most 60 seconds later. While Keycloak cannot be read, the person keeps the access.
+
+### What a reader guarantees
+
+- **Rights are checked against the last version check**, not against storage at every request.
+  A published revocation, change of membership, retired source or deleted namespace reaches a
+  running reader with its next check.
+- **While a reader prepares a new version**, its checks pause. Once the version it knows is two
+  intervals old, a request reads the current one itself.
+- **The previous version of the documents** can still be served for a while, but only with the
+  current rights, and only within [`writer.purge_window`](operations.md#reader-refresh).
+- **`consistency: "strong"`** in an HTTP JSON request starts a check and waits for it. The
+  answer includes every revocation that was published before the request arrived. If the check
+  fails, the answer is `503 storage_unavailable`.
+- **A namespace that nobody uses** stops its checks after one interval. This concerns
+  namespaces that a request opened by its path. The next request reads the current version
+  first, so a revocation from the quiet time applies to it.
+- **A restore brings no revoked right back** in a namespace of sources, because such a
+  namespace is never restored. In a namespace of the write API, a restore brings back the
+  readers that its documents had then.
 
 ### Source polling
 
-Connectors reuse permission and membership snapshots read during a sync run,
-so a rights change at the source during that run may still leave old grants
-in its publication. Revocation takes effect after the next successful sync
-of that source that reads the changed rights and a commit publishes them.
-Members are published even while the permission reads of a source fail or its
-permissions wait: whoever joins one of its groups then also reads the documents
-that the group has lost since the last published permissions;
-Keycloak membership changes similarly need a successful directory pull and
-commit. A pull reads the memberships of up to 16 users at once, so a change
-that lands during a pull may reach a user only at the next pull: that user's
-reads can run up to 15 users ahead of user order. During a scheduled
-Keycloak read, the service can publish document writes with the previous
-directory in effect. A revocation waits for the write group already in
-progress when the read finishes. The service publishes the directory
-before starting another group. Sync intervals alone provide no end-to-end
-wall-clock bound.
+Rights are read at intervals, so a change during a read can be missed until the next one:
 
-## Canonical directory
+- **During a sync**, connectors reuse the people and rights they have already read. A right
+  that ends during the run can still be published. The next successful run corrects it.
+- **During a Keycloak read**, the same holds: a change can reach a person only with the next
+  read. The writer can go on publishing documents with the previous directory. It finishes the
+  group of writes in progress, then publishes the new directory before it starts another.
+- **New group members do not wait for permissions.** When the permissions of a source cannot be
+  read, new members of its groups are still published. They read what the group could read by
+  the last published rights, also documents that the group has lost since.
 
-`identity.directory.provider` selects where [canonical users](architecture.md#terms) and groups come
-from: `none`, a `snapshot` file, a `keycloak` realm, or `scim` pushes to the
-writer's SCIM 2.0 endpoint. Source users link to canonical users through
-explicit account links in the directory snapshot, or through an e-mail
-address that the source reports as verified and organization-managed in an
-approved domain (`verified_domains`). Personal or unverified addresses never
-link. An inactive canonical user is denied everywhere. The keys are in
-[identity](identity.md#identitydirectory).
+So the intervals alone do not give you a guaranteed time.
 
-### API keys
+## API keys
 
-An API key (`[[identity.api_keys]]`) holds the grants its operator declares
-in the file, as `identity.stdio_readers` does for the stdio subject, and
-nothing a directory says. The variable holds the secret and the configuration
-only names it; the writer publishes only a keyed hash of the secret and
-another of the key's name, so someone who can read the bucket learns the
-number of keys and nothing that lets them use one. A key holds roles
-(`read`, `write`, `list`, `admin`, default `read`) and may be limited to
-namespaces by name prefix; every route of the HTTP API names the role it needs
-and answers `403 forbidden` to a key without it. A key is as strong as its
-secret: anyone who holds it can search what its readers allow, so give each
-role its own and serve it over TLS. A write that deletes or patches by filter
-(`delete_where`, `patch_where` of the [write API](http-api.md#write-documents))
-ignores row permissions: it reaches every document of the namespace that the
-filter matches, so it needs the `admin` role besides `write` (`403 forbidden`
-otherwise), which also keeps a `write`-only key from learning attribute values
-through the bound on the number of matches. After the next identity publication,
-every reader refuses a removed key within two version checks. A reader that
-holds a usable head and identity answers an unknown or malformed key with
-`401`; when it cannot read the head or the identity, every caller gets
-`503`.
+- **What a key may do** is only what you declare for it: its [roles](identity.md#roles), its
+  `readers` and its `namespace_prefix`. A directory adds nothing. A route whose role the key
+  lacks answers `403 forbidden`.
+- **Storage never holds the secret**, only a keyed hash of it and of the key's name. Somebody
+  who reads the bucket learns how many keys exist, and nothing that lets them use one.
+- **A key is as strong as its secret.** Whoever holds it reads what its `readers` allow. Give
+  each role its own key, and serve HTTP only behind TLS.
+- **Changes by filter need `admin` besides `write`.** `delete_where` and `patch_where` of the
+  [write API](http-write.md#changes-by-filter) reach every document that the filter matches,
+  whoever may read it. With `write` alone, a key could also learn values of attributes: a
+  filter that matches over 10,000 documents is refused.
 
-The writer checks the key of a document write (`POST
-/v1/namespaces/{namespace}/documents`) and of `PATCH` and `DELETE
-/v1/namespaces/{namespace}` against the published key set, `api-keys.json` in
-the storage root, with a read that started after the request arrived: a key
-removed from the published set is refused, and a new one admitted, from the
-next request on. A bearer that is not shaped like an API key, or longer than
-the bearer bound, is answered `401` without a read. A check that reaches
-storage, of a known key or an unknown one, uses one `GET` of the key set: its
-own, or one it shares with the requests that arrived with it. The reads of a
-writer process
-run one at a time, and the requests that arrive during one share the next, so
-a caller without a valid key can keep the process reading the key set back to
-back, never more than one `GET` at a time, and a request waits for at most the
-rest of one read and one more. When the key set cannot be read, every such
-request is answered `503 unavailable`; a key set written under an older
-contract major answers `409 namespace_layout_old`. The writer listener is for
-callers that hold a key:
-a listener that is not on loopback needs TLS termination in front of it
-(`tls_terminated`, [writer settings](reader-writer.md#writermaintenance-writerserve)).
+**How soon a removed key stops,** after `fyrr writer keys`:
+
+| Where | When |
+| --- | --- |
+| Reader | At the latest two version checks later. At once after `SIGHUP`, `POST /admin/refresh`, or a request with `consistency: "strong"` from any key that the reader knows |
+| Routes of the writer | From the next request on. The writer reads the published keys anew for requests that arrive |
+
+**When the published keys cannot be read,** nobody gets in with a key:
+
+- **The reader** answers `503` while it has no copy, or one older than two intervals. If two
+  reads at the same time disagree, it drops both and reads once more. Until a read succeeds, it
+  refuses every key, also those that did not change. A failed `strong` read answers
+  `503 storage_unavailable` and keeps a copy that is still young enough.
+- **The writer** answers `503 unavailable`. Keys written in the format of an older major
+  version give `409 namespace_layout_old`.
+
+**What a caller without a valid key can cause.** The writer answers a bearer that does not look
+like a key, or is too long, with `401` and no storage request. For every other bearer it reads
+the published keys with one `GET`. It makes one such `GET` at a time, and requests that arrive
+meanwhile share the next one. So a caller without a valid key can keep one `GET` running, never
+more, and no request waits for more than two.
+
+The writer's [administration listener](reader-writer.md#the-administration-listener) needs TLS
+in front of it (`tls_terminated`) when it is not on loopback.
+
+## What a caller can infer
+
+No answer ever holds the text or the ID of a document that the caller may not read. Four
+effects can still hint that such documents exist.
+
+### Score statistics
+
+fyrr scores words with BM25. The statistics behind it count **every** indexed record: how many
+there are, how long they are on average, and how many contain each word of the query. The
+filter by rights applies after that.
+
+- **What this reveals:** the [`lexical_score`](http-search.md#returned-fields) of a visible hit
+  can move when other records change. From that, a caller can find out that some record holds a
+  word.
+- **New documents count too**, before the index holds them. Which ones depends on the query:
+  - Over one string attribute (the text, or the one that `query_attributes` names), all of them
+    count, readable or not.
+  - Over several attributes or a list of strings, only those count that the caller may read and
+    that match the `filter`, even if a `contains` or `phrase` condition then leaves them out.
+    The counts of the index still apply to their scores.
+
+### Similar words
+
+With [`query_fuzziness`](http-search.md#matching-tokens), fyrr also searches for words that are
+near a word of the query, at most 50 for each. It takes them from the index of the whole
+namespace. If there are more than 50, a word that only unreadable documents hold can take the
+place of another one. So a hit that is missing can show that a word occurs somewhere.
+
+### The time of a request
+
+The rights and a `filter` are each looked up over all records and then combined. A test of
+text (a prefix, a substring or a regular expression) takes longer the more records match
+it, readable or not.
+
+### Queries of others
+
+Readers share a cache of query vectors. A caller who sets a `deadline_ms` shorter than the
+embeddings service needs can see whether vector search took part. If it did, somebody searched
+for the same text before.
+
+## Encryption at rest
+
+**Without `storage.kms_key_id`**, fyrr sends no encryption header, and the default
+encryption of the bucket applies. **With it**, every object that fyrr writes to S3 asks
+for encryption under that KMS key (`aws:kms`): the data files, the manifests and fyrr's
+own control objects. One key serves every namespace under `storage.uri`. A `file://`
+directory takes no key.
+
+| Who | Permissions on the key |
+| --- | --- |
+| Writers | `kms:GenerateDataKey` and `kms:Decrypt` |
+| Readers | `kms:Decrypt` |
+
+- **A key that is disabled, scheduled for deletion or deleted makes its objects unreadable.**
+  Readers and writers fail with `storage_unavailable` until the key is enabled again. A deleted
+  key cannot be restored, and its objects are lost. Restore from a
+  [backup](backup.md#backup-and-copy) under another key.
+- **A new `kms_key_id` encrypts nothing again.** Older objects keep the key, or the bucket
+  default, that they were written with. Keep every earlier key enabled as long as an object
+  written under it exists.
+- **Rotating the material of one key** in AWS is safe. The key keeps its earlier material.
+- **A key in another account** needs its full ARN. An ID or alias is looked up in the caller's
+  account.
+- **Do not set encryption in the environment as well.** The S3 client also reads variables such
+  as `AWS_SERVER_SIDE_ENCRYPTION` and `AWS_SSE_KMS_KEY_ID`. Use `storage.kms_key_id`, and never
+  two different keys.
 
 ## Secrets and stored credentials
 
-- Configuration holds `{ env = "VAR" }` references only. Inline secrets,
-  including under secret-like keys in provider settings, are refused without
-  echoing the value; `config show` redacts secret fields.
-- Error messages, logs, cursors, telemetry and status output never carry
-  document text, titles, identities, e-mail addresses, query text or secret
-  values. `crates/fyrr/tests/privacy.rs` plants markers in all of these and
-  asserts that the CLI paths it drives do not print or write them.
-- Directory snapshots, membership batches, SCIM state and stored provider
-  credentials are encrypted with AES-256-GCM under `identity.encryption_key`.
-  This covers those writer inputs only, not published content.
-- `fyrr writer credential --name NAME --from-env VARIABLE` stores a
-  credential encrypted. A provider credential is decrypted only in the
-  isolated worker, into the provider's environment; a directory or writer
-  administration credential mapped to a stored one is decrypted by the
-  writer process. Readers never load stored credentials.
+- **The configuration holds no secrets**, only `{ env = "VAR" }`
+  [references](configuration.md#secrets). fyrr refuses a secret in the file without repeating
+  it, and `fyrr config show` hides secret fields.
+- **Output holds no private data.** Errors, logs, cursors, telemetry and status never carry the
+  text or title of a document, a person, an e-mail address, a query or a secret.
+- **Encrypted in storage**, with AES-256-GCM under `identity.encryption_key`: directory
+  snapshots, membership lists, the SCIM state and stored credentials. Published documents are
+  not encrypted by fyrr.
+- **A stored credential** is one that you save with
+  [`fyrr writer credential`](cli.md#store-a-credential) instead of setting a variable. One
+  for a connector is decrypted only in the connector's worker. One for the directory or
+  for the administration of the writer is decrypted by the writer. Readers never load
+  them.
 
 ## Worker isolation
 
-No Python runs in the `fyrr` executable. Provider code runs in a Python
-host process that a `fyrr writer __worker` child process starts, one host per
-sync kind of a source. A source's worker discovers its provider in the host
-that then runs its first kind; a command's discovery of the installed
-providers uses workers of its own. The host stays
-in the worker's process group, so the worker's timeout kills it and every
-descendant. Each of the two processes has the memory limit
-(`writer.worker_memory_max_bytes`, applied per process), no core dumps and no
-inherited stdin, stdout or stderr. They talk over a private socket. Provider
-code is trusted (above): the checks below keep a faulty provider from taking
-the worker down or being mistaken for a valid batch, and are not a sandbox.
+Connectors are Python code, and `fyrr` itself runs none of it. For each source it starts a
+worker, and under the worker one Python process for each kind of sync. The isolation keeps a
+faulty connector from harming the writer. **It is not a sandbox**: a connector runs as the
+writer's user and can read whatever that user can read.
 
-What the worker checks about what the host sends:
+- **Limits.** The worker and the Python process each have the memory limit
+  `writer.worker_memory_max_bytes`. They write no core dumps, and inherit no stdin, stdout or
+  stderr.
+- **Timeout.** It kills the Python process and everything that this started.
+- **A failure stays with its source.** This holds for a crash or a lack of memory
+  (`the provider failed`), for a hang, and for data that fyrr refuses.
+- **Data is checked before it is used.** The length of every message is limited before fyrr
+  allocates memory for it. A batch of documents must match the expected schema and the limits
+  exactly. Anything else is refused as a whole.
+- **Messages are fixed codes.** You never see the text of a Python exception or a value
+  that the connector chose. Two exceptions: a version made of numbers and a few fixed
+  suffixes, and in `fyrr config check` the name of a field that the connector's schema
+  requires.
+- **The end of a run.** The connector's generator is closed, so that its `finally` blocks
+  run. The process is killed five seconds later, or at once when the conversation with it
+  is out of step.
 
-- Every frame's length is bounded before anything is allocated for it.
-- An Arrow stream is inspected before it is decoded: one schema message that
-  is the contract's (only nullable additions) and one uncompressed record
-  batch, no dictionary batches, with the declared row count and buffer ranges
-  within the limits. The schema carries no metadata beyond the contract's two
-  entries and no field metadata. Its fields, at every nesting level, are
-  counted against the contract's own plus a small allowance of added fields
-  before it is converted, because a flatbuffer can share offsets, so a small
-  message can describe a far larger tree.
-- Inspection, schema conversion and decoding run under one panic guard: a
-  stream that makes any of them panic is a refused batch, with the same closed
-  diagnostic as any other. The panic message goes to the worker's stderr,
-  which is `/dev/null`.
-- A malformed, oversized or out-of-order frame, a host that exits early and
-  a host that hangs all end in fixed diagnostic codes, never Python
-  exception text, and none carries a value the host chose except a version
-  built from numbers and a few fixed suffixes and, in `fyrr config check`,
-  the name of a field a provider's schema requires when it is a plain
-  identifier. A crash or exhausted memory limit
-  of the host (`the provider failed`) and a hang (the worker's timeout)
-  fail only that source.
+### Which variables a connector sees
 
-When a host's conversation ends, the worker shuts its side of the socket
-down. The host then closes the provider's generator, so its `finally` blocks
-run, and exits; it is killed five seconds after the shutdown, or at once when
-the conversation was out of step.
+| Variables of the writer | Does the connector see them? |
+| --- | --- |
+| `PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`, `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY` in capital or small letters | Yes |
+| **Every name that starts with `LC_` or `PYTHON`** | Yes, every connector, whatever they hold. Never call a secret `PYTHON_SERVICE_KEY` or `LC_SERVICE_KEY` |
+| Those that its own source references in `settings` or `scope` | Yes |
+| `FYRR_WORKER_RESULT`, `FYRR_WORKER_MEMORY`, `FYRR_WRITER_EMBEDDING_CAP` | Never |
+| All others: the two `identity` keys, credentials for storage, embeddings and the reranker, `AWS_*`, and what other sources reference | Only if its own source references them |
 
-What the host guarantees about itself: the interpreter starts without site
-code, and a bootstrap that uses only built-in modules moves the protocol
-socket (its stdin) to a close-on-exec descriptor, points stdin at `/dev/null`
-and closes every other inherited descriptor, before `.pth` files,
-`sitecustomize` or any provider import run. A process that provider code
-forks closes the socket too, site code included. Start-up code can see the
-socket as an open descriptor that no child inherits.
-
-The host starts with an environment built from an allow-list, not with the
-worker's. A variable of the worker reaches the host when its name is on the
-list or when the host's own source references it in `settings` or `scope`.
-The list: `PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`, `VIRTUAL_ENV`,
-`LD_LIBRARY_PATH`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `ALL_PROXY` in
-both cases, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`,
-`CURL_CA_BUNDLE`, and every name starting with `LC_` or `PYTHON`. The two
-prefixes match by name alone: a variable such as `PYTHON_SERVICE_KEY` or
-`LC_SERVICE_KEY` reaches every host, discovery hosts included, whatever it
-holds. The one exception is a sync host whose source references a stored
-credential of that name: it starts without the worker's value and receives
-the stored one after the handshake. Give the deployment's secrets names
-outside the list. The worker's own variables (`FYRR_WORKER_RESULT`, `FYRR_WORKER_MEMORY`,
-`FYRR_WRITER_EMBEDDING_CAP`) never reach a host. Everything else stays out,
-among it the deployment's keys (`identity.encryption_key`,
-`identity.hashing_key`), the storage, embedding and rerank credentials,
-`AWS_*` and another source's references, unless the source references them
-itself.
-
-Variables that libraries read on their own no longer reach a provider unless
-its source references them in a field of the provider's schema, among them
-`GOOGLE_APPLICATION_CREDENTIALS`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
-`AWS_ROLE_ARN`, `AWS_REGION`, `KRB5*`, `OPENSSL_CONF`, `NETRC` and
-`XDG_CACHE_HOME`. Installing provider wheels when the container starts
-(`FYRR_PROVIDER_WHEELS`, `docker/fyrr-entrypoint`) runs `pip` before `fyrr`,
-with the container's whole environment, so the start-up files of wheels
-already installed run with it too.
-
-Stored credentials a source references are sent to the host after it starts
-and set in its environment before the SDK imports any provider code; they
-are not in its initial environment, even under a name on the allow-list.
-`fyrr-core` owns the name rule (`config check`
-refuses a referenced stored credential named `PATH`, `VIRTUAL_ENV`,
-`PYTHON*` or `LD_*`, or over 256 bytes, naming the key); the worker checks the
-names and the values, which only it can know, once before it starts the host,
-and the host checks the message again before it sets any of it.
-
-The [deployment guide](deployment.md#topology) covers reader hosts; the
-[reader settings](reader-writer.md#reader) specify mirror ownership and modes.
+- **Libraries that read variables on their own** find nothing unless the source references
+  the variable in a field of the connector's schema. This concerns
+  `GOOGLE_APPLICATION_CREDENTIALS`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`,
+  `AWS_REGION`, `KRB5*`, `OPENSSL_CONF`, `NETRC` and `XDG_CACHE_HOME`, among others.
+- **Stored credentials** arrive after the process has started, and are set before any
+  connector code is imported. They are not in its initial environment. If the writer has a
+  variable of the same name, the connector gets the stored value.
+- **Refused names.** `config check` refuses a stored credential named `PATH`, `VIRTUAL_ENV`,
+  `PYTHON*` or `LD_*`, or one with a name over 256 bytes.
+- **Wheels that are installed when the container starts** (`FYRR_PROVIDER_WHEELS`): `pip`
+  runs before `fyrr`, with the whole environment of the container. So do the start-up
+  files of wheels that are installed already.
 
 ### Private local directories
 
-Every local directory that holds data only fyrr may read passes one check
-before use: it is a directory, not a symlink, owned by the process's effective
-user ID (which owns every file the process creates) and with no group or other
-permission bits. A missing one is created with mode 0700. A writer scratch
-directory must also give its owner read, write and search. The configured
-`embedding.local_cache` is checked before anything is created in it. A
-process whose effective user ID is not the owner of existing data (for
-example one run as root over a user's local storage root) is refused too: run
-it as the owner of the data, or change the owner before restarting. A
-directory that fails the check is refused with the code of its caller:
+fyrr checks every local directory that holds private data before it uses it. The directory must
 
-| Directory | Code |
+- be a real directory, not a symlink,
+- belong to the user that the process runs as, and
+- give no permission to group or others.
+
+fyrr creates a missing one with mode 0700. A process that runs as another user is refused, also
+as root: run it as the owner of the data, or change the owner first.
+
+| Directory | Code when it is refused |
 | --- | --- |
-| Local storage root and its staging directory | `storage_unavailable` |
-| Reader mirror, whenever a namespace opens it, and the directory above it, when the reader starts | `storage_unavailable` |
-| Writer scratch `fyrr-writer-<uid>` in `TMPDIR`, else beside the mirror, and its command directories | `scratch_unavailable` |
-| Writer `embedding.local_cache` and each per-source directory in it | `embedding_local_cache_configuration_invalid` |
+| Local storage and its staging directory | `storage_unavailable` |
+| The reader's mirror, and the directory above it when the reader starts | `storage_unavailable` |
+| The writer's working space `fyrr-writer-<uid>` in `TMPDIR`, else beside the mirror. Its owner needs read, write and search permission | `scratch_unavailable` |
+| `embedding.local_cache`, and the directory of each source in it | `embedding_local_cache_configuration_invalid` |
 
 ## HTTP boundary
 
-See [HTTP boundary](http-users.md#http-boundary) for host and origin checks,
-request limits, readiness and administration, and [tokens](http-users.md#tokens)
-for access-token validation.
-
-A caller can still infer shared query-embedding cache membership by choosing
-a `deadline_ms` shorter than provider latency and observing whether dense
-retrieval degrades.
-
-
-Opt-in [object-store diagnostics](operations.md#object-store-diagnostics) write
-only method names, hashed keys, numeric transport facts and fixed error codes to
-an operator-owned private file. They never format backend errors or record bodies,
-headers or credentials. Treat key hashes and operational timing as restricted
-operator metadata and configure log retention accordingly.
+[HTTP login and users](http-users.md#http-boundary) lists the checks of host and origin,
+the limits of a request, readiness and administration, and the [rules for
+tokens](http-users.md#tokens).

@@ -1,31 +1,24 @@
 # PostgreSQL connector
 
-Each source streams one table or view from a trusted PostgreSQL server.
-It reads a row key and an explicit list of columns in one read-only
-`SELECT`. Use a view to select rows or format values. The connector
-does not accept SQL or a connection string.
+> **In short**
+>
+> - **Reads** the columns you select from one table or view. Each row is a document.
+> - **Leaves out** every other column. It accepts no SQL of your own: use a view to
+>   choose rows or to format values.
+> - **Needs** a login role that may only read, over TLS.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
 ## Setup
 
-1. Install the `postgresql` extra as described in
-   [shared configuration](README.md#shared-configuration).
-2. Give a dedicated login role `CONNECT` on the database, `USAGE` on
-   the schema and `SELECT` only on the key and selected columns. Review
-   which rows the role can see through the table or view. Set
-   `FYRR_POSTGRESQL_PASSWORD` in the writer's environment.
-3. Configure [libpq certificate verification](https://www.postgresql.org/docs/current/libpq-ssl.html)
-   on the writer. PostgreSQL must present a certificate trusted by libpq
-   that matches the host name or IP address, even on loopback. Install
-   the trusted CA certificates in `$HOME/.postgresql/root.crt` for the
-   writer account. The writer does not pass `PGSSLROOTCERT` from its
-   environment to the connector. Use SCRAM-SHA-256 or password
-   authentication over TLS. The connector disables client certificates and
-   refuses passwordless logins.
-4. Choose `fixed` readers who may see all selected data, including row
-   keys. PostgreSQL grants and row-level policies apply to the connector
-   role. They do not update fixed grants.
-
-## Configuration
+1. Create a login role for fyrr. Grant it `CONNECT` on the database, `USAGE` on the
+   schema, and `SELECT` on nothing but the key and the columns you select. Put its
+   password into `FYRR_POSTGRESQL_PASSWORD` in the writer's environment.
+2. Turn on TLS at the server, with a certificate for its host name. Put the CA
+   certificate into `$HOME/.postgresql/root.crt` of the account that runs the writer.
+   The connection is refused without
+   [certificate verification](https://www.postgresql.org/docs/current/libpq-ssl.html),
+   even on the same machine.
+3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -48,37 +41,41 @@ key = "id"
 columns = ["title", "body"]
 ```
 
-The port defaults to 5432. Use exact, case-sensitive identifiers of up to
-63 ASCII letters, digits or underscores, starting with a letter or
-underscore. Choose a unique, stable, non-null key, typically a primary key.
-List 1 to 64 distinct columns excluding the key. Database and login names
-allow up to 63 ASCII letters, digits, underscores, dots, hyphens and
-`@` signs, starting with a letter, digit or underscore.
+- **`table`** is a table or a view.
+- **`key`** is a unique column that is never empty and never changes, usually the
+  primary key. Readers see it in the document's ID.
+- **`columns`** holds 1 to 64 columns without the key. The first one is the title.
+- **Names** of the schema, the table and the columns have up to 63 ASCII letters, digits or
+  underscores, and do not start with a digit. Upper and lower case matter.
 
-## Documents and deletions
+The connector uses a password over TLS. The server must ask for it with `scram-sha-256` or
+`password`: a login with `md5` fails. The connector does not use client certificates, and it
+ignores `PGSSLROOTCERT`.
 
-Each `postgresql-row` has the root ID
-`postgresql:<schema>.<table>:<percent-encoded-key>`. The source URI
-is a URN including the source ID and root ID. A changed key creates a new
-identity. PostgreSQL casts each selected value to text, using UTC for
-timestamps with time zones. The first value is the title, with the key as
-fallback. Remaining non-null values appear in column order with labels.
+## Documents
 
-Each scan allows 60 seconds for the
-statement and 100,000 rows. A projected text array larger than 16 MiB,
-an empty, blank, null or duplicate key, or a root ID exceeding 512 bytes
-fails the scan. Normal document size limits still apply. Use a narrower
-view if these limits are exceeded. Losing access to the relation fails
-the scan. Rows hidden by a policy or view filter can be removed after two
-complete scans without them. Previously published data remains readable until changes
-are committed.
+Each row is one document with the ID `postgresql:<schema>.<table>:<key>`. The title is the
+value of the first column, or the key when it is empty. Every other column that has a value
+gives a line `name: value`. Times are in UTC.
+
+| Field | Value |
+| --- | --- |
+| `source_type` | `postgresql-row` |
+| `project` | `<schema>.<table>` |
+
+A row has no web address, so its link is `urn:fyrr:<source>:<document>`. A row with a new
+key is a new document.
+
+## Limits
+
+- One scan reads up to 100,000 rows and may take at most 60 seconds.
+- A row over 16 MiB, a key that is empty or repeated, or a document ID over 512 bytes fails
+  the scan. Special characters in a key count for more, because the ID holds them
+  percent-encoded.
 
 ## Synchronized access
 
-Set `permissions = "sync"`, remove `readers` and configure
-[identity and intervals](README.md#shared-configuration). Keep the service
-account. Add up to 64 reader profiles with distinct, stable IDs. Give each
-account its own login, environment variable and password.
+First [set up `sync`](access.md#set-it-up). Each person needs a login role of their own:
 
 ```toml
 [[sources.settings.profiles]]
@@ -87,22 +84,10 @@ username = "alice_reader"
 password = { env = "FYRR_POSTGRESQL_ALICE_PASSWORD" }
 ```
 
-Verify who owns the login before linking `usr:profile:postgres-handbook:alice`
-to Alice in the directory. Test the projection under each role. Superusers,
-table owners, roles with `BYPASSRLS` and views running with owner rights
-can bypass row policies.
+[Connect](access.md#connect-accounts-to-people) `usr:profile:postgres-handbook:alice` to
+Alice.
 
-With profiles configured, permission and member runs read the projection
-twice as the service account and each available reader. Each query has
-its own snapshot. Both passes must agree on grants. A reader gets only
-rows whose indexed text and metadata match both the service account's
-view and the stored revision. Masking a body field can hide the entire
-row. Losing access to a selected column can fail the entire reader query.
-Only readers with a matching row appear as members.
-
-A missing password or failed personal query excludes that reader from
-the pass, including rows returned before an error. Empty profiles grant
-nothing. A successful permission sync and commit can revoke access before
-content deletion. Changed content needs fresh proof. A failed service
-query, reused passwords or inconsistent grants can stop a run and leave
-previous grants in effect.
+- A person finds a row only when they see the same values in all selected columns. A masked
+  value hides the whole row from them, and a column they may not read hides all rows.
+- **Try the query under each role first.** Superusers, owners of the table, roles with
+  `BYPASSRLS` and views that run with their owner's rights are not bound by row policies.
