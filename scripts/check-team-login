@@ -8,11 +8,10 @@ FYRR_HOST=localhost SSO_HOST=sso.localhost COMPANY_DOMAIN=example.test IDP=googl
 # The released binaries use public roots. Only in this test, share Keycloak's
 # loopback for the directory and JWKS. Sign in and search through Caddy.
 sed -i 's/^IDP_CLIENT_ID=$/IDP_CLIENT_ID=local/;s/^IDP_CLIENT_SECRET=$/IDP_CLIENT_SECRET=local/;s/keycloak.yaml$/keycloak.yaml:local.yaml/' .env
-echo FYRR_PORT=19443 >> .env
+# Bind only to loopback without relying on Compose 2.24.4's !override.
+echo FYRR_PORT=127.0.0.1:19443 >> .env
 cat > local.yaml <<'YAML'
 services:
-  caddy:
-    ports: !override ["127.0.0.1:19443:443"]
   keycloak:
     environment:
       KC_HOSTNAME: https://sso.localhost:19443
@@ -21,10 +20,15 @@ services:
       local:
       proxy:
         aliases: [reader]
-  writer: &local
+  # Compose v2 ignores !reset inherited through a YAML alias.
+  writer:
     networks: !reset []
     network_mode: service:keycloak
-  reader: *local
+  reader:
+    networks: !reset []
+    network_mode: service:keycloak
+    environment:
+      PUBLIC_URL: https://localhost:19443/mcp
 YAML
 sed -i '/^endpoint = "https:/c endpoint = "http://127.0.0.1:8180"\nissuer = "https://sso.localhost:19443/realms/team"' fyrr.toml
 echo 'jwks_url = "http://127.0.0.1:8180/realms/team/protocol/openid-connect/certs"' >> fyrr.toml
