@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Assembles versioned release artifacts locally, from the same steps the
-# repository already uses: the pinned release builds of both binaries
-# and the connector SDK wheel
-# (docker/Dockerfile builds it the same way), and the two images as
+# repository already uses: the pinned release builds of both binaries,
+# the clients and the connector SDK, and the two images as
 # scripts/images builds and tests them. This script uploads, pushes and tags
 # nothing; on a `v*` tag, .github/workflows/release.yml runs CI and then
 # publishes this script's output.
@@ -10,20 +9,21 @@
 # Both binaries are compiled once (scripts/lib.sh release_binaries) and the
 # images package those files. Both must run with glibc 2.34.
 #
-#   scripts/release [--version V] [--out DIR] [--binaries DIR] [--no-images]
+#   scripts/release [--version V] [--out DIR] [--binaries DIR] [--no-images] [--no-packages]
 #
 # --version V        artifact version (default: `git describe --tags --always`;
 #                    a dirty tree is refused)
 # --out DIR          output directory (default: target/release-artifacts)
 # --binaries DIR     assemble from DIR/fyrr and DIR/fyrr-reader instead of
 #                    compiling, for binaries built elsewhere from this commit
+# --no-packages      another platform supplies the clients and SDK to release-combine
 # --no-images        skip the images (their row in manifest.txt is then n/e)
 #                    and the preflight's Docker checks (scripts/doctor --local,
 #                    which only warns about cargo-deny); compiling the binaries
 #                    on the host still requires the pinned mbx
 #
 # Output: DIR/fyrr-V/ with LICENSE and NOTICE, the full and reader-only
-# binaries, the SDK wheel, the generated schemas and MCP fixtures (with
+# binaries, the clients and SDK, the generated schemas and MCP fixtures (with
 # LICENSE and NOTICE), the OpenAPI description (fyrr-openapi-V.json), the image
 # archives, manifest.txt and SHA256SUMS. The new directory is assembled and
 # verified beside the old one and replaces it only when complete, so a failed
@@ -37,6 +37,7 @@ cd "$ROOT"
 VERSION=""
 OUT="$ROOT/target/release-artifacts"
 IMAGES=1
+PACKAGES=1
 readonly GLIBC_MAX=2.34
 SUPPLIED=""
 while (($#)); do
@@ -48,8 +49,9 @@ while (($#)); do
       SUPPLIED="$(realpath -- "$2")"
       shift 2
       ;;
+    --no-packages) PACKAGES=0; shift ;;
     --no-images) IMAGES=0; shift ;;
-    *) die "unknown argument $1 (use --version V, --out DIR, --binaries DIR, --no-images)" ;;
+    *) die "unknown argument $1 (use --version V, --out DIR, --binaries DIR, --no-images, --no-packages)" ;;
   esac
 done
 
@@ -176,14 +178,23 @@ if grep -qi 'libpython' <<<"$full_runtime"; then die "the full binary needs libp
 env -i "$DIR/fyrr-$VERSION-$PLATFORM" --version | grep -q 'full build' || die "the full binary does not report the full build"
 "$DIR/fyrr-reader-$VERSION-$PLATFORM" --version | grep -q 'reader-only build' || die "the reader binary does not report the reader-only build"
 
-# --- the connector SDK wheel ------------------------------------------------
-log "building the connector SDK wheel"
-rm -rf "$DIR/wheel-build"
-uv build --wheel --quiet --out-dir "$DIR/wheel-build" "$ROOT/connectors"
-wheel="$(ls "$DIR"/wheel-build/fyrr_connectors-*.whl)"
-mv "$wheel" "$DIR/"
-rm -rf "$DIR/wheel-build"
-wheel="$DIR/$(basename "$wheel")"
+# --- platform-independent packages ------------------------------------------
+if ((PACKAGES)); then
+  log "building the clients and connector SDK"
+  packages="$STAGING/packages"
+  uv build --quiet --out-dir "$packages" "$ROOT/connectors"
+  uv build --quiet --out-dir "$packages" "$ROOT/clients/python"
+  # A clean build excludes stale JavaScript in a developer's dist/.
+  (
+    mkdir "$STAGING/typescript"
+    cp -R clients/typescript/{src,*.json,LICENSE,README.md} "$STAGING/typescript/"
+    cd "$STAGING/typescript"
+    npm ci --ignore-scripts --no-audit
+    npm run build
+    npm pack --pack-destination "$packages" --ignore-scripts
+  )
+  mv "$packages"/fyrr_{connectors,client}-*.{whl,tar.gz} "$packages"/fyrr-client-*.tgz "$DIR/"
+fi
 
 # --- license and contracts --------------------------------------------------
 cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$DIR/"
@@ -221,7 +232,9 @@ fi
   echo "$reader_runtime"
   echo "built_at $(date -u +%FT%TZ)"
   echo "rustc $(rustc --version)"
-  echo "sdk $(basename "$wheel")"
+  if ((PACKAGES)); then
+    echo "sdk $(basename "$DIR"/fyrr_connectors-*.whl)"
+  fi
   echo "$image_row"
   if [[ -n "$image_tag" ]]; then
     echo "image_tag $image_tag"

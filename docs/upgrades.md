@@ -19,6 +19,7 @@
 | Move to a release with a new major | [Upgrade across a major](#upgrade-across-a-major) |
 | Change the embedding model, the analyzer or another fixed setting | [Settings that need a fresh namespace](#settings-that-need-a-fresh-namespace) |
 | Understand an error code | [Refusal codes](#refusal-codes) |
+| Match a client or connector SDK to your release | [Client and SDK versions](#client-and-sdk-versions) |
 | Know what stays stable | [Compatibility](#compatibility) |
 
 ## Upgrades
@@ -232,6 +233,19 @@ The [CLI reference](cli.md#namespace-deletion-failures) lists the other codes.
 
 From v0.2.0 on, fyrr promises compatibility for what you build on and for what readers
 serve. Stored data of v0.1.x is not covered: recreate it.
+
+### Client and SDK versions
+
+Use the clients with a reader and the connector SDK with a writer. The packages
+have their own versions.
+
+| fyrr | [Python `fyrr-client`](../clients/python/README.md) | [TypeScript `fyrr-client`](../clients/typescript/README.md) | `fyrr-connectors` |
+| --- | --- | --- | --- |
+| 0.2.0 and 0.2.1 | 0.1.0 from the matching checkout | 0.1.0 from the matching checkout | 0.1.4 from the matching release |
+| 0.3.0 (planned) | 0.1.0 | 0.1.0 | 0.1.5 |
+
+The client downloads need v0.3.0. For 0.2, [install the SDK wheel](deployment.md#install-the-connectors)
+from the same GitHub release as the writer. SDK 0.1.0 does not work with the writers listed here.
 
 ### What is promised
 

@@ -1,10 +1,10 @@
 # Release: on a `v*` tag, runs ci.yml (`scripts/ci`, full tier) and, only if
 # it passes, builds the artifacts of every platform with scripts/release (both
-# binaries, the connector SDK wheel, the contracts and both images), joins
+# binaries, contracts and images, plus the SDK and clients on x86_64), joins
 # them with scripts/release-combine (manifest.txt and SHA256SUMS over all of
 # them), uploads them to a draft, pushes both images to GHCR as multi-arch
-# manifests, then publishes the release. The tag must match the workspace
-# version in Cargo.toml.
+# manifests, then publishes the release. Registry uploads follow in separate jobs.
+# The tag must match the workspace version in Cargo.toml.
 #
 # Fat LTO is linked once per binary and platform, in the build jobs and
 # nowhere else: CI builds debug artifacts only, and the images package the
@@ -131,15 +131,23 @@ jobs:
           version: ${{ steps.mbx.outputs.version }}
           backend: github
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.platform == 'linux-x86_64'
+        with:
+          node-version-file: clients/typescript/.node-version
+          package-manager-cache: false
+
       - name: scripts/release
         env:
           CC: gcc-12
           CXX: g++-12
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          args=()
+          [[ "$(uname -m)" == x86_64 ]] || args+=(--no-packages)
           mkdir -p target/release-logs
           /usr/bin/time -v -o target/release-logs/release.time \
-            scripts/release --version "$VERSION" --out dist
+            scripts/release --version "$VERSION" --out dist "${args[@]}"
           grep -E 'Elapsed|Maximum resident' target/release-logs/release.time
 
       - name: Check release binaries in supported runtime images
@@ -302,3 +310,79 @@ jobs:
             docker buildx imagetools create --tag "$registry/$image:$version" "${pushed[@]}"
           done
           gh release edit "$TAG" --draft=false
+
+  registries:
+    name: publish ${{ matrix.package }}
+    needs: publish
+    if: github.event_name == 'push' && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [clients/python, connectors, clients/typescript]
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.package == 'clients/typescript'
+        with:
+          node-version-file: clients/typescript/.node-version
+          package-manager-cache: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.package != 'clients/typescript'
+        with:
+          enable-cache: false
+
+      # A rerun can build different bytes. Always take the published release's files.
+      - name: Download packages from the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --dir packages --pattern SHA256SUMS \
+            --pattern '*.whl' --pattern 'fyrr_*.tar.gz' --pattern '*.tgz'
+
+      - name: Publish the verified package
+        env:
+          PACKAGE: ${{ matrix.package }}
+        shell: bash
+        run: |
+          if [[ "$PACKAGE" == clients/typescript ]]; then
+            version="$(jq -er .version "$PACKAGE/package.json")"
+            files=("fyrr-client-$version.tgz")
+          else
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$PACKAGE/pyproject.toml")"
+            name=fyrr_connectors
+            [[ "$PACKAGE" != clients/python ]] || name=fyrr_client
+            files=("$name-$version.tar.gz" "$name-$version-py3-none-any.whl")
+          fi
+          cd packages
+          for file in "${files[@]}"; do
+            sum="$(sha256sum -- "$file")"
+            grep -Fxq "$sum" SHA256SUMS || { echo "Checksum mismatch for $file" >&2; exit 1; }
+          done
+          if [[ "$PACKAGE" != clients/typescript ]]; then
+            uv publish --trusted-publishing always --check-url https://pypi.org/simple "${files[@]}"
+            exit 0
+          fi
+
+          status="$(curl -sS --output metadata.json --write-out '%{http_code}' \
+            "https://registry.npmjs.org/fyrr-client/$version")"
+          case "$status" in
+            404) npm publish "${files[0]}" --ignore-scripts --access public ;;
+            200)
+              digest="$(openssl dgst -sha512 -binary "${files[0]}" | openssl base64 -A)"
+              if [[ "$(jq -er .dist.integrity metadata.json)" != "sha512-$digest" ]]; then
+                echo "npm already has different bytes for fyrr-client@$version" >&2
+                exit 1
+              fi
+              echo "Identical fyrr-client@$version already on npm" ;;
+            *) echo "npm version lookup failed (HTTP $status)" >&2; exit 1 ;;
+          esac

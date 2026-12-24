@@ -10,7 +10,7 @@ versions are `major.minor` and must equal the Rust contracts (`schemas/*.json`,
 import re
 
 #: The SDK version; equals the `fyrr-connectors` distribution version.
-SDK_VERSION = "0.1.4"
+SDK_VERSION = "0.1.5"
 #: The connector contract (batches, cursors, Arrow document changes).
 CONNECTOR_CONTRACT_VERSION = "1.4"
 #: The provider metadata contract (`schemas/connector-provider.schema.json`).

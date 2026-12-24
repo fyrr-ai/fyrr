@@ -597,6 +597,22 @@ platform's manifest. Bare binaries use the host ABI; their measured runtime
 requirements are recorded in the same manifest (see
 [downloadable binaries](docs/deployment.md#downloadable-binaries)).
 
+The x86_64 job also builds the Python client and SDK (source archives and
+wheels) and the TypeScript client (npm tarball). For a local build, use
+the Node.js version in `clients/typescript/.node-version`. Pass
+`--no-packages` to `scripts/release` on every other platform.
+Before tagging, check the [package versions](docs/upgrades.md#client-and-sdk-versions).
+Bump the version of each changed package and update its lockfiles. For
+the SDK, also update `connectors/src/fyrr_connectors/versions.py`.
+
+Configure trusted publishing for `fyrr-ai/fyrr`, workflow `release.yml`,
+on PyPI for `fyrr-client` and `fyrr-connectors` and on npm for `fyrr-client`.
+After GitHub publishes the release, each package job downloads the release
+files, verifies their SHA-256 checksums and uses OIDC to publish them.
+If an upload fails, rerun the failed job. It skips files with identical
+contents. If the registry already has different bytes for that version,
+cut a new release with a new package version.
+
 The build jobs need more memory than GitHub's free runners have: a fat-LTO
 link peaks above 12 GB. They run on Blacksmith runners by default
 (`blacksmith-16vcpu-ubuntu-2204` and `blacksmith-16vcpu-ubuntu-2204-arm`),
