@@ -293,6 +293,32 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     assert_eq!(success(&live, &["writer", "verify"])["verified"], true);
     visible(&live);
 
+    // The identity and the policy its head names are part of a whole copy:
+    // without one, or with a damaged one, neither verify nor a copy of it passes.
+    let head = served(&live).0;
+    let onward = elsewhere(&config, "onward", None);
+    for named in ["identity", "policy"] {
+        let object = stopped.join(head[named]["object"].as_str().unwrap());
+        let whole = std::fs::read(&object).unwrap();
+        // Written in place, so that the file stays private.
+        std::fs::write(&object, [&whole[..], b"\n"].concat()).unwrap();
+        refused(
+            &run(&live, &["writer", "verify"]),
+            "authorization_unavailable",
+        );
+        std::fs::write(&object, whole).unwrap();
+        let aside = object.with_extension("aside");
+        std::fs::rename(&object, &aside).unwrap();
+        refused(
+            &run(&live, &["writer", "verify"]),
+            "authorization_unavailable",
+        );
+        let missing = copy(&live, &onward);
+        assert!(!missing.status.success(), "{}", report(&missing));
+        std::fs::rename(&aside, &object).unwrap();
+    }
+    assert_eq!(success(&live, &["writer", "verify"])["verified"], true);
+
     // A destination with another hashing key could not read the rows: refused,
     // and nothing is written there.
     let other = elsewhere(&config, "other", Some("FYRR_TEST_OTHER_KEY"));
@@ -1521,10 +1547,8 @@ async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_lo
     // bob, a subject only the carried members knew, is no subject of it.
     assert_eq!(fetch(&to, "incremental", "a"), json!([]), "closed");
     assert_eq!(fetch(&to, "incremental", "b"), json!([]), "closed");
-    refused(
-        &run(&to_bob, &["reader", "search", "fixture query"]),
-        "authorization_unavailable",
-    );
+    // The reader says that the gate is closed, not that it cannot authorize bob.
+    refused(&run(&to_bob, &["reader", "check"]), "recovery_gate_closed");
 
     // The reads follow the copy, from the copy's own configuration.
     super::hosts::worker_sync(

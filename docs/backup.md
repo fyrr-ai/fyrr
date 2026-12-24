@@ -186,7 +186,7 @@ write to it meanwhile.
    fyrr --config backup.toml reader check
    ```
 
-   Behind the gate, `reader check` can fail with `authorization_unavailable`, because
+   Behind the gate, `reader check` can fail with `recovery_gate_closed`, because
    `identity.stdio_user` is not known yet. `writer verify` works there too.
 
 ### What the copy holds
@@ -312,7 +312,7 @@ A copy needs a storage without a namespace of this name. So you delete the damag
 1. Stop the nightly script, so that it cannot delete the backup meanwhile.
 2. Check that the backup can be copied back. Copy it to a temporary storage, and run
    `writer verify` on that copy. **Go on only if both succeed.** `writer verify` on the backup
-   itself does not find every missing file.
+   itself does not read the stored snapshots of permissions, members and directories.
 3. Stop every writer of the damaged namespace.
 4. Delete it. Without `--delete-data`, the command only prints what it would delete:
 
@@ -336,6 +336,7 @@ which one it is before you use or delete it.
 | `namespace_exists` | The target already holds the namespace, for example from a copy that finished. | Use a new storage, or delete that namespace first. |
 | `namespace_deleting` | A copy to this target was killed, and its claim lives for up to a minute. Or another copy is running. | Wait for a minute, or until the other copy ends. Then run the command again. |
 | `copy_incomplete` | A file of the version is missing, for example because maintenance removed it. A version stays for at least one hour after a newer one serves. | Run the command again. It copies the version that is served then. |
+| `authorization_unavailable` | The policy or the identity of the source is damaged, or its identity is missing. | Copy another backup. |
 | `storage_unavailable` | One of the two storages failed. | Check the access to both, then run the command again. |
 | `copy_source_unsupported` | The target file makes a synchronized source `fixed`, or its connector cannot read permissions or list documents. The error names the source. | Keep `permissions = "sync"` in the target file, and use a connector that can do both. |
 | `encryption_key_missing` | The copy carries encrypted snapshots, and the target file has no `identity.encryption_key`. Nothing was written. | Add the key. |

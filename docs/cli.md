@@ -130,7 +130,8 @@ fyrr reader search "refund policy" --limit 5 --output metadata
 
 - **Who searches:** the search runs as `identity.stdio_user`, also when the file has
   `[reader.http]`. If that user is not set or not published, the command fails with
-  `authorization_unavailable`.
+  `authorization_unavailable`. On a copy, `recovery_gate_closed` means that the user is not
+  known until the [recovery gate](#open-the-recovery-gate-of-a-copy) opens.
 - **`--output`** chooses the text of each hit: `excerpt` for a passage, `content` for the
   whole text of the record, `metadata` for none.
 - **A query is required.** To list documents without one, use
@@ -381,11 +382,14 @@ fyrr writer verify
 ```
 
 The command reads the whole served version. It checks the IDs, states and revisions of the
-documents, that every vector is finite and not zero, and that the indexes cover the rows.
-It needs access to the storage of the namespace and nothing else.
+documents, that every vector is finite and not zero, and that the indexes cover the rows. It
+also checks that the policy and the identity which the serving head names are there and
+undamaged. It needs access to the storage of the namespace and nothing else, so it does not
+open the encrypted snapshots of members and directories.
 
 | Code | What it means | What to do |
 | --- | --- | --- |
+| `authorization_unavailable` | The policy or the identity that the serving head names is missing or damaged. No reader serves this version, and no copy of it can be made. | Copy a backup back, or build the namespace again. |
 | `incompatible_index` | The kind or coverage of an index, or the recorded analyzer or retrieval policy, does not match the settings of the namespace. | Restore a retained publication, copy a backup back, or build the namespace again. |
 | `readers_index_missing` | The index of readers is missing. | The same. |
 

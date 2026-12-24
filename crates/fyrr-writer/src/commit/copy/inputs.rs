@@ -37,17 +37,11 @@ pub(super) async fn read_identity(
     root: &Path,
     head: &ServingHead,
 ) -> Result<(IdentityArtifact, Carried)> {
-    let stored = store
-        .get(&Path::from(format!("{root}/{}", head.identity.object)))
-        .await?
-        .bytes()
-        .await?;
-    let unavailable = fyrr_storage::StorageError::AuthorizationUnavailable;
-    if fyrr_core::limits::digest(&stored) != head.identity.digest {
-        return Err(unavailable.into());
-    }
-    let identity = fyrr_storage::parse_stored(&stored, unavailable)?;
-    if !fyrr_core::identity::inputs_known_whole(&stored) {
+    let stored = crate::io::named_bytes(store, root, &head.identity).await?;
+    let stored = stored.as_ref();
+    let identity =
+        fyrr_storage::parse_stored(stored, fyrr_storage::StorageError::AuthorizationUnavailable)?;
+    if !fyrr_core::identity::inputs_known_whole(stored) {
         return Err(WriterError::NewerReleaseRequired);
     }
     let carried = Carried::checked(from, store, root, carried(&identity)?).await?;
