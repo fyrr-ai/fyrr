@@ -298,7 +298,6 @@ fn config_show_reports_api_key_secret_issues() {
     );
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn reader_commands_require_configuration() {
     for args in [
@@ -318,6 +317,28 @@ fn reader_commands_require_configuration() {
             "{args:?}: {stderr}"
         );
     }
+    let missing_key = temp_config(
+        "missing-hashing-key",
+        "[namespace]\nname='notes'\n[storage]\nuri='file:///unused'\n[identity]\nstdio_user='me'\n",
+    );
+    let output = fyrr(
+        &[
+            "--config",
+            &config_arg(&missing_key),
+            "reader",
+            "search",
+            SENTINEL,
+        ],
+        false,
+    );
+    let (_, stderr) = text(&output);
+    assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stderr}");
+    assert!(
+        stderr.contains("error: configuration_invalid")
+            && stderr.contains("identity.hashing_key")
+            && stderr.contains("FYRR_IDENTITY_KEY"),
+        "{stderr}"
+    );
 }
 
 #[test]

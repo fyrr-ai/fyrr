@@ -134,18 +134,56 @@ const OLD_ROOT_HINT: &str = "the local storage root was written by v0.1.x or an 
 
 /// What an operator does about an error code that needs more than its name,
 /// for the command line to print under `error: <code>`.
-pub fn code_hint(code: &str) -> Option<&'static str> {
-    if code == StorageError::StorageRootOld.as_str() {
-        Some(OLD_ROOT_HINT)
-    } else if code == StorageError::NamespaceLayoutOld.as_str() {
-        Some(OLD_LAYOUT_HINT)
-    } else if code == "recovery_commit_required" {
-        Some("finished reads wait for a commit. Run `fyrr writer commit` first.")
-    } else if code == "configuration_changed" {
-        Some("the configuration file names other rights than this service loaded. Restart it.")
-    } else {
-        None
-    }
+pub fn code_hint(code: &str, config: Option<&fyrr_core::config::Config>) -> Option<String> {
+    let hint = match code {
+        code if code == StorageError::StorageRootOld.as_str() => OLD_ROOT_HINT,
+        code if code == StorageError::NamespaceLayoutOld.as_str() => OLD_LAYOUT_HINT,
+        "recovery_commit_required" => {
+            "finished reads wait for a commit. Run `fyrr writer commit` first."
+        }
+        "configuration_changed" => {
+            "the configuration file names other rights than this service loaded. Restart it."
+        }
+        "authorization_unavailable" => {
+            if let Some(key) = config.and_then(|config| config.identity.hashing_key.as_ref()) {
+                return Some(format!(
+                    "Check that {} (identity.hashing_key) is set to the same key the writer used.",
+                    key.env
+                ));
+            }
+            "Check that identity.hashing_key names the same key for the reader and writer."
+        }
+        "publication_unavailable" => {
+            "Check namespace.name and storage.uri, then run `fyrr writer sync` and `fyrr writer commit` if you have not published any documents yet."
+        }
+        "embedding_provider_unavailable" => {
+            if config.is_some_and(|config| container_loopback(&config.embedding.endpoint)) {
+                "Check that the service at embedding.endpoint is running; without host networking, a loopback address points at the container itself, so use the service name or an address reachable from the container."
+            } else {
+                "Check that the service at embedding.endpoint is running and reachable from this machine."
+            }
+        }
+        _ => return None,
+    };
+    Some(hint.to_owned())
+}
+
+// Check only the parsed host, without resolving it or printing the URL.
+fn container_loopback(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
+        Some(url::Host::Domain(name)) => name.trim_end_matches('.') == "localhost",
+        None => false,
+    };
+    loopback
+        && (std::path::Path::new("/.dockerenv").exists()
+            || std::path::Path::new("/run/.containerenv").exists()
+            || std::env::var_os("container").is_some()
+            || std::env::var_os("KUBERNETES_SERVICE_HOST").is_some())
 }
 
 mod local;

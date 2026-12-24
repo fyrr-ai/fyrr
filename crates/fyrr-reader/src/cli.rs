@@ -90,7 +90,7 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
     let Ok(runtime) = runtime else {
         return ExitCode::from(exit::FAILURE);
     };
-    finish(runtime.block_on(async {
+    let result = runtime.block_on(async {
         let mut reader = match crate::search::PreparedReader::open(&loaded.config).await {
             // Over HTTP a reader is not ready, and does not exit, until its
             // namespace has a first content publication (#926).
@@ -133,7 +133,8 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
                 Ok(())
             }
         }
-    }))
+    });
+    finish(result, &loaded.config)
 }
 
 /// Loads and validates the configuration, printing only closed codes.
@@ -159,6 +160,11 @@ pub fn load(config: &Path) -> Result<LoadedConfig, ExitCode> {
             })
             .unwrap_or("configuration_invalid");
         eprintln!("error: {code}");
+        if loaded.config.identity.hashing_key.is_none() {
+            eprintln!(
+                "Set identity.hashing_key = {{ env = \"FYRR_IDENTITY_KEY\" }} in the configuration and export FYRR_IDENTITY_KEY with the same key the writer used."
+            );
+        }
         return Err(ExitCode::from(exit::CONFIG));
     }
     if let Some(issue) = fyrr_storage::local_root_not_private(&loaded.config) {
@@ -169,12 +175,12 @@ pub fn load(config: &Path) -> Result<LoadedConfig, ExitCode> {
 
 /// Maps a command result to its exit code; errors are closed codes.
 #[allow(clippy::print_stderr)]
-pub(crate) fn finish(result: Result<()>) -> ExitCode {
+fn finish(result: Result<()>, config: &fyrr_core::config::Config) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
-            if let Some(hint) = fyrr_storage::code_hint(error.as_str()) {
+            if let Some(hint) = fyrr_storage::code_hint(error.as_str(), Some(config)) {
                 eprintln!("{hint}");
             }
             ExitCode::from(exit::FAILURE)

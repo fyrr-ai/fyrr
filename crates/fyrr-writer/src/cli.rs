@@ -530,7 +530,7 @@ fn warn_fixed_settings(
 #[allow(clippy::print_stderr)]
 fn report_error(error: &WriterError) {
     eprintln!("error: {error}");
-    if let Some(hint) = fyrr_storage::code_hint(error.as_str()) {
+    if let Some(hint) = fyrr_storage::code_hint(error.as_str(), None) {
         eprintln!("{hint}");
     }
 }
