@@ -2,7 +2,7 @@
 name: fyrr-local-cache
 
 x-notes: &notes
-  image: ${FYRR_IMAGE:-ghcr.io/fyrr-ai/fyrr:0.2.0}
+  image: ${FYRR_IMAGE:-ghcr.io/fyrr-ai/fyrr:0.2.1}
   environment:
     FYRR_NOTES: ${FYRR_NOTES:?Set FYRR_NOTES to the directory to index}
     LANG: C.UTF-8
