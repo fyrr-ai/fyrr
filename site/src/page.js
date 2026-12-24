@@ -1,9 +1,9 @@
-/* page.js — wires the hero chart to the page, and runs the few things below it that move. */
+/* page.js — wires the hero chart to the page. */
 (function () {
   'use strict';
   /* Shared reveal, footer and motion rules live in site.js. */
 
-  /* ---------- charts: the hero, and the one the page ends on ---------- */
+  /* ---------- the hero chart ---------- */
   function limitsFor(width) {
     if (width < 640) return { lands: 3, isles: 4, capes: 1, bays: 1, ports: 1, seas: 1 };
     if (width < 1024) return { lands: 4, isles: 9, capes: 2, bays: 2, ports: 2, seas: 2 };
@@ -14,7 +14,7 @@
   function mountChart(cfg) {
     var m = { state: null, stop: null, visible: false, key: '' };
     function avoidRects() {
-      var base = cfg.under.getBoundingClientRect(), out = cfg.header ? [[0, 0, base.width, 48]] : [];
+      var base = cfg.under.getBoundingClientRect(), out = cfg.header ? [[0, 0, base.width, document.querySelector('.header').offsetHeight]] : [];
       cfg.keepOut.forEach(function (el) {
         var w = el.offsetWidth, h = el.offsetHeight;
         if (!w || !h) return;
@@ -81,5 +81,4 @@
   new IntersectionObserver(function (entries) {
     if (heroReady) hero.show(entries[0].isIntersecting); else hero.visible = entries[0].isIntersecting;
   }, { rootMargin: '100px 0px' }).observe(wrapper);
-  watchFog(document.querySelectorAll('.stage__fog'));
 })();

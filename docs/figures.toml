@@ -48,10 +48,6 @@ first_ask_p50 = "systems[id=fyrr,variant=default].metrics.first_ask_c1_p50_ms.va
 recall = "systems[id=fyrr,variant=default].metrics.recall_at_10.value"
 questions = "systems[id=fyrr,variant=default].metrics.recall_at_10.n"
 other_a_recall = "systems[id=onyx,variant=default].metrics.recall_at_10.value"
-other_b_recall = "systems[id=pipeshub,variant=parallel-partitions].metrics.recall_at_10.value"
-services = "systems[id=fyrr,variant=default].metrics.service_count.value"
-other_a_services = "systems[id=onyx,variant=default].metrics.service_count.value"
-other_b_services = "systems[id=pipeshub,variant=parallel-partitions].metrics.service_count.value"
 
 [results."docs/assets/handbook-run.json"]
 date = "date"
@@ -98,92 +94,14 @@ values = [{ at = "recall", format = ".1%" }, "questions"]
 [[figure]]
 doc = "site/src/page.html"
 results = "site/data/compare-results.json"
-text = "{} milliseconds.<br>{} recall@10."
-values = ["repeat_p50", { at = "recall", format = ".0%" }]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = "<b>{} ms</b> median for a repeated search."
+text = "~{}&nbsp;ms."
 values = ["repeat_p50"]
 
 [[figure]]
 doc = "site/src/page.html"
 results = "site/data/compare-results.json"
-text = '>Repeated, median</span><div class="bar bar--fyrr"><i style="--w:{}%"></i></div><b class="is-fyrr">{} ms</b>'
-values = [{ at = "repeat_p50", scale = 0.3333 }, "repeat_p50"]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = '>Repeated, p95</span><div class="bar bar--fyrr"><i style="--w:{}%"></i></div><b class="is-fyrr">{} ms</b>'
-values = [{ at = "repeat_p95", scale = 0.3333 }, "repeat_p95"]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = '>First ask, median</span><div class="bar"><i style="--w:{}%"></i></div><b>{} ms</b>'
-values = [{ at = "first_ask_p50", scale = 0.3333 }, "first_ask_p50"]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = "{} documents on local storage, {} searches each"
-values = ["documents", "searches"]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = "<b>{}</b> recall@10."
-values = [{ at = "recall", format = ".1%" }]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = '>fyrr</span><div class="bar bar--fyrr"><i style="--w:{}"></i></div><b class="is-fyrr">{}</b>'
-values = [{ at = "recall", format = ".1%" }, { at = "recall", format = ".1%" }]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = '>Other A</span><div class="bar"><i style="--w:{}"></i></div><b>{}</b>'
-values = [{ at = "other_a_recall", format = ".1%" }, { at = "other_a_recall", format = ".1%" }]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = '>Other B</span><div class="bar"><i style="--w:{}"></i></div><b>{}</b>'
-values = [{ at = "other_b_recall", format = ".1%" }, { at = "other_b_recall", format = ".1%" }]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = "{} questions over {} documents."
-values = ["questions", "documents"]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = "for a company {}; two self-hosted alternatives, as measured in the comparison, {} and {}."
-values = ["services", "other_a_services", "other_b_services"]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = '<b>{}</b><i style="--n:{}"></i><span>fyrr <br>company</span>'
-values = ["services", "services"]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = '<b>{}</b><i style="--n:{}"></i><span>Other <br>A</span>'
-values = ["other_a_services", "other_a_services"]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = '<b>{}</b><i style="--n:{}"></i><span>Other <br>B</span>'
-values = ["other_b_services", "other_b_services"]
+text = "fyrr finds {} of the right documents in the first ten results, Onyx {}."
+values = [{ at = "recall", format = ".1%" }, { at = "other_a_recall", format = ".1%" }]
 
 # Amazon S3 Standard list prices in dollars per request: GET and HEAD $0.0004
 # per 1,000; PUT, COPY, POST and LIST $0.005 per 1,000.

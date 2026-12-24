@@ -2,190 +2,216 @@
 <html lang="en">
 <head>
 <!--HEAD-->
-<title>fyrr — the serverless context layer for software factories and AI agents</title>
-<meta name="description" content="Ask the whole company. Without asking the whole company. fyrr is the blazing-fast, serverless context layer for software factories and AI agents: your documents and who may read them live in an S3 bucket, served over MCP and filtered by permission before ranking, for one person, a whole company or a software factory of coding agents. No database.">
-<meta property="og:title" content="fyrr — Ask the whole company. Without asking the whole company.">
-<meta property="og:description" content="Blazing-fast, serverless context layer for software factories and AI agents. No database. Just a bucket.">
+<title>fyrr — open source search for teams and their agents</title>
+<meta name="description" content="fyrr is open source full-text and vector search for teams and their agents. Connect your apps, index them in your own S3 bucket, and everyone finds only what they may read.">
+<meta property="og:title" content="fyrr — open source search for teams and their agents">
+<meta property="og:description" content="Connect your apps, index them in your own S3 bucket, and everyone finds only what they may read.">
 <style>
 /*BASE*/
+  @font-face { font-family: Familjen; src: url(/fonts/familjen.woff2) format('woff2'); font-weight: 400 700; font-display: swap; }
+  :root { --font: Familjen, GeistSans, "Geist Fallback", sans-serif; }
 
-  /* ===== hero ===== */
+  /* ===== the header, in the type and between the edges of the screens below ===== */
+  .header { padding-inline: max(40px, calc(50vw - 640px)); font-size: 18px; font-weight: 500; letter-spacing: -.01em; }
+  .header__row { height: 64px; }
+  .logo svg { height: 46px; }
+  .nav__item { padding-inline: 16px; line-height: 24px; }
+  .nav__gh { gap: 8px; height: 40px; margin-left: 16px; padding-inline: 16px; }
+  .nav__gh svg { width: 18px; height: 18px; }
+  @media (max-width: 1240px), (max-height: 800px) { .header { font-size: 16px; } .header__row { height: 56px; } .logo svg { height: 40px; } .nav__item { padding-inline: 12px; } .nav__gh { height: 36px; margin-left: 12px; padding-inline: 14px; } }
+  @media (max-width: 860px) { .header { padding-inline: 20px; } .header__row { height: 52px; } }
+  @media (max-width: 640px) { .nav__item { padding-inline: 8px; font-size: 15px; } .nav__gh { height: 34px; margin-left: 6px; padding-inline: 10px; font-size: 15px; } }
+  @media (max-width: 380px) { .nav__gh { gap: 0; padding-inline: 8px; font-size: 0; } }   /* only its icon */
+
+  /* ===== hero: the chart fills the first screen ===== */
   .hero-wrapper { position: relative; overflow: hidden; }
   .under { position: absolute; inset: 0; overflow: hidden; background: var(--paper); }
   .under canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; image-rendering: crisp-edges; }
   .map-labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
-  .hero { position: relative; z-index: 2; height: max(380px, 100vh); height: max(380px, 100svh); display: flex; flex-flow: column; justify-content: flex-end; padding: clamp(16px, 2.8vw, 40px); pointer-events: none; }
+  .hero { position: relative; z-index: 2; display: flex; flex-direction: column; justify-content: flex-end; height: max(380px, 100vh); height: max(380px, 100svh); padding: clamp(16px, 2.8vw, 40px) max(28px, calc(50vw - 652px)); pointer-events: none; }   /* its text starts at the edge of the screens below */
   .hero-row { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; }
-  .hero-text { max-width: 50%; padding: 8px 12px; background: var(--paper); animation: rise 1s .9s cubic-bezier(.2, .7, .2, 1) both; }
-  .caption { font-size: clamp(32px, 1.78vw, 48px); line-height: 1.19; font-weight: 400; letter-spacing: -.04em; text-wrap: balance; }
+  .hero-text { padding: 8px 12px 10px; background: var(--paper); pointer-events: auto; animation: rise 1s .9s cubic-bezier(.2, .7, .2, 1) both; }
+  .caption { font-size: 32px; line-height: 1.19; font-weight: 400; letter-spacing: -.04em; text-wrap: balance; }
   .scale { flex: none; display: flex; flex-flow: column; gap: 6px; min-width: 132px; padding: 10px 12px 8px; background: var(--paper); }
   .scale-bar { display: flex; height: 4px; border: 1px solid var(--fg); }
   .scale-bar i { flex: 1; }
   .scale-bar i:nth-child(odd) { background: var(--fg); }
   .scale-labels { display: flex; justify-content: space-between; font-size: 11px; line-height: 1; letter-spacing: .02em; }
   .scale-title { font-size: 11px; line-height: 1; text-transform: uppercase; letter-spacing: .08em; }
+  @media (max-width: 860px) { .hero { padding-inline: 8px; } }
+  @media (max-width: 640px) { .caption { font-size: 24px; } .scale { display: none; } }
+  @media (prefers-reduced-motion: reduce) { .hero-text { animation: none; } }
 
-  /* ===== claim ===== */
-  .claim { padding: 48px var(--gutter) 64px; }
-  .claim p { max-width: 56ch; font-size: 24px; line-height: 32px; letter-spacing: -.03em; text-wrap: balance; }
-  /* link: your AI app, fyrr, your company, in one row */
+  /* ===== a screen: one topic, as high as the window ===== */
+  .screen { position: relative; display: flex; flex-direction: column; justify-content: center; min-height: 100vh; min-height: 100svh; padding: 88px max(40px, calc(50vw - 640px)); overflow: clip; background: #000; color: #fff; font-weight: 500; letter-spacing: -.01em; }
+  .screen > canvas { position: absolute; left: 0; image-rendering: pixelated; image-rendering: crisp-edges; }   /* a coast, drawn by coast.js */
+  .screen > :not(canvas) { position: relative; }
+  .screen .top { top: 0; }
+  .screen .bottom { bottom: 0; }
+  .screen h2, #start .title { font-size: 48px; line-height: 1.2; font-weight: 600; letter-spacing: -.035em; }
+  .screen h2 span { display: block; color: #7f7f84; }
+  .face { display: block; flex: none; image-rendering: pixelated; image-rendering: crisp-edges; }
+  #start { --gutter: max(40px, calc(50vw - 640px)); }
+  #start .wrap { max-width: 1280px; }
+  @media (max-width: 1240px), (max-height: 800px) { .screen h2, #start .title { font-size: 44px; } }
+  @media (max-width: 860px) { .screen { padding-inline: 20px; } .screen h2, #start .title { font-size: min(34px, 8.8vw); } #start { --gutter: 20px; } }
 
-  /* ===== sections ===== */
+  /* ===== what fyrr is: white says what, grey says how, yellow is the result ===== */
+  .say { padding-bottom: 200px; }
+  .say p { max-width: 960px; font-size: 48px; line-height: 1.2; font-weight: 600; letter-spacing: -.035em; color: #f5f5f5; }
+  .say p > span { color: #7f7f84; }
+  .say p > b { font-weight: 600; white-space: nowrap; color: var(--yellow); }
+  .marks { position: relative; top: .01em; display: inline-flex; align-items: center; height: 1.16em; margin: 0 .04em 0 .02em; vertical-align: top; letter-spacing: 0; }
+  .marks > * { display: flex; align-items: center; justify-content: center; width: .98em; height: .98em; margin-left: -.17em; border: 1px solid #3a3a3d; border-radius: 50%; background: #161618; font-style: normal; }
+  .marks > :first-child { margin-left: 0; }
+  .marks img { width: .5em; height: .5em; }
+  .marks small { font-size: .36em; line-height: 1; letter-spacing: -.02em; color: #f5f5f5; }
+  @media (max-width: 1240px) { .say p { font-size: 44px; } }
+  @media (max-width: 860px) { .say { padding-block: 72px 176px; } .say p { font-size: min(34px, 8.8vw); } }
 
-  /* stage: a quiet frame with dithered fog behind a panel */
-  .cards > * { min-width: 0; }
-
-
-
-
-
-
-
-  .btn--paper { background: var(--paper); }
-
-  /* sources */
-
-  /* pillars: four panels on the fog */
-  .pillars { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; width: 100%; }
-  .pillars .panel__bar span:last-child { color: var(--yellow); }
-  .pillars .panel__body { display: flex; flex-direction: column; min-height: 200px; }
-  .pillars b { display: block; font-weight: 400; font-size: 22px; line-height: 28px; letter-spacing: -.02em; color: var(--fg); }
-  .pillars .panel__body > span { display: block; margin-top: 14px; font-size: 15px; line-height: 22px; color: var(--fg-muted); }
-
-  /* performance: figures checked against site/data/compare-results.json (docs/figures.toml) */
-  .perf2 { align-items: stretch; }
-  .cost3 { grid-column: 1 / -1; }
-  .lat2 .rows { row-gap: 18px; margin-top: 8px; }
-  .lat2 .bar { height: 16px; }
-  .perf2__note { margin-top: 20px; font-size: 12px; line-height: 16px; color: var(--fg-dim); }
-  .cost3 .panel__body { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 24px 72px; }
-  .cost3__text { display: flex; flex-direction: column; justify-content: space-between; gap: 16px; }
-  .cost3__facts { margin: 0; }
-  .cost3__facts div { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 16px; padding: 6px 0; font-size: 15px; line-height: 22px; }
-  .cost3__facts dt { color: var(--fg); }
-  .cost3__facts dd { margin: 0; color: var(--fg-muted); }
-  .cost3__text .ranks2__head { margin-bottom: 0; max-width: 18em; text-wrap: balance; }
-  .cost3__chart { align-self: end; }
-  .cost3__cols { --lab: 16px; position: relative; display: flex; align-items: flex-end; gap: 24px; }
-  .cost3__cols::after { content: ""; position: absolute; left: 0; right: 0; bottom: calc(var(--lab) + 10px); height: 1px; background: var(--line); }
-  .cost3__col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-  .cost3__col b { margin-bottom: 8px; font-weight: 400; font-size: 20px; line-height: 24px; letter-spacing: -.02em; font-variant-numeric: tabular-nums; color: var(--fg-muted); }
-  .cost3__col.is-fyrr b { color: var(--yellow); }
-  .cost3__col i { display: block; height: calc(var(--n) * 8px); background: repeating-conic-gradient(#4a4a4a 0 25%, transparent 0 50%) 0 100% / 4px 4px; -webkit-mask: repeating-linear-gradient(0deg, #000 0 5px, transparent 5px 8px); mask: repeating-linear-gradient(0deg, #000 0 5px, transparent 5px 8px); }
-  .cost3__col.is-fyrr i { background: linear-gradient(90deg, var(--yellow) 55%, transparent 100%), repeating-conic-gradient(var(--yellow) 0 25%, transparent 0 50%) 0 100% / 4px 4px; }
-  .cost3__col span { height: var(--lab); margin-top: 10px; font-size: 12px; line-height: 16px; letter-spacing: .04em; color: var(--fg-dim); }
-  .cost3__col.is-fyrr span { color: var(--fg); }
-  .cost3__col span br { display: none; }
-  .cost3__unit { margin-top: 20px; font-size: 10px; line-height: 14px; letter-spacing: .08em; text-transform: uppercase; color: var(--fg-dim); }
-  .js .rv .cost3__col i { clip-path: inset(100% 0 0 0); }
-  .js .rv.is-in .cost3__col i { clip-path: inset(0); transition: clip-path calc(var(--n) * 60ms) steps(var(--n), end) .3s; }
-  @media (max-width: 991px) {
-    .cost3 .panel__body { grid-template-columns: minmax(0, 1fr); gap: 36px; }
-    .cost3__cols { --lab: 32px; gap: 12px; }
-    .cost3__col span br { display: inline; }
-    .cost3__col span { letter-spacing: 0; }
-    .cost3__text { display: contents; }
-    .cost3__facts { order: 1; }
+  /* ===== five products at the size the reader sets; table.js fills it ===== */
+  .versus { padding-block: 80px 32px; background: #1c34c8; }
+  .versus h2 span { color: #c3ccff; }
+  .sizes { margin-top: 36px; }
+  .sizes label { display: grid; grid-template-columns: 170px 100px minmax(0, 1fr); gap: 0 32px; align-items: center; height: 44px; font-size: 18px; }
+  .sizes output { font-size: 22px; font-weight: 600; letter-spacing: -.02em; text-align: right; color: var(--yellow); }
+  .sizes input { appearance: none; width: 100%; height: 44px; margin: 0; background: none; cursor: ew-resize; touch-action: pan-y; }
+  .sizes input::-webkit-slider-runnable-track { height: 20px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4' shape-rendering='crispEdges'%3E%3Cpath fill='%235f74ea' d='M0 0h2v2H0zM2 2h2v2H2z'/%3E%3C/svg%3E"); }
+  .sizes input::-moz-range-track { height: 20px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4' shape-rendering='crispEdges'%3E%3Cpath fill='%235f74ea' d='M0 0h2v2H0zM2 2h2v2H2z'/%3E%3C/svg%3E"); }
+  .sizes input::-webkit-slider-thumb { appearance: none; width: 28px; height: 28px; margin-top: -4px; border: 0; background: var(--yellow); }
+  .sizes input::-moz-range-thumb { width: 28px; height: 28px; border: 0; border-radius: 0; background: var(--yellow); }
+  .versus table { width: calc(100% + 40px); margin: 24px -20px 0; border-collapse: collapse; table-layout: fixed; }
+  .versus :is(th, td) { padding: 0 20px 0 0; text-align: left; vertical-align: top; font-weight: 500; }
+  .versus tr > :first-child { width: 17%; padding-left: 20px; }
+  .versus thead :is(th, td) { padding-bottom: 12px; font-size: 18px; line-height: 24px; }
+  .versus tbody :is(th, td) { height: 76px; padding-top: 12px; font-size: 22px; line-height: 28px; font-weight: 600; letter-spacing: -.02em; }
+  .versus small { display: block; font-size: 16px; line-height: 22px; font-weight: 500; letter-spacing: -.01em; }
+  .versus i { display: block; width: var(--w, 0); min-width: 6px; height: 8px; margin-top: 8px; background: #93a4ff; }
+  .versus .guess i { background: repeating-linear-gradient(90deg, #93a4ff 0 4px, transparent 4px 8px); }
+  .versus .none i { visibility: hidden; }
+  .versus tbody tr:first-child { background: var(--yellow); color: #000; }
+  .versus tbody tr:first-child i { background: #000; }
+  .fine { max-width: 1040px; margin-top: 20px; font-size: 14px; line-height: 20px; text-wrap: pretty; }
+  .screen a:not(.all) { text-decoration: underline; text-underline-offset: 4px; }
+  @media (max-width: 1240px), (max-height: 840px) {
+    .versus { padding-block: 64px 16px; }
+    .sizes { margin-top: 18px; } .sizes label, .sizes input { height: 36px; }
+    .versus table { margin-top: 14px; }
+    .versus thead :is(th, td) { padding-bottom: 8px; font-size: 16px; line-height: 20px; }
+    .versus tbody :is(th, td) { height: 62px; padding-top: 8px; font-size: 19px; line-height: 24px; } .versus small { font-size: 14px; line-height: 20px; }
+    .fine { margin-top: 12px; font-size: 13px; line-height: 17px; }
   }
-  @media (prefers-reduced-motion: reduce) {
-    .js .rv .cost3__col i { clip-path: none; transition: none; }
+  @media (max-width: 860px) {   /* the same table in two halves */
+    .versus { padding-block: 60px 14px; }
+    .sizes { margin-top: 10px; } .sizes label { grid-template-columns: 1fr auto; height: 50px; font-size: 16px; } .sizes output { font-size: 18px; } .sizes input { grid-column: 1 / -1; height: 26px; } .sizes input::-webkit-slider-runnable-track { height: 14px; } .sizes input::-moz-range-track { height: 14px; } .sizes input::-webkit-slider-thumb { width: 24px; height: 24px; margin-top: -5px; } .sizes input::-moz-range-thumb { width: 24px; height: 24px; }
+    .versus table { width: calc(100% + 24px); margin: 10px -12px 0; }
+    .versus :is(th, td) { padding-right: 10px; } .versus tr > :first-child { width: 28%; padding-left: 12px; }
+    .versus thead :is(th, td) { padding-bottom: 4px; font-size: 14px; line-height: 18px; }
+    .versus tbody :is(th, td) { height: 38px; padding-top: 5px; font-size: 16px; line-height: 19px; } .versus small { display: none; } .versus i { height: 5px; margin-top: 3px; }
+    .fine { margin-top: 10px; font-size: 11px; line-height: 14px; }
   }
-  .ranks2__head { margin-bottom: 24px; font-size: 20px; line-height: 28px; letter-spacing: -.02em; color: var(--fg); }
-  .ranks2__head b { font-weight: 400; color: var(--yellow); }
 
-  /* deploy your way */
-  .ways b { display: block; font-weight: 400; font-size: 15px; line-height: 22px; color: var(--fg-muted); }
-  .ways4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; width: 100%; }
-  .ways .panel__bar span { color: var(--fg) !important; }
-  .ways .panel__body { text-align: center; }
-  .mini { display: block; width: 100%; max-width: 220px; height: auto; margin: 4px auto 18px; }
-  .mp-rd { fill: var(--panel); stroke: var(--fg-muted); }
-  .mini text { font-family: var(--font); }
-  .mp-ix { stroke: var(--yellow); fill-opacity: .55; }
-  .mp-srv { fill: var(--panel); stroke: var(--yellow); }
-  .mp-p { fill: var(--fg-muted); }
-  .mp-l { fill: none; stroke: #6a6a6a; stroke-dasharray: 2 2; }
-  .mp-t { font-size: 8px; letter-spacing: .1em; fill: var(--fg-dim); }
-  .mp-k { fill: var(--fg); }
-  /* serverless */
-  .lambda-note { margin: -8px 0 32px; color: var(--fg-muted); font-size: 14px; line-height: 22px; }
-  .lambda-note a { color: var(--yellow); text-decoration: underline; text-underline-offset: 3px; }
-  .sub--side { margin-top: 0; max-width: 44ch; }
-  .sub--small { margin-top: 24px; font-size: 15px; }
-  .pxflow { position: relative; padding: 40px 0; }
-  .pxflow .stage__fog { opacity: .35; }
-  .pxd { position: relative; display: none; width: 100%; height: auto; overflow: visible; }
-  .pxd--wide { display: block; }
-  .pxd--tall { max-width: 420px; margin: 0 auto; }
-  .pxd text { font-family: var(--font); fill: var(--fg); }
-  .px-chip { fill: #000; stroke: #3a3a3a; }
-  .px-box { fill: var(--panel); stroke: #4a4a4a; }
-  .px-zone { fill: none; stroke: #5a5a5a; stroke-dasharray: 2 4; }
-  .px-line { fill: none; stroke: #6a6a6a; stroke-dasharray: 2 2; }
-  .px-dash { fill: none; stroke: #4a4a4a; stroke-dasharray: 2 4; }
-  .px-packet { fill: var(--yellow); }
-  .px-cap { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
-  .px-dim { fill: var(--fg-muted) !important; }
-  .px-title { font-size: 14px; }
-  .px-big { font-size: 20px; letter-spacing: -.02em; }
-  .px-n { fill: var(--yellow) !important; font-size: 13px; }
-  .px-sub { fill: #8a8a8a !important; font-size: 11px; }
-
-
-
-  /* numbers */
-  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; width: 100%; }
-  .rows { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 14px 16px; align-items: center; font-size: 14px; line-height: 20px; color: var(--fg-muted); }
-  .rows .is-fyrr { color: var(--fg); }
-  .rows b { font-weight: 400; font-variant-numeric: tabular-nums; text-align: right; }
-  .bar { height: 12px; background: #171717; }
-  .bar i { display: block; height: 100%; width: var(--w); background: #4a4a4a; transform-origin: 0 50%; }
-  .bar--fyrr i { background: linear-gradient(90deg, var(--yellow) 55%, transparent 100%), repeating-conic-gradient(var(--yellow) 0 25%, transparent 0 50%) 0 0 / 4px 4px; }
-  .js .rv .bar i { transform: scaleX(0); }
-  .js .rv.is-in .bar i { transform: none; transition: transform 1.1s cubic-bezier(.2, .7, .2, 1) .2s; }
-  .big { display: flex; align-items: baseline; gap: 12px; margin-bottom: 28px; }
-  .big strong { font-size: 56px; line-height: 1; font-weight: 400; letter-spacing: -.05em; }
-  .big span { font-size: 14px; color: var(--fg-muted); }
-
-  /* two columns: a statement on one side, the evidence on the other */
-
-
-
-
-
-  /* reveal */
-
-  /* ===== responsive ===== */
-  @media (max-width: 991px) {
-    .hero-text { max-width: 70%; }
-    .cards { grid-template-columns: 1fr; }
-    .ways4 { grid-template-columns: 1fr 1fr; }
-    .pillars { grid-template-columns: 1fr 1fr; }
+  /* ===== who finds what: one question, three readers; what they may not read is a grey bar ===== */
+  .access { --gap: 32px; --line: #8c8c91; min-height: 116vh; min-height: 116svh; padding-block: 230px; }
+  .ask { align-self: center; margin-top: 56px; padding: 18px 30px 19px; background: var(--yellow); color: #000; font-size: 25px; line-height: 1.3; font-weight: 600; letter-spacing: -.02em; }
+  .fork { height: 68px; }   /* the lines from the question to the three cards */
+  .fork::before { content: ''; position: absolute; inset: 0 auto 14px calc(50% - 1px); width: 2px; background: var(--line); }
+  .fork::after { content: ''; position: absolute; inset: 28px calc((100% - 2 * var(--gap)) / 6 - 1px) 14px; border: solid var(--line); border-width: 2px 2px 0; }
+  .finds { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); font-size: 19px; line-height: 1.3; }
+  .finds > li { position: relative; padding: 26px 28px 22px; background: #19191c; }
+  .finds > li::before { content: ''; position: absolute; left: calc(50% - 7px); top: -16px; border: solid transparent; border-width: 10px 7px 0; border-top-color: var(--line); }
+  .finds header { display: flex; align-items: center; gap: 18px; }
+  .finds h3 { font-size: 23px; line-height: 30px; font-weight: 600; letter-spacing: -.02em; }
+  .finds small { display: block; font-size: 16px; line-height: 24px; color: #b9b9bd; }
+  .finds header b { align-self: flex-start; margin: 4px 0 0 auto; font-weight: 500; font-size: 18px; line-height: 30px; color: var(--yellow); }
+  .finds ul { margin-top: 18px; }
+  .finds ul li { display: flex; align-items: center; gap: 14px; height: 46px; white-space: nowrap; }
+  .finds ul img { width: 24px; height: 24px; }
+  .finds .no::before { content: ''; width: calc(var(--n) * 9px + 38px); height: 22px; background: #333338; }
+  @media (max-width: 1240px), (max-height: 800px) { .access { --gap: 24px; padding-block: 200px; } .ask { margin-top: 34px; padding-block: 13px 14px; } .fork { height: 56px; } .fork::after { top: 20px; } .finds > li { padding: 20px 22px 14px; } .finds ul { margin-top: 10px; } .finds ul li { height: 38px; } }
+  @media (max-width: 1240px) { .ask { font-size: 22px; } .finds { font-size: 17px; } .finds ul li { gap: 10px; } .finds ul img { width: 20px; height: 20px; } .finds .no::before { width: calc(var(--n) * 8px + 30px); height: 20px; } }
+  @media (max-width: 860px) {   /* the cards below each other, the line runs down their left side */
+    .access { --gap: 12px; padding-block: 160px; } .ask { align-self: stretch; margin: 24px 0 var(--gap); padding: 12px 14px 13px; font-size: 18px; line-height: 23px; } .fork { display: none; }
+    .finds { grid-template-columns: minmax(0, 1fr); padding-left: 30px; font-size: 16px; } .finds > li { display: grid; grid-template-columns: 48px 1fr; gap: 0 14px; padding: 12px 14px 10px; } .finds header { display: contents; } .finds .face { grid-row: 1 / 3; align-self: center; } .finds header div { display: flex; align-items: baseline; gap: 8px; } .finds h3 { font-size: 18px; line-height: 24px; } .finds small { font-size: 15px; } .finds header b { display: none; }
+    .finds ul { margin-top: 2px; } .finds ul li { height: 25px; } .finds ul img { width: 16px; height: 16px; } .finds .no::before { width: calc(var(--n) * 7px + 26px); height: 14px; }
+    .finds > li::before { top: calc(50% - 6px); left: -13px; border-width: 6px 0 6px 9px; border-color: transparent transparent transparent var(--line); }
+    .finds > li::after { content: ''; position: absolute; left: -20px; top: calc(-50% - var(--gap) - 1px); bottom: calc(50% - 1px); width: 8px; border: solid var(--line); border-width: 0 0 2px 2px; } .finds > li:first-child::after { top: calc(0px - var(--gap)); }
   }
-  @media (max-width: 640px) {
-    .hero-text { max-width: 100%; }
-    .scale { display: none; }
-    .caption { font-size: 24px; }
-    .claim { padding: 32px var(--gutter) 48px; }
-    .claim p { font-size: 19px; line-height: 27px; }
-    .ranks2__head { font-size: 17px; line-height: 25px; }
-    .big strong { font-size: 44px; }
-    .pxd--wide { display: none; }
-    .pxd--tall { display: block; }
-    .pxflow { padding: 24px 0; }
-    .pillars { grid-template-columns: 1fr; }
-    .ways4 { grid-template-columns: 1fr; }
+
+  /* ===== the parts of the system: black cards around a yellow bucket, your cloud is the darker field ===== */
+  .bucket { padding-block: 88px 56px; background: #cd261c; }
+  .bucket h2 span { color: #ffc4ba; }
+  .arch { --h: 100px; display: grid; grid-template: 268px 52px 72px / 196px 76px 196px 44px minmax(0, 1fr) 44px 196px 76px 196px; align-items: center; margin-top: 56px; line-height: 1.3; }
+  .arch > * { grid-row: 1; min-width: 0; }
+  .arch b { display: block; font-size: 23px; line-height: 30px; font-weight: 600; letter-spacing: -.02em; }
+  .zone { grid-column: 3 / 8; align-self: stretch; margin: 0 -28px; padding: 12px 28px; background: #a51a12; color: #ffc4ba; }
+  .card { position: relative; height: var(--h); padding: 20px 22px; background: #000; white-space: nowrap; }
+  .card small { font-size: 16px; line-height: 24px; color: #b9b9bd; }
+  .card i { position: absolute; top: 24px; right: 20px; font-style: normal; font-size: 18px; color: var(--yellow); }
+  .cache { position: absolute; inset: 100% 0 auto; height: 42px; padding: 0 22px; background: #2b2b2f; line-height: 41px; }
+  .s3 { padding: 20px 26px 22px; background: var(--yellow); color: #000; }
+  .s3 b { margin-bottom: 8px; font-size: 28px; line-height: 34px; }
+  .s3 span { display: block; font-size: 17px; line-height: 25px; }
+  .to { position: relative; height: 2px; margin: 0 14px 0 6px; background: #fff; }
+  .to::after { content: ''; position: absolute; right: -8px; top: -6px; border: solid transparent; border-width: 7px 0 7px 10px; border-left-color: #fff; }
+  .arch .model { grid-area: 3 / 4 / 4 / 7; justify-self: center; width: 300px; height: 72px; padding: 11px 0; text-align: center; }
+  .model b { font-size: 19px; line-height: 26px; }
+  .model small { display: block; }
+  .arch .calls { grid-area: 1 / 3 / 4 / 8; align-self: stretch; margin: calc(134px + var(--h) / 2) 97px 35px; border: solid #fff; border-width: 0 2px 2px; }   /* writer and reader call the model */
+  .c1 { grid-column: 1; } .c2 { grid-column: 2; } .c3 { grid-column: 3; } .c4 { grid-column: 4; } .c5 { grid-column: 5; } .c6 { grid-column: 6; } .c7 { grid-column: 7; } .c8 { grid-column: 8; } .c9 { grid-column: 9; }
+  @media (max-width: 1279px), (max-height: 800px) { .arch { margin-top: 36px; } }
+  @media (max-width: 1279px) { .bucket h2 { font-size: 44px; } }
+  @media (max-width: 1240px) { .arch { --h: 84px; grid-template-columns: 146px 56px 146px 32px minmax(0, 1fr) 32px 146px 56px 146px; } .zone { margin: 0 -18px; padding: 10px 18px; } .card { padding: 16px; } .arch b { font-size: 19px; line-height: 26px; } .card small { font-size: 14px; } .cache { height: 36px; padding: 0 16px; font-size: 13px; line-height: 35px; } .card i { top: 19px; right: 14px; font-size: 15px; } .s3 { padding: 18px 18px 20px; } .s3 b { font-size: 23px; } .s3 span { font-size: 15px; } .arch .calls { margin-inline: 72px; } }
+  @media (max-width: 860px) {   /* the same parts below each other; the line to the model runs down the right side */
+    .bucket { padding-block: 66px 24px; } .bucket h2 { font-size: min(34px, 8.8vw); }
+    .arch { --h: 46px; grid-template: 46px 54px 46px 22px auto 22px 74px 38px 46px 12px 46px / minmax(0, 1fr) 22px; max-width: 480px; margin-top: 20px; }
+    .arch > :nth-child(n) { grid-column: 1; } .c2 { grid-row: 2; } .c3 { grid-row: 3; } .c4 { grid-row: 4; } .c5 { grid-row: 5; } .c6 { grid-row: 6; } .c7 { grid-row: 7; align-self: start; } .c8 { grid-row: 8; } .c9 { grid-row: 9; }
+    .arch > .zone { grid-area: 2 / 1 / 9 / 3; margin: 24px -10px 20px; padding: 7px 10px; text-align: right; font-size: 14px; }
+    .card { display: flex; align-items: center; justify-content: space-between; padding: 0 14px; } .arch b { font-size: 18px; } .card small { font-size: 15px; } .card i { position: static; margin: 0 auto 0 8px; } .s3 { display: grid; grid-template-columns: 1fr 1fr; padding: 12px 14px 14px; } .s3 b { grid-column: 1 / 3; margin-bottom: 4px; font-size: 20px; line-height: 26px; } .s3 span { line-height: 21px; }
+    .to { justify-self: center; align-self: stretch; width: 2px; height: auto; margin: 3px 0 9px; } .to::after { inset: auto -5px -6px auto; border-width: 8px 6px 0; border-color: #fff transparent transparent; }
+    .arch > .model { grid-area: 11 / 1 / 12 / 2; justify-self: stretch; width: auto; height: 46px; padding: 0 14px; text-align: left; } .arch .model b { font-size: 16px; }
+    .arch > .calls { grid-area: 3 / 2 / 12 / 3; margin: 22px 9px 22px 0; border-width: 2px 2px 2px 0; } .cache { height: 28px; padding: 0 14px; font-size: 14px; line-height: 27px; } .c7::after { content: ''; position: absolute; left: 100%; top: 22px; width: 12px; height: 2px; background: #fff; }
   }
-  @media (prefers-reduced-motion: reduce) {
-    .hero-text { animation: none; }
-    .js .rv .bar i { transform: none; transition: none; }
+
+  /* ===== three setups: who asks, through what, from where ===== */
+  .teams { --line: #8c8c91; min-height: 116vh; min-height: 116svh; padding-block: 240px 120px; }
+  .setups { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px; margin-top: 56px; font-size: 18px; line-height: 1.4; }
+  .setups > li { padding: 24px 28px 26px; background: #19191c; }
+  .setups header { display: flex; justify-content: space-between; align-items: baseline; }
+  .setups h3 { font-size: 23px; line-height: 30px; font-weight: 600; letter-spacing: -.02em; }
+  .setups header b { font-weight: 500; color: var(--yellow); }
+  .setups p { margin-top: 20px; color: #b9b9bd; text-wrap: pretty; }
+  .way { display: flex; flex-direction: column; margin-top: 26px; }
+  .crew { display: flex; justify-content: center; gap: 12px; height: 48px; }
+  .down { position: relative; flex: none; align-self: center; width: 2px; height: 22px; margin: 8px 0 14px; background: var(--line); }
+  .down::after { content: ''; position: absolute; left: -6px; bottom: -8px; border: solid transparent; border-width: 10px 7px 0; border-top-color: var(--line); }
+  .down.far { height: 116px; }
+  .box { display: flex; align-items: center; justify-content: center; height: 50px; background: var(--yellow); color: #000; font-weight: 600; font-size: 19px; letter-spacing: -.02em; }
+  .box.server { background: #fff; }
+  @media (max-width: 1240px), (max-height: 800px) { .teams { padding-block: 200px 90px; } .setups { gap: 24px; margin-top: 34px; font-size: 16px; } .setups > li { padding: 18px 20px 20px; } .way { margin-top: 16px; } .setups p { margin-top: 14px; } .box { height: 42px; font-size: 17px; } .down { height: 16px; } .down.far { height: 96px; } }
+  @media (max-width: 1240px) { .crew img:nth-child(n+5) { display: none; } }
+  @media (max-width: 1080px) { .crew img:nth-child(n+4) { display: none; } }
+  @media (max-width: 860px) {   /* each setup reads from left to right */
+    .teams { padding-block: 170px 60px; } .setups { grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 24px; } .setups > li { padding: 14px 16px 16px; } .setups h3 { font-size: 19px; line-height: 26px; } .setups p { margin-top: 10px; font-size: 15px; }
+    .way { flex-direction: row; align-items: center; margin-top: 8px; } .crew { gap: 8px; } .crew img:nth-child(n+3) { display: none; } .box { flex: 1 1 0; height: 44px; font-size: 15px; line-height: 17px; text-align: center; } .setups > :not(:last-child) .box { min-width: 88px; }
+    .down, .down.far { flex: 0 0 14px; width: 14px; height: 2px; margin: 0 12px 0 6px; } .down.far { flex: 1 1 14px; } .setups > :last-child .down { flex-basis: 8px; margin: 0 10px 0 4px; } .down::after { inset: auto -8px -5px auto; border-width: 6px 0 6px 9px; border-color: transparent transparent transparent var(--line); }
   }
+  @media (max-width: 380px) { .setups > :last-child .box { font-size: 13px; line-height: 15px; } }
+
+  /* ===== connectors: the best known apps, the full list is in the docs ===== */
+  .sand { height: 56px; overflow: clip; background: #000; }   /* a bar of sand keeps two black screens apart */
+  .sand canvas { display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
+  .apps { padding-block: 88px 72px; }
+  .tiles { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 16px; margin-top: 56px; }
+  .tiles li { display: grid; place-items: center; height: 124px; background: #19191c; }
+  .tiles .all { display: grid; place-items: center; width: 100%; height: 100%; background: var(--yellow); color: #000; font-size: 28px; line-height: 1; font-weight: 600; letter-spacing: -.02em; }
+  .apps p { margin-top: 28px; font-size: 18px; line-height: 1.45; color: #b9b9bd; }
+  .apps p a { color: #fff; }
+  @media (max-width: 1240px), (max-height: 800px) { .tiles { gap: 12px; margin-top: 36px; } .tiles li { height: 100px; } .tiles img { width: 38px; height: 38px; } .apps p { margin-top: 22px; font-size: 16px; } }
+  @media (max-width: 860px) { .apps { padding-block: 76px 40px; } .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 24px; } .tiles li { height: 72px; } .tiles img { width: 32px; height: 32px; } .tiles .all { font-size: 21px; } .apps p { margin-top: 18px; font-size: 15px; } }
 </style>
 </head>
 <body>
-
-
-
 <!--HEADER-->
 
 <div class="hero-wrapper" id="hero-wrapper">
@@ -205,177 +231,94 @@
 </div>
 
 <main>
-<section class="claim">
-  <p>Blazing-fast, serverless context layer for software factories and AI agents. No database. Just a bucket.</p>
+<section class="screen say" id="how">
+  <canvas class="bottom" aria-hidden="true"></canvas>
+  <p>fyrr is open source full&#8209;text and vector search for teams and their agents: blazing fast, scalable and cheap. <span>Connect <span class="marks" role="img" aria-label="Slack, Notion, Jira, Google Drive and 53 more"><i><img src="/art/logos/slack.svg" alt=""></i><i><img src="/art/logos/notion.svg" alt=""></i><i><img src="/art/logos/jira.svg" alt=""></i><i><img src="/art/logos/google-drive.svg" alt=""></i><i><small>+53</small></i></span> apps, index them in your own S3 bucket and get the right context&nbsp;in&nbsp;</span><b>~15&nbsp;ms.</b></p>
 </section>
 
-<section class="section" id="factory">
-  <div class="wrap">
-    <div class="head head--row rv">
-      <div>
-        <p class="eyebrow">For coding agents</p>
-        <h2 class="title">Coding agents know your code.<br>fyrr gives them everything else.</h2>
-      </div>
-      <p class="sub sub--side">An agent that writes code on its own sees only the repository. It does not know why the ticket exists, what the team agreed in chat or what was already tried. fyrr lets it look that up.</p>
-    </div>
-    <div class="stage stage--wide rv">
-      <canvas class="stage__fog" data-seed="5" aria-hidden="true"></canvas>
-      <ol class="pillars">
-        <li class="panel"><p class="panel__bar"><span>Understand</span><span>01</span></p><div class="panel__body"><b>It reads the ticket and the discussion first</b><span>Before it writes code, the agent searches your tickets, chats, pull requests and docs for what was asked, agreed and already tried.</span></div></li>
-        <li class="panel"><p class="panel__bar"><span>Scale</span><span>02</span></p><div class="panel__body"><b>Run as many agents as you like</b><span>Every agent searches the same index straight from your S3 bucket. There is no server to grow when you add more agents.</span></div></li>
-        <li class="panel"><p class="panel__bar"><span>Protect</span><span>03</span></p><div class="panel__body"><b>Each agent sees only what it needs</b><span>Let bug-fixing agents read engineering docs and nothing else. If a malicious issue tricks one into looking for salaries, it finds nothing.</span></div></li>
-        <li class="panel"><p class="panel__bar"><span>Trace</span><span>04</span></p><div class="panel__body"><b>See what the agent had read</b><span>Every search result says which version of your knowledge it came from. When a change goes wrong, you can check what the agent knew.</span></div></li>
-      </ol>
-    </div>
-    <p class="note">A software factory is a set of coding agents that turn tickets into pull requests with nobody watching each step. <a href="docs/software-factory">Set one up with fyrr</a></p>
+<section class="screen versus" id="numbers">
+  <h2>How fyrr compares. <span>Slide to your size.</span></h2>
+  <div class="sizes">
+    <label>Documents <output></output><input type="range" id="docs" min="0" max="300" value="100"></label>
+    <label>Searches a month <output></output><input type="range" id="asks" min="0" max="200" value="100"></label>
+  </div>
+  <div class="runs"></div>
+  <p class="fine">Price is our estimate from AWS list prices with one machine for each product; the <a href="/compare">full comparison</a> prices production setups. Speed is the median of a repeated search over MS MARCO passages on an i9&#8209;12900H with local storage, interpolated between <a href="/homepage-runs.json">our runs</a>; ~ is an estimate past the largest one or a run on a busy machine. On 20,000 company documents fyrr finds 94.8% of the right documents in the first ten results, Onyx 94.5%.</p>
+</section>
+
+<section class="screen access" id="access">
+  <canvas class="top" aria-hidden="true"></canvas><canvas class="bottom" aria-hidden="true"></canvas>
+  <h2>Everyone finds only what they may read. <span>fyrr respects the permissions from your apps.</span></h2>
+  <p class="ask">Why did we stop retrying failed payments?</p>
+  <div class="fork" aria-hidden="true"></div>
+  <ul class="finds">
+    <li><header><img class="face" src="/art/ada.png" width="48" height="48" alt=""><div><h3>Ada</h3><small>engineer</small></div><b>2 found</b></header>
+      <ul><li><img src="/art/logos/github.svg" alt="GitHub">Stop payment retries</li><li><img src="/art/logos/slack.svg" alt="Slack">Cards charged twice</li><li class="no" role="img" aria-label="Hidden" style="--n:15"></li></ul></li>
+    <li><header><img class="face" src="/art/grace.png" width="48" height="48" alt=""><div><h3>Grace</h3><small>finance</small></div><b>2 found</b></header>
+      <ul><li class="no" role="img" aria-label="Hidden" style="--n:20"></li><li><img src="/art/logos/slack.svg" alt="Slack">Cards charged twice</li><li><img src="/art/logos/google-drive.svg" alt="Google Drive">Cost of refunds</li></ul></li>
+    <li><header><img class="face" src="/art/agent.png" width="48" height="48" alt=""><div><h3>Agent</h3><small>fixes bugs</small></div><b>1 found</b></header>
+      <ul><li><img src="/art/logos/github.svg" alt="GitHub">Stop payment retries</li><li class="no" role="img" aria-label="Hidden" style="--n:19"></li><li class="no" role="img" aria-label="Hidden" style="--n:15"></li></ul></li>
+  </ul>
+</section>
+
+<section class="screen bucket" id="serverless">
+  <h2>No database. Just a bucket. <span>Kill any server. Nothing is lost.</span></h2>
+  <div class="arch" role="img" aria-label="Your apps feed any number of writers. Writers publish to one S3 bucket with the content, vectors, full-text index, permissions and every version. Any number of readers answer your agents from it, each with a cache on SSD and in memory. Writers and readers call the embedding model you choose. Writers, bucket and readers run in your cloud.">
+    <div class="zone">Your cloud</div><div class="calls"></div>
+    <div class="card c1"><b>Your apps</b><small>via connectors</small></div><div class="to c2"></div>
+    <div class="card c3"><b>Writer</b><i>×N</i><small>reads your apps</small></div><div class="to c4"></div>
+    <div class="s3 c5"><b>S3 bucket</b><span>content</span><span>vectors</span><span>full-text index</span><span>permissions</span><span>every version</span></div><div class="to c6"></div>
+    <div class="card c7"><b>Reader</b><i>×N</i><small>answers searches</small><span class="cache">SSD + memory cache</span></div><div class="to c8"></div>
+    <div class="card c9"><b>Your agents</b><small>any AI agent</small></div>
+    <div class="card model"><b>Embedding model</b><small>the one you choose</small></div>
   </div>
 </section>
 
-<section class="section" id="why">
-  <div class="wrap">
-    <div class="head head--row rv">
-      <div>
-        <p class="eyebrow">For people and their AI</p>
-        <h2 class="title">Ask the whole company.<br>Without asking the whole company.</h2>
-      </div>
-      <p class="sub sub--side">The same context layer answers the AI apps your people already use. Everyone asks in their own words and gets only what they are allowed to read.</p>
-    </div>
-    <div class="stage stage--wide rv">
-      <canvas class="stage__fog" data-seed="7" aria-hidden="true"></canvas>
-      <ol class="pillars">
-        <li class="panel"><p class="panel__bar"><span>Find</span><span>01</span></p><div class="panel__body"><b>Works in the AI you already use</b><span>Plug fyrr into Claude, Cursor or any MCP app. Ask there, and it searches your docs, chats, tickets and code.</span></div></li>
-        <li class="panel"><p class="panel__bar"><span>Protect</span><span>02</span></p><div class="panel__body"><b>Only what each person may read</b><span>It follows each document&rsquo;s access rules, taken from the app or set by you. Nobody finds what they could not open themselves.</span></div></li>
-        <li class="panel"><p class="panel__bar"><span>Scale</span><span>03</span></p><div class="panel__body"><b>As many readers as you need</b><span>Readers only read from the bucket and never coordinate, so you add more as you grow. No database or search cluster to outgrow.</span></div></li>
-        <li class="panel"><p class="panel__bar"><span>Own</span><span>04</span></p><div class="panel__body"><b>Your data stays yours</b><span>It runs in your own cloud. Text leaves it only for the AI model you choose to understand it.</span></div></li>
-      </ol>
-    </div>
-    <p class="note">Also indexes <a href="docs/local-cache">local files</a>. A Python SDK lets you <a href="docs/connectors/authoring">write your own connector</a>.</p>
-  </div>
+<section class="screen teams" id="teams">
+  <canvas class="top" aria-hidden="true"></canvas>
+  <h2>From one laptop to the whole company. <span>No server until everyone joins.</span></h2>
+  <ul class="setups">
+    <li><header><h3>Just you</h3><b>no server</b></header>
+      <div class="way"><div class="crew"><img class="face" src="/art/ada.png" width="48" height="48" alt=""></div><i class="down far"></i><div class="box">A folder</div></div><p>Your notes, files and repos, on your own laptop.</p></li>
+    <li><header><h3>Your team</h3><b>no server</b></header>
+      <div class="way"><div class="crew"><img class="face" src="/art/ada.png" width="48" height="48" alt=""><img class="face" src="/art/max.png" width="48" height="48" alt=""><img class="face" src="/art/grace.png" width="48" height="48" alt=""></div><i class="down far"></i><div class="box">S3 bucket</div></div><p>One shared bucket. Everyone who can open it can read all of it.</p></li>
+    <li><header><h3>The company</h3><b>one server</b></header>
+      <div class="way"><div class="crew"><img class="face" src="/art/ada.png" width="48" height="48" alt=""><img class="face" src="/art/sam.png" width="48" height="48" alt=""><img class="face" src="/art/max.png" width="48" height="48" alt=""><img class="face" src="/art/grace.png" width="48" height="48" alt=""><img class="face" src="/art/agent.png" width="48" height="48" alt=""></div><i class="down"></i><div class="box server">fyrr server</div><i class="down"></i><div class="box">S3 bucket</div></div><p>It checks your company login. Everyone finds only what they may read.</p></li>
+  </ul>
 </section>
 
-<section class="section" id="numbers">
-  <div class="wrap">
-    <div class="head rv">
-      <p class="eyebrow">Performance</p>
-      <h2 class="title">15 milliseconds.<br>95% recall@10.</h2>
-      <p class="sub">Fast enough for an agent to search at every step. Accurate enough to trust what comes back.</p>
-    </div>
-    <div class="stage stage--wide rv">
-      <canvas class="stage__fog" data-seed="4" aria-hidden="true"></canvas>
-      <div class="cards perf2">
-        <figure class="panel lat2">
-          <figcaption class="panel__bar"><span>Search latency</span><span>lower is better</span></figcaption>
-          <div class="panel__body">
-            <p class="ranks2__head"><b>15 ms</b> median for a repeated search.</p>
-            <div class="rows">
-              <span class="is-fyrr">Repeated, median</span><div class="bar bar--fyrr"><i style="--w:5%"></i></div><b class="is-fyrr">15 ms</b>
-              <span class="is-fyrr">Repeated, p95</span><div class="bar bar--fyrr"><i style="--w:6%"></i></div><b class="is-fyrr">18 ms</b>
-              <span>First ask, median</span><div class="bar"><i style="--w:88%"></i></div><b>263 ms</b>
-            </div>
-            <p class="perf2__note">A first ask waits for the embedding provider. 20,000 documents on local storage, 250 searches each, one client. <a href="/compare#provenance">Date, commit and hardware</a>.</p>
-          </div>
-        </figure>
-        <figure class="panel lat2">
-          <figcaption class="panel__bar"><span>EnterpriseRAG-Bench</span><span>higher is better</span></figcaption>
-          <div class="panel__body">
-            <p class="ranks2__head"><b>94.8%</b> recall@10. The right documents in the top ten.</p>
-            <div class="rows">
-              <span class="is-fyrr">fyrr</span><div class="bar bar--fyrr"><i style="--w:94.8%"></i></div><b class="is-fyrr">94.8%</b>
-              <span>Other A</span><div class="bar"><i style="--w:94.5%"></i></div><b>94.5%</b>
-              <span>Other B</span><div class="bar"><i style="--w:89.5%"></i></div><b>89.5%</b>
-            </div>
-            <p class="perf2__note">235 questions over 20,000 documents. <a href="/compare">Each system, its version and source</a>.</p>
-          </div>
-        </figure>
-        <figure class="panel cost3">
-          <figcaption class="panel__bar"><span>Running cost</span><span>lower is better</span></figcaption>
-          <div class="panel__body">
-            <div class="cost3__text">
-              <p class="ranks2__head"><b>Minimal cost.</b> Nothing to keep running while nobody searches.</p>
-              <dl class="cost3__facts">
-                <div><dt>Personal</dt><dd>fyrr runs as an MCP server on your laptop. No login.</dd></div>
-                <div><dt>Team</dt><dd>The same on each teammate&rsquo;s laptop, one shared index. No login.</dd></div>
-                <div><dt>Company</dt><dd>One shared fyrr server with company login.</dd></div>
-                <div><dt>Others</dt><dd>Two self-hosted alternatives, as measured in the <a href="/compare">comparison</a>.</dd></div>
-              </dl>
-            </div>
-            <div class="cost3__chart">
-              <div class="cost3__cols" aria-label="Always-on services besides storage: fyrr for one person 0, for a team 0, for a company 1; two self-hosted alternatives, as measured in the comparison, 12 and 8.">
-                <div class="cost3__col is-fyrr"><b>0</b><span>fyrr <br>personal</span></div>
-                <div class="cost3__col is-fyrr"><b>0</b><span>fyrr <br>team</span></div>
-                <div class="cost3__col is-fyrr"><b>1</b><i style="--n:1"></i><span>fyrr <br>company</span></div>
-                <div class="cost3__col"><b>12</b><i style="--n:12"></i><span>Other <br>A</span></div>
-                <div class="cost3__col"><b>8</b><i style="--n:8"></i><span>Other <br>B</span></div>
-              </div>
-              <p class="cost3__unit">Always-on services besides storage</p>
-            </div>
-          </div>
-        </figure>
-      </div>
-    </div>
-  </div>
+<div class="sand" aria-hidden="true"><canvas></canvas><canvas></canvas></div>
+<section class="screen apps" id="connectors">
+  <h2>57 connectors. <span>Missing one? Write it in Python.</span></h2>
+  <ul class="tiles">
+    <li><img src="/art/logos/slack.svg" width="44" height="44" alt="Slack"></li>
+    <li><img src="/art/logos/microsoft-teams.svg" width="44" height="44" alt="Microsoft Teams"></li>
+    <li><img src="/art/logos/gmail.svg" width="44" height="44" alt="Gmail"></li>
+    <li><img src="/art/logos/google-calendar.svg" width="44" height="44" alt="Google Calendar"></li>
+    <li><img src="/art/logos/google-drive.svg" width="44" height="44" alt="Google Drive"></li>
+    <li><img src="/art/logos/onedrive.svg" width="44" height="44" alt="OneDrive"></li>
+    <li><img src="/art/logos/dropbox.svg" width="44" height="44" alt="Dropbox"></li>
+    <li><img src="/art/logos/notion.svg" width="44" height="44" alt="Notion"></li>
+    <li><img src="/art/logos/confluence.svg" width="44" height="44" alt="Confluence"></li>
+    <li><img src="/art/logos/jira.svg" width="44" height="44" alt="Jira"></li>
+    <li><img src="/art/logos/github.svg" width="44" height="44" alt="GitHub"></li>
+    <li><img src="/art/logos/gitlab.svg" width="44" height="44" alt="GitLab"></li>
+    <li><img src="/art/logos/bitbucket.svg" width="44" height="44" alt="Bitbucket"></li>
+    <li><img src="/art/logos/linear.svg" width="44" height="44" alt="Linear"></li>
+    <li><img src="/art/logos/asana.svg" width="44" height="44" alt="Asana"></li>
+    <li><img src="/art/logos/trello.svg" width="44" height="44" alt="Trello"></li>
+    <li><img src="/art/logos/salesforce.svg" width="44" height="44" alt="Salesforce"></li>
+    <li><img src="/art/logos/zendesk.svg" width="44" height="44" alt="Zendesk"></li>
+    <li><img src="/art/logos/intercom.svg" width="44" height="44" alt="Intercom"></li>
+    <li><img src="/art/logos/discord.svg" width="44" height="44" alt="Discord"></li>
+    <li><img src="/art/logos/airtable.svg" width="44" height="44" alt="Airtable"></li>
+    <li><img src="/art/logos/snowflake.svg" width="44" height="44" alt="Snowflake"></li>
+    <li><img src="/art/logos/postgresql.svg" width="44" height="44" alt="PostgreSQL"></li>
+    <li><a class="all" href="/docs/connectors" aria-label="34 more connectors">+34</a></li>
+  </ul>
+  <p>29 are tested daily against the real app, 6 more only for reading, 22 against simulated APIs. <a href="/docs/connectors">See all 57</a></p>
 </section>
-
-<section class="section" id="serverless">
-  <div class="wrap">
-    <div class="head head--row rv">
-      <div>
-        <p class="eyebrow">Serverless</p>
-        <h2 class="title">No database.<br>Just a bucket.</h2>
-      </div>
-      <p class="sub sub--side">Everything fyrr knows lives as files in one S3 bucket. Small teams run nothing around the clock; a whole company adds one small service.</p>
-      <p class="lambda-note rv">The reader also runs on <a href="/docs/lambda">AWS Lambda (experimental)</a>: no always-on reader server, pay per request.</p>
-    </div>
-    <div class="pxflow rv">
-      <canvas class="stage__fog" data-seed="3" aria-hidden="true"></canvas>
-      <svg class="pxd pxd--wide" data-mode="base" viewBox="0 0 1120 300" shape-rendering="crispEdges" role="img" aria-label="Your tools feed any number of writers; they publish to one S3 bucket that holds the whole index; any number of readers serve agents over MCP. Writers and readers call an embeddings API. No database, cluster or queue."><defs><pattern id="wbase-dy" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#ffea5d"/><rect x="2" y="2" width="2" height="2" fill="#ffea5d"/></pattern><pattern id="wbase-dg" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#3a3a3a"/><rect x="2" y="2" width="2" height="2" fill="#3a3a3a"/></pattern></defs><rect x="12" y="100" width="150" height="58" fill="url(#wbase-dg)"/><rect x="6" y="106" width="150" height="58" fill="url(#wbase-dg)"/><rect class="px-box" x="0" y="112" width="150" height="58"/><text class="px-title" x="14" y="136">Your company data</text><text class="px-sub" x="14" y="154">via connectors</text><path class="px-line" d="M150 141H196"/><rect class="px-zone" x="176" y="60" width="768" height="160"/><rect x="190" y="54" width="96" height="14" fill="#000"/><text class="px-cap px-dim" x="197" y="65">YOUR CLOUD</text><rect x="210" y="100" width="170" height="58" fill="url(#wbase-dg)"/><rect x="204" y="106" width="170" height="58" fill="url(#wbase-dg)"/><rect class="px-box" x="198" y="112" width="170" height="58"/><text class="px-title" x="212" y="136">Writer</text><text class="px-sub" x="212" y="154">reads your apps</text><text class="px-n" x="356" y="136" text-anchor="end">×N</text><path class="px-line" d="M368 141H420"/><rect x="422" y="86" width="274" height="110" fill="url(#wbase-dy)"/><rect x="422" y="86" width="274" height="110" fill="none" stroke="#ffea5d" stroke-width="2"/><rect x="438" y="104" width="134" height="34" fill="#000"/><text class="px-big" x="448" y="128">S3 bucket</text><rect x="438" y="146" width="242" height="40" fill="#000"/><text class="px-sub" x="448" y="162">content · vectors · full-text index</text><text class="px-sub" x="448" y="178">permissions · every version</text><path class="px-line" d="M696 141H748"/><rect x="762" y="100" width="170" height="58" fill="url(#wbase-dg)"/><rect x="756" y="106" width="170" height="58" fill="url(#wbase-dg)"/><rect class="px-box" x="750" y="112" width="170" height="58"/><text class="px-title" x="764" y="136">Reader</text><text class="px-sub" x="764" y="154">answers searches</text><text class="px-n" x="908" y="136" text-anchor="end">×N</text><path class="px-line" d="M920 141H970"/><rect class="px-box" x="970" y="112" width="150" height="58"/><text class="px-title" x="984" y="136">Agents</text><text class="px-sub" x="984" y="154">any AI agent</text><path class="px-dash" d="M283 170V268H470M835 170V268H650"/><rect class="px-chip" x="470" y="250" width="180" height="36"/><text class="px-cap" x="560" y="266" text-anchor="middle">Embedding model</text><text class="px-sub" x="560" y="280" text-anchor="middle">the AI model you choose</text><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M150 141H196" dur="1.0s" begin="0s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M150 141H196" dur="1.0s" begin="0.5s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M368 141H420" dur="1.2s" begin="0.3s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M368 141H420" dur="1.2s" begin="0.9s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M696 141H748" dur="1.2s" begin="0.6s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M696 141H748" dur="1.2s" begin="1.2s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M920 141H970" dur="1.0s" begin="0.2s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M970 141H920" dur="1.0s" begin="0.7s" repeatCount="indefinite" calcMode="linear"/></rect></svg>
-      <svg class="pxd pxd--tall" data-mode="base" viewBox="0 0 360 620" shape-rendering="crispEdges" role="img" aria-label="Your tools feed any number of writers; they publish to one S3 bucket that holds the whole index; any number of readers serve agents over MCP. Writers and readers call an embeddings API. No database, cluster or queue."><defs><pattern id="tbase-dy" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#ffea5d"/><rect x="2" y="2" width="2" height="2" fill="#ffea5d"/></pattern><pattern id="tbase-dg" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#3a3a3a"/><rect x="2" y="2" width="2" height="2" fill="#3a3a3a"/></pattern></defs><rect x="72" y="8" width="240" height="58" fill="url(#tbase-dg)"/><rect x="66" y="14" width="240" height="58" fill="url(#tbase-dg)"/><rect class="px-box" x="60" y="20" width="240" height="58"/><text class="px-title" x="74" y="44">Your company data</text><text class="px-sub" x="74" y="62">any source, any connector</text><path class="px-line" d="M180 78V118"/><rect x="72" y="120" width="240" height="58" fill="url(#tbase-dg)"/><rect x="66" y="126" width="240" height="58" fill="url(#tbase-dg)"/><rect class="px-box" x="60" y="132" width="240" height="58"/><text class="px-title" x="74" y="156">Writer</text><text class="px-sub" x="74" y="174">reads your apps</text><text class="px-n" x="288" y="156" text-anchor="end">×N</text><path class="px-line" d="M180 190V226"/><rect x="20" y="228" width="320" height="112" fill="url(#tbase-dy)"/><rect x="20" y="228" width="320" height="112" fill="none" stroke="#ffea5d" stroke-width="2"/><rect x="36" y="246" width="134" height="34" fill="#000"/><text class="px-big" x="46" y="270">S3 bucket</text><rect x="36" y="288" width="288" height="40" fill="#000"/><text class="px-sub" x="46" y="304">content · vectors · full-text index</text><text class="px-sub" x="46" y="320">permissions · every version</text><path class="px-line" d="M180 340V386"/><rect x="72" y="388" width="240" height="58" fill="url(#tbase-dg)"/><rect x="66" y="394" width="240" height="58" fill="url(#tbase-dg)"/><rect class="px-box" x="60" y="400" width="240" height="58"/><text class="px-title" x="74" y="424">Reader</text><text class="px-sub" x="74" y="442">answers searches</text><text class="px-n" x="288" y="424" text-anchor="end">×N</text><path class="px-line" d="M180 458V494"/><rect class="px-box" x="60" y="494" width="240" height="58"/><text class="px-title" x="74" y="518">Agents</text><text class="px-sub" x="74" y="536">any AI agent</text><rect class="px-chip" x="60" y="574" width="240" height="40"/><text class="px-cap" x="180" y="591" text-anchor="middle">Embedding model</text><text class="px-sub" x="180" y="606" text-anchor="middle">the AI model you choose</text><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M180 78V118" dur="1.0s" begin="0s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M180 190V218" dur="0.9s" begin="0.4s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M180 350V386" dur="0.9s" begin="0.2s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M180 458V494" dur="0.8s" begin="0.6s" repeatCount="indefinite" calcMode="linear"/></rect><rect class="px-packet" x="-2" y="-2" width="4" height="4"><animateMotion path="M180 494V458" dur="0.8s" begin="0.1s" repeatCount="indefinite" calcMode="linear"/></rect></svg>
-    </div>
-  </div>
-</section>
-
-<section class="section" id="teams">
-  <div class="wrap">
-    <div class="head rv">
-      <p class="eyebrow">Deploy your way</p>
-      <h2 class="title">From one laptop<br>to the whole company.</h2>
-    </div>
-    <div class="stage stage--wide rv">
-      <canvas class="stage__fog" data-seed="9" aria-hidden="true"></canvas>
-      <div class="ways4">
-        <figure class="panel ways">
-          <figcaption class="panel__bar"><span>Just you</span></figcaption>
-          <div class="panel__body">
-            <svg class="mini" viewBox="0 0 200 112" shape-rendering="crispEdges" role="img" aria-label="One person with their own index; no server."><defs><pattern id="mp1" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#ffea5d"/><rect x="2" y="2" width="2" height="2" fill="#ffea5d"/></pattern></defs><rect class="mp-ix" style="fill:url(#mp1)" x="78" y="10" width="44" height="26"/><path class="mp-l" d="M100 36V84"/><rect class="mp-p" x="97" y="86" width="6" height="6"/><text class="mp-t" x="100" y="108" text-anchor="middle">NO SERVER</text></svg>
-            <b>Your files, notes and repos, searched by your coding agent.</b>
-          </div>
-        </figure>
-        <figure class="panel ways">
-          <figcaption class="panel__bar"><span>A team</span></figcaption>
-          <div class="panel__body">
-            <svg class="mini" viewBox="0 0 200 112" shape-rendering="crispEdges" role="img" aria-label="A team sharing one index; each agent runs its own reader; no server."><defs><pattern id="mp2" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#ffea5d"/><rect x="2" y="2" width="2" height="2" fill="#ffea5d"/></pattern></defs><rect class="mp-ix" style="fill:url(#mp2)" x="78" y="10" width="44" height="26"/><path class="mp-l" d="M100 36V72M76 72H124"/><path class="mp-l" d="M76 72V84"/><path class="mp-l" d="M100 72V84"/><path class="mp-l" d="M124 72V84"/><rect class="mp-p" x="73" y="86" width="6" height="6"/><rect class="mp-p" x="97" y="86" width="6" height="6"/><rect class="mp-p" x="121" y="86" width="6" height="6"/><text class="mp-t" x="100" y="108" text-anchor="middle">NO SERVER</text></svg>
-            <b>One shared index, no server. Each teammate&rsquo;s agent searches it directly.</b>
-          </div>
-        </figure>
-        <figure class="panel ways">
-          <figcaption class="panel__bar"><span>The company</span></figcaption>
-          <div class="panel__body">
-            <svg class="mini" viewBox="0 0 200 112" shape-rendering="crispEdges" role="img" aria-label="One index and one server for the whole company."><defs><pattern id="mp3" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#ffea5d"/><rect x="2" y="2" width="2" height="2" fill="#ffea5d"/></pattern></defs><rect class="mp-ix" style="fill:url(#mp3)" x="52" y="10" width="96" height="26"/><path class="mp-l" d="M100 36V46"/><rect class="mp-srv" x="78" y="46" width="44" height="16"/><text class="mp-t mp-k" x="100" y="57" text-anchor="middle">SERVER</text><path class="mp-l" d="M100 62V72M28 72H172"/><path class="mp-l" d="M28 72V84"/><path class="mp-l" d="M46 72V84"/><path class="mp-l" d="M64 72V84"/><path class="mp-l" d="M82 72V84"/><path class="mp-l" d="M100 72V84"/><path class="mp-l" d="M118 72V84"/><path class="mp-l" d="M136 72V84"/><path class="mp-l" d="M154 72V84"/><path class="mp-l" d="M172 72V84"/><rect class="mp-p" x="25" y="86" width="6" height="6"/><rect class="mp-p" x="43" y="86" width="6" height="6"/><rect class="mp-p" x="61" y="86" width="6" height="6"/><rect class="mp-p" x="79" y="86" width="6" height="6"/><rect class="mp-p" x="97" y="86" width="6" height="6"/><rect class="mp-p" x="115" y="86" width="6" height="6"/><rect class="mp-p" x="133" y="86" width="6" height="6"/><rect class="mp-p" x="151" y="86" width="6" height="6"/><rect class="mp-p" x="169" y="86" width="6" height="6"/><text class="mp-t" x="100" y="108" text-anchor="middle">ONE SERVER</text></svg>
-            <b>One index and one server, behind your company login.</b>
-          </div>
-        </figure>
-        <figure class="panel ways">
-          <figcaption class="panel__bar"><span>Training &amp; evals</span></figcaption>
-          <div class="panel__body">
-            <svg class="mini" viewBox="0 0 200 112" shape-rendering="crispEdges" role="img" aria-label="One fixed index read by many parallel readers."><defs><pattern id="mp4" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#ffea5d"/><rect x="2" y="2" width="2" height="2" fill="#ffea5d"/></pattern></defs><rect class="mp-ix" style="fill:url(#mp4)" x="52" y="10" width="96" height="26"/><path class="mp-l" d="M25 36V74"/><rect class="mp-rd" x="15" y="74" width="20" height="18"/><path class="mp-l" d="M55 36V74"/><rect class="mp-rd" x="45" y="74" width="20" height="18"/><path class="mp-l" d="M85 36V74"/><rect class="mp-rd" x="75" y="74" width="20" height="18"/><path class="mp-l" d="M115 36V74"/><rect class="mp-rd" x="105" y="74" width="20" height="18"/><path class="mp-l" d="M145 36V74"/><rect class="mp-rd" x="135" y="74" width="20" height="18"/><path class="mp-l" d="M175 36V74"/><rect class="mp-rd" x="165" y="74" width="20" height="18"/><text class="mp-t" x="100" y="108" text-anchor="middle">READERS ×N</text></svg>
-            <b>A fixed index that changes only when you update it. Search it in parallel.</b>
-          </div>
-        </figure>
-      </div>
-    </div>
-    <p class="note">Every way: no database. <a href="docs/deployment">How to deploy</a></p>
-  </div>
-</section>
+<div class="sand" aria-hidden="true"><canvas></canvas><canvas></canvas></div>
 
 <!--END-->
 </main>
