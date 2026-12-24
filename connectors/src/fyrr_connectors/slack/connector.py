@@ -3,7 +3,6 @@
 import hashlib
 import json
 import re
-import syslog
 import time
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
@@ -335,6 +334,11 @@ class Slack(Connector[Settings, Scope]):
         changed = signs(messages)
         due = {thread for _, thread in shown} - known_threads
         due |= {thread for thread, sign in changed.items() if sign >= look}
+        saved = self.state.channels.get(channel.id)
+        if news and saved and not saved.step and len(saved.look) == 2 and saved.threads:
+            # During a first read the thread rotation has not started yet.
+            # Only skip threads confirmed by the writer's revision view.
+            due -= {stamp for stamp in known_threads if stamp <= saved.threads}
         rest = changed.keys() - due
         open_ones = {m.ts for m in messages if m.ts in rest - known_threads and self._answered(m)}
         again = rest & known_threads
@@ -397,6 +401,8 @@ class Slack(Connector[Settings, Scope]):
         look, *going_on = previous.look or [previous.since]
         first = going_on[0] if going_on else frontier
         begun = replace(previous, look=[look, first])
+        if large and not previous.step:
+            begun.threads = 0
         news = recent, max(0, previous.sweeps[0] - OVERLAP)
         for rest, changes in self._parts(channel, oldest, latest, max(0, look - OVERLAP), news):
             # Stopped here, the next run reads from `rest` on. Without anchors, which would
@@ -551,7 +557,12 @@ class Slack(Connector[Settings, Scope]):
             for key, place in places.items()
             if key not in self.blank and place.sweeps[1] - place.start >= TARGET // 2
         ]
-        longest = min(behind, default=(0, None))[1]
+        # Packed clocks tie. Continue from the last early check, independently
+        # of where the news and rotations ended.
+        marker = self.state.early
+        longest = min(
+            behind, key=lambda pair: (pair[0], pair[1] <= marker, pair[1]), default=(0, None)
+        )[1]
         return [item for item in channels if item.id == longest or item.id in self.blank]
 
     def content(self, cursor):
@@ -559,26 +570,14 @@ class Slack(Connector[Settings, Scope]):
         self.state.seen = self.note
         large = len(self.channels) > SMALL_SCOPE
         if not large:
-            self.state.after = ""
+            self.state.after = self.state.early = ""
 
-        reported = None
-
-        def progress():
-            nonlocal reported
-            unread = len(self.channels) - sum(
-                bool(place.step) or len(place.look) != 2 for place in self.state.channels.values()
-            )
-            if unread != reported and (large or unread or reported):
-                syslog.syslog(syslog.LOG_INFO, f"fyrr slack unread_channels={unread}")
-            reported = unread
-
-        progress()
         pending: dict[str, Upsert | Delete] = {}
         # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
         weights: dict[str, int] = {}
         acknowledged = set(self.known)
         bad = set()
-        kept = self.state.encode()
+        kept = self.state.encode(len(self.channels))
         began = time.monotonic()
         due: float = HAND_OVER
 
@@ -620,8 +619,7 @@ class Slack(Connector[Settings, Scope]):
             self.state.channels = {
                 key: value for key, value in self.state.channels.items() if key in self.channels
             }
-            kept = self.state.encode()
-            progress()
+            kept = self.state.encode(len(self.channels))
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=kept)
             pending.clear()
             weights.clear()
@@ -685,10 +683,6 @@ class Slack(Connector[Settings, Scope]):
             identity = change.root_id.split(":")[2]
             if identity not in self.channels:
                 return
-            # One part can span batches. Rotate even if this batch ends
-            # before hand() can advance the channel's own frontier.
-            if large:
-                self.state.after = identity
             pending[change.root_id] = change
             weights[change.root_id] = weight
             if isinstance(change, Upsert):
@@ -697,20 +691,35 @@ class Slack(Connector[Settings, Scope]):
             else:
                 self.known.pop(change.root_id, None)
 
+        def checkpoint():
+            nonlocal due
+            elapsed = time.monotonic() - began
+            if elapsed >= due and (pending or self.state.encode(len(self.channels)) != kept):
+                due = 2 * elapsed
+                yield flush()
+
         def hand(channel, changes, place):
             """Takes the changes, notes that the channel is read up to `place`, and from time to
             time hands over what there is: a run can be stopped at any moment."""
-            nonlocal due
             for change in changes:
                 yield from take(change)
+                # A window can cover many slow thread reads. Save the batch and
+                # turn, but advance the frontier only after the whole part.
+                if large:
+                    self.state.after = channel.id
+                    if not place.step and len(place.look) == 2 and ":thread:" in change.root_id:
+                        saved = self.state.channels.get(channel.id)
+                        self.state.channels[channel.id] = replace(
+                            place,
+                            since=saved.since if saved else 0,
+                            threads=int(change.root_id.rsplit(":", 1)[1]),
+                        )
+                    yield from checkpoint()
             if large:
                 self.state.after = channel.id
             empty = channel.id not in self.filled
             self.state.channels[channel.id] = replace(place, empty=empty)
-            elapsed = time.monotonic() - began
-            if elapsed >= due and (pending or self.state.encode() != kept):
-                due = 2 * elapsed
-                yield flush()
+            yield from checkpoint()
 
         def place(channel):
             state = self.state.channels.get(channel.id, ChannelCursor())
@@ -736,6 +745,8 @@ class Slack(Connector[Settings, Scope]):
                         continue
                     try:
                         yield from read(channel, hand)
+                        if large and read == self._early and channel.id not in self.blank:
+                            self.state.early = channel.id
                     except ApiError as error:
                         # Do not start a second retry cycle to check channels
                         # when the connection or rate budget is exhausted.

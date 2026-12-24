@@ -351,6 +351,9 @@ Under `sources`, look up the source ID from your configuration.
 - `documents` counts published documents once each, even with multiple sections.
   A completed read with zero documents may be empty or still waiting for a commit.
   A person's access can narrow what they find.
+- For a [Slack source](connectors/slack.md#the-first-sync) above 64 channels,
+  `unread_channels` counts channels whose first read has yet to finish, as of the
+  last saved batch (needs v0.3.0).
 - `quarantine_entries` counts skips by reason along the retained chain of content
   envelopes confirmed by the cursor, including pending work. One document can count
   more than once. The count stops at the first missing envelope. When maintenance

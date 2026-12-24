@@ -144,17 +144,18 @@ def test_300_independent_channel_frontiers_fit_even_without_compression():
             windows=times[3],
             threads=times[4],
             start=times[0],
-            step=times[9],
+            step=times[9] if n % 3 else 0,
             anchors=[times[1:3]],
             sweeps=times[5:7],
             look=times[7:9],
             empty=bool(n % 2),
         )
-    cursor.after = key
+    cursor.early = cursor.after = key
     encoded = cursor.encode()
     assert len(encoded.encode()) <= 16384
     resumed = Cursor.decode(encoded, scope)
-    assert resumed.after == key
+    assert encoded.startswith("U100:")
+    assert resumed.after == resumed.early == key
     assert resumed.channels.keys() == cursor.channels.keys()
     for key, old in cursor.channels.items():
         new = resumed.channels[key]
@@ -164,6 +165,8 @@ def test_300_independent_channel_frontiers_fit_even_without_compression():
             old.threads,
             old.empty,
         )
-        assert new.start <= old.start and new.sweeps[0] <= old.sweeps[0]
+        assert (0 < new.step <= old.step) if old.step else new.step == 0
+        assert 0 < new.start <= old.start
+        assert 0 < new.sweeps[0] <= old.sweeps[0]
     with pytest.raises(ValueError, match="slack_cursor_invalid"):
         Cursor.decode(encoded[:-10], scope)

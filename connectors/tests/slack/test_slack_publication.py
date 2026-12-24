@@ -609,10 +609,9 @@ def test_the_rotation_does_not_read_what_is_new_again(slack, slack_index):
     assert len([params for _, params in slack.requests if params.get("latest", "") >= news]) == 1
 
 
-def test_a_large_workspace_resumes_after_the_busy_channel(slack, slack_index, monkeypatch):
+def test_a_large_workspace_resumes_after_the_busy_channel(slack, slack_index):
     """Start from the v0.2.1 golden, stop in a thread-heavy channel and add work to it
     before every restart. Quiet channels still get their turns."""
-    import syslog
     from pathlib import Path
 
     golden = json.loads((Path(__file__).parent / "golden/content.json").read_text())[0]
@@ -630,8 +629,6 @@ def test_a_large_workspace_resumes_after_the_busy_channel(slack, slack_index, mo
     slack.post("C777")
     busy = f"C{1:031}"
     talk(slack, busy, 8)
-    progress = []
-    monkeypatch.setattr(syslog, "syslog", lambda level, message: progress.append(message))
     for turn in range(4):
         slack_index.limits = replace(slack_index.limits, max_rows=100 if turn else 5)
         talk(slack, busy, 1)
@@ -640,6 +637,8 @@ def test_a_large_workspace_resumes_after_the_busy_channel(slack, slack_index, mo
         slack_index.apply(next(stream))
         stream.close()
         assert len(slack_index.cursor.encode()) <= 16384
+        if not turn:
+            assert slack_index.cursor.startswith("U299:")
         if turn == 1:
             first = next(p for method, p in slack.requests if method.endswith("history"))
             assert first["channel"] == f"C{2:031}"
@@ -647,13 +646,12 @@ def test_a_large_workspace_resumes_after_the_busy_channel(slack, slack_index, mo
         "C001",
         *(f"C{n:031}" for n in range(1, 300)),
     }
-    assert "unread_channels=299" in progress[0]
     resumed = next(
         p for method, p in slack.requests if method.endswith("history") and p["channel"] == busy
     )
     assert resumed["oldest"] > slack.messages[busy][0]["ts"]
     slack_index.sync()
-    assert "unread_channels=0" in progress[-1]
+    assert slack_index.cursor.startswith("U0:")
     opened = slack_index.connector()
     opened._open(slack_index.cursor)
     assert len(opened.state.channels) == 300
@@ -676,3 +674,63 @@ def test_a_large_workspace_resumes_after_the_busy_channel(slack, slack_index, mo
         busy,
         *(f"C{n:031}" for n in range(3, 300)),
     }
+
+
+def test_a_timeout_inside_one_window_still_gives_the_next_channel_a_turn(slack, slack_index, sync):
+    slack.workspace_channels()
+    slack_index.scope["channel_types"] = ["public_channel"]
+    busy = f"C{1:031}"
+    slack.messages[busy].clear()
+    slack.post(busy)
+    for _ in range(60):
+        parent = slack.post(busy)
+        slack.post(busy, thread=parent["ts"])
+    slack.post(busy)
+    # Catalog first, then 3 seconds per request. All threads overlap a single window.
+    assert sync(slack_index, 330) is None
+    assert slack_index.published
+    assert sync(slack_index, 360) is None
+    assert any(f":C{2:031}:" in key for key in slack_index.published)
+    slack.requests.clear()
+    slack_index.sync()
+    first = next(p["ts"] for method, p in slack.requests if method.endswith("replies"))
+    assert first > slack.messages[busy][1]["ts"]
+    assert sum(":thread:" in key for key in slack_index.published) == 60
+
+
+def test_packed_channels_rotate_early_replies_and_only_reread_due_threads(
+    slack, slack_index, monkeypatch
+):
+    import random
+    import string
+
+    randomizer = random.Random(300)
+    slack.channels.clear()
+    slack.page_size = 100
+    parents = {}
+    for n in range(300):
+        key = "C" + "".join(randomizer.choices(string.ascii_uppercase + string.digits, k=31))
+        slack.channel(key, f"room-{n}")
+        parents[key] = slack.post(key, bot=True)["ts"]
+        talk(slack, key, 4)
+    slack.clock += 24 * HOUR
+    answer = slack.handle
+
+    def moving(*args):
+        slack.clock += 600_000
+        return answer(*args)
+
+    monkeypatch.setattr(slack, "handle", moving)
+    slack_index.sync()
+    slack.clock += 12 * HOUR
+    for key in sorted(parents)[:4]:
+        slack.post(key, thread=parents[key])
+    for turn, key in enumerate(sorted(parents)[:4]):
+        slack.clock += HOUR // 4
+        slack.requests.clear()
+        slack_index.sync()
+        assert len(slack_index.cursor.encode()) <= 16384
+        assert '"packed"' in slack_index.cursor
+        if turn:
+            assert len(slack.requests) < 2600
+        assert f"slack:T001:{key}:thread:{parents[key].replace('.', '')}" in slack_index.published

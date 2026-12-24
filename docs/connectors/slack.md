@@ -61,7 +61,9 @@ bots = false
 Set `include = ["*"]` and `channel_types = ["public_channel"]` in `[sources.scope]`.
 Keep `exclude` for exceptions. A source can match **300 channels** (64 in v0.2.1).
 If more match, the run fails with `slack_scope_exceeds_300_channels_use_several_sources`.
-Narrow the patterns or split the workspace across sources.
+This also stops permissions and members reads. The last published rights stay in
+force until a successful update. Narrow the patterns or split the workspace across
+sources.
 
 Each listing checks the current names and archive flags. A new match joins the next
 content sync. A channel that stops matching leaves the index at the next complete
@@ -119,9 +121,10 @@ starts with the channel after the last saved batch, then wraps around. A busy ch
 gets another turn where it left off. Allow enough time for the channel list, a history
 read and a batch. Keep the cursor between runs. `--full` starts over.
 
-Look for `fyrr slack unread_channels=` in the writer machine's system log (needs v0.3.0
-and a local syslog socket). The count includes channels partway through their first
-read. Zero means the first read finished. Publication and permissions can still be pending.
+For more than 64 channels, `fyrr writer status --sources` shows how many still need
+their first read (`unread_channels` in JSON, needs v0.3.0). The count comes from the
+last saved batch and includes partly read channels. At zero, publication and
+permissions can still be pending.
 
 For 300 channels with 15 messages each, no threads and one author, budget **about
 18 minutes** for the first content sync with an internal company app. That allows
@@ -129,8 +132,25 @@ For 300 channels with 15 messages each, no threads and one author, budget **abou
 and 600 [channel checks](https://docs.slack.dev/reference/methods/conversations.info/)
 at 50 per minute, in sequence. For a distributed app outside the Slack Marketplace
 under the stricter limit of one history request per minute, allow **just over five
-hours**. These are estimates. More pages, threads, authors, retries and restarts add
-time.
+hours**. More pages, threads, authors, retries and restarts add time.
+
+The default `--timeout 10m` splits even the 18-minute read across runs. **Permissions,
+members and reconciliation start over on timeout.** If the rights reads never finish,
+new documents can stay hidden and old grants stay in force.
+
+For the example above, allow about 18 minutes for permissions and 12 for members.
+Reconciliation reads history twice and can take about 30 minutes internally or
+10½ hours under the stricter limit. One worker can run all four reads in sequence.
+Start with these settings for `writer sync` or `writer serve` and adjust after measuring.
+
+| App | Worker timeout | `[sources.intervals]` for content, permissions and members | Reconcile |
+| --- | --- | --- | --- |
+| Internal | `--timeout 2h` | `2h` each | `1d` |
+| Distributed under the stricter limit | `--timeout 20h` | `20h` each | `1d` |
+
+Long intervals delay revocations. If you need faster updates, use an internal app
+and run permissions and members separately from the long history reads with
+[`--kind`](../cli.md#sync-sources). With `fixed`, omit both rights intervals.
 
 When you change `include` or `exclude`, only the added channels are read in full. A change
 of `bots` reads every channel again.

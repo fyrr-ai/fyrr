@@ -126,6 +126,8 @@ async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
     publish(&commit);
     let roots = source_roots(&worker, "slack").await;
     assert_eq!(roots.len(), 300);
+    let status = super::hosts::command(&worker, &["writer", "status", "--sources"]);
+    assert_eq!(status["sources"]["slack"]["unread_channels"], 0);
     assert_eq!(synced(&worker, &["--kind", "content"])["paid_calls"], 0);
 }
 

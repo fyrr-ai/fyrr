@@ -480,6 +480,15 @@ async fn source_status(
             "quarantine_history": if incomplete {"incomplete"} else {"complete"},
             "quarantine_entries": (!incomplete || !counts.is_empty()).then_some(counts),
         });
+        // Slack prefixes its large-workspace cursor with U<count>:. Never
+        // display the cursor itself, even when the provider returns junk.
+        if source.provider == "slack"
+            && let Some(value) = cursor.as_ref().and_then(|c| c.cursor.as_deref())
+            && let Some((count, _)) = value.strip_prefix('U').and_then(|v| v.split_once(':'))
+            && let Ok(unread @ 0..=300) = count.parse::<u16>()
+        {
+            row["unread_channels"] = json!(unread);
+        }
         if source.permissions == fyrr_core::config::PermissionsMode::Sync {
             row["unlinked_accounts"] = json!(unlinked.get(id));
         }
