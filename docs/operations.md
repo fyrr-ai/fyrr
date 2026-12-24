@@ -246,11 +246,12 @@ remove that directory (`rm -rf <reader.mirror_path>.paths`), because this
 release neither reads nor sweeps it.
 
 On S3, when an answer to the reader stays silent for 5 s, before its first byte or within its body,
-the reader drops the connection and asks for the missing bytes again, so one stalled connection need
-not use up the deadline of a query. The limit does not touch an answer that keeps delivering. A service that
-needs longer than 5 s before every first byte, such as a gateway that fetches a whole object before
-it answers, needs a higher limit: set `AWS_READ_TIMEOUT` (for example `20s`) in the reader's
-environment. The writer has no such limit unless that variable is set for it, too.
+the reader drops the connection and asks again for what is missing, the rest of a file or the whole
+page of a listing, so one stalled connection need not use up the deadline of a query. The limit does
+not touch an answer that keeps delivering. A service that needs longer than 5 s before every first
+byte, such as a gateway that fetches a whole object before it answers, needs a higher limit: set
+`AWS_READ_TIMEOUT` (for example `20s`) in the reader's environment. The writer has no such limit
+unless that variable is set for it, too.
 
 ## Maintenance and retention
 
