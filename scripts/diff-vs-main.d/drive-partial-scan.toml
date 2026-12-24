@@ -1,0 +1,90 @@
+# A failed export leaves the preceding file searchable. The other file leaves before retry.
+storage = ["local"]
+
+[fixture]
+documents = 1
+
+[fixture.fake]
+script = "google_drive/fake_drive.py"
+env = { FYRR_TEST_GDRIVE_KEY = "service_account" }
+source = """
+[[sources]]
+id = "drive"
+type = "google-drive"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+service_account = { env = "FYRR_TEST_GDRIVE_KEY" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+owners = ["owner@example.test"]
+"""
+
+[[step]]
+name = "export until the outage"
+fake = [
+  { op = "user", args = { email = "owner@example.test" } },
+  { op = "put", args = { file_id = "first", owner = "owner@example.test", content = "Příliš žluťoučký kůň" } },
+  { op = "put", args = { file_id = "second", owner = "owner@example.test", content = "Final page" } },
+  { op = "fail", args = { match = { path = "/files/second/export$" }, status = 503, retry_after = "61" } },
+]
+run = ["writer", "sync", "drive", "--kind", "content"]
+want = 1
+snapshot = false
+
+[[step]]
+name = "publish the first file"
+host = "commit"
+run = ["writer", "commit"]
+snapshot_parts = ["rows"]
+
+[[step]]
+name = "retry"
+fake = [{ op = "touch", args = { file_id = "second", trashed = true } }]
+run = ["writer", "sync", "drive", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the retry"
+host = "commit"
+run = ["writer", "commit"]
+snapshot_parts = ["rows"]
+
+[[expect]]
+match = '^export until the outage \| report\[0\]: .*"paid_calls": 0, "provider_calls": 1.* -> .*"paid_calls": 1, "provider_calls": 2'
+why = "The failed sync embeds the first file."
+required = true
+
+[[expect]]
+match = '^export until the outage \| (request (GET|PUT) ok |requests by kind (GET|PUT) )(dataset\.lance|head\.json|cursors|envelopes)\S* (0 -> 1|2 -> 3|4 -> 5|5 -> 6)$'
+why = "The worker stores the first file, its cursor and its envelope."
+
+[[expect]]
+match = '^publish the first file \| report\[0\]: .* -> \{"envelope_ids": \["env:drive/content/1/0"\]'
+why = "The first commit publishes the partial batch."
+
+[[expect]]
+match = '^publish the first file \| state\.rows\.drive/first: - -> \["sha256:'
+why = "The first file is readable after the failed sync."
+required = true
+
+[[expect]]
+match = '^publish the first file \| (request (GET|HEAD|LIST|PUT) (ok|not_found)|requests by kind (GET|HEAD|LIST|PUT)) (dataset\.lance|head\.json|cursors|envelopes|policy|publications)[/:]'
+why = "The first commit indexes the file and publishes a new head."
+
+[[expect]]
+match = '^retry \| report\[0\]: .*"paid_calls": 1.*"upserts": 1.* -> .*"paid_calls": 0.*"deletes": 0.*"upserts": 0'
+why = "The unchanged file needs no second embedding. The trashed file was never published."
+required = true
+
+[[expect]]
+match = '^retry \| (request (GET|HEAD|PUT) ok |requests by kind (GET|HEAD|PUT) )(dataset\.lance|envelopes/env:drive/content/)[/:0-9]'
+why = "The retry looks up the published revision and writes only a cursor envelope."
+
+[[expect]]
+match = '^commit the retry \| report\[0\]: \{"envelope_ids": \["env:drive/content/1/0"\].* -> \{"envelope_ids": \["env:drive/content/2/0"\]'
+why = "The cursor envelope follows the partial batch."
+
+[[expect]]
+match = '^commit the retry \| (request (GET|HEAD|PUT) (ok|not_found)|requests by kind (GET|HEAD|PUT)) (dataset\.lance|envelopes/env:drive/content/)[/:0-9]'
+why = "The index already has the first file. Only the cursor advances."

@@ -8,6 +8,7 @@ from documents import pdf, word
 from fake_drive import FOLDER, SHEET, SLIDES, FakeDrive
 
 from fyrr_connectors import testkit
+from fyrr_connectors._http import RetryPolicy
 from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.google_drive.client import ApiError
 
@@ -66,17 +67,78 @@ def test_a_bare_removed_entry_deletes_nothing_and_the_listing_repairs_it(
     assert index.listing() == ["deck-roadmap", "sheet-budget"]
 
 
+@pytest.mark.parametrize(("rescan", "page_size"), [(False, 2), (False, 1), (True, 2)])
+def test_a_trash_after_a_failed_listing_reaches_the_index(
+    drive: FakeDrive, index: Index, rescan: bool, page_size: int
+) -> None:
+    drive.page_size = page_size
+    if rescan:
+        drive.put("old", b"Published.", owner=ALICE)
+        index.sync()
+        index.cursor = None
+        drive.put("old", b"")
+    drive.put("first", b"First.", owner=ALICE)
+    drive.put("second", b"Second.", owner=ALICE)
+    drive.fail(_exported("second"), 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert set(index.revisions) == ({"old", "first"} if rescan else {"first"})
+    drive.touch("first", trashed=True)
+    assert index.sync()["first"]["op"] == "delete"
+    assert set(index.revisions) == {"second"}
+
+
+@pytest.mark.parametrize(
+    ("permissions", "expired"), [("fixed", False), ("sync", False), ("sync", True)]
+)
+def test_another_listing_cannot_replace_the_unfinished_drives_start_token(
+    drive: FakeDrive, index: Index, permissions: str, expired: bool
+) -> None:
+    drive.drive("Z", "Reports", [BOB])
+    drive.put("first", b"First.", drive="Z")
+    drive.put("keep", "Příliš žluťoučký kůň".encode(), drive="Z")
+    drive.put("late", b"Late.", drive="Z")
+    drive.fail(_exported("late"), 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync(permissions)
+    assert set(index.revisions) == {"first", "keep"}
+    readers = index.readers if permissions == "fixed" else []
+    assert all(row["readers"] == readers for row in index.batches[-1].values())
+
+    drive.touch("first", trashed=True)
+    drive.drive("A", "New", [ALICE])
+    if expired:
+        # Even an existing user can need a new listing before Z is reached.
+        drive.fail(lambda path, _: path.endswith("/changes"), 400, "invalid", "pageToken")
+    changes = index.sync(permissions)
+    assert {key: row["op"] for key, row in changes.items()} == {"first": "delete", "late": "upsert"}
+    assert set(index.revisions) == {"keep", "late"}
+    assert index.sync(permissions) == {}
+    assert _exports(drive, "keep") == 1
+    if permissions == "sync":
+        _, grants = index.permissions()
+        assert grants["Z"].readers == [f"usr:{BOB}"]
+        assert grants["A"].readers == [f"usr:{ALICE}"]
+
+
 def test_a_rate_limit_or_outage_fails_the_sync_instead_of_skipping(
     drive: FakeDrive, index: Index
 ) -> None:
-    _world(drive)
-    drive.fail(
-        lambda path, _: path.endswith("doc-plan/export"), 403, "userRateLimitExceeded", times=99
-    )
+    drive.put("old", b"Keep until the feed resumes.", owner=ALICE)
+    drive.put("doc-plan", PLAN, owner=BOB)
+    index.sync("sync")
+    drive.touch("old", trashed=True)
+    drive.put("first", b"First.", owner=ALICE)
+    drive.put("doc-plan", b"Updated.")
+    drive.fail(_exported("doc-plan"), 403, "userRateLimitExceeded", times=RetryPolicy.attempts)
     with pytest.raises(ApiError) as caught:
-        index.sync()
+        index.sync("sync")
     assert caught.value.transient
-    assert "doc-plan" not in index.revisions
+    assert set(index.revisions) == {"old", "first", "doc-plan"}
+    assert index.batches[-1]["first"]["readers"] == []
+    assert set(index.sync("sync")) == {"old", "doc-plan"}
+    assert set(index.revisions) == {"first", "doc-plan"}
+    assert _exports(drive, "first") == 1
 
 
 def test_the_scope_is_honored_and_narrowing_shows_in_the_listing(
@@ -186,14 +248,14 @@ def test_the_cursor_moves_only_with_handed_over_batches_and_a_resume_loses_nothi
         drive.fail(lambda path, _: path.endswith("doc-5/export"), 500, times=99)
         with pytest.raises(ApiError):
             index.sync(owners=[ALICE])
-        assert sorted(index.revisions) == ["doc-0", "doc-1", "doc-2", "doc-3"]
+        assert sorted(index.revisions) == [f"doc-{number}" for number in range(5)]
         assert index.cursor is not None
         drive._faults.clear()
         index.sync(owners=[ALICE])
         assert sorted(index.revisions) == [f"doc-{number}" for number in range(7)]
         assert all(len(batch) <= 2 for batch in index.batches)
         if lookup:
-            assert _exports(drive, "doc-0") == 1, "durable documents are not exported again"
+            assert _exports(drive, "doc-0") == _exports(drive, "doc-4") == 1
         drive.put("doc-0", b"Edited after the resume.")
         assert sorted(index.sync(owners=[ALICE])) == ["doc-0"]
 

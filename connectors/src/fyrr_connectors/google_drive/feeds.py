@@ -154,6 +154,18 @@ class Cursor:
         self.grants = {key: value for key, value in self.grants.items() if f"d:{key}" in keys}
         self.unread = {key: value for key, value in self.unread.items() if f"d:{key}" in keys}
 
+    def resume(self, replay: Cursor) -> str:
+        """Retry omitted changes and restart an incomplete listing. Trash can
+        move an unread file onto an earlier page, so keep the changes token
+        taken before the listing but drop its page offset."""
+        feeds = self.feeds | replay.feeds
+        listing = replay.listing or self.listing
+        if listing:
+            key, start, _ = listing
+            feeds.pop(key, None)
+            listing = (key, start, None)
+        return replace(self, feeds=feeds, listing=listing).encode()
+
     def follow(self, feed: Feed, members: bool) -> None:
         """Go on with a shared drive in a permission sync, its `members` known
         or not. The readers it does not know yet may be known now that others
@@ -289,6 +301,8 @@ def _first_listing(
     while True:
         try:
             for body in _listing(client, feed, query, fields, page):
+                # An export may fail before the first page is complete.
+                cursor.listing = (feed.key, start, page)
                 page = body.get("nextPageToken")
                 yield body.get("files", []), partial(step, page)
             return
@@ -351,6 +365,37 @@ def pages(
             del cursor.feeds[feed.key]
             relisted = True
             continue
+
+
+def content_pages(
+    client: Client, feeds: list[Feed], cursor: Cursor, mime_types: Iterable[str]
+) -> Iterator[tuple[Feed, list[dict[str, Any]]]]:
+    """Resume the one unfinished listing before another can take its slot.
+    Keep established change feeds in order, even while a listing is open."""
+    if cursor.listing:
+        unfinished = cursor.listing[0]
+        feeds.sort(key=lambda feed: feed.key not in cursor.feeds and feed.key != unfinished)
+
+    deferred: list[Feed] = []
+    for group in (feeds, deferred):
+        last = {feed.subject: feed for feed in group}
+        for feed in group:
+            can_list = cursor.listing is None or cursor.listing[0] == feed.key
+            try:
+                for files, step in pages(
+                    client, feed, cursor, mime_types, recover_invalid=can_list
+                ):
+                    yield feed, files
+                    # A batch cut within the page still points to its start.
+                    step()
+            except ApiError as error:
+                if can_list or not _invalid_page(error):
+                    raise
+                # An expired change token also needs a fresh listing.
+                del cursor.feeds[feed.key]
+                deferred.append(feed)
+            if last[feed.subject] is feed:
+                client.release(feed.subject)
 
 
 class Folders:

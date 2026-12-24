@@ -54,6 +54,7 @@ from .feeds import (
     Feed,
     Folders,
     beneath,
+    content_pages,
     discover,
     pages,
 )
@@ -318,30 +319,28 @@ class GoogleDrive(Connector[Settings, Scope]):
         limits = self.context.limits
         state = Cursor.decode(cursor)
         state.retain(feeds)
-        # A batch carries the cursor of the last page that is handed over in
-        # full. Changes of a later page may ride along: after a crash that
-        # page is read again and the revision lookup skips what is durable.
-        durable, sent = state.encode(), cursor
+        sent = cursor
         pending: dict[str, Upsert | Delete] = {}
         size = 0
-        # Pending changes that exceed the limit alone, even quarantined: refused
-        # once a batch would carry one, unless a later change of the file
-        # replaces it first.
+        # A file too large even as a marker may be replaced before flush.
         oversized: set[str] = set()
+        # Positions to replay when a partial batch omits deletes or oversized rows.
+        replay = Cursor()
 
         def flush() -> ContentBatch:
             nonlocal size, sent
             if oversized:
                 raise ValueError("google_drive_batch_limit")
-            batch = ContentBatch(changes=document_changes(pending.values()), cursor=durable)
+            sent = state.encode()
+            batch = ContentBatch(changes=document_changes(pending.values()), cursor=sent)
             pending.clear()
-            size, sent = 0, durable
+            replay.feeds.clear()
+            replay.listing = None
+            size = 0
             return batch
 
-        # A user's last feed: a shared drive is read as a user listed before it.
-        last = {feed.subject: feed for feed in feeds}
-        for feed in feeds:
-            for files, step in pages(self._client, feed, state, self._mime_types):
+        try:
+            for feed, files in content_pages(self._client, feeds, state, self._mime_types):
                 for candidates in self._candidates(feed, files):
                     for change in self._changes(feed, candidates, pending):
                         encoded = document_changes([change])
@@ -366,6 +365,8 @@ class GoogleDrive(Connector[Settings, Scope]):
                         candidate = {**pending, change.root_id: change}
                         if pending and (
                             len(pending) >= limits.max_rows
+                            # A cursor has room to replay only one listing.
+                            or (replay.listing and state.listing and replay.listing[0] != feed.key)
                             or batch_bytes(candidate.values(), size + weight, limits.max_bytes)
                             > limits.max_bytes
                         ):
@@ -376,13 +377,23 @@ class GoogleDrive(Connector[Settings, Scope]):
                             oversized.add(change.root_id)
                         else:
                             oversized.discard(change.root_id)
-                step()
-                durable = state.encode()
-            if last[feed.subject] is feed:
-                # Every read as the feed's user has ended: its sessions close.
-                self._client.release(feed.subject)
-        if pending or durable != sent:
-            yield flush()
+
+                        if isinstance(change, Delete) or change.root_id in oversized:
+                            if feed.key in state.feeds:
+                                replay.feeds.setdefault(feed.key, state.feeds[feed.key])
+                            else:
+                                replay.listing = state.listing
+            if pending or state.encode() != sent:
+                yield flush()
+        except Exception:
+            ready = [
+                change
+                for root, change in pending.items()
+                if root not in oversized and isinstance(change, Upsert)
+            ]
+            if ready:
+                yield ContentBatch(changes=document_changes(ready), cursor=state.resume(replay))
+            raise
 
     @_run
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
