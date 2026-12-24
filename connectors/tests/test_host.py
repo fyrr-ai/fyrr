@@ -328,23 +328,27 @@ def test_a_failure_carries_only_a_listed_code(
 
 
 @pytest.mark.parametrize(
-    ("status", "reason", "code", "cause"),
+    ("status", "reason", "retry_after", "code", "cause"),
     [
-        (401, None, "http_failure", "credential_refused"),
-        (403, "insufficientPermissions", "http_failure", "permission_missing"),
-        (403, "userRateLimitExceeded", "http_failure", "rate_limited"),
-        (403, "rateLimitExceeded", "http_failure", "rate_limited"),
-        (404, None, "http_failure", "not_found"),
-        (429, None, "rate_limited", "rate_limited"),
-        (500, None, "transient_failure", "other"),
+        (401, None, None, "http_failure", "credential_refused"),
+        (403, "insufficientPermissions", None, "http_failure", "permission_missing"),
+        (403, "insufficientPermissions", "180", "http_failure", "permission_missing"),
+        (403, "userRateLimitExceeded", None, "http_failure", "rate_limited"),
+        (403, "userRateLimitExceeded", "180", "http_failure", "rate_limited"),
+        (403, "rateLimitExceeded", None, "http_failure", "rate_limited"),
+        (404, None, None, "http_failure", "not_found"),
+        (429, None, "0", "rate_limited", "rate_limited"),
+        (500, None, None, "transient_failure", "other"),
     ],
 )
-def test_shared_http_failures_keep_the_status_inside_the_host(status, reason, code, cause):
+def test_shared_http_failures_keep_the_status_inside_the_host(
+    status, reason, retry_after, code, cause
+):
     response = json_response(
         requests.Request("GET", "https://private.invalid").prepare(),
         status,
         {"error": {"errors": [{"reason": reason}]}},
-        {"Retry-After": "0"} if status == 429 else {"X-Private": "private"},
+        {"Retry-After": retry_after} if retry_after is not None else {"X-Private": "private"},
     )
 
     @_http.retry(_http.RetryPolicy(attempts=1), ValueError)

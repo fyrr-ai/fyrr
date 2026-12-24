@@ -193,8 +193,12 @@ def _quota_used_up(response) -> bool:
     status = response.status_code
     if status not in (403, 429) or "Retry-After" in response.headers:
         return False
+    return status == 429 or _has_quota_reason(response)
+
+
+def _has_quota_reason(response) -> bool:
     try:
-        return status == 429 or google_error(response, ValueError())[0] in RATE_LIMIT_REASONS
+        return google_error(response, ValueError())[0] in RATE_LIMIT_REASONS
     except (requests.RequestException, OSError, ValueError):
         return False
 
@@ -210,7 +214,7 @@ def json_response(response, retries, error, limit, http_error=None, *, quota=Fal
         exc = error(code)
         exc.status = status
         # Google's 403 for a used-up quota, where the caller cannot wait for it.
-        exc.transient = status == 403 and _quota_used_up(response)
+        exc.transient = status == 403 and _has_quota_reason(response)
         return exc
 
     if quota and _quota_used_up(response):
