@@ -20,9 +20,19 @@ struct RowMetadata {
 type ExcerptJob = (usize, usize, Arc<crate::excerpt::Terms>, u32);
 struct HydrationRows {
     metadata: BTreeMap<u64, RowMetadata>,
-    text_batch: Option<RecordBatch>,
+    text: Option<StringArray>,
     text_rows: BTreeMap<u64, usize>,
 }
+
+fn row_positions(batch: &RecordBatch) -> Result<BTreeMap<u64, usize>> {
+    Ok(ids(batch)?
+        .values()
+        .iter()
+        .enumerate()
+        .map(|(row, id)| (*id, row))
+        .collect())
+}
+
 /// The rows once each, in order: sub-queries may select a row several times.
 fn unique(rows: impl Iterator<Item = u64>) -> Vec<u64> {
     let mut seen = BTreeSet::new();
@@ -32,8 +42,8 @@ struct RenderedHits {
     hits: Vec<SearchHit>,
     omitted_bytes: u64,
     excerpt_jobs: Vec<ExcerptJob>,
-    /// The query terms of each hit with an excerpt, which its highlights mark.
-    terms: Vec<Option<Arc<crate::excerpt::Terms>>>,
+    /// Hit and text positions can differ for repeated rows and mixed outputs.
+    highlights: Vec<(usize, usize, Arc<crate::excerpt::Terms>)>,
 }
 
 /// A row's stored metadata as a hit reads it, in one pass: the record revision
@@ -271,14 +281,9 @@ impl PreparedReader {
                 .await?;
             self.stage(&mut telemetry, "hydration", start, before);
             let (start, before) = (Instant::now(), self.mirror.counters());
-            let scores = fields.is_some_and(|fields| fields.scores);
-            let row_ids: Vec<u64> = selected.iter().map(|hit| hit.candidate.row_id).collect();
-            let mut rendered = self.render_hits(selected, &mut rows, scores)?;
+            let mut rendered = self.render_hits(selected, &mut rows, fields)?;
             if !rendered.excerpt_jobs.is_empty() {
-                let text = strings(
-                    rows.text_batch.as_ref().ok_or(StorageUnavailable)?,
-                    "searchable_text",
-                )?;
+                let text = rows.text.as_ref().ok_or(StorageUnavailable)?;
                 let pin = Arc::new(self.generation.publication.mirror_pin.request()?);
                 let scratch = self.current.response_claim.clone();
                 // Share Arrow buffers and query terms; each CPU task only reads
@@ -322,22 +327,15 @@ impl PreparedReader {
                     }
                 }
             }
-            if fields.is_some_and(|fields| fields.highlights) {
-                for ((hit, terms), row_id) in
-                    rendered.hits.iter_mut().zip(&rendered.terms).zip(row_ids)
-                {
-                    // A hit of another output has no text to read.
-                    if let (Some(excerpt), Some(terms)) = (&mut hit.excerpt, terms) {
-                        let records = strings(
-                            rows.text_batch.as_ref().ok_or(StorageUnavailable)?,
-                            "searchable_text",
-                        )?;
-                        let row = rows.text_rows.get(&row_id).ok_or(StorageUnavailable)?;
-                        terms
-                            .highlight(records.value(*row), excerpt)
-                            .map_err(|_| ConfigurationInvalid)?;
-                    }
-                }
+            for (hit, row, terms) in rendered.highlights {
+                let text = rows.text.as_ref().ok_or(StorageUnavailable)?;
+                let excerpt = rendered.hits[hit]
+                    .excerpt
+                    .as_mut()
+                    .ok_or(StorageUnavailable)?;
+                terms
+                    .highlight(text.value(row), excerpt)
+                    .map_err(|_| ConfigurationInvalid)?;
             }
             self.stage(&mut telemetry, "excerpts", start, before);
             hits = rendered.hits;
@@ -448,12 +446,7 @@ impl PreparedReader {
             .rows_by_id(&row_ids, &columns, PublicationInvalid)
             .await?;
         let mut metadata = BTreeMap::new();
-        let rows: BTreeMap<_, _> = ids(&batch)?
-            .values()
-            .iter()
-            .enumerate()
-            .map(|(row, id)| (*id, row))
-            .collect();
+        let rows = row_positions(&batch)?;
         // A take reads each row once. Unfused queries can return its array
         // several times, with a separate set of JSON values for each hit.
         let mut arrays = 0u64;
@@ -564,7 +557,7 @@ impl PreparedReader {
                 },
             );
         }
-        if recency_text.is_some() {
+        if let Some((count, output)) = recency_text {
             selected.sort_by(|a, b| {
                 metadata[&b.candidate.row_id]
                     .common
@@ -578,56 +571,42 @@ impl PreparedReader {
                         )),
                     )
             });
+            for (rank, hit) in selected.iter_mut().enumerate() {
+                hit.output = if rank < count as usize {
+                    output
+                } else {
+                    OutputMode::Metadata
+                };
+            }
         }
-        let selected: Vec<_> = selected
-            .into_iter()
-            .enumerate()
-            .map(|(rank, mut hit)| {
-                if let Some((count, output)) = recency_text {
-                    hit.output = if rank < count as usize {
-                        output
-                    } else {
-                        OutputMode::Metadata
-                    };
-                }
-                hit
-            })
-            .collect();
-        let text_ids = unique(
-            selected
-                .iter()
-                .filter(|hit| hit.output != OutputMode::Metadata)
-                .map(|hit| hit.candidate.row_id),
-        );
-        let text_batch = if all_text {
-            Some(batch.clone())
-        } else if text_ids.is_empty() {
-            None
+        // Keep only the text buffers. A uniform page already has a row map
+        // for its authorized take, even if a tie changed the ranking order.
+        let (text, text_rows) = if all_text {
+            (Some(strings(&batch, "searchable_text")?.clone()), rows)
         } else {
-            Some(
-                self.rows_by_id(&text_ids, &["searchable_text"], PublicationInvalid)
-                    .await?,
-            )
-        };
-        let text_rows: BTreeMap<_, _> = text_batch
-            .as_ref()
-            .map(|batch| {
-                Ok::<BTreeMap<u64, usize>, ReaderError>(
-                    ids(batch)?
-                        .values()
-                        .iter()
-                        .enumerate()
-                        .map(|(row, id)| (*id, row))
-                        .collect(),
+            let text_ids = unique(
+                selected
+                    .iter()
+                    .filter(|hit| hit.output != OutputMode::Metadata)
+                    .map(|hit| hit.candidate.row_id),
+            );
+            if text_ids.is_empty() {
+                (None, BTreeMap::new())
+            } else {
+                let batch = self
+                    .rows_by_id(&text_ids, &["searchable_text"], PublicationInvalid)
+                    .await?;
+                (
+                    Some(strings(&batch, "searchable_text")?.clone()),
+                    row_positions(&batch)?,
                 )
-            })
-            .transpose()?
-            .unwrap_or_default();
+            }
+        };
         Ok((
             selected,
             HydrationRows {
                 metadata,
-                text_batch,
+                text,
                 text_rows,
             },
         ))
@@ -637,13 +616,14 @@ impl PreparedReader {
         &self,
         selected: Vec<SelectedHit<'_>>,
         rows: &mut HydrationRows,
-        scores: bool,
+        fields: Option<&ReturnFields>,
     ) -> Result<RenderedHits> {
         let HydrationRows {
             metadata,
-            text_batch,
+            text: records,
             text_rows,
         } = rows;
+        let scores = fields.is_some_and(|fields| fields.scores);
         // Move each row into its last hit. Only a batch that repeats a row
         // needs to track last uses or copy a payload for an earlier hit.
         let mut last = BTreeMap::new();
@@ -671,7 +651,7 @@ impl PreparedReader {
             })
             .transpose()?;
         let mut excerpt_jobs = Vec::new();
-        let mut hit_terms = Vec::new();
+        let mut highlights = Vec::new();
         for (index, hit) in selected.into_iter().enumerate() {
             if hit.defer_root {
                 return Err(StorageUnavailable);
@@ -689,14 +669,9 @@ impl PreparedReader {
                 metadata.remove(&candidate.row_id)
             }
             .ok_or(StorageUnavailable)?;
-            let text = if let Some(row) = text_rows.get(&candidate.row_id) {
-                Some(
-                    strings(
-                        text_batch.as_ref().ok_or(StorageUnavailable)?,
-                        "searchable_text",
-                    )?
-                    .value(*row),
-                )
+            let text_row = text_rows.get(&candidate.row_id).copied();
+            let text = if let Some(row) = text_row {
+                Some(records.as_ref().ok_or(StorageUnavailable)?.value(row))
             } else {
                 None
             };
@@ -724,10 +699,13 @@ impl PreparedReader {
             } else {
                 None
             };
-            let excerpt = if let Some(terms) = &terms {
+            let excerpt = if let Some(terms) = terms {
+                let row = text_row.ok_or(StorageUnavailable)?;
+                if fields.is_some_and(|fields| fields.highlights) {
+                    highlights.push((index, row, terms.clone()));
+                }
                 if parallel_excerpts {
-                    let row = *text_rows.get(&candidate.row_id).ok_or(StorageUnavailable)?;
-                    excerpt_jobs.push((hits.len(), row, terms.clone(), hit.excerpt_chars));
+                    excerpt_jobs.push((index, row, terms, hit.excerpt_chars));
                     None
                 } else {
                     Some(
@@ -774,13 +752,12 @@ impl PreparedReader {
                 lexical_score: candidate.lexical.filter(|_| scores),
                 distance: candidate.distance.filter(|_| scores),
             });
-            hit_terms.push(terms);
         }
         Ok(RenderedHits {
             hits,
             omitted_bytes,
             excerpt_jobs,
-            terms: hit_terms,
+            highlights,
         })
     }
 }

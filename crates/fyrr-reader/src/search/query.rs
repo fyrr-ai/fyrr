@@ -364,14 +364,25 @@ impl PreparedReader {
                 || hybrid_mode == crate::retrieval::HybridMode::L2)
             && (text.attributes.is_empty() || single_string(text))
         {
+            // Ties repeat the search. Repeating a selective mask can cost
+            // more than starting with the entire ranking window.
+            let probe = self.generation_state == GenerationState::WarmReady
+                && self.current.filter.is_none()
+                && selected == self.manifest.stats.rows;
+            let warm_indexes = (probe
+                && vector_source == VectorSource::None
+                && batch.is_none()
+                && lexical_predicates.is_none()
+                && text.is_plain()
+                && self.unrestricted()
+                && self.generation.reservation.warm()
+                && self.has_local_fts_index())
+            .then_some(self.generation.publication.indexes.as_slice());
             LexicalTarget::Page {
                 source,
                 limit: k,
-                // Ties repeat the search. Repeating a selective mask can cost
-                // more than starting with the entire ranking window.
-                probe: self.generation_state == GenerationState::WarmReady
-                    && self.current.filter.is_none()
-                    && selected == self.manifest.stats.rows,
+                probe,
+                warm_indexes,
                 weight: (vector_source != VectorSource::None)
                     .then_some(1.0 - retrieval.dense_weight),
                 defer_keys: self.generation_state == GenerationState::WarmReady
