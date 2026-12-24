@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict
 from typing import Any
 
 from ..connector import EmailVerification, SourceGroup, SourceUser, plain_address
 from ..validate import MAX_READERS
+from . import bounds
 from .bounds import Budget
 from .export import clean
 
@@ -122,6 +123,26 @@ def revision(tokens: Iterable[str], containers: Iterable[str] = ()) -> str:
     return hashlib.sha256(state).hexdigest()[:32]
 
 
+def _stored_bytes(entry: SourceUser | SourceGroup) -> int:
+    """What `entry` and a comma take of the snapshot that the writer stores."""
+    plain = {
+        key: value for key, value in asdict(entry).items() if value not in (None, "unverified")
+    }
+    return len(json.dumps(plain, ensure_ascii=False, separators=(",", ":")).encode()) + 1
+
+
+def _groups(name: str, members: list[str]) -> Iterator[SourceGroup]:
+    """The group `name`. One with more members than the contract lets a group name holds
+    groups of them instead, which fyrr expands. A `/` follows the domain in their names, so
+    no address and no domain is one."""
+    if len(members) > MAX_READERS:
+        parts = [members[at : at + MAX_READERS] for at in range(0, len(members), MAX_READERS)]
+        members = [f"grp:{name}/{number}" for number in range(len(parts))]
+        for number, part in enumerate(parts):
+            yield SourceGroup(id=f"{name}/{number}", members=part)
+    yield SourceGroup(id=name, members=members)
+
+
 def principals(
     users: Iterable[Mapping[str, Any]], groups: Mapping[str, Iterable[Mapping[str, Any]]]
 ) -> tuple[list[SourceUser], list[SourceGroup]]:
@@ -164,13 +185,12 @@ def principals(
                 refs.update(everyone)
             elif kind in ("USER", "GROUP") and member_address:
                 refs.add(f"{'usr' if kind == 'USER' else 'grp'}:{member_address}")
-            if len(refs) > MAX_READERS:
-                raise ValueError("google_drive_group_too_large")
         budget.add([address, sorted(refs)], edges=len(refs))
-        found.append(SourceGroup(id=address, members=sorted(refs)))
+        found.extend(_groups(address, sorted(refs)))
     for domain in sorted(domains):
         budget.add([domain, domains[domain]], edges=len(domains[domain]))
-        found.append(SourceGroup(id=f"domain:{domain}", members=sorted(domains[domain])))
-    if any(len(group.members) > MAX_READERS for group in found):
-        raise ValueError("google_drive_group_too_large")
+        found.extend(_groups(f"domain:{domain}", sorted(domains[domain])))
+    stored = sum(map(_stored_bytes, people)) + sum(map(_stored_bytes, found))
+    if stored > bounds.MAX_MEMBERS_BYTES:
+        raise ValueError("google_drive_aggregate_limit")
     return people, found
