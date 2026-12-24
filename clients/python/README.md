@@ -13,8 +13,8 @@ same order.
 
 ## Install
 
-You need Python 3.11 or newer and a checkout of the fyrr repository. The package is not on
-PyPI. Install it into the virtual environment of your program:
+You need Python 3.11 or newer. To install from a checkout of the fyrr repository,
+run this in your program's virtual environment:
 
 ```sh
 pip install /path/to/fyrr/clients/python

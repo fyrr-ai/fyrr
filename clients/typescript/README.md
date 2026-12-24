@@ -13,8 +13,8 @@ The [Python client](../python/README.md) has the same methods, and a page in the
 
 ## Install
 
-You need Node.js 22 or newer and a checkout of the fyrr repository. The package is not on
-npm. Build it once in the checkout:
+You need Node.js 22 or newer. To install from a checkout of the fyrr repository,
+build the package once in the checkout:
 
 ```sh
 cd /path/to/fyrr/clients/typescript

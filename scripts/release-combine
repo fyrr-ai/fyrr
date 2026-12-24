@@ -9,7 +9,8 @@
 # - every platform's binaries and image archives (their names carry the
 #   platform);
 # - each platform's manifest as manifest-<platform>.txt, unchanged;
-# - LICENSE, NOTICE, the SDK wheel and the contracts archive of the first
+# - the clients and SDK supplied by one platform;
+# - LICENSE, NOTICE and the contracts archive of the first
 #   PLATFORM_DIR. They are platform independent; the other directories'
 #   copies are dropped;
 # - manifest.txt, which lists the platforms, and SHA256SUMS over every file.
@@ -66,12 +67,25 @@ for input in "${INPUTS[@]}"; do
     case "$name" in
       manifest.txt | SHA256SUMS) ;;
       *"-$platform" | *"-$platform".tar.gz) cp "$file" "$DIR/$name" ;;
+      fyrr_client-* | fyrr_connectors-* | fyrr-client-*.tgz)
+        [[ ! -e "$DIR/$name" ]] || die "duplicate package $name; use --no-packages on other platforms"
+        cp "$file" "$DIR/$name" ;;
       # Platform-independent files: the first directory's copy.
       *) [[ -e "$DIR/$name" ]] || cp "$file" "$DIR/$name" ;;
     esac
   done
   platforms+=("$platform")
 done
+
+# A successful join must include one complete set, even if a platform was skipped.
+require_one() {
+  [[ $# == 1 && -f "$1" ]] || die "expected one package matching $(basename "$1")"
+}
+for name in fyrr_client fyrr_connectors; do
+  require_one "$DIR/$name"-*.tar.gz
+  require_one "$DIR/$name"-*.whl
+done
+require_one "$DIR"/fyrr-client-*.tgz
 
 {
   echo "fyrr $VERSION"

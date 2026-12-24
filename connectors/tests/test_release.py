@@ -1,5 +1,6 @@
 """Exercise the workflow's shell with local GitHub and registry failure boundaries."""
 
+import base64
 import gzip
 import hashlib
 import os
@@ -13,7 +14,7 @@ import pytest
 
 WORKFLOW = Path(__file__).parents[2] / ".github/workflows/release.yml"
 STEP = WORKFLOW.read_text().split("      - name: Publish the release and images\n", 1)[1]
-PUBLICATION = textwrap.dedent(STEP.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
+PUBLICATION = textwrap.dedent(STEP.split("        run: |\n", 1)[1].split("\n  registries:", 1)[0])
 PLATFORMS = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
 MANIFEST = "".join(f"platform {platform} manifest-{platform}.txt\n" for platform in PLATFORMS)
 BOUNDARIES = r"""
@@ -141,7 +142,14 @@ def test_release_retry_finishes_before_publication(tmp_path, failure):
 
 
 REPO = Path(__file__).parents[2]
-# Stand-ins for the preflight, the wheel build and rustc; each records how it ran.
+PACKAGES = {
+    "fyrr_connectors-0.0.0-py3-none-any.whl",
+    "fyrr_connectors-0.0.0.tar.gz",
+    "fyrr_client-0.0.0-py3-none-any.whl",
+    "fyrr_client-0.0.0.tar.gz",
+    "fyrr-client-0.0.0.tgz",
+}
+# Stand-ins for the preflight, package builds and rustc.
 DOCTOR = """#!/usr/bin/env bash
 root="$(dirname "$0")/.."
 echo "doctor $*" >> "$root/events"
@@ -150,10 +158,22 @@ echo 'doctor: OK'
 """
 UV = """#!/usr/bin/env bash
 [[ ! -e "$FAKE_ROOT/uv-fails" ]] || { echo 'packaging failed' >&2; exit 1; }
-[[ "$1 $2" == "build --wheel" ]] || exit 2
-out="$5"
+[[ "$1" == build ]] || exit 2
+while [[ "$1" != --out-dir ]]; do shift || exit 2; done
+out="$2"
 mkdir -p "$out"
-date +%s%N > "$out/fyrr_connectors-0.0.0-py3-none-any.whl"
+name=fyrr_connectors
+[[ "$3" != */python ]] || name=fyrr_client
+date +%s%N > "$out/$name-0.0.0-py3-none-any.whl"
+touch "$out/$name-0.0.0.tar.gz"
+"""
+NPM = """#!/usr/bin/env bash
+case "$1" in
+  ci) touch installed ;;
+  run) [[ -f installed && "$2" == build ]] && touch built ;;
+  pack) [[ -f built && "$2" == --pack-destination ]] && touch "$3/fyrr-client-0.0.0.tgz" ;;
+  *) exit 2 ;;
+esac
 """
 # Fails the swap's second rename, as a full disk or an interrupt would leave it,
 # or kills the script there, so that no exit trap runs.
@@ -193,10 +213,15 @@ def release_root(tmp_path):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(name)
     (root / "connectors").mkdir()
+    (root / "clients/python").mkdir(parents=True)
+    (root / "clients/typescript/src").mkdir(parents=True)
+    for name in ("package.json", "package-lock.json", "tsconfig.json", "LICENSE", "README.md"):
+        (root / "clients/typescript" / name).touch()
     (root / "target").mkdir()
     tools = tmp_path / "bin"
     tools.mkdir()
     (tools / "uv").write_text(UV)
+    (tools / "npm").write_text(NPM)
     (tools / "mv").write_text(MV)
     (tools / "mbx").write_text("#!/bin/sh\necho 'mbx 0.0.0'\n[ \"$1\" = --version ]\n")
     (root / "mise.toml").write_text('[tools]\nmr-boxington = "9.9.9"\n')
@@ -250,9 +275,14 @@ def test_release_rebuild_keeps_the_last_complete_bundle(release_root, tmp_path):
     assert "images  n/e  (--no-images)\n" in manifest
     assert {
         f"fyrr-1.2.3-linux-{os.uname().machine}",
-        "fyrr_connectors-0.0.0-py3-none-any.whl",
+        *PACKAGES,
         "SHA256SUMS",
     } <= set(before)
+
+    other = tmp_path / "other"
+    skipped = release(root, tools, binaries, other, "--no-images", "--no-packages")
+    assert skipped.returncode == 0, skipped.stderr
+    assert PACKAGES.isdisjoint(verified(other / "fyrr-1.2.3"))
 
     # An early failure (preflight) and a late one (packaging, after the binaries
     # are staged) leave the previous bundle and nothing else.
@@ -379,6 +409,9 @@ def platform_bundle(directory, platform, payload):
     )
     (directory / f"fyrr-1.2.3-{platform}").write_text(payload)
     (directory / "LICENSE").write_text("license")
+    if platform == "linux-x86_64":
+        for name in PACKAGES:
+            (directory / name).write_text(payload)
     subprocess.run(["bash", "-c", "sha256sum -- * >SHA256SUMS"], cwd=directory, check=True)
     return directory
 
@@ -405,6 +438,13 @@ def test_failed_combine_swap_keeps_the_previous_bundle(release_root, tmp_path):
     assert first.returncode == 0, first.stderr
     before = verified(bundle)
     assert before["fyrr-1.2.3-linux-x86_64"] == b"linux-x86_64 first"
+
+    for name in PACKAGES:
+        assert before[name] == b"linux-x86_64 first"
+        assert name.encode() in before["SHA256SUMS"] and name.encode() in before["manifest.txt"]
+    missing = combine(root, tools, out, inputs["second"][1:])
+    assert missing.returncode != 0
+    assert verified(bundle) == before
 
     # The final rename fails: the previous bundle stays, complete and verified.
     (root / "mv-fails").touch()
@@ -452,3 +492,59 @@ def test_a_combine_after_a_killed_swap_restores_the_previous_bundle(release_root
     assert retried.returncode == 0, retried.stderr
     assert verified(out / "fyrr-1.2.3")["fyrr-1.2.3-linux-aarch64"] == b"linux-aarch64 second"
     assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
+
+
+def test_registry_retry_uses_the_verified_release_files(tmp_path):
+    packages = platform_bundle(tmp_path / "packages", "linux-x86_64", "release bytes")
+    for project in ("connectors", "clients/python", "clients/typescript"):
+        directory = tmp_path / project
+        directory.mkdir(parents=True)
+        (directory / "pyproject.toml").write_text('version = "0.0.0"\n')
+        (directory / "package.json").write_text('{"version":"0.0.0"}')
+    step = STEP.split("      - name: Publish the verified package\n")[1]
+    publish = textwrap.dedent(step.split("        run: |\n")[1])
+    boundaries = r"""
+set -euo pipefail
+curl() { printf '%s' "$STATUS"; }
+npm() { echo "npm $*"; }
+uv() { echo "uv $*"; }
+"""
+
+    def run(project, status=404):
+        return subprocess.run(
+            ["bash", "-c", boundaries + publish],
+            cwd=tmp_path,
+            env=dict(os.environ, PACKAGE=project, STATUS=str(status)),
+            capture_output=True,
+            text=True,
+        )
+
+    for project, name in (("connectors", "fyrr_connectors"), ("clients/python", "fyrr_client")):
+        result = run(project)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == (
+            "uv publish --trusted-publishing always --check-url https://pypi.org/simple "
+            f"{name}-0.0.0.tar.gz {name}-0.0.0-py3-none-any.whl"
+        )
+
+    project = "clients/typescript"
+    tarball = packages / "fyrr-client-0.0.0.tgz"
+    first = run(project)
+    assert first.returncode == 0, first.stderr
+    assert first.stdout.strip() == f"npm publish {tarball.name} --ignore-scripts --access public"
+
+    digest = base64.b64encode(hashlib.sha512(tarball.read_bytes()).digest()).decode()
+    metadata = packages / "metadata.json"
+    metadata.write_text('{"dist":{"integrity":"sha512-' + digest + '"}}')
+    retry = run(project, 200)
+    assert retry.returncode == 0, retry.stderr
+    assert "npm publish" not in retry.stdout
+    metadata.write_text('{"dist":{"integrity":"sha512-other"}}')
+    for status, error in ((200, "different bytes"), (503, "HTTP 503")):
+        failed = run(project, status)
+        assert failed.returncode != 0 and error in failed.stderr
+        assert "npm publish" not in failed.stdout
+    tarball.write_text("changed after release")
+    corrupt = run(project)
+    assert corrupt.returncode != 0 and "Checksum mismatch" in corrupt.stderr
+    assert "npm publish" not in corrupt.stdout
