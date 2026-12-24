@@ -10,11 +10,8 @@ use super::{EmbeddingClient, ProviderStats, Role};
 use crate::error::*;
 use crate::lru::Lru;
 use crate::metrics;
-use futures::{
-    FutureExt, StreamExt,
-    future::{BoxFuture, Shared, WeakShared},
-    stream::FuturesUnordered,
-};
+use crate::shared::{Shared, WeakShared};
+use futures::{StreamExt, stream::FuturesUnordered};
 use fyrr_core::config::{DenseElement, EmbeddingConfig};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -28,7 +25,7 @@ const _: () = assert!(CACHE_PAGES as u64 * crate::generation::PAGE_BYTES == CACH
 
 type Key = [u8; 32];
 type Vector = Arc<[f32]>;
-type ProviderBatch = BoxFuture<'static, Result<Arc<Vec<Vector>>>>;
+type ProviderBatch = Result<Arc<Vec<Vector>>>;
 
 /// Canonical length-prefixed SHA-256 over `(profile, "query", query)` bytes.
 fn query_key(profile: &str, query: &str) -> Key {
@@ -442,7 +439,7 @@ impl QueryEmbeddings {
                 .collect();
             let client = self.client.clone();
             let copies = work._copies.clone();
-            let call = async move {
+            let call = Shared::new(Box::pin(async move {
                 let _copies = copies;
                 let texts: Vec<_> = inputs.iter().map(String::as_str).collect();
                 let mut stats = RecordStats(ProviderStats::default());
@@ -460,9 +457,7 @@ impl QueryEmbeddings {
                     .map_err(ReaderError::from);
                 drop(stats);
                 result
-            }
-            .boxed()
-            .shared();
+            }));
             let width = fresh.len();
             let mut members = Vec::with_capacity(width);
             for (position, (key, indices)) in fresh.into_iter().enumerate() {
@@ -471,7 +466,7 @@ impl QueryEmbeddings {
                     Pending {
                         position,
                         width,
-                        call: call.downgrade().expect("unpolled provider call"),
+                        call: call.downgrade(),
                     },
                 );
                 members.push((position, indices));

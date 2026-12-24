@@ -29,10 +29,7 @@
 //! are evicted and swept with their stem. A complete `.blob` of the same
 //! object, written by `prewarm` or a whole read, supersedes them.
 use super::*;
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared as SharedFuture, WeakShared},
-};
+use crate::shared::{Shared as SharedFuture, WeakShared};
 use std::os::unix::fs::FileExt;
 
 pub(super) const PAGE: u64 = 4096;
@@ -177,7 +174,7 @@ impl FetchError {
 }
 
 type InFlightOutcome = std::result::Result<Arc<FetchedRun>, FetchError>;
-type SharedPageFetch = SharedFuture<BoxFuture<'static, InFlightOutcome>>;
+type SharedPageFetch = SharedFuture<InFlightOutcome>;
 
 /// An in-flight remote page run tracked per blob so concurrent cold misses
 /// of the same publication coalesce without outliving their last caller.
@@ -187,7 +184,7 @@ pub(super) struct InFlightRun {
     end: u64,
     size: u64,
     digest: Option<String>,
-    result: WeakShared<BoxFuture<'static, InFlightOutcome>>,
+    result: WeakShared<InFlightOutcome>,
 }
 impl std::fmt::Debug for InFlightRun {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -634,7 +631,7 @@ impl MirrorStore {
             id,
             removed: false,
         };
-        async move {
+        SharedFuture::new(Box::pin(async move {
             let outcome = async {
                 let _permit = semaphore
                     .acquire_owned()
@@ -688,9 +685,7 @@ impl MirrorStore {
             // reused and subsequent readers see stored pages on disk.
             guard.remove();
             outcome
-        }
-        .boxed()
-        .shared()
+        }))
     }
     /// Answers `range` of a `data/` or `_indices/` object of `size` bytes from its pages,
     /// fetching the missing ones. File I/O and hashing run on the blocking pool.
@@ -866,7 +861,7 @@ impl MirrorStore {
                             counters.clone(),
                             semaphore.clone(),
                         );
-                        let weak = shared.downgrade().expect("unpolled page fetch future");
+                        let weak = shared.downgrade();
                         active.push(InFlightRun {
                             id,
                             first: run.0,

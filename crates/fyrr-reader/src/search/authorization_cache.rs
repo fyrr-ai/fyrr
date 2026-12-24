@@ -1,10 +1,8 @@
 //! Namespace-local row admissions, shared scans and their memory charges.
 use super::*;
 use crate::lru::Lru;
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared, WeakShared},
-};
+use crate::shared::{Shared, WeakShared};
+use futures::future::BoxFuture;
 use std::collections::HashMap;
 
 const AUTHORIZATION_CACHE_SUBJECTS: usize = 1024;
@@ -46,11 +44,9 @@ impl CachedAdmission {
 /// The content-row count of one content version, set by its first count.
 pub(crate) type ContentRows = Arc<tokio::sync::OnceCell<Option<u64>>>;
 
-pub(super) type SharedFlight<T> = Shared<BoxFuture<'static, T>>;
-
 pub(super) struct FlightTable<T: Clone + Send + 'static> {
     kind: FlightKind,
-    entries: HashMap<Arc<AuthorizationCacheKey>, WeakShared<BoxFuture<'static, T>>>,
+    entries: HashMap<Arc<AuthorizationCacheKey>, WeakShared<T>>,
     #[cfg(test)]
     starts: u64,
     #[cfg(test)]
@@ -68,7 +64,7 @@ impl<T: Clone + Send + 'static> FlightTable<T> {
         }
     }
 
-    pub(super) fn join(&mut self, key: &AuthorizationCacheKey) -> Option<SharedFlight<T>> {
+    pub(super) fn join(&mut self, key: &AuthorizationCacheKey) -> Option<Shared<T>> {
         let Some(shared) = self.entries.get(key)?.upgrade() else {
             // The last waiter may be waiting to drop its guard behind this
             // lock. A retry must insert its own key, distinct from that guard.
@@ -89,7 +85,7 @@ impl<T: Clone + Send + 'static> FlightTable<T> {
         key: AuthorizationCacheKey,
         cache: &Arc<std::sync::Mutex<AuthorizationCache>>,
         start: impl FnOnce(FlightGuard) -> BoxFuture<'static, T>,
-    ) -> SharedFlight<T> {
+    ) -> Shared<T> {
         if let Some(shared) = self.join(&key) {
             return shared;
         }
@@ -98,14 +94,12 @@ impl<T: Clone + Send + 'static> FlightTable<T> {
             self.starts += 1;
         }
         let key = Arc::new(key);
-        let shared = start(FlightGuard {
+        let shared = Shared::new(start(FlightGuard {
             cache: cache.clone(),
             key: Some(key.clone()),
             kind: self.kind,
-        })
-        .shared();
-        self.entries
-            .insert(key, shared.downgrade().expect("unpolled flight future"));
+        }));
+        self.entries.insert(key, shared.downgrade());
         shared
     }
 
@@ -129,7 +123,7 @@ pub(super) type AdmissionResult = Result<Arc<Admission>>;
 /// Both the row scan and the routing walk can reuse a cached admission.
 pub(super) enum AdmissionPlan<T> {
     Cached(Arc<Admission>),
-    Wait(SharedFlight<T>),
+    Wait(Shared<T>),
 }
 
 #[derive(Clone, Copy)]
