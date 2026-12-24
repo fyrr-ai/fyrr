@@ -19,7 +19,8 @@ mkdir handbook
 for note in ticket discussion deploys backup; do
   curl -fsSL "$base/quickstart/handbook/$note.md" -o "handbook/$note.md"
 done
-printf "FYRR_NOTES='%s'\n" "$PWD/handbook" > .env
+notes=$(printf '%s' "$PWD/handbook" | sed "s/'/\\\\'/g")
+printf "FYRR_NOTES='%s'\n" "$notes" > .env
 ```
 
 **Windows with Docker Desktop and WSL2** (PowerShell)
@@ -31,7 +32,8 @@ mkdir handbook
 foreach ($note in 'ticket','discussion','deploys','backup') {
   Invoke-WebRequest "$base/quickstart/handbook/$note.md" -OutFile "handbook/$note.md"
 }
-Set-Content -Encoding utf8 .env "FYRR_NOTES='$PWD\handbook'"
+$notes = "$PWD\handbook".Replace("'", "\'")
+Set-Content -Encoding utf8 .env "FYRR_NOTES='$notes'"
 ```
 
 ## 2. Start the cache

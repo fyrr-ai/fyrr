@@ -2,7 +2,7 @@
 name: fyrr-local-cache
 
 x-notes: &notes
-  image: ${FYRR_IMAGE:-ghcr.io/fyrr-ai/fyrr:0.2.1}
+  image: ${FYRR_IMAGE:-ghcr.io/fyrr-ai/fyrr:0.2.0}
   environment:
     FYRR_NOTES: ${FYRR_NOTES:?Set FYRR_NOTES to the directory to index}
     LANG: C.UTF-8
@@ -86,7 +86,7 @@ services:
       interval: 5s
       timeout: 10s
       retries: 3
-      start_period: 5m
+      start_period: 1h
 
 networks:
   local:
@@ -100,6 +100,7 @@ configs:
   cache:
     content: |
       import hashlib
+      from http.client import HTTPException
       import json
       import os
       from pathlib import Path
@@ -113,16 +114,21 @@ configs:
       folder = os.environ["FYRR_NOTES"]
       template = Path("/etc/fyrr/cache.toml").read_text()
       if args == ["check"]:
+          from fyrr_connectors.local_files import _compile_excludes
+
           scope = tomllib.loads(template)["sources"][0]["scope"]
+          excludes = _compile_excludes(scope["exclude"])
           root = Path("/notes")
-          fix = "Grant UID 10001 read access and directory traversal, or choose another FYRR_NOTES."
+          fix = ("Grant read and directory traversal access to the host UID mapped to "
+                 "container UID 10001, or choose another FYRR_NOTES.")
           if not os.access(root, os.R_OK | os.X_OK):
               sys.exit(f"{folder}: cannot list the folder. {fix}")
           files = dirs = found = 0
           for base, children, names in os.walk(root):
+              parts = Path(base).relative_to(root).parts
               for name in children.copy():
                   path = Path(base, name)
-                  if path.is_symlink() or name + "/" in scope["exclude"]:
+                  if path.is_symlink() or any(p.matches_dir((*parts, name)) for p in excludes):
                       children.remove(name)
                   elif not os.access(path, os.R_OK | os.X_OK):
                       dirs += 1
@@ -132,6 +138,8 @@ configs:
                   if path.is_symlink() or not path.is_file():
                       continue
                   if not any(path.match(pattern) for pattern in scope["include"]):
+                      continue
+                  if any(p.matches_file((*parts, name)) for p in excludes):
                       continue
                   if not os.access(path, os.R_OK):
                       files += 1
@@ -161,10 +169,13 @@ configs:
           config.write_text(template.replace("/home/fyrr/index", str(home / "index")))
       os.environ["FYRR_IDENTITY_KEY"] = key.read_text()
       if args == ["health"]:
-          with urlopen("http://127.0.0.1:9090/metrics", timeout=2) as response:
-              if b"fyrr_writer_failed_sources 0" not in response.read().splitlines():
-                  sys.exit("Check the latest sync in docker compose logs fyrr")
-          urlopen("http://embeddings:8080/health", timeout=2).close()
+          try:
+              with urlopen("http://127.0.0.1:9090/metrics", timeout=2) as response:
+                  if b"fyrr_writer_failed_sources 0" not in response.read().splitlines():
+                      sys.exit("Check the latest sync in docker compose logs fyrr")
+              urlopen("http://embeddings:8080/health", timeout=2).close()
+          except (OSError, HTTPException) as error:
+              sys.exit(f"Health check failed: {error}")
           # Probe the index once per start, without embedding a query every five seconds.
           if not ready.exists():
               result = subprocess.check_output(

@@ -116,7 +116,8 @@ Use an empty working directory and replace the notes path with your own, or
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/fyrr-ai/fyrr/main/examples/local-cache/compose.yaml
-printf "FYRR_NOTES='%s'\n" "$HOME/notes" > .env
+notes=$(printf '%s' "$HOME/notes" | sed "s/'/\\\\'/g")
+printf "FYRR_NOTES='%s'\n" "$notes" > .env
 docker compose up --wait || { docker compose logs --tail 1 check; false; }
 ```
 
@@ -124,7 +125,8 @@ docker compose up --wait || { docker compose logs --tail 1 check; false; }
 
 ```powershell
 Invoke-WebRequest https://raw.githubusercontent.com/fyrr-ai/fyrr/main/examples/local-cache/compose.yaml -OutFile compose.yaml
-Set-Content -Encoding utf8 .env "FYRR_NOTES='$HOME\notes'"
+$notes = "$HOME\notes".Replace("'", "\'")
+Set-Content -Encoding utf8 .env "FYRR_NOTES='$notes'"
 docker compose up --wait
 if ($LASTEXITCODE) { docker compose logs --tail 1 check; throw "Could not start fyrr" }
 ```

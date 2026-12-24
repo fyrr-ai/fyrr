@@ -15,6 +15,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 ### Added
 
 - One Compose file searches local notes by meaning as soon as the first batch is ready.
+  Existing local cache users should change their MCP command from
+  `cache reader serve` to `python3 /cache reader serve`.
 
 ## [0.2.1] - 2026-12-24
 
