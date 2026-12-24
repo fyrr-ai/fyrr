@@ -21,6 +21,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The `search` tool description and the API schema say that `order: "updated_at"`
+  with a query sorts only the `limit` most relevant hits.
 - If a scan fails, `writer sync` keeps the documents already read and
   checked, even when they fill only part of a batch. This applies to
   snapshot connectors such as web, S3 and SMB, to local files and to Slack.

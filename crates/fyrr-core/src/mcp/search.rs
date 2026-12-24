@@ -63,7 +63,7 @@ pub struct SearchInput {
     pub offset: Option<u32>,
     /// Text per hit; default excerpt.
     pub output: Option<OutputMode>,
-    /// Default relevance; updated_at sorts newest first, null dates last.
+    /// Default relevance; updated_at sorts newest first, null dates last. With query or a vector it sorts only the `limit` most relevant hits, so newer matches can be missing; without them it lists the newest documents.
     pub order: Option<SearchOrder>,
     /// Listing order without query or queries, instead of order: 1-4 keys, the first most significant.
     /// Nulls sort first ascending and last descending; ties are broken by the document key.

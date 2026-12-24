@@ -665,7 +665,7 @@
                 "type": "null"
               }
             ],
-            "description": "Default relevance; updated_at sorts newest first, null dates last."
+            "description": "Default relevance; updated_at sorts newest first, null dates last. With query or a vector it sorts only the `limit` most relevant hits, so newer matches can be missing; without them it lists the newest documents."
           },
           "order_by": {
             "type": [

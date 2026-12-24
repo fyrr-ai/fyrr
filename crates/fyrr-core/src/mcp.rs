@@ -237,6 +237,10 @@ pub fn keyword_description(description: &str) -> String {
     )
 }
 
+/// What `order` sorts: a caller who wants the newest matches learns it here.
+const ORDER_SCOPE: &str = "order updated_at sorts only the limit most relevant hits of a \
+     query, so add updated_after for recent ones; without a query it lists the newest documents.";
+
 fn search_description() -> String {
     format!(
         "Search the authorized corpus (lexical and dense). Only documents the caller may \
@@ -247,6 +251,7 @@ fn search_description() -> String {
          and in order; phrase needs the namespace's fts_positions. queries replaces query; \
          limit is per query (default/max 20), interleaved by rank then query index and deduplicated. \
          text_hits applies per query before deduplication. \
+         {ORDER_SCOPE} \
          For context on a task, search with both the ticket's title and its body as two queries. \
          {DATA_NOT_INSTRUCTIONS}"
     )
@@ -261,6 +266,7 @@ fn search_description_compact() -> String {
          phrase.text adjacent and in order; phrase needs the namespace's fts_positions. \
          queries replaces query; limit is per query (default/max 20), interleaved by rank \
          then query index and deduplicated. text_hits applies per query before deduplication. \
+         {ORDER_SCOPE} \
          For context on a task, search with both the ticket's title and its body as two queries. \
          {DATA_NOT_INSTRUCTIONS}"
     )
