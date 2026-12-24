@@ -565,6 +565,30 @@ fn status_table(report: &serde_json::Value) -> String {
         report["blocked_sources"].to_string(),
         report["warnings"]
     );
+    if let Some(recovery) = report.get("recovery") {
+        let state = if recovery["accepted_at"].is_null() {
+            "closed"
+        } else {
+            "open"
+        };
+        let _ = writeln!(
+            table,
+            "recovery {state}  accepted_at {}  rights_as_of {}",
+            recovery["accepted_at"], recovery["rights_as_of"]
+        );
+        for entry in recovery["pending"].as_array().into_iter().flatten() {
+            let _ = writeln!(table, "  pending  {entry}");
+        }
+    }
+    for field in [
+        "kept_reader_sources",
+        "unsynced_sources",
+        "retired_sources_configured",
+    ] {
+        if report[field].as_array().is_some_and(|ids| !ids.is_empty()) {
+            let _ = writeln!(table, "{field}  {}", report[field]);
+        }
+    }
     if report["quarantine"]
         .as_object()
         .is_some_and(|q| !q.is_empty())
@@ -884,6 +908,34 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::build_runtime;
+
+    #[test]
+    fn status_table_shows_recovery_and_the_sources_behind_warnings() {
+        let mut report = serde_json::json!({
+            "recovery":{"accepted_at":null,"pending":[{"entry":"team:members","reason":"awaiting_read"}]},
+            "kept_reader_sources":["notes"],
+            "unsynced_sources":["archive"],
+            "retired_sources_configured":["old"],
+        });
+        let table = super::status_table(&report);
+        assert!(table.contains("recovery closed"));
+        assert!(table.contains("team:members") && table.contains("awaiting_read"));
+        for field in [
+            "kept_reader_sources",
+            "unsynced_sources",
+            "retired_sources_configured",
+        ] {
+            assert!(
+                table.lines().any(
+                    |line| line.starts_with(field) && line.contains(&report[field].to_string())
+                ),
+                "{table}"
+            );
+        }
+        report["recovery"] = serde_json::json!({"accepted_at":"2026-12-24T12:00:00Z","pending":[]});
+        let accepted = super::status_table(&report);
+        assert!(accepted.contains("recovery open") && accepted.contains("2026-12-24T12:00:00Z"));
+    }
 
     #[test]
     fn build_runtime_applies_configured_worker_threads_without_env_mutation() {

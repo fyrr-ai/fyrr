@@ -346,7 +346,7 @@ Under `sources`, look up the source ID from your configuration.
 
 - `last_read_at` and `age_ms` give the last completed content read, including one
   that found nothing. `content_read` is `completed`, `never` if no completion is
-  recorded, or `unknown` if the cursor is damaged or missing despite published data.
+  recorded, or `unknown` if the content chain is broken or the cursor is damaged or lost.
 - `documents` counts published documents once each, even with multiple sections.
   A completed read with zero documents may be empty or still waiting for a commit.
   A person's access can narrow what they find.

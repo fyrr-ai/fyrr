@@ -286,11 +286,16 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
     .await?;
     // A source whose chain does not reach what a publication took publishes
     // nothing of its permissions, content or listings until it is whole again.
-    let blocked_sources: BTreeSet<String> = chains
-        .iter()
-        .filter(|(_, chain)| matches!(chain, crate::commit::Chain::Broken))
-        .map(|((source, _), _)| source.clone())
-        .collect();
+    let mut blocked_sources = BTreeSet::new();
+    let mut broken_content = BTreeSet::new();
+    for ((source, kind), chain) in &chains {
+        if matches!(chain, crate::commit::Chain::Broken) {
+            blocked_sources.insert(source.clone());
+            if *kind == SyncKind::Content {
+                broken_content.insert(source.clone());
+            }
+        }
+    }
     chains.retain(|key, _| walked.contains(key));
     let facts = crate::commit::Facts {
         retired: &policy.retired_sources,
@@ -368,7 +373,7 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
     let lance_dataset = NamespaceLayout::new(storage, &config.namespace.name).dataset_uri();
     let lance_version = head.content.as_ref().map(|p| p.lance_version);
     let details = if sources {
-        Some(source_status(config, &head, &identity, &taken, history).await?)
+        Some(source_status(config, &head, &identity, &taken, &broken_content, history).await?)
     } else {
         None
     };
@@ -376,7 +381,7 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
     if let Some(details) = details {
         report["sources"] = details;
         report["quarantine_period"] = serde_json::json!(
-            "Entries by reason in retained content envelopes confirmed by each cursor, including pending changes. Incomplete counts are lower bounds."
+            "Skipped entries in retained content envelopes confirmed by the cursor, including pending changes. A document can count more than once. Incomplete counts are lower bounds."
         );
     }
     if !unsynced.is_empty() {
@@ -406,6 +411,7 @@ async fn source_status(
     head: &ServingHead,
     identity: &fyrr_core::identity::IdentityArtifact,
     taken: &crate::commit::Taken,
+    broken_content: &BTreeSet<String>,
     mut history: History,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
@@ -431,10 +437,16 @@ async fn source_status(
         let id = &source.id;
         let documents = documents.get(id).copied().unwrap_or_default();
         let kind = SyncKind::Content;
-        let (cursor, damaged) = match crate::sync_lease::CursorLease::peek(config, id, kind).await {
-            Ok(state) => (state, false),
-            Err(WriterError::CursorInvalid) => (None, true),
-            Err(error) => return Err(error),
+        // A valid but stale cursor can predate a published skip. Its timestamp
+        // and the chain it confirms cannot describe the last completed read.
+        let (cursor, damaged) = if broken_content.contains(id) {
+            (None, true)
+        } else {
+            match crate::sync_lease::CursorLease::peek(config, id, kind).await {
+                Ok(state) => (state, false),
+                Err(WriterError::CursorInvalid) => (None, true),
+                Err(error) => return Err(error),
+            }
         };
         let at = cursor
             .as_ref()

@@ -55,7 +55,8 @@ date.
 
 ### Is the writer healthy?
 
-Run `fyrr writer status`. In this shortened JSON output, one quarantine entry needs attention.
+Run `fyrr writer status --json` on a terminal (needs v0.3.0). On earlier versions, run
+`fyrr writer status`. In this shortened output, one quarantine entry needs attention.
 
 ```json
 {

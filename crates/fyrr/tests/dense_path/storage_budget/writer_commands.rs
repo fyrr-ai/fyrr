@@ -675,6 +675,8 @@ async fn status_distinguishes_empty_missing_and_unread_sources() {
     assert_eq!(empty["quarantine_entries"], json!({}));
     assert!(empty["unlinked_accounts"].is_null());
 
+    let cursor = super::write_service::storage(&worker).join("cursors/incremental-content.json");
+    let stale = std::fs::read(&cursor).unwrap();
     let text = std::fs::read_to_string(&worker).unwrap();
     std::fs::write(&worker, text + "\n[writer]\ndocument_max_bytes='64KiB'\n").unwrap();
     input(
@@ -706,7 +708,32 @@ async fn status_distinguishes_empty_missing_and_unread_sources() {
             "members",
         ],
     );
+    // Lose the cursor before the first publication of this source, then
+    // restore an older, valid cursor after the publication takes the skip.
+    let broken = || {
+        let report = command(&observed, &["writer", "status", "--sources"]);
+        assert_eq!(report["blocked_sources"], json!(["incremental"]));
+        let row = &report["sources"]["incremental"];
+        json!([
+            row["content_read"],
+            row["last_read_at"],
+            row["age_ms"],
+            row["quarantine_history"],
+            row["quarantine_entries"]
+        ])
+    };
+    let current = std::fs::read(&cursor).unwrap();
+    let saved = cursor.with_extension("saved");
+    std::fs::rename(&cursor, &saved).unwrap();
+    let lost = broken();
+    std::fs::rename(&saved, &cursor).unwrap();
     let published = publish(&commit);
+    std::fs::write(&cursor, stale).unwrap();
+    let restored = broken();
+    std::fs::write(&cursor, current).unwrap();
+    let unknown = json!(["unknown", null, null, "incomplete", null]);
+    assert_eq!([lost, restored], [unknown.clone(), unknown]);
+
     let read = status();
     assert_eq!(read["documents"], 1, "{read} {published}");
     assert_eq!(read["unlinked_accounts"], 1);
