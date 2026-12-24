@@ -44,8 +44,8 @@ The host sends ``ready`` first; the worker then sends one request at a time:
 ``run``
     ``started``. The worker then sends ``next`` once per batch and gets a
     batch (``H``, or ``B`` and ``A``), ``done``, ``failed`` or ``oversize``.
-    ``failed`` always has a closed ``cause``, plus a ``code`` for one of
-    `runtime.FAILURE_CODES`; a worker that does not know the member ignores it.
+    ``failed`` always has a closed ``cause`` and includes ``code`` only for
+    errors listed in `runtime.FAILURE_CODES`.
     While a ``next`` runs, the provider may call back: the host sends
     ``lookup_revisions`` or ``next_revisions`` and blocks for the worker's
     ``revisions`` or ``error`` reply. A worker that enforces grants bound to
@@ -104,6 +104,10 @@ def _cause(error: BaseException, code: str | None) -> str:
         "notion_api_401_unauthorized",
     }:
         return "credential_refused"
+    # GitHub and Drive also use 403 for a rate limit that outlasted the retries.
+    status = getattr(error, "status", None)
+    if status == 403 and getattr(error, "transient", False):
+        return "rate_limited"
     if code in {"github_http_403", "notion_api_403_restricted_resource"}:
         return "permission_missing"
     if code in {
@@ -116,7 +120,6 @@ def _cause(error: BaseException, code: str | None) -> str:
     if code and (code == "github_http_429" or code.endswith(("rate_limited", "rate_wait_budget"))):
         return "rate_limited"
     # urllib and the SDK's ApiError carry status directly, requests on the response.
-    status = getattr(error, "status", None)
     if status is None:
         status = getattr(getattr(error, "response", None), "status_code", None)
     if type(status) is int:

@@ -13,10 +13,21 @@ from urllib.error import HTTPError
 
 import pyarrow as pa
 import pytest
+import requests
 import sample_provider
 
-from fyrr_connectors import Connector, ContentBatch, document_changes, host, provider_info, runtime
+from fyrr_connectors import (
+    Connector,
+    ContentBatch,
+    _http,
+    document_changes,
+    host,
+    provider_info,
+    runtime,
+)
 from fyrr_connectors._snapshot import SyncedSnapshot
+from fyrr_connectors.github.client import ApiError as GitHubError
+from fyrr_connectors.google_drive.client import ApiError as DriveError
 
 LIMITS = {"max_rows": 100, "max_bytes": 1 << 20, "document_max_bytes": 1 << 16}
 FRAME = struct.Struct(">cI")
@@ -279,6 +290,10 @@ def test_scan_permissions_require_revision_proofs_from_the_writer(
             ValueError("slack_auth_failure"),
             {"code": "slack_auth_failure", "cause": "credential_refused"},
         ),
+        (GitHubError(403, transient=True), {"code": "github_http_403", "cause": "rate_limited"}),
+        (GitHubError(403), {"code": "github_http_403", "cause": "permission_missing"}),
+        (DriveError(403, "userRateLimitExceeded", transient=True), {"cause": "rate_limited"}),
+        (DriveError(403, "private"), {"cause": "permission_missing"}),
         (FileNotFoundError("private"), {"cause": "not_found"}),
         (NotADirectoryError("private"), {"cause": "not_found"}),
         (PermissionError("private"), {"cause": "not_readable"}),
@@ -309,6 +324,32 @@ def test_a_failure_carries_only_a_listed_code(
     start_run(served, use(monkeypatch, Failing))
     served.send({"t": "next"})
     assert served.message() == {"t": "failed", "cause": "other", **code}
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "cause"),
+    [
+        (401, "http_failure", "credential_refused"),
+        (403, "http_failure", "permission_missing"),
+        (404, "http_failure", "not_found"),
+        (429, "rate_limited", "rate_limited"),
+        (500, "transient_failure", "other"),
+    ],
+)
+def test_shared_http_failures_keep_the_status_inside_the_host(status, code, cause):
+    response = requests.Response()
+    response.status_code = status
+    response.url = "https://private.invalid"
+    response.headers.update({"Retry-After": "0", "X-Private": "private"})
+
+    @_http.retry(_http.RetryPolicy(attempts=1), ValueError)
+    def read(response, *, _retry):
+        return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
+
+    with pytest.raises(ValueError) as caught:
+        read(response)
+    assert host._failure(caught.value) == {"t": "failed", "code": code, "cause": cause}
+    assert caught.value.status == status
 
 
 def test_metadata_failures_send_only_the_cause(
