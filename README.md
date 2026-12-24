@@ -52,9 +52,10 @@ requests with nobody watching each step.
 layer answers the AI apps your people already use. Everyone asks in their own
 words and gets only what they are allowed to read.
 
-- **Find: works in the AI you already use.** Plug fyrr into Claude, Cursor or
-  any MCP app. Ask there, and it searches your docs, chats, tickets and code
-  over stdio or Streamable HTTP ([MCP tools](docs/mcp-tools.md)).
+- **Find: works in the AI you already use.** [Connect Claude Code, Codex, Cursor,
+  VS Code, Claude Desktop or OpenCode](docs/connect.md). Your agent can search
+  docs, chats, tickets and code over stdio or Streamable HTTP
+  ([MCP tools](docs/mcp-tools.md)).
 - **Protect: only what each person may read.** fyrr copies the access rules
   from the source, or you name the readers of a source yourself. It checks
   them inside the search, before anything is ranked. A forbidden document is
