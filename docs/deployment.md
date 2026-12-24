@@ -271,6 +271,10 @@ private.
 Each release has the two programs `fyrr` and `fyrr-reader` for x86-64 (`linux-x86_64`) and
 64-bit ARM (`linux-aarch64`). Linux is the only supported platform.
 
+Both programs target **glibc 2.34 or newer** starting with v0.3.0. On Ubuntu 22.04,
+Debian 12 or Rocky Linux 9, use v0.3.0 or later. The v0.2.0 downloads need glibc
+2.38 on x86-64 and 2.39 on aarch64.
+
 ### Install fyrr
 
 1. Download the file for your platform and `SHA256SUMS` from the release.
@@ -291,14 +295,14 @@ without sources.
 **If a binary does not start,** compare your system with `manifest-<platform>.txt` of the
 release. Its `binary_runtime` sections name the newest GLIBC symbol version, the ELF
 interpreter and the shared libraries that the binary needs. All of them must be there; a
-matching GLIBC version is not enough. Official releases are built on Ubuntu 24.04. A
-binary that you build yourself needs the libraries of your build host.
+matching GLIBC version is not enough. A binary that you build yourself needs the
+libraries of your build host.
 
 ### Install the connectors
 
-To sync from a source, install the connector package into a Python virtual environment. It
-needs Python 3.11 or newer ([versions](connectors/README.md#python-versions)). Name the
-connectors you use as extras:
+To sync from a source, install the `fyrr-connectors` SDK wheel
+in a virtual environment with [Python 3.11 or newer](connectors/README.md#python-versions).
+Name the connectors you use as extras:
 
 ```sh
 python3 -m venv /opt/fyrr-connectors

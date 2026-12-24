@@ -599,22 +599,20 @@ requirements are recorded in the same manifest (see
 
 The build jobs need more memory than GitHub's free runners have: a fat-LTO
 link peaks above 12 GB. They run on Blacksmith runners by default
-(`blacksmith-16vcpu-ubuntu-2404` and `blacksmith-16vcpu-ubuntu-2404-arm`),
+(`blacksmith-16vcpu-ubuntu-2204` and `blacksmith-16vcpu-ubuntu-2204-arm`),
 which requires the Blacksmith GitHub App on the repository. To use other
 runners, set the repository variables `RELEASE_RUNNER_X86_64` and
-`RELEASE_RUNNER_AARCH64` to labels with at least 24 GB of memory. Running
-the workflow by hand (`workflow_dispatch`) builds and joins the artifacts
+`RELEASE_RUNNER_AARCH64` to labels for runners with at least 24 GB of memory.
+Use Ubuntu 22.04 or a toolchain targeting glibc 2.34 or older. Running the
+workflow by hand (`workflow_dispatch`) builds and joins the artifacts
 without publishing anything. Without suitable runners, assemble the release
 on a maintainer machine as described below.
 
-A local `scripts/release` on a host whose glibc is newer than the runtime
-images' cannot package its binaries: the images then compile their own in
-the builder stage (`image_binaries builder`), a second fat-LTO build.
-To release from such a host with one build, compile in the builder stage
-(`docker build --file docker/Dockerfile --target builder .`), copy `/out/fyrr`
-and `/out/fyrr-reader` out of that image and pass their directory as
-`scripts/release --binaries DIR`; the manifest then records
-`binary_build supplied`.
+The build jobs use GCC 12 and G++ 12 on Ubuntu 22.04. `scripts/release`
+rejects either binary if it references a glibc symbol newer than 2.34.
+On a newer host, use `scripts/release --binaries DIR` with `fyrr` and
+`fyrr-reader` built from the same commit on a compatible system.
+The manifest then records `binary_build supplied`.
 After downloading the artifacts, verify and load the full image with:
 
 ```sh

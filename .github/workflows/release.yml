@@ -8,12 +8,12 @@
 #
 # Fat LTO is linked once per binary and platform, in the build jobs and
 # nowhere else: CI builds debug artifacts only, and the images package the
-# build job's binaries (scripts/release --prebuilt-images).
+# build job's binaries (scripts/images --binaries).
 #
 # Runners. A fat-LTO link peaks above 12 GB, which GitHub's free runners do
 # not survive, so the build jobs default to Blacksmith runners:
-#   linux-x86_64   blacksmith-16vcpu-ubuntu-2404      (16 vCPU, 64 GB)
-#   linux-aarch64  blacksmith-16vcpu-ubuntu-2404-arm  (16 vCPU, 48 GB)
+#   linux-x86_64   blacksmith-16vcpu-ubuntu-2204      (16 vCPU, 64 GB)
+#   linux-aarch64  blacksmith-16vcpu-ubuntu-2204-arm  (16 vCPU, 48 GB)
 # They need the Blacksmith GitHub App installed on this repository. To fall
 # back, set the repository variables RELEASE_RUNNER_X86_64 and
 # RELEASE_RUNNER_AARCH64 to other labels with at least 24 GB of memory (for
@@ -69,9 +69,9 @@ jobs:
       matrix:
         include:
           - platform: linux-x86_64
-            runner: ${{ vars.RELEASE_RUNNER_X86_64 || 'blacksmith-16vcpu-ubuntu-2404' }}
+            runner: ${{ vars.RELEASE_RUNNER_X86_64 || 'blacksmith-16vcpu-ubuntu-2204' }}
           - platform: linux-aarch64
-            runner: ${{ vars.RELEASE_RUNNER_AARCH64 || 'blacksmith-16vcpu-ubuntu-2404-arm' }}
+            runner: ${{ vars.RELEASE_RUNNER_AARCH64 || 'blacksmith-16vcpu-ubuntu-2204-arm' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     steps:
@@ -107,6 +107,12 @@ jobs:
           fi
           free -g
 
+      # Lance's _Float16 kernels need GCC 12 on Ubuntu 22.04.
+      - name: Install GCC 12
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-12 g++-12
+
       - name: Install the pinned Rust toolchain
         run: |
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
@@ -127,11 +133,13 @@ jobs:
 
       - name: scripts/release
         env:
+          CC: gcc-12
+          CXX: g++-12
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p target/release-logs
           /usr/bin/time -v -o target/release-logs/release.time \
-            scripts/release --version "$VERSION" --out dist --prebuilt-images
+            scripts/release --version "$VERSION" --out dist
           grep -E 'Elapsed|Maximum resident' target/release-logs/release.time
 
       - name: Check release binaries in supported runtime images

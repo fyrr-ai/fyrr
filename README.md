@@ -146,7 +146,10 @@ Or ask your agent, which calls the same search over MCP:
   OpenAI-compatible service that you configure. That can be one
   [on the same machine](docs/local-cache.md).
 - **You do not run Linux.** Builds, binaries and images exist for Linux on x86-64 and
-  aarch64 only.
+  aarch64 only. The [downloadable binaries](docs/deployment.md#downloadable-binaries)
+  target glibc 2.34 or newer starting with v0.3.0. To run connectors outside Docker,
+  you also need Python 3.11 or newer and the `fyrr-connectors` SDK wheel from the
+  same release.
 - **You want TLS built in.** fyrr speaks plain HTTP. Outside one machine, put a proxy that
   ends TLS in front of it.
 

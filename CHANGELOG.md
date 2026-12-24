@@ -7,6 +7,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- The Linux downloads of `fyrr` and `fyrr-reader` now target glibc 2.34 for
+  Ubuntu 22.04, Debian 12 and Rocky Linux 9.
+
 ## [0.2.1] - 2026-12-24
 
 Upgrade soon if you use `permissions`: this release closes several cases in which
