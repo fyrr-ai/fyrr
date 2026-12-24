@@ -38,13 +38,14 @@ owner's UID. Both run as 10001, while `fyrr-reader` runs as 65532. The reader
 mounts the index read-only and keeps its own cache.
 
 If startup fails, check `docker compose logs writer reader model`. For private
-folders, grant read and directory traversal to the mapped UID. This works
+folders or a private `fyrr.toml`, grant the mapped UID access. This works
 with rootless Docker too. Install the `acl` package for `setfacl`.
 
 ```bash
 host_uid=$(docker compose run --rm --no-deps --entrypoint cat writer /proc/self/uid_map |
   awk '$1 <= 10001 && 10001 < $1 + $3 {print $2 + 10001 - $1}')
-test -n "$host_uid" && setfacl -R -m "u:${host_uid}:rX" -m "d:u:${host_uid}:rX" ../quickstart/{handbook,payroll}
+test -n "$host_uid" && setfacl -m "u:${host_uid}:r" fyrr.toml &&
+  setfacl -R -m "u:${host_uid}:rX" -m "d:u:${host_uid}:rX" ../quickstart/{handbook,payroll}
 docker compose up --wait
 ```
 
@@ -80,6 +81,9 @@ scheme, port or path. After a host or configuration change run
 - **Public** — Point public DNS at the server and set `FYRR_PORT=443`.
   Allow inbound TCP 443 to Caddy for [automatic HTTPS](https://caddyserver.com/docs/automatic-https).
   Caddy obtains and renews a public certificate. Omit `--cacert` for it.
+  If the CA cannot reach the server, Caddy's [DNS challenge](https://caddyserver.com/docs/automatic-https#dns-challenge)
+  needs a build with your DNS provider's module and credentials for that provider.
+  Rootless Docker may need a higher `FYRR_PORT` or [permission to bind port 443](https://docs.docker.com/engine/security/rootless/tips/#exposing-privileged-ports).
 
 Give each person just their own key through a secret manager. Set `FYRR_API_KEY`
 in the client's environment. Use the **HTTP with an API key** block for
@@ -132,16 +136,31 @@ Anyone with Docker access or direct access to the index volume, a backup or
 an equivalent bucket can read all the documents, bypassing [access checks](security.md#trust-boundaries).
 Keep the backup encrypted and off the server. It includes the CA private key.
 Save the source folders, `.env`, `compose.yaml` and `fyrr.toml` with it.
+Keep the index's extended attributes. `docker compose cp` drops
+`user.fyrr.version`, leaving the restored index unreadable.
 
 ```bash
 backup=$(mktemp -d ../backup.XXXXXXXX)
 docker compose stop writer reader caddy
-docker compose cp writer:/home/fyrr/index - > "$backup/index.tar"
+docker compose run --rm --no-deps -T --entrypoint tar writer \
+  --xattrs -C /home/fyrr -cf - index > "$backup/index.tar"
 docker compose cp caddy:/data - > "$backup/tls.tar"
 docker compose start writer reader caddy
 ```
 
-Before restoring service from a backup, apply the current keys and permissions.
+To restore, use a fresh Compose project with empty volumes and all services
+stopped. Restore the folders and configuration files first. Keep the same
+identity key and set `backup` to the backup directory. The writer unpacks the
+index as UID 10001.
+
+```bash
+docker compose run --rm --no-deps -T --entrypoint tar writer \
+  --xattrs --xattrs-include='user.*' -C /home/fyrr -xpf - < "$backup/index.tar"
+docker compose run --rm --no-deps -T --entrypoint tar caddy -C / -xpf - < "$backup/tls.tar"
+docker compose run --rm --no-deps -T --entrypoint fyrr writer writer verify
+```
+
+Apply the current keys and permissions before reopening access through Caddy.
 To update, [check compatibility](upgrades.md#compatibility), change the shared
 image tag in `compose.yaml`, then run these commands and repeat the access check.
 

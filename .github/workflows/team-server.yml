@@ -16,6 +16,8 @@ jobs:
   access:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: team-server
     defaults:
       run:
         working-directory: examples/team-server
@@ -39,7 +41,7 @@ jobs:
           docker compose up --wait
           docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./root.crt
 
-      - name: Check both document sets, a wrong key and a revocation
+      - name: Check access before and after restoring the index, then revoke a key
         run: |
           query() {
             printf 'Authorization: Bearer %s\n' "$1" |
@@ -62,9 +64,23 @@ jobs:
             fi
             sleep 1
           done
+          finance=$(jq -c '. + ["payroll/salaries.md"]' <<< "$handbook")
           check_documents "$ada" "$handbook"
-          check_documents "$grace" "$(jq -c '. + ["payroll/salaries.md"]' <<< "$handbook")"
+          check_documents "$grace" "$finance"
           test "$(query "fyrr_key_$(openssl rand -hex 32)")" = 401
+
+          # Search the restored volume before the writer can rebuild it from the notes.
+          docker compose rm -sf reader writer
+          docker compose run --rm --no-deps -T --entrypoint tar writer \
+            --xattrs -C /home/fyrr -cf - index > index.tar
+          docker volume rm "${COMPOSE_PROJECT_NAME}_index"
+          docker compose run --rm --no-deps -T --entrypoint tar writer \
+            --xattrs --xattrs-include='user.*' -C /home/fyrr -xpf - < index.tar
+          docker compose run --rm --no-deps -T --entrypoint fyrr writer writer verify
+          docker compose up --wait --no-deps reader
+          check_documents "$ada" "$handbook"
+          check_documents "$grace" "$finance"
+          docker compose up --wait --no-deps writer
 
           sed -i '/^# BEGIN grace$/,/^# END grace$/d' fyrr.toml
           sed -i '/^GRACE_KEY=/d' .env
@@ -76,6 +92,14 @@ jobs:
           test "$(query "$grace")" = 401
           check_documents "$ada" "$handbook"
 
+      - name: Show container logs
+        if: failure()
+        run: docker compose logs
+
       - name: Remove the server and its volumes
         if: always()
-        run: docker compose down -v
+        run: |
+          docker compose down -v
+          containers=$(docker compose ps -aq)
+          volumes=$(docker compose volumes -q)
+          [[ -z "$containers" && -z "$volumes" ]]
