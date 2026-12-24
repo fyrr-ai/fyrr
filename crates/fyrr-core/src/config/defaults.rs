@@ -10,6 +10,10 @@ pub(crate) const DIRECTORY_DOMAIN_PROVIDERS: [&str; 2] = ["slack", "jira"];
 /// Fills defaults that follow from other keys of the same file; explicit
 /// values always win. Every derived URL comes from operator configuration.
 pub(super) fn derive_defaults(config: &mut Config, raw: &toml::Table) {
+    // A named vector declaration also selects the vector schema.
+    if !config.namespace.settings.vectors.is_empty() {
+        config.embedding.omitted = false;
+    }
     // A namespace fed by connectors stores their metadata fields as columns,
     // and a query can rank by the title: it has a full-text index.
     if config.namespace.settings.write_api.is_none() {

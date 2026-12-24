@@ -1,0 +1,85 @@
+# The worker, committer and standalone reader share no embedding service.
+storage = ["local"]
+
+[fixture]
+embedding = false
+documents = 1
+sources = false
+append = """
+[[sources]]
+id = "notes"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.scope]
+paths = ["sources"]
+"""
+
+[[step]]
+name = "create"
+run = ["writer", "namespace", "create"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "sync"
+files = { "sources/0.txt" = "žluťoučký kůň" }
+run = ["writer", "sync", "notes", "--kind", "content"]
+want = { head = 0 }
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+snapshot_parts = ["rows"]
+
+[[step]]
+name = "search"
+bin = "reader"
+run = ["reader", "search", "žluťoučký"]
+want = { head = 0 }
+snapshot = false
+
+# Main cannot stage a row without an embedding service. Its reader can
+# already read the resulting publication, as the commit snapshot checks.
+[[expect]]
+match = '^(sync|search) \| exit: 1 -> 0$'
+why = "The source can be prepared and searched."
+
+[[expect]]
+match = '^sync \| report\[0\]: .*"embedding_configuration_invalid".* -> .*"failed": false.*"provider_calls": 0.*"upserts": 1'
+why = "One document is staged without a provider call."
+
+[[expect]]
+match = '^commit \| (report\[0\]: .* -> .*"env:notes/content/1/0"|state: \{\} -> -|state\.rows\.notes/0\.txt: - -> )'
+why = "The first commit publishes the one file and main can read it."
+
+[[expect]]
+match = '^search \| (messages\[\d\]: "(Check namespace.name|error: publication_unavailable)|report: \[\] -> -|report\[0\]: - -> .*"root_id": "0.txt".*"degraded": \[\])'
+why = "The standalone reader returns the lexical hit without degradation."
+
+[[expect]]
+match = '^sync \| request (GET|PUT) ok (dataset\.lance|head\.json|cursors|envelopes)'
+why = "Stage the fragment, check the head and advance the cursor."
+
+[[expect]]
+match = '^commit \| request (GET|HEAD|LIST|PUT) (not_found|ok) (dataset\.lance|head\.json|policy|cursors|envelopes|publications)'
+why = "The committer now has a fragment to read, index and publish."
+
+[[expect]]
+match = '^search \| request GET (not_modified|ok) (dataset\.lance|head\.json|identity|policy|publications)'
+why = "Authorize the search and read the published indexes and hit."
+
+[[expect]]
+match = '^sync \| requests by kind (GET head\.json: 5 -> 6|PUT cursors: 2 -> 4|(GET dataset\.lance|PUT (dataset\.lance|envelopes)): 0 -> 1)$'
+why = "One staged file and its envelope replace the failed sync."
+
+[[expect]]
+match = '^commit \| requests by kind ((GET (head\.json|policy)|LIST envelopes): 1 -> 3|GET cursors: 0 -> 4|(GET envelopes|PUT publications): 0 -> 1|PUT head\.json: 0 -> 3|(GET|HEAD) dataset\.lance: 0 -> 44|LIST dataset\.lance: 0 -> 2|PUT dataset\.lance: 0 -> 55)$'
+why = "Count the first publication including all scalar and text indexes."
+
+[[expect]]
+match = '^search \| requests by kind GET (dataset\.lance: 0 -> 17|head\.json: 1 -> 4|(identity|policy|publications): 0 -> 1)$'
+why = "Count the first authorized search and hydration."

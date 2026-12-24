@@ -349,7 +349,10 @@ pub(crate) async fn write_manifest(
         .collect();
     let longest_lists = longest_lists(config, before.map(|m| &m.longest_lists), &taken);
     let manifest = ContentManifest {
-        schema_version: if empty_metadata.is_some() {
+        schema_version: if settings.embedding.is_none() {
+            <ContentManifest as fyrr_core::Contract>::VECTORLESS_VERSION
+                .ok_or(WriterError::SettingsInvalid)?
+        } else if empty_metadata.is_some() {
             MANIFEST_CONTRACT_VERSION
         } else {
             INDEXED_MANIFEST_VERSION

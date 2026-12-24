@@ -283,9 +283,14 @@ namespace, within its memory budget.
 
 ### Without an embeddings service
 
-Leave out `[embedding]` when every document brings its own vector: the `vector` of the
-[write API](http-write.md), or the vector that a connector delivers. A document
-without a vector is refused. `config check` warns when the file also has `[[sources]]`.
+For **keyword search only** (needs v0.3.0), leave out `[embedding]` and vector
+attributes when you create the namespace. Sync the source and commit as usual.
+To add a model later, [create a new namespace](upgrades.md#namespace-formats)
+and sync again. Existing namespaces keep their vectors.
+
+For **vectors you supply**, keep an explicit `[embedding]` table with the model
+and dimensions and omit `endpoint`. Each connector section must carry a vector.
+The [write API](http-write.md#rows) can also declare the profile on its first write.
 
 ## `[[sources]]`
 

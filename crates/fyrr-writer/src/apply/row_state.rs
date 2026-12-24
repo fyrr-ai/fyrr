@@ -91,7 +91,8 @@ pub(super) struct ApiRows {
 impl ApiRows {
     pub(super) fn finish(self, config: &Config, staged: &RecordBatch) -> Result<RecordBatch> {
         let settings = &config.namespace.settings;
-        let built_in = fyrr_core::attributes::BUILT_IN_COLUMNS.len();
+        let built_in =
+            fyrr_core::attributes::BUILT_IN_COLUMNS.len() - usize::from(config.embedding.omitted);
         let indices = (self.taken.len() != staged.num_rows()
             || self
                 .taken
@@ -417,10 +418,6 @@ pub(crate) fn marker_row(
     state: &DocumentState,
 ) -> Result<RecordBatch> {
     let schema = crate::prepare::schema(dimensions, element);
-    // The first axis: a vector that is never zero.
-    let unit: Vec<f32> = (0..dimensions).map(|d| f32::from(d == 0)).collect();
-    let vector =
-        crate::prepare::vector_column(element, dimensions, std::iter::once(unit.as_slice()));
     let columns: Vec<ArrayRef> = schema
         .fields()
         .iter()
@@ -445,7 +442,11 @@ pub(crate) fn marker_row(
             ])),
             "searchable_text" => Arc::new(StringArray::from(vec![""])),
             "readers" => readers(&[]),
-            "vector" => vector.clone(),
+            "vector" => {
+                // The first axis: a vector that is never zero.
+                let unit: Vec<f32> = (0..dimensions).map(|d| f32::from(d == 0)).collect();
+                crate::prepare::vector_column(element, dimensions, std::iter::once(unit.as_slice()))
+            }
             _ => arrow_array::new_null_array(field.data_type(), 1),
         })
         .collect();

@@ -197,6 +197,9 @@ async fn check(
     body: Payload,
     revision: &str,
 ) -> Result<CheckedRequest, ApiError> {
+    if head.is_none() && settings.embedding.is_none() && body.brings_vectors()? {
+        settings.embedding = Some(process.embedding.identity());
+    }
     settings.namespace.attributes.extend(added.clone());
     let config = process.with_settings(&settings).ok_or(match head {
         // A namespace with a reranker, which this process cannot reach.

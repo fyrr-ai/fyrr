@@ -35,8 +35,9 @@ pub(super) fn laid_over(
     // A request declares the model and dimension of its vectors. The profile
     // that binds them is derived unless the request sends it: a wrong one is
     // refused by the settings' validation, or differs from an existing namespace's.
-    if request.is_none_or(|request| request.pointer("/embedding/fingerprint").is_none()) {
-        let embedding = settings.embedding.as_mut().ok_or(invalid)?;
+    if let Some(embedding) = &mut settings.embedding
+        && request.is_none_or(|request| request.pointer("/embedding/fingerprint").is_none())
+    {
         embedding.fingerprint = embedding
             .settings
             .fingerprint(&embedding.model, embedding.dimensions);
@@ -63,6 +64,9 @@ pub(super) fn changed_schema(
         .is_some_and(|attributes| attributes.values().any(Value::is_null))
     {
         return Err(WriterError::AttributeRemoval);
+    }
+    if current.embedding.is_none() && request.is_some_and(|s| s.get("embedding").is_some()) {
+        return Err(WriterError::NamespaceSettingsFixed);
     }
     let next = laid_over(current, request)?;
     crate::commit::check_schema_change(current, &next)?;
@@ -114,7 +118,18 @@ pub(super) async fn resolve_namespace(
     requested: Option<&Value>,
 ) -> Result<(Option<(ServingHead, PolicyArtifact)>, NamespaceSettings), ApiError> {
     let Some(head) = fyrr_storage::optional_head(config).await? else {
-        let settings = laid_over(&config.namespace_settings(), requested)?;
+        let mut base = config.namespace_settings();
+        if base.embedding.is_none()
+            && requested.is_some_and(|s| {
+                s.get("embedding").is_some()
+                    || s.get("vectors")
+                        .and_then(Value::as_object)
+                        .is_some_and(|v| !v.is_empty())
+            })
+        {
+            base.embedding = Some(config.embedding.identity());
+        }
+        let settings = laid_over(&base, requested)?;
         check_settings(&settings, takes_row_key(&settings))?;
         return Ok((None, settings));
     };

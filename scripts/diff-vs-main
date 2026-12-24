@@ -1102,6 +1102,8 @@ members = "5m"
 [sources.scope]
 fixture = "{self.root / "input.json"}"
 """
+        if not fixture.get("embedding", True):
+            worker = worker[: worker.index("[embedding]")] + worker[worker.index("[identity]") :]
         if not fixture.get("sources", True):
             # A namespace written through the write API has no sources.
             worker = worker[: worker.index("[[sources]]")]
@@ -2252,6 +2254,7 @@ SCENARIO = {
                 *("documents", "namespace", "namespace_settings", "publish", "sources"),
                 "incremental",
                 "incremental_type",
+                "embedding",
                 "nprobes",
                 *("reader", "reader_live", "mirror_max_bytes", "append", "env", "copy", "sibling"),
                 "unsynced",

@@ -160,7 +160,7 @@ pub(crate) async fn initial_deletes(
             };
             state.delete(Some(envelope.sequence), sequence);
             marker_row(
-                config.embedding.dimensions,
+                config.embedding.vector_dimensions(),
                 config.namespace.settings.dense_element,
                 &envelope.source_id,
                 &d.root_id,

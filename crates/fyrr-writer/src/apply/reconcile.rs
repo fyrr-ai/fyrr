@@ -133,7 +133,7 @@ pub(crate) async fn reconcile(
                 // Without the rights it ends, whatever the document held.
                 current.delete(None, sequence);
                 let marker = marker_row(
-                    config.embedding.dimensions,
+                    config.embedding.vector_dimensions(),
                     config.namespace.settings.dense_element,
                     &envelope.source_id,
                     root,

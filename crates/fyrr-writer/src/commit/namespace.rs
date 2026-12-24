@@ -112,11 +112,8 @@ async fn create_new(
     // The dimension is chosen here and binds the namespace for good, and the
     // dense index cannot be built over any other. Stored settings that predate
     // this check are read as they are.
-    let profile = settings
-        .embedding
-        .as_ref()
-        .ok_or(WriterError::SettingsInvalid)?;
-    if !u64::from(profile.dimensions).is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
+    if !u64::from(settings.vector_dimensions())
+        .is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
         || takes_row_key(&settings)
     {
         return Err(WriterError::SettingsInvalid);
@@ -128,7 +125,12 @@ async fn create_new(
         row_acl_sequence: None,
         retired_sources: Default::default(),
         read_only: false,
-        schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
+        schema_version: if settings.embedding.is_none() {
+            <PolicyArtifact as fyrr_core::Contract>::VECTORLESS_VERSION
+                .ok_or(WriterError::SettingsInvalid)?
+        } else {
+            <PolicyArtifact as fyrr_core::Contract>::VERSION
+        },
         namespace: config.namespace.name.clone(),
         generation: 1,
         settings,

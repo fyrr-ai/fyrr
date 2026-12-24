@@ -71,7 +71,7 @@ pub(crate) async fn verify(config: &Config) -> Result<serde_json::Value> {
             if !keys.insert((source.to_owned(), root.to_owned(), record.to_owned())) {
                 return Err(WriterError::DuplicateChangedRows);
             }
-            if !apply::valid_vector(&batch, row, config.embedding.dimensions)?
+            if !apply::valid_vector(&batch, row, config.embedding.vector_dimensions())?
                 || !valid_named_vectors(config, &batch, row)?
             {
                 return Err(WriterError::ChangedRowsInvalid);

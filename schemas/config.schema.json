@@ -10,20 +10,7 @@
     },
     "embedding": {
       "$ref": "#/$defs/EmbeddingConfig",
-      "description": "Absent: no embedding provider, and every document carries its own vector.",
-      "default": {
-        "endpoint": "",
-        "model": "BAAI/bge-m3",
-        "dimensions": 1024,
-        "roles": {
-          "document": {},
-          "query": {}
-        },
-        "send_dimensions": false,
-        "reader_live": false,
-        "batch_size": 32,
-        "timeout": "30s"
-      }
+      "description": "Omit for keyword search only. An explicit empty table uses caller-supplied vectors."
     },
     "identity": {
       "$ref": "#/$defs/IdentityConfig",

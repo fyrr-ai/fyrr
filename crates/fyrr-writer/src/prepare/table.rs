@@ -225,7 +225,15 @@ pub(crate) fn schema_with(
         Field::new("record_id", DataType::Utf8, false),
         Field::new("source_revision", DataType::Utf8, false),
         Field::new("readers", strings.clone(), false),
-        Field::new("vector", vector_type(element, dimensions), false),
+    ];
+    if dimensions != 0 {
+        fields.push(Field::new(
+            "vector",
+            vector_type(element, dimensions),
+            false,
+        ));
+    }
+    fields.extend([
         Field::new("searchable_text", DataType::Utf8, false),
         Field::new("metadata_json", DataType::Utf8, false),
         Field::new("record_order", DataType::UInt64, true),
@@ -240,7 +248,7 @@ pub(crate) fn schema_with(
             true,
         ),
         Field::new("attributes", strings, true),
-    ];
+    ]);
     fields.extend(extra);
     Arc::new(Schema::new(fields))
 }

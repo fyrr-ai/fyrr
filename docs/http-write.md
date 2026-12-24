@@ -186,8 +186,13 @@ vectors that are zero or round to zero, are refused too
 ([which vectors are accepted](tuning.md#which-vectors-are-accepted)). The answer is
 `400 vector_invalid`.
 
-The [`[embedding]`](configuration.md#embedding) provider embeds rows that bring no vector.
-Without a provider such a row is `400 embedding_not_configured`.
+**Keyword search only** (needs v0.3.0). Omit `[embedding]`, vector attributes and
+`settings.embedding`, and send text without vectors on the first write. The
+namespace then refuses vectors. Use an upsert to replace text.
+
+In a namespace with vectors, the [`[embedding]`](configuration.md#embedding) provider
+embeds rows that bring no vector. Without a provider such a row is
+`400 embedding_not_configured`.
 
 **Bring all vectors yourself** and fyrr makes no embedding call and needs no `[embedding]`
 table. This includes the vectors of vector attributes with `from`. Name the model when you

@@ -329,7 +329,7 @@ impl<'a> ContentWork<'a> {
                 fragments,
                 schema: lance::datatypes::Schema::try_from(
                     crate::prepare::schema_with(
-                        config.embedding.dimensions,
+                        config.embedding.vector_dimensions(),
                         config.namespace.settings.dense_element,
                         config
                             .namespace

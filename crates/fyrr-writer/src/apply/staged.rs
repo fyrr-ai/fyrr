@@ -582,7 +582,7 @@ pub(super) async fn verified_staged_fragments(
 ) -> Result<RecordBatch> {
     let staged = if verified.fragments.is_empty() {
         RecordBatch::new_empty(crate::prepare::schema(
-            config.embedding.dimensions,
+            config.embedding.vector_dimensions(),
             config.namespace.settings.dense_element,
         ))
     } else {
@@ -626,7 +626,7 @@ pub(super) fn check_rows(
                 != document.source_revision.as_deref()
             || document.intent != DocumentIntent::Replace
             || !keys.insert((root, strings(&staged, "record_id")?.value(row)))
-            || !valid_vector(&staged, row, config.embedding.dimensions)?
+            || !valid_vector(&staged, row, config.embedding.vector_dimensions())?
             || strings(&staged, "searchable_text")?.value(row).is_empty()
         {
             return Err(WriterError::ChangedRowsInvalid);
@@ -670,6 +670,9 @@ pub(crate) async fn verified_staged(
 /// Whether the stored vector of `row` has the namespace's dimension, only finite
 /// numbers (of one of the two element types) and a nonzero one.
 pub(crate) fn valid_vector(batch: &RecordBatch, row: usize, dimensions: u32) -> Result<bool> {
+    if dimensions == 0 {
+        return Ok(batch.column_by_name("vector").is_none());
+    }
     let values = batch
         .column_by_name("vector")
         .and_then(|a| a.as_any().downcast_ref::<FixedSizeListArray>())

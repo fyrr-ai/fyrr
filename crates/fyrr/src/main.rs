@@ -251,7 +251,10 @@ fn config_check(path: &Path, no_env: bool) -> ExitCode {
         ));
     }
     // Sections that carry a vector need no endpoint.
-    if !loaded.config.sources.is_empty() && loaded.config.embedding.endpoint.is_empty() {
+    if !loaded.config.sources.is_empty()
+        && !loaded.config.embedding.omitted
+        && loaded.config.embedding.endpoint.is_empty()
+    {
         issues.push(Issue::warning(
             "embedding.endpoint",
             "not set: a source's document without a vector of its own is refused when it is prepared",

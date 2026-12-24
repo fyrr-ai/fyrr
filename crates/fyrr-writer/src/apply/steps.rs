@@ -43,7 +43,7 @@ async fn write_fragments(
     };
     // Rows with attribute columns and rows without (a document's marker) are
     // written apart: a fragment has one schema.
-    let dimensions = config.embedding.dimensions;
+    let dimensions = config.embedding.vector_dimensions();
     let element = config.namespace.settings.dense_element;
     let built_in = crate::prepare::schema(dimensions, element);
     let mut groups: Vec<(arrow_schema::SchemaRef, Vec<RecordBatch>)> = Vec::new();
