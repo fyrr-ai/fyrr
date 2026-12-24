@@ -1,0 +1,86 @@
+[namespace]
+name = "team"
+# Let an MCP client require a phrase, for example a known error message.
+fts_positions = true
+
+# Across languages, matching common words can outrank the translated passage.
+[namespace.retrieval]
+dense_weight = 0.8
+
+[storage]
+uri = "file:///home/fyrr/index"
+
+[embedding]
+endpoint = "http://embeddings:8080/v1"
+model = "bekko-embedding-v1-a25m"
+dimensions = 384
+reader_live = true
+batch_size = 8
+timeout = "2m"
+
+# fyrr requires a call budget even when the model runs locally.
+[embedding.spend]
+limit_microusd = 1000000
+max_call_microusd = 1
+
+[identity]
+hashing_key = { env = "FYRR_IDENTITY_KEY" }
+
+# BEGIN ada
+[[identity.api_keys]]
+name = "ada"
+key = { env = "ADA_KEY" }
+readers = ["grp:team"]
+# END ada
+
+# BEGIN grace
+[[identity.api_keys]]
+name = "grace"
+key = { env = "GRACE_KEY" }
+readers = ["grp:team", "grp:finance"]
+# END grace
+
+[reader]
+version_check_interval = "5s"
+
+[reader.http]
+listen = "0.0.0.0:8080"
+# Compose fills in the host and port when it starts the reader.
+public_url = "https://localhost/mcp"
+
+[writer.commit]
+coalescing_timer = "5s"
+
+[writer.serve]
+metrics_listen = "127.0.0.1:9090"
+
+[[sources]]
+id = "handbook"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:team"]
+intervals.content = "30s"
+[sources.scope]
+paths = ["/handbook"]
+
+[[sources]]
+id = "payroll"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:finance"]
+intervals.content = "30s"
+[sources.scope]
+paths = ["/payroll"]
+
+# Optional public MediaWiki pages. Supply your contact and page IDs first.
+# [[sources]]
+# id = "wiki"
+# type = "mediawiki"
+# permissions = "fixed"
+# readers = ["grp:team"]
+# intervals.content = "1d"
+# [sources.settings]
+# api_endpoint = "https://en.wikipedia.org"
+# contact_email = "ops@example.org"
+# [sources.scope]
+# page_ids = [15580374]

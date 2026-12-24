@@ -27,6 +27,8 @@ rules behind all this.
 
 ## API keys
 
+For one host, start the [team server](team-server.md) with HTTPS and a key per person.
+
 A key is a secret that you give to one agent role, with the reader tokens that this role may
 use.
 

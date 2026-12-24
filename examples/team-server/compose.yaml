@@ -1,0 +1,144 @@
+# Both services need the local index owner's UID, 10001. fyrr-reader uses 65532.
+x-fyrr: &fyrr
+  image: ghcr.io/fyrr-ai/fyrr:0.2.0
+  restart: unless-stopped
+  configs:
+    - source: settings
+      target: /etc/fyrr.toml
+  entrypoint: ["/bin/sh", "-ec"]
+
+services:
+  # Only the download job writes the model volume. It never sees the notes.
+  model:
+    image: &llama ghcr.io/ggml-org/llama.cpp:server@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1
+    volumes:
+      - model:/models
+    working_dir: /models
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        sha=f905325002c0ac60729f0abefaf5ea515a8e233f74fe07445ec2a613b5694795
+        if [ -f bekko.gguf ] && echo "$$sha  bekko.gguf" | sha256sum -c -; then
+          exit 0
+        fi
+        curl -fsSL --retry 3 -o bekko.part https://huggingface.co/hotchpotch/bekko-embedding-v1-a25m-GGUF/resolve/e66a79ccc629ecce20a9c54c55bf3d5a8d7a4b13/bekko-embedding-v1-a25m-Q8_0.gguf
+        echo "$$sha  bekko.part" | sha256sum -c -
+        mv bekko.part bekko.gguf
+
+  embeddings:
+    restart: unless-stopped
+    image: *llama
+    user: "65532:65532"
+    depends_on:
+      model:
+        condition: service_completed_successfully
+    networks: [local]
+    volumes:
+      - model:/models:ro
+    # An encoder processes each input in one physical batch up to ubatch-size.
+    # ctx-size is split across parallel slots (2 x 8192 = 8192 tokens per slot).
+    command: >-
+      --model /models/bekko.gguf --alias bekko-embedding-v1-a25m
+      --embedding --pooling mean --embd-normalize 2
+      --parallel 2 --threads -1
+      --ctx-size 16384 --batch-size 8192 --ubatch-size 8192
+      --no-ui --log-verbosity 1
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  writer:
+    <<: *fyrr
+    depends_on:
+      embeddings:
+        condition: service_healthy
+    networks: [local, default]
+    volumes:
+      - index:/home/fyrr
+      - type: bind
+        source: ../quickstart/handbook
+        target: /handbook
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../quickstart/payroll
+        target: /payroll
+        read_only: true
+        bind: {create_host_path: false}
+    env_file: .env
+    environment:
+      FYRR_CONFIG: /etc/fyrr.toml
+      FYRR_IDENTITY_KEY: &identity ${FYRR_IDENTITY_KEY:?Generate the keys in .env first}
+    command:
+      - |
+        fyrr writer keys
+        fyrr writer namespace create
+        exec fyrr writer serve
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - |
+          from urllib.request import urlopen
+          metrics = urlopen("http://127.0.0.1:9090/metrics", timeout=2).read()
+          exit(b"fyrr_writer_failed_sources 0" not in metrics.splitlines())
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  reader:
+    <<: *fyrr
+    depends_on:
+      writer:
+        condition: service_healthy
+    networks: [local, proxy]
+    volumes:
+      - index:/home/fyrr:ro
+    environment:
+      FYRR_IDENTITY_KEY: *identity
+      XDG_CACHE_HOME: /tmp/cache
+      PUBLIC_URL: https://${FYRR_HOST:-localhost}:${FYRR_PORT:-443}/mcp
+    command:
+      - |
+        sed "s|https://localhost/mcp|$$PUBLIC_URL|" /etc/fyrr.toml > /tmp/reader.toml
+        exec fyrr --config /tmp/reader.toml reader serve
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/readyz')"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  caddy:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    networks: [proxy, default]
+    ports:
+      - "${FYRR_PORT:-443}:443"
+    volumes:
+      - tls:/data
+    configs:
+      - source: proxy
+        target: /etc/caddy/Caddyfile
+
+configs:
+  settings:
+    file: ./fyrr.toml
+  proxy:
+    content: |
+      https://${FYRR_HOST:-localhost} {
+          reverse_proxy reader:8080
+      }
+
+networks:
+  local:
+    internal: true
+  proxy:
+    internal: true
+
+volumes:
+  index:
+  model:
+  tls:

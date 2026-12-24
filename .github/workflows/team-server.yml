@@ -1,0 +1,105 @@
+name: team-server
+
+on:
+  pull_request:
+    paths:
+      - "examples/team-server/**"
+      - "examples/quickstart/handbook/**"
+      - "examples/quickstart/payroll/**"
+      - ".github/workflows/team-server.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  access:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: team-server
+    defaults:
+      run:
+        working-directory: examples/team-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start the HTTPS reader with two fresh keys
+        run: |
+          (
+            umask 077
+            {
+              echo FYRR_HOST=localhost
+              echo FYRR_PORT=19443
+              echo "FYRR_IDENTITY_KEY=$(openssl rand -hex 32)"
+              echo "ADA_KEY=fyrr_key_$(openssl rand -hex 32)"
+              echo "GRACE_KEY=fyrr_key_$(openssl rand -hex 32)"
+            } > .env
+          )
+          docker compose up --wait
+          docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./root.crt
+
+      - name: Check access before and after restoring the index, then revoke a key
+        run: |
+          query() {
+            printf 'Authorization: Bearer %s\n' "$1" |
+              curl -sS --max-time 10 --cacert root.crt -H @- -H 'Content-Type: application/json' \
+                -d '{"query":"backup","limit":10}' https://localhost:19443/v1/namespaces/team/query \
+                -o result.json -w '%{http_code}'
+          }
+          ada=$(sed -n 's/^ADA_KEY=//p' .env)
+          grace=$(sed -n 's/^GRACE_KEY=//p' .env)
+          handbook='["handbook/backup.md","handbook/deploys.md","handbook/discussion.md","handbook/ticket.md"]'
+          check_documents() {
+            test "$(query "$1")" = 200
+            jq -e --argjson expected "$2" \
+              '([.hits[] | .source_id + "/" + .root_id] | sort) == $expected' result.json
+          }
+          # The two sources can publish in separate commits.
+          for _ in {1..30}; do
+            if [[ $(query "$grace") == 200 ]] && jq -e '.hits | length == 5' result.json; then
+              break
+            fi
+            sleep 1
+          done
+          finance=$(jq -c '. + ["payroll/salaries.md"]' <<< "$handbook")
+          check_documents "$ada" "$handbook"
+          check_documents "$grace" "$finance"
+          test "$(query "fyrr_key_$(openssl rand -hex 32)")" = 401
+
+          # Search the restored volume before the writer can rebuild it from the notes.
+          docker compose rm -sf reader writer
+          docker compose run --rm --no-deps -T --entrypoint tar writer \
+            --xattrs -C /home/fyrr -cf - index > index.tar
+          docker volume rm "${COMPOSE_PROJECT_NAME}_index"
+          docker compose run --rm --no-deps -T --entrypoint tar writer \
+            --xattrs --xattrs-include='user.*' -C /home/fyrr -xpf - < index.tar
+          docker compose run --rm --no-deps -T --entrypoint fyrr writer writer verify
+          docker compose up --wait --no-deps reader
+          check_documents "$ada" "$handbook"
+          check_documents "$grace" "$finance"
+          docker compose up --wait --no-deps writer
+
+          sed -i '/^# BEGIN grace$/,/^# END grace$/d' fyrr.toml
+          sed -i '/^GRACE_KEY=/d' .env
+          docker compose up -d --force-recreate --no-deps writer
+          for _ in {1..15}; do
+            if [[ $(query "$grace") == 401 ]]; then break; fi
+            sleep 1
+          done
+          test "$(query "$grace")" = 401
+          check_documents "$ada" "$handbook"
+
+      - name: Show container logs
+        if: failure()
+        run: docker compose logs
+
+      - name: Remove the server and its volumes
+        if: always()
+        run: |
+          docker compose down -v
+          containers=$(docker compose ps -aq)
+          volumes=$(docker compose volumes -q)
+          [[ -z "$containers" && -z "$volumes" ]]
