@@ -170,7 +170,15 @@ async fn create_new(
         return Err(WriterError::StorageUnavailable);
     }
     tokio::time::timeout_at(deadline, async {
-        let head = new_head(config, store, root, &identity, &policy).await?;
+        let head = new_head(config, store, root, &identity, &policy)
+            .await
+            .map_err(|error| match error {
+                WriterError::Storage(crate::StorageCause::NotImplemented) => {
+                    WriterError::ConditionalPutUnsupported
+                }
+                error => error,
+            })?;
+        check_conditional_put(config, store, &own[0], write_contract(&identity)).await?;
         if tokio::time::Instant::now() >= deadline {
             return Err(WriterError::StorageUnavailable);
         }
@@ -247,6 +255,29 @@ async fn clear_to_create(
     Ok(ClearToCreate::Sidecars(debris))
 }
 
+/// Refuses an S3 store that ignores a condition of a PUT, on which the lease and the
+/// head rely, with the object at `path`, which was just put as `bytes`. Local storage
+/// implements both conditions itself.
+pub(super) async fn check_conditional_put(
+    config: &Config,
+    store: &dyn ObjectStore,
+    path: &Path,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    if !matches!(
+        config.storage.backend(),
+        Some(fyrr_core::config::StorageBackend::S3 { .. })
+    ) {
+        return Ok(());
+    }
+    match fyrr_storage::probe_conditional_put(store, path, bytes.into()).await {
+        Err(object_store::Error::NotSupported { .. }) => {
+            Err(WriterError::ConditionalPutUnsupported)
+        }
+        result => Ok(result?),
+    }
+}
+
 /// Writes generation 1 of the identity and policy of a new namespace, and
 /// returns its head with no content: the head becomes visible, and the
 /// namespace exists, only when the caller writes `head.json`.
@@ -260,13 +291,18 @@ pub(super) async fn new_head(
     let mut incarnation = [0; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut incarnation)
         .map_err(|_| WriterError::RuntimeUnavailable)?;
+    // Side by side: the round trip this saves is the one a creation checks the store in.
+    let (identity_pointer, policy_pointer) = tokio::join!(
+        crate::prepare::put_generation(store, root, "identity", 1, identity),
+        crate::prepare::put_generation(store, root, "policy", 1, policy),
+    );
     Ok(ServingHead {
         schema_version: PUBLICATION_CONTRACT_VERSION,
         writes: None,
         namespace: config.namespace.name.clone(),
         content: None,
-        identity: crate::prepare::put_generation(store, root, "identity", 1, identity).await?,
-        policy: crate::prepare::put_generation(store, root, "policy", 1, policy).await?,
+        identity: identity_pointer?,
+        policy: policy_pointer?,
         recovering: identity.closed().is_some(),
         lease: None,
         rejected_envelope_ids: Vec::new(),

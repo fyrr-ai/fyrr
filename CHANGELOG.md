@@ -7,6 +7,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- Creating or copying a namespace on S3 checks that the store honors
+  `If-None-Match: *` and `If-Match` on PUT, which the namespace lease and the
+  serving head rely on, and refuses it with `conditional_put_unsupported`
+  otherwise. Existing namespaces are not checked.
+
 ## [0.2.0] - 2026-12-23
 
 **Recreate your namespaces.** 0.2.0 does not read what 0.1.x stored. Publish

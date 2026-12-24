@@ -140,6 +140,15 @@ fn copy_claim_locally_live(state: &HeldCopyClaim, ttl: std::time::Duration) -> b
         && fyrr_core::clock::now() + margin_chrono < state.claim.expires_at
 }
 
+/// Why a claim could not be put, where no other copy is the reason.
+fn claim_failed(error: &object_store::Error) -> WriterError {
+    if fyrr_storage::conditional_put_unimplemented(error) {
+        WriterError::ConditionalPutUnsupported
+    } else {
+        WriterError::Storage(crate::StorageCause::of(error))
+    }
+}
+
 /// Atomically claims `COPY_CLAIM` under `root`. Adopts our own record if an S3
 /// 5xx retry turned a committed PUT into `412`, and takes over an expired claim
 /// via CAS `PutMode::Update`.
@@ -229,12 +238,12 @@ async fn acquire_copy_claim(
                             return Err(WriterError::NamespaceDeleting);
                         }
                         Err(object_store::Error::NotFound { .. }) => continue,
-                        Err(error) => return Err(error.into()),
+                        Err(error) => return Err(claim_failed(&error)),
                     }
                 }
                 return Err(WriterError::NamespaceDeleting);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(claim_failed(&error)),
         }
     }
     Err(WriterError::NamespaceDeleting)
@@ -422,6 +431,23 @@ impl CopyClaimGuard {
         .await
     }
 
+    /// Proves with the claim, put again as it is, that the store honors conditional PUT.
+    /// A renewal waits meanwhile, so that no older claim is put over a newer one.
+    async fn check_store(&self) -> Result<()> {
+        let budget = self.remaining_margin().await?;
+        let state = self.held.lock().await;
+        let bytes = serde_json::to_vec(&state.claim).map_err(|_| WriterError::LeaseInvalid)?;
+        let check = super::namespace::check_conditional_put(
+            &self.config,
+            self.store.as_ref(),
+            &self.path,
+            bytes,
+        );
+        tokio::time::timeout(budget, check)
+            .await
+            .map_err(|_| WriterError::LeaseLost)?
+    }
+
     /// Conditionally deletes our exact claim version via `If-Match` (never an
     /// unconditional DELETE), so a taken-over claim is never disturbed.
     async fn release(&self) {
@@ -446,6 +472,7 @@ async fn prepare_destination(
     let keepalive = claim.keepalive();
     let head_path = root.clone().join("head.json");
     let prepare = async {
+        claim.check_store().await?;
         let mut stale: Vec<(Path, String)> = Vec::new();
         let mut present = store.list(Some(root));
         while let Some(object) = present.try_next().await? {
@@ -1331,6 +1358,41 @@ mod tests {
         assert!(store.head(&claim_path).await.is_ok());
         release_copy_claim(&config, store.as_ref(), &claim_path, &mut adopted).await;
         assert!(store.head(&claim_path).await.is_err());
+
+        // A store that does not implement the condition of the claim's PUT is named as
+        // such, for a first claim and for the takeover of an expired one.
+        let unimplemented = Arc::new(fyrr_storage::hooked::Hooked::new(store.clone()).on_put(
+            |_, _, _, _| async {
+                Err(object_store::Error::NotImplemented {
+                    operation: "conditional PUT".into(),
+                    implementer: "fixture".into(),
+                })
+            },
+        ));
+        let taken_over = Arc::new(fyrr_storage::hooked::Hooked::new(store.clone()).on_put(
+            |inner, location, payload, options| async move {
+                if matches!(options.mode, object_store::PutMode::Update(_)) {
+                    return Err(object_store::Error::NotImplemented {
+                        operation: "conditional PUT".into(),
+                        implementer: "fixture".into(),
+                    });
+                }
+                inner.put_opts(&location, payload, options).await
+            },
+        ));
+        store
+            .put(&claim_path, serde_json::to_vec(&expired).unwrap().into())
+            .await
+            .unwrap();
+        for unsuitable in [unimplemented, taken_over] {
+            assert_eq!(
+                acquire_copy_claim(&config.namespace.name, unsuitable.as_ref(), &ns)
+                    .await
+                    .err(),
+                Some(WriterError::ConditionalPutUnsupported)
+            );
+        }
+        store.delete(&claim_path).await.unwrap();
 
         // A stalled `head.json` publish (or a `refresh_and_verify` that exhausts the
         // claim's safety margin) must abort with `LeaseLost` instead of publishing

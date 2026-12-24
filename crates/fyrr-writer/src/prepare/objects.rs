@@ -48,6 +48,9 @@ pub(super) async fn put_encoded(
                 Err(WriterError::ImmutableObjectConflict)
             }
         }
+        Err(error) if fyrr_storage::conditional_put_unimplemented(&error) => {
+            Err(WriterError::Storage(crate::StorageCause::NotImplemented))
+        }
         Err(_) => Err(WriterError::StorageUnavailable),
     }
 }

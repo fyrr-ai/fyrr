@@ -404,6 +404,58 @@ async fn overlapping_destinations_are_refused_on_real_s3() {
     overlapping_destinations_are_refused(Backend::S3).await;
 }
 
+/// A store that carries a PUT out whatever its condition, or that does not know a
+/// condition, gets no namespace: neither a created nor a copied one. A copy leaves
+/// nothing. Creating again says the same, and the store that honors the conditions
+/// then takes the creation.
+#[tokio::test]
+#[ignore = "real executable and RustFS fixture; scripts/ci"]
+async fn a_store_without_conditional_put_gets_no_namespace_on_real_s3() {
+    use super::boundary::{ResponseTransform, proxied, proxy_transform};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (source, _source_root) = setup_sized(Backend::Local, 2);
+    success(&source, &["writer", "namespace", "create"]);
+    sync(&source);
+    success(&source, &["writer", "commit"]);
+    let ignored = "200 OK\r\nETag: \"fixture\"";
+    let unknown = "501 Not Implemented";
+    // `refusals`: only the answers that refuse a condition change. Otherwise every
+    // answer to a PUT does; the proxy lets the PUT itself through, so a copy would
+    // leave a claim that it was told it never got.
+    for (refusals, answer) in [(true, ignored), (true, unknown), (false, unknown)] {
+        let (config, _root) = setup_sized(Backend::S3, 0);
+        let transform: ResponseTransform = Arc::new(move |request, response| {
+            if request.starts_with("PUT ") && (!refusals || response.starts_with(b"HTTP/1.1 412")) {
+                *response =
+                    format!("HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .into_bytes();
+            }
+        });
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        let (proxy, _guard) =
+            proxy_transform(endpoint, Arc::new(AtomicBool::new(false)), transform, None);
+        let unsuitable = proxied(&config, &proxy);
+        let loaded = fyrr_core::config::load(&config).unwrap().config;
+        let (store, root) = fyrr_storage::namespace_store(&loaded).unwrap();
+        let left = async || -> Vec<_> {
+            let listed = store.list(Some(&root)).map_ok(|object| object.location);
+            listed.try_collect().await.unwrap()
+        };
+        if refusals {
+            refused(&copy(&source, &unsuitable), "conditional_put_unsupported");
+            assert_eq!(left().await, [], "a refused copy leaves nothing");
+        }
+        let create = ["writer", "namespace", "create"];
+        for _ in 0..2 {
+            refused(&run(&unsuitable, &create), "conditional_put_unsupported");
+            assert!(!left().await.contains(&root.clone().join("head.json")));
+        }
+        success(&config, &create);
+        // It exists now, and creating it again checks nothing.
+        success(&unsuitable, &create);
+    }
+}
+
 /// Pause both copies immediately before their final conditional renewal.
 /// The first has checked its local deadline but its PUT is still in flight.
 #[tokio::test]

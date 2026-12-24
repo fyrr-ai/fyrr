@@ -69,7 +69,9 @@ Setting a deployment up (topology, images, scheduling) is in
   generic `storage_unavailable`, which logs no `cause`. No path, object or library message is
   logged. The code sent to a client or printed by a command stays
   `storage_unavailable`. A commit that could not use the writer's local
-  scratch space (`TMPDIR`) to verify staged files logs `cause=scratch`.
+  scratch space (`TMPDIR`) to verify staged files logs `cause=scratch`, and one
+  whose conditional PUT of a new object the store does not implement
+  `cause=not_implemented`.
 - `writer_service event=directory_pull_failed code=directory_pull_failed` carries
   `cause=CATEGORY`: `client_unavailable`, `request_failed` (not retried: TLS, a
   redirect), `retries_exhausted` (every try timed out, lost its connection or

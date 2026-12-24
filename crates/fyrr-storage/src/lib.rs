@@ -22,6 +22,8 @@ pub mod hooked;
 mod stores;
 #[cfg(feature = "writer-support")]
 pub mod written;
+#[cfg(feature = "writer-support")]
+pub use conditional::{conditional_put_unimplemented, probe_conditional_put};
 pub use control::*;
 pub use dataset::*;
 #[cfg(feature = "writer-support")]

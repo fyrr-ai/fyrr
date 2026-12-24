@@ -279,6 +279,7 @@ impl From<WriterError> for ApiError {
             | W::AttributeRemoval
             | W::NamespaceChanged
             | W::ConditionalDeleteUnsupported
+            | W::ConditionalPutUnsupported
             | W::NamespaceNotPublished
             | W::NamespaceLayoutOld
             | W::StorageRootOld => 409,
@@ -364,6 +365,11 @@ mod api_error_tests {
                 W::ConditionalDeleteUnsupported,
                 409,
                 "conditional_delete_unsupported",
+            ),
+            (
+                W::ConditionalPutUnsupported,
+                409,
+                "conditional_put_unsupported",
             ),
             (W::NamespaceNotPublished, 409, "namespace_not_published"),
             (W::ApiNamespaceHasSources, 409, "namespace_not_writable"),
