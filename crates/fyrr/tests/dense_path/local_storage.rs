@@ -75,10 +75,11 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
     assert!(!storage.join(".fyrr-storage.lock").exists());
 
     success(&config, &["reader", "check"]);
-    let search = success(
-        &config,
-        &["reader", "search", "fixture query", "--limit", "20"],
-    );
+    let arguments = ["reader", "search", "fixture query", "--limit", "20"];
+    let result = run_with(&config, &arguments, &[("RUST_LOG", "")]);
+    assert!(result.status.success(), "{}", report(&result));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("authorization_cache"));
+    let search: Value = serde_json::from_slice(&result.stdout).unwrap();
     let hits = search["hits"].as_array().unwrap();
     assert!(!hits.is_empty());
     assert!(
@@ -97,8 +98,11 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
     let text = std::fs::read_to_string(&config).unwrap()
         + "\n[reader.http]\nlisten='127.0.0.1:0'\npublic_url='http://127.0.0.1:1/mcp'\n";
     std::fs::write(&http, &text).unwrap();
-    let arguments = ["reader", "search", "fixture query", "--limit", "20"];
-    assert_eq!(success(&http, &arguments)["hits"], search["hits"]);
+    let debug = run_with(&http, &arguments, &[("RUST_LOG", "debug")]);
+    assert!(debug.status.success(), "{}", report(&debug));
+    assert!(String::from_utf8_lossy(&debug.stderr).contains("authorization_cache subjects="));
+    let found: Value = serde_json::from_slice(&debug.stdout).unwrap();
+    assert_eq!(found["hits"], search["hits"]);
     let nobody = text
         .lines()
         .filter(|line| !line.starts_with("stdio_"))

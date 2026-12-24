@@ -6,6 +6,9 @@ use futures::future::BoxFuture;
 use std::collections::HashMap;
 
 const AUTHORIZATION_CACHE_SUBJECTS: usize = 1024;
+static DEBUG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    matches!(std::env::var("RUST_LOG").as_deref(), Ok("debug" | "trace"))
+});
 
 /// Authorized data never crosses a subject or publication boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -556,6 +559,9 @@ impl AuthorizationCache {
             },
         );
         self.total_estimated_bytes = self.total_estimated_bytes.saturating_add(estimated_bytes);
+        if !*DEBUG {
+            return;
+        }
         let estimated = self.total_estimated_bytes;
         let accounted = self.max_bytes - self.budget.available_permits();
         // Fixed numeric operator metrics; no identity labels.

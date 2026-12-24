@@ -104,7 +104,7 @@ credential exists.
 | --- | --- |
 | `reader check` | Checks that the published version opens. [Details](#check-and-prewarm-a-reader). |
 | `reader prewarm` | Downloads the files of the served version into the local mirror, verifies them and prints readiness. It calls no provider. |
-| `reader search QUERY [--limit N] [--output metadata\|excerpt\|content]` | Runs one search and prints the JSON of the MCP `search` tool. `--limit` (default `50`) bounds the documents, at most 75, `--output` (default `excerpt`) selects the text of each hit. |
+| `reader search QUERY [--limit N] [--output metadata\|excerpt\|content] [--json]` | Runs one [search](#search-from-the-command-line). `--limit` (default `50`) bounds the documents, at most 75, `--output` (default `excerpt`) selects the text of each hit. |
 | `reader serve` | Serves MCP over stdio for `identity.stdio_user`. With `[reader.http]` it serves HTTP instead: MCP at `/mcp` and the [HTTP API](http-api.md). |
 
 ### Check and prewarm a reader
@@ -128,6 +128,11 @@ when the files do not fit the memory of the reader. If it fails with
 fyrr reader search "refund policy" --limit 5 --output metadata
 ```
 
+- **Terminal output (needs v0.3.0).** Each result shows its title, source and link
+  when available. Use `--json` to print the MCP `search` JSON on a terminal.
+  Pipes and redirected files always get JSON.
+- **Cache diagnostics (needs v0.3.0).** Set `RUST_LOG=debug` to see
+  `authorization_cache` counts on stderr.
 - **Who searches:** the search runs as `identity.stdio_user`, also when the file has
   `[reader.http]`. If that user is not set or not published, the command fails with
   `authorization_unavailable`. On a copy, `recovery_gate_closed` means that the user is not
