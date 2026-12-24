@@ -1,0 +1,51 @@
+{
+  "date": "2026-12-24",
+  "fyrr_version": "0.2.0",
+  "commit": "463dec70db22b3281253f3c05afc2c7323b3f15a",
+  "compose_file": "examples/local-cache/compose.yaml",
+  "compose_commit": "6a418d819ec8e54625453df1e94c135b824efefe",
+  "docker_compose": "5.7.0",
+  "hardware": "Linux amd64, Intel Core i9-12900H",
+  "storage": "Local Docker volumes",
+  "corpus": "examples/quickstart/handbook",
+  "documents": 4,
+  "recording": {
+    "agent": "Claude Code 2.1.355",
+    "model": "Qwen3.5-4B Q4_K_M via llama.cpp",
+    "command": "scripts/handbook-demo",
+    "playback": "Timed stdout with pauses shortened, Markdown formatted and source filenames highlighted.",
+    "stdout_seconds_and_line": [
+      [0.01, "What broke on Friday? Why release on Tuesday? Who signs off?"],
+      [0.01, "Search the handbook with fyrr. Give one short line per file. Cite filenames."],
+      [0.01, ""],
+      [90.62, "mcp__fyrr__search"],
+      [111.16, "mcp__fyrr__fetch  deploys.md"],
+      [111.17, "mcp__fyrr__fetch  ticket.md"],
+      [111.17, "mcp__fyrr__fetch  discussion.md"],
+      [126.13, ""],
+      [126.13, "Here's what I found:"],
+      [126.13, ""],
+      [126.13, "**What broke on Friday:** Friday's checkout release broke the payment form, causing customers to lose their carts and have to re-enter orders. [[ticket.md]]"],
+      [126.13, ""],
+      [126.13, "**Why release on Tuesday:** Support has no payments staff until Monday. Tuesday gives engineering three staffed days to catch and fix problems. [[discussion.md]]"],
+      [126.13, ""],
+      [126.13, "**Who signs off:** The payments lead must sign off on the rollback plan first. [[deploys.md]]"]
+    ]
+  },
+  "download": {
+    "method": "Sum of unique compressed layer sizes from the linux/amd64 manifests plus the model file. Excludes Docker, the agent and its language model.",
+    "fyrr_manifest": "sha256:928f9642cde6661e6dc6fe9acdf204cf53378f290d033f071fbeefc1e2bf2e13",
+    "fyrr_bytes": 213813620,
+    "llama_cpp_manifest": "sha256:dbcf1f91916faa03ddc8cba0e8bf2e1fe295079c246a9c90be301bcab28df051",
+    "llama_cpp_bytes": 316123347,
+    "bekko_bytes": 137000384,
+    "duplicate_layer_bytes": 32,
+    "total_bytes": 666937319
+  },
+  "memory": {
+    "method": "docker compose stats --no-stream after the handbook search returned all four files. The idle snapshot excludes the exited reader. Docker counts active file cache and subtracts inactive file cache on this Linux host.",
+    "fyrr_mib": 157.2,
+    "embeddings_mib": 82.06,
+    "total_mib": 239.26
+  }
+}

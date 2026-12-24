@@ -39,6 +39,8 @@ corpus = "benchmark.documents"
 
 [results."site/data/compare-results.json".values]
 documents = "benchmark.documents"
+searchable = "systems[id=fyrr,variant=default].metrics.ingest_searchable_docs.value"
+submitted = "systems[id=fyrr,variant=default].metrics.ingest_submitted_docs.value"
 repeat_p50 = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.value"
 repeat_p95 = "systems[id=fyrr,variant=default].metrics.warm_c1_p95_ms.value"
 searches = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.n"
@@ -51,29 +53,47 @@ services = "systems[id=fyrr,variant=default].metrics.service_count.value"
 other_a_services = "systems[id=onyx,variant=default].metrics.service_count.value"
 other_b_services = "systems[id=pipeshub,variant=parallel-partitions].metrics.service_count.value"
 
+[results."docs/assets/handbook-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+
+[results."docs/assets/handbook-run.json".values]
+download = "download.total_bytes"
+idle = "memory.total_mib"
+documents = "documents"
+
 [[figure]]
 doc = "README.md"
-results = "site/data/compare-results.json"
-text = "## {} milliseconds. {} recall@10."
-values = ["repeat_p50", { at = "recall", format = ".0%" }]
+results = "docs/assets/handbook-run.json"
+text = "{} MB for both images and the embedding model"
+values = [{ at = "download", scale = 0.000001 }]
+
+[[figure]]
+doc = "README.md"
+results = "docs/assets/handbook-run.json"
+text = "{} MiB idle after searching {} documents"
+values = ["idle", "documents"]
 
 [[figure]]
 doc = "README.md"
 results = "site/data/compare-results.json"
-text = "a repeated search answers in {} ms at the median and {} ms at p95; a first ask, which waits for the embedding provider, in {} ms."
-values = ["repeat_p50", "repeat_p95", "first_ask_p50"]
+text = "{} of {} submitted documents searchable"
+values = ["searchable", "submitted"]
 
 [[figure]]
 doc = "README.md"
 results = "site/data/compare-results.json"
-text = "{} recall@10 over {} questions."
+text = "Median latency was {} ms for a repeated search and {} ms for a first search"
+values = ["repeat_p50", "first_ask_p50"]
+
+[[figure]]
+doc = "README.md"
+results = "site/data/compare-results.json"
+text = "{} recall@10 over {} questions"
 values = [{ at = "recall", format = ".1%" }, "questions"]
-
-[[figure]]
-doc = "README.md"
-results = "site/data/compare-results.json"
-text = "Measured on {} documents on local storage, {} searches each"
-values = ["documents", "searches"]
 
 [[figure]]
 doc = "site/src/page.html"
