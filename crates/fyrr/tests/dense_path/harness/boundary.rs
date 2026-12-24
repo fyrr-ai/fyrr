@@ -490,9 +490,15 @@ fn proxy_with_hook(
                 if state.transform.is_some() || state.hook.is_some() || (request.starts_with("GET ") && request.contains("/cursors/allowed-content.json")) {
                     let mut response = Vec::new();
                     std::io::Read::read_to_end(&mut upstream, &mut response).unwrap();
+                    let received = response.len();
                     if state.after(request, &body, &mut response) {
                         let _ = client.get_mut().write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    } else { let _ = client.get_mut().write_all(&response); }
+                    } else {
+                        let _ = client.get_mut().write_all(&response);
+                        // A response that a transform cut short goes silent: the
+                        // connection stays open until the client gives it up.
+                        if response.len() < received { let _ = client.read(&mut [0]); }
+                    }
                 } else { let _ = std::io::copy(&mut upstream, client.get_mut()); }
             }));
         }

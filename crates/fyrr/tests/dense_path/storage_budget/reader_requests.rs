@@ -606,3 +606,94 @@ async fn public_queries_require_open_api_data_and_read_no_keys() {
         reader.stop().await;
     }
 }
+
+/// A storage read that goes silent ends after 5 s, within the deadline of the
+/// query, and costs one more request, for the missing bytes alone: a page that
+/// Lance reads and the head of a `strong` query, each through its own client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real executable, HTTP reader and S3; scripts/ci"]
+async fn a_silent_storage_read_is_asked_for_again_on_real_s3() {
+    let (_, root, text, namespace, key) = keyed_on(Backend::S3, "readers=['grp:allow']");
+    // Nothing is kept on disk, so that a query reads its pages from storage.
+    let text = text.replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 4096", 1);
+    // The object and the range of each GET, and the object whose next answer is
+    // cut short, with the bytes of it that arrive.
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<(usize, usize)>)>::new()));
+    let silent = Arc::new(Mutex::new(None::<(&str, usize)>));
+    let hook: BoundaryHook = {
+        let seen = seen.clone();
+        Arc::new(move |request, headers, after| {
+            if !after && request.starts_with("GET ") {
+                let headers = String::from_utf8_lossy(headers).to_ascii_lowercase();
+                let range = headers.lines().find_map(|line| {
+                    let (start, end) = line.strip_prefix("range: bytes=")?.split_once('-')?;
+                    Some((start.parse().unwrap(), end.parse().unwrap()))
+                });
+                let path = request.split(' ').nth(1).unwrap().to_owned();
+                seen.lock().unwrap().push((path, range));
+            }
+            false
+        })
+    };
+    let cut = silent.clone();
+    let transform: super::super::boundary::ResponseTransform =
+        Arc::new(move |request, response| {
+            let mut cut = cut.lock().unwrap();
+            if let Some((_, arrives)) = cut.take_if(|(object, _)| request.contains(*object)) {
+                let body = response.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
+                // Without a byte of the body not even the headers arrive.
+                response.truncate(if arrives == 0 { 0 } else { body + arrives });
+            }
+        });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = super::super::boundary::proxy_transform(
+        endpoint.clone(),
+        Arc::default(),
+        transform,
+        Some(hook),
+    );
+    let observed = root.join("observed.toml");
+    std::fs::write(&observed, text.replace_exactly(&endpoint, &proxy, 1)).unwrap();
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
+    let ask = async || {
+        let from = seen.lock().unwrap().len();
+        let started = std::time::Instant::now();
+        let response = reader
+            .client
+            .post(format!("{}/v1/namespaces/{namespace}/query", reader.base))
+            .bearer_auth(&key)
+            .json(&json!({"query": "ledger", "consistency": "strong"}))
+            .send()
+            .await
+            .unwrap();
+        let answer = (response.status().as_u16(), response.text().await.unwrap());
+        assert_eq!(answer.0, 200, "{answer:?} after {:?}", started.elapsed());
+        (started.elapsed(), seen.lock().unwrap()[from..].to_vec())
+    };
+    ask().await;
+    let (_, plain) = ask().await;
+    for (object, arrives) in [("/dataset.lance/data/", 10), ("/head.json", 0)] {
+        *silent.lock().unwrap() = Some((object, arrives));
+        let (elapsed, reads) = ask().await;
+        assert!(
+            silent.lock().unwrap().is_none(),
+            "{object}: none was silent"
+        );
+        assert!(elapsed >= Duration::from_secs(5), "{object}: {elapsed:?}");
+        assert_eq!(
+            reads.len(),
+            plain.len() + 1,
+            "{object}: {reads:?}\n{plain:?}"
+        );
+        let again = reads.iter().any(|(path, range)| {
+            path.contains(object)
+                && range.is_none_or(|(start, end)| {
+                    start >= arrives
+                        && reads.contains(&(path.clone(), Some((start - arrives, end))))
+                })
+        });
+        assert!(again, "{object}: {reads:?}");
+    }
+    reader.stop().await;
+    std::fs::remove_dir_all(root).unwrap();
+}

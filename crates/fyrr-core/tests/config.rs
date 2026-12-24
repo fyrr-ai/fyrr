@@ -847,6 +847,14 @@ fn storage_rules_and_options() {
     assert!(
         !map.contains_key("aws_server_side_encryption") && !map.contains_key("aws_sse_kms_key_id")
     );
+    // Only the reader's stores end a silent read, unless the operator says when.
+    let secrets = [("FYRR_TEST_KEY", "key-id"), ("FYRR_TEST_SECRET", SENTINEL)];
+    let storage = &loaded.config.storage;
+    let mut reader = storage.reader_options(&env(&secrets)).unwrap().into_map();
+    assert_eq!(reader.remove("aws_read_timeout").as_deref(), Some("5s"));
+    assert_eq!(reader, map);
+    let set = [secrets[0], secrets[1], ("AWS_READ_TIMEOUT", "20s")];
+    assert_eq!(storage.reader_options(&env(&set)).unwrap().into_map(), map);
 }
 
 #[test]
@@ -899,7 +907,7 @@ fn local_storage_takes_a_canonical_file_uri_and_no_s3_keys() {
             loaded.config.storage.backend(),
             Some(StorageBackend::Local { root: root.into() })
         );
-        let options = loaded.config.storage.object_store_options(&env(&[]));
+        let options = loaded.config.storage.reader_options(&env(&[]));
         assert!(options.expect("no secrets").into_map().is_empty());
     }
     for uri in [
