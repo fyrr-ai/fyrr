@@ -79,6 +79,9 @@ an older version is published. This is why the account should not have the right
 rule holds for pages only: a file is read in the version that the account sees, which may
 include changes that are not published.
 
+If nothing at all is left in the library folder, see
+[An empty folder or prefix](README.md#an-empty-folder-or-prefix).
+
 Audience targeting is not a permission, and fyrr ignores it.
 
 ## Limits

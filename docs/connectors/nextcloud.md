@@ -48,7 +48,9 @@ Its ID is `nextcloud:` and Nextcloud's own file ID, so renaming a file keeps it.
 | `source_type` | `nextcloud-file` |
 | `project` | The folder |
 
-A file disappears from fyrr when it leaves the folder or no longer holds any text.
+A file disappears from fyrr when it leaves the folder or no longer holds any text. If nothing
+at all is left in the folder, see
+[An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
 ## PDF and Office files
 

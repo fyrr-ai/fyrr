@@ -133,11 +133,13 @@ class _Document(Document):
         return replace(row, source_revision=revision)
 
 
-def folder_files(api, scope: Scope, document_limit: int) -> Iterator[tuple[_File, str]]:
+def folder_files(api, scope: Scope, document_limit: int, listed) -> Iterator[tuple[_File, str]]:
     """Read direct children and recheck membership after each download."""
     base = f"/v1.0/drives/{scope.drive_id}/items"
     limit = min(_http.MAX_RESPONSE, document_limit)
+    listed(0)
     for item in pages(api, f"{base}/{scope.folder_id}/children", params=_FIELDS):
+        listed(1)
         file = _file(item, scope)
         if file is None:
             continue
@@ -174,7 +176,8 @@ class OneDrive(GraphSnapshot[Scope]):
             require_documents()
         settings = self.context.settings
         with client(settings.api_endpoint, settings.headers()) as api:
-            for file, text in folder_files(api, scope, self.context.limits.document_max_bytes):
+            limit = self.context.limits.document_max_bytes
+            for file, text in folder_files(api, scope, limit, self._listed):
                 yield _Document(
                     etag=file.etag,
                     root_id=f"onedrive:{scope.drive_id}:{file.identity}",

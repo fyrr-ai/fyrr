@@ -69,7 +69,7 @@ def _matches_endpoint(origin: str, endpoint: str | None) -> bool:
     return local is not None and endpoint == f"{origin}/{local[1]}"
 
 
-def _files(api, scope: Scope) -> Iterator[tuple[str, str, int | None]]:
+def _files(api, scope: Scope, listed) -> Iterator[tuple[str, str, int | None]]:
     params = {"restype": "container", "comp": "list", "prefix": scope.prefix, "maxresults": "1000"}
     seen: set[str] = set()
     names: set[str] = set()
@@ -102,6 +102,7 @@ def _files(api, scope: Scope) -> Iterator[tuple[str, str, int | None]]:
         blobs = _one(page, "Blobs")
         if len(blobs) > 1000 or (blobs.text or "").strip():
             raise ValueError("azure_blob_page_invalid")
+        listed(len(blobs))
         for blob in blobs:
             if (
                 blob.tag != "Blob"
@@ -202,7 +203,7 @@ class AzureBlob(DelegatedSnapshot[Settings, Scope]):
             "Accept-Encoding": "identity",
         }
         with client(settings.api_endpoint, headers) as api:
-            for name, etag, size in _files(api, scope):
+            for name, etag, size in _files(api, scope, self._listed):
                 path = f"/{scope.container}/{quote(name)}"
                 text = _text(api, name, path, etag, size, self.context.limits.document_max_bytes)
                 if not text.strip():

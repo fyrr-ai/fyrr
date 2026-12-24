@@ -58,7 +58,8 @@ Each file is one document. It holds the file's name and its text; Markdown stays
 
 The ID is `smb:` and a hash of the file's address. So an edited file keeps its ID, and a
 renamed one is a new document. Hidden files are read too. A file disappears from fyrr when
-it leaves the folder or no longer holds any text.
+it leaves the folder or no longer holds any text. If nothing at all is left in the folder, see
+[An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
 ## PDF and Office files
 

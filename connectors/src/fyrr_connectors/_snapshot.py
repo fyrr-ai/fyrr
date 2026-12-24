@@ -83,6 +83,20 @@ class Document:
 class Snapshot(Connector[SettingsT, ScopeT]):
     """Every retry scans from the start against the writer's durable revisions."""
 
+    # What the running walk listed in a folder or prefix. None: the source reads none.
+    _entries: int | None = None
+    # A walk of this run found a folder or prefix without a single entry.
+    _emptied = False
+
+    def _listed(self, entries: int) -> None:
+        """Count the entries of one page of a folder or prefix, also those that are no
+        document. An unmounted disk and a mistyped prefix list nothing at all."""
+        self._entries = (self._entries or 0) + entries
+
+    def _of_files(self, root: str) -> bool:
+        """Whether `root` comes from the folder or prefix that `_listed` counts."""
+        return True
+
     def documents(self) -> Iterator[Document]:
         raise NotImplementedError
 
@@ -91,6 +105,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             self.context.permissions == "sync" and isinstance(self, SyncedSnapshot)
         ):
             raise ValueError("fixed_readers_required")
+        self._entries = None
         for doc in self.documents():
             check_text("root_id", doc.root_id, MAX_ID_BYTES)
             if doc.root_id in seen or len(seen) >= MAX_ENTRIES:
@@ -99,6 +114,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                 continue
             seen.add(doc.root_id)
             yield doc
+        self._emptied |= self._entries == 0
 
     def _roots(self) -> set[str]:
         roots: set[str] = set()
@@ -109,6 +125,11 @@ class Snapshot(Connector[SettingsT, ScopeT]):
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
         # As in `_deletes`, only the documents that two walks miss are gone.
         roots = self._roots() | self._roots()
+        if self._emptied:
+            # A complete listing deletes what it does not name.
+            known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+            for _ in self._deletable(known.keys() - roots):
+                pass
         yield from self.listing_batches(cursor, sorted(roots), lambda: True)
 
     def _document_change(self, doc: Document) -> Upsert:
@@ -128,13 +149,31 @@ class Snapshot(Connector[SettingsT, ScopeT]):
     def _deletes(self, missing: set[str]) -> Iterator[Delete]:
         # A walk can miss a document, as when a page boundary shifts under it, and the source
         # can change between two walks. Only the documents that both miss are gone.
-        if missing and (gone := sorted(missing - self._roots())):
-            # A pending delete has no live revision.
-            lookup = self.context.lookup_revisions
-            if lookup is None:
-                raise ValueError("revision_view_unavailable")
-            live = lookup(gone)
-            yield from (Delete(root_id=root) for root in gone if root in live)
+        if missing:
+            for root in self._deletable(missing - self._roots()):
+                yield Delete(root_id=root)
+
+    def _deletable(self, missing: set[str]) -> Iterator[str]:
+        """The live documents among `missing`. Fails after the last one if a folder or
+        prefix that lists nothing may hold others."""
+        if not missing:
+            return
+        lookup = self.context.lookup_revisions
+        if lookup is None:
+            raise ValueError("revision_view_unavailable")
+        gone = sorted(missing)
+        # A pending delete has no live revision.
+        live = lookup(gone)
+        held = False
+        for root in gone:
+            if root not in live:
+                continue
+            if self._emptied and self._of_files(root):
+                held = True
+            else:
+                yield root
+        if held:
+            raise ValueError("file_source_empty")
 
     def _batches(
         self, changes: Iterable[Upsert | Delete], batcher: ContentBatcher

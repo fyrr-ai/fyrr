@@ -15,7 +15,7 @@ from ..arrow import Upsert
 from .config import Scope, Settings
 
 
-def _files(client, folder: str, scope: Scope) -> Iterator[dict]:
+def _files(client, folder: str, scope: Scope, count) -> Iterator[dict]:
     params = {"usemarker": "true", "fields": "id,type,name,parent,file_version,size,modified_at"}
     seen: set[str] = set()
     listed: set[tuple[str, str]] = set()
@@ -33,6 +33,7 @@ def _files(client, folder: str, scope: Scope) -> Iterator[dict]:
         limit = page.get("limit", 1000)
         if type(limit) is not int or not 0 < limit <= 1000 or len(items) > limit:
             raise ValueError("box_page_invalid")
+        count(len(items))
         for item in items:
             kind, identity = item.get("type"), item.get("id")
             if (
@@ -173,6 +174,6 @@ class Box(DelegatedSnapshot[Settings, Scope]):
         with client(
             settings.api_endpoint, {"Authorization": f"Bearer {settings.access_token.reveal()}"}
         ) as api:
-            for item in _files(api, scope.folder_id, scope):
+            for item in _files(api, scope.folder_id, scope, self._listed):
                 if doc := _document(api, scope.folder_id, item, limit):
                     yield doc

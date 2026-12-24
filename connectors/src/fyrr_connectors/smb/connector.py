@@ -101,7 +101,8 @@ def _open(tree, path: str, *, directory: bool):
         raise ValueError("smb_changed")
 
 
-def _files(directory, scope):
+def _files(directory, scope, listed):
+    listed(0)
     seen: set[str] = set()
     while True:
         try:
@@ -117,6 +118,7 @@ def _files(directory, scope):
             seen.add(name)
             if name in (".", ".."):
                 continue
+            listed(1)
             attrs = item["file_attributes"].get_value()
             if not listed_name(name) or attrs & FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise ValueError("smb_invalid_entry")
@@ -187,7 +189,7 @@ class SMB(DelegatedSnapshot[Settings, Scope]):
             _share(settings, scope.share) as tree,
             _open(tree, scope.folder, directory=True) as directory,
         ):
-            for name, version in _files(directory, scope):
+            for name, version in _files(directory, scope, self._listed):
                 with _open(tree, scope.folder + "\\" + name, directory=False) as handle:
                     text = _text(handle, version, name, limit)
                 if not text.strip():

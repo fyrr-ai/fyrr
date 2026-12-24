@@ -15,7 +15,7 @@ from ..config import ConfigError
 from .config import API, Scope, Settings
 
 
-def _files(api, scope: Scope) -> Iterator[dict]:
+def _files(api, scope: Scope, listed) -> Iterator[dict]:
     folder = scope.folder_path
     extensions = (".txt", ".md") + (FORMATS if scope.include_documents else ())
     path = "/2/files/list_folder"
@@ -38,6 +38,7 @@ def _files(api, scope: Scope) -> Iterator[dict]:
         remaining -= len(items)
         if remaining < 0:
             raise ValueError("dropbox_page_invalid")
+        listed(len(items))
         for item in items:
             if item.get(".tag") == "folder":
                 continue
@@ -142,7 +143,7 @@ class Dropbox(DelegatedSnapshot[Settings, Scope]):
         if not token.isascii() or not token.isprintable() or " " in token:
             raise ConfigError("settings.access_token", "invalid Dropbox token")
         with client(settings.api_endpoint, {"Authorization": f"Bearer {token}"}) as api:
-            for item in _files(api, scope):
+            for item in _files(api, scope, self._listed):
                 text = _text(api, item, self.context.limits.document_max_bytes)
                 if text.strip():
                     root = f"dropbox:{item['id']}"

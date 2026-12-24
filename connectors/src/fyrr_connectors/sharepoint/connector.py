@@ -126,6 +126,9 @@ class SharePoint(GraphSnapshot[Scope]):
     Settings = Settings
     Scope = Scope
 
+    def _of_files(self, root: str) -> bool:
+        return ":file:" in root
+
     def documents(self) -> Iterator[Document]:
         site = self.context.scope.site_id.lower()
         library = self.context.scope.library
@@ -177,7 +180,8 @@ class SharePoint(GraphSnapshot[Scope]):
                 or matches[0].get("driveType") != "documentLibrary"
             ):
                 raise ValueError("sharepoint_library_invalid")
-            for file, body in folder_files(api, library, self.context.limits.document_max_bytes):
+            limit = self.context.limits.document_max_bytes
+            for file, body in folder_files(api, library, limit, self._listed):
                 if not _path(file.url, site).startswith(prefix):
                     raise ValueError("sharepoint_file_invalid")
                 yield VersionedDocument(

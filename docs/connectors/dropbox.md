@@ -49,7 +49,9 @@ file's name and its text; Markdown stays as it is. Renaming a file keeps its ID.
 | `source_type` | `dropbox-file` |
 | `project` | The folder path |
 
-A file disappears from fyrr when it leaves the folder or no longer holds any text.
+A file disappears from fyrr when it leaves the folder or no longer holds any text. If nothing
+at all is left in the folder, see
+[An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
 ## PDF and Office files
 

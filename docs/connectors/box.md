@@ -50,7 +50,8 @@ name and its text; Markdown stays as it is. Renaming a file keeps its ID.
 | `updated_at` | When the file last changed |
 
 A file disappears from fyrr when it leaves the folder, gets another extension or no
-longer holds any text.
+longer holds any text. If nothing at all is left in the folder, see
+[An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
 ## PDF and Office files
 
