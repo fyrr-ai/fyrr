@@ -28,6 +28,7 @@ Pick the setup that fits who will search:
 | Who searches | Storage | How they reach fyrr | Start with |
 | --- | --- | --- | --- |
 | One person, on one machine | A local directory | A reader over stdio | [Local cache with Docker Compose](local-cache.md) |
+| A team with one server | A local directory | HTTPS with a key per person | [Team server with Docker Compose](team-server.md) |
 | A team without a server | S3 | Each person or agent starts a reader over stdio | [Minimal production setup](#minimal-production-setup), then [a local reader](connect.md#a-local-reader) |
 | A company behind a login | S3 | One HTTP reader, or several, for everybody | [Minimal production setup](#minimal-production-setup), then [HTTP login and users](http-users.md) |
 | Applications with many namespaces | S3 | A pool of HTTP readers with API keys | [Many namespaces behind a load balancer](#many-namespaces-behind-a-load-balancer) |

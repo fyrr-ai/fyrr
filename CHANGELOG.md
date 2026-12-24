@@ -33,6 +33,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 ### Added
 
 - The [README](README.md) shows a handbook search in Claude Code, local resource use and test coverage by source.
+- Run a [team server](docs/team-server.md) on one host with Docker Compose, HTTPS and a key per person.
 - [Connect six MCP clients](docs/connect.md) to local notes or an HTTP reader and check that they search.
 - One Compose file searches local notes by meaning as soon as the first batch is ready.
   Existing local cache users should change their MCP command from

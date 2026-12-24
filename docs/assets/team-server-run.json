@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-24",
+  "fyrr_version": "0.2.0",
+  "commit": "463dec70db22b3281253f3c05afc2c7323b3f15a",
+  "docker_compose": "5.7.0",
+  "hardware": "Linux amd64, Intel Core i9-12900H",
+  "storage": "Local Docker volumes",
+  "corpus": "examples/quickstart/handbook and payroll",
+  "documents": 5,
+  "method": "Follow docs/team-server.md. After the new key returns 200, time from the first revocation edit. Repeat the HTTPS backup query with that key, sleeping 200 ms between requests.",
+  "last_200_seconds": 4.538,
+  "first_401_seconds": {"value": 4.753, "n": 1}
+}

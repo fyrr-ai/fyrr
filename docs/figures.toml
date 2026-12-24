@@ -314,6 +314,24 @@ texts = [
   "awk '$1 == \"full\" {print \"FYRR_IMAGE=\" $2}'",
 ]
 
+[results."docs/assets/team-server-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+values = { revoke = "first_401_seconds.value" }
+
+[[figure]]
+doc = "docs/team-server.md"
+results = "docs/assets/team-server-run.json"
+text = "`401` after {} seconds from the first edit"
+values = [{ at = "revoke", format = ".2f" }]
+
+[[example]]
+doc = "docs/team-server.md"
+texts = ["awk '$1 <= 10001 && 10001 < $1 + $3 {print $2 + 10001 - $1}'"]
+
 [[requirement]]
 doc = "docs/quickstart.md"
 texts = ["jq, binutils and about 10 GiB free."]
