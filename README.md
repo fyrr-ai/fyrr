@@ -107,29 +107,38 @@ Every way: no database. See [use cases](https://fyrr.dev/use-cases) and
 
 ## Quick start
 
-**Try it.** With Docker, the [quickstart](docs/quickstart.md) indexes two notes on your
-machine, searches them and connects Claude Code. You need no account and no API key.
+Search a folder of Markdown and text files by meaning. Docker Compose 2.23.1 or later
+runs fyrr and a multilingual model on your CPU. No clone, account or API key.
+Use an empty working directory and replace the notes path with your own, or
+[try the sample notes](docs/quickstart.md).
 
-**Use it for your own notes.** The [local cache](docs/local-cache.md) watches a folder of
-Markdown and text files. A small multilingual model runs on your CPU, so you can search
-English notes in Czech, for example.
-
-**Set it up for a team or a company.** [Deployment](docs/deployment.md) goes from one
-machine to a bucket, a schedule and a login. To build fyrr yourself, see
-[build from source](docs/quickstart.md#build-from-source).
-
-This is all there is to it, once a source is described in `fyrr.toml`:
+**Linux and macOS**
 
 ```sh
-fyrr writer namespace create   # once: create an empty index
-fyrr writer sync               # read what changed in your sources
-fyrr writer commit             # publish it
-fyrr reader search 'How do I restore a backup?'
+curl -fsSLO https://raw.githubusercontent.com/fyrr-ai/fyrr/main/examples/local-cache/compose.yaml
+printf "FYRR_NOTES='%s'\n" "$HOME/notes" > .env
+docker compose up --wait || { docker compose logs --tail 1 check; false; }
 ```
 
-Or ask your agent, which calls the same search over MCP:
+**Windows with Docker Desktop and WSL2** (PowerShell)
 
-> Use fyrr to answer: How do I restore a backup? Quote the handbook.
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/fyrr-ai/fyrr/main/examples/local-cache/compose.yaml -OutFile compose.yaml
+Set-Content -Encoding utf8 .env "FYRR_NOTES='$HOME\notes'"
+docker compose up --wait
+if ($LASTEXITCODE) { docker compose logs --tail 1 check; throw "Could not start fyrr" }
+```
+
+Once the first notes are searchable, ask about your folder in either shell.
+
+```sh
+docker compose exec -T fyrr python3 /cache reader search 'How do I restore a backup?' --limit 3
+```
+
+The [local cache](docs/local-cache.md) follows edits and deletions. You can
+[connect an agent](docs/local-cache.md#connect-an-agent),
+[deploy for a team](docs/deployment.md) or
+[build from source](docs/quickstart.md#build-from-source).
 
 ## When fyrr is not a fit
 
