@@ -125,7 +125,7 @@ def smb(monkeypatch):
 
     def read(handle, offset, length):
         ops["read"] += 1
-        if handle.tree_connect.session.username == state.get("locked"):
+        if state.get("locked") in ("all", handle.tree_connect.session.username):
             raise SharingViolation()
         assert length <= 5
         return state["body"][offset : offset + length]
@@ -331,6 +331,9 @@ def test_reader_revisions(smb, monkeypatch):
     state["body"] = BODY
     state["locked"] = "alice"
     assert next(scan(2).permissions(None)).documents[0].readers == ("usr:profile:docs:bob",)
+    state["locked"] = "all"
+    with pytest.raises(SharingViolation):
+        next(scan(2).permissions(None))
     state.pop("locked")
     legacy = "875463d2d99caf4567890967af408a09520409934aae7798e61d4a426bb4deab"
     versions["legacy"] = legacy

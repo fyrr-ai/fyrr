@@ -63,6 +63,8 @@ def azure(monkeypatch):
                         return self.send_json(403, {})
                     page = page.replace("0xABC", versions[token])
                 return self.send_json(200, page.encode(), {"Content-Type": "application/xml"})
+            if download.get("outage") and url.path == PATH:
+                return self.send_json(503, {})
             if token == download.get("denied"):
                 return self.send_json(403, {})
             if self.path == "/team-docs/" + quote(PREFIX + "first.txt"):
@@ -303,6 +305,11 @@ def test_resume_after_limit(azure, monkeypatch):
     calls.clear()
     [rest] = file_scan("azure-blob", settings, SCOPE, known).content(batch.cursor)
     assert rest.changes.num_rows == 1 and len(calls) == 3 and calls[-1][0] == PATH
+    [second] = rest.changes.to_pylist()
+    known[second["root_id"]] = second["source_revision"]
+    calls.clear()
+    [listing] = file_scan("azure-blob", settings, SCOPE, known).listing(None)
+    assert listing.complete and set(listing.root_ids) == known.keys() and len(calls) == 4
 
 
 def test_reader_revisions(azure, monkeypatch):
@@ -358,6 +365,15 @@ def test_reader_revisions(azure, monkeypatch):
         for g in next(scan("old").permissions(None)).documents
     )
     del download["denied"]
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 3)
+        with pytest.raises(ValueError, match="invalid_page"):
+            next(scan("old").permissions(None))
+    with monkeypatch.context() as patch:
+        patch.setattr(_http.time, "sleep", lambda wait: None)
+        patch.setitem(download, "outage", True)
+        with pytest.raises(ValueError, match="transient_failure"):
+            next(scan("old").permissions(None))
     for indexed, current, alice in product(revisions, revisions, ("old", "new", "broken")):
         versions.update(synthetic=current, alice=alice)
         [batch] = scan(indexed).permissions(None)

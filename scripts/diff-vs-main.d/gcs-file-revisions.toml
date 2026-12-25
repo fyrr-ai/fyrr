@@ -6,6 +6,7 @@ env = { FYRR_GCS_PRIMARY = "primary", FYRR_GCS_ALICE = "alice", FYRR_GCS_BOB = "
 
 [fixture.fake]
 script = "test_gcs.py"
+request_log = true
 source = """
 [[sources]]
 id = "docs"
@@ -50,3 +51,56 @@ name = "publish access"
 host = "commit"
 run = ["writer", "commit"]
 want = 0
+
+[[step]]
+name = "reconcile unchanged files"
+run = ["writer", "sync", "docs", "--kind", "reconcile"]
+want = 0
+
+[[step]]
+name = "shared read failure"
+fake = [{ op = "locked", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 1
+
+[[step]]
+name = "incomplete listing"
+fake = [{ op = "incomplete", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "reconcile"]
+want = 1
+
+[[step]]
+name = "keep published access and content"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "reconcile the missing object"
+fake = [{ op = "removed", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "reconcile"]
+want = 0
+
+[[step]]
+name = "publish the deletion"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+# Read the published stamps once when the first eligible file turns up.
+# Neither a broken page nor a prefix with no eligible files needs that scan.
+[[expect]]
+match = '^reconcile unchanged files \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 0 -> 2|request GET ok dataset\.lance/data/\{hex\}\.lance: 0 -> 3|requests by kind GET dataset\.lance: 3 -> 8)$'
+why = "Five Lance reads supply the revisions for both walks and replace two downloads per unchanged file."
+
+[[expect]]
+match = '^scan unchanged content and verify profiles \| provider_requests\.downloads: 7 -> 4$'
+why = "Only the two profiles download in each pass."
+
+[[expect]]
+match = '^reconcile unchanged files \| provider_requests\.downloads: 2 -> 0$'
+why = "Both walks reuse the indexed version."
+
+[[expect]]
+match = '^shared read failure \| provider_requests\.(lists|downloads): 1 -> 2$'
+why = "The first profile encounters the failure and the primary account confirms it before the next profile."

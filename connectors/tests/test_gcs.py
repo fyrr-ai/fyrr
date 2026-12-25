@@ -207,6 +207,21 @@ def test_changed_objects(gcs, monkeypatch):
         item["generation"] = "124"
         media["headers"]["X-Goog-Generation"] = "124"
 
+    [first] = next(scan("gcs", settings, SCOPE, {}).content(None)).changes.to_pylist()
+    known = {first["root_id"]: first["source_revision"]}
+    calls.clear()
+    [listing] = scan("gcs", settings, SCOPE, known).listing(None)
+    assert listing.complete and list(listing.root_ids) == list(known)
+    assert [path for path, _ in calls] == [LIST] * 4
+    edit()
+    media["data"] = b" " * len(BODY)
+    calls.clear()
+    [listing] = scan("gcs", settings, SCOPE, known).listing(None)
+    assert listing.complete and not listing.root_ids
+    assert [path for path, _ in calls] == [LIST, LIST, DOWNLOAD] * 2
+    media["data"] = BODY
+    item["generation"] = media["headers"]["X-Goog-Generation"] = "123"
+
     check_content(
         monkeypatch,
         "gcs",
@@ -269,15 +284,31 @@ def test_resume_past_request_limit(gcs, monkeypatch):
     assert len(known) == len(reads)
     sync()
     assert len(known) == len(set(reads)) == len(reads) == count
+    lists.clear()
+    listing = list(scan("gcs", settings, SCOPE, known).listing(None))
+    assert listing[-1].complete and sum(len(batch.root_ids) for batch in listing) == count
+    assert len(lists) == 22 and len(reads) == count
 
 
 def _serve(calls, failures):
     class Handler(JsonHandler):
+        def do_POST(self):
+            self.read_body()
+            if self.path == "/fake/request_log":
+                downloads = sum(path.startswith(DOWNLOAD) for path in calls)
+                result = {"downloads": downloads, "lists": len(calls) - downloads}
+                calls.clear()
+                return self.send_json(200, {"result": result})
+            self.server.mode = self.path.removeprefix("/fake/")
+            self.send_json(200, {"result": True})
+
         def do_GET(self):
             user = self.headers["Authorization"].removeprefix("Bearer ")
             calls.append(self.path)
             generation = "122" if user == "bob" else "123"
             if self.path.startswith(DOWNLOAD):
+                if self.server.mode == "locked":
+                    return self.send_json(423, {})
                 if user in failures:
                     return self.send_json(failures[user], {})
                 return self.send_json(200, BODY, {"X-Goog-Generation": generation})
@@ -285,11 +316,15 @@ def _serve(calls, failures):
                 return self.send_json(403, {})
             item = dict(bucket="example", name=NAME, size=str(len(BODY)), generation=generation)
             page = {"kind": "storage#objects", "items": [item]}
+            if self.server.mode == "removed":
+                item["name"] = "docs/placeholder.bin"
+            if self.server.mode == "incomplete":
+                page["nextPageToken"] = None
             if user == "partial":
                 page["nextPageToken"] = "next"
             self.send_json(200, page)
 
-    return Serving(Handler)
+    return Serving(Handler, mode="")
 
 
 def test_reader_generations(monkeypatch):
@@ -332,6 +367,22 @@ def test_reader_generations(monkeypatch):
         for code in (401, 403, 423):
             failures["alice"] = code
             assert not run().documents[0].readers
+        with monkeypatch.context() as patch:
+            patch.setattr(_http, "MAX_PAGES", 1)
+            with pytest.raises(ValueError, match="invalid_page"):
+                run()
+        with monkeypatch.context() as patch:
+            patch.setattr(_http.time, "sleep", lambda wait: None)
+            failures["alice"] = 500
+            assert not run().documents[0].readers
+            failures.update(primary=503, alice=503, bob=503, partial=503)
+            with pytest.raises(ValueError, match="transient_failure"):
+                run()
+        failures.clear()
+        failures.update(alice=403, bob=403)
+        calls.clear()
+        assert not run().documents[0].readers
+        assert sum(p.startswith(DOWNLOAD) for p in calls) == 6 + 1
         failures.clear()
         monkeypatch.setenv("FYRR_GCS_ALICE", "primary ")
         with pytest.raises(ConfigError, match="dedicated token"):

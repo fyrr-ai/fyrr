@@ -7,7 +7,7 @@ from functools import partial
 from urllib.parse import quote
 
 from .. import _http
-from .._delegated import DelegatedSnapshot
+from .._delegated import DelegatedFiles
 from .._files import FORMATS, require_documents
 from .._snapshot import File
 from .._snapshot_http import client
@@ -121,7 +121,7 @@ def _read(api, path: str, generation: str, size: int | None) -> bytes:
     return data
 
 
-class GCS(DelegatedSnapshot[Settings, Scope]):
+class GCS(DelegatedFiles[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
@@ -135,7 +135,7 @@ class GCS(DelegatedSnapshot[Settings, Scope]):
         if not token.isascii() or not token.isprintable() or " " in token:
             raise ConfigError("settings.access_token", "invalid Google Cloud Storage token")
         headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
-        with client(settings.api_endpoint, headers) as api:
+        with self._session(client(settings.api_endpoint, headers)) as api:
             for item in _objects(api, path, scope, self._listed):
                 name = item["name"]
                 uri = f"gs://{scope.bucket}/{quote(name)}"

@@ -23,7 +23,7 @@ from smbprotocol.open import (
 from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
 
-from .._delegated import DelegatedSnapshot
+from .._delegated import DelegatedFiles
 from .._files import FORMATS, require_documents
 from .._profiles import Principal
 from .._snapshot import MAX_ENTRIES, File
@@ -159,9 +159,10 @@ class _File(File):
         return hashlib.sha256((digest + ":" + self.version.split(":", 1)[1]).encode()).hexdigest()
 
 
-class SMB(DelegatedSnapshot[Settings, Scope]):
+class SMB(DelegatedFiles[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+    _read_errors = (ValueError, SMBException, OSError)
 
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         try:
@@ -176,7 +177,7 @@ class SMB(DelegatedSnapshot[Settings, Scope]):
             require_documents()
         origin = f"smb://{settings.host}:{settings.port}"
         with (
-            _share(settings, scope.share) as tree,
+            self._session(_share(settings, scope.share)) as tree,
             _open(tree, scope.folder, directory=True) as directory,
         ):
             for name, identity, version in _files(directory, scope, self._listed):

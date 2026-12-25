@@ -231,14 +231,21 @@ to read them again if the service changed the bytes without changing the listed 
 Permissions and members runs still download each current indexed file as each
 reader in both passes to check that the reader gets the indexed bytes. With five profiles,
 the two runs together list the source 24 times and download a file that all
-five can read 20 times. The daily `reconcile` run reads unchanged indexed files once
-to find those that no longer contain text. It checks the listing twice.
+five can read 20 times.
 
-On Google Cloud Storage and Azure Blob Storage, each account has 10,000 requests
-per pass, including listing pages and retries. Keep the scope small enough for each
-reader to finish a pass. On these two services and SMB, if a personal scan fails
-in both passes, only that reader loses access. An incomplete listing from the main
-account stops the run and leaves published rights in place.
+The daily `reconcile` run checks the listing twice. S3 and Nextcloud read unchanged
+indexed files once to find those that no longer contain text. Google Cloud Storage,
+Azure Blob Storage and SMB use the writer's revisions to skip unchanged files.
+When a personal download fails on one of these three services, the main account
+checks the file once. If it also fails, the run stops and published rights stay
+in place. A failure confined to one profile in both passes excludes only that reader.
+
+For Google Cloud Storage and Azure Blob Storage the connector limits each account
+to 10,000 requests per pass, including listing pages and retries. Hitting this limit stops
+a permissions or members run. A normal content sync can resume on the next run.
+A `--full` run downloads every file again, so it must fit in one pass. With pages
+of 1,000 files and no retries, that leaves room for 9,990 downloads. Use smaller
+prefixes for larger sources that need full reads or synchronized permissions.
 
 ## How each connector does it
 

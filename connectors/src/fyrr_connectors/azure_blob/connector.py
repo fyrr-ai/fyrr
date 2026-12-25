@@ -9,7 +9,7 @@ from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 from .. import _http
-from .._delegated import DelegatedSnapshot
+from .._delegated import DelegatedFiles
 from .._files import FORMATS, require_documents
 from .._snapshot import File
 from .._snapshot_http import client
@@ -163,7 +163,7 @@ def _read(api, path: str, etag: str, size: int | None) -> bytes:
     return data
 
 
-class AzureBlob(DelegatedSnapshot[Settings, Scope]):
+class AzureBlob(DelegatedFiles[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
@@ -180,7 +180,7 @@ class AzureBlob(DelegatedSnapshot[Settings, Scope]):
             "x-ms-version": "2023-11-03",
             "Accept-Encoding": "identity",
         }
-        with client(settings.api_endpoint, headers) as api:
+        with self._session(client(settings.api_endpoint, headers)) as api:
             for name, etag, size in _files(api, scope, self._listed):
                 path = f"/{scope.container}/{quote(name)}"
                 uri = api.origin + path

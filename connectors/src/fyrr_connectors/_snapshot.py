@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import KW_ONLY, asdict, dataclass, fields, replace
 from datetime import datetime
+from functools import cache
 from time import monotonic
 from typing import Protocol, overload
 from uuid import uuid4
@@ -97,7 +98,7 @@ EXTRACTION_VERSION = "1"
 
 @dataclass(frozen=True)
 class File(_Entry):
-    """A listed file. Read the listed version only, while its iterator is open."""
+    """A listed file. Read the listed version only, while its source session is open."""
 
     version: str
     size: int | None  # None when the service cannot deliver the original bytes.
@@ -238,9 +239,18 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         self._emptied |= self._entries == 0
 
     def _roots(self, known: dict[str, str]) -> set[str]:
+        return self._walk(lambda: known, indexed_only=False)
+
+    def _walk(self, revisions: Callable[[], dict[str, str]], *, indexed_only: bool) -> set[str]:
         roots: set[str] = set()
         for doc in self._scan(roots):
-            if isinstance(doc, File) and not self._unchanged(doc, known):
+            if not isinstance(doc, File):
+                continue
+            known = revisions()
+            # Reconcile can only delete indexed roots. Leave new files for content.
+            if indexed_only and doc.root_id not in known:
+                continue
+            if not self._unchanged(doc, known):
                 change = self._document_change(doc)
                 if change is None:
                     roots.remove(doc.root_id)
@@ -248,16 +258,25 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                     known[doc.root_id] = change.source_revision
         return roots
 
+    _reconcile_revisions = False
+
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
-        # As in `_deletes`, only the documents that two walks miss are gone.
-        # Reuse the first walk's file stamps for the second. Fetching the
-        # content revision view here would add a full index scan.
-        walked: dict[str, str] = {}
-        roots = self._roots(walked) | self._roots(walked)
+        # Consume the revision stream at most once, on the first eligible file
+        # or when the empty-source guard needs it.
+        @cache
+        def revisions() -> dict[str, str]:
+            return self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+
+        # As in _deletes, only the documents that two walks miss are gone.
+        if self._reconcile_revisions and not self.context.full and self.context.next_revisions:
+            roots = self._walk(revisions, indexed_only=True) | self._walk(
+                revisions, indexed_only=True
+            )
+        else:
+            walked: dict[str, str] = {}
+            roots = self._roots(walked) | self._roots(walked)
         if self._emptied:
-            # A complete listing deletes what it does not name.
-            known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
-            for _ in self._deletable(known.keys() - roots):
+            for _ in self._deletable(revisions().keys() - roots):
                 pass
         yield from self.listing_batches(cursor, sorted(roots), lambda: True)
 
@@ -417,6 +436,8 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         """
         raise NotImplementedError
 
+    _primary_reads: dict[str, Callable[[], bytes]] | None = None
+
     def _access_revisions(self) -> dict[str, str]:
         # A newly eligible reader must not see an older (possibly redacted)
         # version while the content sync is behind or a replacement is quarantined.
@@ -430,6 +451,8 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
                 known = self._known.get(doc.root_id, "")
                 if doc.matches(known, (), self.context.limits):
                     current[doc.root_id] = known
+                    if self._primary_reads is not None:
+                        self._primary_reads[doc.root_id] = doc.read
                     continue
                 if not doc.legacy(known):
                     continue
