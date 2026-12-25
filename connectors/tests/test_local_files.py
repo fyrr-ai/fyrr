@@ -838,6 +838,14 @@ def test_metadata_upgrade_republishes_only_files_that_gain_a_name(tmp_path: Path
     assert not writer.sync([tmp_path], metadata=True)
 
 
+def _agreement(work: str, uri_bytes: int) -> Path:
+    # Pin the URI length because it counts towards the group budget.
+    name = "acme-framework-agreement.txt"
+    base = Path(work) / ("d" * (uri_bytes - len((Path(work) / name).as_uri()) - 1))
+    base.mkdir()
+    return base / name
+
+
 @pytest.mark.parametrize("permissions", ["fixed", "sync"])
 @pytest.mark.parametrize("group", [253 << 10, 200_000])
 def test_upgrade_keeps_a_file_without_room_for_a_replacement(permissions, group) -> None:
@@ -859,17 +867,14 @@ def test_upgrade_keeps_a_file_without_room_for_a_replacement(permissions, group)
     )
     raised = replace(limits, max_bytes=256 << 10, change_max_bytes=240 << 10)
     with TemporaryDirectory(dir="/tmp") as work:
-        name = "acme-framework-agreement.txt"
-        base = Path(work) / ("d" * (uri - len((Path(work) / name).as_uri()) - 1))
-        base.mkdir()
-        path = base / name
+        path = _agreement(work, uri)
         body = "bordercases " + "a " * ((size - 12) // 2)
         path.write_text(body)
         writer = Writer()
         _publish_v1(writer, path, permissions)
 
         def sync(budget):
-            return writer.sync([base], metadata=True, limits=budget, permissions=permissions)
+            return writer.sync([path.parent], metadata=True, limits=budget, permissions=permissions)
 
         assert not sync(limits)
         assert not sync(limits)
@@ -877,6 +882,38 @@ def test_upgrade_keeps_a_file_without_room_for_a_replacement(permissions, group)
         assert change["sections"] == [{"text": f"{path.stem}\n\n{body}"}]
         writer.commit()
         assert not sync(raised)
+
+
+@pytest.mark.parametrize(
+    ("permissions", "size", "uri"), [("fixed", 162_596, 89), ("sync", 162_561, 85)]
+)
+def test_edit_after_name_upgrade_fits_the_original_group(permissions, size, uri) -> None:
+    import json
+    import os
+    from tempfile import TemporaryDirectory
+
+    limits = Limits(
+        max_rows=256,
+        document_max_bytes=199_999,
+        max_bytes=200_000,
+        change_max_bytes=200_000 - (16 << 10),
+        record_bytes=2048,
+    )
+    with TemporaryDirectory(dir="/tmp") as work:
+        path = _agreement(work, uri)
+        path.write_text("startertext")
+        writer = Writer()
+        _publish_v1(writer, path, permissions)
+        [named] = writer.sync([path.parent], metadata=True, limits=limits, permissions=permissions)
+        writer.commit()
+        # The writer adds the prior revision before weighing the edit and its ten chunks.
+        path.write_text("bordercases " + "a" * (size - 12))
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+        [edit] = writer.sync([path.parent], metadata=True, limits=limits, permissions=permissions)
+        assert edit["sections"][0]["text"].endswith(path.read_text())
+        edit["expected_prior_revision"] = named["source_revision"]
+        encoded = json.dumps(edit, separators=(",", ":")).encode()
+        assert len(encoded) + 10 * limits.record_bytes <= limits.change_max_bytes
 
 
 def test_include_keeps_path_match_semantics(tmp_path: Path) -> None:
@@ -1146,6 +1183,15 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         assert first_grants[file.name][0] == ("usr:" + user,)
         assert first_grants[file.name][1].startswith(f"fyrr:proof:v1:{file_rev}:")
         assert first_grants["invalid.txt"][0] == ()
+        # A permissions sync before the content upgrade must still prove the published v1.
+        legacy, _, _ = _local_probe.read(file, LIMITS.document_max_bytes, False, True, True)
+        assert legacy != file_rev
+        with monkeypatch.context() as patch:
+            row = next(c for c in changes if c["root_id"] == file.name)
+            patch.setitem(row, "source_revision", legacy)
+            readers, proof = grants()[file.name]
+            assert readers == ("usr:" + user,)
+            assert proof.startswith(f"fyrr:proof:v1:{legacy}:")
         # A larger budget alone does not change the published file or its proof.
         assert grants(testkit.DEFAULT_LIMITS) == first_grants
         none = {file.name: (), "invalid.txt": ()}

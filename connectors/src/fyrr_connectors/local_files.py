@@ -19,6 +19,7 @@ from urllib.parse import unquote_to_bytes, urlsplit
 
 from . import _local_probe
 from ._files import FORMATS, FileScope, file_text, require_documents
+from ._local_probe import named_revision
 from ._snapshot import MAX_ENTRIES, Grant, SyncedSnapshot
 from .arrow import Delete, Location, Metadata, Section, Upsert, rows_to_json
 from .config import ConfigError, ConfigModel, setting
@@ -34,8 +35,6 @@ _YAML_BLOCK_SCALARS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _HEX = frozenset("0123456789abcdefABCDEF")
-# The underlying file digest is the same one an account proves by opening the file.
-_NAMED = "v2:"
 
 
 class LocalProfile(ConfigModel):
@@ -305,7 +304,9 @@ def _prepend_name(change: Upsert, name: str, limit: int) -> Upsert:
     if len(prefix.encode()) + sum(len(section.text.encode()) for section in sections) <= limit:
         first = replace(sections[0], text=prefix + sections[0].text)
         return replace(
-            change, source_revision=_NAMED + change.source_revision, sections=[first, *sections[1:]]
+            change,
+            source_revision=named_revision(change.source_revision),
+            sections=[first, *sections[1:]],
         )
     return change
 
@@ -676,7 +677,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     raise
                 found.add(root)
                 # Reconsider a v1 file on each scan: the name may now fit.
-                if known.get(root) == (_NAMED + revision if settings.metadata else revision):
+                if known.get(root) == (named_revision(revision) if settings.metadata else revision):
                     continue
                 text: str | None
                 if data is None:
@@ -783,8 +784,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         # Preparation may have omitted the name to fit a replacement.
                         # Prove the same bytes and bind the grant to the published form.
                         published = self._known.get(root)
-                        digest = revision.removeprefix(_NAMED)
-                        if published not in (digest, _NAMED + digest):
+                        if not published or named_revision(published) != named_revision(revision):
                             continue
                         revision = published
                     if any("\0" in section["text"] for section in row["sections"]):
@@ -870,7 +870,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
             ):
                 continue
             for (root, revision), observed in zip(current.items(), revisions, strict=True):
-                if observed == revision.removeprefix(_NAMED):
+                if observed != "-" and revision in (observed, named_revision(observed)):
                     grants.setdefault(root, []).append(
                         f"usr:local-files:{self.context.source_id}:{profile.uid}:{profile.username}"
                     )

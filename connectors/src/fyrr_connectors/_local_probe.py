@@ -1,13 +1,23 @@
 """Standard library only. Run after dropping credentials, without site imports."""
 
+import base64
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+
+
+def named_revision(revision: str) -> str:
+    """Map a v1 digest to the named form, leaving other revisions untouched."""
+    if not re.fullmatch(r"[a-f0-9]{64}", revision):
+        return revision
+    # The writer budgets the prior revision on every edit. Stay within v1's 64 bytes.
+    return "v2:" + base64.urlsafe_b64encode(bytes.fromhex(revision)).rstrip(b"=").decode("ascii")
 
 
 def _mtime(fd: int) -> datetime | None:
