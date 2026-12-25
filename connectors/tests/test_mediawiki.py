@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from snapshot_cases import SMALL_GROUP, oversized
 
 from fyrr_connectors import SDK_VERSION, ConfigError, runtime, testkit
 from fyrr_connectors.mediawiki.config import Scope, Settings
@@ -41,7 +42,10 @@ def wiki():
                 )
             )
             if replies:
-                self.send_json(200, replies.pop(0), {"Set-Cookie": "session=test; Path=/"})
+                reply = replies.pop(0)
+                if isinstance(reply, int):
+                    return self.send_json(reply, {})
+                self.send_json(200, reply, {"Set-Cookie": "session=test; Path=/"})
             else:
                 self.send_json(400, {})
 
@@ -58,6 +62,7 @@ def wiki():
                     **settings,
                 },
                 scope={"page_ids": list(ids)},
+                limits=SMALL_GROUP,
                 readers=["grp:research"],
             )
 
@@ -136,6 +141,29 @@ def test_incomplete_listing_fails(wiki, reply):
         run("reconcile", reply, reply)
 
 
+def test_unreadable_page(wiki):
+    run, _, _, _ = wiki
+    ids = (1, 2, 3, 4)
+    first = batch(PAGE, {**revised(suppressed=True), "pageid": 2}, {**PAGE, "pageid": 3})
+    for status in (401, 403, 429):
+        with pytest.raises(ValueError, match=r"^(http_failure|rate_header_invalid)$"):
+            run("content", status, ids=ids)
+    rows = run("content", first, 404, ids=ids).documents[0]["body"]["changes"]
+    assert [r["sections"][0]["text"] == "\0" for r in rows] == [False, True, False, True]
+    listing = run("reconcile", first, 404, first, 404, ids=ids).documents[0]["body"]
+    assert listing["root_ids"] == [r["root_id"] for r in rows]
+    with pytest.raises(ValueError, match=r"^mediawiki_revision_invalid$"):
+        run("content", batch(revised(suppressed=True)))
+
+
+@oversized
+def test_all_quarantined(wiki, body):
+    run, _, _, _ = wiki
+    pages = batch({**PAGE, "title": body}, {**revised(suppressed=True), "pageid": 2})
+    with pytest.raises(ValueError, match="mediawiki_revision_invalid"):
+        run("reconcile", pages, pages, ids=(1, 2))
+
+
 def test_scope_and_contact():
     with pytest.raises(ConfigError, match="api_endpoint"):
         Settings.parse(
@@ -190,7 +218,7 @@ def test_public_revisions(wiki):
         indexed[state] = {row["root_id"]: row["source_revision"] for row in rows}
 
     def visible(view, published):
-        if view in ("suppressed", "partial"):
+        if view == "partial":
             return set()
         return {one, four} if view == published else {one}
 
@@ -213,7 +241,7 @@ def test_public_revisions(wiki):
         assert not replies
 
     known = indexed["original"]
-    for state, users in (("original", ["public:wiki"]), ("suppressed", [])):
+    for state, users in (("original", ["public:wiki"]), ("partial", [])):
         members = next(source([first, views[state]] * 2, known).members(None))
         assert [user.id for user in members.users] == users
     assert all(auth is None and cookie is None for _, _, _, auth, cookie in calls)

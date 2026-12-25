@@ -70,9 +70,21 @@ The connector does not renew the token: replace it before it expires.
 
 ## Limits
 
-**A row that the integration user may not read stops the scan.** ServiceNow applies its access
-rules after it counts the rows, so a gap could hide anything. Give the user access to every
-article, incident and comment that the source selects.
+An article, incident or comment with unreadable text goes into quarantine (needs
+v0.3.0). The same applies if its text exceeds `writer.document_max_bytes` or the
+document cannot fit in `writer.commit.group_max_bytes` after encoding and allowing
+space for each chunk and its vectors. The next run tries it again even if it has
+not changed. For a quarantined incident, fyrr lists the comment IDs without
+requesting the text and quarantines those comments too.
+
+If every document goes into quarantine, the scan fails without deleting old documents.
+Gaps in the list also stop the scan. ServiceNow counts rows before applying
+access rules, so a short page cannot tell fyrr which rows are missing.
+Give the integration user access to every row the source selects.
+
+With `fixed`, readers keep the last good version. With `sync`, the next
+[permissions run](access.md#what-readers-see-when-something-changes) hides it until
+access to the current version is confirmed.
 
 ## Synchronized access
 

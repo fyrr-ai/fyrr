@@ -22,6 +22,8 @@ def _complete(data: dict) -> bool:
 
 def _get(api, endpoint: str, **params):
     data, headers = api.get_with_headers(endpoint, params={**params, "api-version": "7.1"})
+    if "path" in params and not isinstance(data, dict) and "x-ms-continuationtoken" not in headers:
+        raise ValueError("azure_devops_content_invalid")
     if not isinstance(data, dict) or "x-ms-continuationtoken" in headers or not _complete(data):
         raise ValueError("azure_devops_response_invalid")
     return data
@@ -33,28 +35,34 @@ def _work_items(api, base: str, scope: Scope, ids: list[int]) -> Iterator[Docume
         base + "/_apis/wit/workitems",
         ids=",".join(map(str, ids)),
         fields="System.TeamProject,System.Title,System.State,System.Description",
-        errorPolicy="fail",
+        errorPolicy="omit",
     )
     error = ValueError("azure_devops_work_item_invalid")
-    rows = entries(data.get("value"), error)
+    rows = entries(data.get("value"), error, dict | None)
     if (
         data.keys() != {"count", "value"}
         or type(data.get("count")) is not int
         or data["count"] != len(rows)
-        or len(rows) != len(ids)
+        or len(rows) > len(ids)
     ):
         raise error
-    remaining = set(ids)
+    # Omit can return a shorter list or null slots. Match by ID, never by position.
+    items = {}
     for row in rows:
-        identity, fields = row.get("id"), row.get("fields")
+        if row is None:
+            continue
+        identity = row.get("id")
         if (
             not _complete(row)
             or type(identity) is not int
-            or identity not in remaining
-            or not isinstance(fields, dict)
+            or identity not in ids
+            or identity in items
         ):
             raise error
-        remaining.remove(identity)
+        items[identity] = row.get("fields")
+    for identity in ids:
+        fields = items.get(identity)
+        fields = fields if isinstance(fields, dict) else {}
         title, state = fields.get("System.Title"), fields.get("System.State")
         body = fields.get("System.Description", "")
         if (
@@ -65,13 +73,14 @@ def _work_items(api, base: str, scope: Scope, ids: list[int]) -> Iterator[Docume
             or not state.strip()
             or not isinstance(body, str)
         ):
-            raise error
+            title, body, state = "", "\0", None
+        body = text(body)
         yield Document(
             f"azure-devops:{scope.organization}:work-item:{identity}",
             "azure-devops-work-item",
             f"{api.origin}{base}/_workitems/edit/{identity}",
             title,
-            text(body),
+            body,
             project=scope.project,
             status=state,
         )
@@ -93,7 +102,12 @@ class AzureDevOps(DelegatedSnapshot[Settings, Scope]):
         headers = {"Authorization": f"Basic {basic}", "Accept": "application/json"}
         with client(settings.api_endpoint, headers) as api:
             if scope.work_item_ids is not None:
-                yield from _work_items(api, base, scope, scope.work_item_ids)
+                readable = False
+                for doc in _work_items(api, base, scope, scope.work_item_ids):
+                    readable = readable or self._readable(doc)
+                    yield doc
+                if not readable and not hasattr(self, "_known"):
+                    raise ValueError("azure_devops_work_item_invalid")
                 return
             assert scope.paths is not None
             resource = scope.wiki_id or scope.repository_id
@@ -121,42 +135,53 @@ class AzureDevOps(DelegatedSnapshot[Settings, Scope]):
                     or project.get("name") != scope.project
                 ):
                     raise ValueError("azure_devops_project_mismatch")
+            kind = "wiki" if scope.wiki_id else "file"
+            if scope.wiki_id:
+                endpoint += "/pages"
+                link = f"{base}/_wiki/wikis/{resource}?"
+                params = {}
+            else:
+                endpoint += "/items"
+                link = f"{base}/_git/{resource}?"
+                params = {"includeContentMetadata": "true"}
+            readable = False
+            failure = ValueError("azure_devops_content_invalid")
             for path in scope.paths:
-                if scope.wiki_id:
-                    data = _get(
-                        api,
-                        endpoint + "/pages",
-                        path=path,
-                        includeContent="true",
-                    )
-                    kind = "wiki"
-                    link = f"{base}/_wiki/wikis/{resource}?" + urlencode({"pagePath": path})
-                else:
-                    data = _get(
-                        api,
-                        endpoint + "/items",
-                        path=path,
-                        includeContent="true",
-                        includeContentMetadata="true",
-                    )
-                    kind = "file"
-                    link = f"{base}/_git/{resource}?" + urlencode({"path": path})
-                    metadata = data.get("contentMetadata")
-                    if (
-                        data.get("gitObjectType") != "blob"
-                        or data.get("isFolder", False) is not False
-                        or not isinstance(metadata, dict)
-                        or metadata.get("isBinary", False) is not False
+                try:
+                    data = _get(api, endpoint, path=path, includeContent="true", **params)
+                    if not scope.wiki_id:
+                        metadata = data.get("contentMetadata")
+                        if (
+                            data.get("gitObjectType") != "blob"
+                            or data.get("isFolder", False) is not False
+                            or not isinstance(metadata, dict)
+                            or metadata.get("isBinary", False) is not False
+                        ):
+                            raise ValueError("azure_devops_file_invalid")
+                    body = data.get("content")
+                    if data.get("path") != path or not isinstance(body, str) or "\0" in body:
+                        raise ValueError("azure_devops_content_invalid")
+                except ValueError as exc:
+                    status = getattr(exc, "status", None)
+                    if status not in (301, 302, 303, 307, 308, 403, 404, 410) and str(exc) not in (
+                        "azure_devops_file_invalid",
+                        "azure_devops_content_invalid",
+                        "response_invalid",
+                        "response_limit",
                     ):
-                        raise ValueError("azure_devops_file_invalid")
-                body = data.get("content")
-                if data.get("path") != path or not isinstance(body, str) or "\0" in body:
-                    raise ValueError("azure_devops_content_invalid")
-                yield Document(
+                        raise
+                    failure = exc
+                    body = "\0"
+                doc = Document(
                     f"azure-devops:{kind}:{resource}:{path}",
                     f"azure-devops-{kind}",
-                    api.origin + link,
+                    api.origin + link + urlencode({"pagePath" if scope.wiki_id else "path": path}),
                     path,
                     body,
                     project=scope.project,
                 )
+                readable = readable or self._readable(doc)
+                yield doc
+            # A permissions pass must still revoke every unproved revision.
+            if not readable and not hasattr(self, "_known"):
+                raise failure

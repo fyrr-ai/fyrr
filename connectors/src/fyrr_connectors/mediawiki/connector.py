@@ -1,7 +1,7 @@
 """Read the current main slot of selected pages through the MediaWiki Action API."""
 
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from http.cookiejar import DefaultCookiePolicy
 
 from .._delegated import PublicSnapshot
@@ -28,6 +28,7 @@ class MediaWiki(PublicSnapshot[Settings, Scope]):
         with client(settings.api_endpoint, {"User-Agent": agent}) as api:
             # Even a session cookie set by a previous batch would change the reader.
             api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
+            readable: bool | None = None
             for start in range(0, len(ids), BATCH_SIZE):
                 batch = ids[start : start + BATCH_SIZE]
                 params = {
@@ -41,8 +42,33 @@ class MediaWiki(PublicSnapshot[Settings, Scope]):
                     "rvprop": "timestamp|contentmodel|content",
                     "pageids": "|".join(map(str, batch)),
                 }
-                data = api.get(settings.script_path + "/api.php", params=params)
-                yield from _documents(data, set(batch), api.origin + settings.script_path)
+                base = api.origin + settings.script_path
+                try:
+                    data = api.get(settings.script_path + "/api.php", params=params)
+                except ValueError as exc:
+                    if len(batch) != 1 or (
+                        getattr(exc, "status", None) not in (301, 302, 303, 307, 308, 403, 404, 410)
+                        and str(exc) not in ("response_invalid", "response_limit")
+                    ):
+                        raise
+                    docs = [_unreadable(batch[0], base)]
+                else:
+                    docs = _documents(data, set(batch), base)
+                for doc in docs:
+                    readable = readable or self._readable(doc)
+                    yield doc
+            if readable is False:
+                raise ValueError("mediawiki_revision_invalid")
+
+
+def _unreadable(identity: int, base: str) -> Document:
+    return Document(
+        f"mediawiki:page:{identity}",
+        "mediawiki-page",
+        f"{base}/index.php?curid={identity}",
+        "",
+        "\0",
+    )
 
 
 def _documents(data, pending: set[int], base: str) -> list[Document]:
@@ -65,7 +91,10 @@ def _documents(data, pending: set[int], base: str) -> list[Document]:
             continue
         if "missing" in page or "invalid" in page:
             raise error
-        documents.append(_document(page, identity, base))
+        try:
+            documents.append(_document(page, identity, base))
+        except ValueError:
+            documents.append(_unreadable(identity, base))
     if pending:
         raise error
     return documents
@@ -92,8 +121,8 @@ def _document(page, identity: int, base: str) -> Document:
     ):
         raise error
     try:
-        updated = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S%z")
-    except ValueError:
+        updated = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S%z").astimezone(UTC)
+    except (ValueError, OverflowError):
         raise error from None
     return Document(
         root_id=f"mediawiki:page:{identity}",

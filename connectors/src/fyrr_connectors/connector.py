@@ -53,6 +53,10 @@ class Limits:
     document_max_bytes: int
     row_error: int | None = None
     retention_days: int | None = None
+    #: Preparation budget after envelope overhead, and bytes per chunk including
+    #: vectors. Older writers do not supply these bounds.
+    change_max_bytes: int = 0
+    record_bytes: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -388,7 +388,7 @@ impl Preparation<'_> {
             WriterError::ProviderFailureCause(Some(error.code()), crate::ProviderReason::Other)
         })?;
         let limits = crate::batch::Limits::for_source(self.config, self.source);
-        let source_json = crate::sync::source_json(self.source, limits, context.full);
+        let source_json = crate::sync::source_json(self.config, self.source, limits, context.full);
         // shortcut: a members snapshot is held whole until the provider read
         // ends, as the commit holds it whole too.
         let mut held: Vec<ConnectorBatch> = Vec::new();

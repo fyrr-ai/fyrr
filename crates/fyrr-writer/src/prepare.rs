@@ -11,10 +11,10 @@ pub use crate::sync_lease::initial_cursor;
 use bounds::pages;
 #[cfg(test)]
 use bounds::quarantine_reason;
-#[cfg(test)]
-use bounds::{BASE_BYTES, listed_bytes, patch_bytes, record_estimate, weigh_change};
+pub(crate) use bounds::{BASE_BYTES, longest_lists, patch_bound, record_estimate, within};
 pub use bounds::{ContentChange, Judged, check_atomic};
-pub(crate) use bounds::{longest_lists, patch_bound, within};
+#[cfg(test)]
+use bounds::{listed_bytes, patch_bytes, weigh_change};
 #[cfg(test)]
 use envelope::next_id;
 pub(crate) use envelope::non_content;

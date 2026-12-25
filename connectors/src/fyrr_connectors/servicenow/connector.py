@@ -1,7 +1,8 @@
 """Published ServiceNow articles or selected incidents and customer comments."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from typing import Self
 
@@ -34,7 +35,7 @@ def _article(row, origin: str, base: str, today: date) -> Document:
 
     identity, title, body = row["sys_id"], row.get("short_description"), row.get("text")
     if not isinstance(title, str) or not title.strip() or not isinstance(body, str):
-        raise ValueError("servicenow_article_invalid")
+        title, body = "", "\0"
     return Document(
         f"servicenow:{identity}",
         "servicenow-article",
@@ -95,10 +96,13 @@ def _rows(client, table: str, query: str, fields: str) -> Iterator[dict]:
             return
 
 
-def _incidents(client, ids: list[str]) -> Iterator[Document]:
+def _incidents(client, ids: list[str], readable: Callable[[Document], bool]) -> Iterator[Document]:
     fields = "sys_id,number,short_description,description,state,comments"
     for row in _rows(client, "incident", "sys_idIN" + ",".join(ids), fields):
         identity = row["sys_id"]
+        if identity not in ids:
+            raise ValueError("servicenow_incident_invalid")
+        link = f"{client.origin}/incident.do?sys_id={identity}"
         match row:
             case {
                 "number": str(number),
@@ -107,9 +111,8 @@ def _incidents(client, ids: list[str]) -> Iterator[Document]:
                 "state": str(state),
                 # Direct journal access alone does not establish field access.
                 "comments": str(),
-            } if identity in ids and number.strip() and title.strip() and state.strip():
-                link = f"{client.origin}/incident.do?sys_id={identity}"
-                yield Document(
+            } if number.strip() and title.strip() and state.strip():
+                incident = Document(
                     f"servicenow:incident:{identity}",
                     "servicenow-incident",
                     link,
@@ -118,20 +121,29 @@ def _incidents(client, ids: list[str]) -> Iterator[Document]:
                     project=identity,
                     status=state,
                 )
+                if not readable(incident):
+                    number = ""
+                    incident = replace(incident, text="\0")
+                yield incident
             case _:
-                raise ValueError("servicenow_incident_invalid")
+                number = ""
+                yield Document(
+                    f"servicenow:incident:{identity}", "servicenow-incident", link, "", "\0"
+                )
         query = f"element_id={identity}^name=incident^element=comments"
-        for entry in _rows(
-            client, "sys_journal_field", query, "sys_id,name,element_id,element,value"
-        ):
+        # Keep child IDs in the listing without fetching text for an unreadable incident.
+        journal = "sys_id,name,element_id,element" + (",value" if number else "")
+        for entry in _rows(client, "sys_journal_field", query, journal):
             # Reject ignored query clauses before indexing any internal work note.
             match entry:
                 case {
                     "name": "incident",
                     "element_id": str(parent),
                     "element": "comments",
-                    "value": str(value),
-                } if parent == identity and value.strip():
+                } if parent == identity:
+                    value = entry.get("value")
+                    if not number or not isinstance(value, str) or not value.strip():
+                        value = "\0"
                     yield Document(
                         f"servicenow:comment:{entry['sys_id']}",
                         "servicenow-comment",
@@ -172,6 +184,18 @@ class ServiceNow(DelegatedSnapshot[Settings, Scope]):
         return delegate
 
     def documents(self) -> Iterator[Document]:
+        readable: bool | None = None
+        for doc in self._selection():
+            readable = readable or self._readable(doc)
+            # Keep rejected bodies out of the pending batch even when the Arrow row fits.
+            yield doc if readable else replace(doc, text="\0")
+        # A permissions pass must still revoke every unproved revision.
+        if readable is False and not hasattr(self, "_known"):
+            if self.context.scope.incident_ids is not None:
+                raise ValueError("servicenow_incident_invalid")
+            raise ValueError("servicenow_article_invalid")
+
+    def _selection(self) -> Iterator[Document]:
         scope, settings = self.context.scope, self.context.settings
         headers = {
             "Authorization": f"Bearer {settings.access_token.reveal()}",
@@ -190,7 +214,7 @@ class ServiceNow(DelegatedSnapshot[Settings, Scope]):
                 ):
                     raise ValueError("servicenow_identity_invalid")
             if scope.incident_ids is not None:
-                yield from _incidents(api, scope.incident_ids)
+                yield from _incidents(api, scope.incident_ids, self._readable)
                 return
             base = scope.knowledge_base_id
             assert base is not None
@@ -200,6 +224,16 @@ class ServiceNow(DelegatedSnapshot[Settings, Scope]):
             )
             for row in _rows(api, "kb_knowledge", query, _FIELDS):
                 article = _article(row, api.origin, base, today)
-                if self._reader_id:
-                    _verify_article(api, row["sys_id"], article)
+                if self._reader_id and "\0" not in article.text:
+                    try:
+                        _verify_article(api, row["sys_id"], article)
+                    except ValueError as exc:
+                        status, code = getattr(exc, "status", None), str(exc)
+                        if status not in (301, 302, 303, 307, 308, 403, 404, 410) and code not in (
+                            "response_invalid",
+                            "response_limit",
+                            "servicenow_knowledge_invalid",
+                        ):
+                            raise
+                        article = replace(article, text="\0")
                 yield article

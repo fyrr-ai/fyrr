@@ -6,6 +6,7 @@ from itertools import product
 
 import pytest
 from fake_http import JsonHandler, Serving
+from snapshot_cases import SMALL_GROUP, oversized
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -78,7 +79,12 @@ def fixed(hubspot, kind, batch, status=200):
     settings, scope, views = hubspot
     views["Bearer test-token"] = (status, batch)
     return testkit.run_sync(
-        "hubspot", kind, settings=settings, scope=scope, readers=["grp:sales"]
+        "hubspot",
+        kind,
+        settings=settings,
+        scope=scope,
+        readers=["grp:sales"],
+        limits=SMALL_GROUP,
     ).documents[0]["body"]
 
 
@@ -118,15 +124,11 @@ def test_selected_properties_and_ids(hubspot):
         ({"results": [FIRST]}, "batch"),
         ({"results": [FIRST, FIRST]}, "batch"),
         ({"results": [FIRST, {**SECOND, "id": "56"}]}, "record"),
-        ({"results": [FIRST, {**SECOND, "archived": True}]}, "record"),
-        ({"results": [FIRST, {**SECOND, "status": "error"}]}, "record"),
         ({"results": [FIRST, {**SECOND, "warnings": [{}]}]}, "record"),
         (
             {"results": [FIRST, {**SECOND, "properties": {**FIELDS, "hs_object_id": "12"}}]},
             "record",
         ),
-        ({"results": [FIRST, {**SECOND, "properties": {"dealname": None}}]}, "property"),
-        ({"results": [FIRST, {**SECOND, "properties": {**FIELDS, "amount": {}}}]}, "property"),
     ],
 )
 def test_incomplete_listing_fails(hubspot, changes, reason):
@@ -134,9 +136,48 @@ def test_incomplete_listing_fails(hubspot, changes, reason):
         fixed(hubspot, "reconcile", {**BATCH, **changes})
 
 
-def test_multi_status_fails_even_with_all_ids(hubspot):
-    with pytest.raises(ValueError, match=r"^http_failure$"):
-        fixed(hubspot, "content", BATCH, status=207)
+def test_unreadable_record(hubspot):
+    _, scope, _ = hubspot
+    for status in (401, 403, 429):
+        with pytest.raises(ValueError, match=r"^(http_failure|rate_header_invalid)$"):
+            fixed(hubspot, "content", {}, status)
+    scope["record_ids"] = ["12", "34", "56"]
+    last = dict(SECOND, id="56")
+    for record in (
+        dict(SECOND, archived=True),
+        dict(SECOND, properties={}),
+        dict(SECOND, properties={**FIELDS, "amount": {}}),
+        dict(SECOND, status="error"),
+    ):
+        data = dict(BATCH, results=[FIRST, record, last])
+        rows = fixed(hubspot, "content", data)["changes"]
+        assert [r["sections"][0]["text"] == "\0" for r in rows] == [False, True, False]
+        assert fixed(hubspot, "reconcile", data)["root_ids"] == [r["root_id"] for r in rows]
+    error = {"category": "OBJECT_NOT_FOUND", "context": {"ids": ["34"]}}
+    data = dict(BATCH, results=[FIRST, last], errors=[error], numErrors=1)
+    assert fixed(hubspot, "content", data, status=207)["changes"] == rows
+    with pytest.raises(ValueError, match=r"^hubspot_batch_invalid$"):
+        fixed(hubspot, "content", dict(data, results=[FIRST, SECOND, last]))
+    scope["record_ids"] = ["34"]
+    with pytest.raises(ValueError, match=r"^hubspot_record_invalid$"):
+        fixed(hubspot, "content", dict(data, results=[]))
+
+
+def test_multi_status_requires_named_missing_ids(hubspot):
+    for errors in (
+        [],
+        [{"category": "OBJECT_NOT_FOUND"}],
+        [{"category": "RATE_LIMITS", "context": {"ids": ["34"]}}],
+    ):
+        with pytest.raises(ValueError, match=r"^hubspot_batch_invalid$"):
+            fixed(hubspot, "content", dict(BATCH, results=[FIRST], errors=errors), status=207)
+
+
+@oversized
+def test_all_quarantined(hubspot, body):
+    large = dict(FIRST, properties={**FIELDS, "region": body})
+    with pytest.raises(ValueError, match="hubspot_record_invalid"):
+        fixed(hubspot, "content", dict(BATCH, results=[large, dict(SECOND, archived=True)]))
 
 
 def test_scope():
@@ -229,6 +270,14 @@ def test_delegated_records(hubspot, monkeypatch):
 
     known = revisions["full"]
     views["Bearer test-token"] = views["Bearer alice"] = states["full"]
+    missing = {"category": "OBJECT_NOT_FOUND", "context": {"ids": ["12"]}}
+    views["Bearer alice"] = (207, dict(BATCH, results=[SECOND], errors=[missing]))
+    grants = next(scan(known).permissions(None)).documents
+    assert [g.readers for g in grants] == [
+        ("usr:profile:sales:102",),
+        ("usr:profile:sales:101", "usr:profile:sales:102"),
+    ]
+    views["Bearer alice"] = states["full"]
     for failure in (
         (403, {}),
         (200, {"results": [], "paging": {"next": {"after": "next+1"}}}),

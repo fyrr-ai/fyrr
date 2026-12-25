@@ -55,16 +55,24 @@ empty. The others follow as `name: value` lines, in your order. Empty ones are l
 
 ## Limits
 
-**One missing record or property stops the whole scan.** When a record is deleted,
-archived or merged, take its ID out of the list. Its old text stays searchable until the
-next successful sync and commit.
+An archived record, a missing property or a record that HubSpot identifies as missing
+goes into quarantine (needs v0.3.0). The next run tries it again even if it has not
+changed. Remove obsolete IDs from `record_ids` to remove their last good versions.
+
+In a multi-status response (`207`), HubSpot must identify missing records by ID.
+The scan fails if the batch does not account for each ID exactly once or if every
+record goes into quarantine. This includes records whose text exceeds
+`writer.document_max_bytes` or that cannot fit in `writer.commit.group_max_bytes`
+after encoding and allowing space for each chunk and its vectors.
+
+With `fixed`, readers keep the last good version. With `sync`, the next
+[permissions run](access.md#what-readers-see-when-something-changes) hides it until
+access to the current version is confirmed.
 
 ## Synchronized access
 
-Each person must be able to read **every record and property on the list** with their own
-token. One that they cannot read costs them the whole source, so use one source for each
-group of people with the same rights. For each record, HubSpot must also say that they
-have the `VIEW` right to it.
+For each record, the person's token must return the same properties and values as the
+integration token. HubSpot must also confirm the person's `VIEW` right to that record.
 
 1. [Set up `sync`](access.md#set-it-up), and check that your account has HubSpot's
    [resource permissions API

@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from snapshot_cases import SMALL_GROUP, oversized
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -52,12 +53,15 @@ def servicenow(monkeypatch):
                 or not responses
             ):
                 return self.send_json(400, {})
-            self.send_json(200, *responses.pop(0))
+            response = responses.pop(0)
+            if isinstance(response, int):
+                return self.send_json(response, {})
+            self.send_json(200, *response)
 
     with Serving(Handler) as server:
 
-        def run(kind, *pages, incidents=False):
-            responses.extend(pages)
+        def run(kind, *pages, incidents=()):
+            responses[:] = pages
             return testkit.run_sync(
                 "servicenow",
                 kind,
@@ -65,7 +69,10 @@ def servicenow(monkeypatch):
                     "api_endpoint": server.endpoint,
                     "access_token": {"env": "FYRR_TEST_SERVICENOW"},
                 },
-                scope={"incident_ids": [BASE]} if incidents else {"knowledge_base_id": BASE},
+                scope={"incident_ids": list(incidents)}
+                if incidents
+                else {"knowledge_base_id": BASE},
+                limits=SMALL_GROUP,
                 readers=["grp:support"],
             )
 
@@ -145,6 +152,31 @@ def test_incomplete_listing_fails(servicenow, pages, reason):
         run("reconcile", *pages, *pages)
 
 
+def test_unreadable_article(servicenow):
+    run, _, _ = servicenow
+    for status in (401, 403, 429):
+        with pytest.raises(ValueError, match=r"^(http_failure|rate_header_invalid)$"):
+            run("content", status)
+    for body in (None, "<script>"):
+        bad = dict(FULL[1], text=body)
+        data = page([FULL[0], bad, FULL[2]], 3)
+        rows = run("content", data).documents[0]["body"]["changes"]
+        assert [r["sections"][0]["text"] == "\0" for r in rows] == [False, True, False]
+        listing = run("reconcile", data, data).documents[0]["body"]
+        assert listing["root_ids"] == [r["root_id"] for r in rows]
+        with pytest.raises(ValueError, match=r"^servicenow_article_invalid$"):
+            run("content", page([bad], 1))
+
+
+@oversized
+def test_all_quarantined(servicenow, body):
+    run, _, _ = servicenow
+    data = page([dict(FULL[0], text=body), dict(FULL[1], text=None)], 2)
+    for kind in ("content", "reconcile"):
+        with pytest.raises(ValueError, match="servicenow_article_invalid"):
+            run(kind, data, data)
+
+
 def test_knowledge_base_scope():
     for value in ("", "b" * 31, "z" * 32, BASE + "^ORactive=false", BASE + "\n"):
         with pytest.raises(ConfigError, match="knowledge_base_id"):
@@ -172,7 +204,7 @@ def test_incident_comments(servicenow):
     run, calls, origin = servicenow
     first = page([{**INCIDENT, "work_notes": "internal"}], 1)
     result = run(
-        "content", first, page([{**COMMENT, "sys_created_by": "internal"}], 1), incidents=True
+        "content", first, page([{**COMMENT, "sys_created_by": "internal"}], 1), incidents=(BASE,)
     )
     assert "internal" not in str(result.documents) and "never index" not in str(result.documents)
     issue, comment = result.documents[0]["body"]["changes"]
@@ -190,9 +222,33 @@ def test_incident_comments(servicenow):
     ]
     for call, entry in zip(calls, (INCIDENT, COMMENT), strict=True):
         assert set(call["sysparm_fields"][0].split(",")) == entry.keys()
+    malformed = page([{**COMMENT, "value": None}], 1)
+    rows = run("content", first, malformed, incidents=(BASE,)).documents[0]["body"]["changes"]
+    assert rows[1]["root_id"] == comment["root_id"] and rows[1]["sections"][0]["text"] == "\0"
     pages = [first, page([], 0)]
-    listing = run("reconcile", *pages, *pages, incidents=True).documents[0]["body"]
+    listing = run("reconcile", *pages, *pages, incidents=(BASE,)).documents[0]["body"]
     assert listing["complete"] and listing["root_ids"] == [issue["root_id"]]
+
+
+@oversized
+def test_oversized_incident_comments(servicenow, body):
+    run, calls, _ = servicenow
+    bad = dict(INCIDENT, description=body)
+    good = dict(INCIDENT, sys_id="1" * 32)
+    journal = page([COMMENT], 1)
+    result = run(
+        "content",
+        page([good, bad], 2),
+        page([], 0),
+        journal,
+        incidents=(good["sys_id"], BASE),
+    )
+    assert "value" not in calls[-1]["sysparm_fields"][0].split(",")
+    rows = [row for batch in result.documents for row in batch["body"]["changes"]]
+    assert [row["sections"][0]["text"] == "\0" for row in rows] == [False, True, True]
+    assert rows[-1]["root_id"] == f"servicenow:comment:{COMMENT['sys_id']}"
+    with pytest.raises(ValueError, match="servicenow_incident_invalid"):
+        run("content", page([bad], 1), journal, incidents=(BASE,))
 
 
 @pytest.mark.parametrize(
@@ -203,14 +259,13 @@ def test_incident_comments(servicenow):
         ({"comments": None}, {}, "incident"),
         ({}, {"name": "problem"}, "comment"),
         ({}, {"element": "work_notes"}, "comment"),
-        ({}, {"value": None}, "comment"),
     ],
 )
 def test_incident_scope_mismatch(servicenow, incident, comment, error):
     run, _, _ = servicenow
     pages = [page([INCIDENT | incident], 1), page([COMMENT | comment], 1)]
     with pytest.raises(ValueError, match=f"^servicenow_{error}_invalid$"):
-        run("reconcile", *pages, *pages, incidents=True)
+        run("reconcile", *pages, *pages, incidents=(BASE,))
 
 
 def test_select_incidents_or_knowledge():
@@ -383,6 +438,9 @@ def test_knowledge_criteria(delegated):
     del views["alice"][key]
     assert readers() == (bob,)
     views["alice"][key] = views["bob"][key]
+    # The Knowledge API returns 403 for one more article. The first is still proved.
+    views["alice"]["kb_knowledge"] = page([FULL[0], ARTICLE], 2)
+    assert readers() == (alice, bob)
     views["alice"]["kb_knowledge"] = page([{**ARTICLE, "text": "short"}], 1)
     assert readers() == (bob,)
 

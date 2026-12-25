@@ -45,9 +45,21 @@ the post's text, quotes included.
 
 ## Limits
 
-**One topic that is not public stops the whole scan.** When a topic becomes private,
-unlisted or deleted, take it out of `topic_ids`. With `fixed`, its old posts stay
-searchable until the next successful sync and commit.
+An unreadable post or topic goes into quarantine (needs v0.3.0). The next run tries
+it again even if it has not changed. The scan fails if every item goes into quarantine.
+This includes posts whose text exceeds `writer.document_max_bytes` or that cannot
+fit in `writer.commit.group_max_bytes` after encoding and allowing space for each chunk
+and its vectors. A truncated or contradictory list also stops the scan, even for a
+hidden topic.
+
+When a whole topic is unavailable, fyrr can still publish posts from other topics.
+It cannot tell which old posts belong to the unavailable topic from their IDs alone,
+so it waits to delete posts until it can list every topic. Remove private or deleted
+topics from `topic_ids` to let deletions resume.
+
+With `fixed`, readers keep the last good version. With `sync`, the next
+[permissions run](access.md#what-readers-see-when-something-changes) hides it until
+access to the current version is confirmed.
 
 ## Synchronized access
 
@@ -60,5 +72,4 @@ With `sync`, fyrr checks that anybody can read the posts, and you decide who fin
    people who sign in, use `fixed` instead.** A directory snapshot can link this account
    to one person only: linked to several, it gives access to none of them.
 
-All of them see the same posts. If one topic fails in both passes, nobody can read the source
-until a later run succeeds.
+All of them see the same posts.
