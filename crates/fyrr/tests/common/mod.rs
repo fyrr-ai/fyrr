@@ -39,6 +39,15 @@ pub fn example_config() -> PathBuf {
     repo().join("config/fyrr.example.toml")
 }
 
+pub fn without_embedding(text: &str) -> String {
+    let mut text = text.to_owned();
+    text.replace_range(
+        text.find("[embedding]").unwrap()..text.find("[identity]").unwrap(),
+        "",
+    );
+    text
+}
+
 /// Directory holding the test-only connector providers (static dist-info).
 pub fn test_providers() -> PathBuf {
     repo().join("crates/fyrr/tests/providers")

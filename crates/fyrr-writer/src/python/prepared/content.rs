@@ -96,6 +96,15 @@ impl Preparation<'_> {
         let config = self.config;
         let source = self.source;
         let lease = self.lease;
+        // This is a namespace mismatch, not a document to quarantine and acknowledge.
+        if config.embedding.omitted
+            && changes
+                .iter()
+                .flat_map(|change| &change.sections)
+                .any(|s| s.vector.is_some())
+        {
+            return Err(WriterError::NamespaceHasNoVectors);
+        }
         let roots = changes
             .iter()
             .map(|c| c.root_id.clone())

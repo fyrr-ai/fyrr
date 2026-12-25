@@ -159,6 +159,9 @@ pub fn code_hint(code: &str, config: Option<&fyrr_core::config::Config>) -> Opti
         "publication_unavailable" => {
             "Check namespace.name and storage.uri, then run `fyrr writer sync` and `fyrr writer commit` if you have not published any documents yet."
         }
+        "namespace_has_no_vectors" => {
+            "This keyword-only namespace refuses vectors. Omit vectors from the source or add [embedding] and create a new namespace."
+        }
         "embedding_provider_unavailable" => {
             if config.is_some_and(|config| container_loopback(&config.embedding.endpoint)) {
                 "Check that the service at embedding.endpoint is running; without host networking, a loopback address points at the container itself, so use the service name or an address reachable from the container."

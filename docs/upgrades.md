@@ -276,6 +276,14 @@ need no migration.
 | With vectors, including vectors supplied by clients | 6.0 or 6.1 | 5.0 | Embedding profile |
 | Keyword search only (needs v0.3.0) | [7.0](../schemas/content-manifest-vectorless.schema.json) | [6.0](../schemas/policy-artifact-vectorless.schema.json) | Explicit `null` |
 
+**If you supply vectors (needs v0.3.0).** In 0.2 you could omit `[embedding]` and
+still create a vector namespace. The new default is keyword search only. Before
+creating a new namespace for a connector or HTTP client that supplies vectors,
+add [`[embedding]`](configuration.md#without-an-embeddings-service) with the model
+and dimensions. Leave out `endpoint`. An HTTP client can also select vectors
+[in its first request](http-write.md#rows). Existing 0.2 vector namespaces still
+work with the same configuration, including a repeated `writer namespace create`.
+
 A keyword-only publication has no vector column or vector index. Readers of v0.2.0
 and v0.2.1 refuse its manifest with `publication_invalid`. Upgrade all readers before
 serving it. To add vectors later, [create a fresh namespace](#switch-to-a-fresh-namespace)

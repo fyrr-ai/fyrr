@@ -55,10 +55,14 @@ async fn repeat_create(
     store: &dyn ObjectStore,
     root: &Path,
     head: &ServingHead,
-    settings: &NamespaceSettings,
+    mut settings: NamespaceSettings,
 ) -> Result<()> {
     let policy = crate::io::policy_in(config, store, root, head).await?;
-    if policy.settings == *settings {
+    // A 0.2 configuration could omit the table and still create a vector namespace.
+    if settings.embedding.is_none() {
+        settings.embedding.clone_from(&policy.settings.embedding);
+    }
+    if policy.settings == settings {
         Ok(())
     } else {
         Err(WriterError::NamespaceSettingsFixed)
@@ -84,7 +88,7 @@ pub(crate) async fn create_in(
     settings: NamespaceSettings,
 ) -> Result<()> {
     if let Some(head) = fyrr_storage::head_in(store, root).await? {
-        return repeat_create(config, store, root, &head, &settings).await;
+        return repeat_create(config, store, root, &head, settings).await;
     }
     match create_new(config, store, root, settings.clone()).await {
         // A concurrent creation won: judge its settings as a repeated one.
@@ -92,7 +96,7 @@ pub(crate) async fn create_in(
             let head = fyrr_storage::head_in(store, root)
                 .await?
                 .ok_or(WriterError::ImmutableObjectConflict)?;
-            repeat_create(config, store, root, &head, &settings).await
+            repeat_create(config, store, root, &head, settings).await
         }
         result => result,
     }

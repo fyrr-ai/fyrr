@@ -733,7 +733,11 @@ impl Row {
         Self {
             readers: readers.transpose(),
             text: text.transpose(),
-            vector: vector.transpose(),
+            vector: if config.embedding.omitted && vector.is_some() {
+                Err(WriterError::NamespaceHasNoVectors.into())
+            } else {
+                vector.transpose()
+            },
             named,
             attributes,
         }

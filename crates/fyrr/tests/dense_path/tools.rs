@@ -1059,12 +1059,8 @@ async fn phrase_rows(positions: bool, vectors: bool) -> (PathBuf, FixtureRoot, W
     if vectors {
         embed(&root, &["alpha"]);
     } else {
-        let mut text = std::fs::read_to_string(&config).unwrap();
-        text.replace_range(
-            text.find("[embedding]").unwrap()..text.find("[identity]").unwrap(),
-            "",
-        );
-        std::fs::write(&config, text).unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, crate::common::without_embedding(&text)).unwrap();
     }
     let writer = Writer::start(&config, &root, address).await;
     let rows = [
@@ -1140,7 +1136,7 @@ async fn tools_vectorless_publication_on_storage() {
     );
     assert_eq!(
         writer.post(WRITE_KEY, "dense-fixture", &supplied).await,
-        (400, json!({"error":"vector_invalid"}))
+        (400, json!({"error":"namespace_has_no_vectors"}))
     );
     assert_eq!(
         writer

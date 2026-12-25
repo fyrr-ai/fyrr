@@ -172,7 +172,7 @@ everything again each time, or change only a part with a [patch](#patches).
 | `id` | Required. A string of 1 to 512 bytes, without surrounding whitespace or control characters. |
 | the text | Required, under the key `text_attribute` (default `text`). At most 16 KiB, without a NUL character. |
 | `readers` | A list of `usr:<id>` and `grp:<id>`, each at most 600 bytes. An open namespace refuses it, even when empty: `400 readers_not_enforced`. |
-| `vector` | The vector of the text, as a list of numbers. Left out or `null`, fyrr embeds the text. |
+| `vector` | The vector of the text, as a list of numbers. Omit it or send `null` for keyword search only (needs v0.3.0) or to let a configured provider embed the text. |
 | an [attribute](tuning.md#namespaceattributes) | Its value. fyrr adds an undeclared attribute with a [type inferred](tuning.md#inferred-attributes) from the value. |
 | a [vector attribute](tuning.md#namespacevectors) | A list of numbers or `null`. A `multi` one takes a list of such lists. |
 
@@ -194,9 +194,14 @@ In a namespace with vectors, the [`[embedding]`](configuration.md#embedding) pro
 embeds rows that bring no vector. Without a provider such a row is
 `400 embedding_not_configured`.
 
-**Bring all vectors yourself** and fyrr makes no embedding call and needs no `[embedding]`
-table. This includes the vectors of vector attributes with `from`. Name the model when you
-create the namespace, in `settings.embedding`:
+**Bring all vectors yourself** and fyrr makes no embedding call. This includes the
+vectors of vector attributes with `from`. To omit `[embedding]` in v0.3.0, send
+`settings.embedding` or supply a `vector` on every upsert in the very first request.
+If you start with settings alone without `settings.embedding`, a delete alone or
+`writer namespace create`, add an explicit [`[embedding]`](configuration.md#without-an-embeddings-service)
+table before creating the namespace.
+
+To declare the model in the first request, use `settings.embedding`.
 
 - `model` and `dimensions` default to those of the writer's `[embedding]`, and without that
   table to `BAAI/bge-m3` and 1024. So set the dimension of your vectors. It must be a
@@ -218,10 +223,11 @@ the document `a1` and clears another:
 - **Attributes.** A value replaces the stored one, and `null` clears a declared attribute.
   An undeclared attribute is [inferred](tuning.md#inferred-attributes), as for an upsert.
 - **Readers.** `readers` replaces the whole list.
-- **Text.** Send the new text together with its `vector`. A text alone is
-  `400 text_not_patchable`, or `400 embedding_not_configured` when the writer has no
-  provider. A `vector` alone is `400 vector_not_patchable`. A `null` vector counts as left
-  out.
+- **Text.** For keyword search only (needs v0.3.0), replace text with an upsert.
+  A text patch returns `400 text_not_patchable`. In a vector namespace, send the new
+  text together with its `vector`. Text alone returns `400 text_not_patchable` with
+  a provider and `400 embedding_not_configured` without one. A `vector` alone returns
+  `400 vector_not_patchable`. A `null` vector counts as left out.
 - **Vector attributes** cannot be patched (`400 vector_not_patchable`). Neither can the
   attribute that one is embedded from (`400 text_not_patchable`). Use an upsert.
 - **A document that does not exist** is skipped. A patch never creates one.
@@ -539,9 +545,10 @@ that it [inferred](tuning.md#inferred-attributes).
 | `document_invalid` | `400` | An `id`, a reader token or a text breaks its [rule](#rows). | Check length, whitespace, control and NUL characters, and `usr:` or `grp:`. |
 | `text_missing` | `400` | An upsert has no text, or a text is empty or not a string. | Send it under `text_attribute`. |
 | `text_not_patchable` | `400` | A patch changes a text without its vector, or `patch_where` changes a text. | See [Patches](#patches). |
+| `namespace_has_no_vectors` | `400` | A row supplies a vector in a keyword-only namespace (needs v0.3.0). | Omit the vector or [create a vector namespace](#rows). |
 | `vector_invalid` | `400` | A vector has the wrong dimension or a bad number, or its length is zero. | Compare with the namespace's [settings](http-api.md#namespace-report). |
 | `vector_not_patchable` | `400` | A patch holds a vector without the text, or a vector attribute. | See [Patches](#patches). |
-| `embedding_not_configured` | `400` | A text has no vector, and the writer has no `[embedding]` provider. | Send the vector, or configure a [provider](configuration.md#embedding). |
+| `embedding_not_configured` | `400` | A text in a vector namespace has no vector, and the writer has no `[embedding]` provider. | Send the vector, or configure a [provider](configuration.md#embedding). |
 | `readers_invalid` | `400` | `readers` is not a list of strings. `null` is not one. | Send a list, or leave it out. |
 | `readers_not_enforced` | `400` | The namespace is open, so `readers` would not protect the row. | Leave `readers` out, or create a namespace with `"write_api": {"open": false}`. |
 | `attribute_undeclared` | `400` | The attribute is not declared, and fyrr cannot [infer](tuning.md#inferred-attributes) it here. | Declare it with a [schema change](#changing-the-schema). |

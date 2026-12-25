@@ -7,6 +7,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+### Breaking
+
+- Omitting `[embedding]` now creates a keyword-only namespace by default (needs v0.3.0). In 0.2 it created a vector namespace. If your connector or HTTP client supplies vectors, [add an explicit table before creating a new namespace](docs/upgrades.md#namespace-formats). Existing 0.2 vector namespaces keep working unchanged.
+
 ### Added
 
 - [Open WebUI](docs/team-chat.md) adds browser chat to the team server with a shared key or each person's Keycloak login.

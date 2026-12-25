@@ -292,7 +292,7 @@ impl From<WriterError> for ApiError {
     fn from(error: WriterError) -> Self {
         use WriterError as W;
         let status = match error {
-            W::SettingsInvalid | W::DocumentInvalid => 400,
+            W::SettingsInvalid | W::DocumentInvalid | W::NamespaceHasNoVectors => 400,
             W::NamespaceSettingsFixed
             | W::NamespaceReadOnly
             | W::AttributeTypeChange
@@ -396,6 +396,7 @@ mod api_error_tests {
             (W::CommitterBusy, 503, "busy"),
             (W::SettingsInvalid, 400, "settings_invalid"),
             (W::DocumentInvalid, 400, "document_invalid"),
+            (W::NamespaceHasNoVectors, 400, "namespace_has_no_vectors"),
             (W::SyncBusy, 503, "busy"),
             (W::NamespaceLayoutOld, 409, "namespace_layout_old"),
             (W::StorageRootOld, 409, "storage_root_old"),

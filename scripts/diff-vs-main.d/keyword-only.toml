@@ -69,8 +69,16 @@ match = '^commit \| request (GET|HEAD|LIST|PUT) (not_found|ok) (dataset\.lance|h
 why = "The committer now has a fragment to read, index and publish."
 
 [[expect]]
-match = '^search \| request GET (not_modified|ok) (dataset\.lance|head\.json|identity|policy|publications)'
-why = "Authorize the search and read the published indexes and hit."
+match = '^search \| request GET (not_modified|ok) (head\.json|identity|policy|publications)'
+why = "Authorize the search against the published policy and identity."
+
+[[expect]]
+match = '^search \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: 0 -> [56]|page_lookup\.lance: 0 -> [3-5]|metadata\.lance: 0 -> 2|part_\{n\}_(docs|invert|tokens)\.lance: 0 -> 1)$'
+why = "With identical binaries Lance reads the bitmap lookup 5 or 6 times and the page lookup 3 to 5 times."
+
+[[expect]]
+match = '^search \| request GET ok dataset\.lance/(_versions/\d+\.manifest|data/\{hex\}\.lance): 0 -> 1$'
+why = "Read the manifest and hydrate the hit once."
 
 [[expect]]
 match = '^sync \| requests by kind (GET head\.json: 5 -> 6|PUT cursors: 2 -> 4|(GET dataset\.lance|PUT (dataset\.lance|envelopes)): 0 -> 1)$'
@@ -81,5 +89,5 @@ match = '^commit \| requests by kind ((GET (head\.json|policy)|LIST envelopes): 
 why = "Count the first publication including all scalar and text indexes."
 
 [[expect]]
-match = '^search \| requests by kind GET (dataset\.lance: 0 -> 17|head\.json: 1 -> 4|(identity|policy|publications): 0 -> 1)$'
-why = "Count the first authorized search and hydration."
+match = '^search \| requests by kind GET (dataset\.lance: 0 -> 1[5-8]|head\.json: 1 -> 4|(identity|policy|publications): 0 -> 1)$'
+why = "Count seven fixed dataset reads plus the two lookup files above."
