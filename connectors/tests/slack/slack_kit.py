@@ -23,6 +23,7 @@ class Index:
     cursor: str | None = None
     revisions: dict = field(default_factory=dict)
     published: dict = field(default_factory=dict)
+    refused: set[str] = field(default_factory=set)
 
     def connector(self):
         pages = iter([list(self.revisions.items())])
@@ -51,7 +52,10 @@ class Index:
             if change["op"] == "delete":
                 self.revisions.pop(key, None)
                 self.published.pop(key, None)
-            elif not any("\0" in section["text"] for section in change["sections"]):
+            elif not any(
+                "\0" in section["text"] or section["text"] in self.refused
+                for section in change["sections"]
+            ):
                 self.revisions[key] = change["source_revision"]
                 self.published[key] = change
         self.cursor = batch.cursor

@@ -345,13 +345,11 @@ class Slack(Connector[Settings, Scope]):
         built: dict[int, int] = {}
         published = self.roots.get((channel.id, "window"), set())
 
-        # Keep a parent in its published window until the thread has a revision.
-        # Rebuild from current messages so edits and deletions still take effect.
+        # Keep published parents in windows until their threads have revisions.
         waiting: set[int] = set()
 
         def windows():
-            current = (replace(m, thread=None) if m.ts in waiting else m for m in messages)
-            for item in build(current, own, self._rendered):
+            for item in build(messages, own, self._rendered, waiting):
                 built[item.start] = item.end
                 ledger[item.start] = [item.start, item.end]
                 make = partial(self._change, channel, "window", item.start, item.messages)

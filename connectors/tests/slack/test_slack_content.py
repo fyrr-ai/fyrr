@@ -631,6 +631,31 @@ def test_a_quarantined_thread_keeps_its_parent_in_the_current_window(
     assert (window in slack_index.published) != remove_sibling
 
 
+@pytest.mark.parametrize("reason", ["refused", "edited", "oversized"])
+def test_a_waiting_parent_does_not_quarantine_its_neighbors(slack, slack_index, reason):
+    slack.post(text="Stays.")
+    deleted = slack.post(text="Removed.")
+    parent = slack.post(text="Question.")
+    slack_index.sync()
+    slack.post(text="Reply.", thread=parent["ts"])
+    slack.remove("C001", deleted["ts"])
+    slack.post(text="New.")
+    if reason == "oversized":
+        slack_index.limits = replace(slack_index.limits, document_max_bytes=12)
+    else:
+        if reason == "edited":
+            slack.edit("C001", parent["ts"], "Edited.")
+        slack_index.refused.add(parent["text"])
+    changes = slack_index.sync()
+    assert any(
+        ":window:" in key and bodies({key: change}) == parent["text"]
+        for key, change in changes.items()
+    )
+    visible = bodies(slack_index.published).split()
+    assert "Stays." in visible and "New." in visible
+    assert "Removed." not in visible
+
+
 def test_a_thread_with_an_invalid_reply_is_read_until_it_is_valid(slack, slack_index):
     slack.post(text="First.")
     parent = slack.post(text="Question.")["ts"]

@@ -79,7 +79,15 @@ async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
         1
     );
     publish(&commit);
-    assert_eq!(source_roots(&worker, "slack").await, windows);
+    let mut split = windows.clone();
+    split.insert(
+        1,
+        format!(
+            "slack:T001:C001:window:{}",
+            sibling["ts"].as_str().unwrap().replace('.', "")
+        ),
+    );
+    assert_eq!(source_roots(&worker, "slack").await, split);
     assert_eq!(source_rows(&worker, "slack").await.num_rows(), 4);
     // Keep the parent on a repeat refusal, but apply the sibling's deletion.
     fake.call("remove", json!({"channel":"C001","ts":sibling["ts"]}));

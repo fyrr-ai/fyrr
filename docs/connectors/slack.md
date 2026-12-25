@@ -126,6 +126,9 @@ workspace.
 A message is *recent* when it belongs to the newest conversation of its channel, or came
 at most an hour before the last sync.
 
+If the embedding service refuses an edit to a message outside a thread, the conversation
+keeps its last good version until you edit that message again (needs v0.3.0).
+
 ### The first sync
 
 A sync hands over batches as it goes. Above 64 channels (needs v0.3.0), the next run
