@@ -1,0 +1,117 @@
+# A personal listing can name a different generation from the one in the index.
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_GCS_PRIMARY = "primary", FYRR_GCS_ALICE = "alice", FYRR_GCS_BOB = "bob" }
+
+[fixture.fake]
+script = "test_gcs.py"
+request_log = true
+source = """
+[[sources]]
+id = "docs"
+type = "gcs"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_GCS_PRIMARY" }
+[[sources.settings.profiles]]
+user_id = "alice"
+access_token = { env = "FYRR_GCS_ALICE" }
+[[sources.settings.profiles]]
+user_id = "bob"
+access_token = { env = "FYRR_GCS_BOB" }
+[sources.scope]
+bucket = "example"
+prefix = "docs/"
+"""
+
+[[step]]
+name = "read the object"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the object"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "scan unchanged content and verify profiles"
+run = ["writer", "sync", "docs", "--kind", "content", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish access"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "reconcile unchanged files"
+run = ["writer", "sync", "docs", "--kind", "reconcile"]
+want = 0
+
+[[step]]
+name = "shared read failure"
+fake = [{ op = "locked", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 1
+
+[[step]]
+name = "shared lock after a personal denial"
+fake = [{ op = "lock_before_bob", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 1
+
+[[step]]
+name = "incomplete listing"
+fake = [{ op = "incomplete", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "reconcile"]
+want = 1
+
+[[step]]
+name = "keep published access and content"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "reconcile the missing object"
+fake = [{ op = "removed", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "reconcile"]
+want = 0
+
+[[step]]
+name = "publish the deletion"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+# Read the published stamps once when the first eligible file turns up.
+# A later page failure still incurs the five GETs. Empty, ineligible-only and
+# Document-only walks and failures before the first eligible file add none.
+[[expect]]
+match = '^reconcile unchanged files \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 0 -> 2|request GET ok dataset\.lance/data/\{hex\}\.lance: 0 -> 3|requests by kind GET dataset\.lance: 3 -> 8)$'
+why = "Five Lance reads supply the revisions for both walks and replace two downloads per unchanged file."
+
+[[expect]]
+match = '^scan unchanged content and verify profiles \| provider_requests\.downloads: 7 -> 4$'
+why = "Only the two profiles download in each pass."
+
+[[expect]]
+match = '^reconcile unchanged files \| provider_requests\.downloads: 2 -> 0$'
+why = "Both walks reuse the indexed version."
+
+[[expect]]
+match = '^shared read failure \| provider_requests\.(lists|downloads): 1 -> 2$'
+why = "The first profile encounters the failure and the primary account confirms it before the next profile."
+
+[[expect]]
+match = '^shared lock after a personal denial \| provider_requests\.(lists|downloads): 4 -> 5$'
+why = "On the second pass the first profile detects the lock before the primary account checks again."

@@ -1,7 +1,9 @@
 """Intersect complete per-principal reads with the primary and indexed revisions."""
 
 from collections import defaultdict
-from dataclasses import replace
+from collections.abc import Callable
+from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass, replace
 from typing import Self
 
 from ._profiles import Principal
@@ -42,6 +44,11 @@ FILE_SCAN_FAILURES = frozenset(
 )
 
 
+@dataclass
+class _CheckPrimary(Exception):
+    read: Callable[[], bytes]
+
+
 class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
     _scan_failures: frozenset[str] = frozenset()
 
@@ -64,6 +71,9 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         )
         return type(self)(replace(self.context, settings=settings))
 
+    def _personal_download(self, doc: File) -> bytes | None:
+        return doc.download(self.context.limits.document_max_bytes)
+
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         delegate = self._delegate(profile)
         limits = self.context.limits
@@ -73,7 +83,7 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
             if doc.root_id not in current:
                 continue
             if isinstance(doc, File) and not doc.legacy(current[doc.root_id]):
-                data = doc.download(limits.document_max_bytes)
+                data = self._personal_download(doc)
                 if data is None:
                     continue
                 revision = doc.revision(data, (), limits)
@@ -117,6 +127,10 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         for profile in configured:
             try:
                 visible = self._visible(profile, current)
+            except _CheckPrimary as probe:
+                # A primary failure must escape the personal error handlers.
+                probe.read()
+                continue
             except ValueError as error:
                 if str(error) in self._scan_failures:
                     raise
@@ -126,3 +140,42 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
             for root in visible:
                 grants[root].append(reader)
         return {root: Grant(current[root], tuple(sorted(users))) for root, users in grants.items()}
+
+
+class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
+    """Distinguish a personal denial from an unreadable file on the primary account."""
+
+    _reconcile_revisions = True
+    _scan_failures = frozenset({"invalid_page"})
+    _primary: ExitStack | None = None
+    _read_errors: tuple[type[Exception], ...] = (ValueError,)
+
+    def _session(self, resource):
+        # Keep the primary account's conditional reads usable until the profiles finish.
+        if self._primary is not None:
+            return nullcontext(self._primary.enter_context(resource))
+        return resource
+
+    def _personal_download(self, doc: File) -> bytes | None:
+        try:
+            return super()._personal_download(doc)
+        except self._read_errors as error:
+            if (
+                str(error) not in self._scan_failures
+                and self._primary_reads is not None
+                and doc.root_id in self._primary_reads
+                and doc.root_id not in self._verified
+            ):
+                self._verified.add(doc.root_id)
+                raise _CheckPrimary(self._primary_reads[doc.root_id]) from error
+            raise
+
+    def access(self) -> dict[str, Grant]:
+        with ExitStack() as stack:
+            self._primary = stack
+            self._primary_reads = {}
+            self._verified: set[str] = set()
+            try:
+                return super().access()
+            finally:
+                self._primary = self._primary_reads = None

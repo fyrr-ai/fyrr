@@ -9,8 +9,10 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving
+from file_scans import check_content
+from file_scans import scan as file_scan
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.azure_blob.config import Scope, Settings
 from fyrr_connectors.azure_blob.connector import _matches_endpoint
 from fyrr_connectors.config import ConfigError
@@ -61,6 +63,10 @@ def azure(monkeypatch):
                         return self.send_json(403, {})
                     page = page.replace("0xABC", versions[token])
                 return self.send_json(200, page.encode(), {"Content-Type": "application/xml"})
+            if download.get("outage") and url.path == PATH:
+                return self.send_json(503, {})
+            if token == download.get("denied"):
+                return self.send_json(403, {})
             if self.path == "/team-docs/" + quote(PREFIX + "first.txt"):
                 return self.send_json(200, b"x", {"ETag": '"first"'})
             if self.path.startswith("/team-docs/" + quote(PREFIX)):
@@ -263,8 +269,51 @@ def test_documents(azure, monkeypatch):
         run(documents=True)
 
 
-def test_reader_revisions(azure, monkeypatch):
+def test_changed_blobs(azure, monkeypatch):
     _, pages, _, calls, endpoint, versions = azure
+    settings = dict(api_endpoint=endpoint, access_token={"env": "FYRR_TEST_AZURE"})
+
+    def rename():
+        pages[1] = pages[1].replace(NAME, PREFIX + "新 name.md")
+
+    check_content(
+        monkeypatch,
+        "azure-blob",
+        settings,
+        SCOPE,
+        calls,
+        2,
+        lambda: versions.update(synthetic="second"),
+        rename,
+    )
+
+
+def test_resume_after_limit(azure, monkeypatch):
+    _, pages, _, calls, endpoint, _ = azure
+    settings = dict(api_endpoint=endpoint, access_token={"env": "FYRR_TEST_AZURE"})
+    pages[0] = pages[0].replace(
+        "skip.pdf</Name>",
+        "first.txt</Name><Properties><Etag>first</Etag><Content-Length>1</Content-Length></Properties>",
+    )
+    monkeypatch.setattr(_http, "MAX_PAGES", 3)
+    batches = file_scan("azure-blob", settings, SCOPE, {}).content(None)
+    batch = next(batches)
+    [first] = batch.changes.to_pylist()
+    with pytest.raises(ValueError, match="invalid_page"):
+        next(batches)
+    known = {first["root_id"]: first["source_revision"]}
+    calls.clear()
+    [rest] = file_scan("azure-blob", settings, SCOPE, known).content(batch.cursor)
+    assert rest.changes.num_rows == 1 and len(calls) == 3 and calls[-1][0] == PATH
+    [second] = rest.changes.to_pylist()
+    known[second["root_id"]] = second["source_revision"]
+    calls.clear()
+    [listing] = file_scan("azure-blob", settings, SCOPE, known).listing(None)
+    assert listing.complete and set(listing.root_ids) == known.keys() and len(calls) == 4
+
+
+def test_reader_revisions(azure, monkeypatch):
+    _, pages, download, calls, endpoint, versions = azure
     profiles = []
     for user in ("alice", "bob"):
         env = "FYRR_TEST_AZURE_" + user.upper()
@@ -304,7 +353,27 @@ def test_reader_revisions(azure, monkeypatch):
             source, revision_view=(lambda roots: known, lambda: next(batches, []))
         )
 
-    versions["bob"] = "old"
+    versions.update(synthetic="old", alice="old", bob="old")
+    assert all(len(g.readers) == 2 for g in next(scan("old").permissions(None)).documents)
+    calls.clear()
+    assert all(len(g.readers) == 2 for g in next(scan("old").permissions(None)).documents)
+    assert sum(path == "/team-docs" for path, _, _ in calls) == 12
+    assert len(calls) == 12 + 8
+    download["denied"] = "alice"
+    assert all(
+        g.readers == ("usr:profile:docs:bob",)
+        for g in next(scan("old").permissions(None)).documents
+    )
+    del download["denied"]
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 3)
+        with pytest.raises(ValueError, match="invalid_page"):
+            next(scan("old").permissions(None))
+    with monkeypatch.context() as patch:
+        patch.setattr(_http.time, "sleep", lambda wait: None)
+        patch.setitem(download, "outage", True)
+        with pytest.raises(ValueError, match="transient_failure"):
+            next(scan("old").permissions(None))
     for indexed, current, alice in product(revisions, revisions, ("old", "new", "broken")):
         versions.update(synthetic=current, alice=alice)
         [batch] = scan(indexed).permissions(None)

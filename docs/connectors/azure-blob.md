@@ -62,6 +62,11 @@ moving it to another account makes a new one.
 A mistyped prefix that matches nothing fails the sync and deletes nothing: see
 [An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
+Content sync checks the blob ETag and size in the listing and skips unchanged
+indexed files (needs v0.3.0).
+The first run after upgrade reads every file once more. With `permissions = "sync"`,
+run permissions sync after the content commit to restore access.
+
 ## PDF and Office files
 
 Set `include_documents = true` under `[sources.scope]` and install the extra
@@ -90,3 +95,7 @@ access_token = { env = "FYRR_AZURE_ALICE" }
 [Connect](access.md#connect-accounts-to-people)
 `usr:profile:azure-blob-team-docs:alice` to Alice. A blob that is written again must be
 confirmed again for each person, even when its text is the same.
+
+Azure can [allow listing separately from reading a blob](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-attributes).
+Each profile must download the blob with `If-Match` set to the listed ETag.
+The connector compares the bytes with the indexed version in both passes.

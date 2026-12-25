@@ -2,6 +2,7 @@
 
 import hashlib
 import sys
+from collections import Counter
 from dataclasses import asdict
 from itertools import product
 from unittest.mock import Mock
@@ -9,17 +10,29 @@ from urllib.parse import quote
 
 import pytest
 from documents import pdf, word
+from file_scans import check_content
+from file_scans import scan as file_scan
 from smbprotocol.connection import Connection
-from smbprotocol.exceptions import AccessDenied, NoMoreFiles, NoSuchFile, SMBException
-from smbprotocol.file_info import FileAttributes, FileDirectoryInformation
+from smbprotocol.exceptions import (
+    AccessDenied,
+    InvalidInfoClass,
+    NoMoreFiles,
+    NoSuchFile,
+    SharingViolation,
+    SMBException,
+)
+from smbprotocol.file_info import (
+    FileAttributes,
+    FileIdFullDirectoryInformation,
+    FileInformationClass,
+)
 from smbprotocol.header import SMB2HeaderResponse
 from smbprotocol.open import CreateDisposition, CreateOptions, Open, ShareAccess
 from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, _snapshot, runtime, testkit
 from fyrr_connectors.config import ConfigError
-from fyrr_connectors.smb import connector
 from fyrr_connectors.smb.config import Scope, Settings
 
 NAME = " Úvod\u00a0👩‍💻 #1.MD"
@@ -35,7 +48,7 @@ LINK = FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT
 
 
 def entry(name=NAME, attrs=0, size=None, version=1):
-    item = FileDirectoryInformation()
+    item = FileIdFullDirectoryInformation()
     item["file_name"] = name.encode("utf-16-le")
     item["file_attributes"] = attrs
     item["end_of_file"] = len(BODY) if size is None else size
@@ -52,6 +65,7 @@ def smb(monkeypatch):
     pages = [[*names, entry("Screenshot 10.00.00\u202fAM.png")], [listed]]
     state: dict = {"encryption": True, "dfs": False, "body": BODY, "link": False, "change": None}
     opened = []
+    ops = state["ops"] = Counter()
 
     def connect(connection, timeout):
         assert connection.server_name == SETTINGS["host"] and connection.port == 445
@@ -79,11 +93,23 @@ def smb(monkeypatch):
         assert kwargs["create_disposition"] == CreateDisposition.FILE_OPEN
         assert kwargs["share_access"] == ShareAccess.FILE_SHARE_READ
         assert kwargs["create_options"] & CreateOptions.FILE_OPEN_REPARSE_POINT
+        ops["open"] += 1
         opened.append(handle.file_name)
         handle.file_attributes = LINK if handle.file_name == state["link"] else 0
         user = handle.tree_connect.session.username
         view = state.get(user, pages)
-        handle.query_directory = Mock(side_effect=[*view, NoMoreFiles()])
+        responses = Mock(side_effect=[*view, NoMoreFiles()])
+
+        def query(pattern, info):
+            ops["list"] += 1
+            if (
+                state.get("no_ids")
+                and info == FileInformationClass.FILE_ID_FULL_DIRECTORY_INFORMATION
+            ):
+                raise InvalidInfoClass()
+            return responses()
+
+        handle.query_directory = query
         handle.end_of_file = state.get("size", len(BODY))
         handle.change_time = (
             view[1][0]["change_time"].get_value() if len(view) > 1 and view[1] else None
@@ -91,12 +117,16 @@ def smb(monkeypatch):
         handle.last_write_time = listed["last_write_time"].get_value()
 
     def close(handle, get_attributes):
+        ops["close"] += 1
         assert get_attributes
         if handle.file_name == state["change"]:
             handle.change_time = None
         return True
 
     def read(handle, offset, length):
+        ops["read"] += 1
+        if state.get("locked") in ("all", handle.tree_connect.session.username):
+            raise SharingViolation()
         assert length <= 5
         return state["body"][offset : offset + length]
 
@@ -132,11 +162,19 @@ def test_direct_files_and_bounded_reads(smb, monkeypatch):
         "labels": [],
     }
     assert change["sections"] == [{"text": NAME + "\n\nPříručka 🐇"}]
+    known = {change["root_id"]: change["source_revision"]}
+    assert state["ops"] == dict(open=2, list=3, read=4, close=2)
+    state["ops"].clear()
+    assert not list(file_scan("smb", SETTINGS, SCOPE, known).content(None))
+    assert state["ops"] == dict(open=1, list=3, close=1)
+    state["body"] = b"x" * len(BODY)
+    [updated] = file_scan("smb", SETTINGS, SCOPE, known, full=True).content(None)
+    assert updated.changes.column("source_revision")[0].as_py() != change["source_revision"]
     state["body"] = b" " * len(BODY)
     assert not run()["changes"]
     state["body"] = b"\xff" * len(BODY)
     assert run()["changes"][0]["sections"] == [{"text": "\0"}]
-    monkeypatch.setattr(connector, "MAX_RESPONSE", len(BODY) - 1)
+    monkeypatch.setattr(_http, "MAX_RESPONSE", len(BODY) - 1)
     state["body"] = b""
     assert run()["changes"][0]["sections"] == [{"text": "\0"}]
     pages.pop()
@@ -219,6 +257,40 @@ def test_documents(smb, monkeypatch):
             run(documents=True)
 
 
+def test_changed_files(smb, monkeypatch):
+    _, pages, state, opened = smb
+
+    def edit():
+        pages[1][0]["file_id"] = 42
+
+    def rename():
+        pages[1][0]["file_name"] = "新 name.md".encode("utf-16-le")
+
+    check_content(monkeypatch, "smb", SETTINGS, SCOPE, opened, 1, edit, rename)
+    state["no_ids"] = True
+    [first] = next(file_scan("smb", SETTINGS, SCOPE, {}).content(None)).changes.to_pylist()
+    known = {first["root_id"]: first["source_revision"]}
+    opened.clear()
+    assert not list(file_scan("smb", SETTINGS, SCOPE, known).content(None))
+    assert opened == ["Docs"]
+    pages[1] = [entry("新 name.md", version=2)]
+    assert next(file_scan("smb", SETTINGS, SCOPE, known).content(None)).changes.num_rows == 1
+
+
+def test_resume_after_slow_read(smb, monkeypatch):
+    _, pages, _, opened = smb
+    pages[1].append(entry("two.txt"))
+    monkeypatch.setattr(_snapshot, "monotonic", lambda: 61 if len(opened) > 1 else 0)
+    batches = file_scan("smb", SETTINGS, SCOPE, {}).content(None)
+    batch = next(batches)
+    [first] = batch.changes.to_pylist()
+    batches.close()
+    known = {first["root_id"]: first["source_revision"]}
+    opened.clear()
+    [rest] = file_scan("smb", SETTINGS, SCOPE, known).content(batch.cursor)
+    assert rest.changes.num_rows == 1 and opened == ["Docs", r"Docs\two.txt"]
+
+
 def test_reader_revisions(smb, monkeypatch):
     _, pages, state, _ = smb
     profiles = []
@@ -250,6 +322,27 @@ def test_reader_revisions(smb, monkeypatch):
             source, revision_view=(lambda roots: known, lambda: next(batches, []))
         )
 
+    assert len(next(scan(2).permissions(None)).documents[0].readers) == 2
+    state["ops"].clear()
+    assert len(next(scan(2).permissions(None)).documents[0].readers) == 2
+    assert state["ops"] == dict(open=10, list=18, read=16, close=10)
+    state["body"] = b"x" * len(BODY)
+    assert not next(scan(2).permissions(None)).documents[0].readers
+    state["body"] = BODY
+    state["locked"] = "alice"
+    assert next(scan(2).permissions(None)).documents[0].readers == ("usr:profile:docs:bob",)
+    state["locked"] = "all"
+    with pytest.raises(SharingViolation):
+        next(scan(2).permissions(None))
+    state.pop("locked")
+    legacy = "875463d2d99caf4567890967af408a09520409934aae7798e61d4a426bb4deab"
+    versions["legacy"] = legacy
+    assert (
+        next(scan("legacy").permissions(None))
+        .documents[0]
+        .permission_revision.startswith(f"fyrr:proof:v1:{legacy}:")
+    )
+    del versions["legacy"]
     views = (1, 2, "partial", "denied")
     for indexed, current, alice, bob in product(versions, versions, views, views):
         pages[1] = [entry(version=current)]

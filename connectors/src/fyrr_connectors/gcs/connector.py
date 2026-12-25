@@ -3,27 +3,25 @@
 import hashlib
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from functools import partial
 from urllib.parse import quote
 
 from .. import _http
-from .._delegated import DelegatedSnapshot
-from .._files import FORMATS, file_text, require_documents
-from .._snapshot import Document
+from .._delegated import DelegatedFiles
+from .._files import FORMATS, require_documents
+from .._snapshot import File
 from .._snapshot_http import client
-from ..arrow import Upsert
 from ..config import ConfigError
 from .config import Scope, Settings, valid_path
 
 
-@dataclass(frozen=True, kw_only=True)
-class _Object(Document):
-    generation: str
+class _Object(File):
+    @staticmethod
+    def legacy(known: str) -> bool:
+        return re.fullmatch(r"[1-9][0-9]{0,18}-[a-f0-9]{64}", known) is not None
 
-    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
-        # Even a byte-identical overwrite is a new object for permission proofs.
-        change = super().upsert(readers, limit)
-        return replace(change, source_revision=f"{self.generation}-{change.source_revision}")
+    def legacy_revision(self, digest: str) -> str:
+        return f"{self.version}-{digest}"
 
 
 def _objects(api, path: str, scope: Scope, listed) -> Iterator[dict]:
@@ -92,7 +90,7 @@ def _download(api, path, generation, size, *, _retry):
         return data, response.headers
 
 
-def _text(api, path: str, item: dict, limit: int) -> str:
+def _metadata(item: dict) -> tuple[str, int | None]:
     generation, size = item.get("generation"), item.get("size")
     if (
         not isinstance(generation, str)
@@ -104,36 +102,30 @@ def _text(api, path: str, item: dict, limit: int) -> str:
     ):
         raise ValueError("gcs_metadata_invalid")
     # Transcoding can change the byte count without changing the generation.
-    if item.get("contentEncoding", "identity") != "identity":
-        return "\0"
-    if int(size) > min(limit, _http.MAX_RESPONSE):
-        return "\0"
+    return generation, int(size) if item.get("contentEncoding", "identity") == "identity" else None
 
-    name = item["name"]
-    data, headers = _download(api, f"/download{path}/{quote(name, safe='')}", generation, int(size))
+
+def _read(api, path: str, generation: str, size: int | None) -> bytes:
+    assert size is not None
+    data, headers = _download(api, path, generation, size)
     # Storage Testbench returns a range even on a full HTTP 200 download.
     byte_range = headers.get("Content-Range")
     if (
-        len(data) != int(size)
+        len(data) != size
         or (
             byte_range is not None and (not data or byte_range != f"bytes 0-{len(data) - 1}/{size}")
         )
         or headers.get("x-goog-generation", generation) != generation
     ):
         raise ValueError("gcs_download_invalid")
-    if name.lower().endswith(FORMATS):
-        return file_text(name, data, limit)
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return "\0"
+    return data
 
 
-class GCS(DelegatedSnapshot[Settings, Scope]):
+class GCS(DelegatedFiles[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def documents(self) -> Iterator[Document]:
+    def documents(self) -> Iterator[File]:
         scope = self.context.scope
         path = f"/storage/v1/b/{scope.bucket}/o"
         if scope.include_documents:
@@ -143,19 +135,20 @@ class GCS(DelegatedSnapshot[Settings, Scope]):
         if not token.isascii() or not token.isprintable() or " " in token:
             raise ConfigError("settings.access_token", "invalid Google Cloud Storage token")
         headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
-        with client(settings.api_endpoint, headers) as api:
+        with self._session(client(settings.api_endpoint, headers)) as api:
             for item in _objects(api, path, scope, self._listed):
                 name = item["name"]
                 uri = f"gs://{scope.bucket}/{quote(name)}"
                 root = "gcs:" + hashlib.sha256(uri.encode()).hexdigest()
-                text = _text(api, path, item, self.context.limits.document_max_bytes)
-                if text.strip():
-                    yield _Object(
-                        root,
-                        "gcs-object",
-                        uri,
-                        name,
-                        text,
-                        project=scope.bucket,
-                        generation=item["generation"],
-                    )
+                generation, size = _metadata(item)
+                media = f"/download{path}/{quote(name, safe='')}"
+                yield _Object(
+                    root,
+                    "gcs-object",
+                    uri,
+                    name,
+                    project=scope.bucket,
+                    version=generation,
+                    size=size,
+                    read=partial(_read, api, media, generation, size),
+                )
