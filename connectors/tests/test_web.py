@@ -1,10 +1,13 @@
 """Anonymous page snapshots through the installed Web provider."""
 
+import gzip
+import socket
+import time
 from dataclasses import asdict
 from itertools import product
 
 import pytest
-from fake_http import Answer, JsonHandler, Serving
+from fake_http import Answer, JsonHandler, Serving, json_response
 
 from fyrr_connectors import SDK_VERSION, ConfigError, runtime, testkit
 from fyrr_connectors.web.config import Scope, Settings
@@ -18,6 +21,8 @@ def _serve(replies, calls):
                 (self.path, self.headers["User-Agent"], any(h in self.headers for h in auth))
             )
             reply = replies.get(self.path, (404, b"", {}))
+            if callable(reply):
+                reply = reply(self.headers)
             status, body, headers = reply.pop(0) if isinstance(reply, list) else reply
             self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
@@ -90,7 +95,7 @@ def test_selected_pages(site, monkeypatch):
     assert first["sections"][0]["text"] == "Čas & 東京\n\nÚvod\n🦊 A&B\nEnd"
     assert second["metadata"]["source_uri"] == origin + path
     assert second["sections"][0]["text"] == "/docs/čas/\n\nNotes"
-    assert calls == [(p, f"FyrrBot/{SDK_VERSION}", False) for p in ("/", path)]
+    assert calls == [(p, f"FyrrBot/{SDK_VERSION}", False) for p in ("/robots.txt", "/", path)]
 
 
 def test_robots_exclude_pages_from_content_and_listing(site):
@@ -140,7 +145,7 @@ def test_invalid_page_aborts_listing(site):
         replies["/"] = answer
         with pytest.raises(ValueError, match=f"^{error}$"):
             run("/", kind="reconcile")
-    assert all(path == "/" for path, _, _ in calls)
+    assert [p for p, _, _ in calls] == ["/robots.txt", "/"] * (len(calls) // 2)
 
 
 def test_one_origin_and_unique_absolute_paths():
@@ -162,6 +167,14 @@ def test_one_origin_and_unique_absolute_paths():
         with pytest.raises(ConfigError, match="api_endpoint"):
             Settings.parse({"api_endpoint": origin})
     Scope.parse({"paths": ["/a" + "č" * 253]})
+    for scope in (
+        {"sitemap": "/index.xml"},
+        {"paths": ["/"], "sitemap": "/map", "prefixes": ["/"]},
+        {"sitemap": "/map", "prefixes": ["/../"]},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(scope)
+    Scope.parse({"sitemap": "/index.xml", "prefixes": ["/docs/"]})
     for paths in (
         [],
         ["/", "/"],
@@ -181,6 +194,24 @@ def test_one_origin_and_unique_absolute_paths():
             Scope.parse({"paths": paths})
 
 
+def _source(origin, scope, known):
+    chunks = iter([list(known.items())])
+    return runtime.open_connector(
+        {
+            "source_id": "docs",
+            "provider": "web",
+            "permissions": "sync",
+            "settings": {"api_endpoint": origin},
+            "scope": scope,
+            "limits": asdict(testkit.DEFAULT_LIMITS),
+        },
+        revision_view=(
+            lambda roots: {key: known[key] for key in roots},
+            lambda: next(chunks, []),
+        ),
+    )
+
+
 def test_public_revisions(site):
     _, replies, calls, origin = site
     html = {"Content-Type": "text/html"}
@@ -195,21 +226,7 @@ def test_public_revisions(site):
 
     def source(known, *states):
         replies["/page"] = [views[state] for state in states]
-        chunks = iter([list(known.items())])
-        return runtime.open_connector(
-            {
-                "source_id": "docs",
-                "provider": "web",
-                "permissions": "sync",
-                "settings": {"api_endpoint": origin},
-                "scope": {"paths": ["/", "/page"]},
-                "limits": asdict(testkit.DEFAULT_LIMITS),
-            },
-            revision_view=(
-                lambda roots: {key: known[key] for key in roots},
-                lambda: next(chunks, []),
-            ),
-        )
+        return _source(origin, {"paths": ["/", "/page"]}, known)
 
     home, page = "web:/", "web:/page"
     indexed = {}
@@ -256,8 +273,157 @@ def test_public_revisions(site):
         members = next(source(known, state, state).members(None))
         assert [user.id for user in members.users] == users
     assert not any(auth for _, _, auth in calls)
-    [change] = next(source(known, "excluded", "excluded").content(None)).changes.to_pylist()
-    assert (change["op"], change["root_id"]) == ("delete", page)
+    for rules, state in ((b"", "excluded"), (b"User-agent: FyrrBot\nDisallow: /page", "original")):
+        replies["/robots.txt"] = 200, rules, {}
+        [change] = next(source(known, state, state).content(None)).changes.to_pylist()
+        assert (change["op"], change["root_id"]) == ("delete", page)
+
+
+def test_sitemap_snapshots(site, monkeypatch):
+    _, replies, calls, origin = site
+    index, child = "/index.xml", "/docs/map.xml.gz"
+    escaped = "/docs/%C4%8Das%20dnes"
+    root = "web:/docs/čas dnes"
+    html = {"Content-Type": "text/html"}
+    replies["/robots.txt"] = (200, b"User-agent: *\nDisallow: /docs/private", {})
+    replies[index] = (
+        200,
+        f"<sitemapindex><sitemap><loc>{origin}{child}</loc></sitemap></sitemapindex>".encode(),
+        {},
+    )
+    replies["/docs/old"] = (302, b"", {"Location": escaped})
+    replies[escaped] = (200, b'News<img src="/docs/embed">', html)
+    for path in ("gone", "missing", "removed", "new"):
+        replies["/docs/" + path] = (200, path.encode(), html)
+
+    def sitemap(*paths):
+        entries = "".join(f"<url><loc>{origin}/docs/{path}</loc></url>" for path in paths)
+        if paths:
+            entries += f"<url><loc>{origin}/outside</loc></url>"
+            entries += "<url><loc>https://other.example/docs/private</loc></url>"
+        xml = f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{entries}</urlset>'
+        return 200, gzip.compress(xml.encode()), {}
+
+    known = {}
+    cursor = None
+
+    def scan():
+        return _source(origin, {"sitemap": index, "prefixes": ["/docs/"]}, known)
+
+    def sync():
+        nonlocal cursor
+        changes = []
+        for batch in scan().content(cursor):
+            changes.extend(batch.changes.to_pylist())
+            cursor = batch.cursor
+        for row in changes:
+            if row["op"] == "delete":
+                del known[row["root_id"]]
+            else:
+                assert not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
+                known[row["root_id"]] = row["source_revision"]
+        return changes
+
+    replies[child] = sitemap("old", "čas dnes", "old", "private", "gone", "missing", "removed")
+    first = sync()
+    assert first[0]["source_uri"] == origin + escaped
+    assert set(known) == {root, "web:/docs/gone", "web:/docs/missing", "web:/docs/removed"}
+    assert [p for p, _, _ in calls] == [
+        "/robots.txt",
+        index,
+        child,
+        "/docs/old",
+        escaped,
+        "/docs/gone",
+        "/docs/missing",
+        "/docs/removed",
+    ]
+    assert len(first) == 4 and all(g.readers for g in next(scan().permissions(None)).documents)
+    calls.clear()
+    downloads = []
+
+    def unchanged(headers):
+        if "If-Modified-Since" in headers:
+            return 304, b"", {}
+        downloads.append(True)
+        return 200, b"News", html
+
+    replies[escaped] = unchanged
+    replies[child] = sitemap("old", "new", "gone", "missing")
+    replies["/docs/gone"] = (410, b"", {})
+    del replies["/docs/missing"]
+    sync()
+    assert set(known) == {root, "web:/docs/new"}
+    assert [p for p, _, _ in calls].count(escaped) == 2 and not downloads
+    assert not any(auth for _, _, auth in calls)
+    replies[escaped] = (200, b"Changed", html)
+    grants = next(scan().permissions(None)).documents
+    assert {g.root_id for g in grants if g.readers} == {"web:/docs/new"}
+    replies[escaped] = unchanged
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 86401)
+    assert sync() == [] and downloads == [True]
+
+    for broken in [
+        sitemap(),
+        (404, b"", {}),
+        (200, b"<urlset>", {}),
+        sitemap(*(str(i) for i in range(2049))),
+        [sitemap("new"), (200, b"cut", {})],
+    ]:
+        replies[child] = broken
+        with pytest.raises(ValueError):
+            next(scan().content(cursor))
+
+    for budget in ("remaining", "requests_left", "deadline"):
+        limited = scan()
+        setattr(limited._site, budget, 1)
+        replies[child] = sitemap("new")
+        with pytest.raises(ValueError, match="web_run_limit"):
+            next(limited.content(cursor))
+
+    replies[child] = (200, gzip.compress(b" " * ((16 << 20) + 1)), {})
+    with pytest.raises(ValueError, match="response_limit"):
+        next(scan().content(cursor))
+    replies[child] = sitemap("old")
+    for destination in (
+        "/docs/old",
+        "/docs-other",
+        "/docs/%2e%2e/out",
+        "//other.example/docs/a",
+        "http://169.254.169.254/docs/a",
+    ):
+        replies["/docs/old"] = (302, b"", {"Location": destination})
+        calls.clear()
+        with pytest.raises(ValueError):
+            next(scan().listing(None))
+        assert [p for p, _, _ in calls] == ["/robots.txt", index, child, "/docs/old"]
+
+
+def test_public_destination_checked_for_each_request(monkeypatch):
+    calls = []
+
+    def send(self, request, **kwargs):
+        calls.append((request.url, request.headers.get("Host")))
+        return json_response(request, 404, b"", {})
+
+    monkeypatch.setattr("requests.adapters.HTTPAdapter.send", send)
+    for blocked in ("10.0.0.1", "169.254.169.254", "::1", "fe80::1", "::ffff:127.0.0.1"):
+        addresses = iter(["93.184.216.34", blocked])
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *a, addresses=addresses, **k: [(0, 0, 0, "", (next(addresses), 443))],
+        )
+        calls.clear()
+        with pytest.raises(ValueError, match="web_destination"):
+            testkit.run_sync(
+                "web",
+                "content",
+                settings={"api_endpoint": "https://docs.example.org"},
+                scope={"paths": ["/"]},
+            )
+        assert calls == [("https://93.184.216.34/robots.txt", "docs.example.org")]
 
 
 if __name__ == "__main__":

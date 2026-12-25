@@ -2,15 +2,14 @@
 
 > **In short**
 >
-> - **Reads** the public HTML pages you list, on one HTTPS site.
-> - **Never follows** links, redirects or embedded content, and runs no JavaScript.
+> - **Reads** public HTML pages on one HTTPS site. List them or use a sitemap (needs v0.3.0).
+> - **Never follows** links or embedded content, and runs no JavaScript.
 > - **Needs** no credential.
 > - **Rights with `sync`** come from [public pages](#synchronized-access).
 
 ## Setup
 
-1. Choose pages that you may index. Check the site's terms and its `robots.txt`
-   yourself: the connector does not read that file.
+1. Choose pages that you may index. Check the site's terms.
 2. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -32,10 +31,35 @@ paths = ["/", "/guide/", "/reference/api.html"]
   numbers, `_`, `-`, `.`, `~` and single slashes, and write Unicode as it is, such as
   `/čas/`. Query strings, fragments, percent signs, `.` and `..` are refused.
 
-**Check that `api_endpoint` cannot lead to private pages.** The connector asks for the
-pages from the writer's network, without cookies or credentials. It does not check which
-server the name points to. It ignores `HTTP_PROXY` and `HTTPS_PROXY`, so the writer must
-reach the site directly.
+The writer needs a direct connection. It ignores proxy settings and sends no cookies or
+credentials. With v0.3.0, it checks the site's DNS answers before every request and
+connects to a checked public address. Earlier versions need network rules that prevent
+the site name from leading to private addresses.
+
+## Follow a sitemap
+
+To pick up new pages automatically, replace the whole `[sources.scope]` table with
+this one (needs v0.3.0).
+
+```toml
+[sources.scope]
+sitemap = "/sitemap.xml"
+prefixes = ["/guide/", "/reference/"]
+```
+
+- Give the path to one XML sitemap or an index of sitemaps. Both can be gzip files
+  (`.gz`). Use absolute URLs in the XML. Set `prefixes = ["/"]` for the whole site.
+- Only pages under the given prefixes count. Child sitemaps and redirect targets
+  must also be under those prefixes, on the same origin. The connector follows up to
+  five redirects. Two addresses that lead to the same path give one document with
+  the final address. Page paths can include spaces and percent-encoded UTF-8.
+- The limit is 2,048 distinct page paths. An unreadable, empty or over-limit sitemap
+  stops the scan without deleting anything. If no pages match, check the prefixes.
+- A page disappears after two complete passes omit it or get `404` or `410` and the
+  writer commits. Other page errors stop the scan.
+- Content sync sends `If-Modified-Since` for known pages. A server that replies
+  `304` saves the download. The first run after 24 hours reads every page in full,
+  even if the site's dates are wrong. Access checks always read the full pages.
 
 ## Documents
 
@@ -53,20 +77,27 @@ rely on styles to keep text private.
 
 ## Pages that ask not to be indexed
 
-The connector calls itself `FyrrBot/<SDK version>`. It leaves out a page with `noindex`,
-`none`, `noarchive`, `nosnippet` or `max-snippet:0` in its [robots
+The connector calls itself `FyrrBot/<SDK version>`. In both modes it checks
+`/robots.txt` before each pass (needs v0.3.0). It skips excluded pages. A missing
+file (`404` or `410`) allows the scan. Other errors stop it.
+
+It leaves out a page with `noindex`, `none`, `noarchive`, `nosnippet` or `max-snippet:0` in its [robots
 directives](https://developers.google.com/search/docs/crawling-indexing/robots-meta-tag):
 `<meta name="robots">`, `<meta name="FyrrBot">` or an `X-Robots-Tag` header. A page with
 only `nofollow` is indexed.
 
 ## Limits
 
-**One bad page stops the whole scan**, so remove paths that no longer exist. Each page
-must:
+With `paths`, a missing page or redirect stops the scan. Update the list and retry.
+In either mode, each page to index must:
 
-- answer with status 200, without a redirect;
+- answer with status 200;
 - be `text/html` in UTF-8, uncompressed, and at most 16 MiB;
 - contain some text, and close every element that the connector [skips](#documents).
+
+With v0.3.0, a run has 10 minutes, 10,000 requests and 512 MiB of response bodies
+across all passes and retries. Each file can be at most 16 MiB. Both compressed and
+expanded bytes count. If a limit stops a run, narrow the scope.
 
 A page that you remove from `paths` stays searchable until the next successful sync and
 commit.
