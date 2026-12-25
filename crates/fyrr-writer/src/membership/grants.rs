@@ -157,7 +157,7 @@ fn operator_grants(config: &Config, readers: &[String]) -> Result<BTreeSet<Strin
     Ok(tokens)
 }
 
-async fn member_snapshot(
+pub(super) async fn member_snapshot(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,

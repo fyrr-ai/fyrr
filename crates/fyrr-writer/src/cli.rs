@@ -15,6 +15,7 @@ use fyrr_core::units::ConfigDuration;
 use fyrr_reader::artifact;
 use fyrr_storage::{StorageError, head_in, namespace_store};
 
+pub use crate::membership::explain::Explain;
 use crate::python;
 use crate::sync::{self, SyncOptions};
 
@@ -97,6 +98,8 @@ pub enum WriterCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Explain one person's access at the served publication. Requires the writer's encryption key.
+    Explain(Explain),
     /// Publish a retained version of a write API namespace again.
     Restore {
         /// Retained publication ID to restore through a new fenced Lance commit.
@@ -281,7 +284,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
     // Creating or deleting a namespace starts from the file's own settings.
     // A connector sync only starts workers, which take the settings themselves,
     // and a commit takes them from the policy it reads at each tick. Verify
-    // checks the policy itself.
+    // and explain read the policy of the head they inspect.
     let existing = !matches!(
         command,
         WriterCommand::Check { .. }
@@ -294,6 +297,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             | WriterCommand::Serve { .. }
             | WriterCommand::Keys
             | WriterCommand::Verify
+            | WriterCommand::Explain(_)
     );
     with_config(path, existing, |loaded, runtime| {
         let config = &loaded.config;
@@ -477,6 +481,9 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     report.to_string()
                 })
             }),
+            WriterCommand::Explain(args) => {
+                runtime_command(runtime, crate::membership::explain::run(config, args))
+            }
             WriterCommand::Restore {
                 publication: Some(publication),
                 ..

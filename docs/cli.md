@@ -199,6 +199,8 @@ fyrr reader search "refund policy" --limit 5 --output metadata
 | `writer commit --receipt ENVELOPE_ID` | Prints which publication applied an envelope. Writes nothing. [Details](#look-up-a-receipt). |
 | `writer serve [--jobs N] [--timeout DURATION]` | Syncs, commits and maintains until you stop it. Runs `--jobs` (default `4`, 1–256) workers at once and stops each after `--timeout` (default `10m`). [Details](#serve). |
 | `writer status [--sources] [--json]` | Shows pending work, quarantine and the age of rights. Both flags need v0.3.0. [Details](#status). |
+| `writer explain --person PERSON --source SOURCE --root-id ID` | [Explain access](#explain-access) to one document on the writer host (needs v0.3.0). |
+| `writer explain --person PERSON --url URL` | Look up a published document by its exact source URL (needs v0.3.0). |
 | `writer maintain` | Removes deleted data, compacts files and updates indexes. [Details](#maintain). |
 | `writer verify` | Scans the whole served version for errors. [Details](#verify). |
 | `writer repair-sidecars` | Writes missing or damaged [sidecars](operations.md#sidecars). [Details](#repair-sidecars). |
@@ -452,6 +454,30 @@ reasons.
 The gate is open when `recovery` is absent. After
 `writer namespace recovery accept-backup-rights`, it is open when `accepted_at` is set and
 `pending` is empty.
+
+### Explain access
+
+**Needs v0.3.0.** When a person cannot find a document, run this on the writer
+host with their canonical identity, as for [`stdio_user`](identity.md#one-person-over-stdio).
+
+```sh
+fyrr writer explain --person fixture@example.test --source incremental --root-id a
+fyrr writer explain --person fixture@example.test --url test://a
+```
+
+Use the source ID and the connector's root ID for a skipped or pending document.
+Skips retain only a hash of the ID. A URL must match exactly one published document.
+
+Read `reason` and follow `next` in the JSON output. Compare `publication_id` with
+the one in `fetch`. The identity and policy generations can change while the
+content stays the same. `unknown` means the stored evidence cannot distinguish
+the cause, for example after cleanup. An empty source grant means nobody
+can read now. It does not show whether anyone previously had access.
+
+Keep the result private. It distinguishes missing documents from hidden ones.
+The command writes nothing to storage and has no HTTP or MCP endpoint. It needs
+[both keys](identity.md#the-two-keys) and a published encrypted directory or
+membership snapshot to verify the writer's key.
 
 ### Maintain
 

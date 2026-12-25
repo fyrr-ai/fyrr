@@ -42,6 +42,124 @@ fn measured_publication(config: &Path, root: &Path, snapshot: &DirectorySnapshot
 
 #[tokio::test]
 #[ignore = "real writer/MCP and local storage; scripts/ci"]
+async fn identity_explain_agrees_with_fetch_on_storage() {
+    let (worker, commit, root) = fixture();
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let config = &loaded.config;
+    let person = "fixture@example.test";
+    let mut directory = snapshot(config, "scim");
+    directory.users.push(user(config, person));
+    pulled(&commit, &directory);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let count = writes.clone();
+    let (proxy, _guard) = super::boundary::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::default(),
+        Arc::new(move |request, _, after| {
+            if !after && super::boundary::writes_storage(request) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        }),
+    );
+    let observed = behind(&commit, &proxy, "explain.toml");
+    let writer = std::fs::read_to_string(&observed).unwrap().replace_exactly(
+        person,
+        "someone-else@example.test",
+        1,
+    );
+    std::fs::write(&observed, writer).unwrap();
+    let check = async |id: &str, reason: &str| {
+        let (head, _) = artifact(&commit).await;
+        let mut args = vec!["writer", "explain", "--person", person];
+        let selector = if id.starts_with("test://") {
+            args.extend(["--url", id]);
+            json!({"uri":id})
+        } else {
+            args.extend(["--source", "incremental", "--root-id", id]);
+            json!({"source_id":"incremental","root_id":id})
+        };
+        let report = super::hosts::command(&observed, &args);
+        let fetched = super::mcp::body(Mcp::open(&worker).call("fetch", selector));
+        assert_eq!(
+            report["publication_id"],
+            head.content.unwrap().publication_id
+        );
+        assert_eq!(
+            report["publication_id"],
+            fetched["metadata"]["publication_id"]
+        );
+        assert_eq!(report["identity_generation"], head.identity.generation);
+        assert_eq!(report["policy_generation"], head.policy.generation);
+        assert_eq!(report["reason"], reason, "{report}");
+        assert!(report["next"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            fetched["documents"].as_array().unwrap().len(),
+            usize::from(reason == "visible")
+        );
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+    };
+    check("a", "not_read_yet").await;
+    let text = std::fs::read_to_string(&worker).unwrap().replace_exactly(
+        "[reader]",
+        "[writer]\ndocument_max_bytes='64KiB'\n[reader]",
+        1,
+    );
+    std::fs::write(&worker, text).unwrap();
+    initial(&root);
+    let mut data: Value =
+        serde_json::from_slice(&std::fs::read(root.join("input.json")).unwrap()).unwrap();
+    data["content"][0]
+        .as_array_mut()
+        .unwrap()
+        .push(super::incremental_source::doc(
+            "článek",
+            "r1",
+            &"x".repeat(70 * 1024),
+        ));
+    data["members"][0]["users"][0]["email"] = json!("other@example.test");
+    input(&root, data);
+    worker_sync(
+        &worker,
+        &[
+            "incremental",
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+            "--kind",
+            "members",
+        ],
+    );
+    check("a", "not_published").await;
+    publish(&commit);
+    check("článek", "quarantined").await;
+    check("missing", "unknown").await;
+    check("test://článek", "unknown").await;
+    check("a", "account_not_linked").await;
+    directory.links.push(AccountLink {
+        source: "incremental".into(),
+        user: principal_hash(config, "key", "u"),
+        principal: directory.users[0].key.clone(),
+    });
+    pulled(&commit, &directory);
+    check("test://a", "visible").await;
+    input(
+        &root,
+        json!({"epoch":2,"permissions":[[{"id":"a","revision":"p2","readers":[]}]],
+        "members":[{"users":[{"id":"u","active":true}],"groups":[{"id":"group","members":[]}]}]}),
+    );
+    worker_sync(
+        &worker,
+        &["incremental", "--kind", "permissions", "--kind", "members"],
+    );
+    publish(&commit);
+    check("a", "no_source_readers").await;
+    check("b", "not_in_group").await;
+}
+
+#[tokio::test]
+#[ignore = "real writer/MCP and local storage; scripts/ci"]
 async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
     let (worker, commit, root) = fixture();
     initial(&root);
