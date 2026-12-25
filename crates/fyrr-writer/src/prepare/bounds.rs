@@ -72,7 +72,7 @@ pub(super) fn quarantine_reason(
                     s.text.len() > crate::chunk::MAX_BYTES
                         || fyrr_reader::embedding::validate(
                             vector,
-                            config.embedding.dimensions,
+                            config.embedding.vector_dimensions(),
                             config.namespace.settings.dense_element,
                         )
                         .is_err()
@@ -222,7 +222,7 @@ pub(super) const RECORD_METADATA_BYTES: u64 = 512;
 /// multi-vector attribute adds none: a record holds as many vectors as it
 /// carries, which [`listed_bytes`] counts.
 pub(super) fn record_estimate(config: &Config) -> u64 {
-    let dimensions = u64::from(config.embedding.dimensions)
+    let dimensions = u64::from(config.embedding.vector_dimensions())
         + config
             .namespace
             .settings

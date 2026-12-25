@@ -237,6 +237,7 @@ writer_errors! {
     HeadUnrecoverable => ("head_unrecoverable", false),
     VerificationFailed => ("verification_failed", false),
     VersionCleanupFailed => ("version_cleanup_failed", false),
+    NamespaceHasNoVectors => ("namespace_has_no_vectors", false),
     EmbeddingConfigurationInvalid => ("embedding_configuration_invalid", false),
     EmbeddingSpendLimitRequired => ("embedding_spend_limit_required", false),
     EmbeddingSpendConfigurationInvalid => ("embedding_spend_configuration_invalid", false),

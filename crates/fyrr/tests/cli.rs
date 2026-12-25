@@ -148,10 +148,12 @@ fn config_check_warns_about_sources_without_an_embedding_endpoint() {
         .filter(|line| !line.starts_with("endpoint = "))
         .collect();
     let source_free = without.split("[[sources]]").next().expect("text");
+    let keywords = common::without_embedding(&example);
     let warning = "warning: embedding.endpoint: ";
     for (name, text, warns) in [
         ("endpoint", example.as_str(), false),
         ("no-endpoint", without.as_str(), true),
+        ("keywords", keywords.as_str(), false),
         ("source-free", source_free, false),
     ] {
         let path = temp_config(name, text);
@@ -165,6 +167,11 @@ fn config_check_warns_about_sources_without_an_embedding_endpoint() {
         let output = fyrr(&check, false);
         let (stdout, stderr) = self::text(&output);
         assert!(output.status.success(), "{name}: {stdout}{stderr}");
+        assert_eq!(
+            stderr.contains("keyword-only namespace that refuses vectors"),
+            name == "keywords",
+            "{name}: {stderr}"
+        );
         assert_eq!(
             stderr.matches(warning).count(),
             usize::from(warns),

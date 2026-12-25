@@ -247,6 +247,31 @@ async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on
         .collect();
     docs.extend((0..2).map(|d| doc(&format!("q{d}"), "r1", &"x".repeat(70 * 1024))));
     input(&root, json!({"epoch":5,"content":[docs]}));
+    // The same batch must fail before staging or acknowledging any vectors.
+    let keywords = root.join("keywords.toml");
+    let text = crate::common::without_embedding(&std::fs::read_to_string(&worker).unwrap());
+    std::fs::write(
+        &keywords,
+        text.replace_exactly("dense-fixture", "keywords", 1),
+    )
+    .unwrap();
+    command(&keywords, &["writer", "namespace", "create"]);
+    let refused = worker_command(&keywords)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{}", report(&refused));
+    let failure: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(failure["error"], "namespace_has_no_vectors");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("[embedding]"));
+    assert!(
+        cursor_of(&keywords, SyncKind::Content)
+            .await
+            .cursor
+            .is_none()
+    );
+    assert!(envelopes(&keywords).await.is_empty());
+
     let output = super::hosts::worker_command(&worker)
         .args(["writer", "sync", "incremental", "--kind", "content"])
         .output()

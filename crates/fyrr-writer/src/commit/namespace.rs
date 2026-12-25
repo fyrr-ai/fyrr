@@ -55,10 +55,14 @@ async fn repeat_create(
     store: &dyn ObjectStore,
     root: &Path,
     head: &ServingHead,
-    settings: &NamespaceSettings,
+    mut settings: NamespaceSettings,
 ) -> Result<()> {
     let policy = crate::io::policy_in(config, store, root, head).await?;
-    if policy.settings == *settings {
+    // A 0.2 configuration could omit the table and still create a vector namespace.
+    if settings.embedding.is_none() {
+        settings.embedding.clone_from(&policy.settings.embedding);
+    }
+    if policy.settings == settings {
         Ok(())
     } else {
         Err(WriterError::NamespaceSettingsFixed)
@@ -84,7 +88,7 @@ pub(crate) async fn create_in(
     settings: NamespaceSettings,
 ) -> Result<()> {
     if let Some(head) = fyrr_storage::head_in(store, root).await? {
-        return repeat_create(config, store, root, &head, &settings).await;
+        return repeat_create(config, store, root, &head, settings).await;
     }
     match create_new(config, store, root, settings.clone()).await {
         // A concurrent creation won: judge its settings as a repeated one.
@@ -92,7 +96,7 @@ pub(crate) async fn create_in(
             let head = fyrr_storage::head_in(store, root)
                 .await?
                 .ok_or(WriterError::ImmutableObjectConflict)?;
-            repeat_create(config, store, root, &head, &settings).await
+            repeat_create(config, store, root, &head, settings).await
         }
         result => result,
     }
@@ -112,11 +116,8 @@ async fn create_new(
     // The dimension is chosen here and binds the namespace for good, and the
     // dense index cannot be built over any other. Stored settings that predate
     // this check are read as they are.
-    let profile = settings
-        .embedding
-        .as_ref()
-        .ok_or(WriterError::SettingsInvalid)?;
-    if !u64::from(profile.dimensions).is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
+    if !u64::from(settings.vector_dimensions())
+        .is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
         || takes_row_key(&settings)
     {
         return Err(WriterError::SettingsInvalid);
@@ -128,7 +129,12 @@ async fn create_new(
         row_acl_sequence: None,
         retired_sources: Default::default(),
         read_only: false,
-        schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
+        schema_version: if settings.embedding.is_none() {
+            <PolicyArtifact as fyrr_core::Contract>::VECTORLESS_VERSION
+                .ok_or(WriterError::SettingsInvalid)?
+        } else {
+            <PolicyArtifact as fyrr_core::Contract>::VERSION
+        },
         namespace: config.namespace.name.clone(),
         generation: 1,
         settings,

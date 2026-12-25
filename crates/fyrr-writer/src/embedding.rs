@@ -263,6 +263,9 @@ async fn open_local_cache(root: PathBuf) -> Result<LocalCache> {
 
 impl WriterEmbedding {
     pub(crate) async fn open(config: &Config, source: &str) -> Result<Self> {
+        if config.embedding.omitted {
+            return Self::open_shared(config, source, Arc::default(), Arc::default());
+        }
         let embedding = config.embedding.clone();
         let storage_uri = config.storage.uri.clone();
         let storage_endpoint = config.storage.endpoint.clone();
@@ -580,7 +583,7 @@ impl WriterEmbedding {
     }
 
     /// Verify the provider even when all documents are unchanged or cached.
-    /// Without one, every document brings its vector and there is nothing to verify.
+    /// Without one there is nothing to verify.
     pub(crate) async fn start(&mut self) -> Result<()> {
         if self.config.endpoint.is_empty() {
             return Ok(());

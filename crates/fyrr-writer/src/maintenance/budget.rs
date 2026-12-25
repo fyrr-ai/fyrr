@@ -232,7 +232,7 @@ pub(super) fn compaction_fits(config: &Config, Extent { rows, bytes, .. }: Exten
         .vectors
         .iter()
         .map(|(name, vector)| (name.as_str(), vector.dimensions))
-        .chain([("vector", config.embedding.dimensions)])
+        .chain((!config.embedding.omitted).then_some(("vector", config.embedding.dimensions)))
         .map(|(name, dimensions)| {
             let dimensions = dimensions as usize;
             step_cost(Work::Encode {
@@ -253,7 +253,7 @@ pub(super) fn max_dimensions(config: &Config) -> usize {
         .vectors
         .values()
         .map(|vector| vector.dimensions)
-        .chain([config.embedding.dimensions])
+        .chain((!config.embedding.omitted).then_some(config.embedding.dimensions))
         .max()
         .unwrap_or(1) as usize
 }

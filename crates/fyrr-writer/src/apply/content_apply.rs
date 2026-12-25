@@ -373,7 +373,7 @@ pub(crate) async fn content(
 
     let marker = |root: &str, state: &DocumentState| {
         marker_row(
-            config.embedding.dimensions,
+            config.embedding.vector_dimensions(),
             config.namespace.settings.dense_element,
             &envelope.source_id,
             root,

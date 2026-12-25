@@ -66,7 +66,7 @@ pub(super) async fn build_indexes(
         built.analyzer != wanted.analyzer || built.fts_positions != wanted.fts_positions
     });
     let start = std::time::Instant::now();
-    let count = if first {
+    let count = if first && !config.embedding.omitted {
         dataset.count_rows(None).await?
     } else {
         0
@@ -89,6 +89,9 @@ pub(super) async fn build_indexes(
     let mut built = Vec::new();
     let mut expected = std::collections::BTreeMap::new();
     for &(column, name, kind) in INDEXES {
+        if column == "vector" && config.embedding.omitted {
+            continue;
+        }
         if (name == "fts_idx" && !fts_changed) || (name != "fts_idx" && !first) {
             continue;
         }

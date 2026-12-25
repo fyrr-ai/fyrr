@@ -111,6 +111,7 @@ incremental = "row_error = 100\n"      # more keys of the `incremental` source
 incremental_type = "incremental-unordered"  # its provider (default `incremental-test`)
 reader = "concurrency = 1\n"   # more keys of `[reader]`
 nprobes = 1                   # vector partitions to probe, or "default" to omit the setting
+embedding = false              # omit the embedding table on every host
 reader_live = false            # disable live query embeddings (default true)
 mirror_max_bytes = 40000       # the reader's mirror budget (default 16 MiB)
 config = { all = "# fyrr-test-envelope-bytes = 16\n", commit = "" }  # prepended per host

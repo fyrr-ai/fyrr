@@ -61,8 +61,11 @@ pub(crate) const CONFIG_SCHEMA_VERSION: crate::SchemaVersion = crate::SchemaVers
 pub struct Config {
     pub namespace: NamespaceConfig,
     pub storage: StorageConfig,
-    /// Absent: no embedding provider, and every document carries its own vector.
-    #[serde(default)]
+    /// Omit for keyword search only. An explicit empty table uses caller-supplied vectors.
+    #[serde(
+        default = "EmbeddingConfig::absent",
+        skip_serializing_if = "EmbeddingConfig::is_absent"
+    )]
     pub embedding: EmbeddingConfig,
     #[serde(default)]
     pub identity: IdentityConfig,
@@ -401,6 +404,9 @@ impl fmt::Debug for StorageConfig {
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddingConfig {
+    /// Distinguish an omitted table from an explicit profile without an endpoint.
+    #[serde(skip)]
+    pub omitted: bool,
     /// Base URL of the OpenAI-compatible embeddings API. Empty: no provider,
     /// and a document without a vector is refused.
     #[serde(default)]
@@ -440,6 +446,7 @@ pub struct EmbeddingConfig {
 impl fmt::Debug for EmbeddingConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            omitted: _,
             endpoint,
             model,
             dimensions,
@@ -471,6 +478,7 @@ impl fmt::Debug for EmbeddingConfig {
 impl Default for EmbeddingConfig {
     fn default() -> Self {
         Self {
+            omitted: false,
             endpoint: String::new(),
             model: default_model(),
             dimensions: default_dimensions(),

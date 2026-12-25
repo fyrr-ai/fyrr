@@ -184,7 +184,7 @@ pub(crate) async fn write_permissions(
                 changed.push(root.clone());
             } else {
                 let marker = marker_row(
-                    config.embedding.dimensions,
+                    config.embedding.vector_dimensions(),
                     config.namespace.settings.dense_element,
                     source,
                     root,

@@ -195,7 +195,7 @@ pub(crate) async fn verify_publication(
                     if !records.insert(record.to_owned()) {
                         return Err(WriterError::DuplicateChangedRows);
                     }
-                    if !valid_vector(&batch, row, config.embedding.dimensions)? {
+                    if !valid_vector(&batch, row, config.embedding.vector_dimensions())? {
                         return Err(WriterError::ChangedRowsInvalid);
                     }
                     if seen.digest != digest {

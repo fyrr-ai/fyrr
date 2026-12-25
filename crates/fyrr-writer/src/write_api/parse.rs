@@ -81,6 +81,22 @@ pub(super) struct Payload {
     pub(super) too_many_conditions: bool,
 }
 
+impl Payload {
+    /// Before keyword-only namespaces, a first write could supply vectors
+    /// without declaring a profile. Its first row selects the default profile
+    /// and all rows must then carry valid vectors of that width.
+    pub(super) fn brings_vectors(&self) -> Result<bool, ApiError> {
+        #[derive(Deserialize)]
+        struct FirstRow {
+            vector: Option<serde::de::IgnoredAny>,
+        }
+        let Some(row) = self.upserts.0.first() else {
+            return Ok(false);
+        };
+        Ok(read::<FirstRow>(row)?.vector.is_some())
+    }
+}
+
 /// JSON text that `serde_json::Value` reads, checked without building the tree.
 pub(super) struct Raw(pub(super) Box<RawValue>);
 impl<'de> Deserialize<'de> for Raw {
@@ -701,15 +717,14 @@ impl Row {
         let vector = match read {
             None => value
                 .filter(|value| !value.is_null())
-                .map(|value| vector_in(value, config.embedding.dimensions, config)),
+                .map(|value| vector_in(value, config.embedding.vector_dimensions(), config)),
             Some(RowVector::Absent | RowVector::Null) => None,
             Some(RowVector::Numbers(vector)) => {
-                Some(valid(vector, config.embedding.dimensions, config))
+                Some(valid(vector, config.embedding.vector_dimensions(), config))
             }
             Some(RowVector::Invalid) => Some(Err(ApiError::VECTOR_INVALID)),
-            Some(RowVector::Other(value)) => {
-                (!value.is_null()).then(|| vector_in(value, config.embedding.dimensions, config))
-            }
+            Some(RowVector::Other(value)) => (!value.is_null())
+                .then(|| vector_in(value, config.embedding.vector_dimensions(), config)),
         };
         let text = attributes.remove(text_key).map(|value| match value {
             Value::String(text) if !text.is_empty() => Ok(text),
@@ -718,7 +733,11 @@ impl Row {
         Self {
             readers: readers.transpose(),
             text: text.transpose(),
-            vector: vector.transpose(),
+            vector: if config.embedding.omitted && vector.is_some() {
+                Err(WriterError::NamespaceHasNoVectors.into())
+            } else {
+                vector.transpose()
+            },
             named,
             attributes,
         }
@@ -826,7 +845,7 @@ fn patch_values(
     // need embedding, which a patch does not do.
     match (&text, &vector) {
         (None, Some(_)) => return Err(ApiError::VECTOR_NOT_PATCHABLE),
-        (Some(_), None) if config.embedding.endpoint.is_empty() => {
+        (Some(_), None) if !config.embedding.omitted && config.embedding.endpoint.is_empty() => {
             return Err(ApiError::EMBEDDING_NOT_CONFIGURED);
         }
         (Some(_), None) => return Err(ApiError::TEXT_NOT_PATCHABLE),
@@ -965,7 +984,7 @@ pub(super) fn checked(
         }
         // The row's own vector, or the provider's embedding of its text.
         let vector = row.vector?;
-        if vector.is_none() && config.embedding.endpoint.is_empty() {
+        if vector.is_none() && !config.embedding.omitted && config.embedding.endpoint.is_empty() {
             return Err(ApiError::EMBEDDING_NOT_CONFIGURED);
         }
         let named_row = row.named;

@@ -26,15 +26,7 @@ impl Namespace {
     #[must_use]
     pub fn new(process: Arc<Config>, name: &str, settings: Arc<NamespaceSettings>) -> Option<Self> {
         let rerank = reranker(process.namespace.rerank.as_ref(), settings.rerank.as_ref())?;
-        let embedding =
-            settings
-                .embedding
-                .as_ref()
-                .map_or_else(EmbeddingConfig::default, |profile| {
-                    let mut config = process.embedding.clone();
-                    config.take_profile(profile);
-                    config
-                });
+        let embedding = process.embedding.for_namespace(settings.embedding.as_ref());
         Some(Self {
             process,
             name: name.to_owned(),
@@ -98,6 +90,23 @@ impl From<Namespace> for Config {
 }
 
 impl EmbeddingConfig {
+    pub(super) fn absent() -> Self {
+        Self {
+            omitted: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_absent(&self) -> bool {
+        self.omitted
+    }
+
+    /// Width of the table column, or zero when it is absent. Prepared envelopes
+    /// retain the default profile for their existing identity check.
+    pub fn vector_dimensions(&self) -> u32 {
+        if self.omitted { 0 } else { self.dimensions }
+    }
+
     /// The identity a publication records of this profile.
     #[must_use]
     pub fn identity(&self) -> EmbeddingIdentity {
@@ -121,19 +130,24 @@ impl EmbeddingConfig {
         }
     }
 
-    /// The profile `identity` records in place of this one.
-    fn take_profile(&mut self, identity: &EmbeddingIdentity) {
+    fn for_namespace(&self, identity: Option<&EmbeddingIdentity>) -> Self {
+        let Some(identity) = identity else {
+            return Self::absent();
+        };
+        let mut config = self.clone();
+        config.omitted = false;
         let role = |role: &envelope::EmbeddingRole| EmbeddingRole {
             prefix: role.prefix.clone(),
             input_type: role.input_type.clone(),
         };
-        self.model.clone_from(&identity.model);
-        self.dimensions = identity.dimensions;
-        self.send_dimensions = identity.settings.send_dimensions;
-        self.roles = EmbeddingRoles {
+        config.model.clone_from(&identity.model);
+        config.dimensions = identity.dimensions;
+        config.send_dimensions = identity.settings.send_dimensions;
+        config.roles = EmbeddingRoles {
             document: role(&identity.settings.roles.document),
             query: role(&identity.settings.roles.query),
         };
+        config
     }
 }
 
@@ -169,7 +183,7 @@ impl Config {
     #[must_use]
     pub fn namespace_settings(&self) -> NamespaceSettings {
         NamespaceSettings {
-            embedding: Some(self.embedding.identity()),
+            embedding: (!self.embedding.omitted).then(|| self.embedding.identity()),
             rerank: self
                 .namespace
                 .rerank
@@ -183,15 +197,14 @@ impl Config {
     /// place of the defaults the file supplies for a new namespace. What stays
     /// is process configuration: the embedding endpoint, credentials, spend and
     /// timeouts, the reranker's endpoint, credential, spend and deadline, and
-    /// everything outside `[namespace]` and the embedding profile. Writer
-    /// commands require an embedding profile. Also returns `None` when
+    /// everything outside `[namespace]` and the embedding profile. Returns `None` when
     /// the namespace has a reranker and this configuration has no
     /// `[namespace.rerank]` to reach one with.
     #[must_use]
     pub fn with_settings(&self, settings: &NamespaceSettings) -> Option<Self> {
         let rerank = reranker(self.namespace.rerank.as_ref(), settings.rerank.as_ref())?;
         let mut config = self.clone();
-        config.embedding.take_profile(settings.embedding.as_ref()?);
+        config.embedding = self.embedding.for_namespace(settings.embedding.as_ref());
         config.namespace.settings.clone_from(&settings.namespace);
         config.namespace.rerank = rerank;
         Some(config)

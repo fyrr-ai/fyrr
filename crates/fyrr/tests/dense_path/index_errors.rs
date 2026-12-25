@@ -63,6 +63,9 @@ async fn a_namespace_keeps_its_own_settings_on_storage() {
 
     // Creating the namespace again repeats its settings; other ones are refused.
     super::hosts::command(&config, &["writer", "namespace", "create"]);
+    let legacy = root.join("legacy.toml");
+    std::fs::write(&legacy, crate::common::without_embedding(&text)).unwrap();
+    super::hosts::command(&legacy, &["writer", "namespace", "create"]);
     let output = super::hosts::host_command(&other)
         .args(["writer", "namespace", "create"])
         .output()

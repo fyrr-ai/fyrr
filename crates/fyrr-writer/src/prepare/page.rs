@@ -100,7 +100,7 @@ pub(super) async fn stage(
     }
     // Each change was judged once, when it was made: the texts it sends to embed
     // and the rows it writes follow that verdict.
-    let embedding_texts = section_texts(&changes);
+    let embedding_texts = section_texts(config, &changes);
     let mut embedded = cache.embed(&embedding_texts).await?.into_iter();
     let filled;
     let attributes = if config
@@ -187,7 +187,10 @@ struct RowColumns {
 }
 /// The texts of the sections without a vector of the upserts that are not
 /// quarantined, chunk by chunk: what [`stage`] embeds of the documents.
-fn section_texts(changes: &[ContentChange]) -> Vec<&str> {
+fn section_texts<'a>(config: &Config, changes: &'a [ContentChange]) -> Vec<&'a str> {
+    if config.embedding.omitted {
+        return Vec::new();
+    }
     changes
         .iter()
         .filter_map(|change| match change {
@@ -211,7 +214,7 @@ pub(crate) fn texts_to_embed<'a>(
     changes: &'a [ContentChange],
     attributes: &'a [(String, ArrayRef)],
 ) -> Result<Vec<Vec<&'a str>>> {
-    let mut calls = vec![section_texts(changes)];
+    let mut calls = vec![section_texts(config, changes)];
     for unfilled in unfilled(config, attributes)? {
         let strings = attributes[unfilled.from].1.as_any();
         let strings = strings.downcast_ref::<StringArray>();
@@ -621,11 +624,14 @@ impl RowColumns {
             };
             for (chunk_number, text) in crate::chunk::chunks(&section.text).into_iter().enumerate()
             {
-                let vector = section
-                    .vector
-                    .clone()
-                    .or_else(|| embedded.next())
-                    .ok_or(WriterError::EmbeddingBatchInvalid)?;
+                if !config.embedding.omitted {
+                    let vector = section
+                        .vector
+                        .clone()
+                        .or_else(|| embedded.next())
+                        .ok_or(WriterError::EmbeddingBatchInvalid)?;
+                    self.vectors.push(vector);
+                }
                 self.sources.push(source.id.clone());
                 self.roots.push(change.root_id.clone());
                 let record = format!("{}:{chunk_number}", section_ids[section_number]);
@@ -646,7 +652,6 @@ impl RowColumns {
                 } else {
                     Arc::clone(tokens)
                 });
-                self.vectors.push(vector);
                 self.texts.push(text.to_owned());
                 self.metadata.push(rows.metadata(
                     page,
@@ -688,11 +693,6 @@ impl RowColumns {
             return Ok(None);
         }
         let reader_array = string_lists(self.readers.iter().map(|tokens| &tokens[..]));
-        let vector_array = vector_column(
-            config.namespace.settings.dense_element,
-            config.embedding.dimensions,
-            self.vectors.iter().map(Vec::as_slice),
-        );
         let attribute_array = string_lists(self.attributes.iter().map(Vec::as_slice));
         // An API request brings its attribute columns; a connector's rows
         // take theirs from the metadata of their documents.
@@ -705,8 +705,16 @@ impl RowColumns {
             Arc::new(StringArray::from(self.records)),
             Arc::new(StringArray::from(self.revisions)),
             Arc::new(reader_array),
-            vector_array,
-            Arc::new(StringArray::from(self.texts)),
+        ];
+        if !config.embedding.omitted {
+            columns.push(vector_column(
+                config.namespace.settings.dense_element,
+                config.embedding.dimensions,
+                self.vectors.iter().map(Vec::as_slice),
+            ));
+        }
+        columns.extend([
+            Arc::new(StringArray::from(self.texts)) as ArrayRef,
             Arc::new(StringArray::from(self.metadata)),
             Arc::new(UInt64Array::from(self.record_orders)),
             Arc::new(LargeBinaryArray::from_iter(self.maps)),
@@ -716,10 +724,10 @@ impl RowColumns {
             Arc::new(StringArray::from(self.authors)),
             Arc::new(TimestampMicrosecondArray::from(self.updated).with_timezone("UTC")),
             Arc::new(attribute_array),
-        ];
+        ]);
         columns.extend(typed.iter().map(|(_, column)| column.clone()));
         let schema = schema_with(
-            config.embedding.dimensions,
+            config.embedding.vector_dimensions(),
             config.namespace.settings.dense_element,
             typed
                 .iter()

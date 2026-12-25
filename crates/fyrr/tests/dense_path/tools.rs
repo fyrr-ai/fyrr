@@ -1044,7 +1044,7 @@ async fn tools_fetch_refuses_unreadable_locator_index_on_storage() {
 /// A write-API namespace with token positions when `positions`. `a` holds
 /// `alpha beta` adjacent, `b` reversed, `c` and `e` apart, and `d` adjacent
 /// where the read key may not read it.
-async fn phrase_rows(positions: bool) -> (PathBuf, FixtureRoot, Writer) {
+async fn phrase_rows(positions: bool, vectors: bool) -> (PathBuf, FixtureRoot, Writer) {
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
     configure(&config, &address, "");
@@ -1056,7 +1056,12 @@ async fn phrase_rows(positions: bool) -> (PathBuf, FixtureRoot, Writer) {
         );
         std::fs::write(&config, text.replace_exactly("grp:allow", "usr:x", 1)).unwrap();
     }
-    embed(&root, &["alpha"]);
+    if vectors {
+        embed(&root, &["alpha"]);
+    } else {
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, crate::common::without_embedding(&text)).unwrap();
+    }
     let writer = Writer::start(&config, &root, address).await;
     let rows = [
         ("a", "alpha beta gamma", "usr:x"),
@@ -1069,7 +1074,11 @@ async fn phrase_rows(positions: bool) -> (PathBuf, FixtureRoot, Writer) {
         .iter()
         .enumerate()
         .map(|(n, (id, text, reader))| {
-            json!({"id": id, "text": text, "vector": vector(n, 1024), "readers": [reader]})
+            let mut row = json!({"id": id, "text": text, "readers": [reader]});
+            if vectors {
+                row["vector"] = json!(vector(n, 1024));
+            }
+            row
         })
         .collect();
     assert_eq!(
@@ -1082,7 +1091,7 @@ async fn phrase_rows(positions: bool) -> (PathBuf, FixtureRoot, Writer) {
 }
 
 async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
-    let (config, root, writer) = phrase_rows(positions).await;
+    let (config, root, writer) = phrase_rows(positions, true).await;
     let reader = Reader::start_http(&config, &root).await;
     (root, writer, reader)
 }
@@ -1115,14 +1124,20 @@ async fn change_policy(
         .unwrap();
 }
 
-/// Build the reader fixture from the same five rows and grants as the phrase
-/// tests. Lance drops the column and its index in a new version.
 #[tokio::test]
-#[ignore = "real reader executables on local storage; scripts/ci"]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn tools_vectorless_publication_on_storage() {
-    use fyrr_core::publication::PolicyArtifact;
-    use object_store::ObjectStoreExt;
-    let (config, root, writer) = phrase_rows(true).await;
+    let (config, root, writer) = phrase_rows(true, false).await;
+    let supplied = json!({"upserts":[{"id":"a","text":"alpha","vector":vector(0,1024)}]});
+    // A client supplying every vector can still create a separate vector namespace.
+    assert_eq!(
+        writer.post(WRITE_KEY, "with-vectors", &supplied).await.0,
+        200
+    );
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &supplied).await,
+        (400, json!({"error":"namespace_has_no_vectors"}))
+    );
     assert_eq!(
         writer
             .post(WRITE_KEY, "dense-fixture", &json!({"deletes":["e"]}))
@@ -1131,61 +1146,24 @@ async fn tools_vectorless_publication_on_storage() {
         200
     );
     drop(writer);
-    let mut text = std::fs::read_to_string(&config).unwrap();
-    text.replace_range(
-        text.find("[embedding]").unwrap()..text.find("[identity]").unwrap(),
-        "",
+    let maintained = super::hosts::host_command(&config)
+        .args(["writer", "maintain"])
+        .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
+        .output()
+        .unwrap();
+    assert!(maintained.status.success(), "{}", report(&maintained));
+    assert_eq!(
+        super::hosts::command(&config, &["writer", "verify"])["verified"],
+        true
     );
-    std::fs::write(&config, text).unwrap();
     let loaded = fyrr_core::config::load(&config).unwrap().config;
-    let (store, path) = fyrr_storage::namespace_store(&loaded).unwrap();
-    let (mut head, mut manifest) = super::hosts::publication(&config).await;
-    let mut dataset = lance::Dataset::open(&fyrr_storage::dataset_uri(&loaded))
+    let dataset = lance::Dataset::open(&fyrr_storage::dataset_uri(&loaded))
         .await
         .unwrap();
-    dataset.drop_columns(&["vector"]).await.unwrap();
     assert!(dataset.schema().field("vector").is_none());
-    let version = dataset.version().version;
-    let name = dataset.manifest_location().path.filename().unwrap();
-    let relative = format!("_versions/{name}");
-    let object = |key: &str| object_store::path::Path::from(format!("{path}/{key}"));
-    let bytes = store
-        .get(&object(&format!("dataset.lance/{relative}")))
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    manifest.files.push(fyrr_core::envelope::FileRef {
-        path: relative,
-        size_bytes: bytes.len() as u64,
-        digest: fyrr_core::pages::digest(&bytes),
-    });
-    manifest.lineage.transactions.truncate(1);
-    manifest.lineage.transactions[0].version = version;
-    manifest.lineage.base_version = version - 1;
-    manifest.lance_version = version;
-    manifest.indexes.retain(|i| i.name != "vector_idx");
-    let policy_path = object(&head.policy.object);
-    let mut policy: PolicyArtifact = fyrr_storage::read_contract(store.as_ref(), &policy_path)
-        .await
-        .unwrap();
-    policy.schema_version = fyrr_core::SchemaVersion::new(6, 0);
-    let embedding = policy.settings.embedding.take();
-    let policy_bytes = write_contract(&policy);
-    head.policy.digest = fyrr_core::limits::digest(&policy_bytes);
-    manifest.policy = head.policy.clone();
-    manifest.settings.embedding = None;
-    manifest.schema_version = fyrr_core::SchemaVersion::new(7, 0);
-    let content = head.content.as_mut().unwrap();
-    content.lance_version = version;
-    for (key, bytes) in [
-        (policy_path, policy_bytes),
-        (object(&content.manifest), write_contract(&manifest)),
-        (object("head.json"), write_contract(&head)),
-    ] {
-        store.put(&key, bytes.into()).await.unwrap();
-    }
+    let (_, manifest) = super::hosts::publication(&config).await;
+    assert!(manifest.indexes.iter().all(|i| i.name != "vector_idx"));
+    assert_eq!(manifest.schema_version, fyrr_core::SchemaVersion::new(7, 0));
 
     let cli = super::hosts::command(&config, &["reader", "search", "alpha"]);
     assert_eq!(cli["metadata"]["degraded"], json!([]));
@@ -1289,7 +1267,7 @@ async fn tools_vectorless_publication_on_storage() {
     // A later policy cannot add vectors to this live publication.
     change_policy(&config, |policy| {
         policy.schema_version = fyrr_core::SchemaVersion::new(5, 0);
-        policy.settings.embedding = embedding;
+        policy.settings.embedding = Some(fyrr_core::config::EmbeddingConfig::default().identity());
     })
     .await;
     let denied = (503, json!({"error":"authorization_unavailable"}));

@@ -152,6 +152,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("head_unrecoverable", false),
         ("verification_failed", false),
         ("version_cleanup_failed", false),
+        ("namespace_has_no_vectors", false),
         ("embedding_configuration_invalid", false),
         ("embedding_spend_limit_required", false),
         ("embedding_spend_configuration_invalid", false),

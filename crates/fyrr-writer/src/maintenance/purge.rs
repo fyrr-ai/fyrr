@@ -198,7 +198,7 @@ pub(super) async fn purged(
             let mut state = entry.state.ok_or(WriterError::ChangedRowsInvalid)?;
             state.content_purged = true;
             let marker = apply::marker_row(
-                config.embedding.dimensions,
+                config.embedding.vector_dimensions(),
                 config.namespace.settings.dense_element,
                 &source.id,
                 root,
