@@ -144,6 +144,69 @@ def test_a_failed_walk_retries_the_parent_and_its_unlisted_children(
     assert list(index.sync()) == ["parent", "child"]
 
 
+@pytest.mark.parametrize(
+    "missing",
+    [
+        f"blocks/{ident('unchanged/toggle')}/children",
+        f"pages/{ident('child')}",
+        f"blocks/{ident('child')}/children",
+        f"blocks/{ident('unchanged/toggle')}",
+        f"databases/{ident('tasks')}",
+        f"data_sources/{ident('tasks#0')}/query",
+    ],
+)
+def test_a_missing_branch_keeps_its_edited_ancestor_for_retry(
+    notion: FakeNotion, index: Index, missing: str
+) -> None:
+    notion.page("plan", "root", blocks=_note("Plan."))
+    notion.page("unchanged", "plan", blocks=[block("toggle", "Open", name="toggle")])
+    notion.page("child", "unchanged", under="toggle", blocks=_note("Child."))
+    notion.database("tasks", "child")
+    notion.row("inner", "tasks", title="Old")
+    index.sync()
+    cursor = index.cursor
+    # Only the edit to plan leads to the changed row. The walk skips the
+    # missing branch before an unrelated page fails the run.
+    notion.hidden.update(map(ident, ("root", "unchanged", "child", "inner")))
+    notion.page("later", "root", blocks=_note("Later."))
+    notion.row("inner", "tasks", title="Edited")
+    notion.page("plan", blocks=_note("Edited plan."))
+    notion.page("done", "root", blocks=_note("Done."))
+    notion.fail(lambda url, _: url == f"/v1/{missing}", 404, "object_not_found")
+    path = f"/v1/blocks/{ident('later')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert index.cursor == cursor
+    partial = list(index.batches[-1])
+    retry = index.sync()
+    assert sorted(retry) == ["inner", "later", "plan"]
+    assert "Edited" in text(retry["inner"])
+    assert partial == ["done"]
+
+
+def test_a_cached_missing_database_keeps_its_parent_for_retry(
+    notion: FakeNotion, index: Index
+) -> None:
+    notion.page("plan", "root", blocks=_note("Plan."))
+    notion.database("tasks", "plan")
+    notion.row("inner", "tasks", title="Old")
+    index.sync()
+    notion.hidden.update(map(ident, ("root", "inner")))
+    notion.page("later", "root", blocks=_note("Later."))
+    notion.row("inner", "tasks", title="Edited")
+    notion.page("plan", blocks=_note("Edited plan."))
+    # Search checks the new row's parent before the walk from plan uses it.
+    notion.row("probe", "tasks", title="Probe")
+    database = f"/v1/databases/{ident('tasks')}"
+    notion.fail(lambda url, _: url == database, 404, "object_not_found")
+    path = f"/v1/blocks/{ident('later')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert sorted(index.sync()) == ["inner", "later", "plan", "probe"]
+
+
 def test_a_failed_database_only_holds_back_its_ancestors(notion: FakeNotion, index: Index) -> None:
     notion.page("root", blocks=_note("Root."))
     notion.page("plan", "root", blocks=_note("Plan."))

@@ -113,13 +113,17 @@ class Tree:
         #: The root pages that exist and are not trashed.
         self.roots: frozenset[str] = frozenset()
         self._parents: dict[str, tuple[str, str] | None] = {}
+        #: A cached 404 differs from a known parent outside the roots.
+        self._missing_parents: set[str] = set()
         self.ancestors: set[str] = set()
         #: The pages and databases beneath a synced original that only a copy of it,
         #: shown before it on the same page, reached: the walk passes them by as
         #: seen. By ID, in the order they were met.
         self.copied: dict[str, Ref] = {}
-        #: Parents with deferred children or missing nested lists until a complete render.
-        self.copying: set[str] = set()
+        #: Parents with deferred or missing children until a complete render.
+        self.incomplete: set[str] = set()
+        #: A missing lookup can end a branch without yielding another visit.
+        self.on_missing: Callable[[], None] = lambda: None
         #: The pages read for `copied`.
         self.shown: set[str] = set()
         self._nodes = 0
@@ -136,6 +140,7 @@ class Tree:
         except ApiError as error:
             if not error.missing:
                 raise
+            self.on_missing()
             return None
         if page.get("object") != "page" or ident(page.get("id")) != page_id:
             raise ValueError("notion_response_invalid")
@@ -151,7 +156,7 @@ class Tree:
         order. A nested block list that is gone is left out; the page's own
         list, and any other failure, raises."""
         # A missing nested list can hide both text and child pages.
-        can_clear_copy = text is not None
+        complete = text is not None
         children: list[Ref] = []
         seen = {page_id}
         #: What a synced copy on this page showed, by the original it shows.
@@ -165,9 +170,8 @@ class Tree:
             except ApiError as error:
                 if len(levels) == 1 or not error.missing:
                     raise
-                can_clear_copy = False
-                if text is not None:
-                    self.copying.add(page_id)
+                complete = False
+                self.incomplete.add(page_id)
                 block = None
             if block is None:
                 levels.pop()
@@ -195,8 +199,8 @@ class Tree:
                 # The original, after a copy showed its blocks: they are seen.
                 for ref in shown.pop(block_id, ()):
                     self.copied.setdefault(ref.id, ref)
-                    self.copying.add(page_id)
-                    can_clear_copy = False
+                    self.incomplete.add(page_id)
+                    complete = False
             if text is not None:
                 text.block(indent, block)
             if block.get("has_children") is True:
@@ -212,8 +216,8 @@ class Tree:
                     inner = _original(source) if copy else origin
                     nested = self._blocks(block_id)
                     levels.append((nested, indent + (kind in NESTING), owns, inner))
-        if can_clear_copy:
-            self.copying.discard(page_id)
+        if complete:
+            self.incomplete.discard(page_id)
         return children
 
     def _row(self, row: Mapping[str, Any], at: datetime) -> Ref | None:
@@ -232,6 +236,7 @@ class Tree:
             except ApiError as error:
                 if not error.missing:
                     raise
+                self.on_missing()
                 return None
         if trashed(row):
             return None
@@ -249,6 +254,7 @@ class Tree:
         except ApiError as error:
             if not error.missing:
                 raise
+            self.on_missing()
             return
         if database.get("object") != "database" or ident(database.get("id")) != database_id:
             raise ValueError("notion_response_invalid")
@@ -271,15 +277,19 @@ class Tree:
             except ApiError as error:
                 if not error.missing:
                     raise
+                self.on_missing()
 
     def learn(self, page: Mapping[str, Any]) -> None:
         """Take a page's parent from its current resource: it is newer than
         what an earlier look at that page gave."""
-        self._parents[ident(page.get("id"))] = _parent(page)
+        node = ident(page.get("id"))
+        self._missing_parents.discard(node)
+        self._parents[node] = _parent(page)
 
     def refresh(self) -> None:
         """Catch-up/negative checks must not reuse a pre-move parent chain."""
         self._parents.clear()
+        self._missing_parents.clear()
 
     def scope(self, ref: Ref) -> str | None:
         """Validate the fetched parent against the one that queued the page."""
@@ -305,9 +315,13 @@ class Tree:
                 except ApiError as error:
                     if not error.missing and (error.transient or error.status != 403):
                         raise
+                    if error.missing:
+                        self._missing_parents.add(node)
                     self._parents[node] = None
             parent = self._parents[node]
             if parent is None:
+                if node in self._missing_parents:
+                    self.on_missing()
                 return None
             endpoint, node = parent
         return None

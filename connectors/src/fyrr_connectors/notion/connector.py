@@ -245,6 +245,7 @@ class Notion(SyncedSnapshot[Settings, Scope]):
         except ApiError as error:
             if error.missing:
                 # It vanished since it was read; the full-ID listing judges that.
+                self._tree.incomplete.add(ref.id)
                 return None, []
             if not error.refused:
                 raise
@@ -306,6 +307,7 @@ class Notion(SyncedSnapshot[Settings, Scope]):
         # skip the page and its children. Only hand over finished subtrees.
         unfinished: list[str] = []
         deferred: set[str] = set()
+        self._tree.on_missing = lambda: deferred.update(unfinished)
         try:
             for batch in self._content(state, cursor, batcher, unfinished, deferred):
                 resume = batch.cursor
@@ -384,9 +386,9 @@ class Notion(SyncedSnapshot[Settings, Scope]):
                             unfinished.append(ref.id)
                         if change is not None:
                             yield from hand(change)
-                        # A synced copy can leave children for the end of the run.
+                        # A synced copy or a missing block list can leave children unread.
                         # Mark their path after hand, which can flush the previous batch.
-                        if ref.id in self._tree.copying:
+                        if ref.id in self._tree.incomplete:
                             deferred.update(unfinished, [ref.id])
                     state.path = list(visit.path[:PATH_LEVELS])
                     state.since = earlier(self._unsettled, state.since)
@@ -441,7 +443,7 @@ class Notion(SyncedSnapshot[Settings, Scope]):
                 change, children = self._examine(ref, root or "", descend=False)
                 if change is not None:
                     yield from hand(change)
-                if page_id in self._tree.copying:
+                if page_id in self._tree.incomplete:
                     deferred.add(page_id)
                 queued = [(child.kind, child.id) for child in children]
                 if queued:
