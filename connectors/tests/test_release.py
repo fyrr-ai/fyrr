@@ -7,11 +7,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import textwrap
+import venv
 import zipfile
+from functools import partial
+from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 
 import pytest
+from fake_http import Serving
 
 WORKFLOW = Path(__file__).parents[2] / ".github/workflows/release.yml"
 STEP = WORKFLOW.read_text().split("      - name: Publish the release and images\n", 1)[1]
@@ -143,6 +148,12 @@ def test_release_retry_finishes_before_publication(tmp_path, failure):
 
 
 REPO = Path(__file__).parents[2]
+
+
+def cli_wheel(platform):
+    return f"fyrr-1.2.3-py3-none-manylinux_2_34_{platform.removeprefix('linux-')}.whl"
+
+
 EXTENSION = "fyrr-spec-kit-1.2.3.zip"
 PACKAGES = {
     EXTENSION,
@@ -191,7 +202,20 @@ if [[ -e "$FAKE_ROOT/mv-killed" && "$1" == -T && "$3" == */release ]]; then
 fi
 PATH="${PATH#*:}" exec mv "$@"
 """
-PROGRAM = '#include <stdio.h>\nint main(void) { puts("fyrr 0.0.0 (%s)"); return 0; }\n'
+PROGRAM = """
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "mcp")) {
+        puts(getenv("VIRTUAL_ENV"));
+        puts(argv[2]);
+    } else {
+        puts("fyrr 1.2.3 (%s)");
+    }
+    return 0;
+}
+"""
 
 
 @pytest.fixture
@@ -215,9 +239,14 @@ def release_root(tmp_path):
     ):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(name)
-    for path in ("extensions/spec-kit", "plugins/fyrr/skills"):
+    for path in ("extensions/spec-kit", "plugins/fyrr/skills", "packaging/pypi"):
         shutil.copytree(REPO / path, root / path, symlinks=True)
-    (root / "connectors").mkdir()
+    (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
+    (root / "connectors/.venv/bin").mkdir(parents=True)
+    (root / "connectors/.venv/bin/python").symlink_to(sys.executable)
+    (root / "connectors/pyproject.toml").write_text(
+        '[project]\nversion = "0.0.0"\nrequires-python = ">=3.11"\n'
+    )
     (root / "clients/python").mkdir(parents=True)
     (root / "clients/typescript/src").mkdir(parents=True)
     for name in ("package.json", "package-lock.json", "tsconfig.json", "LICENSE", "README.md"):
@@ -290,6 +319,27 @@ def test_release_rebuild_keeps_the_last_complete_bundle(release_root, tmp_path):
         "SHA256SUMS",
     } <= set(before)
 
+    wheel = cli_wheel(f"linux-{os.uname().machine}")
+    assert f"cli_wheel {wheel}" in manifest.splitlines()
+    assert wheel.encode() in before["SHA256SUMS"]
+    with zipfile.ZipFile(bundle / wheel) as archive:
+        assert archive.read("fyrr/fyrr") == (binaries / "fyrr").read_bytes()
+        metadata = archive.read("fyrr-1.2.3.dist-info/METADATA")
+        assert b"Requires-Dist: fyrr-connectors==0.0.0\n" in metadata
+        assert b"Description-Content-Type: text/markdown\n" in metadata
+    env = tmp_path / "tool"
+    venv.create(env)
+    subprocess.run(
+        ["uv", "pip", "install", "--offline", "--no-deps", "--python", env, bundle / wheel],
+        check=True,
+    )
+    installed = subprocess.check_output(
+        [env / "bin/fyrr", "mcp", "mé poznámky"],
+        env=dict(os.environ, VIRTUAL_ENV="/unrelated"),
+        text=True,
+    )
+    assert installed.splitlines() == [str(env), "mé poznámky"]
+
     with zipfile.ZipFile(bundle / EXTENSION) as archive:
         command = "commands/speckit.fyrr.decisions.md"
         assert sorted(archive.namelist()) == ["LICENSE", "NOTICE", command, "extension.yml"]
@@ -306,7 +356,9 @@ def test_release_rebuild_keeps_the_last_complete_bundle(release_root, tmp_path):
     other = tmp_path / "other"
     skipped = release(root, tools, binaries, other, "--no-images", "--no-packages")
     assert skipped.returncode == 0, skipped.stderr
-    assert PACKAGES.isdisjoint(verified(other / "fyrr-1.2.3"))
+    other_files = verified(other / "fyrr-1.2.3")
+    assert PACKAGES.isdisjoint(other_files)
+    assert other_files[wheel] == before[wheel]
 
     # An early failure (preflight) and a late one (packaging, after the binaries
     # are staged) leave the previous bundle and nothing else.
@@ -427,12 +479,14 @@ def test_a_run_after_a_killed_swap_restores_the_previous_bundle(release_root, tm
     assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
 
 
-def platform_bundle(directory, platform, payload, *, packages=None):
+def platform_bundle(directory, platform, payload, *, packages=None, wheel=True):
     """A platform directory as scripts/release writes it, reduced to what the combiner reads."""
     directory.mkdir(parents=True)
-    (directory / "manifest.txt").write_text(
-        f"fyrr 1.2.3\ncommit 0123456789ab\nplatform {platform}\n"
-    )
+    manifest = f"fyrr 1.2.3\ncommit 0123456789ab\nplatform {platform}\n"
+    if wheel:
+        manifest += f"cli_wheel {cli_wheel(platform)}\n"
+        (directory / cli_wheel(platform)).write_text(payload)
+    (directory / "manifest.txt").write_text(manifest)
     (directory / f"fyrr-1.2.3-{platform}").write_text(payload)
     (directory / "LICENSE").write_text("license")
     if packages is None:
@@ -470,7 +524,21 @@ def test_failed_combine_swap_keeps_the_previous_bundle(release_root, tmp_path):
         assert before[name] == b"linux-x86_64 first"
         assert name.encode() in before["SHA256SUMS"] and name.encode() in before["manifest.txt"]
     check_extension_checksum(before)
+    for platform in PLATFORMS:
+        wheel = cli_wheel(platform)
+        assert before[wheel] == f"{platform} first".encode()
+        assert wheel.encode() in before["SHA256SUMS"]
     primary, secondary = inputs["second"]
+    incomplete = platform_bundle(tmp_path / "no-wheel", "linux-aarch64", "arm", wheel=False)
+    missing = combine(root, tools, out, [primary, incomplete])
+    assert missing.returncode != 0 and "aarch64" in missing.stderr
+    unsigned = platform_bundle(tmp_path / "unsigned", "linux-aarch64", "arm")
+    sums = unsigned / "SHA256SUMS"
+    sums.write_text(
+        "".join(line for line in sums.read_text().splitlines(True) if ".whl" not in line)
+    )
+    missing = combine(root, tools, out, [primary, unsigned])
+    assert missing.returncode != 0 and "checksums" in missing.stderr
     extra = platform_bundle(tmp_path / "extra", "linux-aarch64", "zip", packages={EXTENSION})
     duplicate = combine(root, tools, out, [primary, extra])
     assert duplicate.returncode != 0 and "duplicate package" in duplicate.stderr
@@ -530,8 +598,54 @@ def test_a_combine_after_a_killed_swap_restores_the_previous_bundle(release_root
     assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
 
 
+def test_cli_smoke_resolves_pyarrow_with_an_empty_cache(release_root, tmp_path):
+    root, tools, binaries = release_root
+    built = release(root, tools, binaries, root / "dist", "--no-images", "--no-packages")
+    assert built.returncode == 0, built.stderr
+    (root / "connectors/.python-version").write_text(sys.executable)
+    # The CLI and SDK are local. Only the loopback package index provides PyArrow.
+    index = tmp_path / "index"
+    (index / "pyarrow").mkdir(parents=True)
+    for directory, name, version, requires in (
+        (root / "dist/fyrr-1.2.3", "fyrr_connectors", "0.0.0", "Requires-Dist: pyarrow>=17,<100"),
+        (index / "pyarrow", "pyarrow", "17.0.0", ""),
+    ):
+        info = f"{name}-{version}.dist-info"
+        with zipfile.ZipFile(directory / f"{name}-{version}-py3-none-any.whl", "w") as wheel:
+            wheel.writestr(
+                f"{info}/METADATA",
+                f"Metadata-Version: 2.3\nName: {name}\nVersion: {version}\n{requires}\n",
+            )
+            wheel.writestr(
+                f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+            )
+            wheel.writestr(f"{info}/RECORD", "")
+
+    step = WORKFLOW.read_text().split("      - name: Run the CLI wheel with the release SDK\n")[1]
+    command = textwrap.dedent(step.split("        run: |\n")[1].split("\n      - name:")[0])
+    with Serving(partial(SimpleHTTPRequestHandler, directory=index)) as registry:
+        result = subprocess.run(
+            ["bash", "-ec", command],
+            cwd=root,
+            env=dict(
+                PATH=os.environ["PATH"],
+                HOME=str(tmp_path),
+                VERSION="1.2.3",
+                UV_CACHE_DIR=str(tmp_path / "cache"),
+                UV_DEFAULT_INDEX=registry.endpoint,
+            ),
+            capture_output=True,
+            text=True,
+        )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "fyrr 1.2.3 (full build)"
+
+
 def test_registry_retry_uses_the_verified_release_files(tmp_path):
-    packages = platform_bundle(tmp_path / "packages", "linux-x86_64", "release bytes")
+    wheels = [cli_wheel(platform) for platform in PLATFORMS]
+    packages = platform_bundle(
+        tmp_path / "packages", "linux-x86_64", "release bytes", packages=PACKAGES.union(wheels)
+    )
     for project in ("connectors", "clients/python", "clients/typescript"):
         directory = tmp_path / project
         directory.mkdir(parents=True)
@@ -543,25 +657,36 @@ def test_registry_retry_uses_the_verified_release_files(tmp_path):
 set -euo pipefail
 curl() { printf '%s' "$STATUS"; }
 npm() { echo "npm $*"; }
-uv() { echo "uv $*"; }
+uv() { echo "uv $*"; [[ "$STATUS" != 500 ]]; }
 """
 
     def run(project, status=404):
         return subprocess.run(
             ["bash", "-c", boundaries + publish],
             cwd=tmp_path,
-            env=dict(os.environ, PACKAGE=project, STATUS=str(status)),
+            env=dict(os.environ, PACKAGE=project, STATUS=str(status), TAG="v1.2.3"),
             capture_output=True,
             text=True,
         )
 
-    for project, name in (("connectors", "fyrr_connectors"), ("clients/python", "fyrr_client")):
-        result = run(project)
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == (
-            "uv publish --trusted-publishing always --check-url https://pypi.org/simple "
-            f"{name}-0.0.0.tar.gz {name}-0.0.0-py3-none-any.whl"
-        )
+    publish_cmd = "uv publish --trusted-publishing always --check-url https://pypi.org/simple "
+    client = run("clients/python")
+    assert client.returncode == 0, client.stderr
+    assert (
+        client.stdout.strip()
+        == publish_cmd + "fyrr_client-0.0.0.tar.gz fyrr_client-0.0.0-py3-none-any.whl"
+    )
+
+    sdk = publish_cmd + "fyrr_connectors-0.0.0.tar.gz fyrr_connectors-0.0.0-py3-none-any.whl"
+    result = run("connectors")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [sdk, publish_cmd + " ".join(wheels)]
+    failed = run("connectors", 500)
+    assert failed.returncode != 0 and failed.stdout.splitlines() == [sdk]
+    (packages / wheels[1]).write_text("changed after release")
+    corrupt = run("connectors")
+    assert corrupt.returncode != 0 and "Checksum mismatch" in corrupt.stderr
+    assert "uv publish" not in corrupt.stdout
 
     project = "clients/typescript"
     tarball = packages / "fyrr-client-0.0.0.tgz"

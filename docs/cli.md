@@ -65,8 +65,15 @@ are explained in [How fyrr works](architecture.md#terms).
 
 ## `fyrr mcp`
 
-**Needs v0.3.0.** Give your MCP client the full `fyrr` binary and the arguments
-`mcp` and the path to your folder. The binary needs the matching
+**Needs v0.3.0.** On Linux or in WSL2, run `uvx fyrr mcp FOLDER` without
+Docker. Use an absolute folder path in your MCP client configuration.
+
+```json
+{ "command": "uvx", "args": ["fyrr", "mcp", "/home/me/notes"] }
+```
+
+On first use, [uvx downloads the CLI and its connectors](deployment.md#run-a-folder-with-uvx).
+If you already have the full binary, run `fyrr mcp FOLDER` with the matching
 `fyrr-connectors` wheel in its Python environment. The full image includes it.
 
 | Command | Effect |

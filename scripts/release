@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assembles versioned release artifacts locally, from the same steps the
 # repository already uses: the pinned release builds of both binaries,
-# the clients, connector SDK and Spec Kit extension, and the two images as
+# the CLI wheel, clients, connector SDK, Spec Kit extension and two images as
 # scripts/images builds and tests them. This script uploads, pushes and tags
 # nothing; on a `v*` tag, .github/workflows/release.yml runs CI and then
 # publishes this script's output.
@@ -23,7 +23,7 @@
 #                    on the host still requires the pinned mbx
 #
 # Output: DIR/fyrr-V/ with LICENSE and NOTICE, the full and reader-only
-# binaries, the clients, SDK and Spec Kit ZIP, schemas and MCP fixtures (with
+# binaries, CLI wheel, clients, SDK and Spec Kit ZIP, schemas and MCP fixtures (with
 # LICENSE and NOTICE), the OpenAPI description (fyrr-openapi-V.json), the image
 # archives, manifest.txt and SHA256SUMS. The new directory is assembled and
 # verified beside the old one and replaces it only when complete, so a failed
@@ -178,6 +178,9 @@ if grep -qi 'libpython' <<<"$full_runtime"; then die "the full binary needs libp
 env -i "$DIR/fyrr-$VERSION-$PLATFORM" --version | grep -q 'full build' || die "the full binary does not report the full build"
 "$DIR/fyrr-reader-$VERSION-$PLATFORM" --version | grep -q 'reader-only build' || die "the reader binary does not report the reader-only build"
 
+# The CLI wheel follows the workspace version, even for a local git-describe bundle.
+connectors/.venv/bin/python packaging/pypi/build_wheel.py "$BINARIES/fyrr" "$DIR" "$GLIBC_MAX"
+
 # --- platform-independent packages ------------------------------------------
 if ((PACKAGES)); then
   log "building the clients, connector SDK and Spec Kit extension"
@@ -244,6 +247,7 @@ fi
   echo "$reader_runtime"
   echo "built_at $(date -u +%FT%TZ)"
   echo "rustc $(rustc --version)"
+  echo "cli_wheel $(basename "$DIR"/fyrr-*.whl)"
   if ((PACKAGES)); then
     echo "sdk $(basename "$DIR"/fyrr_connectors-*.whl)"
     (cd "$DIR" && printf 'sha256 ' && sha256sum "fyrr-spec-kit-$VERSION.zip")
