@@ -1,10 +1,16 @@
 """Anonymous page snapshots through the installed Web provider."""
 
+import gzip
+import socket
+import time
 from dataclasses import asdict
 from itertools import product
+from urllib.parse import quote
 
 import pytest
-from fake_http import Answer, JsonHandler, Serving
+import requests
+import urllib3
+from fake_http import Answer, JsonHandler, Serving, json_response
 
 from fyrr_connectors import SDK_VERSION, ConfigError, runtime, testkit
 from fyrr_connectors.web.config import Scope, Settings
@@ -18,6 +24,8 @@ def _serve(replies, calls):
                 (self.path, self.headers["User-Agent"], any(h in self.headers for h in auth))
             )
             reply = replies.get(self.path, (404, b"", {}))
+            if callable(reply):
+                reply = reply(self.headers)
             status, body, headers = reply.pop(0) if isinstance(reply, list) else reply
             self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
@@ -90,11 +98,11 @@ def test_selected_pages(site, monkeypatch):
     assert first["sections"][0]["text"] == "Čas & 東京\n\nÚvod\n🦊 A&B\nEnd"
     assert second["metadata"]["source_uri"] == origin + path
     assert second["sections"][0]["text"] == "/docs/čas/\n\nNotes"
-    assert calls == [(p, f"FyrrBot/{SDK_VERSION}", False) for p in ("/", path)]
+    assert calls == [(p, f"FyrrBot/{SDK_VERSION}", False) for p in ("/robots.txt", "/", path)]
 
 
 def test_robots_exclude_pages_from_content_and_listing(site):
-    run, replies, _, _ = site
+    run, replies, _, origin = site
     html = {"Content-Type": "text/html"}
     replies["/a"] = (200, b"private", {**html, "X-Robots-Tag": "index, FyrrBot: NoIndex"})
     replies["/b"] = (200, b'private<meta name="ROBOTS" content="none">', html)
@@ -103,13 +111,194 @@ def test_robots_exclude_pages_from_content_and_listing(site):
     replies["/e"] = (200, b"private", {**html, "x-robots-tag": "max-snippet: 0"})
     replies["/f"] = (200, b'<meta name="robots" content="noarchive">private', html)
     paths = list(replies)
+    replies["/robots.txt"] = (301, b"", {"Location": "/rules"})
+    replies["/rules"] = (200, b"# caf\xe9\nUser-agent: *\nDisallow: /blocked", {})
+    paths.append("/blocked")
     (change,) = run(*paths).documents[0]["body"]["changes"]
     assert change["root_id"] == "web:/d"
     listing = run(*paths, kind="reconcile").documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == ["web:/d"]
+    entries = "".join(f"<url><loc>{origin}{path}</loc></url>" for path in ("/d", "/blocked"))
+    replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
+    source = _source(origin, {"sitemap": "/map", "prefixes": ["/d", "/blocked"]}, {})
+    assert next(source.listing(None)).root_ids == ["web:/d"]
 
 
-def test_invalid_page_aborts_listing(site):
+def test_robots_rules(site):
+    run, replies, calls, _ = site
+    for rules, denied in [
+        ("User-agent: bot\nAllow: /\nUser-agent: *\nDisallow: /private/", "/private/x"),
+        ("User-agent: *\nAllow: /\nDisallow: /private/", "/private/x"),
+        ("User-agent: *\nDisallow: /*/private/", "/r/private/x"),
+        ("User-agent: *\nDisallow: /private*", "/private-page"),
+        ("User-agent: *\nAllow: /a\nDisallow: /a*", "/abc"),
+        ("User-agent: *\nDisallow: /ok\nAllow: /ok*\nDisallow: /x", "/x"),
+        ("User-agent: *\nDisallow: /*.php$", "/index.php"),
+        ("User-agent: FyrrBot\nDisallow: /x\nUser-agent: FYRRBOT\nDisallow: /y", "/y"),
+        ("User-agent: *\n\nDisallow: /private/", "/private/x"),
+        ("User-agent: *\nDisallow: /\nAllow: /ok.php/doc", "/other"),
+        ("User-agent: *\nDisallow: /ok\nAllow: /ok\nDisallow: /x", "/x"),
+        ("User-agent: *\nDisallow: /\nUser-agent: FyrrBot\nDisallow: /x", "/x"),
+    ]:
+        replies["/robots.txt"] = 200, rules.encode(), {}
+        replies["/ok.php/doc"] = 200, b"public", {"Content-Type": "text/html"}
+        calls.clear()
+        run(denied, "/ok.php/doc")
+        assert [p for p, _, _ in calls] == ["/robots.txt", "/ok.php/doc"], rules
+
+
+def test_sitemap_paths(site):
+    _, replies, calls, origin = site
+    names = (
+        "cafe\u0301",
+        "हिन्दी",
+        "मुंबई",
+        "العَرَبِيَّة",
+        "ตัวอย่าง",
+        "ภาษาไทยนี้",
+        "c++",
+        "a+b",
+        "a%2Bb",
+        "a%2Fb%3F%23%26%3D",
+        "Foo_(bar)",
+        "a:b",
+        "a,b",
+        "@scope",
+        "it's",
+        "ê",
+    )
+    urls = [origin + "/docs/" + name for name in ("old", "cafe%CC%81", *names[1:-1])]
+    urls.append("https://other.example/caf%E9")
+    urls.extend(origin + "/docs/" + x for x in ("%5c", "%25", "%00", "%2e%2e/x", "..%2Fx"))
+    urls.extend(origin + "/docs/" + x for x in ("a%2bb", "%61+b"))
+    entries = "".join(f"<url><loc>{url}</loc></url>" for url in urls)
+    replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
+    replies["/docs/old"] = 302, b"", {"Location": "/docs/ê".encode().decode("latin1")}
+    for name in names:
+        replies["/docs/" + quote(name, safe="%:@!$&'()*+,;=")] = (
+            200,
+            b"page",
+            {"Content-Type": "text/html"},
+        )
+    source = _source(origin, {"sitemap": "/map", "prefixes": ["/docs/"]}, {})
+    rows = next(source.content(None)).changes.to_pylist()
+    assert {row["root_id"] for row in rows} == {"web:/docs/" + name for name in names}
+    assert {row["source_uri"] for row in rows} == {
+        origin + p for p in replies if p not in ("/map", "/docs/old")
+    }
+    assert {p for p, _, _ in calls} == {"/robots.txt", *replies}
+
+
+def test_sitemap_refresh(site, monkeypatch):
+    _, replies, calls, origin = site
+    scope = {"sitemap": "/map", "prefixes": ["/docs/"]}
+    changed = "Wed, 21 Oct 2015 07:28:00 GMT"
+    html = {"Content-Type": "text/html"}
+    replies["/docs/dated"] = 200, b"dated", html
+    downloads = []
+
+    def conditional(field, header, value):
+        def answer(headers):
+            if headers.get(field) == value:
+                return 304, b"", {}
+            downloads.append(field)
+            return 200, b"page", {**html, header: value}
+
+        return answer
+
+    replies["/docs/date"] = conditional("If-Modified-Since", "Last-Modified", changed)
+    replies["/docs/tag"] = conditional("If-None-Match", "ETag", '"v1"')
+
+    def sitemap(stamp):
+        entries = "".join(
+            f"<url><loc>{origin}/docs/{name}</loc>{date}</url>"
+            for name, date in (("dated", f"<lastmod>{stamp}</lastmod>"), ("tag", ""), ("date", ""))
+        )
+        replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
+
+    now = start = 1767225600
+    monkeypatch.setattr(time, "time", lambda: now)
+    sitemap("2024-01-01")
+    batches = list(_source(origin, scope, {}).content(None))
+    known = {row["root_id"]: row["source_revision"] for row in batches[0].changes.to_pylist()}
+    cursor = batches[-1].cursor
+    calls.clear()
+    downloads.clear()
+    assert not list(_source(origin, scope, known).content(cursor))
+    assert [p for p, _, _ in calls] == ["/robots.txt", "/map", "/docs/tag", "/docs/date"]
+    assert not downloads
+    # A failed pass publishes two edits. Both revert before the next scan,
+    # restoring the old lastmod and ETag along with the original text.
+    original = replies.copy()
+    sitemap("2026-01-01")
+    replies["/docs/dated"] = 200, b"temporary", html
+    replies["/docs/tag"] = 200, b"temporary", {**html, "ETag": '"v2"'}
+    replies["/docs/date"] = 403, b"", {}
+    interrupted = _source(origin, scope, known).content(cursor)
+    partial = next(interrupted)
+    with pytest.raises(ValueError, match="http_failure"):
+        next(interrupted)
+    edits = {row["root_id"]: row["source_revision"] for row in partial.changes.to_pylist()}
+    assert set(edits) == {"web:/docs/dated", "web:/docs/tag"}
+    replies.update(original)
+    recovery = _source(origin, scope, known | edits).content(partial.cursor)
+    restored = {r["root_id"]: r["source_revision"] for b in recovery for r in b.changes.to_pylist()}
+    assert restored == {root: known[root] for root in edits}
+    downloads.clear()
+    # A cached page still needs two fresh anonymous reads before a grant.
+    grants = next(_source(origin, scope, known).permissions(None)).documents
+    assert len(grants) == 3 and all(g.readers for g in grants)
+    assert len(downloads) == 4
+    downloads.clear()
+    for stamp in ("2026-01-01T00:00:00Z", "unknown"):
+        sitemap(stamp)
+        calls.clear()
+        assert not list(_source(origin, scope, known).content(cursor))
+        assert "/docs/dated" in [p for p, _, _ in calls]
+    sitemap("2024-01-01T01:00:00+01:00")
+    calls.clear()
+    assert not list(_source(origin, scope, known).content(cursor))
+    assert "/docs/dated" not in [p for p, _, _ in calls]
+    # A newer date with identical text needs just one check.
+    sitemap("2026-01-01T00:00:01Z")
+    now += 2
+    [checkpoint] = _source(origin, scope, known).content(cursor)
+    cursor = checkpoint.cursor
+    calls.clear()
+    assert not list(_source(origin, scope, known).content(cursor))
+    assert "/docs/dated" not in [p for p, _, _ in calls]
+    sitemap("2026-01-01")
+    now += 3600
+    replies["/docs/dated"] = 200, b"edited today", html
+    [edit] = next(_source(origin, scope, known).content(cursor)).changes.to_pylist()
+    assert edit["root_id"] == "web:/docs/dated"
+    sitemap("2024-01-01")
+    now = start + 86400
+    calls.clear()
+    list(_source(origin, scope, known).content(cursor))
+    assert "/docs/dated" in [p for p, _, _ in calls]
+    assert downloads == ["If-None-Match", "If-Modified-Since"]
+
+
+def test_sitemap_validators_preserve_grants(site):
+    _, replies, _, origin = site
+    scope = {"sitemap": "/map", "prefixes": ["/"]}
+    replies["/map"] = 200, f"<urlset><url><loc>{origin}/</loc></url></urlset>".encode(), {}
+    for header, before, after in (
+        ("ETag", '"a"', '"b"'),
+        ("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 07:29:00 GMT"),
+    ):
+        replies["/"] = 200, b"page", {"Content-Type": "text/html", header: before}
+        first, checkpoint = _source(origin, scope, {}).content(None)
+        known = {"web:/": first.changes.to_pylist()[0]["source_revision"]}
+        replies["/"] = 200, b"page", {"Content-Type": "text/html", header: after}
+        [grant] = next(_source(origin, scope, known).permissions(None)).documents
+        assert grant.readers == ("usr:public:docs",)
+        [updated] = _source(origin, scope, known).content(checkpoint.cursor)
+        assert not len(updated.changes) and updated.cursor != checkpoint.cursor
+
+
+def test_invalid_page_aborts_listing(site, monkeypatch):
     run, replies, calls, _ = site
     html = {"Content-Type": "text/html"}
     for answer, error in [
@@ -140,7 +329,16 @@ def test_invalid_page_aborts_listing(site):
         replies["/"] = answer
         with pytest.raises(ValueError, match=f"^{error}$"):
             run("/", kind="reconcile")
-    assert all(path == "/" for path, _, _ in calls)
+    assert [p for p, _, _ in calls] == ["/robots.txt", "/"] * (len(calls) // 2)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    replies["/"] = 200, b"page", html
+    for status, error in ((429, "rate_header_invalid"), (500, "transient_failure")):
+        replies["/robots.txt"] = status, b"", {}
+        with pytest.raises(ValueError, match=error):
+            run("/")
+    for status in (401, 403):
+        replies["/robots.txt"] = status, b"", {}
+        assert run("/").documents[0]["body"]["changes"][0]["root_id"] == "web:/"
 
 
 def test_one_origin_and_unique_absolute_paths():
@@ -162,6 +360,14 @@ def test_one_origin_and_unique_absolute_paths():
         with pytest.raises(ConfigError, match="api_endpoint"):
             Settings.parse({"api_endpoint": origin})
     Scope.parse({"paths": ["/a" + "č" * 253]})
+    for scope in (
+        {"sitemap": "/index.xml"},
+        {"paths": ["/"], "sitemap": "/map", "prefixes": ["/"]},
+        {"sitemap": "/map", "prefixes": ["/../"]},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(scope)
+    Scope.parse({"sitemap": "/index.xml", "prefixes": ["/docs/"]})
     for paths in (
         [],
         ["/", "/"],
@@ -181,6 +387,24 @@ def test_one_origin_and_unique_absolute_paths():
             Scope.parse({"paths": paths})
 
 
+def _source(origin, scope, known):
+    chunks = iter([list(known.items())])
+    return runtime.open_connector(
+        {
+            "source_id": "docs",
+            "provider": "web",
+            "permissions": "sync",
+            "settings": {"api_endpoint": origin},
+            "scope": scope,
+            "limits": asdict(testkit.DEFAULT_LIMITS),
+        },
+        revision_view=(
+            lambda roots: {key: known[key] for key in roots},
+            lambda: next(chunks, []),
+        ),
+    )
+
+
 def test_public_revisions(site):
     _, replies, calls, origin = site
     html = {"Content-Type": "text/html"}
@@ -195,21 +419,7 @@ def test_public_revisions(site):
 
     def source(known, *states):
         replies["/page"] = [views[state] for state in states]
-        chunks = iter([list(known.items())])
-        return runtime.open_connector(
-            {
-                "source_id": "docs",
-                "provider": "web",
-                "permissions": "sync",
-                "settings": {"api_endpoint": origin},
-                "scope": {"paths": ["/", "/page"]},
-                "limits": asdict(testkit.DEFAULT_LIMITS),
-            },
-            revision_view=(
-                lambda roots: {key: known[key] for key in roots},
-                lambda: next(chunks, []),
-            ),
-        )
+        return _source(origin, {"paths": ["/", "/page"]}, known)
 
     home, page = "web:/", "web:/page"
     indexed = {}
@@ -256,8 +466,197 @@ def test_public_revisions(site):
         members = next(source(known, state, state).members(None))
         assert [user.id for user in members.users] == users
     assert not any(auth for _, _, auth in calls)
-    [change] = next(source(known, "excluded", "excluded").content(None)).changes.to_pylist()
-    assert (change["op"], change["root_id"]) == ("delete", page)
+    for rules, state in ((b"", "excluded"), (b"User-agent: FyrrBot\nDisallow: /page", "original")):
+        replies["/robots.txt"] = 200, rules, {}
+        [change] = next(source(known, state, state).content(None)).changes.to_pylist()
+        assert (change["op"], change["root_id"]) == ("delete", page)
+
+
+def test_sitemap_snapshots(site, monkeypatch):
+    _, replies, calls, origin = site
+    index, child = "/index.xml", "/docs/map.xml.gz"
+    escaped = "/docs/%C4%8Das%20dnes"
+    root = "web:/docs/čas dnes"
+    html = {"Content-Type": "text/html"}
+    replies["/robots.txt"] = (200, b"User-agent: *\nDisallow: /docs/private", {})
+    replies[index] = (
+        200,
+        f"<sitemapindex><sitemap><loc>{origin}{child}</loc></sitemap></sitemapindex>".encode(),
+        {},
+    )
+    replies["/docs/old"] = (302, b"", {"Location": escaped})
+    replies[escaped] = (200, b'News<img src="/docs/embed">', html)
+    for path in ("gone", "missing", "removed", "new"):
+        replies["/docs/" + path] = (200, path.encode(), html)
+
+    def sitemap(*paths):
+        entries = "".join(f"<url><loc>{origin}/docs/{path}</loc></url>" for path in paths)
+        if paths:
+            entries += f"<url><loc>{origin}/old/%FCmlat.html</loc></url>"
+            entries += "<url><loc>https://other.example/docs/private</loc></url>"
+        xml = f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{entries}</urlset>'
+        return 200, gzip.compress(xml.encode()), {}
+
+    known = {}
+    cursor = None
+
+    def scan():
+        return _source(origin, {"sitemap": index, "prefixes": ["/docs/"]}, known)
+
+    def sync():
+        nonlocal cursor
+        changes = []
+        for batch in scan().content(cursor):
+            changes.extend(batch.changes.to_pylist())
+            cursor = batch.cursor
+        for row in changes:
+            if row["op"] == "delete":
+                del known[row["root_id"]]
+            else:
+                assert not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
+                known[row["root_id"]] = row["source_revision"]
+        return changes
+
+    replies[child] = sitemap("old", "čas dnes", "old", "private", "gone", "missing", "removed")
+    first = sync()
+    assert first[0]["source_uri"] == origin + escaped
+    assert set(known) == {root, "web:/docs/gone", "web:/docs/missing", "web:/docs/removed"}
+    assert [p for p, _, _ in calls] == [
+        "/robots.txt",
+        index,
+        child,
+        "/docs/old",
+        escaped,
+        "/docs/gone",
+        "/docs/missing",
+        "/docs/removed",
+    ]
+    assert len(first) == 4 and all(g.readers for g in next(scan().permissions(None)).documents)
+    calls.clear()
+    downloads = []
+
+    def unchanged(headers):
+        if "If-Modified-Since" in headers:
+            return 304, b"", {}
+        downloads.append(True)
+        return 200, b"News", html
+
+    replies[escaped] = unchanged
+    replies[child] = sitemap("old", "new", "gone", "missing")
+    replies["/docs/gone"] = (410, b"", {})
+    del replies["/docs/missing"]
+    sync()
+    assert set(known) == {root, "web:/docs/new"}
+    assert [p for p, _, _ in calls].count(escaped) == 2 and not downloads
+    assert not any(auth for _, _, auth in calls)
+    replies[escaped] = (200, b"Changed", html)
+    grants = next(scan().permissions(None)).documents
+    assert {g.root_id for g in grants if g.readers} == {"web:/docs/new"}
+    replies[escaped] = unchanged
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 86401)
+    assert sync() == [] and downloads == [True]
+
+    for broken in [
+        sitemap(),
+        (404, b"", {}),
+        (200, b"<urlset>", {}),
+        sitemap(*(str(i) for i in range(2049))),
+        [sitemap("new"), (200, b"cut", {})],
+    ]:
+        replies[child] = broken
+        with pytest.raises(ValueError):
+            next(scan().content(cursor))
+
+    replies[child] = sitemap("new")
+    xml_size = len(replies[index][1]) + len(gzip.decompress(replies[child][1]))
+    for budget in ("remaining", "xml_left", "requests_left", "deadline"):
+        limited = scan()
+        setattr(limited._site, budget, xml_size - 1 if budget == "xml_left" else 1)
+        with pytest.raises(ValueError, match="web_run_limit"):
+            next(limited.content(cursor))
+
+    for xml, code in [
+        (b"<urlset>", "web_xml_invalid"),
+        (b"<urlset><url><loc>http://[bad</loc></url></urlset>", "web_sitemap_invalid"),
+        (b"<!DOCTYPE urlset><urlset/>", "web_doctype"),
+        (b"<urlset>" + b"<url/>" * 100_000 + b"</urlset>", "web_xml_limit"),
+    ]:
+        replies[child] = 200, gzip.compress(xml), {}
+        with pytest.raises(ValueError) as failure:
+            next(scan().content(cursor))
+        assert runtime.failure_code(failure.value) == code
+
+    replies[child] = (200, gzip.compress(b" " * ((16 << 20) + 1)), {})
+    with pytest.raises(ValueError, match="response_limit"):
+        next(scan().content(cursor))
+    replies[child] = sitemap("old")
+    for destination in (
+        "/docs/old",
+        "/docs-other",
+        "/docs/%2e%2e/out",
+        "//other.example/docs/a",
+        "http://169.254.169.254/docs/a",
+    ):
+        replies["/docs/old"] = (302, b"", {"Location": destination})
+        calls.clear()
+        with pytest.raises(ValueError):
+            next(scan().listing(None))
+        assert [p for p, _, _ in calls] == ["/robots.txt", index, child, "/docs/old"]
+
+
+def test_public_destination_checked_for_each_request(monkeypatch):
+    calls = []
+
+    def send(self, request, **kwargs):
+        calls.append((request.url, request.headers.get("Host")))
+        if request.url.startswith("https://["):
+            reason = urllib3.exceptions.NewConnectionError(None, "refused")
+            raise requests.ConnectionError(urllib3.exceptions.MaxRetryError(None, "/", reason))
+        if request.url.endswith("/"):
+            response = json_response(request, 200, b"page", {"Content-Type": "text/html"})
+            response.raw = urllib3.HTTPResponse(body=response.raw, preload_content=False)
+            return response
+        return json_response(request, 404, b"", {})
+
+    def run():
+        return testkit.run_sync(
+            "web",
+            "content",
+            settings={"api_endpoint": "https://docs.example.org"},
+            scope={"paths": ["/"]},
+        )
+
+    monkeypatch.setattr("requests.adapters.HTTPAdapter.send", send)
+    for blocked in ("10.0.0.1", "169.254.169.254", "::1", "fe80::1", "::ffff:127.0.0.1"):
+        addresses = iter(["93.184.216.34", blocked])
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *a, addresses=addresses, **k: [(0, 0, 0, "", (next(addresses), 443))],
+        )
+        calls.clear()
+        with pytest.raises(ValueError, match="web_destination"):
+            run()
+        assert calls == [("https://93.184.216.34/robots.txt", "docs.example.org")]
+
+    calls.clear()
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    addresses = ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"]
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *a, **k: [(0, 0, 0, "", (ip, 443)) for ip in addresses]
+    )
+    assert run().documents[0]["body"]["changes"][0]["root_id"] == "web:/"
+    assert calls == [
+        (f"https://{host}{path}", "docs.example.org")
+        for path in ("/robots.txt", "/")
+        for host in (f"[{addresses[0]}]", addresses[1])
+    ]
+    calls.clear()
+    addresses.append("10.0.0.1")
+    with pytest.raises(ValueError, match="web_destination"):
+        run()
+    assert not calls
 
 
 if __name__ == "__main__":

@@ -2,15 +2,14 @@
 
 > **In short**
 >
-> - **Reads** the public HTML pages you list, on one HTTPS site.
-> - **Never follows** links, redirects or embedded content, and runs no JavaScript.
+> - **Reads** public HTML pages on one HTTPS site. List them or use a sitemap (needs v0.3.0).
+> - **Never follows** links or embedded content, and runs no JavaScript.
 > - **Needs** no credential.
 > - **Rights with `sync`** come from [public pages](#synchronized-access).
 
 ## Setup
 
-1. Choose pages that you may index. Check the site's terms and its `robots.txt`
-   yourself: the connector does not read that file.
+1. Choose pages that you may index. Check the site's terms.
 2. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -32,10 +31,41 @@ paths = ["/", "/guide/", "/reference/api.html"]
   numbers, `_`, `-`, `.`, `~` and single slashes, and write Unicode as it is, such as
   `/čas/`. Query strings, fragments, percent signs, `.` and `..` are refused.
 
-**Check that `api_endpoint` cannot lead to private pages.** The connector asks for the
-pages from the writer's network, without cookies or credentials. It does not check which
-server the name points to. It ignores `HTTP_PROXY` and `HTTPS_PROXY`, so the writer must
-reach the site directly.
+The writer needs a direct connection. It ignores proxy settings and sends no cookies or
+credentials. With v0.3.0, it checks the site's DNS answers before every request and
+connects to a checked public address. Earlier versions need network rules that prevent
+the site name from leading to private addresses.
+
+## Follow a sitemap
+
+To pick up new pages automatically, replace the whole `[sources.scope]` table with
+this one (needs v0.3.0).
+
+```toml
+[sources.scope]
+sitemap = "/sitemap.xml"
+prefixes = ["/guide/", "/reference/"]
+```
+
+- Give the path to one XML sitemap or an index of sitemaps. Both can be gzip files
+  (`.gz`). Use absolute URLs in the XML. Set `prefixes = ["/"]` for the whole site.
+- Only pages under the given prefixes count. Child sitemaps and redirect targets
+  must also be under those prefixes, on the same origin. The connector follows up to
+  five redirects. Two addresses that lead to the same path give one document with
+  the final address. Page paths can include spaces and percent-encoded UTF-8.
+  Escaped reserved characters stay distinct, so `a+b` and `a%2Bb` are two pages.
+- The limit is 2,048 distinct page paths. An unreadable, empty or over-limit sitemap
+  stops the scan without deleting anything. If no pages match, check the prefixes.
+- A page disappears after two complete passes omit it or get `404` or `410` and the
+  writer commits. Other page errors stop the scan.
+- Content sync skips a known page if its sitemap `lastmod` predates the last
+  completed scan. A date without a time counts as the end of that UTC day.
+  Otherwise it asks the server to check the page's `ETag` or `Last-Modified` value.
+  It uses the scan date for pages without a value or beyond the 16 KiB cursor
+  limit. A `304` saves the download. Changing these headers alone preserves access.
+- The first content sync after 24 hours reads every page in full. An incorrect
+  sitemap date can hide an edit or a missing page until then. Reconciliation and
+  access checks always fetch the pages.
 
 ## Documents
 
@@ -53,20 +83,35 @@ rely on styles to keep text private.
 
 ## Pages that ask not to be indexed
 
-The connector calls itself `FyrrBot/<SDK version>`. It leaves out a page with `noindex`,
-`none`, `noarchive`, `nosnippet` or `max-snippet:0` in its [robots
+The connector calls itself `FyrrBot/<SDK version>`. In both modes it checks
+`/robots.txt` before each pass (needs v0.3.0). It follows same-origin redirects for
+this file even outside the page prefixes. It skips pages excluded by the `FyrrBot`
+groups, or by `*` if there is no matching group. The longest matching rule wins.
+A tie favors `Allow`. A `4xx` response other than `429` counts as a missing file and
+allows the scan. If rate limits or server errors persist, the scan stops.
+
+It leaves out a page with `noindex`, `none`, `noarchive`, `nosnippet` or `max-snippet:0` in its [robots
 directives](https://developers.google.com/search/docs/crawling-indexing/robots-meta-tag):
 `<meta name="robots">`, `<meta name="FyrrBot">` or an `X-Robots-Tag` header. A page with
 only `nofollow` is indexed.
 
 ## Limits
 
-**One bad page stops the whole scan**, so remove paths that no longer exist. Each page
-must:
+With `paths`, a missing page or page redirect stops the scan. Update the list and retry.
+In either mode, each page to index must:
 
-- answer with status 200, without a redirect;
+- answer with status 200;
 - be `text/html` in UTF-8, uncompressed, and at most 16 MiB;
 - contain some text, and close every element that the connector [skips](#documents).
+
+With v0.3.0, each sync kind for one source has its own limits. For example, content
+and reconciliation each get 10 minutes, 10,000 requests and 512 MiB of response bodies.
+All passes and retries of the same kind share those limits. Both compressed and
+expanded bytes count. Each file can be at most 16 MiB.
+
+A sync kind can read up to 64 MiB of uncompressed sitemap XML in total. Each XML file
+can contain up to 100,000 elements and attributes combined, nested at most 64 levels
+deep. If a limit stops a run, narrow the scope or split the sitemap.
 
 A page that you remove from `paths` stays searchable until the next successful sync and
 commit.

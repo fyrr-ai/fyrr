@@ -1,18 +1,21 @@
-"""Anonymous snapshots of explicitly selected HTML pages."""
+"""Anonymous snapshots of selected HTML pages."""
 
+import hashlib
 import re
+import time
 from collections.abc import Iterator
-from http.cookiejar import DefaultCookiePolicy
+from contextlib import closing
+from functools import cached_property
 from io import StringIO
-from urllib.parse import quote
 
-from .. import _http
 from .._delegated import PublicSnapshot
 from .._html import _Article
 from .._snapshot import Document
-from .._snapshot_http import client
-from ..versions import SDK_VERSION
+from ..arrow import document_changes
+from ..connector import ContentBatch
+from ..validate import MAX_CURSOR_BYTES
 from .config import Scope, Settings
+from .site import Site, blocked, check_type, encoded
 
 _VOID = {
     "area",
@@ -33,20 +36,6 @@ _VOID = {
 _HIDDEN_STYLE = re.compile(
     r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b", re.I
 )
-_BLOCKED = re.compile(r"\b(?:noindex|none|nosnippet|noarchive|max-snippet\s*:\s*0)\b", re.I)
-
-
-def _blocked(value: str) -> bool:
-    # The value in max-image-preview:none only restricts image previews.
-    rules = re.sub(r"\bmax-image-preview\s*:\s*none\b", "", value, flags=re.I)
-    return bool(_BLOCKED.search(rules))
-
-
-def _check_type(value: str) -> None:
-    if not re.fullmatch(
-        r'text/html(?:\s*;\s*charset\s*=\s*(?:"utf-8"|utf-8))?', value.strip(), re.I
-    ):
-        raise ValueError("web_content_type_invalid")
 
 
 class _Page(_Article):
@@ -67,11 +56,11 @@ class _Page(_Article):
         if tag == "meta":
             content = fields.get("content", "")
             if fields.get("name", "").strip().lower() in ("robots", "fyrrbot"):
-                self.blocked |= _blocked(content)
+                self.blocked |= blocked(content)
             if fields.get("charset", "utf-8").lower() != "utf-8":
                 raise ValueError("web_charset_invalid")
             if fields.get("http-equiv", "").strip().lower() == "content-type":
-                _check_type(content)
+                check_type(content)
 
         if self.hidden:
             # Nested elements with the same tag must not end the outer suppression.
@@ -107,49 +96,89 @@ class _Page(_Article):
             super().handle_data(data)
 
 
-def _reject_redirect(response, **kwargs):
-    # Even with redirects disabled, requests reads the body to prepare Response.next.
-    if response.is_redirect:
-        response.close()
-        raise ValueError("http_failure")
+_TAG = re.compile(r'(?:W/)?"[!#-~]{0,96}"')
+_DATE = re.compile(r"[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT")
 
 
-@_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
-def _download(session, url, *, _retry):
-    with _http.response(session, "GET", url) as response:
-        if response.status_code != 200:
-            return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
-        headers = response.headers
-        if (
-            "Content-Range" in headers
-            or headers.get("Content-Encoding", "identity").lower() != "identity"
-        ):
-            raise ValueError("web_page_invalid")
-        if _blocked(headers.get("X-Robots-Tag", "")):
-            return None
-        _check_type(headers.get("Content-Type", ""))
-        return _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
+def _checkpoint(stamp, validators):
+    # Neither paths nor validators can contain tabs or newlines. Excess pages
+    # fall back to the scan date, just like pages without a validator.
+    remaining = MAX_CURSOR_BYTES - len(stamp)
+    lines = [stamp]
+    for path, value in validators.items():
+        line = f"\n{path}\t{value}"
+        size = len(line.encode())
+        if size <= remaining:
+            lines.append(line)
+            remaining -= size
+    return "".join(lines)
 
 
 class Web(PublicSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+    _since: int | None = None
+
+    @cached_property
+    def _site(self):
+        return Site(self.context.settings.api_endpoint, self.context.scope)
+
+    def content(self, cursor):
+        if not self.context.scope.sitemap:
+            yield from super().content(cursor)
+            return
+        # A date belongs to a complete walk with the same site, scope and audience.
+        context = self.context
+        key = (context.settings, context.scope, context.permissions, context.readers)
+        prefix = hashlib.sha256(repr(key).encode()).hexdigest() + ":"
+        now = int(time.time())
+        date, *lines = (cursor or "").split("\n")
+        stamp = re.fullmatch(prefix + r"([0-9]{10}):([0-9]{10})", date)
+        full = now
+        self._site.validators.clear()
+        if stamp and now - 86400 < int(stamp[1]) <= int(stamp[2]) <= now:
+            full = int(stamp[1])
+            self._since = int(stamp[2])
+            for line in lines:
+                path, _, value = line.partition("\t")
+                if _TAG.fullmatch(value) or _DATE.fullmatch(value):
+                    self._site.validators[path] = value
+        changed = False
+        try:
+            # A partial upsert invalidates the previous walk's validators and dates.
+            for batch in super().content(None):
+                changed = True
+                yield batch
+            # Only a complete walk can acknowledge a newer lastmod with unchanged text.
+            advance = changed or not self._since or self._site.earliest_checked < now
+            updated = _checkpoint(f"{prefix}{full}:{now}" if advance else date, self._updated)
+            if changed or updated != cursor:
+                yield ContentBatch(changes=document_changes([]), cursor=updated)
+        finally:
+            self._since = None
+
+    def _upserts(self, known, seen):
+        self._known = known
+        yield from super()._upserts(known, seen)
+        # A second walk for deletes can see newer text than the upsert walk.
+        self._updated = self._checked
+
+    def _scan(self, seen):
+        self._seen = seen
+        self._checked: dict[str, str] = {}
+        yield from super()._scan(seen)
 
     def documents(self) -> Iterator[Document]:
-        headers = {
-            "Accept": "text/html",
-            "Accept-Encoding": "identity",
-            "User-Agent": f"FyrrBot/{SDK_VERSION}",
-        }
-        with client(self.context.settings.api_endpoint, headers) as api:
-            api.session.trust_env = False
-            api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
-            api.session.hooks["response"].append(_reject_redirect)
-            for path in self.context.scope.paths:
-                url = api.origin + quote(path)
-                data = _download(api.session, url)
-                if data is None:
+        with closing(self._site.pages(self._known if self._since else {}, self._since)) as pages:
+            for path, status, headers, data in pages:
+                if data is None or status in (404, 410):
                     continue
+                if status == 304:
+                    self._seen.add("web:" + path)
+                    if path in self._site.validators:
+                        self._checked[path] = self._site.validators[path]
+                    continue
+                url = self.context.settings.api_endpoint + encoded(path)
                 if b"\0" in data:
                     raise ValueError("web_page_invalid")
                 try:
@@ -172,6 +201,10 @@ class Web(PublicSnapshot[Settings, Scope]):
                 )
                 if page.hidden or page.in_title or not body:
                     raise ValueError("web_page_invalid")
+                if _TAG.fullmatch(tag := headers.get("ETag", "")):
+                    self._checked[path] = tag
+                elif _DATE.fullmatch(date := headers.get("Last-Modified", "")):
+                    self._checked[path] = date
                 yield Document(
                     root_id="web:" + path,
                     source_type="web-page",

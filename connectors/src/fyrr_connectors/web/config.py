@@ -1,4 +1,4 @@
-"""One site and a bounded list of unambiguous page paths."""
+"""One site and explicit pages or a scoped sitemap."""
 
 import re
 
@@ -27,15 +27,38 @@ class Settings(ConfigModel):
             raise ConfigError("settings.api_endpoint", "loopback tests require a port")
 
 
+def valid_path(path: str, *, discovered=False) -> bool:
+    return bool(
+        re.fullmatch(r"/[^\\?#\x00-\x1f\x7f-\x9f]*" if discovered else r"/[\w./~-]*", path)
+        and path == path.rstrip()
+        and "//" not in path
+        and not {".", ".."}.intersection(path.replace("%2F", "/").split("/"))
+        and len(path.encode()) <= MAX_ID_BYTES - len("web:")
+    )
+
+
 class Scope(ConfigModel):
-    paths: list[str] = setting(description="Unique absolute page paths", min_items=1, max_items=256)
+    paths: list[str] | None = setting(
+        description="Unique absolute page paths", default=None, min_items=1, max_items=256
+    )
+    sitemap: str | None = setting(description="Absolute sitemap path", default=None)
+    prefixes: list[str] | None = setting(
+        description="Allowed sitemap path prefixes", default=None, min_items=1, max_items=256
+    )
 
     def __post_init__(self):
-        if len(set(self.paths)) != len(self.paths) or any(
-            not re.fullmatch(r"/[\w./~-]*", path)
-            or "//" in path
-            or {".", ".."}.intersection(path.split("/"))
-            or len(path.encode()) > MAX_ID_BYTES - len("web:")
-            for path in self.paths
+        if self.sitemap is None:
+            if (
+                not self.paths
+                or self.prefixes
+                or len(set(self.paths)) != len(self.paths)
+                or not all(valid_path(path) for path in self.paths)
+            ):
+                raise ConfigError("scope.paths", "expected unique absolute page paths")
+        elif (
+            self.paths
+            or not valid_path(self.sitemap)
+            or not self.prefixes
+            or not all(valid_path(path) for path in self.prefixes)
         ):
-            raise ConfigError("scope.paths", "expected unique absolute page paths")
+            raise ConfigError("scope.sitemap", "use a sitemap and absolute prefixes without paths")
