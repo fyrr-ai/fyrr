@@ -364,9 +364,16 @@ class GitHub(Connector[Settings, Scope]):
                 place.since = datetime.fromtimestamp(start, UTC).isoformat()
                 place.walk = ()
             commit, asked[item.id] = None, clock()
-            if item.prose or item.code:
+            file_prefix = f"github:repo:{item.id}:file:"
+            read_files = item.prose or item.code
+            # A rename can move the repository into a rule that takes no files.
+            # Verify the repository before deleting the previous rule's files.
+            if read_files or (
+                item.id not in self.explicit
+                and any(root.startswith(file_prefix) for root in self.known)
+            ):
                 # All is read at this commit: a push meanwhile is for the next run.
-                commit = self.tree.head(repo, item)
+                commit = self.tree.head(repo, item) if read_files else None
                 files = list(self.tree.files(repo, item, commit))
                 current = {ref.root for ref in files}
                 repository_revision = hashlib.sha256(
@@ -456,7 +463,7 @@ class GitHub(Connector[Settings, Scope]):
                             yield from hand(prepared)
                     repo.verify(self.client)
                     for root in list(self.known):
-                        if root.startswith(f"github:repo:{item.id}:file:") and root not in current:
+                        if root.startswith(file_prefix) and root not in current:
                             yield from hand(Delete(root_id=root, source_revision=commit or "empty"))
                     place.file = 0
             place.commit = commit
@@ -556,10 +563,16 @@ class GitHub(Connector[Settings, Scope]):
             if item.prose or item.code:
                 commit = self.tree.head(repo, item)
                 roots.update(file.root for file in self.tree.files(repo, item, commit))
-            # What the feed does not list is gone only if GitHub says so when asked for it.
+            file_prefix = f"github:repo:{repo_id}:file:"
             for root in self.known:
+                if root in roots:
+                    continue
+                if repo_id not in self.explicit and root.startswith(file_prefix):
+                    self._gone.add(root)
+                    continue
+                # A missing conversation still needs confirmation from GitHub.
                 ref = ConversationRef.decode(root)
-                if ref is None or ref.repo_id != item.id or root in roots:
+                if ref is None or ref.repo_id != item.id:
                     continue
                 if not (
                     (ref.kind == FeedKind.ISSUE and item.issues)

@@ -174,6 +174,45 @@ def test_revoked_collaborator_and_removed_repo_get_empty_grant(github, index):
     assert grants(index)["github:repo:1"].readers == ()
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"name": "synthetic/issues", "prose": False, "code": False},
+        {"pattern": "synthetic/iss*", "prose": False, "code": False},
+        {"pattern": "synthetic/iss*", "prose": True, "code": False},
+    ],
+)
+def test_rename_unbinds_and_deletes_files_outside_the_new_rule(github, index, target):
+    index.mode = "sync"
+    index.scope = {"repositories": [{"pattern": "synthetic/repo-*"}, target]}
+    github.collaborator(1, 41)
+    github.topic()
+    github.topic(kind="pr", number=2)
+    github.branch(1, {"removed.md": "Removed.", "notes.md": "Notes."})
+    before = index.sync()
+    assert len(before) == 4
+    first = list(index.run("permissions"))
+    assert all(d.containers == ("github:repo:1",) for b in first for d in b.documents)
+
+    github.branch(1, {"notes.md": "Notes."})
+    github.repos[1]["full_name"] = "synthetic/issues"
+    github.collaborator(1, 42)
+    batches = list(index.run("permissions", first[-1].cursor))
+    assert batches[0].container_grants[0].readers == ("usr:github.com:41", "usr:github.com:42")
+    missing = {
+        root
+        for root, change in before.items()
+        if ":file:" in root and (not target["prose"] or change["metadata"]["title"] == "removed.md")
+    }
+    assert len(missing) == (1 if target["prose"] else 2)
+    assert {d.root_id: (d.readers, d.containers) for b in batches for d in b.documents} == {
+        root: ((), () if root in missing else ("github:repo:1",)) for root in before
+    }
+    changes = index.sync()
+    assert {root for root, change in changes.items() if change["op"] == "delete"} == missing
+    assert set(index.published) == set(before) - missing
+
+
 @pytest.mark.parametrize("status", [404, 410])
 def test_an_issue_found_gone_is_bound_to_nobody(github, index, status):
     """The issue is deleted before its document is. A collaborator who joins
