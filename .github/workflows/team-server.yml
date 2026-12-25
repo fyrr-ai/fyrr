@@ -5,6 +5,9 @@ on:
     paths:
       - "examples/team-server/**"
       - "scripts/check-team-login"
+      - "scripts/check-team-chat"
+      - "scripts/team-chat-model.py"
+      - "scripts/team-keycloak"
       - "examples/quickstart/handbook/**"
       - "examples/quickstart/payroll/**"
       - ".github/workflows/team-server.yml"
@@ -118,5 +121,25 @@ jobs:
         with:
           persist-credentials: false
       - run: ../../scripts/check-team-login
+      - if: always()
+        run: docker compose down -v
+
+  chat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        auth: [key, login]
+    env:
+      COMPOSE_PROJECT_NAME: team-chat
+      CHAT_MODE: ${{ matrix.auth }}
+    defaults:
+      run:
+        working-directory: examples/team-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ../../scripts/check-team-chat "$CHAT_MODE"
       - if: always()
         run: docker compose down -v

@@ -1,0 +1,14 @@
+{
+  "date": "2026-12-25",
+  "commit": "463dec70db22b3281253f3c05afc2c7323b3f15a",
+  "fyrr_version": "0.2.0",
+  "open_webui": "0.14.3",
+  "keycloak": "26.7.5",
+  "docker_compose": "5.7.0",
+  "hardware": "Linux amd64, Intel Core i9-12900H",
+  "storage": "Local Docker volumes",
+  "corpus": "examples/quickstart/handbook and payroll",
+  "documents": 5,
+  "method": "Start at the Keycloak finance membership DELETE. In the same Open WebUI login, start a new chat for each search, waiting two seconds between answers. Stop at four handbook pages without payroll. The stand-in model always requests salary search.",
+  "removal_seconds": {"value": 30, "n": 1}
+}

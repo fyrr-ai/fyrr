@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# Run in a disposable copy of examples/team-server with its sibling quickstart.
+set -euo pipefail
+shopt -s inherit_errexit
+: "${COMPOSE_PROJECT_NAME:?use a fresh Compose project}"
+here=$(dirname "$0")
+source "$here/team-keycloak"
+chat=https://chat.localhost
+case "$1" in
+  key)
+    (umask 077; set -C; cat > .env <<EOF
+COMPOSE_FILE=compose.yaml
+FYRR_HOST=fyrr.localhost
+FYRR_PORT=127.0.0.1:19443
+FYRR_IDENTITY_KEY=$(openssl rand -hex 32)
+ADA_KEY=fyrr_key_$(openssl rand -hex 32)
+GRACE_KEY=fyrr_key_$(openssl rand -hex 32)
+CHAT_AUTH=bearer
+EOF
+    )
+    ;;
+  login) prepare_login fyrr.localhost ;;
+  *) exit 2 ;;
+esac
+sed -i '/^COMPOSE_FILE=/s/$/:open-webui.yaml:test.yaml/' .env
+echo CHAT_HOST=chat.localhost >> .env
+cp "$here/team-chat-model.py" model.py
+cat >test.yaml <<'YAML'
+services:
+  reader:
+    environment:
+      PUBLIC_URL: https://fyrr.localhost/mcp
+  chat:
+    environment:
+      SSL_CERT_FILE: /root.crt
+      # The test uses curl, which has no browser binding API.
+      ENABLE_BROWSER_SESSION_BINDING: "false"
+      OFFLINE_MODE: "true"
+      ENABLE_VERSION_UPDATE_CHECK: "false"
+    volumes:
+      - ./root.crt:/root.crt:ro
+  standin:
+    image: ghcr.io/fyrr-ai/fyrr:0.2.0
+    entrypoint: [python3, -u, /model.py]
+    volumes:
+      - ./model.py:/model.py:ro
+YAML
+umask 077
+cat >.env.chat <<EOF
+WEBUI_SECRET_KEY=$(openssl rand -hex 32)
+OPENAI_API_BASE_URL=http://standin:8000/v1
+OPENAI_API_KEY=standin
+EOF
+if [[ $1 == key ]]; then
+  cat >>.env.chat <<EOF
+WEBUI_ADMIN_EMAIL=admin@example.test
+WEBUI_ADMIN_PASSWORD=$(openssl rand -hex 20)
+EOF
+else
+  cat >>.env.chat <<EOF
+OPENID_PROVIDER_URL=$kc/realms/team/.well-known/openid-configuration
+OPENID_REDIRECT_URI=$chat/oauth/oidc/callback
+OAUTH_CLIENT_ID=fyrr-mcp
+OAUTH_CODE_CHALLENGE_METHOD=S256
+ENABLE_OAUTH_SIGNUP=true
+ENABLE_PASSWORD_AUTH=false
+ENABLE_LOGIN_FORM=false
+DEFAULT_USER_ROLE=user
+EOF
+fi
+
+docker compose up --wait reader caddy
+docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./root.crt
+docker compose up --wait standin chat
+
+cookies=$(mktemp -d)
+trap 'rm -rf "$cookies"' EXIT
+api() { req -f -b "$cookies/$1" -H "Origin: $chat" -H 'Content-Type: application/json' "$chat/api/$2" "${@:3}"; }
+signin() {
+  sed -n 's/^WEBUI_ADMIN_PASSWORD=//p' .env.chat | jq -Rc '{email:"admin@example.test",password:.}' |
+    api admin v1/auths/signin -c "$cookies/admin" -d @- | jq -e '.role=="admin"'
+}
+# Keep the chat ID and the returned documents for access checks.
+ask() {
+  local user=$1 id payload message
+  id=$(cat /proc/sys/kernel/random/uuid)
+  payload=$(jq -nc --arg id "$id" --arg mid "$(cat /proc/sys/kernel/random/uuid)" '
+    {id:$mid,role:"user",content:"What are the salary bands?"} as $q |
+    {model:"standin",stream:true,tool_ids:["server:mcp:fyrr"],params:{tool_approval_mode:"full"},
+     parent_id:null,id:$id,session_id:$id,user_message:$q,messages:[$q]}')
+  if ! thread=$(api "$user" chat/completions -d "$payload" | jq -esr '.[0].chat_id' 2>/dev/null); then
+    echo "Missing or invalid Open WebUI chat response for $user" >&2
+    return 1
+  fi
+  for _ in {1..40}; do
+    if ! message=$(api "$user" "v1/chats/$thread" |
+      jq -esc --arg id "$id" '.[0].chat.history.messages | objects | .[$id] // {}' 2>/dev/null); then
+      echo "Missing or invalid Open WebUI chat history for $user" >&2
+      return 1
+    fi
+    if jq -e '.done' <<< "$message" >/dev/null; then
+      if ! docs=$(jq -er '.content | fromjson | [.hits[] | .source_id + "/" + .root_id] |
+        sort | join(",")' <<< "$message" 2>/dev/null); then
+        echo "Missing or invalid JSON from fyrr_search for $user. Check the reader, MCP connection, and model." >&2
+        return 1
+      fi
+      return
+    fi
+    sleep 0.25
+  done
+  echo "Timed out waiting for a chat response for $user. Check the reader and MCP connection." >&2
+  return 1
+}
+
+# Follow Open WebUI's OIDC login through Keycloak in a fresh cookie jar per user.
+login() {
+  local user=$1 password action
+  password=$(openssl rand -hex 32)
+  create_user "$user" "$2" "$password"
+  action=$(req -fL -c "$cookies/$user" "$chat/oauth/oidc/login" |
+    sed -n '/id="kc-form-login"/s/.*action="\([^"]*\)".*/\1/p' | sed 's/\&amp;/\&/g')
+  test -n "$action"
+  req -fL -b "$cookies/$user" -c "$cookies/$user" -d "username=$user&password=$password" "$action" -o /dev/null
+  api "$user" v1/auths/ |
+    jq -e --arg email "$user@example.test" --arg role "$3" '.email == $email and .role == $role'
+}
+
+tools() {
+  api "$1" v1/tools/id/server:mcp:fyrr/specs |
+    jq -e '[.specs[].name] | sort == ["aggregate","fetch","list_filters","search"]'
+}
+handbook=handbook/backup.md,handbook/deploys.md,handbook/discussion.md,handbook/ticket.md
+if [[ $1 == key ]]; then
+  signin
+  tools admin
+  ask admin
+  test "$docs" = "$handbook"
+  exit
+fi
+
+client=$(admin 'clients?clientId=fyrr-mcp' | jq -er '.[0].id')
+redirects=$(admin "clients/$client" | jq -c --arg uri "$chat/oauth/oidc/callback" '{redirectUris:(.redirectUris + [$uri])}')
+admin "clients/$client" -X PUT -d "$redirects"
+login operator '[]' admin
+api operator v1/models/create -d '{
+  "id":"standin","name":"standin","base_model_id":null,"params":{},"meta":{},
+  "access_grants":[{"principal_type":"user","principal_id":"*","permission":"read"}]
+}' | jq -e '.id=="standin"'
+login ada '[]' user
+login grace '["/finance"]' user
+
+# Discovery also needs a published directory. Wait for the last new user.
+SECONDS=0
+until tools grace 2>/dev/null; do
+  (( SECONDS < 120 ))
+  sleep 2
+done
+finance="$handbook,payroll/salaries.md"
+ask ada
+test "$docs" = "$handbook"
+ask grace
+test "$docs" = "$finance"
+echo "Only finance received payroll"
+
+owner=$(api grace "v1/chats/$thread" | jq -er .user_id)
+denied=true
+for path in "chats/list/user/$owner" "chats/$thread" chats/all/db \
+  "users/$owner/oauth/sessions" evaluations/feedbacks/all/export; do
+  status=$(api operator "v1/$path" --no-fail -o /dev/null -w '%{http_code}')
+  echo "Admin GET /api/v1/$path returned HTTP $status"
+  [[ $status == 401 || $status == 403 ]] || denied=false
+done
+test "$denied" = true
+api operator v1/auths/ | jq -e '.role=="admin"'
+
+uid=$(admin 'users?username=grace' | jq -er '.[0].id')
+group=$(admin 'groups?search=finance' | jq -er '.[0].id')
+SECONDS=0
+admin "users/$uid/groups/$group" -X DELETE
+while true; do
+  ask grace
+  (( SECONDS < 120 ))
+  [[ $docs == "$handbook" ]] && break
+  test "$docs" = "$finance"
+  sleep 2
+done
+echo "Payroll disappeared after $SECONDS seconds"
