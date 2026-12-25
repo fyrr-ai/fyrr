@@ -83,7 +83,9 @@ def keyed(linear, monkeypatch):
     )
     known = {}
 
-    def scan(**options):
+    def scan(*, profiles=True, **options):
+        if not profiles:
+            options["settings"] = settings | {"profiles": []}
         pages = iter([list(known.items())])
         return runtime.open_connector(
             source | options, revision_view=(lambda _: known, lambda: next(pages, []))
@@ -139,6 +141,24 @@ def test_team_order_does_not_change_the_cursor(keyed):
     nodes.reverse()
     replies.extend([result, eng, ops])
     assert not list(scan(scope=scope).content(first.cursor))
+
+
+@pytest.mark.parametrize("kind", ["permissions", "members"])
+def test_removed_profile_retains_empty_team_binding(keyed, kind):
+    calls, replies, _, scan = keyed
+    empty = page()
+    empty["data"]["team"]["key"] = "ENG"
+    replies.extend([teams(TEAM), empty, empty] * 2)
+    [first] = scan().run(kind, None)
+    calls.clear()
+    [removed] = scan(profiles=False).run(kind, first.cursor)
+    [reset] = scan(profiles=False, full=True, related_cursors=[first.cursor]).run(kind, None)
+    assert not calls
+    assert removed.cursor == reset.cursor == first.cursor
+    replies.append(teams(OTHER))
+    with pytest.raises(ValueError, match=r"^linear_team_ids_invalid$"):
+        list(scan().run(kind, removed.cursor))
+    assert len(calls) == 1 and "issues" not in calls[0][2]["query"]
 
 
 @pytest.mark.parametrize("initial", ["empty", "pending", "committed"])

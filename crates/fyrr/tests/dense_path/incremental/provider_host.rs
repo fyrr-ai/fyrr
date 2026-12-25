@@ -3,6 +3,97 @@
 //! it reads, and the batches it prepares.
 use super::*;
 
+fn linear_fixture() -> (synthetic::Server, PathBuf, FixtureRoot) {
+    let api = synthetic::Server::start("test_linear.py");
+    let (worker, root) = setup_sized(Backend::Local, 0);
+    let mut config = std::fs::read_to_string(&worker).unwrap();
+    config.push_str(&format!(
+        "\n[[sources]]\nid='linear'\ntype='linear'\n{}\n[sources.settings]\n\
+         api_key={{env='FYRR_LINEAR_TEST'}}\napi_endpoint='{}'\n\
+         [[sources.settings.profiles]]\nuser_id='alice'\napi_key={{env='FYRR_LINEAR_USER'}}\n\
+         [sources.scope]\nteam_ids=['ENG']\n",
+        synthetic::SYNC,
+        api.endpoint
+    ));
+    std::fs::write(&worker, config).unwrap();
+    command(&worker, &["writer", "namespace", "create"]);
+    (api, worker, root)
+}
+
+fn linear_sync(worker: &Path, kind: &str) -> Command {
+    let mut command = worker_command(worker);
+    command
+        .env("FYRR_LINEAR_TEST", "synthetic")
+        .env("FYRR_LINEAR_USER", "personal")
+        .args(["writer", "sync", "linear", "--kind", kind]);
+    command
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_linear_renews_rights_while_content_is_busy_on_storage() {
+    let (api, worker, root) = linear_fixture();
+    let commit = committer_host(&worker, &root);
+    root.embedding
+        .insert_both("ENG-8 Hledání", root.embedding.vector("fixture document 0"));
+    api.call("grant", json!({}));
+    let sync = |kind| linear_sync(&worker, kind).output().unwrap();
+    for kind in ["content", "permissions", "members"] {
+        synthetic::synced(&sync(kind));
+    }
+    publish(&commit);
+    directory::link_account(&worker, "linear", "profile:linear:alice").await;
+    let issue = "linear:issue:44444444-4444-4444-8444-444444444444";
+    let reads = || {
+        let request = json!({"source_id": "linear", "root_id": issue});
+        let result = mcp::Mcp::open(&worker).call("fetch", request);
+        !mcp::body(result)["documents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    };
+    assert!(reads());
+
+    // Add a key and park the content worker before it has saved the binding.
+    let config = std::fs::read_to_string(&worker).unwrap();
+    std::fs::write(&worker, config.replace("['ENG']", "['ENG','OPS']")).unwrap();
+    api.call("revoke_and_hold", json!({}));
+    let mut content = linear_sync(&worker, "content").spawn().unwrap();
+    wait_until(
+        "Linear team lookup",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(25),
+        || {
+            assert!(content.try_wait().unwrap().is_none());
+            (api.call("parked", json!({})) == 1)
+                .then_some(())
+                .ok_or("running")
+        },
+    );
+    api.call("reassign", json!({}));
+    let conflict = sync("members");
+    api.call("reassign", json!({"enabled":false}));
+    let permissions = sync("permissions");
+    let killed = Command::new("pkill")
+        .args(["-KILL", "-P", &content.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert!(!content.wait().unwrap().success());
+    // The dead worker still owns its lease. Do not advance the clock.
+    let members = sync("members");
+    assert!(report(&conflict).contains("linear_team_ids_invalid"));
+    assert_eq!(api.call("reads", json!({})), 0);
+    synthetic::synced(&permissions);
+    synthetic::synced(&members);
+    publish(&commit);
+    assert!(!reads());
+
+    // A first listing can use the binding already durable on the busy cursor.
+    std::fs::write(&worker, config).unwrap();
+    synthetic::synced(&sync("reconcile"));
+}
+
 /// A team without issues has no document revision to pin its key. Each kind
 /// must consult the binding another kind saved before requesting issues.
 #[test]
@@ -12,27 +103,8 @@ fn incremental_linear_keeps_empty_team_bindings_across_kinds_on_storage() {
         ("reconcile", &["content"][..]),
         ("content", &["reconcile", "permissions", "members"][..]),
     ] {
-        let api = synthetic::Server::start("test_linear.py");
-        let (worker, root) = setup_sized(Backend::Local, 0);
-        let mut config = std::fs::read_to_string(&worker).unwrap();
-        config.push_str(&format!(
-            "\n[[sources]]\nid='linear'\ntype='linear'\n{}\n[sources.settings]\n\
-             api_key={{env='FYRR_LINEAR_TEST'}}\napi_endpoint='{}'\n\
-             [[sources.settings.profiles]]\nuser_id='reader'\napi_key={{env='FYRR_LINEAR_USER'}}\n\
-             [sources.scope]\nteam_ids=['ENG']\n",
-            synthetic::SYNC,
-            api.endpoint
-        ));
-        std::fs::write(&worker, config).unwrap();
-        command(&worker, &["writer", "namespace", "create"]);
-        let sync = |kind: &str| {
-            worker_command(&worker)
-                .env("FYRR_LINEAR_TEST", "synthetic")
-                .env("FYRR_LINEAR_USER", "personal")
-                .args(["writer", "sync", "linear", "--kind", kind])
-                .output()
-                .unwrap()
-        };
+        let (api, worker, root) = linear_fixture();
+        let sync = |kind| linear_sync(&worker, kind).output().unwrap();
         synthetic::synced(&sync(first));
         publish(&committer_host(&worker, &root));
         api.call("reassign", json!({}));

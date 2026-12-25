@@ -347,34 +347,54 @@ struct Recovering {
 impl Preparation<'_> {
     /// Only a new Linear key needs the other kinds' bindings. A team may
     /// have no issues, so even the entire revision view cannot supply them.
-    async fn linear_cursors(&self, cursor: Option<&str>) -> Result<Vec<String>> {
+    async fn linear_cursors(&self, cursor: Option<&str>, full: bool) -> Result<Vec<String>> {
         let mut saved = Vec::new();
+        // Without reader profiles there is nothing to resolve. A revocation
+        // still needs to retain this kind's binding, even on a cursor reset.
+        if self.kind.is_authorization()
+            && self
+                .source
+                .settings
+                .get("profiles")
+                .and_then(|v| v.as_array())
+                .is_none_or(Vec::is_empty)
+        {
+            saved.extend(self.lease.state().await?.cursor);
+            return Ok(saved);
+        }
         let Some(teams) = self.source.scope.get("team_ids").and_then(|v| v.as_array()) else {
             return Ok(saved);
         };
         // Validated scope entries are dashed UUIDs or uppercase keys.
-        let missing = teams.iter().filter_map(|v| v.as_str()).any(|team| {
-            !team.contains('-')
-                && !cursor
-                    .is_some_and(|c| c.contains(&fyrr_core::limits::digest(team.as_bytes())[7..]))
-        });
-        if missing {
-            for kind in SyncKind::ALL {
-                if kind != self.kind
-                    && let Some(other) =
-                        crate::sync_lease::CursorLease::peek(self.config, &self.source.id, kind)
-                            .await?
-                {
-                    // Two kinds must not independently establish a first binding.
-                    if other
-                        .lease
-                        .is_some_and(|l| l.expires_at > fyrr_core::clock::now())
-                    {
-                        return Err(WriterError::SyncBusy);
-                    }
-                    saved.extend(other.cursor);
+        let mut missing: Vec<_> = teams
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|team| !team.contains('-'))
+            .map(|team| fyrr_core::limits::digest(team.as_bytes()))
+            .filter(|stamp| !cursor.is_some_and(|c| c.contains(&stamp[7..])))
+            .collect();
+        if full || missing.is_empty() {
+            return Ok(saved);
+        }
+        let mut busy = false;
+        for kind in SyncKind::ALL {
+            if kind != self.kind
+                && let Some(other) =
+                    crate::sync_lease::CursorLease::peek(self.config, &self.source.id, kind).await?
+            {
+                busy |= other
+                    .lease
+                    .is_some_and(|l| l.expires_at > fyrr_core::clock::now());
+                if let Some(binding) = other.cursor {
+                    missing.retain(|stamp| !binding.contains(&stamp[7..]));
+                    saved.push(binding);
                 }
             }
+        }
+        // Only competing first reads need to wait. Never hold up a revocation
+        // behind another kind's lease, including one left by a dead worker.
+        if busy && !missing.is_empty() && !self.kind.is_authorization() {
+            return Err(WriterError::SyncBusy);
         }
         Ok(saved)
     }
@@ -423,8 +443,11 @@ impl Preparation<'_> {
         })?;
         let limits = crate::batch::Limits::for_source(self.config, self.source);
         let mut source = crate::sync::source_json(self.config, self.source, limits, context.full);
-        if self.source.provider == "linear" && !context.full {
-            source["related_cursors"] = self.linear_cursors(state.cursor.as_deref()).await?.into();
+        if self.source.provider == "linear" {
+            source["related_cursors"] = self
+                .linear_cursors(state.cursor.as_deref(), context.full)
+                .await?
+                .into();
         }
         let source_json = source.to_string();
         // shortcut: a members snapshot is held whole until the provider read

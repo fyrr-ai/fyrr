@@ -6,7 +6,7 @@ from dataclasses import asdict
 from itertools import product
 
 import pytest
-from fake_http import JsonHandler, Serving
+from fake_http import Holds, JsonHandler, Serving
 
 from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -66,31 +66,50 @@ def page(*nodes, team=TEAM, more=False, cursor=None):
 
 
 if __name__ == "__main__":
-    # scripts/diff-vs-main compares the published issue and its unchanged rescan.
+    OPS = "55555555-5555-4555-8555-555555555555"
+    holds = Holds()
+
+    # UUID scopes serve the two issues compared by scripts/diff-vs-main.
     class Handler(JsonHandler):
         def do_POST(self):
             request = json.loads(self.read_body())
-            if self.path == "/fake/reassign":
-                Handler.reassigned = True
+            if self.path == "/fake/grant":
+                Handler.visible = True
+                self.send_json(200, {"result": True})
+            elif self.path == "/fake/revoke_and_hold":
+                Handler.revoked = True
+                holds.hold(lambda: True)
+                self.send_json(200, {"result": True})
+            elif self.path == "/fake/parked":
+                self.send_json(200, {"result": holds.parked()})
+            elif self.path == "/fake/reassign":
+                Handler.reassigned = request.get("enabled", True)
                 self.send_json(200, {"result": True})
             elif self.path == "/fake/reads":
                 self.send_json(200, {"result": Handler.reads})
             elif "teams(" in request["query"]:
+                holds.wait()
                 team = OTHER if self.reassigned else TEAM
                 teams = comments({"key": "ENG", "id": team})
+                if "OPS" in request["variables"]["keys"]:
+                    teams["nodes"] += ({"key": "OPS", "id": OPS},)
                 teams["pageInfo"]["endCursor"] = None
                 self.send_json(200, {"data": {"teams": teams}})
             elif " key" in request["query"]:
                 team = request["variables"]["team"]
-                result = page()
+                result = page(team=team)
+                personal = self.headers["Authorization"] == "personal"
+                if team == TEAM and self.visible and not (self.revoked and personal):
+                    result = page(SECOND)
                 if team == OTHER:
                     Handler.reads += 1
                     result = page({**SECOND, "team": {"id": OTHER}}, team=OTHER)
-                result["data"]["team"]["key"] = "ENG"
+                result["data"]["team"]["key"] = "OPS" if team == OPS else "ENG"
                 self.send_json(200, result)
             else:
                 self.send_json(200, page(ISSUE, SECOND))
 
+        visible = revoked = False
         reassigned = False
         reads = 0
 

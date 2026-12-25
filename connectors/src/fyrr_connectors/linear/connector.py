@@ -248,13 +248,17 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
         self._known = known
         yield from super()._upserts(known, seen)
 
+    def _binding_cursors(self) -> Iterator[str]:
+        for cursor in (self._start, *self.context.related_cursors):
+            if cursor and cursor.startswith("linear:"):
+                yield cursor
+
     def _bind(self, pinned: dict[str, str]) -> None:
         # A first read may only have another kind's cursor. A full reset
         # discards all cursors and needs an indexed revision for each key.
         saved = []
-        for cursor in (self._start, *self.context.related_cursors):
-            if cursor and cursor.startswith("linear:"):
-                saved.extend(cursor.removeprefix("linear:").split(","))
+        for cursor in self._binding_cursors():
+            saved.extend(cursor.removeprefix("linear:").split(","))
         verified = set()
         for revision in chain(saved, getattr(self, "_known", {}).values()):
             stamp, _, rest = revision.partition(":")
@@ -288,10 +292,16 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
         yield from super().members(cursor)
 
     def split_batches(self, kind, cursor, entries, make):
+        # Removing the last profile revokes access without listing teams.
+        # Keep the durable binding even though _bind did not run.
+        checkpoint = self._checkpoint
+        if not checkpoint and not self.context.settings.profiles:
+            checkpoint = next(self._binding_cursors(), None)
+
         # Size non-content batches with the cursor that will actually be sent.
         def bound(rows, part, last):
             batch = make(rows, part, last)
-            return replace(batch, cursor=self._checkpoint) if self._checkpoint else batch
+            return replace(batch, cursor=checkpoint) if checkpoint else batch
 
         yield from super().split_batches(kind, cursor, entries, bound)
 
