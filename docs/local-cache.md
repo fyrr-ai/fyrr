@@ -194,6 +194,12 @@ dimensions and needs no prompts. The configuration gives vector matches 80% of t
 [hybrid search](guides/hybrid-search.md), so that a passage in another language can win
 over common words of your question.
 
+If you ask in the language of your notes, set `dense_weight` to `0.5` in
+[`compose.yaml`](../examples/local-cache/compose.yaml) before the first start. fyrr then
+[finds more of them](tuning.md#which-weight-to-choose). An index keeps the weight it was
+built with, and with another one in the file fyrr stops with `namespace_settings_fixed`.
+To change it later, [build the index again](#use-another-model).
+
 The model runs only on an internal network. The download job checks the model's
 SHA-256 and never sees your notes. No ports are published. **fyrr can reach the
 internet.** To add a public [RSS feed](connectors/rss.md), uncomment the last
