@@ -293,6 +293,7 @@ pub(super) async fn execute(
     #[cfg(test)]
     reader.test_hooks.building_answer.wait_once().await;
     *crate::sync::lock(&job.response_claims.scratch) = reader.current.response_claim.take();
+    let reader_live = reader.published().embedding().reader_live;
     let result = outcome.and_then(|mut answer| {
         match &mut answer {
             Answer::Search(output) => {
@@ -306,7 +307,7 @@ pub(super) async fn execute(
                 fit_search(output, max, sent)?;
                 if !matches!(job.reply, Reply::Json(_)) {
                     *crate::sync::lock(&job.response_claims.outcome) =
-                        ToolOutcome::search(output, reader.current.ranked_hits);
+                        ToolOutcome::search(output, reader.current.ranked_hits, reader_live);
                 }
             }
             Answer::Aggregate(output, _) => {
@@ -354,7 +355,7 @@ pub(super) async fn execute(
                         reader.namespace.config.reader.max_response_bytes,
                     )?;
                     *crate::sync::lock(&claims.outcome) =
-                        ToolOutcome::search(&output, reader.current.ranked_hits);
+                        ToolOutcome::search(&output, reader.current.ranked_hits, reader_live);
                     Ok(bytes)
                 }
                 Answer::Other(value) => serde_json::to_vec(&value).map_err(|_| StorageUnavailable),

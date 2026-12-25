@@ -290,9 +290,12 @@ exclude every match. In a batch, each query that found a document counts as
 
 - `with_hits` and `without_hit` count complete searches with and without matches.
   For other tools the results are documents, groups or filter values.
-- `incomplete` covers a degraded or truncated search, a changed fetch window
-  or a filter list with too many values. A degraded batch counts every query
-  as incomplete.
+- `incomplete` covers a failed search lane, a truncated search, a changed fetch
+  window or a filter list with too many values. A degraded batch counts every
+  query as incomplete. With `embedding.reader_live = false`, text search is complete
+  even if the response reports `degraded: ["dense"]`. During an embedding outage
+  with `reader_live = true`, fallback hits count as `incomplete`, but an empty
+  selection still counts as `without_hit` even with the same flag.
 - `refused` includes invalid arguments, denied access and rate limits. In the
   ChatGPT format, this includes a fetch that returns an unknown ID error. A refusal
   before the reader reads the body counts once for a known HTTP route. At that

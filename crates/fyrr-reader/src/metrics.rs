@@ -346,12 +346,20 @@ impl ToolOutcome {
         }
     }
 
-    pub(crate) fn search(output: &fyrr_core::mcp::SearchOutput, ranked_hits: Option<u32>) -> Self {
-        // With no rows to search, nothing_admitted preserves a legacy dense
-        // degradation flag on the wire even though no lane failed.
-        if output.truncated.is_some()
-            || (ranked_hits.is_some() && !output.metadata.degraded.is_empty())
-        {
+    pub(crate) fn search(
+        output: &fyrr_core::mcp::SearchOutput,
+        ranked_hits: Option<u32>,
+        reader_live: bool,
+    ) -> Self {
+        // Empty selections and text-only readers can report dense degradation
+        // on the wire even though no embedding request was needed.
+        let dense_expected = reader_live && ranked_hits.is_some();
+        let degraded = output
+            .metadata
+            .degraded
+            .iter()
+            .any(|lane| *lane != fyrr_core::mcp::Lane::Dense || dense_expected);
+        if output.truncated.is_some() || degraded {
             return Self::Incomplete;
         }
         Self::Complete(ranked_hits.unwrap_or_else(|| u32::from(!output.hits.is_empty())))

@@ -466,10 +466,13 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
     let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let metrics = reserve.local_addr().unwrap();
     drop(reserve);
-    let reader = Reader::start_appended(&worker, &root, |address, base| {
-        format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\n", issuer.url)
-    })
-    .await;
+    let listen = |address: &std::net::SocketAddr, base: &str| {
+        format!(
+            "\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\n",
+            issuer.url
+        )
+    };
+    let reader = Reader::start_appended(&worker, &root, listen).await;
     let token = issuer.token("subject-0", json!({}), json!({}));
     let query = format!("/v1/namespaces/{namespace}/query");
     let search = json!({"query":"fixture query","sources":["incremental"],"limit":5});
@@ -508,7 +511,7 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
             200,
         ),
     ];
-    let scrape_tools = async || {
+    let scrape_tools = async |reader: &Reader| {
         let body = reader
             .client
             .get(format!("http://{metrics}/metrics"))
@@ -523,7 +526,7 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    let baseline = scrape_tools().await;
+    let baseline = scrape_tools(&reader).await;
     for pass in 1..=2 {
         for (id, (route, tool, args, status)) in (10..).zip(&cases) {
             if pass == 1 {
@@ -548,7 +551,7 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
         .map(|(tool, outcome, count)| {
             format!(r#"{{tool="{tool}",outcome="{outcome}"}} {}"#, pass * count)
         });
-        let mut observed = scrape_tools().await;
+        let mut observed = scrape_tools(&reader).await;
         observed.retain(|line| !line.ends_with(" 0"));
         assert_eq!(observed, expected);
     }
@@ -574,7 +577,7 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
         Duration::from_secs(5),
         Duration::from_millis(10),
         async || {
-            let lines = scrape_tools().await;
+            let lines = scrape_tools(&reader).await;
             lines
                 .iter()
                 .any(|line| line == r#"{tool="search",outcome="failed"} 4"#)
@@ -676,6 +679,34 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
     ] {
         assert!(!body.contains(private), "{private}\n{body}");
     }
+
+    // With live embeddings off, text search is complete even in a vector namespace.
+    drop(reader);
+    let text = std::fs::read_to_string(&worker).unwrap().replace_exactly(
+        "reader_live = true",
+        "reader_live = false",
+        1,
+    );
+    std::fs::write(&worker, text).unwrap();
+    let reader = Reader::start_appended(&worker, &root, listen).await;
+    for (args, hits) in [
+        (json!({"query":"fixture"}), 1),
+        (json!({"query":"zzzabsent"}), 0),
+        (json!({"query":"fixture","projects":["absent"]}), 0),
+    ] {
+        let response = post(&reader, &token, &query, &args).await;
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["hits"].as_array().unwrap().len(), hits, "{body}");
+    }
+    let mut observed = scrape_tools(&reader).await;
+    observed.retain(|line| !line.ends_with(" 0"));
+    assert_eq!(
+        observed,
+        [
+            r#"{tool="search",outcome="with_hits"} 1"#,
+            r#"{tool="search",outcome="without_hit"} 2"#,
+        ]
+    );
 }
 
 #[tokio::test]
