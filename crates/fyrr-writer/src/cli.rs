@@ -436,9 +436,15 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     return ExitCode::from(exit::FAILURE);
                 }
                 runtime_command(runtime, async {
-                    // Check before starting any worker, directory pull or admin listener.
-                    if let Some(head) = fyrr_storage::optional_head(config).await? {
-                        crate::io::identity(config, &head).await?;
+                    // Storage can recover after startup. Every publication still
+                    // checks the identity under its lease.
+                    if let Ok(Some(head)) = fyrr_storage::optional_head(config).await
+                        && let Err(error) =
+                            crate::io::check_hashing_key(config, head.hashing_key_mac.as_deref())
+                        && (error == WriterError::HashingKeyMismatch
+                            || config.writer.serve.committer)
+                    {
+                        return Err(error);
                     }
                     crate::serve::run(loaded, path, usize::from(*jobs), timeout.as_duration())
                         .await

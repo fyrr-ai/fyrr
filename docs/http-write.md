@@ -442,7 +442,7 @@ First look at what you got:
 | `409 idempotency_key_invalid` | **Unknown** for an earlier attempt with this key | [Compare with the stored documents](#use-an-idempotency-key) first. |
 | `400`, `401`, `403`, `404`, `405`, `408`, any other `409`, `413`, `415`, `424` | No | Fix the cause that the [code](#writer-errors) names. Only then send it again. |
 | `503 busy` | No | Wait for `Retry-After`, then send the same request again. |
-| `503 newer_release_required`, `503 embedding_spend_limit_exceeded` | No | Do not retry. An operator has to act. |
+| `503 newer_release_required`, `503 embedding_spend_limit_exceeded`, `503 hashing_key_mismatch` | No | Do not retry. An operator has to act. |
 | `503 outcome_unknown`, `503 unavailable`, a client timeout, a lost connection | **Unknown** | Repeat it with its idempotency key, or compare with the stored documents first. |
 
 An unknown write was published whole, or not at all, or can still appear. **Without an
@@ -505,8 +505,8 @@ count. A key can so expire while the request waits in a busy queue.
 you whether the original write succeeded. Compare with the stored documents before you
 write again. The same holds when the namespace was deleted and created again.
 
-**Upgrade every writer before the first keyed write.** That write raises the format of the
-namespace's head from 4.2 to 4.3, and older writers refuse it.
+**Upgrade every writer before the first keyed write.** Keyed writes need a serving head of at
+least 4.3. [Older writers](upgrades.md#compatibility) refuse it.
 
 ## Writer errors
 
@@ -607,6 +607,7 @@ that it [inferred](tuning.md#inferred-attributes).
 | `busy` | `503` | The writer is at a limit, or another process holds the namespace. Nothing was written. | Wait and send it again. |
 | `unavailable` | `503` | Storage or the published keys cannot be read, a deletion is running, or the writer is stopping. | Treat a write as [unknown](#retrying-a-write). |
 | `outcome_unknown` | `503` | The write had begun, and the writer cannot tell how it ended. | Treat it as [unknown](#retrying-a-write). |
+| `hashing_key_mismatch` (needs v0.3.0) | `503` | The writer has a different key from the target namespace. No `Retry-After`. | Restore the original [hashing key](identity.md#the-two-keys) before retrying. |
 | `newer_release_required` | `503` | A newer release wrote the namespace. No `Retry-After`. | [Upgrade the writer](upgrades.md#compatibility). |
 | `embedding_spend_limit_exceeded` | `503` | The process has used its `limit_microusd` for embedding. No `Retry-After`. | Raise the [limit](configuration.md#embedding), restart, or send the vectors yourself. |
 | `embedding_provider_refused` | `424` | The provider answered `400`, `401`, `403`, `404` or `422`. | Correct the endpoint, model or key in the writer's `[embedding]`. |

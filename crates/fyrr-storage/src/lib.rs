@@ -142,7 +142,7 @@ pub fn code_hint(code: &str, config: Option<&fyrr_core::config::Config>) -> Opti
             "finished reads wait for a commit. Run `fyrr writer commit` first."
         }
         "hashing_key_mismatch" => {
-            "Restore the original identity.hashing_key on every host and retry. To change it, rebuild under a new storage.uri."
+            "Restore the original identity.hashing_key on every host and retry. See docs/identity.md for recovery after an upgrade. To change it, rebuild under a new storage.uri."
         }
         "configuration_changed" => {
             "the configuration file names other rights than this service loaded. Restart it."

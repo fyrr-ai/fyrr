@@ -131,25 +131,38 @@ match = '^(pull with a rotated|commit with the rotated|publish the keys under th
 why = "Main replaces every principal and token with hashes under the new key. The old hashes remain here."
 
 [[expect]]
-match = '^(pull with a rotated hashing key|commit with the rotated hashing key|publish the keys under the rotated hashing key|pull without a hashing key|keys without a hashing key|pull with the first hashing key again) \| state\.(objects: .*"directory/5-.* -> .*"identity/4-\{hex\}\.json", "members/incremental-1-\{hex\}\.json", (?:"members/incremental-2-\{hex\}\.json", )?"policy/1-\{hex\}\.json"\]|status\.directory\.identity_generation: [567] -> 4)$'
+match = '^(pull with a rotated hashing key|commit with the rotated hashing key|publish the keys under the rotated hashing key|pull without a hashing key|keys without a hashing key|pull with the first hashing key again) \| state\.(objects: .*"directory/5-.* -> .*"identity/4-\{hex\}\.json", "members/incremental-1-\{hex\}\.json", "policy/1-\{hex\}\.json"\]|status\.directory\.identity_generation: [567] -> 4)$'
 why = "The last published identity is still generation 4, with the original directory, members and policy."
 
 [[expect]]
-match = '^(commit with the rotated hashing key|publish the keys under the rotated hashing key|pull without a hashing key|keys without a hashing key|pull with the first hashing key again) \| state\.((head\.content\.sequence|status\.content_sequence): 3 -> 2|status\.directory\.tokens: 52 -> 56|status\.pending_envelopes: 0 -> 1|history: \[(.*), "#3 v9 rows=16 files=34 deletions=0 env:incremental/members/2/0"\] -> \[\4\])$'
-why = "The second members read remains pending, so its four token removals and third publication do not take effect."
+match = '^(commit with the rotated hashing key|publish the keys under the rotated hashing key|pull without a hashing key|keys without a hashing key|pull with the first hashing key again) \| state\.((head\.content\.sequence|status\.content_sequence): 3 -> 2|status\.directory\.tokens: 52 -> 56|status\.envelopes: 6 -> 5|history: \[(.*), "#3 v9 rows=16 files=34 deletions=0 env:incremental/members/2/0"\] -> \[\4\])$'
+why = "The worker refuses the second members read. Its envelope, four token removals and third publication are absent."
 
 [[expect]]
 match = '^pull with the first hashing key again \| (report\[0\]: .* -> \{"changed": false, "identity_generation": 4\}|state\.identity\.key:[a-f0-9]{8}: "tok:.*" -> "tok:.*")$'
-why = "Reading the original directory again is a no-op. The pending members read still accounts for the different groups."
+why = "Reading the original directory again is a no-op. The refused members read accounts for the different groups."
 
 [[expect]]
 match = '^(pull with a rotated hashing key|commit with the rotated hashing key|pull with the first hashing key again) \| request(s by kind)? ((GET|HEAD|LIST|PUT) .*: [1-9]\d* -> 0|GET (ok )?(head\.json|policy(/1-\{hex\}\.json)?): 3 -> 1|PUT (ok )?head\.json: 3 -> 2)$'
 why = "The commit never takes a lease. Neither directory pull publishes a new identity."
 
 [[expect]]
-match = '^(sync members with the rotated hashing key|commit with the rotated hashing key|pull without a hashing key|pull with the first hashing key again) \| request GET ok (identity/4|policy/1|directory/2)-\{hex\}\.json: 0 -> 1$'
+match = '^(commit with the rotated hashing key|pull without a hashing key|pull with the first hashing key again) \| request GET ok (identity/4|policy/1|directory/2)-\{hex\}\.json: 0 -> 1$'
 why = "The same reads name the older objects still in the head."
 
 [[expect]]
 match = '^(sync members with the rotated hashing key|pull without a hashing key) \| request GET ok (identity/5|policy/2)-\{hex\}\.json: 1 -> 0$'
 why = "There is no rotated identity or policy to read."
+
+[[expect]]
+match = '^sync members with the rotated hashing key \| (exit: 0 -> 1|messages\[0\]: .* -> "Source incremental: Restore the original identity\.hashing_key .*storage\.uri\."|messages\[[12]\]: .* -> "warning: sources\[[01]\]\.permissions: fixed connection: .*")$'
+why = "The worker refuses the key and prints a recovery hint before the two sorted warnings."
+
+[[expect]]
+match = '^sync members with the rotated hashing key \| report\[0\]: .* -> \{.*"failed": true, "kinds": \[\{"error": "hashing_key_mismatch", "kind": "members", "paid_calls": 0, "provider_calls": 0, .*"cursor_advanced": false, .*}$'
+why = "The worker calls no provider and advances no cursor."
+required = true
+
+[[expect]]
+match = '^sync members with the rotated hashing key \| request(s by kind)? ((GET|HEAD|PUT) .*: [123] -> 0|GET (ok )?head\.json: 5 -> 4|GET cursors: 2 -> 1|PUT (ok )?cursors(/incremental-members\.json)?: 3 -> 2)$'
+why = "Only the cursor lease is taken and released. The worker skips the scan and writes no members or envelope."

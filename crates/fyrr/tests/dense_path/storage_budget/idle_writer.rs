@@ -815,3 +815,55 @@ async fn an_idle_writer_service_that_wrote_to_many_namespaces_stays_within_the_b
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_writer_started_during_a_storage_outage_publishes_after_recovery() {
+    let (config, root) = setup_sized(Backend::Local, 2);
+    success(&config, &["writer", "namespace", "create"]);
+    hosts::worker_sync(&config, &["allowed"]);
+    let text =
+        std::fs::read_to_string(&config).unwrap() + "\n[writer.commit]\ncoalescing_timer='1s'\n";
+    let down = Arc::new(AtomicBool::new(true));
+    let outage = down.clone();
+    let (path, stop, _observer) = behind(
+        root.join("service.toml"),
+        &text,
+        Arc::new(move |request, _, after| {
+            !after && request.contains("/head.json ") && outage.load(Ordering::SeqCst)
+        }),
+    );
+    let log = root.join("service.log");
+    let mut service = Service(
+        hosts::worker_command(&path)
+            .args(["writer", "serve", "--jobs", "1"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        stop,
+    );
+    for event in [
+        "event=commit_failed code=storage_unavailable",
+        "event=published",
+    ] {
+        wait_until(
+            event,
+            Duration::from_secs(60),
+            Duration::from_millis(100),
+            || {
+                let text = std::fs::read_to_string(&log).unwrap();
+                assert!(service.0.try_wait().unwrap().is_none(), "{text}");
+                text.contains(event).then_some(()).ok_or(text)
+            },
+        );
+        down.store(false, Ordering::SeqCst);
+    }
+    drop(service);
+    assert!(
+        !incremental_source::source_roots(&config, "allowed")
+            .await
+            .is_empty()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

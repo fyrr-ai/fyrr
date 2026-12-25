@@ -126,13 +126,28 @@ fn hash_in_domain(
 /// Bind the namespace to the hashing key without using any principal or token as a probe.
 #[cfg(feature = "writer-support")]
 pub fn hashing_key_mac(config: &Config) -> Result<String, StorageError> {
-    hash_in_domain(
-        config,
-        &config.namespace.name,
-        "mac",
-        "identity-hashing-key",
-        "v1",
-    )
+    use hmac::Mac;
+    Ok(format!(
+        "mac:{}",
+        hex::encode(key_check(config)?.finalize().into_bytes())
+    ))
+}
+
+#[cfg(feature = "writer-support")]
+fn key_check(config: &Config) -> Result<hmac::Hmac<sha2::Sha256>, StorageError> {
+    namespace_mac(config, "identity-hashing-key", "v1")
+}
+
+/// Verify the published check value in constant time.
+#[cfg(feature = "writer-support")]
+pub fn hashing_key_matches(config: &Config, published: &str) -> Result<bool, StorageError> {
+    use hmac::Mac;
+    let mut tag = [0; 32];
+    let Some(value) = published.strip_prefix("mac:") else {
+        return Ok(false);
+    };
+    Ok(hex::decode_to_slice(value, &mut tag).is_ok()
+        && key_check(config)?.verify_slice(&tag).is_ok())
 }
 
 /// The subject key of an API-key secret, as a `key:` hash. Its MAC domain is

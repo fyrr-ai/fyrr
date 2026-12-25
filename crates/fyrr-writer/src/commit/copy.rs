@@ -747,8 +747,8 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     destination.identity = to.identity.clone();
     destination.sources = to.sources.clone();
     // The rows hold keyed hashes: another key could not match any of them.
-    crate::io::check_hashing_key(&source, &identity)?;
-    if hashing_key_mac(&source)? != hashing_key_mac(&destination)? {
+    crate::io::check_hashing_key(&source, identity.hashing_key_mac.as_deref())?;
+    if !fyrr_storage::hashing_key_matches(&destination, &hashing_key_mac(&source)?)? {
         return Err(WriterError::HashingKeyMismatch);
     }
 

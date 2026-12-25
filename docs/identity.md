@@ -101,15 +101,19 @@ Do not change them in place:
   readers or written through the [write API](http-write.md) can disappear from searches.
   Even a full sync skips unchanged documents.
   - **From v0.3.0**, `writer commit` and `writer serve` refuse a different key with
-    `hashing_key_mismatch` before publishing. Readers with the original key keep working.
+    `hashing_key_mismatch` before publishing. A `writer sync` of a source with
+    `permissions = "sync"` checks the key before preparing documents or permissions.
+    Readers with the original key keep working.
     The [first commit after an upgrade from 0.2](upgrades.md#upgrade-step-by-step)
     stores a check value for the key and cannot detect a change made at the same time.
-  - **After a refusal**, restore the original value on every host and restart the writer
-    service or retry the commit. If you ran `fyrr writer keys` with the wrong key,
-    publish the API keys again with the original one.
-  - **If the first upgraded writer already published with the wrong key**, restore a
-    [backup](backup.md#copy-a-backup-back) from before the upgrade with the original key
-    or rebuild in a new location.
+  - **After a refusal**, restore the original value on every host. If an older worker
+    already prepared batches with the wrong key, **do not commit them**. Follow the
+    recovery instructions below. Otherwise, restart the writer service or retry the
+    refused command. If you ran `fyrr writer keys` with the wrong key, publish the API
+    keys again with the original one.
+  - **To recover from batches prepared with the wrong key or a first upgrade that used it**,
+    restore a [backup](backup.md#copy-a-backup-back) from before the change with the
+    original key or rebuild in a new location.
   - **To replace the key**, build every namespace of the deployment again under a new
     `storage.uri`, then point the readers there. In the old location, `fyrr writer keys` with the
     new key takes the API keys away from the namespaces that still use the old one.

@@ -546,3 +546,45 @@ async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() 
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A service can start on an unpublished namespace, then get a write for a
+/// namespace that was published with a different key.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_wrong_key_write_is_refused_after_one_lease() {
+    use super::write_service::{WRITE_KEY, Writer, configure, embed};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    success(&config, &["writer", "namespace", "create"]);
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace_exactly("name = \"dense-fixture\"", "name = \"other\"", 1)
+        .replace_exactly(
+            "hashing_key = { env = \"FYRR_TEST_SECRET\" }",
+            "hashing_key = { env = \"FYRR_TEST_ENCRYPTION_KEY\" }",
+            1,
+        );
+    let seen = Seen::default();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
+    let writer = Writer::start(&service, &root, address).await;
+    embed(&root, &["ledger"]);
+    let mark = seen.len();
+    let body = json!({"upserts":[{"id":"a","text":"ledger"}]});
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        writer.post(WRITE_KEY, "dense-fixture", &body),
+    )
+    .await
+    .expect("write kept retrying");
+    assert_eq!(reply, (503, json!({"error":"hashing_key_mismatch"})));
+    let puts = seen
+        .all(mark)
+        .into_iter()
+        .filter(|r| r == "PUT head.json")
+        .count();
+    assert!(puts <= 2, "{puts} head writes");
+    stop.store(true, Ordering::SeqCst);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}

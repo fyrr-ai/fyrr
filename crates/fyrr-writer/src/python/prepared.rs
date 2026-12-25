@@ -173,6 +173,10 @@ impl Preparation<'_> {
         let head = fyrr_storage::optional_head(config)
             .await?
             .ok_or(WriterError::NamespaceUnavailable)?;
+        // Never stage grants hashed with a key that the committer would refuse.
+        if source.permissions == fyrr_core::config::PermissionsMode::Sync {
+            crate::io::check_hashing_key(config, head.hashing_key_mac.as_deref())?;
+        }
         let mut pending = preparation.scan(cache, &head).await?;
         let dataset = if head.content.is_some() {
             Some(Arc::new(

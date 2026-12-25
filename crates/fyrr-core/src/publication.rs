@@ -21,7 +21,7 @@ use crate::envelope::{ChunkProfileIdentity, EmbeddingIdentity, FileRef, chain_po
 use crate::limits::{check_digest, check_id, check_object_key};
 use crate::version::{Contract, SchemaVersion};
 
-/// The version of the history cut and heads without keyed writes.
+/// The version of the history cut and the last head without a write window.
 pub const PUBLICATION_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 2);
 /// Manifests with the original metadata index inventory.
 pub const INDEXED_MANIFEST_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
@@ -656,6 +656,10 @@ pub struct ServingHead {
     /// accepted, so a worker learns it without reading the identity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovering: bool,
+    /// The identity's check value, so a sync worker can verify its key without
+    /// fetching the identity. Absent before head 4.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashing_key_mac: Option<String>,
     /// Follows the head through restores, independent of content history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writes: Option<WriteWindow>,
@@ -794,7 +798,7 @@ impl Contract for ContentManifest {
 
 impl Contract for ServingHead {
     const NAME: &'static str = "serving-head";
-    const VERSION: SchemaVersion = SchemaVersion::new(4, 3);
+    const VERSION: SchemaVersion = SchemaVersion::new(4, 4);
 
     fn schema_version(&self) -> SchemaVersion {
         self.schema_version
@@ -804,6 +808,11 @@ impl Contract for ServingHead {
         check_id("namespace", &self.namespace)?;
         check_digest("policy.digest", &self.policy.digest)?;
         check_digest("identity.digest", &self.identity.digest)?;
+        if let Some(mac) = &self.hashing_key_mac
+            && !crate::identity::is_hashed(mac, "mac:")
+        {
+            return Err("invalid hashing_key_mac".into());
+        }
         check_object_key("policy.object", &self.policy.object)?;
         check_object_key("identity.object", &self.identity.object)?;
         check_id("incarnation", &self.incarnation)?;
@@ -828,7 +837,9 @@ impl Contract for ServingHead {
                     return Err("duplicate write receipt".into());
                 }
             }
-        } else if self.schema_version == Self::VERSION {
+        } else if self.schema_version > PUBLICATION_CONTRACT_VERSION
+            && self.schema_version <= Self::VERSION
+        {
             return Err("missing write window".into());
         }
         if let Some(lease) = &self.lease {

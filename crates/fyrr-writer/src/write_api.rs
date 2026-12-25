@@ -235,6 +235,7 @@ api_errors! {
     UNSUPPORTED_MEDIA_TYPE => (415, "unsupported_media_type"),
     BUSY => (503, "busy"),
     EMBEDDING_SPEND_LIMIT_EXCEEDED => (503, "embedding_spend_limit_exceeded"),
+    HASHING_KEY_MISMATCH => (503, "hashing_key_mismatch"),
     NEWER_RELEASE_REQUIRED => (503, "newer_release_required"),
     OUTCOME_UNKNOWN => (503, "outcome_unknown"),
     UNAVAILABLE => (503, "unavailable"),
@@ -282,7 +283,9 @@ impl ApiError {
         self.0 == 503
             && !matches!(
                 self,
-                Self::NEWER_RELEASE_REQUIRED | Self::EMBEDDING_SPEND_LIMIT_EXCEEDED
+                Self::HASHING_KEY_MISMATCH
+                    | Self::NEWER_RELEASE_REQUIRED
+                    | Self::EMBEDDING_SPEND_LIMIT_EXCEEDED
             )
     }
 }
@@ -305,7 +308,7 @@ impl From<WriterError> for ApiError {
             | W::StorageRootOld => 409,
             W::EmbeddingProviderRefused => 424,
             // Until the limit is raised or the process starts again.
-            W::NewerReleaseRequired | W::EmbeddingSpendLimitExceeded => 503,
+            W::HashingKeyMismatch | W::NewerReleaseRequired | W::EmbeddingSpendLimitExceeded => 503,
             W::EnvelopeBoundsInvalid => return Self::REQUEST_TOO_LARGE,
             W::NamespaceDeleting => return Self::NAMESPACE_NOT_EMPTY,
             W::ApiNamespaceHasSources => return Self::NAMESPACE_NOT_WRITABLE,
@@ -368,12 +371,11 @@ pub(crate) mod fuzz {
 mod api_error_tests {
     use super::{ApiError, Response, WriterError, header};
 
-    /// Each writer code answers with main's status and code: the table main
-    /// spelled out, and `503 unavailable` for any other.
+    /// Each mapped writer code has one status and code. All others answer `503 unavailable`.
     #[test]
-    fn every_writer_code_answers_as_on_main() {
+    fn every_writer_code_has_a_stable_answer() {
         use WriterError as W;
-        let main = [
+        let mapped = [
             (W::EnvelopeBoundsInvalid, 413, "request_too_large"),
             (W::NamespaceSettingsFixed, 409, "namespace_settings_fixed"),
             (W::NamespaceReadOnly, 409, "namespace_read_only"),
@@ -400,6 +402,7 @@ mod api_error_tests {
             (W::SyncBusy, 503, "busy"),
             (W::NamespaceLayoutOld, 409, "namespace_layout_old"),
             (W::StorageRootOld, 409, "storage_root_old"),
+            (W::HashingKeyMismatch, 503, "hashing_key_mismatch"),
             (W::NewerReleaseRequired, 503, "newer_release_required"),
             (
                 W::EmbeddingProviderRefused,
@@ -413,7 +416,7 @@ mod api_error_tests {
             ),
         ];
         for &code in WriterError::ALL {
-            let want = main
+            let want = mapped
                 .iter()
                 .find(|(writer, ..)| *writer == code)
                 .map_or(ApiError(503, "unavailable"), |&(_, status, answer)| {
@@ -423,8 +426,7 @@ mod api_error_tests {
         }
     }
 
-    /// A later try may pass after every 503 but `newer_release_required` and
-    /// `embedding_spend_limit_exceeded`. Only `busy` asks for one of a change.
+    /// Only transient failures allow a retry. Only `busy` asks for one of a change.
     #[test]
     fn retryable_is_a_503_but_a_newer_release() {
         let asks = |reply: Response| reply.headers().contains_key(header::RETRY_AFTER);
@@ -435,6 +437,7 @@ mod api_error_tests {
         assert!(ApiError::UNAVAILABLE.retryable());
         assert!(ApiError::BUSY.retryable());
         assert!(ApiError::OUTCOME_UNKNOWN.retryable());
+        assert!(!ApiError::HASHING_KEY_MISMATCH.retryable());
         assert!(!ApiError::NEWER_RELEASE_REQUIRED.retryable());
         assert!(!ApiError::EMBEDDING_SPEND_LIMIT_EXCEEDED.retryable());
         assert!(!ApiError::from(WriterError::NamespaceChanged).retryable());
